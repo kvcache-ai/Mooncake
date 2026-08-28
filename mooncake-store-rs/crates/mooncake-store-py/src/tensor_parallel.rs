@@ -252,6 +252,23 @@ fn resolve_write_route(
     }
 }
 
+fn stale_manifest_keys_for_upsert(
+    key: &str,
+    parallelism: Option<&TensorParallelismSpec>,
+    writer_partition: Option<&WriterPartitionSpec>,
+) -> Vec<String> {
+    if writer_partition.is_some() {
+        return vec![get_parallelism_manifest_key(key)];
+    }
+    if parallelism.is_some_and(|spec| spec.tp_axis().is_some()) {
+        return vec![WriterShardManifest::manifest_key(key)];
+    }
+    vec![
+        get_parallelism_manifest_key(key),
+        WriterShardManifest::manifest_key(key),
+    ]
+}
+
 // ─── Parallel tensor pymethods ─────────────────────────────────────────────
 
 #[pymethods]
@@ -444,7 +461,7 @@ impl PyMooncakeDistributedStore {
         }
     }
 
-    /// Upsert a tensor with parallelism: remove existing, then put.
+    /// Upsert a tensor with parallelism by replacing its storage route.
     #[pyo3(signature = (
         key, tensor, *,
         parallelism = None,
@@ -472,17 +489,10 @@ impl PyMooncakeDistributedStore {
             })
             .transpose()?;
 
-        // Clean up both manifest types to prevent stale cross-route reads
-        let _ = self.remove(&get_parallelism_manifest_key(key), false, tenant);
-        let _ = self.remove(&WriterShardManifest::manifest_key(key), false, tenant);
-
-        let storage_key = match (&par_spec, &wp_spec) {
-            (Some(spec), _) => get_parallelism_key_name(key, spec),
-            (_, Some(wp)) => get_writer_partition_key_name(key, wp.rank, wp.size, wp.split_dim),
-            _ => key.to_string(),
-        };
-
-        let _ = self.remove(&storage_key, false, tenant);
+        // Remove only manifests that are incompatible with the new layout.
+        // The manifest key used by the new layout and the storage route are
+        // replaced by put CAS instead of taking a delete-before-insert path.
+        self.remove_stale_manifests_for_upsert(key, par_spec.as_ref(), wp_spec.as_ref(), tenant)?;
 
         self.put_tensor_with_parallelism(
             key,
@@ -1178,6 +1188,24 @@ fn extract_shard_data_from_buffer(data_start: usize, plan: &RawShardWritePlan) -
 }
 
 impl PyMooncakeDistributedStore {
+    fn remove_stale_manifests_for_upsert(
+        &self,
+        key: &str,
+        parallelism: Option<&TensorParallelismSpec>,
+        writer_partition: Option<&WriterPartitionSpec>,
+        tenant: Option<&str>,
+    ) -> PyResult<()> {
+        for manifest_key in stale_manifest_keys_for_upsert(key, parallelism, writer_partition) {
+            let status = self.remove(&manifest_key, true, tenant)?;
+            if status != 0 {
+                return Err(PyRuntimeError::new_err(format!(
+                    "failed to remove stale tensor manifest key={manifest_key}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn put_tensor_object(
         &self,
         storage_key: &str,
@@ -1278,7 +1306,7 @@ impl PyMooncakeDistributedStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn put_tensor_from_internal(
+    pub(crate) fn put_tensor_from_internal(
         &self,
         key: &str,
         buffer_ptr: usize,
@@ -1303,19 +1331,31 @@ impl PyMooncakeDistributedStore {
         let route = resolve_write_route(&par_spec, &wp_spec);
 
         if is_upsert {
-            // Clean up both manifest types to prevent stale cross-route reads
-            let _ = self.remove(&get_parallelism_manifest_key(key), false, tenant);
-            let _ = self.remove(&WriterShardManifest::manifest_key(key), false, tenant);
-
-            let remove_key = match (&par_spec, &wp_spec) {
-                (Some(spec), _) => get_parallelism_key_name(key, spec),
-                (_, Some(wp)) => get_writer_partition_key_name(key, wp.rank, wp.size, wp.split_dim),
-                _ => key.to_string(),
-            };
-            let _ = self.remove(&remove_key, false, tenant);
+            self.remove_stale_manifests_for_upsert(
+                key,
+                par_spec.as_ref(),
+                wp_spec.as_ref(),
+                tenant,
+            )?;
         }
 
         match route {
+            WriteRoute::DirectFull if is_upsert => self
+                .batch_put_from_multi_buffers_raw(
+                    vec![key.to_string()],
+                    vec![vec![buffer_ptr]],
+                    vec![vec![size]],
+                    tenant,
+                    replica_count,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .map(|statuses| statuses.into_iter().next().unwrap_or(-1)),
             WriteRoute::DirectFull => self.put_from(
                 key,
                 buffer_ptr,
@@ -2658,4 +2698,47 @@ struct FullIntoPlan {
     sizes: Vec<Vec<usize>>,
     result: TensorReadResult,
     query_cache: Option<ReadQueryResultCache>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        get_parallelism_manifest_key, stale_manifest_keys_for_upsert, ParallelAxisKind,
+        ParallelAxisSpec, TensorParallelismSpec,
+        WriterPartitionSpec, WriterShardManifest,
+    };
+
+    #[test]
+    fn upsert_cleanup_preserves_the_manifest_for_the_new_layout() {
+        let key = "weight";
+        let tp =
+            TensorParallelismSpec::new(vec![ParallelAxisSpec::new(ParallelAxisKind::TP, 0, 2)]);
+        let dp =
+            TensorParallelismSpec::new(vec![ParallelAxisSpec::new(ParallelAxisKind::DP, 0, 2)]);
+        let writer = WriterPartitionSpec::new(0, 2, 0);
+
+        assert_eq!(
+            stale_manifest_keys_for_upsert(key, Some(&tp), None),
+            vec![WriterShardManifest::manifest_key(key)]
+        );
+        assert_eq!(
+            stale_manifest_keys_for_upsert(key, None, Some(&writer)),
+            vec![get_parallelism_manifest_key(key)]
+        );
+        assert_eq!(
+            stale_manifest_keys_for_upsert(key, Some(&dp), None),
+            vec![
+                get_parallelism_manifest_key(key),
+                WriterShardManifest::manifest_key(key),
+            ]
+        );
+        assert_eq!(
+            stale_manifest_keys_for_upsert(key, None, None),
+            vec![
+                get_parallelism_manifest_key(key),
+                WriterShardManifest::manifest_key(key),
+            ]
+        );
+    }
+
 }

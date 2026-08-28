@@ -792,7 +792,7 @@ class MooncakeDistributedStore:
         tenant: str | None = None,
         config: ReplicateConfig | None = None,
     ):
-        """Upsert a tensor with parallelism: removes existing then puts."""
+        """Upsert a tensor by replacing its parallelism-aware storage route."""
         return self._invoke(
             "upsert_tensor_with_parallelism",
             key,
@@ -892,7 +892,7 @@ class MooncakeDistributedStore:
         tenant: str | None = None,
         config: ReplicateConfig | None = None,
     ):
-        """Upsert a tensor from a raw buffer with parallelism."""
+        """Upsert a raw tensor by replacing its parallelism-aware storage route."""
         return self._invoke(
             "upsert_tensor_with_parallelism_from",
             key,
