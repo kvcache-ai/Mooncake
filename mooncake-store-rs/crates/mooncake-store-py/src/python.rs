@@ -2115,14 +2115,20 @@ mod tests {
     use mooncake_store_client::MooncakeCompatibilityFacade;
     use mooncake_store_core::{
         ClientEpoch, ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor,
-        MetadataBackend, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState,
-        RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+        MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
+        RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
+        StoreError,
     };
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+    use mooncake_store_rs_tensor::{
+        get_parallelism_key_name, ParallelAxisKind, ParallelAxisSpec, TensorDtype, TensorMetadata,
+        TensorParallelismSpec,
+    };
     use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
     use pyo3::types::{PyAnyMethods, PyBytesMethods, PyModule};
     use pyo3::{prepare_freethreaded_python, Python};
 
+    use super::tensor_parallel::{PyParallelAxis, PyTensorParallelism};
     use super::{
         _store_rs, batch_put_from_fanout_ranges, batch_put_from_fanout_width, init_tracing,
         metrics_server_address, metrics_text, parse_initial_state_arg, pointer_from_usize,
@@ -2183,6 +2189,66 @@ mod tests {
         let mut store = PyMooncakeDistributedStore::new();
         store.replace_backend(StoreBackend::Real(dispatcher));
         store
+    }
+
+    #[test]
+    fn raw_tp_upsert_replaces_the_storage_route() {
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let mut store = build_real_store_with_dispatcher_scope_and_metadata(
+            "raw-tp-upsert",
+            "default",
+            metadata.clone(),
+        );
+        let tp = || PyTensorParallelism {
+            axes: vec![PyParallelAxis {
+                kind: ParallelAxisKind::TP as i32,
+                rank: 0,
+                size: 2,
+                split_dim: 0,
+                expert_id: 0,
+                stage_id: 0,
+            }],
+        };
+        let key = "tp-upsert-weight";
+        let write = |store: &PyMooncakeDistributedStore, values: &[u8], is_upsert: bool| {
+            let header = TensorMetadata::build_full(
+                TensorDtype::Uint8 as i32,
+                &[values.len() as i64],
+                values.len() as u64,
+            );
+            let mut buffer = header.as_bytes().to_vec();
+            buffer.extend_from_slice(values);
+            store.put_tensor_from_internal(
+                key,
+                buffer.as_ptr() as usize,
+                buffer.len(),
+                Some(tp()),
+                None,
+                None,
+                None,
+                is_upsert,
+            )
+        };
+
+        write(&store, &[1, 2, 3, 4], false).expect("initial TP write should succeed");
+
+        let spec =
+            TensorParallelismSpec::new(vec![ParallelAxisSpec::new(ParallelAxisKind::TP, 0, 2)]);
+        let storage_key = get_parallelism_key_name(key, &spec);
+        let object_key = ObjectKey::from_scope(&NamespaceScope::default(), &storage_key);
+        let initial_route = metadata
+            .get_object_route(&object_key)
+            .expect("initial route lookup should succeed")
+            .expect("initial route should exist");
+
+        write(&store, &[5, 6, 7, 8], true).expect("TP upsert should succeed");
+
+        let updated_route = metadata
+            .get_object_route(&object_key)
+            .expect("updated route lookup should succeed")
+            .expect("updated route should exist");
+        assert_eq!(updated_route.version, initial_route.version.next());
+        store.close();
     }
 
     fn wildcard_bind_addr(address: &str) -> String {
