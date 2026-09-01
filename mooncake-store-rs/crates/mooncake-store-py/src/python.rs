@@ -3316,7 +3316,7 @@ mod tests {
     }
 
     #[test]
-    fn real_batch_put_from_treats_existing_cache_key_conflict_as_success() {
+    fn real_batch_put_from_reports_existing_cache_key_conflict() {
         init_python();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new(AtomicBool::new(false));
@@ -3419,8 +3419,13 @@ mod tests {
 
         let statuses_a = thread_a.join().expect("store-a thread should join");
         let statuses_b = thread_b.join().expect("store-b thread should join");
-        assert_eq!(statuses_a, vec![0]);
-        assert_eq!(statuses_b, vec![0]);
+        let successes = statuses_a
+            .iter()
+            .chain(statuses_b.iter())
+            .filter(|status| **status == 0)
+            .count();
+        assert_eq!(successes, 1);
+        assert!(statuses_a[0] == -1 || statuses_b[0] == -1);
     }
 
     #[test]
