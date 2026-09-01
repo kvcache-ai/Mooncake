@@ -57,14 +57,14 @@ def test_put_batch_delegates_to_batch_put(store_module) -> None:
 
     def fake_invoke(name, *args, **kwargs):
         calls.append((name, args, kwargs))
-        return 0
+        return [0]
 
     store._invoke = fake_invoke  # type: ignore[attr-defined]
     store._track_keys = lambda keys, tenant=None: None  # type: ignore[attr-defined]
 
     result = store.put_batch(["alpha"], [b"one"], tenant="tenant-a")
 
-    assert result == 0
+    assert result == [0]
     assert len(calls) == 1
     assert calls[0][0] == "batch_put"
 

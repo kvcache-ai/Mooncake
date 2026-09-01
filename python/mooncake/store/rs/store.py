@@ -43,7 +43,7 @@ _CACHE_COMPAT_POLICY = {
     "unregister_buffer": _CACHE_STATUS,
     "put": _CACHE_STATUS,
     "put_from": _CACHE_STATUS,
-    "batch_put": _CACHE_STATUS,
+    "batch_put": _CACHE_STATUS_LIST,
     "batch_put_from": _CACHE_STATUS_LIST,
     "batch_put_from_raw": _CACHE_STATUS_LIST,
     "batch_put_from_multi_buffers": _CACHE_STATUS_LIST,
@@ -501,6 +501,7 @@ class MooncakeDistributedStore:
         result = self._invoke_cache(
             "batch_put",
             normalized,
+            fallback_count=len(normalized),
             tenant=tenant,
             **_replication_kwargs(config),
         )

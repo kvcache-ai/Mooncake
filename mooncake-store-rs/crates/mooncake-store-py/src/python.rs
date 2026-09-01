@@ -724,7 +724,7 @@ impl PyMooncakeDistributedStore {
         prefer_local: bool,
         prefer_alloc_in_same_node: bool,
         with_soft_pin: bool,
-    ) -> PyResult<i32> {
+    ) -> PyResult<Vec<i32>> {
         let policy = replication_policy(
             replica_count,
             preferred_segment,
@@ -737,13 +737,10 @@ impl PyMooncakeDistributedStore {
         );
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => run_without_gil(move || {
-                for (key, value) in &items {
-                    let status = dummy.put(key, value, tenant, policy.as_ref())?;
-                    if status != 0 {
-                        return Ok(status);
-                    }
-                }
-                Ok(0)
+                items
+                    .iter()
+                    .map(|(key, value)| dummy.put(key, value, tenant, policy.as_ref()))
+                    .collect()
             })
             .map_err(store_error_to_py),
             StoreBackend::Real(dispatcher) => {
@@ -751,7 +748,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let statuses = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let requests = items
                             .iter()
@@ -770,12 +767,21 @@ impl PyMooncakeDistributedStore {
                                 request
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put(&requests).map(|_| ())
+                        Ok(client
+                            .batch_put_statuses(&requests)
+                            .into_iter()
+                            .map(|status| if status.is_ok() { 0 } else { -1 })
+                            .collect::<Vec<_>>())
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(0)
+                let successful_keys = cache_keys
+                    .into_iter()
+                    .zip(statuses.iter().copied())
+                    .filter_map(|(key, status)| (status == 0).then_some(key))
+                    .collect::<Vec<_>>();
+                dispatcher.invalidate_keys(successful_keys, cache_tenant);
+                Ok(statuses)
             }
         }
     }
@@ -2934,23 +2940,48 @@ mod tests {
                 false,
             )
             .expect("put should succeed");
-        store
-            .batch_put(
-                vec![
-                    ("beta".to_string(), b"two".to_vec()),
-                    ("gamma".to_string(), b"three".to_vec()),
-                ],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )
-            .expect("batch_put should succeed");
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("beta".to_string(), b"two".to_vec()),
+                        ("gamma".to_string(), b"three".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("batch_put should succeed"),
+            vec![0, 0]
+        );
+
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("batch-duplicate".to_string(), b"first".to_vec()),
+                        ("batch-duplicate".to_string(), b"second".to_vec()),
+                        ("batch-independent".to_string(), b"third".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("duplicate batch_put should return per-key statuses"),
+            vec![0, -1, 0]
+        );
 
         Python::with_gil(|py| {
             assert_eq!(
@@ -2969,6 +3000,13 @@ mod tests {
                 .batch_get_buffer(py, vec!["gamma".to_string()], None)
                 .expect("batch_get_buffer should delegate to batch_get");
             assert_eq!(mirrored[0].bind(py).as_bytes(), b"three");
+            assert_eq!(
+                store
+                    .get(py, "batch-duplicate", None)
+                    .expect("first duplicate payload should remain")
+                    .as_bytes(),
+                b"first"
+            );
         });
 
         assert!(store
@@ -3689,23 +3727,26 @@ mod tests {
                 )
                 .expect("dummy put should succeed");
         }
-        store
-            .batch_put(
-                vec![
-                    ("beta".to_string(), b"two".to_vec()),
-                    ("gamma".to_string(), b"three".to_vec()),
-                ],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )
-            .expect("dummy batch_put should succeed");
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("beta".to_string(), b"two".to_vec()),
+                        ("gamma".to_string(), b"three".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("dummy batch_put should succeed"),
+            vec![0, 0]
+        );
 
         Python::with_gil(|py| {
             assert_eq!(
