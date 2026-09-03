@@ -68,6 +68,7 @@ class EnvGuard {
         Save("MOONCAKE_DFS_EVICTION_LOW_WATERMARK");
         Save("MOONCAKE_DFS_DEFERRED_FREE_SECONDS");
         Save("MOONCAKE_DFS_EVICTION_CHECK_INTERVAL");
+        Save("MOONCAKE_DFS_ROOT_DIRS");
         Save("MOONCAKE_DFS_ROOT_DIR");
         Save("MOONCAKE_DFS_SHARD_COUNT");
         Save("MOONCAKE_DFS_SHARD_CAPACITY");
@@ -126,6 +127,7 @@ class AlignedBuffer {
 };
 
 void ConfigurePosixDfs(EnvGuard& env) {
+    ::unsetenv("MOONCAKE_DFS_ROOT_DIRS");
     env.Set("MOONCAKE_DFS_FS_ADAPTER", "posix");
     env.Set("MOONCAKE_DFS_SINGLE_TENANT", "1");
     env.Set("MOONCAKE_DFS_EVICTION_ENABLED", "0");
@@ -2006,6 +2008,139 @@ TEST(DfsBackendInitializationTest, DoesNotCacheRolledBackPreparedShard) {
     ASSERT_EQ(reads.size(), 1);
     ASSERT_TRUE(reads[0]);
     EXPECT_EQ(output, value);
+}
+
+TEST(ShardAllocatorTest, ExpandsAndRecoversAcrossRoots) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    TempDir root0("dfs_alloc_root0");
+    TempDir root1("dfs_alloc_root1");
+    auto config = MakeAllocatorConfig(root0.path(), 2, 8192, 4096);
+    config.root_dirs = {root0.path(), root1.path()};
+    {
+        ShardAllocator allocator;
+        ASSERT_TRUE(allocator.Init(config));
+        ASSERT_TRUE(allocator.ExpandShards(4));
+        for (int i = 0; i < 4; ++i) {
+            const auto& root = i % 2 == 0 ? root0 : root1;
+            EXPECT_TRUE(std::filesystem::exists(
+                root.file("dfs_shard_0" + std::to_string(i) + ".data")));
+        }
+        auto desc = allocator.Allocate("multi-root-key", 100);
+        ASSERT_TRUE(desc);
+        EXPECT_EQ(desc->file_path,
+                  config.RootForShard(desc->shard_idx) + "/dfs_shard_0" +
+                      std::to_string(desc->shard_idx) + ".data");
+    }
+    ShardAllocator restarted;
+    ASSERT_TRUE(restarted.Init(config));
+    EXPECT_EQ(restarted.GetShardCount(), 4);
+
+    std::swap(config.root_dirs[0], config.root_dirs[1]);
+    ShardAllocator reordered;
+    auto result = reordered.Init(config);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+}
+
+TEST(DfsStorageBackendTest, PreservesLegacyPathWithTrailingSlash) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    TempDir root("dfs_trailing_slash");
+    auto config = MakeAllocatorConfig(root.path() + "/", 1, 1024 * 1024, 4096);
+    const std::string legacy_path = root.path() + "//dfs_shard_00.data";
+
+    ShardAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+    auto descriptor = allocator.Allocate("key", 4096);
+    ASSERT_TRUE(descriptor);
+    EXPECT_EQ(descriptor->file_path, legacy_path);
+
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root.path();
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<PosixFsAdapter>());
+    ASSERT_TRUE(backend.Init());
+
+    // Simulate a descriptor received from a pre-upgrade master.
+    descriptor->file_path = legacy_path;
+    AlignedBuffer input(4096);
+    ASSERT_NE(input.data(), nullptr);
+    input.Fill('A');
+    auto results = backend.BatchWrite(
+        {{"key", *descriptor, {{input.data(), input.size()}}}});
+    ASSERT_EQ(results.size(), 1);
+    EXPECT_TRUE(results[0]);
+}
+
+TEST(DfsStorageBackendTest, OpensAndUsesShardsAcrossRoots) {
+    TempDir root0("dfs_backend_root0");
+    TempDir root1("dfs_backend_root1");
+
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = root0.path();
+
+    DistributedStorageConfig config;
+    config.fsdir = root0.path();
+    config.root_dirs = {root0.path(), root1.path()};
+    config.fs_adapter_type = "posix";
+    config.shard_count = 2;
+    config.shard_capacity = 1024 * 1024;
+    config.alignment = 4096;
+    ShardAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<PosixFsAdapter>());
+    ASSERT_TRUE(backend.Init());
+
+    const std::string shard0 = root0.file(
+        "dfs_shard_" + ShardAllocator::FormatShardIdx(0, 2) + ".data");
+    const std::string shard1 = root1.file(
+        "dfs_shard_" + ShardAllocator::FormatShardIdx(1, 2) + ".data");
+    ASSERT_TRUE(std::filesystem::exists(shard0));
+    ASSERT_TRUE(std::filesystem::exists(shard1));
+
+    AlignedBuffer input0(4096);
+    AlignedBuffer input1(4096);
+    ASSERT_NE(input0.data(), nullptr);
+    ASSERT_NE(input1.data(), nullptr);
+    input0.Fill('A');
+    input1.Fill('B');
+
+    const DistributedFSDescriptor descriptor0{shard0, 0, input0.size(),
+                                              input0.size(), 0};
+    const DistributedFSDescriptor descriptor1{shard1, 0, input1.size(),
+                                              input1.size(), 1};
+    auto misplaced = descriptor1;
+    misplaced.file_path = root0.file("dfs_shard_01.data");
+    auto rejected = backend.BatchWrite(
+        {{"wrong", misplaced, {{input1.data(), input1.size()}}}});
+    ASSERT_EQ(rejected.size(), 1);
+    ASSERT_FALSE(rejected[0]);
+    EXPECT_EQ(rejected[0].error(), ErrorCode::INVALID_PARAMS);
+
+    auto write_results = backend.BatchWrite(
+        {{"key0", descriptor0, {{input0.data(), input0.size()}}},
+         {"key1", descriptor1, {{input1.data(), input1.size()}}}});
+    ASSERT_EQ(write_results.size(), 2);
+    ASSERT_TRUE(write_results[0]);
+    ASSERT_TRUE(write_results[1]);
+
+    AlignedBuffer output0(4096);
+    AlignedBuffer output1(4096);
+    ASSERT_NE(output0.data(), nullptr);
+    ASSERT_NE(output1.data(), nullptr);
+    auto read_results = backend.BatchRead(
+        {{"key0", descriptor0, {{output0.data(), output0.size()}}},
+         {"key1", descriptor1, {{output1.data(), output1.size()}}}});
+    ASSERT_EQ(read_results.size(), 2);
+    ASSERT_TRUE(read_results[0]);
+    ASSERT_TRUE(read_results[1]);
+    EXPECT_EQ(std::memcmp(input0.data(), output0.data(), input0.size()), 0);
+    EXPECT_EQ(std::memcmp(input1.data(), output1.data(), input1.size()), 0);
 }
 
 TEST(DfsBackendInitializationTest, OpensLegacyPaddedDescriptorWithoutAliases) {

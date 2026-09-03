@@ -180,7 +180,8 @@ class ShardAllocator final : public DfsAllocatorInterface {
                                   PendingEviction& pending);
     uint64_t AlignSize(uint64_t size) const;
 
-    std::string mount_path_;
+    std::string ShardPath(int index) const;
+    std::vector<std::string> roots_;
     uint64_t shard_capacity_ = 0;
     uint64_t alignment_ = 4096;
     // Readers use an immutable topology snapshot. Expansion shares existing

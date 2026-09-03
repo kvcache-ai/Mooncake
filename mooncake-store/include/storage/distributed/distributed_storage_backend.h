@@ -155,7 +155,8 @@ class DistributedStorageBackend : public StorageBackendInterface {
     tl::expected<ShardFile*, ErrorCode> GetOrOpenShard(
         const DistributedFSDescriptor& descriptor);
     // Validates that file_path is a shard file of the expected capacity located
-    // directly under root_dir_, then opens it and returns the descriptor.
+    // directly under its configured root, then opens it and returns the
+    // descriptor.
     tl::expected<int, ErrorCode> ValidateAndOpenShardFile(
         const std::string& file_path);
     // Reopens a shard's descriptor after an I/O failure. The caller must hold
