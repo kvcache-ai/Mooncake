@@ -2441,6 +2441,12 @@ class MasterService {
     // adopts them, so they last until the next restore.
     std::vector<std::shared_ptr<BufferAllocatorBase>> restored_nof_allocators_;
 
+    // NoF endpoints quarantined by a standby restore: the metadata still holds
+    // restored replicas whose (offset, size) ranges a fresh mount allocator
+    // would consider free, so MountNoFSegment / ReMountNoFSegment refuse
+    // them. Guarded by master_state_mutex_.
+    std::unordered_set<std::string> invalid_nof_replica_endpoints_;
+
     struct RemountSegmentPlan {
         struct ReplicaTarget {
             TenantId tenant_id;
@@ -2485,6 +2491,13 @@ class MasterService {
                                          Replica::Descriptor& descriptor) const;
     std::vector<Replica::Descriptor> GetReadableReplicaDescriptors(
         const ObjectMetadata& metadata) const;
+
+    // True when a standby restore quarantined this NoF namespace, i.e. the
+    // metadata still holds restored replicas whose (offset, size) ranges the
+    // fresh mount allocator would consider free. Caller holds
+    // master_state_mutex_.
+    bool IsNoFSegmentQuarantined(const NoFSegment& segment) const;
+
     bool IsReplicaReadable(const Replica& replica) const;
     bool HasReadableReplica(const ObjectMetadata& metadata) const;
     bool IsEvictableMemoryReplica(const Replica& replica) const;
