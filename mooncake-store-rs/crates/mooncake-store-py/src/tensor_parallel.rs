@@ -366,19 +366,7 @@ impl PyMooncakeDistributedStore {
                         &global_shape,
                     );
                     let manifest_key = get_parallelism_manifest_key(key);
-                    self.put(
-                        &manifest_key,
-                        manifest.as_bytes().to_vec(),
-                        tenant,
-                        replica_count,
-                        None,
-                        None,
-                        None,
-                        None,
-                        true,
-                        false,
-                        false,
-                    )?;
+                    self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)?;
 
                     Ok(status)
                 } else {
@@ -444,19 +432,7 @@ impl PyMooncakeDistributedStore {
                     &global_shape,
                 );
                 let manifest_key = WriterShardManifest::manifest_key(key);
-                self.put(
-                    &manifest_key,
-                    manifest.as_bytes().to_vec(),
-                    tenant,
-                    replica_count,
-                    None,
-                    None,
-                    None,
-                    None,
-                    true,
-                    false,
-                    false,
-                )
+                self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)
             }
         }
     }
@@ -1288,19 +1264,7 @@ impl PyMooncakeDistributedStore {
                 global_shape,
             );
             let manifest_key = get_parallelism_manifest_key(base_key);
-            self.put(
-                &manifest_key,
-                manifest.as_bytes().to_vec(),
-                tenant,
-                replica_count,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )?;
+            self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)?;
         }
         Ok(status)
     }
@@ -1448,19 +1412,7 @@ impl PyMooncakeDistributedStore {
                         &global_shape,
                     );
                     let manifest_key = get_parallelism_manifest_key(key);
-                    self.put(
-                        &manifest_key,
-                        manifest.as_bytes().to_vec(),
-                        tenant,
-                        replica_count,
-                        None,
-                        None,
-                        None,
-                        None,
-                        true,
-                        false,
-                        false,
-                    )?;
+                    self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)?;
                 }
                 Ok(status)
             }
@@ -1530,19 +1482,7 @@ impl PyMooncakeDistributedStore {
                     &global_shape,
                 );
                 let manifest_key = WriterShardManifest::manifest_key(key);
-                self.put(
-                    &manifest_key,
-                    manifest.as_bytes().to_vec(),
-                    tenant,
-                    replica_count,
-                    None,
-                    None,
-                    None,
-                    None,
-                    true,
-                    false,
-                    false,
-                )
+                self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)
             }
         }
     }
