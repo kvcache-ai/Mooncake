@@ -126,11 +126,33 @@ impl DummySession {
         tenant: Option<&str>,
         policy: Option<&ReplicationPolicy>,
     ) -> Result<i32> {
+        self.put_internal(key, value, tenant, policy, false)
+    }
+
+    pub fn put_if_absent_or_equal(
+        &self,
+        key: &str,
+        value: &[u8],
+        tenant: Option<&str>,
+        policy: Option<&ReplicationPolicy>,
+    ) -> Result<i32> {
+        self.put_internal(key, value, tenant, policy, true)
+    }
+
+    fn put_internal(
+        &self,
+        key: &str,
+        value: &[u8],
+        tenant: Option<&str>,
+        policy: Option<&ReplicationPolicy>,
+        accept_identical_existing: bool,
+    ) -> Result<i32> {
         let request = pb::PutRequest {
             key: key.to_string(),
             tenant: tenant.unwrap_or_default().to_string(),
             value: value.to_vec(),
             replication: policy.map(replication_to_proto),
+            accept_identical_existing,
         };
         Ok(self
             .rpc(|mut client| async move { client.put(request).await })?

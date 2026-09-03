@@ -106,6 +106,7 @@ message PutRequest {
   string tenant = 2;
   bytes value = 3;
   ReplicationPolicy replication = 4;
+  bool accept_identical_existing = 5;
 }
 
 message ObjectRef {
