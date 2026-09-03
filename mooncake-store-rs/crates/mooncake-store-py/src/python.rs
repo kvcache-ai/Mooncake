@@ -1597,6 +1597,32 @@ impl PyMooncakeDistributedStore {
             .ok_or_else(|| PyRuntimeError::new_err("store is not set up"))
     }
 
+    pub(crate) fn put_bytes_if_absent_or_equal_internal(
+        &self,
+        key: &str,
+        value: &[u8],
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+    ) -> PyResult<i32> {
+        let policy = replication_policy(replica_count, None, None, None, None, true, false, false);
+        match self.backend_ref()? {
+            StoreBackend::Dummy(dummy) => run_without_gil(move || {
+                dummy.put_if_absent_or_equal(key, value, tenant, policy.as_ref())
+            })
+            .map_err(store_error_to_py),
+            StoreBackend::Real(dispatcher) => {
+                let key = key.to_string();
+                let value = value.to_vec();
+                let tenant = tenant.map(str::to_string);
+                run_without_gil(move || {
+                    dispatcher.put_if_absent_or_equal(key, value, tenant, policy)
+                })
+                .map_err(store_error_to_py)?;
+                Ok(0)
+            }
+        }
+    }
+
     pub(crate) fn get_bytes_internal(&self, key: &str, tenant: Option<&str>) -> PyResult<Vec<u8>> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
@@ -2195,6 +2221,96 @@ mod tests {
         let mut store = PyMooncakeDistributedStore::new();
         store.replace_backend(StoreBackend::Real(dispatcher));
         store
+    }
+
+    #[test]
+    fn real_parallel_manifest_put_recovers_concurrent_matching_create() {
+        let (entered_tx, _entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let metadata = Arc::new(BlockingHealthMetadata::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            release.clone(),
+            entered_tx,
+        ));
+        let dispatcher = Arc::new(
+            StoreDispatcher::spawn(
+                build_client_with_metadata("parallel-manifest-race", metadata.clone()),
+                "parallel-manifest-race",
+            )
+            .expect("dispatcher should spawn"),
+        );
+        dispatcher
+            .register_local_memory()
+            .expect("local memory should register");
+        let barrier = Arc::new(Barrier::new(3));
+        let run_writer = |dispatcher: Arc<StoreDispatcher>, barrier: Arc<Barrier>| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                dispatcher.put_if_absent_or_equal(
+                    "concurrent-parallel-manifest".to_string(),
+                    b"matching-manifest".to_vec(),
+                    None,
+                    None,
+                )
+            })
+        };
+        let writer_a = run_writer(dispatcher.clone(), barrier.clone());
+        let writer_b = run_writer(dispatcher.clone(), barrier.clone());
+        barrier.wait();
+        let mut both_entered = false;
+        for _ in 0..200 {
+            if metadata.blocked_calls() >= 2 {
+                both_entered = true;
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        release.store(true, Ordering::SeqCst);
+        let result_a = writer_a.join().expect("writer-a should join");
+        let result_b = writer_b.join().expect("writer-b should join");
+        assert!(both_entered, "both manifest CAS calls should block");
+        result_a.expect("writer-a manifest should publish");
+        result_b.expect("writer-b manifest should publish");
+        dispatcher.shutdown();
+    }
+
+    #[test]
+    fn real_parallel_manifest_put_rejects_mismatched_bytes() {
+        prepare_freethreaded_python();
+        let mut store = build_real_store("mismatched-parallel-manifest-put");
+
+        assert_eq!(
+            store
+                .put_bytes_if_absent_or_equal_internal(
+                    "mismatched-parallel-manifest",
+                    b"first-manifest",
+                    None,
+                    None,
+                )
+                .expect("first manifest should publish"),
+            0
+        );
+        let error = store
+            .put_bytes_if_absent_or_equal_internal(
+                "mismatched-parallel-manifest",
+                b"second-manifest",
+                None,
+                None,
+            )
+            .expect_err("different manifest bytes must preserve the create conflict");
+        assert!(
+            error.to_string().contains("different bytes"),
+            "unexpected manifest conflict: {error}"
+        );
+        assert_eq!(
+            store
+                .get_bytes_internal("mismatched-parallel-manifest", None)
+                .expect("original manifest should remain readable"),
+            b"first-manifest"
+        );
+        store.close();
     }
 
     #[test]

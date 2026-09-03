@@ -152,9 +152,10 @@ def test_tp_shard_exact_match(store, tenant):
 
     for rank in range(tp_size):
         par = TensorParallelism([TP(rank, tp_size)])
-        store.put_tensor_with_parallelism(
+        status = store.put_tensor_with_parallelism(
             "test_tp_exact.weight", full_weight, parallelism=par, tenant=tenant
         )
+        assert status == 0, f"TP rank {rank} put failed: status={status}"
 
     for rank in range(tp_size):
         par = TensorParallelism([TP(rank, tp_size)])
@@ -711,12 +712,13 @@ def test_writer_partition_roundtrip(store, tenant):
     split_dim = 0
 
     for rank in range(num_writers):
-        store.put_tensor_with_parallelism(
+        status = store.put_tensor_with_parallelism(
             "test_wp_rt.weight",
             full_weight,
             writer_partition=(rank, num_writers, split_dim),
             tenant=tenant,
         )
+        assert status == 0, f"writer rank {rank} put failed: status={status}"
 
     result = store.get_tensor_with_parallelism(
         "test_wp_rt.weight",
