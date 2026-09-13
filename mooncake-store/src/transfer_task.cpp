@@ -23,7 +23,9 @@
 #ifdef USE_TENT
 #include "tent/transfer_engine.h"
 #endif
+#include "memory_alloc.h"
 #include "nof/nvmeof_initiator.h"
+#include "nof_io_layout.h"
 
 namespace mooncake {
 
@@ -2131,41 +2133,65 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     }
 
     uint32_t block_size = nof_initiator_->GetBlockSize(seg_handle);
+    if (block_size == kInvalidBlockSize || block_size == 0) {
+        LOG(ERROR) << "Invalid NoF block size " << block_size
+                   << " for endpoint=" << handle.transport_endpoint_;
+        return std::nullopt;
+    }
     // Without SGL, ptr must be block-aligned; with SGL (supports_sgl) the
     // requirement relaxes to dma_alignment. Each run is its own DMA, so the
-    // requirement applies to every run, not just to the first one.
+    // requirement applies to every run, not just to the first one. A run whose
+    // ptr does not meet it is staged through a bounce buffer instead.
     const auto caps = nof_initiator_->GetCapabilities();
     const uint64_t ptr_alignment =
         caps.supports_sgl ? caps.dma_alignment : block_size;
-    if (block_size == kInvalidBlockSize) {
-        LOG(ERROR) << "NoF segment reports an invalid block size, endpoint="
-                   << handle.transport_endpoint_;
-        return std::nullopt;
-    }
     if (handle.buffer_address_ % block_size != 0) {
         LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
                    << " is not aligned to block size " << block_size;
         return std::nullopt;
     }
 
-    // Validate every run before submitting any of them: rejecting halfway
+    // Upstream callers pass logical object sizes and buffer addresses that
+    // need not be block multiples, so pad the I/O up to a block boundary
+    // instead of rejecting the request. Runs land back to back from
+    // buffer_address_, so only the last run may end mid-block: an earlier
+    // partial run would start the next run mid-block on disk, and its padded
+    // tail would overwrite the next run's bytes.
+    //
+    // Lay out every run before submitting any of them: rejecting halfway
     // through would leave the earlier DMAs running against a state that
     // nothing is waiting for.
+    std::vector<std::pair<char*, NoFIoLayout>> run_layouts;
+    run_layouts.reserve(runs.size());
+    uint64_t byte_offset = handle.buffer_address_;
     uint64_t total_size = 0;
     for (size_t i = 0; i < runs.size(); ++i) {
         const auto& run = runs[i];
-        if (run.ptr == nullptr || run.size % block_size != 0 ||
-            reinterpret_cast<std::uintptr_t>(run.ptr) % ptr_alignment != 0) {
+        if (run.ptr == nullptr ||
+            (i + 1 < runs.size() && run.size % block_size != 0)) {
             LOG(ERROR) << "NoF run " << i << "/" << runs.size()
                        << " ptr=" << run.ptr << ", size=" << run.size
-                       << " is not aligned to block size " << block_size
-                       << " (ptr_alignment=" << ptr_alignment << ")";
+                       << " is not a whole number of blocks of size "
+                       << block_size << " and is not the last run";
             return std::nullopt;
         }
-        if (run.size > std::numeric_limits<uint64_t>::max() - total_size) {
+        if (run.size > std::numeric_limits<uint64_t>::max() - byte_offset) {
             LOG(ERROR) << "NoF run sizes overflow, slices=" << slices.size();
             return std::nullopt;
         }
+        NoFIoLayout layout;
+        if (!BuildNoFIoLayout(block_size, byte_offset,
+                              reinterpret_cast<std::uintptr_t>(run.ptr),
+                              run.size, layout, ptr_alignment)) {
+            LOG(ERROR) << "NoF run " << i << "/" << runs.size()
+                       << " offset=" << byte_offset << ", ptr=" << run.ptr
+                       << ", size=" << run.size
+                       << " cannot be mapped onto block size " << block_size;
+            return std::nullopt;
+        }
+        run_layouts.emplace_back(static_cast<char*>(run.ptr),
+                                 std::move(layout));
+        byte_offset += run.size;
         total_size += run.size;
     }
     if (total_size == 0 || handle.size_ < total_size) {
@@ -2178,25 +2204,103 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
 
     const NofIOOp op =
         (op_code == TransferRequest::READ) ? NofIOOp::kRead : NofIOOp::kWrite;
-    auto state = std::make_shared<NofOperationState>();
-    state->set_pending_tasks(static_cast<int>(runs.size()));
-
-    // Runs land back to back from buffer_address_, so run i goes to
-    // buffer_address_ + sum(sizes[0..i-1]) -- the same remote layout a single
-    // concatenated DMA would have produced. Every run size is a multiple of
-    // block_size, so each derived remote offset stays block-aligned.
-    uint64_t byte_offset = handle.buffer_address_;
-    for (const auto& run : runs) {
-        NofTask task(seg_handle, run.ptr, byte_offset, run.size, op, state);
-        task.metric = nof_metric_;
-        nof_pool_->submitTask(std::move(task));
-        byte_offset += run.size;
+    // One NofTask per segment, across all runs. Run i lands at
+    // buffer_address_ + sum(sizes[0..i-1]), the same remote layout a single
+    // concatenated DMA would have produced, and BuildNoFIoLayout() already
+    // turned that into block addresses.
+    struct NofPart {
+        void* buffer;
+        uint64_t lba;
+        uint32_t lba_count;
+    };
+    std::vector<NofPart> parts;
+    bool all_direct = true;
+    for (const auto& [run_ptr, layout] : run_layouts) {
+        all_direct = all_direct && layout.is_direct();
+        for (const auto& segment : layout.segments) {
+            parts.push_back({run_ptr + segment.buffer_offset, segment.lba,
+                             segment.lba_count});
+        }
     }
 
+    auto submit_parts = [&](const std::shared_ptr<NofOperationState>& state) {
+        for (const auto& part : parts) {
+            NofTask task(seg_handle, part.buffer, part.lba * block_size,
+                         static_cast<uint64_t>(part.lba_count) * block_size, op,
+                         state);
+            task.metric = nof_metric_;
+            nof_pool_->submitTask(std::move(task));
+        }
+    };
+
+    if (all_direct) {
+        auto state = std::make_shared<NofOperationState>();
+        state->set_pending_tasks(static_cast<int>(parts.size()));
+        submit_parts(state);
+        VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_
+                << " slices=" << slices.size() << " runs=" << runs.size()
+                << " bytes=" << total_size;
+        return TransferFuture(state);
+    }
+
+    // Every bounce buffer is allocated before the first task is queued: once
+    // a task reaches the worker pool its completion is guaranteed, so bailing
+    // out halfway would leave the shared state waiting forever.
+    std::vector<NofStagingBuffer> staging;
+    std::vector<NofStagedOperationState::CopyBack> copy_backs;
+    uint64_t staged_bytes = 0;
+    size_t part_index = 0;
+    for (const auto& [run_ptr, layout] : run_layouts) {
+        for (const auto& segment : layout.segments) {
+            auto& part = parts[part_index++];
+            if (segment.kind == NoFIoSegmentKind::kDirect) {
+                continue;
+            }
+
+            const size_t staging_size =
+                static_cast<size_t>(segment.lba_count) * block_size;
+            // DMA allocator memory, zeroed and page aligned (which covers
+            // every namespace block size the initiator reports).
+            void* staged = hugepage_memory_alloc(staging_size);
+            if (!staged) {
+                LOG(ERROR) << "Failed to allocate " << staging_size
+                           << " bytes of NoF staging memory for endpoint="
+                           << handle.transport_endpoint_;
+                return std::nullopt;
+            }
+            staging.emplace_back(staged);
+            staged_bytes += staging_size;
+
+            if (op_code == TransferRequest::WRITE) {
+                // The staging memory comes back zeroed, so the padding bytes
+                // are already zero and the caller's buffer is never read past
+                // its logical end.
+                std::memcpy(staged, part.buffer, segment.payload_size);
+            } else {
+                copy_backs.push_back(
+                    {part.buffer, staged,
+                     static_cast<size_t>(segment.payload_size)});
+            }
+            part.buffer = staged;
+        }
+    }
+
+    auto state = std::make_shared<NofStagedOperationState>(
+        static_cast<int>(parts.size()), std::move(staging),
+        std::move(copy_backs));
+    submit_parts(state);
+
     VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_
-            << " slices=" << slices.size() << " runs=" << runs.size()
-            << " bytes=" << total_size;
+            << " slices=" << slices.size() << " runs=" << runs.size() << " in "
+            << parts.size() << " parts, " << staged_bytes << " staged bytes";
     return TransferFuture(state);
+}
+
+void NofStagingBuffer::Release() {
+    if (ptr) {
+        hugepage_memory_free(ptr);
+        ptr = nullptr;
+    }
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitFileReadOperation(
