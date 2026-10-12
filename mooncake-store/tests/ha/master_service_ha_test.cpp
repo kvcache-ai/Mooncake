@@ -1482,8 +1482,9 @@ TEST_F(MasterServiceHATest, NoFBatchEvictSkipsQuarantinedReplicas) {
     // unreferenced, so without the quarantine check eviction would take it
     // and the descriptor a later import needs would be gone.
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    service.RunNoFBatchEvictForTesting(/*evict_ratio_target=*/1.0,
-                                       /*evict_ratio_lowerbound=*/1.0);
+    MasterServiceTestPeer(service).RunNoFBatchEvictForTesting(
+        /*evict_ratio_target=*/1.0,
+        /*evict_ratio_lowerbound=*/1.0);
 
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant, key), 1);
     auto replicas = ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
