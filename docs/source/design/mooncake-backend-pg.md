@@ -224,6 +224,35 @@ registers their send, receive, and synchronization buffers.
 The worker records transfer failures in `failed_ranks_hint` and reports to the
 Agent; membership is not changed on the collective worker side.
 
+On CUDA, a GPU communicator also exports its two receive buffers in its group
+endpoint through Transfer Engine's device P2P API, and peers that report the
+same kernel boot ID and whose GPUs reach it over NVLink import them. For every
+chunk, a copy kernel on the collective's enqueue stream stores the local piece
+and the pieces for mapped peers directly into their receive buffers. A copy that
+stores into peers runs after the enqueue kernel, once the host worker has
+checked that those peers have read the buffer half's last run, the same check
+that precedes its own writes; a copy of the local piece alone runs before the
+chunk is handed to the host worker. The host worker writes only the remaining
+pieces, for peers on other hosts or peers that are not mapped, through Transfer
+Engine, and it still exchanges the peers' synchronization flags through Transfer
+Engine, so a collective completes as before. A local piece stored by a copy
+needs no loopback flag. Mappings are opened by the thread that issues
+collectives, never by the host worker, and stay open until the communicator
+shuts down. When a peer's endpoint changes to other buffers, its pieces of
+chunks resolved from the older mapping are sent through Transfer Engine instead.
+Set `MOONCAKE_PG_DISABLE_NVLINK_COPY=1` to send every chunk through Transfer
+Engine.
+
+Nothing orders a peer's `cudaFree` of its buffers against this rank's use and
+`cudaIpcCloseMemHandle` of the mapping, and a departed peer's mapping is not
+retired until a later endpoint replaces it, so this rank's stores can go through
+a mapping whose exporter has freed the buffers or exited. CUDA leaves that order
+undefined. On driver 580.126.20 the calls returned success, the mapping kept the
+old pages, and new allocations in the exporter stayed clean. Other drivers were
+not tried. A retired mapping keeps the exporter's buffer allocated on its GPU
+until this rank's communicator shuts down. In that test every replaced peer left
+its two receive buffers, 32 MiB, allocated.
+
 ### P2P
 
 P2P send and receive use a receiver-driven, credit-based protocol. A receive
@@ -501,6 +530,7 @@ The PG tests are the executable contracts for current behavior:
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `test_pg_init_functional.py`       | Initialization, single rank, subgroup creation, destruction, and reinitialization                                                    |
 | `test_pg_collectives.py`           | Collective coverage                                                                                                                  |
+| `test_pg_peer_copy.py`             | Same-host peer copies, Transfer Engine fallback, inactive rank slots, graph replay, peer replacement, failed imports, subgroups      |
 | `test_pg_p2p.py`                   | Direct and batched P2P, ordering, multiple senders, and failure detection                                                            |
 | `test_pg_elastic.py`               | Automatic and manual failure handling, scale-up, process replacement, graceful leave, subgroup extension, holes, and in-place rejoin |
 | `test_pg_inference_topologies.py`  | TP, PP, DP, EP, and prefill/decode group layouts                                                                                     |
