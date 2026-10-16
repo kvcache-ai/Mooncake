@@ -179,6 +179,35 @@ Fixes:
 - Call `event.current_stream_wait()` or the returned `hook()` before consuming
   operation outputs.
 
+## GPU collectives between local GPUs do not use peer copies
+
+The legacy GPU collective worker stores chunks for peers on the same host
+directly through CUDA IPC mappings of their receive buffers (see Collectives in
+the [Mooncake PG design](../design/mooncake-backend-pg.md)). Each rank logs one
+`INFO` line per mapped peer, which `MC_LOG_LEVEL=WARNING` or `ERROR` hides:
+
+```text
+[PG] Collective chunks for same-host in-group rank <n> use peer copies
+```
+
+Only peers whose GPUs this GPU reaches over NVLink are mapped: CUDA must report
+peer access and native atomics between the two GPUs, and the peer's GPU must be
+visible to the rank's process (`CUDA_VISIBLE_DEVICES`). Chunks for other
+same-host peers go through Transfer Engine without a warning.
+
+When a mapping cannot be used, that peer's chunks go through Transfer Engine,
+and the rank logs a `[PG] Cannot ...` warning. Transfer Engine logs the CUDA
+error of a failed IPC export or import in a `[P2P] ...` line. Common causes:
+
+- the kernel boot ID (`/proc/sys/kernel/random/boot_id`) is unreadable, or the
+  ranks run in containers that do not share CUDA IPC;
+- the receive buffers could not be exported for peer access.
+
+To compare against the Transfer Engine path, set
+`MOONCAKE_PG_DISABLE_NVLINK_COPY=1` on every rank before creating the process
+group. It does not affect the P2P route of the new GPU collective backend,
+which `MOONCAKE_PG_DISABLE_P2P_ROUTE` controls.
+
 ## P2P send/recv errors
 
 Mooncake PG's PyTorch P2P path currently supports single-tensor send/recv
