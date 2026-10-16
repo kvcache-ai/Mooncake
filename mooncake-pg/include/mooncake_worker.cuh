@@ -107,6 +107,7 @@ struct HalfSendSync {
 // A CPU communicator allocates the region as an int32_t array.
 static_assert(alignof(HalfSendSync) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 
+class CollectivePeerMappings;
 class MooncakeCommunicator;
 
 // Data routing of one collective chunk: which peers receive this rank's
@@ -273,6 +274,13 @@ struct TransferGroupMeta {
     const size_t* collectiveTimeoutUs = nullptr;
     MooncakeCommunicator* communicator = nullptr;
     bool autoSyncOnFailure = true;
+
+    // Peer copies of collective chunks. Both are null when every chunk goes
+    // through Transfer Engine. peerReplacedAt (mapped host memory, indexed by
+    // in-group rank) tells the worker whether a peer's mapping was retired
+    // after a task's copies were resolved.
+    CollectivePeerMappings* peerMappings = nullptr;
+    uint64_t* peerReplacedAt = nullptr;
 };
 
 void launchReduceKernel(void* dst, DataType datatype, size_t pos,

@@ -1,0 +1,142 @@
+#ifndef MOONCAKE_PG_COLLECTIVE_PEER_MAPPINGS_H
+#define MOONCAKE_PG_COLLECTIVE_PEER_MAPPINGS_H
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <vector>
+
+#include "common_types.h"
+#include "control_plane/control_types.h"
+
+namespace mooncake {
+
+namespace device {
+class P2pMapping;
+}  // namespace device
+
+// Device pointers through which the issuing GPU stores collective chunks
+// directly into receive buffers, resolved once per collective.
+struct CollectivePeerTable {
+    // Number of retired mappings when this table was resolved.
+    uint64_t version = 0;
+    // Device-visible replacedAt array of CollectivePeerMappings; null when
+    // peer copies are disabled.
+    const uint64_t* replacedAt = nullptr;
+    // recvBuffers[j][b] is in-group rank j's receive buffer b as seen by this
+    // GPU, or null when chunks for rank j go through Transfer Engine. The
+    // local rank's entry holds its own receive buffers.
+    void* recvBuffers[kMaxNumRanks][2] = {};
+};
+
+// Mappings of the collective receive buffers of same-host peers whose GPUs are
+// connected to this one by NVLink, exported and imported through Transfer
+// Engine's device P2P API.
+//
+// A communicator exports both receive buffers in its endpoint. Applying a
+// GroupView records the peers' exports and retires the mapping of a peer whose
+// endpoint no longer carries the mapped buffers, without any CUDA call: a view
+// can be applied while the host worker waits on it (syncAfterFailure). Opening
+// a mapping is left to the thread that issues collectives, so the host worker
+// never calls CUDA for a peer copy.
+//
+// Retiring rank j's mapping sets replacedAt[j] to a new version. A copy to
+// rank j resolved from an older table that starts afterwards skips rank j, and
+// the host worker resends that piece through Transfer Engine. A copy that
+// passed the check before may still store through the old mapping; the worker
+// checks the version again after the copy and resends that piece too. Mappings
+// stay open until release(), because nothing tracks when such copies finish. A
+// peer that only stops and resumes exporting the same buffers keeps its
+// mapping and version. So does a peer that freed those buffers and left
+// without a new view: this rank's stores still go through the mapping, until a
+// later endpoint retires it.
+class CollectivePeerMappings {
+   public:
+    CollectivePeerMappings();
+    // Mappings that release() did not close are deliberately leaked: GPU work
+    // may still use them.
+    ~CollectivePeerMappings();
+
+    CollectivePeerMappings(const CollectivePeerMappings&) = delete;
+    CollectivePeerMappings& operator=(const CollectivePeerMappings&) = delete;
+
+    // Exports both receive buffers of a GPU communicator, each buffer_size
+    // bytes. When they cannot be exported, logs why and leaves peer copies
+    // disabled, so every chunk keeps going through Transfer Engine writes.
+    void initialize(int device_index, InGroupRank self_rank, void* recv_buffer0,
+                    void* recv_buffer1, size_t buffer_size);
+
+    bool enabled() const { return enabled_.load(std::memory_order_acquire); }
+
+    std::optional<CollectivePeerEndpoint> localEndpoint() const {
+        if (!enabled()) return std::nullopt;
+        return local_endpoint_;
+    }
+
+    uint64_t* replacedAtHostPointer() const { return replaced_at_host_; }
+
+    // Records the exports of the same-host peers in a GroupView. Call before
+    // the view's membership is published. Makes no CUDA call.
+    void updatePeers(const GroupView& view);
+
+    // Called by the thread issuing a collective. Opens mappings for recorded
+    // exports unless a stream capture is active, then fills `table`.
+    void resolve(bool capturing, CollectivePeerTable& table);
+
+    // Opens mappings for recorded exports outside of a collective.
+    void refresh();
+
+    // Closes every mapping. Call only after all GPU work that may store
+    // through them has completed.
+    void release() noexcept;
+
+   private:
+    using Handles = std::vector<std::vector<int32_t>>;
+    using Mapping = std::unique_ptr<device::P2pMapping>;
+
+    struct PeerSlot {
+        // Latest export recorded from a GroupView; empty when there is none.
+        Handles exported;
+        // Export that the open mapping belongs to; empty when none is open.
+        Handles mapped;
+        Mapping mappings[2];
+        // Last export that could not be mapped; it is not retried.
+        Handles failed;
+        // Chunks may be stored through the mapping: mapped == exported.
+        bool usable = false;
+    };
+
+    void openRecordedPeers();
+    bool openPeer(InGroupRank peer, const Handles& handles,
+                  Mapping (&mappings)[2]);
+    void retireLocked(InGroupRank peer);
+
+    std::atomic<bool> enabled_{false};
+    int device_index_ = -1;
+    InGroupRank self_rank_ = kInvalidInGroupRank;
+    void* local_recv_buffers_[2] = {};
+    CollectivePeerEndpoint local_endpoint_;
+    // Visible GPUs this GPU reaches over NVLink; only their exports are mapped.
+    std::vector<DeviceUUID> nvlink_peers_;
+    // replacedAt[j]: version at which rank j's last mapping was retired.
+    uint64_t* replaced_at_host_ = nullptr;
+    const uint64_t* replaced_at_device_ = nullptr;
+
+    // Serializes the threads that open or close mappings.
+    std::mutex open_mutex_;
+    std::atomic<bool> open_pending_{false};
+
+    // Guards the members below. Never held across a CUDA call, because the
+    // AgentHost executor takes it while the host worker may be waiting.
+    std::mutex state_mutex_;
+    std::array<PeerSlot, kMaxNumRanks> slots_;
+    std::vector<Mapping> retired_;
+    uint64_t version_ = 0;
+};
+
+}  // namespace mooncake
+
+#endif  // MOONCAKE_PG_COLLECTIVE_PEER_MAPPINGS_H
