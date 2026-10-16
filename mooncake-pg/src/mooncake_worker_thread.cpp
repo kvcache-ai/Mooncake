@@ -202,18 +202,28 @@ void MooncakeWorker::startWorker() {
 
                 auto group = (TransferGroupMeta*)task.transferGroupMeta;
                 const auto op_type = static_cast<OpType>(task.opType);
-                bool skipTransfer = (op_type == OpType::Broadcast &&
-                                     group->rank != task.broadcastRoot) ||
-                                    (op_type == OpType::Scatter &&
-                                     group->rank != task.broadcastRoot) ||
-                                    op_type == OpType::Barrier;
+                const bool skipTransfer = collectiveSkipsData(
+                    op_type, group->rank, task.broadcastRoot);
                 auto storesInto = [&](int j) {
-                    if (!group->activeRanks[j] || hasFailed(i, j)) {
-                        return false;
-                    }
-                    return (op_type != OpType::Gather &&
-                            op_type != OpType::Reduce) ||
-                           j == task.broadcastRoot;
+                    return group->activeRanks[j] && !hasFailed(i, j) &&
+                           collectiveSendsTo(op_type, j, task.broadcastRoot);
+                };
+                auto dataWrite = [&](int j) {
+                    const uint64_t source =
+                        group->segmentInfos[group->rank]
+                            .send_buffer[task.bufferOffset] +
+                        collectiveSourceOffset(op_type, j, task.dataSize);
+                    const uint64_t target_offset =
+                        group->segmentInfos[j].recv_buffer[task.bufferOffset] +
+                        collectiveTargetOffset(op_type, group->rank,
+                                               task.dataSize);
+                    return TransferRequest{
+                        .opcode = TransferRequest::WRITE,
+                        .source = (void*)source,
+                        .target_id = group->segmentIDs[j],
+                        .target_offset = target_offset,
+                        .length = task.dataSize,
+                    };
                 };
 
                 if (task_status[i].load(std::memory_order_acquire) == IDLE) {
@@ -455,53 +465,8 @@ void MooncakeWorker::startWorker() {
                         if (!storesInto(j)) {
                             continue;
                         }
-
-                        uint64_t source = group->segmentInfos[group->rank]
-                                              .send_buffer[task.bufferOffset];
-
-                        switch (op_type) {
-                            case OpType::Broadcast:
-                            case OpType::AllReduce:
-                            case OpType::AllGather:
-                            case OpType::Reduce:
-                            case OpType::Gather:
-                                break;
-                            case OpType::AllToAll:
-                            case OpType::ReduceScatter:
-                            case OpType::Scatter:
-                                source += j * task.dataSize;
-                                break;
-                            default:
-                                break;
-                        }
-                        uint64_t target_offset =
-                            group->segmentInfos[j]
-                                .recv_buffer[task.bufferOffset];
-
-                        switch (op_type) {
-                            case OpType::Broadcast:
-                            case OpType::Scatter:
-                                break;
-                            case OpType::AllReduce:
-                            case OpType::AllGather:
-                            case OpType::AllToAll:
-                            case OpType::ReduceScatter:
-                            case OpType::Reduce:
-                            case OpType::Gather:
-                                target_offset += group->rank * task.dataSize;
-                                break;
-
-                            default:
-                                break;
-                        }
                         rankToTaskId[i][j] = entries.size();
-                        entries.push_back(TransferRequest{
-                            .opcode = TransferRequest::WRITE,
-                            .source = (void*)source,
-                            .target_id = group->segmentIDs[j],
-                            .target_offset = target_offset,
-                            .length = task.dataSize,
-                        });
+                        entries.push_back(dataWrite(j));
 
                         // Attempted to transfer to this peer
                         markAttempted(i, j);

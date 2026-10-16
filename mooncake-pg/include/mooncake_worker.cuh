@@ -109,6 +109,51 @@ static_assert(alignof(HalfSendSync) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 
 class MooncakeCommunicator;
 
+// Data routing of one collective chunk: which peers receive this rank's
+// piece, and where the piece lives in the send and receive buffers.
+
+// True when this rank contributes no chunk data and only exchanges
+// synchronization flags.
+inline bool collectiveSkipsData(OpType op, InGroupRank rank, int64_t root) {
+    return ((op == OpType::Broadcast || op == OpType::Scatter) &&
+            rank != root) ||
+           op == OpType::Barrier;
+}
+
+// True when a rank that contributes chunk data sends it to `peer`.
+inline bool collectiveSendsTo(OpType op, InGroupRank peer, int64_t root) {
+    return (op != OpType::Gather && op != OpType::Reduce) || peer == root;
+}
+
+// Offset of the piece for `peer` within this rank's staged send chunk.
+inline uint64_t collectiveSourceOffset(OpType op, InGroupRank peer,
+                                       size_t chunk_bytes) {
+    switch (op) {
+        case OpType::AllToAll:
+        case OpType::ReduceScatter:
+        case OpType::Scatter:
+            return static_cast<uint64_t>(peer) * chunk_bytes;
+        default:
+            return 0;
+    }
+}
+
+// Offset of this rank's piece within a peer's receive chunk.
+inline uint64_t collectiveTargetOffset(OpType op, InGroupRank rank,
+                                       size_t chunk_bytes) {
+    switch (op) {
+        case OpType::AllReduce:
+        case OpType::AllGather:
+        case OpType::AllToAll:
+        case OpType::ReduceScatter:
+        case OpType::Reduce:
+        case OpType::Gather:
+            return static_cast<uint64_t>(rank) * chunk_bytes;
+        default:
+            return 0;
+    }
+}
+
 class WorkCompletion {
    public:
     explicit WorkCompletion(std::shared_future<void> completion)
