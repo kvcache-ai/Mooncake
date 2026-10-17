@@ -379,6 +379,15 @@ void preloadReduceKernels() {
     // Its first launch follows a spinning enqueue kernel. A lazy load there
     // can wait for that kernel, and so for every peer to issue the collective.
     preload("readDoneKernel", reinterpret_cast<const void*>(readDoneKernel));
+    // The same goes for the peer-copy kernels, and for the enqueue kernel of a
+    // collective issued on an independent stream while another one spins.
+    preload("enqueueTaskKernel",
+            reinterpret_cast<const void*>(enqueueTaskKernel));
+#if defined(USE_CUDA)
+    preload("peerCopyKernel", reinterpret_cast<const void*>(peerCopyKernel));
+    preload("peerCopyStoredKernel",
+            reinterpret_cast<const void*>(peerCopyStoredKernel));
+#endif
 #endif
 }
 
