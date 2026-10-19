@@ -47,11 +47,15 @@ struct GpuCollectiveSelection {
 //     Let the coordinator automatically choose algorithms based on
 //     capabilities.
 //   "tree" or "allreduce:tree":
-//     Use Tree for AllReduce across all sizes. AllGather keeps its automatic
-//     policy.
+//     Use Tree for AllReduce across all sizes. Other operations keep their
+//     automatic policy.
+//   "alltoall:pairwise;gather:star;scatter:star":
+//     Use Pairwise for AllToAll and Star for Gather/Scatter.
+//   "broadcast:star;reduce:star":
+//     Use Star instead of Ring for the two rooted operations.
 //   "allreduce:oneshot@512KiB":
-//     Use OneShot for AllReduce inputs <= 512 KiB. Larger inputs and AllGather
-//     keep their automatic policy.
+//     Use OneShot for AllReduce inputs <= 512 KiB. Larger inputs and other
+//     operations keep their automatic policy.
 //   "allreduce:ring;allgather:ring":
 //     Use Ring for both AllReduce and AllGather across all sizes.
 //   "allreduce:twoshot@4MiB,ring;allgather:oneshot@512KiB":
@@ -60,8 +64,8 @@ struct GpuCollectiveSelection {
 //     policy for larger inputs.
 //   "allreduce:ring@1048576":
 //     Force Ring for AllReduce inputs <= 1 MiB, including sizes that would
-//     otherwise use OneShot. Larger inputs and AllGather keep their automatic
-//     policy.
+//     otherwise use OneShot. Larger inputs and other operations keep their
+//     automatic policy.
 [[nodiscard]] PGResult<
     std::optional<std::vector<DeviceCollectiveAlgorithmChoice>>>
 parseCollectiveAlgorithmChoices(std::string_view value);

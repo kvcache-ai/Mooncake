@@ -61,7 +61,7 @@ class DeviceTransferService {
     [[nodiscard]] int deviceIndex() const noexcept;
     [[nodiscard]] DeviceTransferEndpoint localEndpoint() const;
     // Device address of the stable kernel-facing service handle.
-    const DeviceTransferHandle* deviceHandle();
+    DeviceTransferHandle* deviceHandle();
 
     // Query the published route and its capabilities without GPU interaction.
     PGResult<DeviceTransferRouteInfo> routeInfo(GlobalRank rank) const;
