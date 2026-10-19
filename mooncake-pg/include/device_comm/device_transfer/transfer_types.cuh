@@ -146,6 +146,13 @@ struct DeviceRouteContext {
 // only device-wide resources; a caller supplies its own peer selection,
 // buffers, signals, and algorithm state.
 struct DeviceTransferHandle {
+    struct RouteUpdate {
+        DeviceRouteContext context;
+        DeviceLocalRegion local_staging_region;
+        DeviceTransferRoute routes[kMaxNumRanks] = {};
+    };
+    using RouteUpdateSlot = H2DRequestSlot<RouteUpdate>;
+
     // Host pins a pause request. The device replies at a safe point, then
     // requests resumption and waits for the host's reply.
     struct alignas(64) PauseMailbox {
@@ -158,12 +165,13 @@ struct DeviceTransferHandle {
 
     DeviceLocalRegion peer_accessible_region;
     DeviceLocalRegion local_staging_region;
-    DeviceRouteContext route_context;             // Per device.
-    const DeviceTransferRoute* routes = nullptr;  // One entry per peer.
+    DeviceRouteContext route_context;       // Per device.
+    DeviceTransferRoute* routes = nullptr;  // One entry per peer.
     uint64_t drain_timeout_ticks = 0;
 
     uint32_t max_world_size = 0;
     PauseMailbox* pause_mailbox = nullptr;
+    RouteUpdateSlot* route_update_slot = nullptr;
 
     // Return a directly addressable pointer into a peer's registered region.
     // A null result means the selected route is not directly addressable. This
@@ -186,6 +194,10 @@ struct DeviceTransferHandle {
     // Acknowledge a pause request and wait for the host to resume execution.
     // Called by one thread.
     __device__ __forceinline__ void pauseIfRequested() const;
+
+    // Install the latest route image published by the host into device memory.
+    // Called by one thread before any thread uses DTS routes.
+    __device__ __forceinline__ void applyPendingRouteUpdate();
 };
 
 // A single-publisher update to one 64-bit notification counter in the peer's

@@ -1,12 +1,14 @@
 #include "device_comm/device_collective/algorithms/two_shot/two_shot_algorithm.cuh"
 
 #include <cstdint>
+#include <type_traits>
 
 #include <cooperative_groups.h>
 
 #include "device_comm/device_collective/device_collective_kernel.cuh"
 #include "device_comm/device_collective/device_collective_types.cuh"
 #include "device_comm/device_collective/protocols/simple/simple_peer_group.cuh"
+#include "device_comm/device_primitives/value_primitives.cuh"
 #include "device_comm/device_utils/device_utils.cuh"
 #include "pg_assert.h"
 
@@ -111,6 +113,30 @@ struct AllReduceLayout {
     }
 };
 
+template <typename T, ReduceOp Op, typename Value, typename LoadPeer>
+[[nodiscard]] __device__ __forceinline__ Value reduceTwoShotValue(
+    Value value, uint32_t self, uint32_t participants, LoadPeer load_peer) {
+    if constexpr (Op == ReduceOp::Avg && !std::is_integral_v<T>) {
+        const T factor = reciprocal<T>(participants);
+        value = Mul<T>{factor}(value);
+        for (uint32_t peer = 0; peer < participants; ++peer) {
+            if (peer == self) continue;
+            value = MulAdd<T>{factor}(load_peer(peer), value);
+        }
+        return value;
+    } else {
+        constexpr auto reduction_op = Op == ReduceOp::Avg ? ReduceOp::Sum : Op;
+        for (uint32_t peer = 0; peer < participants; ++peer) {
+            if (peer == self) continue;
+            value = Reduce<T, reduction_op>{}(value, load_peer(peer));
+        }
+        if constexpr (Op == ReduceOp::Avg) {
+            value = Div<T>{participants}(value);
+        }
+        return value;
+    }
+}
+
 // Keep each pack's partial sum in registers across all input peers, then
 // write that same value to local output and every outgoing AllGather slot.
 template <typename T, ReduceOp Op>
@@ -122,13 +148,12 @@ __device__ __forceinline__ void reduceAndBroadcast(
         packCountIfAligned(owned.count, owned.source, owned.destination);
     for (uint64_t index = block.thread_rank(); index < packs;
          index += block.size()) {
-        auto value = ValuePack<T>::fromValues(owned.source)[index];
-        for (uint32_t peer = 0; peer < participants; ++peer) {
-            if (peer == self) continue;
-            value = DeviceValuePackReductionTraits<T, Op>::apply(
-                value,
-                ValuePack<T>::fromValues(group.recvBuffer<T>(peer))[index]);
-        }
+        const auto value = reduceTwoShotValue<T, Op>(
+            ValuePack<T>::fromValues(owned.source)[index], self, participants,
+            [&](uint32_t peer) {
+                return ValuePack<T>::fromValues(
+                    group.recvBuffer<T>(peer))[index];
+            });
         ValuePack<T>::fromValues(owned.destination)[index] = value;
         for (uint32_t peer = 0; peer < participants; ++peer) {
             if (peer != self)
@@ -139,12 +164,9 @@ __device__ __forceinline__ void reduceAndBroadcast(
     for (uint64_t index =
              packs * ValuePack<T>::kValueCount + block.thread_rank();
          index < owned.count; index += block.size()) {
-        T value = owned.source[index];
-        for (uint32_t peer = 0; peer < participants; ++peer) {
-            if (peer != self)
-                value = DeviceReductionTraits<T, Op>::apply(
-                    value, group.recvBuffer<T>(peer)[index]);
-        }
+        const T value = reduceTwoShotValue<T, Op>(
+            owned.source[index], self, participants,
+            [&](uint32_t peer) { return group.recvBuffer<T>(peer)[index]; });
         owned.destination[index] = value;
         for (uint32_t peer = 0; peer < participants; ++peer) {
             if (peer != self) group.sendBuffer<T>(peer)[index] = value;
@@ -269,59 +291,12 @@ PGResult<void> launchKernel(const AllReduceRequest& request,
     return {};
 }
 
-template <typename T>
-PGResult<void> launchForType(const AllReduceRequest& request,
-                             TwoShotDeviceState* state, cudaStream_t stream) {
-    switch (request.op) {
-        case ReduceOp::Sum:
-            return launchKernel<T, ReduceOp::Sum>(request, state, stream);
-        case ReduceOp::Product:
-            return launchKernel<T, ReduceOp::Product>(request, state, stream);
-        case ReduceOp::Min:
-            return launchKernel<T, ReduceOp::Min>(request, state, stream);
-        case ReduceOp::Max:
-            return launchKernel<T, ReduceOp::Max>(request, state, stream);
-        default:
-            return makePGError(
-                PGErrorCode::NotSupported,
-                "TwoShot AllReduce reduction operation is not supported");
-    }
-}
-
 }  // namespace
 
 PGResult<void> launchTwoShotAllReduceKernel(const AllReduceRequest& request,
                                             TwoShotDeviceState* state,
                                             cudaStream_t stream) {
-    if (!isDeviceReductionCombinationSupported(request.datatype, request.op))
-        return makePGError(PGErrorCode::NotSupported,
-                           "TwoShot AllReduce datatype/reduction combination "
-                           "is not supported");
-    switch (request.datatype) {
-        case DataType::Float16:
-            return launchForType<__half>(request, state, stream);
-        case DataType::Uint8:
-            return launchForType<uint8_t>(request, state, stream);
-        case DataType::Int8:
-            return launchForType<int8_t>(request, state, stream);
-        case DataType::Int16:
-            return launchForType<int16_t>(request, state, stream);
-        case DataType::Int32:
-            return launchForType<int32_t>(request, state, stream);
-        case DataType::Int64:
-            return launchForType<int64_t>(request, state, stream);
-        case DataType::Bfloat16:
-            return launchForType<__nv_bfloat16>(request, state, stream);
-        case DataType::Float32:
-            return launchForType<float>(request, state, stream);
-        case DataType::Float64:
-            return launchForType<double>(request, state, stream);
-        case DataType::Bool:
-            return launchForType<bool>(request, state, stream);
-        default:
-            return makePGError(PGErrorCode::NotSupported,
-                               "TwoShot AllReduce datatype is not supported");
-    }
+    PG_DISPATCH_REDUCTION(launchKernel, request, state, stream);
 }
 
 }  // namespace mooncake
