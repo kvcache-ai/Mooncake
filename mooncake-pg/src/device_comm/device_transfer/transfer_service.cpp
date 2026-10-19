@@ -145,13 +145,11 @@ struct DeviceTransferService::DeviceState {
                GpuBuffer<std::byte>::zeroed(device_index, layout.size));
         state->device_metadata = layout.bind(std::move(metadata_allocation));
 
-        // Recovery publishes this image while a failed kernel is parked. Keep
-        // the source pinned.
-        PG_TRY(state->host_route_image,
-               PinnedHostBuffer<DeviceTransferRoute>::create(
-                   max_world_size, cudaHostAllocPortable));
         PG_TRY(state->pause_mailbox,
                MappedHostBuffer<DeviceTransferHandle::PauseMailbox>::create(
+                   device_index));
+        PG_TRY(state->route_update_slot,
+               MappedHostBuffer<DeviceTransferHandle::RouteUpdateSlot>::create(
                    device_index));
 
         // Initialize the stable handle fields before publishing contexts and
@@ -169,10 +167,11 @@ struct DeviceTransferService::DeviceState {
             .drain_timeout_ticks = drain_timeout_ticks,
             .max_world_size = max_world_size,
             .pause_mailbox = state->pause_mailbox.device(),
+            .route_update_slot = state->route_update_slot.device(),
         };
         PG_TRY_CUDA(cudaMemcpy(state->device_metadata.handle, &handle_image,
                                sizeof(handle_image), cudaMemcpyHostToDevice));
-        PG_TRY(state->publishRoutes());
+        state->publishRoutes();
         return state;
     }
 
@@ -281,7 +280,7 @@ struct DeviceTransferService::DeviceState {
             ++it;
         }
         std::copy(selected_routes.begin(), selected_routes.end(),
-                  host_route_image.get());
+                  route_image.routes);
         return {};
     }
 
@@ -341,38 +340,30 @@ struct DeviceTransferService::DeviceState {
         return context;
     }
 
-    PGResult<void> publishRoutes() {
-        PG_TRY(auto device_guard, GpuDeviceGuard::create(device_index));
-        const auto context = deviceRouteContext();
-        DeviceLocalRegion staging{};
+    void publishRoutes() {
+        route_image.context = deviceRouteContext();
+        route_image.local_staging_region = {};
         if (local_staging_region) {
-            staging = {.addr = local_staging_region->addr(),
-                       .size = local_staging_region->size()};
+            route_image.local_staging_region = {
+                .addr = local_staging_region->addr(),
+                .size = local_staging_region->size()};
         }
-        PG_TRY_CUDA(cudaMemcpyAsync(
-            &device_metadata.handle->route_context, &context, sizeof(context),
-            cudaMemcpyHostToDevice, route_stream.get()));
-        PG_TRY_CUDA(cudaMemcpyAsync(
-            &device_metadata.handle->local_staging_region, &staging,
-            sizeof(staging), cudaMemcpyHostToDevice, route_stream.get()));
-        PG_TRY_CUDA(
-            cudaMemcpyAsync(device_metadata.routes, host_route_image.get(),
-                            host_route_image.sizeBytes(),
-                            cudaMemcpyHostToDevice, route_stream.get()));
-        PG_TRY(route_stream.synchronize());
+
+        // A host CUDA copy can block behind a user D2H copy that waits on the
+        // parked collective. Publish via the mapped slot so the GPU can update
+        // its device-resident routes without a dependent driver call.
+        route_update_slot.host()->publish(route_image);
         local_staging_handle_initialized = local_staging_region.has_value();
 
-        // Report route-type changes only after publication succeeds.
         for (GlobalRank rank = 0;
              rank < static_cast<GlobalRank>(max_world_size); ++rank) {
-            const auto type = host_route_image.get()[rank].type;
+            const auto type = route_image.routes[rank].type;
             if (type == logged_route_types[rank]) continue;
             LOG(INFO) << "[PG] Device-transfer route selected: rank="
                       << self_rank << " device=" << device_index
                       << " peer=" << rank << " route=" << routeTypeName(type);
             logged_route_types[rank] = type;
         }
-        return {};
     }
 
     PGResult<void> prepareLocalStaging() {
@@ -388,7 +379,7 @@ struct DeviceTransferService::DeviceState {
         PG_TRY(prepareLocalStaging());
         if (!local_staging_handle_initialized) {
             PG_ASSERT_OK(pause());
-            PG_ASSERT_OK(publishRoutes());
+            publishRoutes();
             resume();
         }
         return local_staging_region->allocate(size, alignment);
@@ -465,8 +456,8 @@ struct DeviceTransferService::DeviceState {
         }
         PG_TRY(peer_accessible_region.release());
 
-        host_route_image.reset();
         device_metadata = {};
+        PG_TRY(route_update_slot.release());
         PG_TRY(pause_mailbox.release());
         route_providers.clear();
         poisoned_routes.clear();
@@ -485,11 +476,11 @@ struct DeviceTransferService::DeviceState {
     GpuStream route_stream;
     StrongStream& strong_stream;
     MappedHostBuffer<DeviceTransferHandle::PauseMailbox> pause_mailbox;
+    MappedHostBuffer<DeviceTransferHandle::RouteUpdateSlot> route_update_slot;
     DeviceTransferHandle::PauseMailbox::PauseSlot::RequestHandle pause_request;
     std::optional<uint64_t> installed_version;
     DeviceMetadata device_metadata;
-    // Pinned host image copied into device_metadata.routes.
-    PinnedHostBuffer<DeviceTransferRoute> host_route_image;
+    DeviceTransferHandle::RouteUpdate route_image;
     // Selection follows provider order: P2P, RDMA, NCCL device, host proxy.
     std::vector<std::unique_ptr<RouteProvider>> route_providers;
     // These route providers initialized successfully, but a subsequent
@@ -530,10 +521,10 @@ DeviceTransferService::DeviceState::DeviceMetadataLayout::bind(
     };
 }
 
-// Host metadata from the last successful GPU publication.
+// Host metadata from the last published route image.
 struct DeviceTransferService::PublishedState {
     int device_index = -1;
-    const DeviceTransferHandle* device_handle = nullptr;
+    DeviceTransferHandle* device_handle = nullptr;
     DeviceTransferEndpoint local_endpoint;
     std::vector<DeviceTransferRouteInfo> routes;
     DeviceTransferRegion* peer_accessible_region = nullptr;
@@ -594,7 +585,7 @@ void DeviceTransferService::publishHostState() {
     next->device_handle = state.device_metadata.handle;
     next->local_endpoint = state.local_endpoint;
     next->routes =
-        describeRoutes({state.host_route_image.get(), state.max_world_size});
+        describeRoutes({state.route_image.routes, state.max_world_size});
     next->peer_accessible_region = &state.peer_accessible_region;
     if (state.local_staging_handle_initialized)
         next->local_staging_region = &*state.local_staging_region;
@@ -603,7 +594,7 @@ void DeviceTransferService::publishHostState() {
     published_.swap(next);
 }
 
-const DeviceTransferHandle* DeviceTransferService::deviceHandle() {
+DeviceTransferHandle* DeviceTransferService::deviceHandle() {
     std::lock_guard lock(published_mutex_);
     return published_ ? published_->device_handle : nullptr;
 }
@@ -684,7 +675,7 @@ PGResult<DeviceTransferInstallResult> DeviceTransferService::installEndpoints(
 
     PG_ASSERT_OK(state.pause());
     PG_ASSERT_OK(state.updateRoutes());
-    PG_ASSERT_OK(state.publishRoutes());
+    state.publishRoutes();
     state.installed_version = snapshot.version;
     std::vector<RouteEndpoint> routes;
     for (const auto& route : state.route_providers) {
@@ -700,7 +691,7 @@ PGResult<DeviceTransferInstallResult> DeviceTransferService::installEndpoints(
     state.resume();
     DeviceTransferInstallResult result;
     result.routes =
-        describeRoutes({state.host_route_image.get(), state.max_world_size});
+        describeRoutes({state.route_image.routes, state.max_world_size});
     if (state.local_endpoint != *snapshot.endpoints[state.self_rank])
         result.updated_endpoint = state.local_endpoint;
     return result;
