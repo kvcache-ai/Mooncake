@@ -36,7 +36,7 @@ Useful flags:
 - `--transfer-stall-timeout-ms` to set the inner transport stall detector for TENT / classic TE
 - `--drain-on-exit` to enter draining mode and evacuate owned replicas before shutdown
 - `--client-server-address host:port` to expose the standalone compatibility server for dummy clients only
-- `--use-hugepage` and `--hugepage-size 2MB|1GB` to enable hugepage-backed local memory
+- `--use-hugepage` and `--hugepage-size 2MB` to enable THP-advised local memory
 
 Role reminder:
 

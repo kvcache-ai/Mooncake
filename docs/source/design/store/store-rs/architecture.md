@@ -306,9 +306,9 @@ Allocation is split by storage ownership.
 Local memory supports two backing strategies:
 
 - transport-managed memory through the TE/TENT transport
-- hugepage-backed native memory allocated directly by store-rs and then registered into the transport
+- THP-advised native memory allocated directly by store-rs and then registered into the transport
 
-The Python host allocator uses shared `memfd` + `mmap`, and can also request hugepage-backed shm regions when the host kernel is configured for hugepages.
+The Python host allocator uses ordinary shared `memfd` + `mmap` and can request 2 MiB THP advice for the mapped region. THP is advisory: the kernel may retain base pages when its policy or memory state does not permit promotion.
 
 Reclaim is explicit and route-aware.
 

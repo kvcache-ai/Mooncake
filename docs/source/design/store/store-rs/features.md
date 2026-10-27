@@ -244,8 +244,8 @@ Local segment reservation and release are handled inside the client process.
 The current implementation supports:
 
 - transport-managed local memory
-- hugepage-backed native memory for Rust store segments
-- hugepage-backed shared memory for Python host buffers
+- THP-advised native memory for Rust store segments
+- THP-advised shared memory for Python host buffers
 - background async eviction on storage nodes
 
 Startup behavior for large local storage is explicit:
@@ -254,6 +254,8 @@ Startup behavior for large local storage is explicit:
 - startup registration of extra initial storage segments is transport-gated; non-RDMA and non-opted-in transports keep the historical single-segment startup layout
 - when a transport enables startup fanout, the runtime registers extra initial storage segments in parallel and publishes them only after the local registration phase completes
 - `classic_te` + RDMA pre-touches startup storage pages once total startup storage registration reaches `4 GiB`, reducing cold-page MR registration stalls on very large hosts
+
+When THP mode is enabled, storage and scratch mappings use ordinary anonymous memory or ordinary memfd-backed shared memory, apply `MADV_HUGEPAGE`, and pre-touch pages before MR registration. `MC_STORE_HUGEPAGE_SIZE=2MB` controls the target alignment; Linux still decides whether each region is promoted to a 2 MiB THP.
 
 ### Remote allocation
 

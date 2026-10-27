@@ -329,7 +329,7 @@ store.register_buffer(ptr, 4096)
 
 `setup_dummy(...)` only needs `client_server_address` for the remote endpoint. It does not consume `transport_rpc_port`, because the standalone server owns the real store runtime and data-plane endpoint on behalf of the dummy client. Use `keyspace` to align with the intended metadata namespace and `worker_scope` when you need an explicit compat worker boundary for dummy-side cache and shm isolation. When callers omit `keyspace`, the Python wrapper now also falls back to `MC_STORE_RS_KEYSPACE` before deriving the dummy worker scope, so upstream SGLang dummy mode can share the same scoped side-channel namespace as a `mooncake-store-rs-client --keyspace ... --client-server-address ...` gateway. A standalone daemon that binds `client_server_address` on a wildcard host also publishes side-channel aliases for its advertised host address, `127.0.0.1`, `::1`, and `localhost`, so dummy buffer clients do not need the daemon to bind the exact same host string they dial.
 
-## Host Allocator and Hugepages
+## Host Allocator and THP
 
 `MooncakeHostMemAllocator` is the Python-side allocator for stable registered buffers.
 
@@ -337,12 +337,12 @@ Default behavior:
 
 - when the native extension is available, it allocates shm regions with `memfd` and shared `mmap`
 - when the native extension is not available, it falls back to Python `mmap`
-- the pure-Python fallback does not support hugepages
+- the pure-Python fallback does not apply native THP advice
 
-Hugepage options:
+THP options:
 
 - `use_hugepage=True`
-- `hugepage_size="2MB"` or `hugepage_size="1GB"`
+- `hugepage_size="2MB"`
 
 Example:
 
@@ -354,19 +354,18 @@ ptr = allocator.alloc(2 * 1024 * 1024)
 allocator.free(ptr)
 ```
 
-The same hugepage knobs are also accepted by `MooncakeDistributedStore.setup(...)` and the config-dict path. They control the store client's local storage and scratch allocator.
+The same THP knobs are also accepted by `MooncakeDistributedStore.setup(...)` and the config-dict path. They control the store client's local storage and scratch allocator.
 
-Supported hugepage sizes:
+Supported THP target size:
 
 - `2MB`
-- `1GB`
 
 Related environment variables:
 
 - `MC_STORE_USE_HUGEPAGE`
 - `MC_STORE_HUGEPAGE_SIZE`
 
-If hugepage mode is requested, the host kernel must already have compatible hugepages reserved.
+If THP mode is requested, the host kernel should enable 2 MiB THP for `madvise` regions. The mapping remains valid with base pages when promotion does not occur; no `vm.nr_hugepages` reservation is required.
 
 ## BufferPool
 
