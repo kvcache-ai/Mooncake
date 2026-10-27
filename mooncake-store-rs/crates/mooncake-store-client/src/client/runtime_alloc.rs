@@ -1300,7 +1300,7 @@ impl StoreClient {
                         plan.capacity_bytes,
                         &plan.location,
                         plan.alignment,
-                        mooncake_store_core::HugePageConfig::resolve(
+                        mooncake_store_core::TransparentHugePageConfig::resolve(
                             plan.hugepage_enabled,
                             plan.hugepage_size_bytes,
                         )?,

@@ -217,7 +217,7 @@ fn pretouch_registration_entries(entries: &[MemoryRegistration]) -> Result<()> {
         .clamp(1, 32);
     if workers == 1 {
         for entry in entries {
-            pretouch_registration_entry(entry.addr, entry.size, page_size)?;
+            prefault_registration_entry(entry.addr, entry.size)?;
         }
         return Ok(());
     }
@@ -228,7 +228,7 @@ fn pretouch_registration_entries(entries: &[MemoryRegistration]) -> Result<()> {
         .sum::<usize>();
     if stride_pages <= 1 {
         for entry in entries {
-            pretouch_registration_entry(entry.addr, entry.size, page_size)?;
+            prefault_registration_entry(entry.addr, entry.size)?;
         }
         return Ok(());
     }
@@ -244,7 +244,7 @@ fn pretouch_registration_entries(entries: &[MemoryRegistration]) -> Result<()> {
         for bucket in buckets.into_iter().filter(|bucket| !bucket.is_empty()) {
             handles.push(scope.spawn(move || {
                 for (addr, size) in bucket {
-                    pretouch_registration_entry(addr as *mut c_void, size, page_size)?;
+                    prefault_registration_entry(addr as *mut c_void, size)?;
                 }
                 Ok::<(), StoreError>(())
             }));
@@ -265,31 +265,9 @@ fn pages_for_registration(size: usize, page_size: usize) -> usize {
     size.saturating_add(page_size.saturating_sub(1)) / page_size
 }
 
-fn pretouch_registration_entry(addr: *mut c_void, size: usize, page_size: usize) -> Result<()> {
-    if size == 0 {
-        return Ok(());
-    }
-    let base = addr as usize;
-    let mut offset = 0usize;
-    while offset < size {
-        let page_addr = base.checked_add(offset).ok_or_else(|| {
-            StoreError::Transport("registration pre-touch address overflow".to_string())
-        })? as *mut u8;
-        unsafe {
-            let value = std::ptr::read_volatile(page_addr);
-            std::ptr::write_volatile(page_addr, value);
-        }
-        offset = offset.saturating_add(page_size);
-    }
-    let tail_addr = base
-        .checked_add(size.saturating_sub(1))
-        .ok_or_else(|| StoreError::Transport("registration pre-touch tail overflow".to_string()))?
-        as *mut u8;
-    unsafe {
-        let value = std::ptr::read_volatile(tail_addr);
-        std::ptr::write_volatile(tail_addr, value);
-    }
-    Ok(())
+fn prefault_registration_entry(addr: *mut c_void, size: usize) -> Result<()> {
+    crate::memory::prefault_memory(addr, size)
+        .map_err(|error| StoreError::Transport(format!("registration pre-touch failed: {error}")))
 }
 
 const HTTP_TRANSPORT_PATH_OPEN_SEGMENT: &str = "/v1/transport/open-segment";

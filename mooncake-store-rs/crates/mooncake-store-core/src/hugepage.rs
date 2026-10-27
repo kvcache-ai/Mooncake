@@ -1,23 +1,22 @@
 use crate::{Result, StoreError};
 
-const HUGE_2MB: usize = 2 * 1024 * 1024;
-const HUGE_1GB: usize = 1024 * 1024 * 1024;
+const THP_2MB: usize = 2 * 1024 * 1024;
 const ENV_USE_HUGEPAGE: &str = "MC_STORE_USE_HUGEPAGE";
 const ENV_HUGEPAGE_SIZE: &str = "MC_STORE_HUGEPAGE_SIZE";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HugePageConfig {
+pub struct TransparentHugePageConfig {
     bytes: usize,
 }
 
-impl HugePageConfig {
-    pub const DEFAULT_BYTES: usize = HUGE_2MB;
+impl TransparentHugePageConfig {
+    pub const DEFAULT_BYTES: usize = THP_2MB;
 
     pub fn new(bytes: usize) -> Result<Self> {
         match bytes {
-            HUGE_2MB | HUGE_1GB => Ok(Self { bytes }),
+            THP_2MB => Ok(Self { bytes }),
             other => Err(StoreError::Allocator(format!(
-                "unsupported hugepage size {other}; supported values are 2MB and 1GB"
+                "unsupported transparent hugepage size {other}; only 2MB is supported"
             ))),
         }
     }
@@ -28,8 +27,7 @@ impl HugePageConfig {
 
     pub fn label(self) -> &'static str {
         match self.bytes {
-            HUGE_2MB => "2MB",
-            HUGE_1GB => "1GB",
+            THP_2MB => "2MB",
             _ => "unknown",
         }
     }
@@ -42,7 +40,9 @@ impl HugePageConfig {
         enabled_override: Option<bool>,
         size_override: Option<usize>,
     ) -> Result<Option<Self>> {
-        let env_enabled = std::env::var_os(ENV_USE_HUGEPAGE).is_some();
+        let env_enabled = std::env::var(ENV_USE_HUGEPAGE)
+            .ok()
+            .map(|value| parse_env_bool(&value));
         let env_size = std::env::var(ENV_HUGEPAGE_SIZE).ok();
         Self::resolve_from_inputs(
             enabled_override,
@@ -55,10 +55,12 @@ impl HugePageConfig {
     pub fn resolve_from_inputs(
         enabled_override: Option<bool>,
         size_override: Option<usize>,
-        env_enabled: bool,
+        env_enabled: Option<bool>,
         env_size: Option<&str>,
     ) -> Result<Option<Self>> {
-        let enabled = enabled_override.unwrap_or(env_enabled || size_override.is_some());
+        let enabled = enabled_override
+            .or(env_enabled)
+            .unwrap_or(size_override.is_some() || env_size.is_some());
         if !enabled {
             return Ok(None);
         }
@@ -77,12 +79,18 @@ impl HugePageConfig {
 pub fn parse_hugepage_size(input: &str) -> Result<usize> {
     let normalized = input.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "2m" | "2mb" | "2097152" => Ok(HUGE_2MB),
-        "1g" | "1gb" | "1073741824" => Ok(HUGE_1GB),
+        "2m" | "2mb" | "2097152" => Ok(THP_2MB),
         other => Err(StoreError::Allocator(format!(
-            "unsupported hugepage size '{other}'; supported values are 2MB and 1GB"
+            "unsupported transparent hugepage size '{other}'; only 2MB is supported"
         ))),
     }
+}
+
+fn parse_env_bool(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "f" | "false" | "n" | "no" | "off"
+    )
 }
 
 fn align_up(value: usize, alignment: usize) -> usize {
@@ -98,42 +106,50 @@ mod tests {
     fn parse_supported_hugepage_sizes() {
         assert_eq!(
             parse_hugepage_size("2MB").expect("2MB should parse"),
-            HUGE_2MB
+            THP_2MB
         );
-        assert_eq!(
-            parse_hugepage_size("2m").expect("2m should parse"),
-            HUGE_2MB
-        );
-        assert_eq!(
-            parse_hugepage_size("1GB").expect("1GB should parse"),
-            HUGE_1GB
-        );
-        assert_eq!(
-            parse_hugepage_size("1073741824").expect("1GB bytes should parse"),
-            HUGE_1GB
-        );
+        assert_eq!(parse_hugepage_size("2m").expect("2m should parse"), THP_2MB);
+        assert!(parse_hugepage_size("1GB").is_err());
     }
 
     #[test]
     fn resolve_hugepage_prefers_explicit_values() {
-        let resolved = HugePageConfig::resolve_from_inputs(Some(true), Some(HUGE_1GB), false, None)
-            .expect("explicit hugepage config should resolve")
-            .expect("explicit hugepage config should be enabled");
-        assert_eq!(resolved.bytes(), HUGE_1GB);
+        let error = TransparentHugePageConfig::resolve_from_inputs(
+            Some(true),
+            Some(1024 * 1024 * 1024),
+            None,
+            None,
+        )
+        .expect_err("1GB THP must be rejected");
+        assert!(error.to_string().contains("only 2MB is supported"));
     }
 
     #[test]
     fn resolve_hugepage_uses_env_defaults() {
-        let resolved = HugePageConfig::resolve_from_inputs(None, None, true, Some("2MB"))
-            .expect("env hugepage config should resolve")
-            .expect("env hugepage config should be enabled");
-        assert_eq!(resolved.bytes(), HUGE_2MB);
+        let resolved =
+            TransparentHugePageConfig::resolve_from_inputs(None, None, Some(true), Some("2MB"))
+                .expect("env hugepage config should resolve")
+                .expect("env hugepage config should be enabled");
+        assert_eq!(resolved.bytes(), THP_2MB);
     }
 
     #[test]
     fn resolve_hugepage_can_disable_env() {
-        let resolved = HugePageConfig::resolve_from_inputs(Some(false), None, true, Some("1GB"))
-            .expect("explicit disable should resolve");
+        let resolved = TransparentHugePageConfig::resolve_from_inputs(
+            Some(false),
+            None,
+            Some(true),
+            Some("2MB"),
+        )
+        .expect("explicit disable should resolve");
+        assert!(resolved.is_none());
+    }
+
+    #[test]
+    fn resolve_hugepage_falsey_env_disables_size() {
+        let resolved =
+            TransparentHugePageConfig::resolve_from_inputs(None, None, Some(false), Some("2MB"))
+                .expect("falsey environment should resolve");
         assert!(resolved.is_none());
     }
 }

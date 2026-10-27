@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mooncake_store_core::{
-    ClientRuntimeId, HugePageConfig, Result, SegmentAnnouncement, SegmentLifecycleState,
-    SegmentName, SegmentTargetChunk, StoreError,
+    ClientRuntimeId, Result, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
+    SegmentTargetChunk, StoreError, TransparentHugePageConfig,
 };
 use mooncake_store_rs_transport::SegmentInfo;
 use parking_lot::Mutex;
@@ -101,8 +101,8 @@ impl LocalMemoryConfig {
         self
     }
 
-    pub fn hugepage(&self) -> Result<Option<HugePageConfig>> {
-        HugePageConfig::resolve(self.hugepage_enabled, self.hugepage_size_bytes)
+    pub fn hugepage(&self) -> Result<Option<TransparentHugePageConfig>> {
+        TransparentHugePageConfig::resolve(self.hugepage_enabled, self.hugepage_size_bytes)
     }
 
     pub fn has_storage(&self) -> bool {
@@ -352,7 +352,7 @@ impl LocalMemoryState {
             spec.capacity_bytes,
             &spec.location,
             spec.alignment,
-            HugePageConfig::resolve(spec.hugepage_enabled, spec.hugepage_size_bytes)?,
+            TransparentHugePageConfig::resolve(spec.hugepage_enabled, spec.hugepage_size_bytes)?,
             startup_storage,
         )?;
         self.storage.insert(
@@ -610,7 +610,7 @@ impl ScratchSpace {
         transport: &dyn StoreTransport,
         plans: &[LocalRegionPlan],
         alignment: usize,
-        hugepage: Option<HugePageConfig>,
+        hugepage: Option<TransparentHugePageConfig>,
     ) -> Result<Self> {
         if plans.is_empty() {
             return Err(StoreError::Allocator(
@@ -932,7 +932,7 @@ impl RegisteredRegion {
         capacity: usize,
         location: &str,
         alignment: usize,
-        hugepage: Option<HugePageConfig>,
+        hugepage: Option<TransparentHugePageConfig>,
     ) -> Result<Self> {
         Self::register_with_mode(transport, capacity, location, alignment, hugepage, false)
     }
@@ -942,7 +942,7 @@ impl RegisteredRegion {
         capacity: usize,
         location: &str,
         alignment: usize,
-        hugepage: Option<HugePageConfig>,
+        hugepage: Option<TransparentHugePageConfig>,
     ) -> Result<Self> {
         Self::register_with_mode(transport, capacity, location, alignment, hugepage, true)
     }
@@ -952,12 +952,14 @@ impl RegisteredRegion {
         capacity: usize,
         location: &str,
         alignment: usize,
-        hugepage: Option<HugePageConfig>,
+        hugepage: Option<TransparentHugePageConfig>,
         startup_storage: bool,
     ) -> Result<Self> {
         let alignment = alignment.max(1);
         let (base, capacity, owner) = match hugepage {
-            Some(hugepage) => allocate_hugepage_region(capacity, alignment, location, hugepage)?,
+            Some(hugepage) => {
+                allocate_transparent_hugepage_region(capacity, alignment, location, hugepage)?
+            }
             None => (
                 transport.allocate_memory(capacity, location)?,
                 capacity,
@@ -1265,93 +1267,124 @@ fn target_range_covered_by_mappings(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum RegionOwner {
     Transport,
-    HugePageMmap { mapped_len: usize },
+    TransparentHugePageMmap { mapped_len: usize },
 }
 
 impl RegionOwner {
     fn release(self, transport: &dyn StoreTransport, base: *mut c_void) -> Result<()> {
         match self {
             Self::Transport => transport.free_memory(base),
-            Self::HugePageMmap { mapped_len } => free_hugepage_region(base, mapped_len),
+            Self::TransparentHugePageMmap { mapped_len } => {
+                free_transparent_hugepage_region(base, mapped_len)
+            }
         }
     }
 }
 
-fn allocate_hugepage_region(
+fn allocate_transparent_hugepage_region(
     capacity: usize,
-    alignment: usize,
+    _alignment: usize,
     location: &str,
-    hugepage: HugePageConfig,
+    hugepage: TransparentHugePageConfig,
 ) -> Result<(*mut c_void, usize, RegionOwner)> {
     if capacity == 0 {
         return Err(StoreError::Allocator(
-            "hugepage allocation size must be greater than zero".to_string(),
+            "transparent hugepage allocation size must be greater than zero".to_string(),
         ));
     }
     if !(location == "*" || location.starts_with("cpu")) {
         return Err(StoreError::Unsupported(format!(
-            "hugepage local memory only supports cpu locations, got {location}"
+            "transparent hugepage local memory only supports cpu locations, got {location}"
         )));
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (alignment, hugepage);
+        let _ = (_alignment, hugepage);
         return Err(StoreError::Unsupported(
-            "hugepage local memory is only supported on Linux".to_string(),
+            "transparent hugepage local memory is only supported on Linux".to_string(),
         ));
     }
 
     #[cfg(target_os = "linux")]
     {
-        let effective_alignment = alignment.max(hugepage.bytes());
+        let effective_alignment = hugepage.bytes();
         let mapped_len = align_up(capacity, effective_alignment);
-        let flags = libc::MAP_PRIVATE
-            | libc::MAP_ANONYMOUS
-            | libc::MAP_POPULATE
-            | libc::MAP_HUGETLB
-            | hugepage_map_flag(hugepage);
+        let reserve_len = mapped_len.checked_add(effective_alignment).ok_or_else(|| {
+            StoreError::Allocator("transparent hugepage mapping overflow".to_string())
+        })?;
         let base = unsafe {
             libc::mmap(
                 ptr::null_mut(),
-                mapped_len,
+                reserve_len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                flags,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
                 0,
             )
         };
         if base == libc::MAP_FAILED {
             return Err(StoreError::Allocator(format!(
-                "hugepage mmap failed for {} (size={}): {} (check /proc/sys/vm/nr_hugepages)",
+                "transparent hugepage mmap failed for {} (size={}): {}",
                 hugepage.label(),
                 mapped_len,
                 std::io::Error::last_os_error()
             )));
         }
-        bind_mapped_region_to_location(base, mapped_len, location);
-        Ok((base, mapped_len, RegionOwner::HugePageMmap { mapped_len }))
+        let raw_addr = base as usize;
+        let aligned_addr = align_up(raw_addr, effective_alignment);
+        let prefix_len = aligned_addr - raw_addr;
+        let suffix_len = reserve_len - prefix_len - mapped_len;
+        if prefix_len > 0 && unsafe { libc::munmap(base, prefix_len) } != 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::munmap(base, reserve_len) };
+            return Err(StoreError::Allocator(format!(
+                "transparent hugepage prefix unmap failed: {error}"
+            )));
+        }
+        let aligned_base = aligned_addr as *mut c_void;
+        if suffix_len > 0
+            && unsafe { libc::munmap((aligned_addr + mapped_len) as *mut c_void, suffix_len) } != 0
+        {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::munmap(aligned_base, mapped_len) };
+            unsafe { libc::munmap((aligned_addr + mapped_len) as *mut c_void, suffix_len) };
+            return Err(StoreError::Allocator(format!(
+                "transparent hugepage suffix unmap failed: {error}"
+            )));
+        }
+        bind_mapped_region_to_location(aligned_base, mapped_len, location);
+        let advice_result = unsafe { libc::madvise(aligned_base, mapped_len, libc::MADV_HUGEPAGE) };
+        if advice_result != 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe { libc::munmap(aligned_base, mapped_len) };
+            return Err(StoreError::Allocator(format!(
+                "transparent hugepage madvise failed for {} (size={}): {error}",
+                hugepage.label(),
+                mapped_len
+            )));
+        }
+        if let Err(error) = prefault_memory(aligned_base, mapped_len) {
+            unsafe { libc::munmap(aligned_base, mapped_len) };
+            return Err(error);
+        }
+        Ok((
+            aligned_base,
+            mapped_len,
+            RegionOwner::TransparentHugePageMmap { mapped_len },
+        ))
     }
 }
 
-fn free_hugepage_region(base: *mut c_void, mapped_len: usize) -> Result<()> {
+fn free_transparent_hugepage_region(base: *mut c_void, mapped_len: usize) -> Result<()> {
     let rc = unsafe { libc::munmap(base, mapped_len) };
     if rc == 0 {
         return Ok(());
     }
     Err(StoreError::Allocator(format!(
-        "munmap hugepage region failed: {}",
+        "munmap transparent hugepage region failed: {}",
         std::io::Error::last_os_error()
     )))
-}
-
-#[cfg(target_os = "linux")]
-fn hugepage_map_flag(hugepage: HugePageConfig) -> i32 {
-    match hugepage.bytes() {
-        size if size == 2 * 1024 * 1024 => libc::MAP_HUGE_2MB,
-        size if size == 1024 * 1024 * 1024 => libc::MAP_HUGE_1GB,
-        _ => 0,
-    }
 }
 
 fn release_registered_regions(
@@ -1375,7 +1408,41 @@ fn align_up(value: usize, alignment: usize) -> usize {
     value.saturating_add(mask) & !mask
 }
 
-fn is_host_memory_location(location: &str) -> bool {
+pub(crate) fn prefault_memory(addr: *mut c_void, size: usize) -> Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_size = if page > 0 {
+        usize::try_from(page).unwrap_or(4096)
+    } else {
+        4096
+    };
+    let base = addr as usize;
+    let mut offset = 0usize;
+    while offset < size {
+        let page_addr = base
+            .checked_add(offset)
+            .ok_or_else(|| StoreError::Allocator("memory pre-touch address overflow".to_string()))?
+            as *mut u8;
+        unsafe {
+            let value = std::ptr::read_volatile(page_addr);
+            std::ptr::write_volatile(page_addr, value);
+        }
+        offset = offset.saturating_add(page_size);
+    }
+    let tail_addr = base
+        .checked_add(size.saturating_sub(1))
+        .ok_or_else(|| StoreError::Allocator("memory pre-touch tail overflow".to_string()))?
+        as *mut u8;
+    unsafe {
+        let value = std::ptr::read_volatile(tail_addr);
+        std::ptr::write_volatile(tail_addr, value);
+    }
+    Ok(())
+}
+
+pub(crate) fn is_host_memory_location(location: &str) -> bool {
     location == "*" || parse_cpu_location(location).is_some()
 }
 
@@ -1538,19 +1605,19 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::Arc;
 
-    use mooncake_store_core::{HugePageConfig, SegmentLifecycleState, SegmentName, StoreError};
+    use mooncake_store_core::{
+        SegmentLifecycleState, SegmentName, StoreError, TransparentHugePageConfig,
+    };
     use mooncake_store_rs_transport::{
         SegmentBuffer, SegmentInfo, SegmentKind, TransferProgress, TransferRequest, TransferStatus,
     };
     use parking_lot::Mutex;
 
     use super::{
-        align_up, allocate_hugepage_region, with_test_numa_locations, LocalMemoryConfig,
-        LocalMemoryState, LocalRegionPlan, MemoryRegistration, RegionOwner, RegisteredRegion,
-        StorageSegmentSpec, StoreTransport,
+        align_up, allocate_transparent_hugepage_region, with_test_numa_locations,
+        LocalMemoryConfig, LocalMemoryState, LocalRegionPlan, MemoryRegistration, RegionOwner,
+        RegisteredRegion, StorageSegmentSpec, StoreTransport,
     };
-    #[cfg(target_os = "linux")]
-    use super::{free_hugepage_region, hugepage_map_flag};
 
     struct NoopTransport;
 
@@ -1951,20 +2018,6 @@ mod tests {
         }
     }
 
-    fn hugepages_available(bytes: usize) -> bool {
-        let path = if bytes == 2 * 1024 * 1024 {
-            "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages"
-        } else if bytes == 1024 * 1024 * 1024 {
-            "/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages"
-        } else {
-            return false;
-        };
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .is_some_and(|count| count > 0)
-    }
-
     #[test]
     fn alignment_rounds_up_without_branch_explosion() {
         assert_eq!(align_up(1, 64), 64);
@@ -1984,23 +2037,22 @@ mod tests {
             .expect("hugepage config should be enabled");
         assert_eq!(
             hugepage,
-            HugePageConfig::new(2 * 1024 * 1024).expect("2MB is supported")
+            TransparentHugePageConfig::new(2 * 1024 * 1024).expect("2MB is supported")
         );
     }
 
     #[test]
-    fn native_hugepage_allocator_uses_real_hugetlb_when_available() {
-        let hugepage = HugePageConfig::new(2 * 1024 * 1024).expect("2MB is supported");
-        if !hugepages_available(hugepage.bytes()) {
-            return;
-        }
-        let (base, mapped_len, owner) = allocate_hugepage_region(4096, 64, "cpu:0", hugepage)
-            .expect("hugetlb mmap should succeed");
+    fn native_transparent_hugepage_allocator_uses_advisory_mapping() {
+        let hugepage = TransparentHugePageConfig::new(2 * 1024 * 1024).expect("2MB is supported");
+        let (base, mapped_len, owner) =
+            allocate_transparent_hugepage_region(4096, 64, "cpu:0", hugepage)
+                .expect("THP mmap should succeed without a HugeTLB pool");
         assert_eq!(mapped_len, hugepage.bytes());
-        assert!(matches!(owner, RegionOwner::HugePageMmap { .. }));
+        assert_eq!((base as usize) % hugepage.bytes(), 0);
+        assert!(matches!(owner, RegionOwner::TransparentHugePageMmap { .. }));
         owner
             .release(&NoopTransport, base)
-            .expect("hugetlb region should unmap cleanly");
+            .expect("THP region should unmap cleanly");
     }
 
     #[test]
@@ -2764,46 +2816,35 @@ mod tests {
 
     #[test]
     fn hugepage_allocator_rejects_invalid_inputs_before_syscall() {
-        let hugepage = HugePageConfig::new(2 * 1024 * 1024).expect("2MB hugepage should resolve");
+        let hugepage =
+            TransparentHugePageConfig::new(2 * 1024 * 1024).expect("2MB THP should resolve");
 
-        let error = allocate_hugepage_region(0, 64, "cpu:0", hugepage)
-            .expect_err("zero-sized hugepage allocation must fail");
+        let error = allocate_transparent_hugepage_region(0, 64, "cpu:0", hugepage)
+            .expect_err("zero-sized THP allocation must fail");
         assert!(matches!(error, StoreError::Allocator(_)));
 
-        let error = allocate_hugepage_region(4096, 64, "gpu:0", hugepage)
-            .expect_err("non-cpu hugepage allocation must fail");
+        let error = allocate_transparent_hugepage_region(4096, 64, "gpu:0", hugepage)
+            .expect_err("non-cpu THP allocation must fail");
         assert!(matches!(error, StoreError::Unsupported(_)));
     }
 
     #[test]
-    fn hugepage_allocator_surfaces_kernel_result_without_hidden_branches() {
-        let hugepage = HugePageConfig::new(2 * 1024 * 1024).expect("2MB hugepage should resolve");
-        let result = allocate_hugepage_region(4096, 64, "cpu:0", hugepage);
+    fn transparent_hugepage_allocator_surfaces_kernel_result_without_hidden_branches() {
+        let hugepage =
+            TransparentHugePageConfig::new(2 * 1024 * 1024).expect("2MB THP should resolve");
+        let result = allocate_transparent_hugepage_region(4096, 64, "cpu:0", hugepage);
         #[cfg(not(target_os = "linux"))]
         {
             assert!(matches!(result, Err(StoreError::Unsupported(_))));
         }
         #[cfg(target_os = "linux")]
         {
-            if hugepages_available(hugepage.bytes()) {
-                let (base, mapped_len, owner) =
-                    result.expect("hugetlb mmap should succeed when pages are available");
-                assert_eq!(mapped_len, hugepage.bytes());
-                owner
-                    .release(&NoopTransport, base)
-                    .expect("hugetlb region should unmap cleanly");
-            } else {
-                assert!(matches!(result, Err(StoreError::Allocator(_))));
-            }
-
-            let one_gb =
-                HugePageConfig::new(1024 * 1024 * 1024).expect("1GB hugepage should resolve");
-            assert_eq!(hugepage_map_flag(hugepage), libc::MAP_HUGE_2MB);
-            assert_eq!(hugepage_map_flag(one_gb), libc::MAP_HUGE_1GB);
-            assert!(matches!(
-                free_hugepage_region(std::ptr::dangling_mut::<c_void>(), 4096),
-                Err(StoreError::Allocator(_))
-            ));
+            let (base, mapped_len, owner) = result.expect("THP mmap should be advisory");
+            assert_eq!(mapped_len, hugepage.bytes());
+            owner
+                .release(&NoopTransport, base)
+                .expect("THP region should unmap cleanly");
+            assert!(TransparentHugePageConfig::new(1024 * 1024 * 1024).is_err());
         }
     }
 }
