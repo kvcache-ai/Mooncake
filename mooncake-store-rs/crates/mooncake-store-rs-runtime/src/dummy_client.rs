@@ -209,6 +209,7 @@ impl DummySession {
             self.client_id,
             registration.region_id,
             registration.registered_len,
+            registration.transparent_hugepage,
         );
         send_shm_register_request(&self.socket_path, &request, &registration.fd)?;
 
