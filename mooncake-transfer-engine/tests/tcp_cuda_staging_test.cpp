@@ -109,6 +109,7 @@ TEST(TcpCudaStagingTest, ReusesStagingAcrossChunksAndRequests) {
     ScopedEnvVar connection_pool("MC_TCP_ENABLE_CONNECTION_POOL", "1");
     ScopedEnvVar lanes("MC_TCP_LANES_PER_PEER", "1");
     ScopedEnvVar slice_size("MC_TCP_SLICE_SIZE", "65536");
+    ScopedEnvVar gpu_staging("MC_TCP_GPU_STAGING", "0");
 
     constexpr size_t kChunkSize = 64 * 1024;
     constexpr size_t kTransferSize = 8 * kChunkSize;

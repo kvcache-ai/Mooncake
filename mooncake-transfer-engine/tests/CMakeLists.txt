@@ -367,6 +367,15 @@ if(USE_TCP)
     target_link_libraries(tcp_cuda_staging_test PUBLIC transfer_engine gtest
                                                        gtest_main CUDA::cudart)
     add_test(NAME tcp_cuda_staging_test COMMAND tcp_cuda_staging_test)
+
+    add_executable(gpu_staging_pool_test ${WORKSPACE}/gpu_staging_pool_test.cpp)
+    target_include_directories(
+      gpu_staging_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+                                    ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(
+      gpu_staging_pool_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                   CUDA::cudart)
+    add_test(NAME gpu_staging_pool_test COMMAND gpu_staging_pool_test)
   endif()
 
   if(USE_ASCEND
