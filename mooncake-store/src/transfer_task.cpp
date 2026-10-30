@@ -2165,6 +2165,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     run_layouts.reserve(runs.size());
     uint64_t byte_offset = handle.buffer_address_;
     uint64_t total_size = 0;
+    uint64_t io_bytes = 0;
     for (size_t i = 0; i < runs.size(); ++i) {
         const auto& run = runs[i];
         if (run.ptr == nullptr ||
@@ -2189,6 +2190,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                        << " cannot be mapped onto block size " << block_size;
             return std::nullopt;
         }
+        io_bytes += layout.io_bytes(block_size);
         run_layouts.emplace_back(static_cast<char*>(run.ptr),
                                  std::move(layout));
         byte_offset += run.size;
@@ -2199,6 +2201,16 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                    << handle.transport_endpoint_
                    << ", buffer_size=" << handle.size_
                    << ", request_size=" << total_size;
+        return std::nullopt;
+    }
+    // A padded write overwrites the bytes between the logical end of the
+    // object and the end of its last block, which is only safe when the
+    // allocation reserved them. Reads just discard the padding.
+    if (op_code == TransferRequest::WRITE && io_bytes > handle.size_) {
+        LOG(ERROR) << "NoF write offset=" << handle.buffer_address_
+                   << ", size=" << total_size << " pads to " << io_bytes
+                   << " bytes, beyond the allocated buffer_size="
+                   << handle.size_;
         return std::nullopt;
     }
 
