@@ -1,9 +1,16 @@
+#include <type_traits>
 #include <gtest/gtest.h>
 
 #include "weight_management.h"
 
 namespace mooncake {
 namespace {
+
+template <typename T>
+concept HasRuntimeEndpointField = requires(T value) { value.runtime_endpoint; };
+
+template <typename T>
+concept HasTensorsField = requires(T value) { value.tensors; };
 
 WeightRevisionIdentity ValidIdentity() {
     return WeightRevisionIdentity{
@@ -25,6 +32,21 @@ WeightManifestReference ValidManifest() {
         .payload_count = 3,
         .logical_bytes = 4096,
     };
+}
+
+TEST(WeightManagementContractTest, DefinesGenerationAwareUpsertContract) {
+    EXPECT_EQ(0, static_cast<int>(WeightUpsertMode::PUT_FIRST));
+    EXPECT_EQ(1, static_cast<int>(WeightUpsertMode::DELETE_FIRST));
+
+    const WeightLineageIdentity lineage{
+        .tenant_id = "tenant-a",
+        .name_space = "production",
+        .resource_id = "llama-70b",
+        .revision = "step-100",
+    };
+    EXPECT_TRUE(ValidateWeightLineageIdentity(lineage).ok());
+    EXPECT_EQ(lineage, ToWeightLineageIdentity(ValidIdentity()));
+    EXPECT_FALSE(MakeWeightLineageMetadataKey(lineage).empty());
 }
 
 TEST(WeightManagementContractTest, ValidatesIdentityComponentsStrictly) {
