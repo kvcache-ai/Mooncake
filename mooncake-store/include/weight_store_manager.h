@@ -161,6 +161,9 @@ class WeightStoreManager {
         const ReconcileWeightRevisionRequest& request,
         size_t* member_budget = nullptr);
     WeightMetadataStore::Result<WeightResidencyOperation>
+    StartWeightResidencyOperationLocked(
+        const StartWeightResidencyOperationRequest& request, uint64_t now_ms);
+    WeightMetadataStore::Result<WeightResidencyOperation>
     PersistAndPublishWeightOperationMutation(
         const WeightOperationMutation& mutation);
     WeightMetadataStore::Result<WeightRevisionLease>
@@ -193,6 +196,7 @@ class WeightStoreManager {
     std::array<std::mutex, 4096> group_locks_;
     std::array<std::mutex, 4096> lineage_locks_;
     size_t weight_reconciliation_offset_{0};
+    size_t pressure_reconciliation_offset_{0};
     bool expire_leases_on_unit_budget_{true};
     std::mutex reconciliation_mutex_;
     size_t lineage_reconciliation_offset_{0};

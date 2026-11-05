@@ -27,6 +27,9 @@ class PendingWeightOffloadBackend : public WeightStoreBackend {
     std::vector<std::string> promotion_attempts;
     std::vector<std::string> removals;
 
+    WeightStoreMemoryPressure GetMemoryPressure() const override {
+        return {0.0, 1.0, 0.0, false};
+    }
     bool CanPublishWeightMutations() const override { return true; }
     bool CanPublishWeightLineageMutations() const override { return true; }
     PromotionQueueResult PromoteWeightObject(const TenantId&,
@@ -399,20 +402,20 @@ class WeightReconciliationTest : public MasterServiceTest {
         };
     }
 
-    WeightRevisionMetadata PublishReady(MasterService& service,
-                                        const UUID& client_id,
-                                        std::string revision) {
+    WeightRevisionMetadata PublishReady(
+        MasterService& service, const UUID& client_id, std::string revision,
+        WeightStoragePolicy policy = {
+            .preferred_residency = WeightResidencyState::HOT,
+            .mixed_hot_ratio = 0.5,
+            .migration_mode = WeightMigrationMode::MANUAL,
+        }) {
         const auto identity = Identity(std::move(revision));
         auto importing = service.BeginWeightImport(BeginWeightImportRequest{
             .identity = identity,
             .payload_group_id = {},
             .expected_payload_count = 1,
             .expected_logical_bytes = 1024,
-            .policy =
-                WeightStoragePolicy{
-                    .preferred_residency = WeightResidencyState::HOT,
-                    .migration_mode = WeightMigrationMode::MANUAL,
-                },
+            .policy = policy,
             .affinity_summary =
                 WeightAffinitySummary{
                     .affinity_count = 1,
@@ -1279,6 +1282,96 @@ TEST_F(WeightReconciliationTest, ProjectsLeaseAndOperationMetrics) {
     EXPECT_GE(
         MasterMetricManager::instance().get_weight_oldest_operation_age_ms(),
         100);
+}
+
+TEST_F(WeightReconciliationTest,
+       AutoPressurePersistsOperationBeforePhysicalMigration) {
+    MasterServiceConfig config;
+    config.eviction_high_watermark_ratio = 0.0;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    auto ready =
+        PublishReady(service, context.client_id, "step-auto-pressure",
+                     WeightStoragePolicy{
+                         .preferred_residency = WeightResidencyState::HOT,
+                         .mixed_hot_ratio = 0.5,
+                         .migration_mode = WeightMigrationMode::AUTO,
+                     });
+
+    EXPECT_EQ(1,
+              MasterServiceTestPeer(service).RunWeightReconciliationForTesting(
+                  ready.updated_at_ms + 30'001, 1));
+
+    auto view = service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = ready.identity});
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(WeightAvailabilityState::READY, view->metadata.availability);
+    EXPECT_EQ(WeightResidencyState::HOT, view->metadata.residency);
+    ASSERT_TRUE(view->metadata.operation_id.has_value());
+    auto operation = service.QueryWeightOperation(QueryWeightOperationRequest{
+        .operation_id = *view->metadata.operation_id,
+    });
+    ASSERT_TRUE(operation.has_value());
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+    EXPECT_EQ(0, operation->processed_units);
+}
+
+TEST_F(WeightReconciliationTest, AutoPressureAdvancesPastManualRevision) {
+    MasterServiceConfig config;
+    config.eviction_high_watermark_ratio = 0.0;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.StopWeightReconciliationForTesting();
+    const auto context = PrepareSimpleSegment(service);
+    const auto manual = PublishReady(service, context.client_id, "a-manual");
+    const auto automatic = PublishReady(
+        service, context.client_id, "b-auto",
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::AUTO});
+    ASSERT_LE(manual.last_accessed_at_ms, automatic.last_accessed_at_ms);
+    const auto now =
+        automatic.updated_at_ms + config.weight_migration_cooldown_ms;
+    for (int round = 0; round < 2; ++round) {
+        EXPECT_EQ(1, peer.RunWeightReconciliationForTesting(now + round, 1));
+    }
+    auto view = service.GetWeightRevision({.identity = automatic.identity});
+    ASSERT_TRUE(view);
+    ASSERT_TRUE(view->metadata.operation_id);
+    auto operation = service.QueryWeightOperation(
+        {.operation_id = *view->metadata.operation_id});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+}
+
+TEST_F(WeightReconciliationTest, AutoPressureSkipsActiveRevisionLease) {
+    MasterServiceConfig config;
+    config.eviction_high_watermark_ratio = 0.0;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    auto ready =
+        PublishReady(service, context.client_id, "step-auto-leased",
+                     WeightStoragePolicy{
+                         .preferred_residency = WeightResidencyState::HOT,
+                         .mixed_hot_ratio = 0.5,
+                         .migration_mode = WeightMigrationMode::AUTO,
+                     });
+    auto lease =
+        service.AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .holder = "reader",
+            .ttl_ms = 60'000,
+        });
+    ASSERT_TRUE(lease.has_value());
+
+    MasterServiceTestPeer(service).RunWeightReconciliationForTesting(
+        ready.updated_at_ms + 30'001, 1);
+
+    auto view = service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = ready.identity});
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(1, view->active_lease_count);
+    EXPECT_FALSE(view->metadata.operation_id.has_value());
 }
 
 }  // namespace
