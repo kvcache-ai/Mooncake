@@ -6,9 +6,22 @@
 #include <vector>
 
 #include "weight_metadata_store.h"
+#include "weight_residency_planner.h"
 #include "tenant_id.h"
 
 namespace mooncake {
+
+struct LegacyWeightMetadataSnapshotV2 {
+    uint32_t schema_version{2};
+    std::vector<WeightRevisionMetadata> metadata;
+    std::vector<WeightRevisionLease> leases;
+    std::vector<WeightResidencyOperation> operations;
+    uint64_t next_lease_id{1};
+    uint64_t next_operation_id{1};
+};
+YLT_REFL(LegacyWeightMetadataSnapshotV2, schema_version, metadata, leases,
+         operations, next_lease_id, next_operation_id);
+
 namespace {
 
 WeightRevisionIdentity Identity(std::string revision = "step-100",
@@ -78,6 +91,376 @@ WeightRevisionMetadata PublishReady(WeightMetadataStore& metadata_store) {
     auto published = metadata_store.Publish(*candidate);
     EXPECT_TRUE(published.has_value());
     return *published;
+}
+
+BeginWeightUpsertRequest UpsertRequest(
+    std::string request_id = "request-1",
+    WeightUpsertMode mode = WeightUpsertMode::PUT_FIRST) {
+    return BeginWeightUpsertRequest{
+        .request_id = std::move(request_id),
+        .mode = mode,
+        .base_identity = Identity("step-100", 7),
+        .expected_base_metadata_generation = 2,
+        .target_identity = Identity("step-100", 8),
+        .import = BeginRequest(Identity("step-100", 8)),
+    };
+}
+
+TEST(WeightMetadataStoreTest,
+     EmptyLineageRepresentationsExportCanonicalSnapshot) {
+    const WeightMetadataSnapshot expected{
+        .next_lease_id = 43,
+        .next_operation_id = 10,
+    };
+    for (const bool explicit_empty : {false, true}) {
+        auto snapshot = expected;
+        if (explicit_empty) {
+            snapshot.lineages = std::vector<WeightLineageMetadata>{};
+        }
+        WeightMetadataStore store;
+        ASSERT_TRUE(store.RestoreSnapshot(snapshot));
+        const auto exported = store.ExportSnapshot();
+        EXPECT_FALSE(exported.lineages.has_value());
+        EXPECT_EQ(43, exported.next_lease_id);
+        EXPECT_EQ(10, exported.next_operation_id);
+        EXPECT_EQ(expected, exported);
+    }
+}
+
+TEST(WeightMetadataStoreTest, UpsertClaimIsCasFencedAndIdempotent) {
+    WeightMetadataStore metadata_store;
+    auto request = UpsertRequest();
+    auto prepared = metadata_store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(prepared.has_value());
+    auto published = metadata_store.Publish(*prepared);
+    ASSERT_TRUE(published.has_value());
+    EXPECT_EQ(1, published->lineage_metadata_generation);
+    EXPECT_EQ(7, published->committed_weight_generation);
+
+    auto retry = metadata_store.PrepareBeginUpsert(request, 301);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_TRUE(retry->no_op);
+
+    auto competing =
+        metadata_store.PrepareBeginUpsert(UpsertRequest("request-2"), 302);
+    ASSERT_FALSE(competing.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, competing.error());
+}
+
+TEST(WeightMetadataStoreTest, UpsertLayoutSurvivesSnapshotAndFencesRetries) {
+    WeightMetadataStore store;
+    auto request = UpsertRequest();
+    request.import.payload_layout = {
+        {"a", 1024, "a"}, {"b", 1024, "b"}, {"c", 2048, "c"}};
+    request.import.affinity_summary.affinity_digest =
+        ComputeWeightAffinityMappingSha256(request.import.payload_layout);
+    auto prepared = store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(prepared);
+    ASSERT_TRUE(store.Publish(*prepared));
+    const auto snapshot = store.ExportSnapshot();
+    WeightMetadataStore restored;
+    ASSERT_TRUE(restored.RestoreSnapshot(snapshot));
+    const auto lineage =
+        restored.GetLineage(ToWeightLineageIdentity(request.base_identity));
+    ASSERT_TRUE(lineage);
+    ASSERT_TRUE(lineage->latest_claim);
+    EXPECT_EQ(request.import.payload_layout,
+              lineage->latest_claim->import.payload_layout);
+    auto retry = restored.PrepareBeginUpsert(request, 301);
+    ASSERT_TRUE(retry);
+    EXPECT_TRUE(retry->no_op);
+    request.import.payload_layout.front().affinity_id = "swapped";
+    EXPECT_FALSE(restored.PrepareBeginUpsert(request, 302));
+    auto corrupted = snapshot;
+    corrupted.lineages->front()
+        .latest_claim->import.payload_layout.front()
+        .size++;
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted));
+}
+
+TEST(WeightMetadataStoreTest, UpsertClaimRejectsNonIncreasingGeneration) {
+    WeightMetadataStore metadata_store;
+    auto request = UpsertRequest();
+    request.target_identity.weight_generation =
+        request.base_identity.weight_generation;
+    request.import.identity = request.target_identity;
+    auto prepared = metadata_store.PrepareBeginUpsert(request, 300);
+    ASSERT_FALSE(prepared.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, prepared.error());
+}
+
+TEST(WeightMetadataStoreTest,
+     LineageSnapshotRoundTripsAndRejectsEarlierSchemas) {
+    WeightMetadataStore metadata_store;
+    auto claim = metadata_store.PrepareBeginUpsert(UpsertRequest(), 300);
+    ASSERT_TRUE(claim.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
+
+    auto snapshot = metadata_store.ExportSnapshot();
+    ASSERT_EQ(5, snapshot.schema_version);
+    ASSERT_TRUE(snapshot.lineages.has_value());
+    ASSERT_EQ(1, snapshot.lineages->size());
+    WeightMetadataStore restored;
+    ASSERT_TRUE(restored.RestoreSnapshot(snapshot).has_value());
+    EXPECT_EQ(snapshot.lineages->front(),
+              restored.GetLineage(snapshot.lineages->front().identity).value());
+
+    for (const auto version : {2u, 3u, 4u}) {
+        snapshot.schema_version = version;
+        EXPECT_FALSE(restored.RestoreSnapshot(snapshot).has_value());
+        EXPECT_EQ(1, restored.ExportSnapshot().lineages->size());
+    }
+}
+
+TEST(WeightMetadataStoreTest, RejectsDeserializedLegacyV2SnapshotBytes) {
+    const auto bytes = struct_pack::serialize(LegacyWeightMetadataSnapshotV2{});
+    WeightMetadataSnapshot decoded;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(decoded, bytes));
+    EXPECT_EQ(2, decoded.schema_version);
+    EXPECT_FALSE(decoded.lineages.has_value());
+    WeightMetadataStore restored;
+    EXPECT_FALSE(restored.RestoreSnapshot(decoded).has_value());
+}
+
+TEST(WeightMetadataStoreTest, RejectsCorruptedLineageSnapshotRecords) {
+    WeightMetadataStore metadata_store;
+    auto claim = metadata_store.PrepareBeginUpsert(UpsertRequest(), 300);
+    ASSERT_TRUE(claim.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
+    const auto valid = metadata_store.ExportSnapshot();
+    ASSERT_TRUE(valid.lineages.has_value());
+    ASSERT_EQ(1, valid.lineages->size());
+
+    auto corrupted = valid;
+    corrupted.lineages->front().latest_claim->request_id.clear();
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->mode =
+        static_cast<WeightUpsertMode>(255);
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->phase =
+        WeightUpsertPhase::TARGET_IMPORTING;
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->phase =
+        static_cast<WeightUpsertPhase>(255);
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front()
+        .latest_claim->expected_base_metadata_generation = 0;
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->import.expected_payload_count = 0;
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->import.policy->migration_mode =
+        static_cast<WeightMigrationMode>(255);
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->import.affinity_summary = {};
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().committed_weight_generation = 999;
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+
+    corrupted = valid;
+    corrupted.lineages->front().latest_claim->updated_at_ms = 299;
+    EXPECT_FALSE(WeightMetadataStore{}.RestoreSnapshot(corrupted).has_value());
+}
+
+TEST(WeightMetadataStoreTest, NewClaimBaseMustMatchCommittedWatermark) {
+    WeightMetadataStore metadata_store;
+    auto first = UpsertRequest();
+    auto claim = metadata_store.PrepareBeginUpsert(first, 300);
+    ASSERT_TRUE(claim.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
+    auto importing = PublishBegin(metadata_store, first.import, 310);
+    auto manifest = Manifest();
+    manifest.manifest_key = MakeWeightManifestKey(first.target_identity);
+    manifest.payload_group_id = first.import.payload_group_id;
+    auto committed = metadata_store.PrepareCommitImport(
+        CommitWeightImportRequest{
+            .identity = first.target_identity,
+            .expected_metadata_generation = importing.metadata_generation,
+            .manifest = manifest,
+        },
+        320);
+    ASSERT_TRUE(committed.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*committed).has_value());
+    auto retiring = metadata_store.PrepareCommitUpsert(
+        CommitWeightUpsertRequest{
+            .request_id = first.request_id,
+            .base_identity = first.base_identity,
+            .target_identity = first.target_identity,
+        },
+        330);
+    ASSERT_TRUE(retiring.has_value());
+    auto lineage = metadata_store.Publish(*retiring);
+    ASSERT_TRUE(lineage.has_value());
+    auto completed = metadata_store.PrepareAdvanceUpsert(
+        lineage->identity, first.request_id, WeightUpsertPhase::COMPLETED, 340);
+    ASSERT_TRUE(completed.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*completed).has_value());
+
+    auto stale_base = UpsertRequest("request-2");
+    stale_base.target_identity.weight_generation = 9;
+    stale_base.import.identity = stale_base.target_identity;
+    stale_base.import.payload_group_id =
+        MakeWeightPayloadGroupId(stale_base.target_identity);
+    auto rejected = metadata_store.PrepareBeginUpsert(stale_base, 350);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, rejected.error());
+}
+
+TEST(WeightMetadataStoreTest, DeleteFirstInterruptedImportRemainsRetryable) {
+    WeightMetadataStore metadata_store;
+    auto request =
+        UpsertRequest("delete-request", WeightUpsertMode::DELETE_FIRST);
+    auto claim = metadata_store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(claim.has_value());
+    auto lineage = metadata_store.Publish(*claim);
+    ASSERT_TRUE(lineage.has_value());
+    auto importing = metadata_store.PrepareAdvanceUpsert(
+        lineage->identity, request.request_id,
+        WeightUpsertPhase::TARGET_IMPORTING, 310);
+    ASSERT_TRUE(importing.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*importing).has_value());
+    auto target = metadata_store.PrepareBeginImport(request.import, 320);
+    ASSERT_TRUE(target.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*target).has_value());
+
+    auto aborted = metadata_store.PrepareAbortUpsert(
+        AbortWeightUpsertRequest{
+            .request_id = request.request_id,
+            .base_identity = request.base_identity,
+            .target_identity = request.target_identity,
+        },
+        330);
+    ASSERT_TRUE(aborted.has_value());
+    auto after_abort = metadata_store.Publish(*aborted);
+    ASSERT_TRUE(after_abort.has_value());
+    ASSERT_TRUE(after_abort->latest_claim.has_value());
+    EXPECT_EQ(WeightUpsertPhase::TARGET_IMPORTING,
+              after_abort->latest_claim->phase);
+    EXPECT_FALSE(after_abort->latest_claim->error.empty());
+
+    auto retry = metadata_store.PrepareBeginUpsert(request, 340);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_TRUE(retry->no_op);
+    auto import_retry = metadata_store.PrepareBeginImport(request.import, 340);
+    ASSERT_TRUE(import_retry.has_value());
+    EXPECT_TRUE(import_retry->no_op);
+}
+
+TEST(WeightMetadataStoreTest, DeleteFirstCanRestartAbortedTargetGeneration) {
+    WeightMetadataStore metadata_store;
+    auto request =
+        UpsertRequest("delete-restart", WeightUpsertMode::DELETE_FIRST);
+    auto claim = metadata_store.PrepareBeginUpsert(request, 300);
+    ASSERT_TRUE(claim.has_value());
+    auto lineage = metadata_store.Publish(*claim);
+    ASSERT_TRUE(lineage.has_value());
+    auto importing_phase = metadata_store.PrepareAdvanceUpsert(
+        lineage->identity, request.request_id,
+        WeightUpsertPhase::TARGET_IMPORTING, 310);
+    ASSERT_TRUE(importing_phase.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*importing_phase).has_value());
+    auto begin = metadata_store.PrepareBeginImport(request.import, 320);
+    ASSERT_TRUE(begin.has_value());
+    auto importing = metadata_store.Publish(*begin);
+    ASSERT_TRUE(importing.has_value());
+    auto abort = metadata_store.PrepareAbortImport(
+        AbortWeightImportRequest{
+            .identity = request.target_identity,
+            .expected_metadata_generation = importing->metadata_generation,
+        },
+        330);
+    ASSERT_TRUE(abort.has_value());
+    auto deleting = metadata_store.Publish(*abort);
+    ASSERT_TRUE(deleting.has_value());
+    auto finish = metadata_store.PrepareFinishDelete(
+        request.target_identity, deleting->metadata_generation, 340);
+    ASSERT_TRUE(finish.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*finish).has_value());
+
+    auto retry = metadata_store.PrepareBeginImport(request.import, 350, true);
+    ASSERT_TRUE(retry.has_value());
+    auto restarted = metadata_store.Publish(*retry);
+    ASSERT_TRUE(restarted.has_value());
+    EXPECT_EQ(WeightAvailabilityState::IMPORTING, restarted->availability);
+    EXPECT_GT(restarted->metadata_generation, deleting->metadata_generation);
+
+    auto competing = metadata_store.PrepareBeginUpsert(
+        UpsertRequest("different-request", WeightUpsertMode::DELETE_FIRST),
+        360);
+    ASSERT_FALSE(competing.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, competing.error());
+}
+
+TEST(WeightMetadataStoreTest, ConcurrentUpsertClaimsPublishOnlyOneSuccessor) {
+    WeightMetadataStore metadata_store;
+    auto first =
+        metadata_store.PrepareBeginUpsert(UpsertRequest("request-1"), 300);
+    auto second =
+        metadata_store.PrepareBeginUpsert(UpsertRequest("request-2"), 300);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(metadata_store.Publish(*first).has_value());
+    auto rejected = metadata_store.Publish(*second);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, rejected.error());
+}
+
+TEST(WeightMetadataStoreTest, DirectDeleteCannotBypassActiveUpsertClaim) {
+    WeightMetadataStore metadata_store;
+    auto ready = PublishReady(metadata_store);
+    auto claim = metadata_store.PrepareBeginUpsert(UpsertRequest(), 300);
+    ASSERT_TRUE(claim.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*claim).has_value());
+    auto deletion = metadata_store.PrepareDelete(
+        DeleteWeightRevisionRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+        },
+        301);
+    ASSERT_FALSE(deletion.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, deletion.error());
+}
+
+TEST(WeightMetadataStoreTest, UpsertFenceRejectsColdRecoveryOfOldGeneration) {
+    WeightMetadataStore store;
+    const auto ready = PublishReady(store);
+    auto snapshot = store.ExportSnapshot();
+    snapshot.metadata.front().committed_cold_replicas.push_back(
+        WeightColdReplicaToken{.key = "tensor-0",
+                               .size = 1024,
+                               .writer = {1, 2},
+                               .original_owner = {3, 4},
+                               .reservation = 9,
+                               .checksum = std::nullopt,
+                               .affinity_id = "tensor-0",
+                               .current_owner = {3, 4}});
+    ASSERT_TRUE(store.RestoreSnapshot(snapshot));
+    ASSERT_TRUE(
+        store.GetColdReplica(ready.manifest.payload_group_id, "tensor-0", 9));
+    auto claim = store.PrepareBeginUpsert(
+        UpsertRequest("delete-first", WeightUpsertMode::DELETE_FIRST), 300);
+    ASSERT_TRUE(claim);
+    ASSERT_TRUE(store.Publish(*claim));
+    EXPECT_FALSE(
+        store.GetColdReplica(ready.manifest.payload_group_id, "tensor-0", 9));
+    EXPECT_FALSE(store.PrepareReattachColdReplica(ready.identity, 9, {3, 4},
+                                                  {5, 6}, 301));
 }
 
 TEST(WeightMetadataStoreTest, ColdReattachPersistsOwnerAndRejectsStaleCas) {
@@ -348,6 +731,9 @@ TEST(WeightMetadataStoreTest, LeaseExpiryIsGenerationFencedAndIdempotent) {
     ASSERT_TRUE(candidate.has_value());
     auto lease = metadata_store.Publish(*candidate);
     ASSERT_TRUE(lease.has_value());
+    auto accessed = metadata_store.Get(ready.identity, 300);
+    ASSERT_TRUE(accessed.has_value());
+    EXPECT_EQ(300, accessed->metadata.last_accessed_at_ms);
     EXPECT_TRUE(metadata_store.HasActiveLease(ready.identity,
                                               ready.metadata_generation, 349));
     EXPECT_TRUE(metadata_store.HasActiveLease(
@@ -856,7 +1242,8 @@ TEST(WeightMetadataStoreTest,
     EXPECT_EQ(400, retried->updated_at_ms);
 }
 
-TEST(WeightMetadataStoreTest, GroupProjectionPreservesTenantAndDeletingGroups) {
+TEST(WeightMetadataStoreTest,
+     ManagedGroupLookupPreservesTenantAndDeletingGroups) {
     WeightMetadataStore metadata_store;
     auto first_identity = Identity();
     auto second_identity = first_identity;
@@ -1360,6 +1747,71 @@ TEST(WeightMetadataStoreTest, DeletedTombstoneRetryRequiresGenerationFence) {
     EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale.error());
 }
 
+TEST(WeightPolicyStateTest, UpdatePolicyPreservesMonotonicTimeOnClockRollback) {
+    for (const auto mode :
+         {WeightMigrationMode::MANUAL, WeightMigrationMode::PINNED}) {
+        WeightMetadataStore metadata_store;
+        const auto ready = PublishReady(metadata_store);
+        auto update = metadata_store.PrepareUpdatePolicy(
+            UpdateWeightPolicyRequest{
+                .identity = ready.identity,
+                .expected_metadata_generation = ready.metadata_generation,
+                .policy = {.preferred_residency = WeightResidencyState::COLD,
+                           .migration_mode = mode},
+            },
+            50);
+        ASSERT_TRUE(update.has_value());
+        auto published = metadata_store.Publish(*update);
+        ASSERT_TRUE(published.has_value());
+        EXPECT_EQ(ready.updated_at_ms, published->updated_at_ms);
+        if (update->operation.has_value()) {
+            EXPECT_EQ(ready.updated_at_ms, update->operation->started_at_ms);
+            EXPECT_EQ(ready.updated_at_ms, update->operation->updated_at_ms);
+        }
+        WeightMetadataStore restored;
+        ASSERT_TRUE(restored.RestoreSnapshot(metadata_store.ExportSnapshot())
+                        .has_value());
+        EXPECT_EQ(metadata_store.ExportSnapshot(), restored.ExportSnapshot());
+    }
+}
+
+TEST(WeightPolicyStateTest, UpdatePinnedPolicyRetryKeepsPendingConvergence) {
+    WeightMetadataStore metadata_store;
+    const auto ready = PublishReady(metadata_store);
+    const UpdateWeightPolicyRequest request{
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::MIXED,
+                   .mixed_hot_ratio = 0.3,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    auto update = metadata_store.PrepareUpdatePolicy(request, 300);
+    ASSERT_TRUE(update.has_value());
+    auto published = metadata_store.Publish(*update);
+    ASSERT_TRUE(published.has_value());
+    const auto pending = metadata_store.ExportSnapshot();
+    for (const auto generation :
+         {ready.metadata_generation, published->metadata_generation}) {
+        auto retry_request = request;
+        retry_request.expected_metadata_generation = generation;
+        auto retry = metadata_store.PrepareUpdatePolicy(retry_request, 301);
+        ASSERT_TRUE(retry.has_value());
+        EXPECT_TRUE(retry->no_op);
+        ASSERT_TRUE(metadata_store.Publish(*retry).has_value());
+        EXPECT_EQ(pending, metadata_store.ExportSnapshot());
+    }
+    auto stale = request;
+    stale.expected_metadata_generation = 99;
+    auto stale_retry = metadata_store.PrepareUpdatePolicy(stale, 302);
+    ASSERT_FALSE(stale_retry.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale_retry.error());
+    auto different = request;
+    different.policy.mixed_hot_ratio = 0.4;
+    auto blocked = metadata_store.PrepareUpdatePolicy(different, 302);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, blocked.error());
+}
+
 TEST(WeightMetadataStoreTest, OnlyOneConcurrentCasCandidatePublishes) {
     WeightMetadataStore metadata_store;
     auto importing = PublishBegin(metadata_store, BeginRequest());
@@ -1555,78 +2007,6 @@ TEST(WeightPolicyStateTest, UpdatePinnedPolicyPublishesConvergenceAtomically) {
         EXPECT_FALSE(converged->metadata.operation_id.has_value());
         EXPECT_EQ(target, converged->metadata.residency);
     }
-}
-
-TEST(WeightPolicyStateTest, UpdatePolicyPreservesMonotonicTimeOnClockRollback) {
-    for (const auto mode :
-         {WeightMigrationMode::MANUAL, WeightMigrationMode::PINNED}) {
-        WeightMetadataStore metadata_store;
-        const auto ready = PublishPolicyCommit(
-            metadata_store,
-            WeightStoragePolicy{
-                .preferred_residency = WeightResidencyState::HOT,
-            });
-        auto update = metadata_store.PrepareUpdatePolicy(
-            UpdateWeightPolicyRequest{
-                .identity = ready.identity,
-                .expected_metadata_generation = ready.metadata_generation,
-                .policy = {.preferred_residency = WeightResidencyState::COLD,
-                           .migration_mode = mode},
-            },
-            50);
-        ASSERT_TRUE(update.has_value());
-        auto published = metadata_store.Publish(*update);
-        ASSERT_TRUE(published.has_value());
-        EXPECT_EQ(ready.updated_at_ms, published->updated_at_ms);
-        if (update->operation.has_value()) {
-            EXPECT_EQ(ready.updated_at_ms, update->operation->started_at_ms);
-            EXPECT_EQ(ready.updated_at_ms, update->operation->updated_at_ms);
-        }
-        WeightMetadataStore restored;
-        ASSERT_TRUE(restored.RestoreSnapshot(metadata_store.ExportSnapshot())
-                        .has_value());
-        EXPECT_EQ(metadata_store.ExportSnapshot(), restored.ExportSnapshot());
-    }
-}
-
-TEST(WeightPolicyStateTest, UpdatePinnedPolicyRetryKeepsPendingConvergence) {
-    WeightMetadataStore metadata_store;
-    const auto ready = PublishPolicyCommit(
-        metadata_store, WeightStoragePolicy{
-                            .preferred_residency = WeightResidencyState::HOT,
-                        });
-    const UpdateWeightPolicyRequest request{
-        .identity = ready.identity,
-        .expected_metadata_generation = ready.metadata_generation,
-        .policy = {.preferred_residency = WeightResidencyState::MIXED,
-                   .mixed_hot_ratio = 0.3,
-                   .migration_mode = WeightMigrationMode::PINNED},
-    };
-    auto update = metadata_store.PrepareUpdatePolicy(request, 300);
-    ASSERT_TRUE(update.has_value());
-    auto published = metadata_store.Publish(*update);
-    ASSERT_TRUE(published.has_value());
-    const auto pending = metadata_store.ExportSnapshot();
-    for (const auto generation :
-         {ready.metadata_generation, published->metadata_generation}) {
-        auto retry_request = request;
-        retry_request.expected_metadata_generation = generation;
-        auto retry = metadata_store.PrepareUpdatePolicy(retry_request, 301);
-        ASSERT_TRUE(retry.has_value());
-        EXPECT_TRUE(retry->no_op);
-        ASSERT_TRUE(metadata_store.Publish(*retry).has_value());
-        EXPECT_EQ(pending, metadata_store.ExportSnapshot());
-    }
-    auto stale = request;
-    stale.expected_metadata_generation = 99;
-    auto stale_retry = metadata_store.PrepareUpdatePolicy(stale, 302);
-    ASSERT_FALSE(stale_retry.has_value());
-    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale_retry.error());
-    auto different = request;
-    different.policy.mixed_hot_ratio = 0.4;
-    auto blocked = metadata_store.PrepareUpdatePolicy(different, 302);
-    ASSERT_FALSE(blocked.has_value());
-    EXPECT_EQ(WeightManagementError::BUSY, blocked.error());
 }
 
 TEST(WeightPolicyStateTest, UpdateAcceptsPinnedPolicyWithSatisfiedTarget) {
@@ -1856,6 +2236,110 @@ TEST(WeightPolicyStateTest, TracksUnitAndByteProgress) {
     EXPECT_EQ(2, published->total_units);
     EXPECT_EQ(1024, published->processed_bytes);
     EXPECT_EQ(4096, published->total_bytes);
+}
+
+TEST(WeightMetadataStoreTest, GroupProjectionPreservesTenantAndDeletingGroups) {
+    WeightMetadataStore metadata_store;
+    auto first_identity = Identity();
+    auto second_identity = first_identity;
+    second_identity.tenant_id = "tenant-b";
+    const auto first =
+        PublishBegin(metadata_store, BeginRequest(first_identity));
+    const auto second =
+        PublishBegin(metadata_store, BeginRequest(second_identity));
+    auto abort = metadata_store.PrepareAbortImport(
+        AbortWeightImportRequest{
+            .identity = first_identity,
+            .expected_metadata_generation = first.metadata_generation,
+        },
+        200);
+    ASSERT_TRUE(abort.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*abort).has_value());
+    EXPECT_NE(first.manifest.payload_group_id,
+              second.manifest.payload_group_id);
+    EXPECT_TRUE(metadata_store.IsManagedGroup(first.manifest.payload_group_id));
+    EXPECT_TRUE(
+        metadata_store.IsManagedGroup(second.manifest.payload_group_id));
+    EXPECT_FALSE(metadata_store.AllowsGroupMemberMutation(
+        first.manifest.payload_group_id));
+    EXPECT_TRUE(metadata_store.AllowsGroupMemberMutation(
+        second.manifest.payload_group_id));
+}
+
+TEST(WeightPolicyStateTest, UpdatePinnedMixedAcceptsClosestAffinityRatio) {
+    const auto plan =
+        PlanMixedWeightResidency({{.affinity_id = "a", .logical_bytes = 3},
+                                  {.affinity_id = "b", .logical_bytes = 7}},
+                                 0.5);
+    ASSERT_TRUE(plan.has_value());
+    const double observed_ratio = static_cast<double>(plan->hot_logical_bytes) /
+                                  plan->total_logical_bytes;
+    ASSERT_NE(0.5, observed_ratio);
+    WeightMetadataStore metadata_store;
+    const auto migrating = PublishPolicyCommit(metadata_store);
+    ASSERT_TRUE(migrating.operation_id.has_value());
+    auto finish = metadata_store.PrepareFinishOperation(
+        *migrating.operation_id, WeightResidencyState::MIXED, 0.3, 250);
+    ASSERT_TRUE(finish.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*finish).has_value());
+    const auto ready = metadata_store.Get(migrating.identity, 251);
+    ASSERT_TRUE(ready.has_value());
+    UpdateWeightPolicyRequest request{
+        .identity = migrating.identity,
+        .expected_metadata_generation = ready->metadata.metadata_generation,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::MIXED,
+                .mixed_hot_ratio = 0.5,
+                .migration_mode = WeightMigrationMode::PINNED,
+            },
+    };
+    auto accepted = metadata_store.PrepareUpdatePolicy(request, 301);
+    ASSERT_TRUE(accepted.has_value());
+    ASSERT_TRUE(accepted->operation.has_value());
+    EXPECT_EQ(0.5, accepted->operation->target_hot_ratio);
+    auto published = metadata_store.Publish(*accepted);
+    ASSERT_TRUE(published.has_value());
+    EXPECT_EQ(request.policy, published->policy);
+    ASSERT_TRUE(published->operation_id.has_value());
+    auto converged = metadata_store.PrepareFinishOperation(
+        *published->operation_id, WeightResidencyState::MIXED, observed_ratio,
+        400);
+    ASSERT_TRUE(converged.has_value());
+    ASSERT_TRUE(metadata_store.Publish(*converged).has_value());
+    const auto current = metadata_store.Get(migrating.identity, 401);
+    ASSERT_TRUE(current.has_value());
+    EXPECT_FALSE(current->metadata.operation_id.has_value());
+    EXPECT_DOUBLE_EQ(observed_ratio, current->metadata.observed_hot_ratio);
+}
+
+TEST(WeightPolicyStateTest, ManualPolicyUpdateDoesNotStartMigration) {
+    WeightMetadataStore metadata_store;
+    auto ready = PublishPolicyCommit(
+        metadata_store, WeightStoragePolicy{
+                            .preferred_residency = WeightResidencyState::HOT,
+                            .mixed_hot_ratio = 0.5,
+                            .migration_mode = WeightMigrationMode::MANUAL,
+                        });
+    auto update = metadata_store.PrepareUpdatePolicy(
+        UpdateWeightPolicyRequest{
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::COLD,
+                    .mixed_hot_ratio = 0.5,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+        },
+        300);
+
+    ASSERT_TRUE(update.has_value());
+    EXPECT_FALSE(update->operation.has_value());
+    auto updated = metadata_store.Publish(*update);
+    ASSERT_TRUE(updated.has_value());
+    EXPECT_FALSE(updated->operation_id.has_value());
+    EXPECT_EQ(WeightResidencyState::HOT, updated->residency);
 }
 
 }  // namespace

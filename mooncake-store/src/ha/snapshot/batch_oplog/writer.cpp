@@ -142,8 +142,13 @@ BatchOpLogSnapshotWriter::Stage(const BatchOpLogSnapshotSource& source,
         source.metadata_store.SnapshotObjectReplicas();
 
     ha::BatchOpLogSnapshotManifest manifest;
-    const bool has_weight_state = weight_metadata != WeightMetadataSnapshot{} ||
-                                  object_storage.target.has_value();
+    const auto& weights = weight_metadata;
+    const bool has_weight_state =
+        !weights.metadata.empty() || !weights.leases.empty() ||
+        !weights.operations.empty() || weights.next_lease_id != 1 ||
+        weights.next_operation_id != 1 ||
+        (weights.lineages.has_value() && !weights.lineages->empty()) ||
+        object_storage.target.has_value();
     if (has_weight_state) {
         manifest.schema_version = ha::kBatchOpLogWeightSnapshotSchemaVersion;
         manifest.snapshot_format = ha::kBatchOpLogWeightSnapshotFormat;
