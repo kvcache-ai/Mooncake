@@ -720,12 +720,9 @@ inline WeightValidationResult ValidateWeightStoragePolicy(
         policy.mixed_hot_ratio <= 0.0 || policy.mixed_hot_ratio >= 1.0) {
         return WeightValidationResult::Failure("invalid mixed_hot_ratio");
     }
-    if (policy.migration_mode == WeightMigrationMode::AUTO) {
-        return WeightValidationResult::Failure(
-            "AUTO migration is not supported yet");
-    }
     if (policy.migration_mode != WeightMigrationMode::PINNED &&
-        policy.migration_mode != WeightMigrationMode::MANUAL) {
+        policy.migration_mode != WeightMigrationMode::MANUAL &&
+        policy.migration_mode != WeightMigrationMode::AUTO) {
         return WeightValidationResult::Failure("invalid migration_mode");
     }
     return WeightValidationResult::Success();

@@ -122,7 +122,7 @@ TEST(WeightManagementContractTest, RejectsInvalidStoragePolicyEnums) {
     EXPECT_EQ(WeightMigrationMode::MANUAL, policy.migration_mode);
     EXPECT_TRUE(ValidateWeightStoragePolicy(policy).ok());
     policy.migration_mode = WeightMigrationMode::AUTO;
-    EXPECT_FALSE(ValidateWeightStoragePolicy(policy).ok());
+    EXPECT_TRUE(ValidateWeightStoragePolicy(policy).ok());
     policy.migration_mode = static_cast<WeightMigrationMode>(255);
     EXPECT_FALSE(ValidateWeightStoragePolicy(policy).ok());
 }
