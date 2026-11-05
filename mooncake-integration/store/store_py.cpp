@@ -2636,6 +2636,41 @@ uintptr_t get_free_func_addr() {
     return reinterpret_cast<uintptr_t>(&hugepage_memory_free);
 }
 
+template <typename T>
+py::tuple weight_rpc_result_to_python(WeightRpcResult<T> result) {
+    if (!result) {
+        return py::make_tuple(py::none(), 0, toInt(result.error()));
+    }
+    if (!*result) {
+        return py::make_tuple(py::none(), static_cast<int>(result->error()), 0);
+    }
+    return py::make_tuple(py::cast(std::move(result->value())), 0, 0);
+}
+
+template <>
+py::tuple weight_rpc_result_to_python(WeightRpcResult<void> result) {
+    if (!result) {
+        return py::make_tuple(py::none(), 0, toInt(result.error()));
+    }
+    if (!*result) {
+        return py::make_tuple(py::none(), static_cast<int>(result->error()), 0);
+    }
+    return py::make_tuple(true, 0, 0);
+}
+
+WeightRevisionIdentity make_weight_revision_identity(
+    const std::string &tenant_id, const std::string &name_space,
+    const std::string &resource_id, const std::string &revision,
+    uint64_t weight_generation) {
+    return WeightRevisionIdentity{
+        .tenant_id = tenant_id,
+        .name_space = name_space,
+        .resource_id = resource_id,
+        .revision = revision,
+        .weight_generation = weight_generation,
+    };
+}
+
 class MooncakeDistributedNoFRegisterPyWrapper {
    public:
     std::shared_ptr<NoFRegisterClient> register_{nullptr};
@@ -3076,6 +3111,175 @@ NB_MODULE(_store, m) {
         .value("MAMBA", KVCacheKind::MAMBA)
         .value("LINEAR", KVCacheKind::LINEAR)
         .export_values();
+
+    py::enum_<WeightAvailabilityState>(m, "WeightAvailabilityState")
+        .value("IMPORTING", WeightAvailabilityState::IMPORTING)
+        .value("READY", WeightAvailabilityState::READY)
+        .value("DEGRADED", WeightAvailabilityState::DEGRADED)
+        .value("DELETING", WeightAvailabilityState::DELETING)
+        .value("DELETED", WeightAvailabilityState::DELETED);
+    py::enum_<WeightResidencyState>(m, "WeightResidencyState")
+        .value("UNKNOWN", WeightResidencyState::UNKNOWN)
+        .value("HOT", WeightResidencyState::HOT)
+        .value("COLD", WeightResidencyState::COLD)
+        .value("MIXED", WeightResidencyState::MIXED)
+        .value("ABSENT", WeightResidencyState::ABSENT);
+    py::enum_<WeightMigrationMode>(m, "WeightMigrationMode")
+        .value("PINNED", WeightMigrationMode::PINNED)
+        .value("MANUAL", WeightMigrationMode::MANUAL)
+        .value("AUTO", WeightMigrationMode::AUTO);
+    py::enum_<WeightOperationKind>(m, "WeightOperationKind")
+        .value("MIGRATING", WeightOperationKind::MIGRATING)
+        .value("REPAIRING", WeightOperationKind::REPAIRING);
+    py::enum_<WeightUpsertMode>(m, "WeightUpsertMode")
+        .value("PUT_FIRST", WeightUpsertMode::PUT_FIRST)
+        .value("DELETE_FIRST", WeightUpsertMode::DELETE_FIRST);
+    py::enum_<WeightUpsertPhase>(m, "WeightUpsertPhase")
+        .value("PREPARING_TARGET", WeightUpsertPhase::PREPARING_TARGET)
+        .value("DELETING_BASE", WeightUpsertPhase::DELETING_BASE)
+        .value("TARGET_IMPORTING", WeightUpsertPhase::TARGET_IMPORTING)
+        .value("RETIRING_BASE", WeightUpsertPhase::RETIRING_BASE)
+        .value("COMPLETED", WeightUpsertPhase::COMPLETED)
+        .value("ABORTED", WeightUpsertPhase::ABORTED);
+    py::enum_<WeightManagementError>(m, "WeightManagementError")
+        .value("INVALID_ARGUMENT", WeightManagementError::INVALID_ARGUMENT)
+        .value("NOT_FOUND", WeightManagementError::NOT_FOUND)
+        .value("CONFLICT", WeightManagementError::CONFLICT)
+        .value("STALE_GENERATION", WeightManagementError::STALE_GENERATION)
+        .value("NOT_READY", WeightManagementError::NOT_READY)
+        .value("BUSY", WeightManagementError::BUSY)
+        .value("LEASE_EXPIRED", WeightManagementError::LEASE_EXPIRED)
+        .value("GENERATION_EXHAUSTED",
+               WeightManagementError::GENERATION_EXHAUSTED)
+        .value("DURABILITY_FAILED", WeightManagementError::DURABILITY_FAILED)
+        .value("POLICY_UNSATISFIABLE",
+               WeightManagementError::POLICY_UNSATISFIABLE);
+
+    py::class_<WeightRevisionIdentity>(m, "WeightRevisionIdentity")
+        .def_prop_ro(
+            "tenant_id",
+            [](const WeightRevisionIdentity &value) { return value.tenant_id; })
+        .def_prop_ro("namespace",
+                     [](const WeightRevisionIdentity &value) {
+                         return value.name_space;
+                     })
+        .def_prop_ro("name_space",
+                     [](const WeightRevisionIdentity &value) {
+                         return value.name_space;
+                     })
+        .def_ro("resource_id", &WeightRevisionIdentity::resource_id)
+        .def_ro("revision", &WeightRevisionIdentity::revision)
+        .def_ro("weight_generation",
+                &WeightRevisionIdentity::weight_generation);
+    py::class_<WeightManifestReference>(m, "WeightManifestReference")
+        .def_ro("manifest_key", &WeightManifestReference::manifest_key)
+        .def_ro("manifest_sha256", &WeightManifestReference::manifest_sha256)
+        .def_ro("payload_group_id", &WeightManifestReference::payload_group_id)
+        .def_ro("payload_keys_sha256",
+                &WeightManifestReference::payload_keys_sha256)
+        .def_ro("payload_count", &WeightManifestReference::payload_count)
+        .def_ro("logical_bytes", &WeightManifestReference::logical_bytes);
+    py::class_<WeightStoragePolicy>(m, "WeightStoragePolicy")
+        .def_ro("preferred_residency",
+                &WeightStoragePolicy::preferred_residency)
+        .def_ro("mixed_hot_ratio", &WeightStoragePolicy::mixed_hot_ratio)
+        .def_ro("migration_mode", &WeightStoragePolicy::migration_mode);
+    py::class_<WeightAffinityMappingEntry>(m, "WeightAffinityMappingEntry")
+        .def(py::init<std::string, uint64_t, std::string>(), py::arg("key"),
+             py::arg("size"), py::arg("affinity_id"))
+        .def_ro("key", &WeightAffinityMappingEntry::key)
+        .def_ro("size", &WeightAffinityMappingEntry::size)
+        .def_ro("affinity_id", &WeightAffinityMappingEntry::affinity_id);
+    py::class_<WeightAffinitySummary>(m, "WeightAffinitySummary")
+        .def_ro("affinity_count", &WeightAffinitySummary::affinity_count)
+        .def_ro("affinity_digest", &WeightAffinitySummary::affinity_digest);
+    py::class_<WeightLineageIdentity>(m, "WeightLineageIdentity")
+        .def_prop_ro(
+            "tenant_id",
+            [](const WeightLineageIdentity &value) { return value.tenant_id; })
+        .def_prop_ro(
+            "namespace",
+            [](const WeightLineageIdentity &value) { return value.name_space; })
+        .def_ro("resource_id", &WeightLineageIdentity::resource_id)
+        .def_ro("revision", &WeightLineageIdentity::revision);
+    py::class_<WeightUpsertImportSummary>(m, "WeightUpsertImportSummary")
+        .def_ro("payload_group_id",
+                &WeightUpsertImportSummary::payload_group_id)
+        .def_ro("expected_payload_count",
+                &WeightUpsertImportSummary::expected_payload_count)
+        .def_ro("expected_logical_bytes",
+                &WeightUpsertImportSummary::expected_logical_bytes)
+        .def_ro("policy", &WeightUpsertImportSummary::policy)
+        .def_ro("affinity_summary",
+                &WeightUpsertImportSummary::affinity_summary);
+    py::class_<WeightUpsertClaim>(m, "WeightUpsertClaim")
+        .def_ro("request_id", &WeightUpsertClaim::request_id)
+        .def_ro("base_identity", &WeightUpsertClaim::base_identity)
+        .def_ro("target_identity", &WeightUpsertClaim::target_identity)
+        .def_ro("mode", &WeightUpsertClaim::mode)
+        .def_ro("phase", &WeightUpsertClaim::phase)
+        .def_ro("expected_base_metadata_generation",
+                &WeightUpsertClaim::expected_base_metadata_generation)
+        .def_ro("import_summary", &WeightUpsertClaim::import)
+        .def_ro("created_at_ms", &WeightUpsertClaim::created_at_ms)
+        .def_ro("updated_at_ms", &WeightUpsertClaim::updated_at_ms)
+        .def_ro("error", &WeightUpsertClaim::error);
+    py::class_<WeightLineageMetadata>(m, "WeightLineageMetadata")
+        .def_ro("identity", &WeightLineageMetadata::identity)
+        .def_ro("lineage_metadata_generation",
+                &WeightLineageMetadata::lineage_metadata_generation)
+        .def_ro("committed_weight_generation",
+                &WeightLineageMetadata::committed_weight_generation)
+        .def_ro("latest_claim", &WeightLineageMetadata::latest_claim);
+    py::class_<WeightRevisionMetadata>(m, "WeightRevisionMetadata")
+        .def_ro("identity", &WeightRevisionMetadata::identity)
+        .def_ro("manifest", &WeightRevisionMetadata::manifest)
+        .def_ro("policy", &WeightRevisionMetadata::policy)
+        .def_ro("availability", &WeightRevisionMetadata::availability)
+        .def_ro("residency", &WeightRevisionMetadata::residency)
+        .def_ro("operation_id", &WeightRevisionMetadata::operation_id)
+        .def_ro("affinity_count", &WeightRevisionMetadata::affinity_count)
+        .def_ro("affinity_digest", &WeightRevisionMetadata::affinity_digest)
+        .def_ro("observed_hot_ratio",
+                &WeightRevisionMetadata::observed_hot_ratio)
+        .def_ro("metadata_generation",
+                &WeightRevisionMetadata::metadata_generation)
+        .def_ro("created_at_ms", &WeightRevisionMetadata::created_at_ms)
+        .def_ro("updated_at_ms", &WeightRevisionMetadata::updated_at_ms)
+        .def_ro("last_accessed_at_ms",
+                &WeightRevisionMetadata::last_accessed_at_ms);
+    py::class_<WeightRevisionLease>(m, "WeightRevisionLease")
+        .def_ro("lease_id", &WeightRevisionLease::lease_id)
+        .def_ro("identity", &WeightRevisionLease::identity)
+        .def_ro("holder", &WeightRevisionLease::holder)
+        .def_ro("expires_at_ms", &WeightRevisionLease::expires_at_ms)
+        .def_ro("fenced_metadata_generation",
+                &WeightRevisionLease::fenced_metadata_generation);
+    py::class_<WeightRevisionView>(m, "WeightRevisionView")
+        .def_ro("metadata", &WeightRevisionView::metadata)
+        .def_ro("active_lease_count", &WeightRevisionView::active_lease_count)
+        .def_ro("nearest_lease_expiry_ms",
+                &WeightRevisionView::nearest_lease_expiry_ms);
+    py::class_<ListWeightRevisionsResponse>(m, "WeightRevisionPage")
+        .def_ro("revisions", &ListWeightRevisionsResponse::revisions)
+        .def_ro("next_page_token",
+                &ListWeightRevisionsResponse::next_page_token);
+    py::class_<WeightResidencyOperation>(m, "WeightResidencyOperation")
+        .def_ro("operation_id", &WeightResidencyOperation::operation_id)
+        .def_ro("identity", &WeightResidencyOperation::identity)
+        .def_ro("kind", &WeightResidencyOperation::kind)
+        .def_ro("target_residency", &WeightResidencyOperation::target_residency)
+        .def_ro("target_hot_ratio", &WeightResidencyOperation::target_hot_ratio)
+        .def_ro("fenced_metadata_generation",
+                &WeightResidencyOperation::fenced_metadata_generation)
+        .def_ro("started_at_ms", &WeightResidencyOperation::started_at_ms)
+        .def_ro("updated_at_ms", &WeightResidencyOperation::updated_at_ms)
+        .def_ro("processed_units", &WeightResidencyOperation::processed_units)
+        .def_ro("total_units", &WeightResidencyOperation::total_units)
+        .def_ro("processed_bytes", &WeightResidencyOperation::processed_bytes)
+        .def_ro("total_bytes", &WeightResidencyOperation::total_bytes)
+        .def_ro("cursor", &WeightResidencyOperation::cursor)
+        .def_ro("message", &WeightResidencyOperation::message);
 
     py::enum_<SoftPinAction>(m, "SoftPinAction")
         .value("PRESERVE", SoftPinAction::PRESERVE)
