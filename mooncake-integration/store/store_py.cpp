@@ -20,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 
 #include "pyclient.h"
@@ -2636,26 +2637,29 @@ uintptr_t get_free_func_addr() {
     return reinterpret_cast<uintptr_t>(&hugepage_memory_free);
 }
 
-template <typename T>
-py::tuple weight_rpc_result_to_python(WeightRpcResult<T> result) {
+template <typename T, typename Request>
+py::tuple call_weight_rpc(
+    std::shared_ptr<PyClient> client,
+    WeightRpcResult<T> (PyClient::*method)(const Request &),
+    const Request &request) {
+    if (!client) {
+        return py::make_tuple(py::none(), 0, toInt(ErrorCode::INVALID_PARAMS));
+    }
+    auto result = [&] {
+        py::gil_scoped_release release;
+        return ((*client).*method)(request);
+    }();
     if (!result) {
         return py::make_tuple(py::none(), 0, toInt(result.error()));
     }
     if (!*result) {
         return py::make_tuple(py::none(), static_cast<int>(result->error()), 0);
     }
-    return py::make_tuple(py::cast(std::move(result->value())), 0, 0);
-}
-
-template <>
-py::tuple weight_rpc_result_to_python(WeightRpcResult<void> result) {
-    if (!result) {
-        return py::make_tuple(py::none(), 0, toInt(result.error()));
+    if constexpr (std::is_void_v<T>) {
+        return py::make_tuple(true, 0, 0);
+    } else {
+        return py::make_tuple(py::cast(std::move(result->value())), 0, 0);
     }
-    if (!*result) {
-        return py::make_tuple(py::none(), static_cast<int>(result->error()), 0);
-    }
-    return py::make_tuple(true, 0, 0);
 }
 
 WeightRevisionIdentity make_weight_revision_identity(
@@ -5156,6 +5160,430 @@ NB_MODULE(_store, m) {
             py::arg("task_id"),
             "Cancel a pending task immediately or request cancellation of a "
             "processing task. Returns an error code. Query the final status.");
+
+    store_cls.def(
+        "begin_weight_import",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           const std::string &payload_group_id, uint64_t expected_payload_count,
+           uint64_t expected_logical_bytes, bool has_policy,
+           uint8_t preferred_residency, double mixed_hot_ratio,
+           uint8_t migration_mode, uint64_t affinity_count,
+           const std::string &affinity_digest,
+           const std::vector<WeightAffinityMappingEntry> &payload_layout) {
+            auto request = BeginWeightImportRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .payload_group_id = payload_group_id,
+                .expected_payload_count = expected_payload_count,
+                .expected_logical_bytes = expected_logical_bytes,
+                .policy = has_policy
+                              ? std::optional<WeightStoragePolicy>(
+                                    WeightStoragePolicy{
+                                        .preferred_residency =
+                                            static_cast<WeightResidencyState>(
+                                                preferred_residency),
+                                        .mixed_hot_ratio = mixed_hot_ratio,
+                                        .migration_mode =
+                                            static_cast<WeightMigrationMode>(
+                                                migration_mode),
+                                    })
+                              : std::nullopt,
+                .affinity_summary =
+                    WeightAffinitySummary{
+                        .affinity_count = affinity_count,
+                        .affinity_digest = affinity_digest,
+                    },
+                .payload_layout = payload_layout,
+            };
+            return call_weight_rpc(self.store_, &PyClient::begin_weight_import,
+                                   request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("payload_group_id"), py::arg("expected_payload_count"),
+        py::arg("expected_logical_bytes"), py::arg("has_policy"),
+        py::arg("preferred_residency"), py::arg("mixed_hot_ratio"),
+        py::arg("migration_mode"), py::arg("affinity_count"),
+        py::arg("affinity_digest"), py::arg("payload_layout"));
+    store_cls.def(
+        "begin_weight_upsert",
+        [](MooncakeStorePyWrapper &self, const std::string &request_id,
+           uint8_t mode, const std::string &base_tenant_id,
+           const std::string &base_namespace,
+           const std::string &base_resource_id,
+           const std::string &base_revision, uint64_t base_generation,
+           uint64_t expected_base_metadata_generation,
+           const std::string &target_tenant_id,
+           const std::string &target_namespace,
+           const std::string &target_resource_id,
+           const std::string &target_revision, uint64_t target_generation,
+           const std::string &payload_group_id, uint64_t payload_count,
+           uint64_t logical_bytes, bool has_policy, uint8_t preferred_residency,
+           double mixed_hot_ratio, uint8_t migration_mode,
+           uint64_t affinity_count, const std::string &affinity_digest,
+           const std::vector<WeightAffinityMappingEntry> &payload_layout) {
+            const auto target = make_weight_revision_identity(
+                target_tenant_id, target_namespace, target_resource_id,
+                target_revision, target_generation);
+            auto request = BeginWeightUpsertRequest{
+                .request_id = request_id,
+                .mode = static_cast<WeightUpsertMode>(mode),
+                .base_identity = make_weight_revision_identity(
+                    base_tenant_id, base_namespace, base_resource_id,
+                    base_revision, base_generation),
+                .expected_base_metadata_generation =
+                    expected_base_metadata_generation,
+                .target_identity = target,
+                .import =
+                    BeginWeightImportRequest{
+                        .identity = target,
+                        .payload_group_id = payload_group_id,
+                        .expected_payload_count = payload_count,
+                        .expected_logical_bytes = logical_bytes,
+                        .policy =
+                            has_policy
+                                ? std::optional<WeightStoragePolicy>(
+                                      WeightStoragePolicy{
+                                          .preferred_residency =
+                                              static_cast<WeightResidencyState>(
+                                                  preferred_residency),
+                                          .mixed_hot_ratio = mixed_hot_ratio,
+                                          .migration_mode =
+                                              static_cast<WeightMigrationMode>(
+                                                  migration_mode),
+                                      })
+                                : std::nullopt,
+                        .affinity_summary =
+                            WeightAffinitySummary{
+                                .affinity_count = affinity_count,
+                                .affinity_digest = affinity_digest,
+                            },
+                        .payload_layout = payload_layout,
+                    },
+            };
+            return call_weight_rpc(self.store_, &PyClient::begin_weight_upsert,
+                                   request);
+        },
+        py::arg("request_id"), py::arg("mode"), py::arg("base_tenant_id"),
+        py::arg("base_namespace"), py::arg("base_resource_id"),
+        py::arg("base_revision"), py::arg("base_generation"),
+        py::arg("expected_base_metadata_generation"),
+        py::arg("target_tenant_id"), py::arg("target_namespace"),
+        py::arg("target_resource_id"), py::arg("target_revision"),
+        py::arg("target_generation"), py::arg("payload_group_id"),
+        py::arg("payload_count"), py::arg("logical_bytes"),
+        py::arg("has_policy"), py::arg("preferred_residency"),
+        py::arg("mixed_hot_ratio"), py::arg("migration_mode"),
+        py::arg("affinity_count"), py::arg("affinity_digest"),
+        py::arg("payload_layout"));
+    auto upsert_control_args =
+        [](const std::string &request_id, const std::string &base_tenant_id,
+           const std::string &base_namespace,
+           const std::string &base_resource_id,
+           const std::string &base_revision, uint64_t base_generation,
+           const std::string &target_tenant_id,
+           const std::string &target_namespace,
+           const std::string &target_resource_id,
+           const std::string &target_revision, uint64_t target_generation) {
+            return std::make_tuple(
+                request_id,
+                make_weight_revision_identity(base_tenant_id, base_namespace,
+                                              base_resource_id, base_revision,
+                                              base_generation),
+                make_weight_revision_identity(
+                    target_tenant_id, target_namespace, target_resource_id,
+                    target_revision, target_generation));
+        };
+    store_cls.def(
+        "commit_weight_upsert",
+        [upsert_control_args](
+            MooncakeStorePyWrapper &self, const std::string &request_id,
+            const std::string &base_tenant_id,
+            const std::string &base_namespace,
+            const std::string &base_resource_id,
+            const std::string &base_revision, uint64_t base_generation,
+            const std::string &target_tenant_id,
+            const std::string &target_namespace,
+            const std::string &target_resource_id,
+            const std::string &target_revision, uint64_t target_generation) {
+            auto [id, base, target] = upsert_control_args(
+                request_id, base_tenant_id, base_namespace, base_resource_id,
+                base_revision, base_generation, target_tenant_id,
+                target_namespace, target_resource_id, target_revision,
+                target_generation);
+            return call_weight_rpc(self.store_, &PyClient::commit_weight_upsert,
+                                   CommitWeightUpsertRequest{
+                                       .request_id = std::move(id),
+                                       .base_identity = std::move(base),
+                                       .target_identity = std::move(target)});
+        },
+        py::arg("request_id"), py::arg("base_tenant_id"),
+        py::arg("base_namespace"), py::arg("base_resource_id"),
+        py::arg("base_revision"), py::arg("base_generation"),
+        py::arg("target_tenant_id"), py::arg("target_namespace"),
+        py::arg("target_resource_id"), py::arg("target_revision"),
+        py::arg("target_generation"));
+    store_cls.def(
+        "abort_weight_upsert",
+        [upsert_control_args](
+            MooncakeStorePyWrapper &self, const std::string &request_id,
+            const std::string &base_tenant_id,
+            const std::string &base_namespace,
+            const std::string &base_resource_id,
+            const std::string &base_revision, uint64_t base_generation,
+            const std::string &target_tenant_id,
+            const std::string &target_namespace,
+            const std::string &target_resource_id,
+            const std::string &target_revision, uint64_t target_generation) {
+            auto [id, base, target] = upsert_control_args(
+                request_id, base_tenant_id, base_namespace, base_resource_id,
+                base_revision, base_generation, target_tenant_id,
+                target_namespace, target_resource_id, target_revision,
+                target_generation);
+            return call_weight_rpc(
+                self.store_, &PyClient::abort_weight_upsert,
+                AbortWeightUpsertRequest{.request_id = std::move(id),
+                                         .base_identity = std::move(base),
+                                         .target_identity = std::move(target)});
+        },
+        py::arg("request_id"), py::arg("base_tenant_id"),
+        py::arg("base_namespace"), py::arg("base_resource_id"),
+        py::arg("base_revision"), py::arg("base_generation"),
+        py::arg("target_tenant_id"), py::arg("target_namespace"),
+        py::arg("target_resource_id"), py::arg("target_revision"),
+        py::arg("target_generation"));
+    store_cls.def(
+        "get_weight_lineage",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision) {
+            return call_weight_rpc(
+                self.store_, &PyClient::get_weight_lineage,
+                GetWeightLineageRequest{.identity = WeightLineageIdentity{
+                                            .tenant_id = tenant_id,
+                                            .name_space = name_space,
+                                            .resource_id = resource_id,
+                                            .revision = revision,
+                                        }});
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"));
+    store_cls.def(
+        "commit_weight_import",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           uint64_t expected_metadata_generation,
+           const std::string &manifest_key, const std::string &manifest_sha256,
+           const std::string &payload_group_id,
+           const std::string &payload_keys_sha256, uint64_t payload_count,
+           uint64_t logical_bytes) {
+            auto request = CommitWeightImportRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .expected_metadata_generation = expected_metadata_generation,
+                .manifest =
+                    WeightManifestReference{
+                        .manifest_key = manifest_key,
+                        .manifest_sha256 = manifest_sha256,
+                        .payload_group_id = payload_group_id,
+                        .payload_keys_sha256 = payload_keys_sha256,
+                        .payload_count = payload_count,
+                        .logical_bytes = logical_bytes,
+                    },
+            };
+            return call_weight_rpc(self.store_, &PyClient::commit_weight_import,
+                                   request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("expected_metadata_generation"), py::arg("manifest_key"),
+        py::arg("manifest_sha256"), py::arg("payload_group_id"),
+        py::arg("payload_keys_sha256"), py::arg("payload_count"),
+        py::arg("logical_bytes"));
+    store_cls.def(
+        "abort_weight_import",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           uint64_t expected_metadata_generation) {
+            auto request = AbortWeightImportRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .expected_metadata_generation = expected_metadata_generation,
+            };
+            return call_weight_rpc(self.store_, &PyClient::abort_weight_import,
+                                   request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("expected_metadata_generation"));
+    store_cls.def(
+        "get_weight_revision",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation) {
+            auto request = GetWeightRevisionRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation)};
+            return call_weight_rpc(self.store_, &PyClient::get_weight_revision,
+                                   request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"));
+    store_cls.def(
+        "list_weight_revisions",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &page_token, uint32_t limit) {
+            auto request = ListWeightRevisionsRequest{
+                .tenant_id = tenant_id,
+                .name_space = name_space,
+                .resource_id = resource_id,
+                .page_token = page_token,
+                .limit = limit,
+            };
+            return call_weight_rpc(self.store_,
+                                   &PyClient::list_weight_revisions, request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("page_token") = "", py::arg("limit") = 100);
+    store_cls.def(
+        "update_weight_policy",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           uint64_t expected_metadata_generation, uint8_t preferred_residency,
+           double mixed_hot_ratio, uint8_t migration_mode) {
+            auto request = UpdateWeightPolicyRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .expected_metadata_generation = expected_metadata_generation,
+                .policy =
+                    WeightStoragePolicy{
+                        .preferred_residency =
+                            static_cast<WeightResidencyState>(
+                                preferred_residency),
+                        .mixed_hot_ratio = mixed_hot_ratio,
+                        .migration_mode =
+                            static_cast<WeightMigrationMode>(migration_mode),
+                    },
+            };
+            return call_weight_rpc(self.store_, &PyClient::update_weight_policy,
+                                   request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("expected_metadata_generation"), py::arg("preferred_residency"),
+        py::arg("mixed_hot_ratio"), py::arg("migration_mode"));
+    store_cls.def(
+        "acquire_weight_revision_lease",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           uint64_t expected_metadata_generation, const std::string &holder,
+           uint64_t ttl_ms) {
+            auto request = AcquireWeightRevisionLeaseRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .expected_metadata_generation = expected_metadata_generation,
+                .holder = holder,
+                .ttl_ms = ttl_ms,
+            };
+            return call_weight_rpc(
+                self.store_, &PyClient::acquire_weight_revision_lease, request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("expected_metadata_generation"), py::arg("holder"),
+        py::arg("ttl_ms"));
+    store_cls.def(
+        "renew_weight_revision_lease",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           uint64_t lease_id, uint64_t ttl_ms) {
+            auto request = RenewWeightRevisionLeaseRequest{
+                .tenant_id = tenant_id,
+                .lease_id = lease_id,
+                .ttl_ms = ttl_ms,
+            };
+            return call_weight_rpc(
+                self.store_, &PyClient::renew_weight_revision_lease, request);
+        },
+        py::arg("tenant_id"), py::arg("lease_id"), py::arg("ttl_ms"));
+    store_cls.def(
+        "release_weight_revision_lease",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           uint64_t lease_id) {
+            auto request = ReleaseWeightRevisionLeaseRequest{
+                .tenant_id = tenant_id,
+                .lease_id = lease_id,
+            };
+            return call_weight_rpc(
+                self.store_, &PyClient::release_weight_revision_lease, request);
+        },
+        py::arg("tenant_id"), py::arg("lease_id"));
+    store_cls.def(
+        "start_weight_residency_operation",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           uint64_t expected_metadata_generation, uint8_t target_residency,
+           std::optional<double> mixed_hot_ratio) {
+            auto request = StartWeightResidencyOperationRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .expected_metadata_generation = expected_metadata_generation,
+                .target_residency =
+                    static_cast<WeightResidencyState>(target_residency),
+                .mixed_hot_ratio = mixed_hot_ratio,
+            };
+            return call_weight_rpc(self.store_,
+                                   &PyClient::start_weight_residency_operation,
+                                   request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("expected_metadata_generation"), py::arg("target_residency"),
+        py::arg("mixed_hot_ratio") = py::none());
+    store_cls.def(
+        "query_weight_operation",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           uint64_t operation_id) {
+            auto request = QueryWeightOperationRequest{
+                .tenant_id = tenant_id,
+                .operation_id = operation_id,
+            };
+            return call_weight_rpc(self.store_,
+                                   &PyClient::query_weight_operation, request);
+        },
+        py::arg("tenant_id"), py::arg("operation_id"));
+    store_cls.def(
+        "delete_weight_revision",
+        [](MooncakeStorePyWrapper &self, const std::string &tenant_id,
+           const std::string &name_space, const std::string &resource_id,
+           const std::string &revision, uint64_t weight_generation,
+           uint64_t expected_metadata_generation) {
+            auto request = DeleteWeightRevisionRequest{
+                .identity = make_weight_revision_identity(tenant_id, name_space,
+                                                          resource_id, revision,
+                                                          weight_generation),
+                .expected_metadata_generation = expected_metadata_generation,
+            };
+            return call_weight_rpc(self.store_,
+                                   &PyClient::delete_weight_revision, request);
+        },
+        py::arg("tenant_id"), py::arg("namespace"), py::arg("resource_id"),
+        py::arg("revision"), py::arg("weight_generation"),
+        py::arg("expected_metadata_generation"));
 
     // Expose NUMA binding as a module-level function (no self required)
     m.def(

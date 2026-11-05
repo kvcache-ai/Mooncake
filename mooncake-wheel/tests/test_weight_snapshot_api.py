@@ -28,6 +28,11 @@ class TestWeightSnapshotApi(unittest.TestCase):
             factory.call_args.args[0], native_store.MooncakeDistributedStore
         )
 
+    def test_native_weight_metadata_exposes_access_recency(self) -> None:
+        self.assertTrue(
+            hasattr(native_store.WeightRevisionMetadata, "last_accessed_at_ms")
+        )
+
     def test_weight_store_writer_replaces_parallelism_api(self) -> None:
         store = native_store.MooncakeDistributedStore()
 
