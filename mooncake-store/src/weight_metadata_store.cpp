@@ -117,6 +117,21 @@ std::string ComputeWeightIdentitySha256(
     return Sha256Hex(chunks);
 }
 
+std::string ComputeWeightLineageSha256(const WeightLineageIdentity& identity) {
+    if (!ValidateWeightLineageIdentity(identity).ok()) {
+        return {};
+    }
+    std::vector<std::string> lengths;
+    lengths.reserve(4);
+    std::vector<std::string_view> chunks;
+    chunks.reserve(16);
+    AppendLengthPrefixed(&lengths, &chunks, identity.tenant_id);
+    AppendLengthPrefixed(&lengths, &chunks, identity.name_space);
+    AppendLengthPrefixed(&lengths, &chunks, identity.resource_id);
+    AppendLengthPrefixed(&lengths, &chunks, identity.revision);
+    return Sha256Hex(chunks);
+}
+
 }  // namespace
 
 std::string ComputeWeightPayloadKeysSha256(
@@ -168,6 +183,12 @@ std::string MakeWeightRevisionMetadataKey(
     const WeightRevisionIdentity& identity) {
     const auto digest = ComputeWeightIdentitySha256(identity);
     return digest.empty() ? std::string() : "weight-revision:" + digest;
+}
+
+std::string MakeWeightLineageMetadataKey(
+    const WeightLineageIdentity& identity) {
+    const auto digest = ComputeWeightLineageSha256(identity);
+    return digest.empty() ? std::string() : "weight-lineage:" + digest;
 }
 
 std::string MakeWeightLeaseMetadataKey(uint64_t lease_id) {
