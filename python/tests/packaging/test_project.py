@@ -524,3 +524,30 @@ def test_ssd_administration_modules_have_one_authoritative_source() -> None:
     assert not (
         REPOSITORY_ROOT / "mooncake-wheel" / "tests" / "test_spdk_tgt_create.py"
     ).exists()
+
+
+def test_tpu_module_and_adapter_packaging() -> None:
+    package_root = REPOSITORY_ROOT / "python" / "mooncake"
+    legacy_package_root = REPOSITORY_ROOT / "mooncake-wheel" / "mooncake"
+
+    assert (package_root / "tpu.py").is_file()
+    assert not (legacy_package_root / "tpu.py").exists()
+    assert (REPOSITORY_ROOT / "python" / "tests" / "unit" / "test_tpu.py").is_file()
+
+    direct_install = (
+        REPOSITORY_ROOT / "mooncake-integration" / "CMakeLists.txt"
+    ).read_text()
+    assert "../python/mooncake/tpu.py" in direct_install
+    assert "if(USE_TPU AND TARGET tent_tpu_pjrt_adapter)" in direct_install
+    assert "install(TARGETS tent_tpu_pjrt_adapter" in direct_install
+
+    legacy_builder = (REPOSITORY_ROOT / "scripts" / "build_wheel.sh").read_text()
+    migrated_modules = (
+        legacy_builder.split("MIGRATED_PYTHON_MODULES=(", 1)[1].split(")", 1)[0].split()
+    )
+    assert "tpu.py" in migrated_modules
+    assert (
+        "mooncake-transfer-engine/tent/plugins/tpu/libmooncake_tpu_pjrt.so"
+        in legacy_builder
+    )
+    assert "mooncake-wheel/mooncake/libmooncake_tpu_pjrt.so" in legacy_builder

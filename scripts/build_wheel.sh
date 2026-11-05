@@ -340,6 +340,12 @@ else
     echo "Skipping ubshmem_fabric_allocator.so (not built - likely CUDA or non-NPU build)"
 fi
 
+# Copy libmooncake_tpu_pjrt.so to mooncake directory (only when USE_TPU is set)
+if [ -f "${BUILD_DIR}/mooncake-transfer-engine/tent/plugins/tpu/libmooncake_tpu_pjrt.so" ]; then
+    echo "Copying libmooncake_tpu_pjrt.so..."
+    cp "${BUILD_DIR}/mooncake-transfer-engine/tent/plugins/tpu/libmooncake_tpu_pjrt.so" mooncake-wheel/mooncake/libmooncake_tpu_pjrt.so
+fi
+
 echo "Copying transfer_engine_bench..."
 # Copy transfer_engine_bench
 cp ${BUILD_DIR}/mooncake-transfer-engine/example/transfer_engine_bench mooncake-wheel/mooncake/
@@ -396,6 +402,7 @@ MIGRATED_PYTHON_MODULES=(
     mooncake_ssd_register.py
     mooncake_ssd_unregister.py
     spdk_tgt_create.py
+    tpu.py
 )
 RESHARD_SOURCE_DIR="mooncake-reshard/python/mooncake/reshard"
 RESHARD_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake/reshard"
