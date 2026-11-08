@@ -175,6 +175,10 @@ Status TransferEngineImpl::loadTransports(const TransportConfig& config) {
         transport_list_[MEMFABRIC] = std::make_shared<MemFabricTransport>();
 #endif
 
+    if (conf_->get("transports/mnnvl/store_egm", false) &&
+        !transport_list_[MNNVL])
+        return Status::InvalidArgument(
+            "Store EGM requires CUDA MNNVL support" LOC_MARK);
     return Status::OK();
 }
 
