@@ -3,16 +3,23 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "../src/config/egm_store_pool_config.h"
 #include "real_client.h"
 #include "embedded_master.h"
+#ifdef MOONCAKE_TEST_STORE_MNNVL
+#include <cuda_runtime.h>
+#include "transport/nvlink_transport/nvlink_host_numa_allocation.h"
+#include "tent/transfer_engine.h"
+#endif
 
 namespace mooncake {
 namespace {
@@ -117,6 +124,35 @@ class EgmStoreLifecycleTestPeer {
     static bool HasStorageBackend(const Client& client) {
         return bool(client.storage_backend_);
     }
+    static tl::expected<void, ErrorCode> SetupResolvedOffload(
+        RealClient& real, const std::string& protocol) {
+        return real.setup_internal(
+            EgmStorePoolConfig{}, "egm-test", "P2PHANDSHAKE", 64 << 20, 0,
+            protocol, "", "127.0.0.1:1", nullptr, "", 50052, true, true, "",
+            "default", false, DEFAULT_CLIENT_HTTP_PORT, true, false,
+            DEFAULT_SSD_PREFETCH_COOLDOWN_SEC,
+            DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC);
+    }
+    static bool HasSetupResources(const RealClient& real) {
+        return real.client_ || real.embedded_master_ ||
+               real.offload_rpc_server_ || real.client_buffer_allocator_ ||
+               real.port_binder_ || !real.engine_egm_segment_ptrs_.empty();
+    }
+    static std::shared_ptr<EngineEgmAllocation> MakeOwner(
+        const std::shared_ptr<Faults>& faults,
+        std::shared_ptr<TransferEngine> engine = {}) {
+        auto owner = std::make_shared<EngineEgmAllocation>(std::move(engine));
+        owner->base_ = new char[64];
+        owner->size_ = 64;
+        owner->drain_for_test_ = [faults] { return faults->drain; };
+        owner->free_for_test_ = [faults](void* base) {
+            if (faults->free_result) return faults->free_result;
+            ++faults->freed;
+            delete[] static_cast<char*>(base);
+            return 0;
+        };
+        return owner;
+    }
     static void StageGraceful(Client& client, const UUID& id,
                               std::function<void(const UUID&)> callback) {
         std::lock_guard<std::mutex> lock(client.mounted_segments_mutex_);
@@ -132,6 +168,37 @@ class EgmStoreLifecycleTestPeer {
     static size_t MountStateCount(const Client& client) {
         std::lock_guard<std::mutex> lock(client.mounted_segments_mutex_);
         return client.mnnvl_mount_states_.size();
+    }
+    static std::shared_ptr<Client> GetClient(RealClient& real) {
+        return real.client_;
+    }
+    static std::string MasterAddress(RealClient& real) {
+        return real.embedded_master_->master_address();
+    }
+    static void* LocalBuffer(RealClient& real) {
+        return real.client_buffer_allocator_->getBase();
+    }
+    static const auto& Owners(RealClient& real) {
+        return real.engine_egm_segment_ptrs_;
+    }
+    static bool HasPublishedMount(const Client& client,
+                                  const EngineEgmAllocation& owner) {
+        auto state = owner.mount_state();
+        std::lock_guard<std::mutex> lock(client.mounted_segments_mutex_);
+        auto it = client.mounted_segments_.find(state->id);
+        // Strict registration succeeds only after the range is exported.
+        return it != client.mounted_segments_.end() &&
+               it->second.base == reinterpret_cast<uintptr_t>(owner.base()) &&
+               it->second.size == owner.length() &&
+               state->registration_pending && state->publication_pending &&
+               state->remountable;
+    }
+    static void SetSetupState(RealClient& real, std::shared_ptr<Client> client,
+                              std::shared_ptr<EngineEgmAllocation> owner) {
+        real.protocol = "mnnvl";
+        real.client_ = std::move(client);
+        real.engine_egm_segment_ptrs_.clear();
+        if (owner) real.engine_egm_segment_ptrs_.push_back(std::move(owner));
     }
 };
 
@@ -178,6 +245,7 @@ TEST(EgmStoreHotCacheTest, TcpStillValidatesRequestedCacheCapacity) {
               ErrorCode::INVALID_PARAMS);
     EXPECT_FALSE(EgmStoreLifecycleTestPeer::HasHotCacheResources(*client));
 }
+
 TEST(EgmStorePoolConfigTest, DefaultOffIgnoresDependentSettings) {
     const ConfigDict config{{CONFIG_KEY_EGM_NUMA_NODES, "invalid"}};
     const auto parsed = ParseEgmStorePoolConfig(config, "tcp", 0);
@@ -376,6 +444,50 @@ TEST(EgmStorePoolConfigTest, AliasRejectsNonFabricBackend) {
     }
 }
 
+TEST(EgmStoreLifecycleTest, MountLabelsPhysicalGpuAndNumaNotEndpoint) {
+    using Peer = EgmStoreLifecycleTestPeer;
+    auto faults = std::make_shared<Peer::Faults>();
+    auto client = Peer::MakeClient(faults);
+    auto owner = Peer::MakeOwner(faults);
+    ASSERT_TRUE(client->MountSegment(owner->base(), 64, "mnnvl", "cpu:2",
+                                     owner->mount_state()));
+    ASSERT_TRUE(faults->mounted_segment);
+    const auto& segment = *faults->mounted_segment;
+    EXPECT_EQ(segment.name, "rack1.host1#g3/numa2");
+    EXPECT_EQ(segment.te_endpoint, "egm-test");
+    ASSERT_TRUE(segment.physical_placement);
+    EXPECT_EQ(segment.physical_placement->physical_gpu, 3);
+    EXPECT_EQ(segment.physical_placement->numa_node, 2);
+    EXPECT_EQ(segment.physical_placement->fabric_domain, "test-fabric");
+    ASSERT_TRUE(client->UnmountSegment(owner->base(), 64));
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest, NeverRegisteredAllocationCanReleaseAndRepeat) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    EXPECT_EQ(owner->Release(), 0);
+    EXPECT_EQ(owner->Release(), 0);
+    EXPECT_EQ(faults->freed, 1);
+    EngineEgmAllocation unsupported(nullptr);
+    EXPECT_NE(unsupported.Allocate(0, 64), 0);
+    EXPECT_EQ(unsupported.base(), nullptr);
+}
+
+TEST(EgmStoreLifecycleTest, FreeFailureRetainsOwnerForRetry) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    void* base = owner->base();
+    faults->free_result = -1;
+    EXPECT_NE(owner->Release(), 0);
+    EXPECT_EQ(owner->base(), base);
+    EXPECT_EQ(faults->freed, 0);
+    faults->free_result = 0;
+    EXPECT_EQ(owner->Release(), 0);
+    EXPECT_EQ(owner->Release(), 0);
+    EXPECT_EQ(faults->freed, 1);
+}
+
 TEST(EgmStoreLifecycleTest,
      RejectsUnavailableExternalEngineWithoutReinitializing) {
     // Satisfy the placement gate first so rejection below is attributable
@@ -389,6 +501,46 @@ TEST(EgmStoreLifecycleTest,
                                 "127.0.0.1:1", engine));
     // Rejection must not reinitialize the supplied engine as TENT.
     EXPECT_FALSE(engine->isUsingTent());
+}
+
+TEST(EgmStoreLifecycleTest, RejectsOffloadBeforeSetupForEveryBackend) {
+    for (const char* protocol : {"mnnvl", "nvlink_host"}) {
+        for (const char* backend :
+             {"bucket_storage_backend", "file_per_key_storage_backend",
+              "offset_allocator_storage_backend", "distributed_storage_backend",
+              "nvme_kv_storage_backend"}) {
+            SCOPED_TRACE(protocol);
+            SCOPED_TRACE(backend);
+            EgmEnvGuard storage("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                backend);
+            RealClient real;
+            const auto original_protocol = real.protocol;
+            const bool original_closed = real.closed_.load();
+            auto result = real.setup_internal(
+                "egm-test", "P2PHANDSHAKE", 64 << 20, 0, protocol, "",
+                "127.0.0.1:1", nullptr, "", 50052, true, true, "", "default",
+                false, DEFAULT_CLIENT_HTTP_PORT, true);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+            result =
+                EgmStoreLifecycleTestPeer::SetupResolvedOffload(real, protocol);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+            ConfigDict config{{CONFIG_KEY_LOCAL_HOSTNAME, "egm-test"},
+                              {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+                              {CONFIG_KEY_PROTOCOL, protocol},
+                              {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "64MB"},
+                              {CONFIG_KEY_LOCAL_BUFFER_SIZE, "0"},
+                              {CONFIG_KEY_ENABLE_EMBEDDED_MASTER, "true"},
+                              {"enable_ssd_offload", "true"}};
+            result = real.setup_internal(config);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+            EXPECT_EQ(real.protocol, original_protocol);
+            EXPECT_EQ(real.closed_.load(), original_closed);
+            EXPECT_FALSE(EgmStoreLifecycleTestPeer::HasSetupResources(real));
+        }
+    }
 }
 
 TEST(EgmStoreLifecycleTest, RejectsMasterPersistenceBeforeCreatingStorage) {
@@ -552,6 +704,482 @@ TEST(EgmStoreLifecycleTest, GracefulUnmountChainsCallbacksAndFiresOnce) {
     EXPECT_EQ(Peer::MountedCount(*client), 0u);
     EXPECT_EQ(Peer::MountStateCount(*client), 0u);
 }
+
+TEST(EgmStoreLifecycleTest, RejectedSetupPreservesLiveAndPendingOwners) {
+    using Peer = EgmStoreLifecycleTestPeer;
+    auto faults = std::make_shared<Peer::Faults>();
+    auto client = Peer::MakeClient(faults);
+    auto owner = Peer::MakeOwner(faults);
+    RealClient real;
+    for (bool has_client : {true, false}) {
+        Peer::SetSetupState(real, has_client ? client : nullptr, owner);
+        for (const char* protocol : {"mnnvl", "nvlink_host", "nvlink", "tcp"}) {
+            auto result = real.setup_internal("egm-test", "P2PHANDSHAKE",
+                                              64 << 20, 0, protocol);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+            ConfigDict config{{CONFIG_KEY_LOCAL_HOSTNAME, "egm-test"},
+                              {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+                              {CONFIG_KEY_PROTOCOL, protocol},
+                              {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "64MB"},
+                              {CONFIG_KEY_LOCAL_BUFFER_SIZE, "0"}};
+            result = real.setup_internal(config);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+            EXPECT_EQ(Peer::GetClient(real), has_client ? client : nullptr);
+            ASSERT_EQ(Peer::Owners(real).size(), 1);
+            EXPECT_EQ(Peer::Owners(real).front(), owner);
+            EXPECT_EQ(real.protocol, "mnnvl");
+            EXPECT_FALSE(real.closed_.load());
+            EXPECT_EQ(faults->freed, 0);
+            EXPECT_TRUE(faults->calls.empty());
+        }
+    }
+    // Detach the fake setup state; it has no native engine to drain.
+    Peer::SetSetupState(real, nullptr, nullptr);
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest, FailedExportRollbackRequiresConfirmedCleanup) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    // A failed registration acquired nothing. Exercise an acquired range
+    // whose export confirmation and subsequent unregister both failed.
+    faults->exported = false;
+    faults->unregister = -1;
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    EXPECT_FALSE(client->MountSegment(owner->base(), owner->length(), "mnnvl",
+                                      "cpu:2", owner->mount_state()));
+    EXPECT_NE(owner->Release(), 0);
+    EXPECT_EQ(faults->freed, 0);
+    EXPECT_EQ(faults->calls,
+              (std::vector<std::string>{"register:cpu:2", "unregister"}));
+    faults->unregister = 0;
+    ASSERT_TRUE(client->UnmountSegment(owner->base(), owner->length()));
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest, ExportFailureNeverPublishesAndRollsBack) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    faults->exported = false;
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    EXPECT_FALSE(client->MountSegment(owner->base(), owner->length(), "mnnvl",
+                                      "cpu:1", owner->mount_state()));
+    EXPECT_EQ(faults->calls, (std::vector<std::string>{"register:cpu:1",
+                                                       "unregister", "drain"}));
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest, UncertainMasterPublicationRetainsUuidAndBacking) {
+    EgmEnvGuard backend("MC_NVLINK_HOST_BACKEND", "fabric");
+    EgmEnvGuard numa("MC_FABRIC_NUMA", nullptr);
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    faults->mount = ErrorCode::RPC_FAIL;
+    faults->unmount = ErrorCode::RPC_FAIL;
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    EXPECT_FALSE(client->MountSegment(owner->base(), owner->length(),
+                                      "nvlink_host", "cpu:0",
+                                      owner->mount_state()));
+    EXPECT_NE(owner->Release(), 0);
+    EXPECT_TRUE(owner->mount_state()->publication_pending);
+    EXPECT_FALSE(owner->mount_state()->remountable);
+    EXPECT_EQ(faults->calls.back(), "unmount");
+    faults->unmount = ErrorCode::SEGMENT_NOT_FOUND;
+    ASSERT_TRUE(client->UnmountSegmentById(owner->mount_state()->id));
+    EXPECT_EQ(owner->Release(), 0);
+    EXPECT_EQ(faults->freed, 1);
+}
+
+TEST(EgmStoreLifecycleTest, AliasMountExplicitNodeOverridesEnvironment) {
+    EgmEnvGuard backend("MC_NVLINK_HOST_BACKEND", "fabric");
+    EgmEnvGuard numa("MC_FABRIC_NUMA", "invalid");
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    EXPECT_FALSE(client->MountSegment(owner->base(), 64, "nvlink_host", "cpu",
+                                      owner->mount_state()));
+    EXPECT_TRUE(faults->calls.empty());
+    ASSERT_TRUE(client->MountSegment(owner->base(), 64, "nvlink_host", "cpu:2",
+                                     owner->mount_state()));
+    EXPECT_EQ(faults->calls.front(), "register:cpu:2");
+    ASSERT_TRUE(client->UnmountSegmentById(owner->mount_state()->id));
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest, DrainFailureRetriesWithoutRepeatingUnregister) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    ASSERT_TRUE(client->MountSegment(owner->base(), owner->length(), "mnnvl",
+                                     "cpu:0", owner->mount_state()));
+    faults->drain = -1;
+    EXPECT_FALSE(client->UnmountSegmentById(owner->mount_state()->id));
+    EXPECT_NE(owner->Release(), 0);
+    faults->calls.clear();
+    faults->drain = 0;
+    ASSERT_TRUE(client->UnmountSegmentById(owner->mount_state()->id));
+    EXPECT_EQ(faults->calls, (std::vector<std::string>{"drain"}));
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest, PartialChunksRetainOnlyFailedCleanup) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto first = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    auto second = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    ASSERT_TRUE(client->MountSegment(first->base(), 64, "mnnvl", "cpu:0",
+                                     first->mount_state()));
+    ASSERT_TRUE(client->MountSegment(second->base(), 64, "mnnvl", "cpu:1",
+                                     second->mount_state()));
+    faults->unmount = ErrorCode::RPC_FAIL;
+    EXPECT_FALSE(client->UnmountSegmentById(first->mount_state()->id));
+    EXPECT_NE(first->Release(), 0);
+    faults->unmount = ErrorCode::OK;
+    ASSERT_TRUE(client->UnmountSegmentById(second->mount_state()->id));
+    EXPECT_EQ(second->Release(), 0);
+    EXPECT_EQ(faults->freed, 1);
+    ASSERT_TRUE(client->UnmountSegmentById(first->mount_state()->id));
+    EXPECT_EQ(first->Release(), 0);
+    EXPECT_EQ(faults->freed, 2);
+}
+
+TEST(EgmStoreLifecycleTest, CloseCleansExternalAndGracefulMountsAndRetries) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto first = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    auto second = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    ASSERT_TRUE(client->MountSegment(first->base(), 64, "mnnvl", "cpu:0",
+                                     first->mount_state()));
+    ASSERT_TRUE(client->MountSegment(second->base(), 64, "mnnvl", "cpu:1",
+                                     second->mount_state()));
+    int callbacks = 0;
+    EgmStoreLifecycleTestPeer::StageGraceful(
+        *client, second->mount_state()->id, [&, second](const UUID&) {
+            ++callbacks;
+            EXPECT_EQ(second->Release(), 0);
+        });
+    client->StopStoreWorkers();
+    faults->unregister = -1;
+    EXPECT_FALSE(client->CleanupMnnvlSegments());
+    EXPECT_EQ(callbacks, 0);
+    EXPECT_EQ(faults->freed, 0);
+    faults->unregister = 0;
+    ASSERT_TRUE(client->CleanupMnnvlSegments());
+    EXPECT_EQ(callbacks, 1);
+    EXPECT_EQ(first->Release(), 0);
+    EXPECT_EQ(faults->freed, 2);
+    EXPECT_TRUE(client->CleanupMnnvlSegments());
+    EXPECT_EQ(callbacks, 1);
+}
+
+TEST(EgmStoreLifecycleTest, ImmediateGracefulCleanupInvokesCallbackOnce) {
+    using Peer = EgmStoreLifecycleTestPeer;
+    for (bool by_id : {true, false}) {
+        auto faults = std::make_shared<Peer::Faults>();
+        auto client = Peer::MakeClient(faults);
+        auto owner = Peer::MakeOwner(faults);
+        void* base = owner->base();
+        ASSERT_TRUE(client->MountSegment(base, 64, "mnnvl", "cpu:0",
+                                         owner->mount_state()));
+        const UUID id = owner->mount_state()->id;
+        int callbacks = 0;
+        Peer::StageGraceful(*client, id, [&, owner](const UUID& removed) {
+            EXPECT_EQ(removed, id);
+            EXPECT_TRUE(owner->mount_state()->cleanup_confirmed.load());
+            EXPECT_EQ(faults->calls.back(), "drain");
+            // A callback can reenter Client after the segment lock is released.
+            EXPECT_TRUE(client->CleanupMnnvlSegments());
+            ++callbacks;
+            EXPECT_EQ(owner->Release(), 0);
+        });
+        auto cleanup = [&] {
+            return by_id ? client->UnmountSegmentById(id)
+                         : client->UnmountSegment(base, 64);
+        };
+        faults->unregister = -1;
+        EXPECT_FALSE(cleanup());
+        EXPECT_EQ(callbacks, 0);
+        EXPECT_EQ(faults->freed, 0);
+        faults->unregister = 0;
+        ASSERT_TRUE(cleanup());
+        EXPECT_EQ(callbacks, 1);
+        EXPECT_EQ(faults->freed, 1);
+        EXPECT_TRUE(client->CleanupMnnvlSegments());
+        client.reset();
+        EXPECT_EQ(callbacks, 1);
+    }
+}
+
+TEST(EgmStoreLifecycleTest, GracefulDestructorDoesNotFreeOnUnregisterFailure) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults);
+    ASSERT_TRUE(client->MountSegment(owner->base(), 64, "mnnvl", "cpu:0",
+                                     owner->mount_state()));
+    bool callback_called = false;
+    EgmStoreLifecycleTestPeer::StageGraceful(*client, owner->mount_state()->id,
+                                             [&](const UUID&) {
+                                                 callback_called = true;
+                                                 EXPECT_EQ(owner->Release(), 0);
+                                             });
+    faults->unregister = -1;
+    client.reset();
+    EXPECT_FALSE(callback_called);
+    EXPECT_EQ(faults->freed, 0);
+    EXPECT_FALSE(owner->mount_state()->cleanup_confirmed.load());
+    // The fake backend is now torn down; explicitly confirm safe test cleanup.
+    owner->mount_state()->cleanup_confirmed = true;
+    EXPECT_EQ(owner->Release(), 0);
+}
+
+TEST(EgmStoreLifecycleTest,
+     GracefulCleanupPrecedesCallbackAndKeepsEngineAlive) {
+    auto faults = std::make_shared<EgmStoreLifecycleTestPeer::Faults>();
+    auto engine = std::make_shared<TransferEngine>();
+    std::weak_ptr<TransferEngine> weak = engine;
+    auto owner = EgmStoreLifecycleTestPeer::MakeOwner(faults, engine);
+    engine.reset();
+    EXPECT_FALSE(weak.expired());
+    auto client = EgmStoreLifecycleTestPeer::MakeClient(faults);
+    ASSERT_TRUE(client->MountSegment(owner->base(), 64, "mnnvl", "cpu:0",
+                                     owner->mount_state()));
+    bool callback_called = false;
+    EgmStoreLifecycleTestPeer::StageGraceful(
+        *client, owner->mount_state()->id, [&](const UUID&) {
+            EXPECT_TRUE(owner->mount_state()->cleanup_confirmed.load());
+            EXPECT_EQ(faults->calls.back(), "drain");
+            callback_called = true;
+            EXPECT_EQ(owner->Release(), 0);
+        });
+    client.reset();
+    EXPECT_TRUE(callback_called);
+    owner.reset();
+    EXPECT_TRUE(weak.expired());
+}
+
+#ifdef MOONCAKE_TEST_STORE_MNNVL
+TEST(MnnvlStoreFabricTest, HostGpuBatchDynamicAndReinstall) {
+    if (!std::getenv("MOONCAKE_RUN_STORE_MNNVL"))
+        GTEST_SKIP() << "Fabric opt-in required";
+    EgmEnvGuard domain("MOONCAKE_FABRIC_DOMAIN", "local-test-fabric");
+    EgmEnvGuard rack("MC_RACK", "test-rack");
+    EgmEnvGuard tray("MC_TRAY", "test-host");
+    EgmEnvGuard physical_gpu("MC_PHYSICAL_GPU",
+                             std::getenv("MC_PHYSICAL_GPU")
+                                 ? std::getenv("MC_PHYSICAL_GPU")
+                                 : (std::getenv("CUDA_VISIBLE_DEVICES")
+                                        ? std::getenv("CUDA_VISIBLE_DEVICES")
+                                        : "0"));
+    using Peer = EgmStoreLifecycleTestPeer;
+    auto store = RealClient::create();
+    auto initiator = RealClient::create();
+    for (const char* protocol : {"mnnvl", "nvlink_host"}) {
+        ConfigDict config{{CONFIG_KEY_LOCAL_HOSTNAME, "127.0.0.1"},
+                          {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+                          {CONFIG_KEY_PROTOCOL, protocol},
+                          {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "256MB"},
+                          {CONFIG_KEY_LOCAL_BUFFER_SIZE, "8MB"},
+                          {"enable_embedded_master", "true"}};
+        ASSERT_TRUE(store->setup_internal(config))
+            << "Requested Fabric/IMEX must work";
+        auto storage_client = Peer::GetClient(*store);
+        ASSERT_EQ(storage_client->GetProtocol(), "mnnvl");
+        auto engine = storage_client->GetTransferEngine();
+        ASSERT_TRUE(engine->isUsingTent());
+        ASSERT_FALSE(Peer::Owners(*store).empty());
+        for (const auto& owner : Peer::Owners(*store))
+            ASSERT_TRUE(Peer::HasPublishedMount(*storage_client, *owner));
+        EXPECT_FALSE(store->setup_internal(config));
+        ASSERT_EQ(Peer::GetClient(*store), storage_client);
+        for (const auto& owner : Peer::Owners(*store))
+            ASSERT_TRUE(Peer::HasPublishedMount(*storage_client, *owner));
+        config.erase("enable_embedded_master");
+        config[CONFIG_KEY_MASTER_SERVER_ADDR] = Peer::MasterAddress(*store);
+        config[CONFIG_KEY_GLOBAL_SEGMENT_SIZE] = "0";
+        ASSERT_TRUE(initiator->setup_internal(config));
+        auto client = Peer::GetClient(*initiator);
+        ASSERT_FALSE(
+            client->CanUseLocalMemcpy(storage_client->GetTransportEndpoint()));
+        constexpr size_t bytes = 4096;
+        auto* local = static_cast<char*>(Peer::LocalBuffer(*initiator));
+        std::memset(local, 0x5a, bytes);
+        std::vector<Slice> slices{{local, bytes}};
+        ASSERT_TRUE(client->Put("host", slices, ReplicateConfig{}));
+        std::memset(local, 0, bytes);
+        ASSERT_TRUE(client->Get("host", slices));
+        for (size_t i = 0; i < bytes; ++i) ASSERT_EQ(local[i], 0x5a);
+        std::vector<std::string> keys{"batch-a", "batch-b"};
+        std::vector<Slice> second_slices{{local + bytes, bytes}};
+        std::memset(local + bytes, 0x3c, bytes);
+        std::vector<std::vector<Slice>> batch{slices, second_slices};
+        auto put_results = client->BatchPut(keys, batch, ReplicateConfig{});
+        ASSERT_EQ(put_results.size(), keys.size());
+        for (const auto& result : put_results) ASSERT_TRUE(result);
+        std::memset(local, 0, bytes * 2);
+        std::unordered_map<std::string, std::vector<Slice>> destinations{
+            {keys[0], slices}, {keys[1], second_slices}};
+        auto get_results = client->BatchGet(keys, destinations);
+        ASSERT_EQ(get_results.size(), keys.size());
+        for (const auto& result : get_results) ASSERT_TRUE(result);
+        for (size_t i = 0; i < bytes; ++i) {
+            ASSERT_EQ(local[i], 0x5a);
+            ASSERT_EQ(local[bytes + i], 0x3c);
+        }
+        void* gpu = nullptr;
+        ASSERT_EQ(cudaMalloc(&gpu, bytes), cudaSuccess);
+        ASSERT_TRUE(
+            client->RegisterLocalMemory(gpu, bytes, "cuda:0", false, true));
+        // A local-only GPU registration must not serve remote MNNVL reads.
+        const auto peer = engine->openSegment(client->GetTransportEndpoint());
+        ASSERT_NE(peer, static_cast<uint64_t>(ERR_INVALID_ARGUMENT));
+        ASSERT_NE(peer, LOCAL_SEGMENT_ID);
+        uint8_t state = TransferStatusEnum::WAITING;
+        auto status = engine->transferSyncBatch(
+            peer, 1,
+            [&](size_t, size_t) {
+                TransferRequest request{};
+                request.opcode = TransferRequest::READ;
+                request.source = Peer::LocalBuffer(*store);
+                request.target_id = peer;
+                request.target_offset = reinterpret_cast<uint64_t>(gpu);
+                request.length = bytes;
+                request.transport_hint = tent::MNNVL;
+                return std::vector<TransferRequest>{request};
+            },
+            std::chrono::steady_clock::now() + std::chrono::seconds(5),
+            std::span<uint8_t>(&state, 1));
+        ASSERT_FALSE(status.ok() && state == TransferStatusEnum::COMPLETED);
+        ASSERT_EQ(engine->closeSegment(peer), 0);
+        cudaStream_t producer_stream = nullptr;
+        cudaEvent_t producer_event = nullptr;
+        ASSERT_EQ(
+            cudaStreamCreateWithFlags(&producer_stream, cudaStreamNonBlocking),
+            cudaSuccess);
+        ASSERT_EQ(
+            cudaEventCreateWithFlags(&producer_event, cudaEventDisableTiming),
+            cudaSuccess);
+        for (bool group_by_target : {false, true}) {
+            SCOPED_TRACE(group_by_target);
+            ASSERT_EQ(cudaMemsetAsync(gpu, 0x5a, bytes, producer_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaEventRecord(producer_event, producer_stream),
+                      cudaSuccess);
+            ReplicateConfig write_config;
+            write_config.prefer_alloc_in_same_node = group_by_target;
+            const std::vector<std::string> event_keys =
+                group_by_target
+                    ? std::vector<std::string>{"gpu", "gpu-group"}
+                    : std::vector<std::string>{"gpu-single-a", "gpu-single-b"};
+            auto event_results = initiator->batch_put_from_multi_buffers(
+                event_keys, {{gpu}, {gpu}}, {{bytes}, {bytes}}, write_config,
+                false, producer_event);
+            ASSERT_EQ(event_results, (std::vector<int>{0, 0}));
+            for (const auto& event_key : event_keys) {
+                std::memset(local, 0, bytes);
+                ASSERT_TRUE(client->Get(event_key, slices));
+                for (size_t i = 0; i < bytes; ++i) ASSERT_EQ(local[i], 0x5a);
+            }
+        }
+        ASSERT_EQ(cudaEventDestroy(producer_event), cudaSuccess);
+        ASSERT_EQ(cudaStreamDestroy(producer_stream), cudaSuccess);
+        std::vector<Slice> gpu_slices{{gpu, bytes}};
+        ASSERT_EQ(cudaMemset(gpu, 0, bytes), cudaSuccess);
+        ASSERT_TRUE(client->Get("gpu", gpu_slices));
+        std::memset(local, 0, bytes);
+        ASSERT_EQ(cudaMemcpy(local, gpu, bytes, cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        for (size_t i = 0; i < bytes; ++i) ASSERT_EQ(local[i], 0x5a);
+        ASSERT_TRUE(client->unregisterLocalMemory(gpu));
+        ASSERT_EQ(
+            client->GetTransferEngine()->drainLocalMemoryRange(gpu, bytes), 0);
+        ASSERT_EQ(cudaFree(gpu), cudaSuccess);
+        EXPECT_FALSE(
+            storage_client->MountSegment(local, bytes, "mnnvl", "cpu:0"));
+        std::vector<int> nodes;
+        ASSERT_TRUE(
+            NvlinkHostNumaAllocation::DiscoverHostNumaNodes(nodes).ok());
+        ASSERT_FALSE(nodes.empty());
+        EngineEgmAllocation external(engine);
+        ASSERT_EQ(external.Allocate(nodes.front(), 64 << 20), 0);
+        ASSERT_TRUE(storage_client->MountSegment(
+            external.base(), external.length(), protocol,
+            "cpu:" + std::to_string(nodes.front()), external.mount_state()));
+        ASSERT_TRUE(Peer::HasPublishedMount(*storage_client, external));
+        ASSERT_TRUE(
+            storage_client->UnmountSegment(external.base(), external.length()));
+        ASSERT_EQ(external.Release(), 0);
+        std::vector<std::string> ids;
+        size_t allocated = 0;
+        if (std::string(protocol) == "nvlink_host") {
+            EgmEnvGuard numa("MC_FABRIC_NUMA", "invalid");
+            ASSERT_EQ(store->allocateAndMountSegment(
+                          64 << 20, protocol,
+                          "cpu:" + std::to_string(nodes.front()), ids),
+                      0);
+            ASSERT_EQ(store->unmountAndFreeSegment(ids), 0);
+        }
+        ASSERT_EQ(store->allocateAndMountSegment(128 << 20, protocol, "*", ids,
+                                                 &allocated),
+                  0);
+        ASSERT_GT(allocated, 0);
+        auto mounted_ids = ids;
+        EXPECT_NE(
+            store->allocateAndMountSegment(128 << 20, protocol, "cuda:0", ids),
+            0);
+        EXPECT_TRUE(ids.empty());
+        ASSERT_EQ(store->unmountAndFreeSegment(mounted_ids), 0);
+        ASSERT_EQ(
+            store->allocateAndMountSegment(128 << 20, protocol, "cpu", ids), 0);
+        ASSERT_EQ(store->unmountAndFreeSegment(ids, 1), 0);
+        ASSERT_EQ(initiator->tearDownAll(), 0);
+        ASSERT_EQ(store->tearDownAll(), 0);
+        EXPECT_EQ(store->tearDownAll(), 0);
+    }
+}
+
+TEST(MnnvlStoreFabricTest, ExplicitMultiNumaPool) {
+    if (!std::getenv("MOONCAKE_RUN_STORE_MNNVL"))
+        GTEST_SKIP() << "Fabric opt-in required";
+    EgmEnvGuard domain("MOONCAKE_FABRIC_DOMAIN", "local-test-fabric");
+    EgmEnvGuard rack("MC_RACK", "test-rack");
+    EgmEnvGuard tray("MC_TRAY", "test-host");
+    EgmEnvGuard physical_gpu("MC_PHYSICAL_GPU",
+                             std::getenv("MC_PHYSICAL_GPU")
+                                 ? std::getenv("MC_PHYSICAL_GPU")
+                                 : (std::getenv("CUDA_VISIBLE_DEVICES")
+                                        ? std::getenv("CUDA_VISIBLE_DEVICES")
+                                        : "0"));
+    using Peer = EgmStoreLifecycleTestPeer;
+    auto initiator = RealClient::create();
+    ConfigDict config{{CONFIG_KEY_LOCAL_HOSTNAME, "127.0.0.1"},
+                      {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+                      {CONFIG_KEY_PROTOCOL, "mnnvl"},
+                      {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "0"},
+                      {CONFIG_KEY_LOCAL_BUFFER_SIZE, "0"},
+                      {"enable_embedded_master", "true"}};
+    ASSERT_TRUE(initiator->setup_internal(config));
+    std::vector<int> nodes;
+    ASSERT_TRUE(NvlinkHostNumaAllocation::DiscoverHostNumaNodes(nodes).ok());
+    if (nodes.size() < 2) {
+        ASSERT_EQ(initiator->tearDownAll(), 0);
+        GTEST_SKIP() << "At least two GPU-visible host NUMA nodes required";
+    }
+    config.erase("enable_embedded_master");
+    config[CONFIG_KEY_MASTER_SERVER_ADDR] = Peer::MasterAddress(*initiator);
+    config[CONFIG_KEY_GLOBAL_SEGMENT_SIZE] = "256MB";
+    config[CONFIG_KEY_EGM_NUMA_NODES] =
+        std::to_string(nodes[1]) + "," + std::to_string(nodes[0]);
+    auto store = RealClient::create();
+    ASSERT_TRUE(store->setup_internal(config));
+    ASSERT_GE(Peer::Owners(*store).size(), 2);
+    for (const auto& owner : Peer::Owners(*store))
+        ASSERT_TRUE(Peer::HasPublishedMount(*Peer::GetClient(*store), *owner));
+    ASSERT_EQ(store->tearDownAll(), 0);
+    ASSERT_EQ(initiator->tearDownAll(), 0);
+}
+#endif
 
 }  // namespace
 }  // namespace mooncake

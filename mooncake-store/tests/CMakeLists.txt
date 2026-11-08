@@ -123,6 +123,21 @@ add_store_test(egm_store_pool_test egm_store_pool_test.cpp)
 set_tests_properties(
   egm_store_pool_test
   PROPERTIES ENVIRONMENT "MC_USE_TENT=0;MOONCAKE_STORE_CHECKSUM=0" TIMEOUT 60)
+option(MOONCAKE_STORE_MNNVL_TESTS "Run Store CUDA/Fabric hardware tests" OFF)
+if(USE_TENT
+   AND USE_CUDA
+   AND USE_MNNVL
+   AND MOONCAKE_STORE_MNNVL_TESTS)
+  target_compile_definitions(egm_store_pool_test
+                             PRIVATE USE_CUDA MOONCAKE_TEST_STORE_MNNVL)
+  target_link_libraries(egm_store_pool_test PRIVATE tent_interface CUDA::cudart)
+  add_test(NAME store_mnnvl_fabric_test
+           COMMAND egm_store_pool_test --gtest_filter=MnnvlStoreFabricTest.*)
+  set_tests_properties(
+    store_mnnvl_fabric_test
+    PROPERTIES LABELS "cuda;fabric;store_egm;hardware" ENVIRONMENT
+               "MC_USE_TENT=1;MOONCAKE_RUN_STORE_MNNVL=1" TIMEOUT 180)
+endif()
 add_store_test(client_liveness_test client_liveness_test.cpp)
 add_store_test(client_session_registry_test client_session_registry_test.cpp)
 add_store_test(client_session_expiry_test client_session_expiry_test.cpp)

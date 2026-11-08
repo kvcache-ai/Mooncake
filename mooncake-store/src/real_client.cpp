@@ -71,6 +71,9 @@
 #include "nof/nof_runtime.h"
 #include "version.h"
 #include "transport/nvlink_transport/nvlink_host_numa_allocation.h"
+#ifdef USE_TENT
+#include "tent/transfer_engine.h"
+#endif
 #if defined(USE_ASCEND_DIRECT) || defined(USE_MEMFABRIC)
 #include "acl/acl_rt.h"
 #endif
@@ -346,6 +349,16 @@ size_t GetNextSegmentSize(size_t remaining,
                     DivideRoundUp(balanced_size, alignment) * alignment);
 }
 
+ErrorCode ValidateStoreOffloadProtocol(const std::string &protocol,
+                                       bool enable_ssd_offload) {
+    if (NormalizeEgmStoreProtocol(protocol) == "mnnvl" && enable_ssd_offload) {
+        LOG(ERROR) << "MNNVL Store supports host-memory EGM only; SSD offload "
+                      "and persistent offload backends are unsupported";
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
+}
+
 bool IsHostStoreSegmentProtocol(const std::string &protocol) {
     return protocol.empty() || protocol == "tcp" || protocol == "rdma" ||
            protocol == "efa" || protocol == "cxi" || protocol == "rpc_only";
@@ -511,7 +524,7 @@ bool GroupMultiBufferTransfers(const std::string &protocol,
 
 using BatchWriteMethod = std::vector<tl::expected<void, ErrorCode>> (Client::*)(
     const std::vector<ObjectKey> &, std::vector<std::vector<Slice>> &,
-    const ReplicateConfig &, const Client::WriteBufferStager &, bool);
+    const ReplicateConfig &, const Client::WriteBufferStager &, bool, void *);
 
 std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     const std::shared_ptr<Client> &client, const std::vector<std::string> &keys,
@@ -519,7 +532,8 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config,
     const std::shared_ptr<ClientBufferAllocator> &allocator,
-    bool stage_nonlocal, BatchWriteMethod write) {
+    bool stage_nonlocal, BatchWriteMethod write,
+    void *producer_event = nullptr) {
     if (!client) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -543,7 +557,7 @@ std::vector<tl::expected<void, ErrorCode>> BatchWriteFromMultiBuffers(
     const bool group_by_target = GroupMultiBufferTransfers(
         client->GetProtocol(), config.prefer_alloc_in_same_node);
     return ((*client).*write)(keys, batched_slices.value(), config, stager,
-                              group_by_target);
+                              group_by_target, producer_event);
 }
 
 // Backing slot for RealClient::SetNofRuntimeFactoryForTesting.
@@ -1221,13 +1235,87 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
 }
 
+int EngineEgmAllocation::Allocate(int node, size_t size) {
+#ifdef USE_TENT
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (base_ || !engine_ || node < 0 || !size) return -1;
+    auto tent_engine = engine_->getTentEngine();
+    if (!tent_engine) return -1;
+    tent::MemoryOptions options;
+    options.type = tent::MNNVL;
+    options.location = "cpu:" + std::to_string(node);
+    options.require_remote_export = true;
+    auto status = tent_engine->allocateLocalMemory(&base_, size, options);
+    if (!status.ok()) {
+        LOG(ERROR) << "EGM allocation failed on " << options.location << ": "
+                   << status.ToString();
+        return -1;
+    }
+    size_ = size;
+    mount_state_->allocation_base = reinterpret_cast<uint64_t>(base_);
+    mount_state_->allocation_length = size_;
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+int EngineEgmAllocation::Release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!base_) return 0;
+    if (!mount_state_->cleanup_confirmed.load(std::memory_order_acquire))
+        return -1;
+    if (free_for_test_) {
+        int rc = drain_for_test_();
+        if (rc != 0) return rc;
+        rc = free_for_test_(base_);
+        if (rc != 0) return rc;
+    } else {
+#ifdef USE_TENT
+        // TENT drains this exported allocation without stopping unrelated
+        // transfers on the same engine.
+        auto status = engine_->getTentEngine()->freeLocalMemory(base_);
+        if (!status.ok()) {
+            LOG(ERROR) << "EGM free failed: " << status.ToString();
+            return -1;
+        }
+#else
+        return -1;
+#endif
+    }
+    base_ = nullptr;
+    return 0;
+}
+
+EngineEgmAllocation::~EngineEgmAllocation() {
+    if (Release() == 0) return;
+    // A failed close must retain the allocation, engine and reconciliation ID,
+    // including when the RealClient itself is being destroyed.
+    auto *retained = new EngineEgmAllocation(std::move(engine_));
+    retained->base_ = base_;
+    retained->size_ = size_;
+    retained->mount_state_ = std::move(mount_state_);
+    retained->drain_for_test_ = std::move(drain_for_test_);
+    retained->free_for_test_ = std::move(free_for_test_);
+    LOG(ERROR) << "Retaining unsafe EGM allocation " << base_
+               << " and allocating engine until process exit";
+}
+
 RealClient::~RealClient() {
     // All close paths share the same ordered teardown owner.
     // A destructor cannot propagate errors, but a teardown failure (e.g.
     // unconfirmed NoF cleanup) must still leave a trace.
-    if (!tearDownAll_internal()) {
+    auto result = tearDownAll_internal();
+    if (!result) {
         LOG(ERROR) << "RealClient teardown completed with cleanup failures; "
                       "some buffers must stay mapped until process exit";
+        if (protocol == "mnnvl" && client_) {
+            // Retain backing storage and its engine when final drain fails.
+            (void)new std::pair<std::shared_ptr<TransferEngine>,
+                                std::shared_ptr<ClientBufferAllocator>>(
+                client_->GetTransferEngine(), client_buffer_allocator_);
+            client_.reset();
+        }
     }
 }
 
@@ -1286,6 +1374,13 @@ void RealClient::SetTeUnregisterHookForTesting(
     TeUnregisterHookForTestingSlot() = std::move(hook);
 }
 
+bool RealClient::HasMnnvlSetupConflict(
+    const std::string &requested_protocol) const {
+    return (NormalizeEgmStoreProtocol(requested_protocol) == "mnnvl" ||
+            protocol == "mnnvl") &&
+           (client_ || !engine_egm_segment_ptrs_.empty());
+}
+
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &local_hostname, const std::string &metadata_server,
     size_t global_segment_size, size_t local_buffer_size,
@@ -1298,6 +1393,11 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
     int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
+    if (HasMnnvlSetupConflict(protocol))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if (auto error = ValidateStoreOffloadProtocol(protocol, enable_ssd_offload);
+        error != ErrorCode::OK)
+        return tl::unexpected(error);
     // Python's positional setup() and the C API reach this overload without a
     // config dict, but the defaults must match the ConfigDict entry point:
     // for nvlink_host/mnnvl the EGM selection still comes from the
@@ -1330,7 +1430,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 tl::expected<void, ErrorCode> RealClient::setup_internal(
     const EgmStorePoolConfig &egm_config, const std::string &local_hostname,
     const std::string &metadata_server, size_t global_segment_size,
-    size_t local_buffer_size, const std::string &protocol,
+    size_t local_buffer_size, const std::string &requested_protocol,
     const std::string &rdma_devices, const std::string &master_server_addr,
     const std::shared_ptr<TransferEngine> &transfer_engine,
     const std::string &ipc_socket_path, int local_rpc_port,
@@ -1339,6 +1439,13 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_client_http_server, int client_http_port,
     bool enable_embedded_master, bool enable_ssd_prefetch,
     int64_t ssd_prefetch_cooldown_sec, int64_t ssd_prefetch_dedup_ttl_sec) {
+    const auto protocol = NormalizeEgmStoreProtocol(requested_protocol);
+    const bool tent_egm = protocol == "mnnvl";
+    if (HasMnnvlSetupConflict(requested_protocol))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if (auto error = ValidateStoreOffloadProtocol(protocol, enable_ssd_offload);
+        error != ErrorCode::OK)
+        return tl::unexpected(error);
     // Re-entry guard (mirrors initAll_internal): a second setup would
     // overwrite client_ and skip the first instance's ordered cleanup.
     if (client_) {
@@ -1403,6 +1510,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
+    if (tent_egm) engine_egm_numa_nodes_ = egm_config.numa_nodes;
     this->ipc_socket_path_ = ipc_socket_path;
     if (!enable_embedded_master &&
         Environ::Process().GetTypedOr(
@@ -1744,11 +1852,23 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             size_t mapped_size = segment_size;
             void *ptr = nullptr;
             std::unique_ptr<NvlinkHostNumaAllocation> egm_owner;
+            std::shared_ptr<EngineEgmAllocation> engine_owner;
             std::string seg_location = kWildcardLocation;
             bool use_mmap_segment = !seg_numa_nodes.empty() || use_hugepage_;
             std::vector<int> segment_numa_nodes;
 
-            if (egm_config.enabled) {
+            if (tent_egm) {
+                engine_owner = std::make_shared<EngineEgmAllocation>(
+                    client_->GetTransferEngine());
+                engine_egm_segment_ptrs_.push_back(engine_owner);
+                seg_location =
+                    "cpu:" + std::to_string(egm_numa_nodes[egm_node_index]);
+                if (engine_owner->Allocate(egm_numa_nodes[egm_node_index],
+                                           segment_size) != 0)
+                    return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+                ptr = engine_owner->base();
+                mapped_size = engine_owner->length();
+            } else if (egm_config.enabled) {
                 auto status = NvlinkHostNumaAllocation::Create(
                     egm_numa_nodes[egm_node_index], segment_size, alignment,
                     egm_owner);
@@ -1767,13 +1887,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 }
                 ptr = egm_owner->base();
                 mapped_size = egm_owner->length();
-                if (client_->GetProtocol() == "mnnvl") {
-                    // Strict segments derive their placement (and the
-                    // ".../numaN" suffix) from this location; kWildcardLocation
-                    // would leave numa_node at -1 for every chunk.
-                    seg_location =
-                        "cpu:" + std::to_string(egm_numa_nodes[egm_node_index]);
-                }
             } else if (!seg_numa_nodes.empty()) {
                 // NUMA-segmented allocation: contiguous VMA, per-region binding
                 segment_numa_nodes =
@@ -1849,7 +1962,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             LOG(INFO) << "Mounting segment: " << mount_size << " bytes, "
                       << current_glbseg_size << " of " << total_glbseg_size;
 
-            if (egm_config.enabled) {
+            std::shared_ptr<Client::MnnvlMountState> mount_state;
+            if (engine_owner) {
+                mount_state = engine_owner->mount_state();
+            } else if (egm_config.enabled) {
                 EgmSegmentRecord record;
                 record.mount_state =
                     std::make_shared<Client::MnnvlMountState>();
@@ -1861,6 +1977,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                     reinterpret_cast<uint64_t>(egm_owner->base());
                 record.mount_state->allocation_length = egm_owner->length();
                 record.allocation = std::move(egm_owner);
+                mount_state = record.mount_state;
                 egm_segments_.push_back(std::move(record));
             } else if (this->protocol == "ascend" ||
                        this->protocol == "ubshmem") {
@@ -1925,10 +2042,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
 
             auto pinned_region =
                 TryPinStoreSegment(ptr, mapped_size, this->protocol, "setup");
-            auto mount_result = client_->MountSegment(
-                ptr, mount_size, protocol, seg_location,
-                egm_config.enabled ? egm_segments_.back().mount_state
-                                   : nullptr);
+            auto mount_result =
+                client_->MountSegment(ptr, mount_size, protocol, seg_location,
+                                      std::move(mount_state));
             if (!mount_result.has_value()) {
                 if (!ReleasePinnedRegionForFree(pinned_region,
                                                 "Store setup segment")) {
@@ -2241,6 +2357,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     size_t local_buffer_size = local_buffer_size_opt.value();
     std::string protocol =
         get_config(config, CONFIG_KEY_PROTOCOL, DEFAULT_PROTOCOL);
+    if (HasMnnvlSetupConflict(protocol))
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     std::string rdma_devices = get_config(config, CONFIG_KEY_RDMA_DEVICES);
     std::string master_server_addr = get_config(
         config, CONFIG_KEY_MASTER_SERVER_ADDR,
@@ -2280,6 +2398,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     std::string tenant_id = get_config(config, CONFIG_KEY_TENANT_ID, "default");
     bool enable_ssd_offload =
         get_config_bool(config, "enable_ssd_offload", false);
+    if (auto error = ValidateStoreOffloadProtocol(protocol, enable_ssd_offload);
+        error != ErrorCode::OK)
+        return tl::unexpected(error);
     bool enable_client_http_server =
         get_config_bool(config, CONFIG_KEY_ENABLE_CLIENT_HTTP_SERVER, false);
     auto client_http_port_opt = get_config_int(
@@ -2395,6 +2516,12 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
 
     ErrorCode cleanup_error = storage_shutdown_error_;
     if (client_) {
+        if (protocol == "mnnvl") {
+            client_->StopStoreWorkers();
+            // Include caller-managed and failed-publication mounts as well.
+            auto result = client_->CleanupMnnvlSegments();
+            if (!result) return result;
+        }
         for (auto it = egm_segments_.rbegin(); it != egm_segments_.rend();
              ++it) {
             auto &owner = it->allocation;
@@ -2432,9 +2559,26 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
                 LOG(WARNING)
                     << "Failed to unregister client local buffer on tear down: "
                     << toString(unregister_result.error());
+                if (protocol == "mnnvl" &&
+                    unregister_result.error() != ErrorCode::NOT_REGISTERED) {
+                    return tl::unexpected(unregister_result.error());
+                }
+            }
+            // A caller-supplied engine may still serve other Store clients.
+            if (protocol == "mnnvl" && !client_->OwnsTransferEngine() &&
+                client_->GetTransferEngine()->drainLocalMemoryRange(
+                    client_buffer_allocator_->getBase(),
+                    client_buffer_allocator_->size()) != 0) {
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
             }
             std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
             local_buffer_region_.reset();
+        }
+        // Also retry unfinished native allocation cleanup for zero-capacity
+        // initiators and setup failures with no registered Store segments.
+        if (protocol == "mnnvl" && client_->OwnsTransferEngine() &&
+            client_->GetTransferEngine()->quiesce() != 0) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         // Keep EGM Release separate from UnmountSegment above. Unmount only
         // removes Master metadata and TE registration; replica copy/move
@@ -2446,6 +2590,13 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     }
     // Free staging arenas only after the last storage-owned Client/TE owner.
     file_storage_.reset();
+    for (auto &owner : engine_egm_segment_ptrs_) {
+        if (owner->Release() != 0) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+    }
+    engine_egm_segment_ptrs_.clear();
+    engine_egm_numa_nodes_.clear();
     if (embedded_master_) {
         embedded_master_->Stop();
         embedded_master_.reset();
@@ -2644,6 +2795,12 @@ int RealClient::mountSegment(const std::string &path, size_t offset,
         return -1;
     }
 
+    if (this->protocol == "mnnvl" ||
+        NormalizeEgmStoreProtocol(protocol) == "mnnvl") {
+        LOG(ERROR) << "File/SHM mappings cannot supply Fabric-exportable EGM "
+                      "Store capacity";
+        return -1;
+    }
     size_t page_size = sysconf(_SC_PAGESIZE);
 
     int fd = open(path.c_str(), O_RDWR);
@@ -2768,11 +2925,19 @@ void RealClient::ReleaseAllMountedSegmentRecords() {
     }
 }
 
-void RealClient::FreeAllocatedStoreSegment(AllocatedSegmentRecord &record) {
+bool RealClient::FreeAllocatedStoreSegment(AllocatedSegmentRecord &record) {
+    if (record.egm_owner) {
+        if (record.egm_owner->Release() != 0) return false;
+        record.base = nullptr;
+        return true;
+    }
     if (record.base && ReleasePinnedRegionForFree(record.pinned_region,
                                                   "allocated Store segment")) {
         free_memory(record.protocol, record.base);
+        record.base = nullptr;
+        return true;
     }
+    return !record.base;
 }
 
 void RealClient::ReleaseAllocatedSegmentRecord(const std::string &segment_id) {
@@ -2787,8 +2952,10 @@ void RealClient::ReleaseAllocatedSegmentRecord(const std::string &segment_id) {
             found = true;
         }
     }
-    if (found && record.base) {
-        FreeAllocatedStoreSegment(record);
+    if (found && record.base && !FreeAllocatedStoreSegment(record) &&
+        record.egm_owner) {
+        std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
+        allocated_segment_records_[segment_id] = std::move(record);
     }
 }
 
@@ -2799,7 +2966,11 @@ void RealClient::ReleaseAllAllocatedSegmentRecords() {
         records.swap(allocated_segment_records_);
     }
     for (auto &entry : records) {
-        FreeAllocatedStoreSegment(entry.second);
+        if (!FreeAllocatedStoreSegment(entry.second) &&
+            entry.second.egm_owner) {
+            std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
+            allocated_segment_records_[entry.first] = std::move(entry.second);
+        }
     }
 }
 
@@ -2939,8 +3110,12 @@ int RealClient::mountSegment(void *buffer, size_t size,
 }
 
 int RealClient::allocateAndMountSegment(
-    size_t size, const std::string &protocol, const std::string &location,
-    std::vector<std::string> &out_segment_ids, size_t *out_allocated_size) {
+    size_t size, const std::string &requested_protocol,
+    const std::string &location, std::vector<std::string> &out_segment_ids,
+    size_t *out_allocated_size) {
+    const auto protocol = NormalizeEgmStoreProtocol(requested_protocol);
+    out_segment_ids.clear();
+    if (out_allocated_size) *out_allocated_size = 0;
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
@@ -2951,6 +3126,96 @@ int RealClient::allocateAndMountSegment(
         return -1;
     }
 
+    if ((protocol == "mnnvl") != (this->protocol == "mnnvl")) return -1;
+    if (protocol == "mnnvl") {
+        auto engine = client_->GetTransferEngine();
+        if (!engine->isUsingTent()) return -1;
+        std::vector<int> nodes = engine_egm_numa_nodes_;
+        if (location.starts_with("cpu:")) {
+            auto node =
+                TryParseInteger<int>(std::string_view(location).substr(4));
+            if (!node || *node < 0) return -1;
+            nodes = {*node};
+        } else if (location != kWildcardLocation && location != "cpu" &&
+                   location != "host") {
+            return -1;  // Store backing capacity cannot be GPU memory.
+        }
+        ConfigDict alias_config;
+        if (!nodes.empty()) {
+            std::string explicit_nodes;
+            for (int node : nodes) {
+                if (!explicit_nodes.empty()) explicit_nodes += ",";
+                explicit_nodes += std::to_string(node);
+            }
+            alias_config[CONFIG_KEY_EGM_NUMA_NODES] = explicit_nodes;
+        }
+        auto config =
+            ParseEgmStorePoolConfig(alias_config, requested_protocol, 0);
+        if (!config) return -1;
+        nodes = config->numa_nodes;
+        if (nodes.empty() &&
+            !NvlinkHostNumaAllocation::DiscoverHostNumaNodes(nodes).ok())
+            return -1;
+        std::vector<size_t> granularities;
+        for (int node : nodes) {
+            size_t granularity = 0;
+            if (!NvlinkHostNumaAllocation::GetAllocationGranularity(node,
+                                                                    granularity)
+                     .ok())
+                return -1;
+            granularities.push_back(granularity);
+        }
+        auto capacity = CalculateEgmStorePoolCapacity(
+            size, granularities, facebook::cachelib::Slab::kSize,
+            static_cast<size_t>(globalConfig().max_mr_size));
+        if (!capacity) return -1;
+        std::erase_if(engine_egm_segment_ptrs_,
+                      [](const auto &owner) { return !owner->base(); });
+        std::vector<std::string> ids;
+        size_t allocated = 0;
+        bool failed = false;
+        for (size_t n = 0; n < nodes.size() && !failed; ++n) {
+            size_t remaining = capacity->node_sizes[n];
+            while (remaining) {
+                size_t chunk = GetNextSegmentSize(
+                    remaining, capacity->max_chunk_size, capacity->alignment);
+                auto owner = std::make_shared<EngineEgmAllocation>(engine);
+                engine_egm_segment_ptrs_.push_back(owner);
+                if (owner->Allocate(nodes[n], chunk) != 0) {
+                    failed = true;
+                    break;
+                }
+                auto result = client_->MountSegmentAndGetId(
+                    owner->base(), chunk, protocol,
+                    "cpu:" + std::to_string(nodes[n]), owner->mount_state());
+                if (!result) {
+                    // Only confirmed cleanup permits immediate release. Pending
+                    // UUID/state remains in Client and the owner vector for
+                    // close.
+                    (void)owner->Release();
+                    failed = true;
+                    break;
+                }
+                auto id = UuidToString(*result);
+                {
+                    std::lock_guard<std::mutex> lock(
+                        allocated_segment_records_mutex_);
+                    allocated_segment_records_[id] = {
+                        owner->base(), chunk, protocol, {}, owner};
+                }
+                ids.push_back(id);
+                allocated += chunk;
+                remaining -= chunk;
+            }
+        }
+        if (failed) {
+            (void)unmountAndFreeSegment(ids);
+            return -1;
+        }
+        if (out_allocated_size) *out_allocated_size = allocated;
+        out_segment_ids = std::move(ids);
+        return 0;
+    }
     const size_t slab_size = facebook::cachelib::Slab::kSize;
     // Check overflow before aligning up to slab_size
     if (size > std::numeric_limits<size_t>::max() - (slab_size - 1)) {
@@ -2996,7 +3261,7 @@ int RealClient::allocateAndMountSegment(
         std::string segment_id = UuidToString(result.value());
         mounted_ids.push_back(segment_id);
         allocated_records.push_back(
-            {ptr, chunk_size, protocol, std::move(pinned_region)});
+            {ptr, chunk_size, protocol, std::move(pinned_region), {}});
 
         remaining -= chunk_size;
     }
@@ -3004,11 +3269,17 @@ int RealClient::allocateAndMountSegment(
     if (remaining > 0) {
         for (size_t i = 0; i < mounted_ids.size(); ++i) {
             UUID id;
-            if (StringToUuid(mounted_ids[i], id)) {
-                client_->UnmountSegmentById(id);
-            }
-            if (allocated_records[i].base) {
+            auto result = StringToUuid(mounted_ids[i], id)
+                              ? client_->UnmountSegmentById(id)
+                              : tl::expected<void, ErrorCode>(
+                                    tl::unexpected(ErrorCode::INVALID_PARAMS));
+            if (result) {
                 FreeAllocatedStoreSegment(allocated_records[i]);
+            } else {
+                std::lock_guard<std::mutex> lock(
+                    allocated_segment_records_mutex_);
+                allocated_segment_records_[mounted_ids[i]] =
+                    allocated_records[i];
             }
         }
         out_segment_ids.clear();
@@ -3041,9 +3312,11 @@ int RealClient::unmountAndFreeSegment(
     struct SegmentToUnmount {
         std::string segment_id;
         UUID id;
+        std::shared_ptr<EngineEgmAllocation> egm_owner;
     };
     std::vector<SegmentToUnmount> to_unmount;
     std::vector<std::pair<std::string, AllocatedSegmentRecord>> to_cleanup;
+    std::unordered_set<std::string> already_clean;
     {
         std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
         for (const auto &segment_id : segment_ids) {
@@ -3061,20 +3334,35 @@ int RealClient::unmountAndFreeSegment(
                 if (first_error == 0) first_error = -1;
                 continue;
             }
-
-            to_unmount.push_back({segment_id, id});
+            if (it->second.egm_owner &&
+                it->second.egm_owner->mount_state()->cleanup_confirmed.load())
+                already_clean.insert(segment_id);
+            to_unmount.push_back({segment_id, id, it->second.egm_owner});
         }
     }
 
     for (auto &entry : to_unmount) {
         std::function<void(const UUID &)> cleanup_callback;
-        if (grace_period_ms != 0) {
-            cleanup_callback = [this](const UUID &cleanup_id) {
-                ReleaseAllocatedSegmentRecord(UuidToString(cleanup_id));
-            };
+        if (grace_period_ms > 0) {
+            if (entry.egm_owner) {
+                // An externally shared Client may outlive this RealClient.
+                // Keep only allocation/engine ownership in the callback;
+                // the record remains available for a failed-free retry.
+                cleanup_callback = [owner = entry.egm_owner](const UUID &) {
+                    if (owner->Release() != 0)
+                        LOG(ERROR) << "Graceful EGM free pending retry";
+                };
+            } else {
+                cleanup_callback = [this](const UUID &cleanup_id) {
+                    ReleaseAllocatedSegmentRecord(UuidToString(cleanup_id));
+                };
+            }
         }
-        auto result = client_->UnmountSegmentById(entry.id, grace_period_ms,
-                                                  std::move(cleanup_callback));
+        auto result =
+            already_clean.contains(entry.segment_id)
+                ? tl::expected<void, ErrorCode>{}
+                : client_->UnmountSegmentById(entry.id, grace_period_ms,
+                                              std::move(cleanup_callback));
         if (!result.has_value()) {
             LOG(ERROR) << "UnmountSegmentById failed for " << entry.segment_id;
             if (first_error == 0) {
@@ -3083,7 +3371,7 @@ int RealClient::unmountAndFreeSegment(
             continue;  // Don't release local resources on failure
         }
 
-        if (grace_period_ms == 0) {
+        if (grace_period_ms == 0 || already_clean.contains(entry.segment_id)) {
             std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
             auto it = allocated_segment_records_.find(entry.segment_id);
             if (it != allocated_segment_records_.end()) {
@@ -3094,7 +3382,11 @@ int RealClient::unmountAndFreeSegment(
     }
 
     for (auto &p : to_cleanup) {
-        FreeAllocatedStoreSegment(p.second);
+        if (!FreeAllocatedStoreSegment(p.second) && p.second.egm_owner) {
+            std::lock_guard<std::mutex> lock(allocated_segment_records_mutex_);
+            allocated_segment_records_[p.first] = std::move(p.second);
+            if (first_error == 0) first_error = -1;
+        }
     }
 
     return first_error;
@@ -8246,12 +8538,13 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &sizes,
-    const ReplicateConfig &config, bool stage_nonlocal) {
+    const ReplicateConfig &config, bool stage_nonlocal, void *producer_event) {
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() {
                 return batch_put_from_multi_buffers_internal(
-                    keys, all_buffers, sizes, config, stage_nonlocal);
+                    keys, all_buffers, sizes, config, stage_nonlocal,
+                    producer_event);
             },
             [this](const auto &) { return client_ != nullptr; },
             [&](uint64_t latency_us, const auto &ret) {
@@ -9778,10 +10071,10 @@ RealClient::batch_put_from_multi_buffers_internal(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
-    const ReplicateConfig &config, bool stage_nonlocal) {
-    return BatchWriteFromMultiBuffers(client_, keys, all_buffers, all_sizes,
-                                      config, client_buffer_allocator_,
-                                      stage_nonlocal, &Client::BatchPut);
+    const ReplicateConfig &config, bool stage_nonlocal, void *producer_event) {
+    return BatchWriteFromMultiBuffers(
+        client_, keys, all_buffers, all_sizes, config, client_buffer_allocator_,
+        stage_nonlocal, &Client::BatchPut, producer_event);
 }
 
 std::vector<int> RealClient::batch_get_into_multi_buffers(

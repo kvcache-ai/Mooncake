@@ -4561,20 +4561,37 @@ NB_MODULE(_store, m) {
                const std::vector<std::string> &keys,
                const std::vector<std::vector<uintptr_t>> &all_buffer_ptrs,
                const std::vector<std::vector<size_t>> &all_sizes,
-               const ReplicateConfig &config = ReplicateConfig{}) {
+               const ReplicateConfig &config = ReplicateConfig{},
+               uintptr_t wait_event_ptr = 0) {
                 if (!self.is_client_initialized()) {
                     LOG(ERROR) << "Client is not initialized";
                     return std::vector<int>{};
                 }
                 py::gil_scoped_release release;
+                if (wait_event_ptr) {
+                    // Runtime events are process-local; a dummy client
+                    // would forward the copy to another process.
+                    if (self.use_dummy_client_ || !self.real_client_) {
+                        LOG(ERROR) << "wait_event_ptr requires a real client";
+                        return std::vector<int>(
+                            keys.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                    }
+                    return self.real_client_->batch_put_from_multi_buffers(
+                        keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes,
+                        config, false,
+                        reinterpret_cast<void *>(wait_event_ptr));
+                }
                 return self.store_->batch_put_from_multi_buffers(
                     keys, CastAddrs2Ptrs(all_buffer_ptrs), all_sizes, config);
             },
             py::arg("keys"), py::arg("all_buffer_ptrs"), py::arg("all_sizes"),
             py::arg("config") = ReplicateConfig{},
+            py::arg("wait_event_ptr") = 0,
             "Put object data directly from multiple pre-allocated buffers for "
-            "multiple "
-            "keys")
+            "multiple keys. wait_event_ptr is an optional raw runtime event "
+            "handle (e.g. torch.cuda.Event.cuda_event) recorded after the "
+            "buffers were produced; it must stay valid until the call "
+            "returns.")
         .def(
             "batch_get_into_multi_buffers",
             [](MooncakeStorePyWrapper &self,

@@ -1374,7 +1374,7 @@ void Client::InitTransferSubmitter() {
     transfer_submitter_ = std::make_unique<TransferSubmitter>(
         *transfer_engine_, storage_backend_, local_hostname_,
         metrics_ ? &metrics_->transfer_metric : nullptr, numa_socket_id,
-        nof_initiator_, nof_metric);
+        nof_initiator_, nof_metric, protocol_ == "mnnvl");
     if (store::ForceReadViaWrite() && SupportsGatherRead()) {
         const bool strict = store::ForceReadViaWriteStrict();
         LOG(INFO) << "Store read-via-write enabled, strict=" << strict;
@@ -3095,6 +3095,7 @@ void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops) {
         return;
     }
     for (auto& op : ops) {
+        if (op.IsResolved()) continue;
         auto checksum_result = ComputeObjectChecksumForSlices(
             op.key, op.slices, CalculateSliceSize(op.slices));
         if (!checksum_result) {
@@ -3462,7 +3463,7 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
 }
 
 void Client::SubmitTransfers(std::vector<PutOperation>& ops,
-                             bool group_by_target) {
+                             bool group_by_target, void* producer_event) {
     if (std::all_of(ops.begin(), ops.end(),
                     [](const PutOperation& op) { return op.IsResolved(); })) {
         return;
@@ -3547,10 +3548,9 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto replica_type = replica.is_memory_replica()
                                               ? ReplicaType::MEMORY
                                               : ReplicaType::NOF_SSD;
-                std::optional<TransferFuture> submit_result =
-                    transfer_submitter_->submit(replica, op.slices,
-                                                TransferRequest::WRITE,
-                                                TransferIntent::kUnspecified);
+                auto submit_result = transfer_submitter_->submit(
+                    replica, op.slices, TransferRequest::WRITE,
+                    TransferIntent::kUnspecified, producer_event);
 
                 if (!submit_result) {
                     std::string failure_context =
@@ -3577,7 +3577,8 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
             endpoint, group, [&](TargetWriteGroup& sub_group) {
                 auto submit_result = transfer_submitter_->submit_batch(
                     sub_group.replicas, sub_group.slices,
-                    TransferRequest::WRITE, TransferIntent::kUnspecified);
+                    TransferRequest::WRITE, TransferIntent::kUnspecified,
+                    producer_event);
                 for (auto* op : sub_group.ops) {
                     if (!submit_result) {
                         op->transfer_summary.RecordFailure(
@@ -4303,6 +4304,37 @@ void Client::StageWriteBuffersForRemoteReplicas(
     }
 }
 
+void* Client::ResolveProducerEvent(std::vector<PutOperation>& ops,
+                                   void* producer_event, bool host_only) {
+    if (!producer_event) return nullptr;
+    // Only MNNVL memory-replica writes order the event on the copy stream;
+    // checksums, staging, local memcpy and disk/NoF/DFS writes read the
+    // source from the host and need the event completed first.
+    const bool device_ordered =
+        !host_only && transfer_submitter_ &&
+        transfer_submitter_->ordersProducerEventOnDevice() &&
+        std::all_of(ops.begin(), ops.end(), [this](const PutOperation& op) {
+            return op.IsResolved() ||
+                   std::all_of(op.replicas.begin(), op.replicas.end(),
+                               [this](const Replica::Descriptor& replica) {
+                                   return replica.is_memory_replica() &&
+                                          !CanUseLocalMemcpy(replica);
+                               });
+        });
+    if (device_ordered) return producer_event;
+    if (device::GetAcceleratorRegistry().RuntimeAccelerators().SynchronizeEvent(
+            producer_event)) {
+        return nullptr;
+    }
+    for (auto& op : ops) {
+        if (!op.IsResolved()) {
+            op.SetError(ErrorCode::TRANSFER_FAIL,
+                        "Failed to wait on producer event");
+        }
+    }
+    return nullptr;
+}
+
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
@@ -4314,7 +4346,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
-    bool group_by_target) {
+    bool group_by_target, void* producer_event) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4325,6 +4357,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         client_cfg.preferred_segment = local_hostname_;
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
+    if (object_checksum_enabled_) {
+        producer_event = ResolveProducerEvent(ops, producer_event, true);
+    }
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
@@ -4333,6 +4368,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         }
     }
     StartBatchPut(ops, client_cfg);
+    producer_event =
+        ResolveProducerEvent(ops, producer_event, static_cast<bool>(stager));
     std::vector<size_t> cold_indices;
     for (size_t i = 0; i < ops.size(); ++i) {
         auto& op = ops[i];
@@ -4381,7 +4418,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         cold_results = transfer_cold();
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
-                    group_by_target || client_cfg.prefer_alloc_in_same_node);
+                    group_by_target || client_cfg.prefer_alloc_in_same_node,
+                    producer_event);
     WaitForTransfers(ops);
     SubmitSharedKvWrites(ops);
     SubmitDfsWrites(ops);
@@ -4418,7 +4456,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     const std::vector<ObjectKey>& keys,
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
-    bool group_by_target) {
+    bool group_by_target, void* producer_event) {
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -4434,6 +4472,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
         client_cfg.preferred_segment = local_hostname_;
     }
     std::vector<PutOperation> ops = CreatePutOperations(keys, batched_slices);
+    if (object_checksum_enabled_) {
+        producer_event = ResolveProducerEvent(ops, producer_event, true);
+    }
     ComputeBatchObjectChecksums(ops);
     if (client_cfg.prefer_alloc_in_same_node) {
         if (auto err = ValidatePreferSameNodeWriteConfig(client_cfg)) {
@@ -4443,10 +4484,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     }
 
     StartBatchUpsert(ops, client_cfg);
+    producer_event =
+        ResolveProducerEvent(ops, producer_event, static_cast<bool>(stager));
     StageWriteBuffersForRemoteReplicas(ops, stager);
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
-                    group_by_target || client_cfg.prefer_alloc_in_same_node);
+                    group_by_target || client_cfg.prefer_alloc_in_same_node,
+                    producer_event);
     WaitForTransfers(ops);
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4681,6 +4725,30 @@ tl::expected<void, ErrorCode> Client::MountSegment(
     if (!result) {
         return tl::unexpected(result.error());
     }
+    return {};
+}
+
+tl::expected<void, ErrorCode> Client::CleanupMnnvlSegments() {
+    if (protocol_ != "mnnvl") return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    std::vector<UUID> ids;
+    {
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        ids.reserve(mnnvl_mount_states_.size());
+        for (const auto& entry : mnnvl_mount_states_)
+            ids.push_back(entry.first);
+    }
+    // Unmount handles both active and graceful records. Its callbacks can
+    // re-enter cleanup, so don't hold the segment lock across these calls.
+    ErrorCode error = ErrorCode::OK;
+    for (const auto& id : ids) {
+        auto result = UnmountSegmentById(id);
+        if (!result) {
+            std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+            if (mnnvl_mount_states_.contains(id) && error == ErrorCode::OK)
+                error = result.error();
+        }
+    }
+    if (error != ErrorCode::OK) return tl::unexpected(error);
     return {};
 }
 

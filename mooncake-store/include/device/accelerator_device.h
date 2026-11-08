@@ -72,6 +72,9 @@ class AcceleratorDevice {
         return true;
     }
     virtual PinnedHostBuffer AllocatePinnedHost(size_t size) const = 0;
+    // Blocks until the runtime event (e.g. cudaEvent_t) has completed.
+    // Runtimes without event support report failure.
+    virtual bool SynchronizeEvent(void* /*event*/) const { return false; }
 };
 
 class ProbeCachedAcceleratorDevice : public AcceleratorDevice {
