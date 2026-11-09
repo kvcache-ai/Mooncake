@@ -3303,6 +3303,11 @@ struct MasterService::LegacyRestoreContext {
     const std::unordered_map<std::string, OrphanedSegment*>& orphan_by_alias;
     std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>&
         nof_allocators;
+    // Quarantine for restored NoF replicas, see invalid_nof_replica_endpoints_.
+    // Every restored NoF buffer binds `nof_quarantine`, a standby lifetime
+    // that never serves, and its endpoint is refused by MountNoFSegment.
+    const SegmentLifetime& nof_quarantine;
+    std::unordered_set<std::string>& invalid_nof_endpoints;
     std::unordered_map<std::string, uint64_t>& accounted_bytes;
     size_t& rejected_count;
     size_t& already_existing_count;
@@ -3501,6 +3506,9 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
         // object validates, so a mid-construction rejection never leaves
         // phantom accounting behind for later capacity checks or metrics.
         std::unordered_map<std::string, uint64_t> object_bytes;
+        // Same for the NoF quarantine: a rejected object must not block
+        // mounting its namespace.
+        std::unordered_set<std::string> object_nof_endpoints;
 
         for (size_t desc_idx = 0; desc_idx < standby_meta.replicas.size();
              ++desc_idx) {
@@ -3544,14 +3552,22 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     construction_ok = false;
                     break;
                 }
+                // Quarantined like the chunked restore path: the placeholder
+                // stays alive so the descriptor keeps its endpoint, the
+                // non-serving lifetime hides it from reads and eviction, and
+                // MountNoFSegment refuses the endpoint until the restored
+                // ranges can be imported.
                 auto& alloc = ctx.nof_allocators[buffer.transport_endpoint_];
                 if (!alloc) {
                     alloc = std::make_shared<DummyBufferAllocator>(
                         buffer.transport_endpoint_, buffer.transport_endpoint_);
                 }
-                replicas.push_back(Replica(
-                    desc.id, std::make_unique<AllocatedBuffer>(alloc, buffer),
-                    desc.status, ReplicaType::NOF_SSD));
+                object_nof_endpoints.insert(buffer.transport_endpoint_);
+                auto restored_buffer =
+                    std::make_unique<AllocatedBuffer>(alloc, buffer);
+                restored_buffer->bindSegmentLifetime(ctx.nof_quarantine);
+                replicas.push_back(Replica(desc.id, std::move(restored_buffer),
+                                           desc.status, ReplicaType::NOF_SSD));
             } else if (desc.is_disk_replica()) {
                 const auto& disk_desc = desc.get_disk_descriptor();
                 if (disk_desc.object_size != standby_meta.size) {
@@ -3598,6 +3614,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
         for (const auto& [segment_name, bytes] : object_bytes) {
             ctx.accounted_bytes[segment_name] += bytes;
         }
+        ctx.invalid_nof_endpoints.insert(object_nof_endpoints.begin(),
+                                         object_nof_endpoints.end());
         ctx.prepared.push_back(
             {accepted_entry.entry, std::move(accepted_entry.tenant_id),
              std::move(accepted_entry.user_key), std::move(replicas)});
@@ -4241,6 +4259,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         LegacyRestoreContext legacy_ctx{*legacy_objects,
                                         orphan_by_alias,
                                         restored_nof_allocators_map,
+                                        nof_quarantine,
+                                        restored_invalid_nof_endpoints,
                                         restored_accounted_memory_bytes,
                                         rejected_count,
                                         already_existing_count,
