@@ -948,7 +948,9 @@ Status MnnvlTransport::getTransferStatus(SubBatchRef batch, int task_id,
         completion.last_polled_task = task_id;
         if (completion.result == cudaSuccess) {
             task.transferred_bytes = task.request.length;
-            task.status_word = TransferStatusEnum::COMPLETED;
+            task.status_word = task.cancel_requested
+                                   ? TransferStatusEnum::CANCELED
+                                   : TransferStatusEnum::COMPLETED;
         } else if (completion.result != cudaErrorNotReady) {
             task.status_word = TransferStatusEnum::FAILED;
         }
@@ -956,6 +958,22 @@ Status MnnvlTransport::getTransferStatus(SubBatchRef batch, int task_id,
     // Read status AFTER the poll so a just-observed completion/failure is
     // reported on this call rather than one poll cycle late.
     status = TransferStatus{task.status_word, task.transferred_bytes};
+    return Status::OK();
+}
+
+Status MnnvlTransport::cancelTransferTask(SubBatchRef batch, int task_id) {
+    auto *mnnvl_batch = dynamic_cast<MnnvlSubBatch *>(batch);
+    if (!mnnvl_batch)
+        return Status::InvalidArgument("Invalid MNNVL sub-batch" LOC_MARK);
+    // submitTransferTasks holds this mutex through CUDA submission. The
+    // runtime handles cancellation before dispatch; here already-queued
+    // copies must finish before their buffers can be released.
+    std::lock_guard<std::mutex> lock(mnnvl_batch->mutex);
+    if (task_id < 0 || task_id >= (int)mnnvl_batch->task_list.size())
+        return Status::InvalidArgument("Invalid task id" LOC_MARK);
+    auto &task = mnnvl_batch->task_list[task_id];
+    if (task.status_word == TransferStatusEnum::PENDING)
+        task.cancel_requested = true;
     return Status::OK();
 }
 
@@ -1677,7 +1695,10 @@ Status MnnvlTransport::mapVmmMemory(uint64_t &dest_addr, size_t length,
         refresh_cache();
     }
 
-    auto segment_it = tl_cache.map.find(target_id);
+    // SegmentID is a local open handle. A reopened peer can reuse the
+    // imported mapping if its published segment name and exact export match.
+    const auto &segment_name = pin->name;
+    auto segment_it = tl_cache.map.find(segment_name);
     if (segment_it != tl_cache.map.end()) {
         auto it = segment_it->second.find(buffer->addr);
         if (it != segment_it->second.end() &&
@@ -1689,7 +1710,7 @@ Status MnnvlTransport::mapVmmMemory(uint64_t &dest_addr, size_t length,
 
     RWSpinlock::WriteGuard guard(relocate_lock_);
 
-    auto &segment_map = relocate_map_[target_id];
+    auto &segment_map = relocate_map_[segment_name];
     auto entry_it = segment_map.find(buffer->addr);
     const bool reusable =
         entry_it != segment_map.end() &&
@@ -1699,6 +1720,7 @@ Status MnnvlTransport::mapVmmMemory(uint64_t &dest_addr, size_t length,
         // Import first so a failure leaves the published mappings intact.
         OpenedMnnvlEntry mnnvl_entry;
         CHECK_STATUS(importRemoteBuffer(*buffer, mnnvl_entry, fixed_address));
+        mnnvl_entry.imported_from = target_id;
         // Mappings overlapping this buffer were imported from a registration
         // the peer has since replaced. Retire rather than unmap them: copies
         // already queued may still target them.
@@ -1731,17 +1753,39 @@ Status MnnvlTransport::mapRemoteMemory(SegmentID peer, void *address,
 
 Status MnnvlTransport::unmapRemoteMemory(SegmentID peer, void *address) {
     CHECK_STATUS(quiesce());
-    RWSpinlock::WriteGuard guard(relocate_lock_);
-    auto remote = relocate_map_.find(peer);
-    if (remote == relocate_map_.end() ||
-        !remote->second.count((uint64_t)address))
+    const auto base = reinterpret_cast<uint64_t>(address);
+    auto erase = [&](HashMap::iterator remote) -> Status {
+        auto region = remote->second.find(base);
+        CHECK_STATUS(releaseImportedEntry(region->second));
+        remote->second.erase(region);
+        if (remote->second.empty()) relocate_map_.erase(remote);
+        relocate_epoch_.store(nextRelocateEpoch(), std::memory_order_release);
+        return Status::OK();
+    };
+    {
+        // Keep teardown possible with the original handle even if the peer
+        // descriptor was invalidated or the handle has since been closed.
+        RWSpinlock::WriteGuard guard(relocate_lock_);
+        for (auto remote = relocate_map_.begin(); remote != relocate_map_.end();
+             ++remote) {
+            auto region = remote->second.find(base);
+            if (region != remote->second.end() &&
+                region->second.imported_from == peer)
+                return erase(remote);
+        }
+    }
+    // A different, currently open handle can unmap the reused region.
+    if (!metadata_)
+        return Status::InvalidArgument("MNNVL is not installed" LOC_MARK);
+    SegmentDescRef pin;
+    auto status = metadata_->segmentManager().getRemoteCached(pin, peer);
+    if (!status.ok() || !pin)
         return Status::InvalidArgument("VMM mapping does not exist" LOC_MARK);
-    auto region = remote->second.find((uint64_t)address);
-    CHECK_STATUS(releaseImportedEntry(region->second));
-    remote->second.erase(region);
-    if (remote->second.empty()) relocate_map_.erase(remote);
-    relocate_epoch_.store(nextRelocateEpoch(), std::memory_order_release);
-    return Status::OK();
+    RWSpinlock::WriteGuard guard(relocate_lock_);
+    auto remote = relocate_map_.find(pin->name);
+    if (remote == relocate_map_.end() || !remote->second.count(base))
+        return Status::InvalidArgument("VMM mapping does not exist" LOC_MARK);
+    return erase(remote);
 }
 
 Status MnnvlTransport::setPeerAccess() {

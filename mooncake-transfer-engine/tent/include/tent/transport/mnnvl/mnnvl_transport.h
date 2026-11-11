@@ -78,6 +78,7 @@ struct MnnvlTask {
     size_t transferred_bytes{0};
     uint64_t target_addr = 0;
     size_t completion_group{0};
+    bool cancel_requested{false};
 };
 
 struct MnnvlSubBatch : public Transport::SubBatch {
@@ -123,6 +124,9 @@ class MnnvlTransport : public Transport {
 
     virtual Status getTransferStatus(SubBatchRef batch, int task_id,
                                      TransferStatus &status);
+
+    Status cancelTransferTask(SubBatchRef batch, int task_id) override;
+    bool supportsCancellation() const override { return true; }
 
     Status validateSubBatchStreamWait(SubBatchRef batch,
                                       void *stream) const override;
@@ -181,6 +185,7 @@ class MnnvlTransport : public Transport {
         uint64_t mapped_length = 0;
         uint64_t mapping_offset = 0;
         int cuda_id = -1;
+        SegmentID imported_from = LOCAL_SEGMENT_ID;
         // Handle the mapping was imported from; a peer that re-registers the
         // same address publishes a different one.
         std::string mnnvl_handle;
@@ -193,7 +198,7 @@ class MnnvlTransport : public Transport {
     static Status releaseImportedEntry(const OpenedMnnvlEntry &entry);
 
     using HashMap =
-        std::unordered_map<SegmentID,
+        std::unordered_map<std::string,
                            std::unordered_map<uint64_t, OpenedMnnvlEntry>>;
 
     RWSpinlock relocate_lock_;

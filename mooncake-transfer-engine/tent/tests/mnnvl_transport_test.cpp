@@ -178,9 +178,9 @@ namespace tent {
 class MnnvlTransportTestPeer {
    public:
     static std::shared_ptr<CudaSharedMemory> mapping(MnnvlTransport& transport,
-                                                     SegmentID peer,
                                                      uint64_t address) {
-        return transport.relocate_map_.at(peer).at(address).memory;
+        const auto segment = transport.metadata_->segmentManager().getLocal();
+        return transport.relocate_map_.at(segment->name).at(address).memory;
     }
 
     static Status relocate(MnnvlTransport& transport, uint64_t& address,
@@ -229,8 +229,8 @@ class MnnvlTransportTestPeer {
         entry.length = length;
         entry.mapped_length = length;
         entry.mnnvl_handle = handle;
-        transport.relocate_map_[LOCAL_SEGMENT_ID][remote_addr] =
-            std::move(entry);
+        const auto segment = transport.metadata_->segmentManager().getLocal();
+        transport.relocate_map_[segment->name][remote_addr] = std::move(entry);
         // Production epochs count up from 1, so the high half is unique.
         static std::atomic<uint64_t> seeded_epoch{1ull << 63};
         transport.relocate_epoch_.store(seeded_epoch.fetch_add(1));
@@ -750,6 +750,45 @@ TEST(MnnvlTransportTest, RelocationCacheIsIsolatedBetweenInstances) {
     }
 }
 
+TEST(MnnvlTransportTest, ReopenReusesOnlyTheSameExport) {
+    auto metadata = std::make_shared<ControlService>("p2p", "", nullptr);
+    ASSERT_TRUE(installLocalSegmentWithMnnvlHandle(
+                    *metadata, "cached-handle", kRemoteAddress, kBufferLength)
+                    .ok());
+    uint16_t port = 0;
+    ASSERT_TRUE(metadata->start(port).ok());
+    MnnvlTransport transport;
+    constexpr uint64_t mapped_addr = 0x20000000;
+    MnnvlTransportTestPeer::seed(transport, metadata, kRemoteAddress,
+                                 kBufferLength, "cached-handle", mapped_addr);
+    auto& manager = metadata->segmentManager();
+    const std::string endpoint = "127.0.0.1:" + std::to_string(port);
+    SegmentID previous = LOCAL_SEGMENT_ID;
+    for (int i = 0; i < 256; ++i) {
+        SegmentID id;
+        ASSERT_TRUE(manager.openRemote(id, endpoint).ok());
+        ASSERT_NE(id, previous);
+        uint64_t address = kRemoteAddress + 64;
+        ASSERT_TRUE(
+            MnnvlTransportTestPeer::relocate(transport, address, 64, id).ok());
+        EXPECT_EQ(address, mapped_addr + 64);
+        ASSERT_TRUE(manager.closeRemote(id).ok());
+        previous = id;
+    }
+
+    ASSERT_TRUE(installLocalSegmentWithMnnvlHandle(
+                    *metadata, "different-invalid-handle", kRemoteAddress,
+                    kBufferLength)
+                    .ok());
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, endpoint).ok());
+    uint64_t address = kRemoteAddress + 64;
+    EXPECT_FALSE(
+        MnnvlTransportTestPeer::relocate(transport, address, 64, id).ok());
+    EXPECT_EQ(address, kRemoteAddress + 64);
+    EXPECT_TRUE(manager.closeRemote(id).ok());
+}
+
 // Regression guard: cuMemImportFromShareableHandle() takes the POSIX fd
 // value itself cast to void*, not a pointer to it. Passing &fd failed with
 // CUDA_ERROR_UNKNOWN, so the POSIX-FD handle type could never import a peer
@@ -903,8 +942,7 @@ TEST(MnnvlTransportTest, FixedMappingPreservesLogicalSubrangeOffset) {
             transport, region, kBufferLength, LOCAL_SEGMENT_ID);
         ASSERT_TRUE(status.ok()) << status.ToString();
     }
-    auto mapping =
-        MnnvlTransportTestPeer::mapping(transport, LOCAL_SEGMENT_ID, region);
+    auto mapping = MnnvlTransportTestPeer::mapping(transport, region);
     EXPECT_EQ(mapping->address(), cuda_memory_test::kAddress);
     uint32_t value = 0;
     ASSERT_EQ(cudaMemcpy(&value, reinterpret_cast<void*>(region), sizeof(value),
@@ -1003,8 +1041,7 @@ TEST(MnnvlTransportTest, PosixSharedMemoryCreationMappingAndTeardown) {
                          sizeof(value), cudaMemcpyDeviceToHost),
               cudaSuccess);
     EXPECT_EQ(value, kPattern);
-    auto previous = MnnvlTransportTestPeer::mapping(transport, LOCAL_SEGMENT_ID,
-                                                    kRemoteAddress);
+    auto previous = MnnvlTransportTestPeer::mapping(transport, kRemoteAddress);
     ASSERT_TRUE(previous->mapped());
     ASSERT_TRUE(transport.uninstall().ok());
     EXPECT_FALSE(previous->mapped());
@@ -1017,8 +1054,7 @@ TEST(MnnvlTransportTest, PosixSharedMemoryCreationMappingAndTeardown) {
     ASSERT_TRUE(MnnvlTransportTestPeer::relocate(
                     transport, address, kBufferLength - 64, LOCAL_SEGMENT_ID)
                     .ok());
-    auto current = MnnvlTransportTestPeer::mapping(transport, LOCAL_SEGMENT_ID,
-                                                   kRemoteAddress);
+    auto current = MnnvlTransportTestPeer::mapping(transport, kRemoteAddress);
     EXPECT_NE(current.get(), previous.get());
     EXPECT_TRUE(current->mapped());
     ASSERT_TRUE(transport.uninstall().ok());
@@ -1768,6 +1804,33 @@ TEST_F(MnnvlCompletionTest, ExternalProducerFenceRemainsEffective) {
     expectPattern(source_, 0x42);
     EXPECT_EQ(cudaEventDestroy(ready), cudaSuccess);
     EXPECT_EQ(cudaStreamDestroy(producer), cudaSuccess);
+}
+
+TEST_F(MnnvlCompletionTest, CancelWaitsForPostedCopyAndPreservesSibling) {
+    ASSERT_TRUE(transport_.supportsCancellation());
+    ASSERT_EQ(cudaMemset(source_, 0x5a, kBufferLength), cudaSuccess);
+    delayProducer();
+    ASSERT_TRUE(transport_
+                    .submitTransferTasks(
+                        batch_, {request(), request(Request::WRITE, other_)})
+                    .ok());
+    EXPECT_FALSE(transport_.cancelTransferTask(batch_, -1).ok());
+    EXPECT_FALSE(transport_.cancelTransferTask(batch_, 2).ok());
+    ASSERT_TRUE(transport_.cancelTransferTask(batch_, 0).ok());
+    ASSERT_TRUE(transport_.cancelTransferTask(batch_, 0).ok());
+    TransferStatus pending{};
+    ASSERT_TRUE(transport_.getTransferStatus(batch_, 0, pending).ok());
+    EXPECT_EQ(pending.s, PENDING);
+    EXPECT_EQ(pending.transferred_bytes, 0);
+    release_.store(true);
+    auto canceled = finish(0);
+    EXPECT_EQ(canceled.s, CANCELED);
+    EXPECT_EQ(canceled.transferred_bytes, kBufferLength);
+    EXPECT_EQ(finish(1).s, COMPLETED);
+    EXPECT_TRUE(transport_.cancelTransferTask(batch_, 1).ok());
+    EXPECT_EQ(finish(1).s, COMPLETED);
+    expectPattern(target_, 0x5a);
+    expectPattern(other_, 0x5a);
 }
 
 TEST_F(MnnvlCompletionTest, FailedValidationPreservesEarlierTasks) {
