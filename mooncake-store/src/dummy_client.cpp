@@ -1240,8 +1240,7 @@ std::optional<BufferHandle> DummyClient::allocate_shared_buffer(size_t size) {
         {
             std::lock_guard<std::mutex> lock(shm->registration_mutex);
             if (shm->registered) {
-                LOG(ERROR) << "Retaining registered BufferPool SHM at "
-                           << ptr;
+                LOG(ERROR) << "Retaining registered BufferPool SHM at " << ptr;
                 return;
             }
         }
