@@ -153,6 +153,7 @@ class StorageFile {
      * @return Current error code
      */
     ErrorCode get_error_code() { return error_code_; }
+    int descriptor() const { return fd_; }
 
    protected:
     bool delete_on_write_fail_ = true;

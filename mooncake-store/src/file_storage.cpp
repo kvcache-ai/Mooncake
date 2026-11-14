@@ -151,7 +151,16 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
                        GetEnvStringOr("MOONCAKE_USE_URING", "false"));
     config.use_uring = (use_uring_str == "true" || use_uring_str == "1");
 
-    config.enable_gds = GetEnvOr<bool>("MOONCAKE_ENABLE_GDS", false);
+    const bool legacy_gds = GetEnvOr<bool>("MOONCAKE_ENABLE_GDS", false);
+    config.enable_gds_read =
+        GetEnvOr<bool>("MOONCAKE_ENABLE_GDS_READ", legacy_gds);
+    config.enable_gds_write =
+        GetEnvOr<bool>("MOONCAKE_ENABLE_GDS_WRITE", false);
+    config.enable_gds = config.enable_gds_read || config.enable_gds_write;
+    config.gds_read_max_leases = GetEnvOr<size_t>(
+        "MOONCAKE_GDS_READ_MAX_LEASES", config.gds_read_max_leases);
+    config.gds_read_max_pinned_bytes = GetEnvOr<uint64_t>(
+        "MOONCAKE_GDS_READ_MAX_PINNED_BYTES", config.gds_read_max_pinned_bytes);
 
     return config;
 }
@@ -196,9 +205,10 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
         return false;
     }
 
-    // (Optional) Check write permission
-    if (::access(path.c_str(), W_OK) != 0) {
-        LOG(ERROR) << "FileStorageConfig: no write permission on directory: "
+    const int permissions =
+        gds_client_only && !enable_gds_write ? R_OK | X_OK : W_OK;
+    if (::access(path.c_str(), permissions) != 0) {
+        LOG(ERROR) << "FileStorageConfig: insufficient directory permissions: "
                    << path;
         return false;
     }
@@ -327,6 +337,10 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         LOG(ERROR) << "Failed to init storage backend: "
                    << init_storage_backend_result.error();
         return init_storage_backend_result;
+    }
+
+    if (config_.gds_client_only && !config_.enable_gds_write) {
+        return {};  // Read-only requester owns no Store disk segment.
     }
 
     // Resolve enable_offloading: GDS-only skips IsEnableOffloading()
@@ -469,6 +483,9 @@ tl::expected<size_t, ErrorCode> FileStorage::DirectGdsOffload(
     const std::vector<std::vector<Slice>>& slices_per_key,
     const std::string& tenant_id,
     std::shared_ptr<std::promise<bool>> notify_barrier) {
+    if (!config_.enable_gds_write) {
+        return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+    }
     if (keys.size() != slices_per_key.size()) {
         LOG(ERROR) << "DirectGdsOffload: size mismatch (keys=" << keys.size()
                    << " vs slices=" << slices_per_key.size() << ")";
@@ -599,6 +616,9 @@ tl::expected<BatchReserveOffloadSpaceResponse, ErrorCode>
 FileStorage::BatchReserveOffloadSpace(
     const std::vector<std::string>& keys,
     const std::vector<uint64_t>& value_sizes) {
+    if (!config_.enable_gds_write) {
+        return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+    }
     if (keys.size() != value_sizes.size()) {
         LOG(ERROR) << "BatchReserveOffloadSpace: keys/value_sizes size "
                    << "mismatch (" << keys.size() << " vs "

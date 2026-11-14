@@ -1,4 +1,5 @@
 #pragma once
+#include "gds/local_disk_read.h"
 
 #include "types.h"
 #include "replica.h"

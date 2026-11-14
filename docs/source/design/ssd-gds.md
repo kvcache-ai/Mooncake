@@ -2,305 +2,205 @@
 
 ## Overview
 
-GDS offload extends [SSD offload](ssd-offload.md) with GPU Direct Storage:
-when a `Put` carries GPU-resident KV cache, the value bytes are written to
-NVMe **directly from GPU memory** via PCIe P2P DMA (e.g. NVIDIA cuFile /
-`nvidia-fs`), bypassing both the CPU and the DRAM staging path. Compared
-with the regular SSD offload path (GPU → DRAM → pwrite), this removes one
-full data movement and overlaps the SSD write with the RDMA transfer, so
-`Put` latency approaches `max(RDMA, DMA)` instead of `RDMA + SSD write`.
+The GDS read path extends [SSD offload](ssd-offload.md) by loading a local
+SSD replica into registered GPU buffers through cuFile. Enable reads with
+`MOONCAKE_ENABLE_GDS_READ=1`. GPU GDS writes are disabled by default, including
+when the legacy `MOONCAKE_ENABLE_GDS=1` flag is set.
 
-```{note}
-**Status: quick, usable integration — not the final form.**
-The current GDS support is intentionally built *on top of* the existing
-SSD offload framework (the same data file, the same `RecordHeader` disk
-layout, the same master metadata, plus a small reservation protocol).
-This makes it easy to deploy and fully interoperable with non-GDS reads,
-but it also means GDS reuses concepts that were designed for the DRAM
-tier. A future iteration may introduce a **dedicated GDS replica type**
-as a first-class citizen in the master metadata and replica lifecycle
-(see [Future Work](#future-work)). Deployments should treat the current
-integration as functional and supported, while expecting the
-configuration surface and internal protocol to evolve.
-```
+PUT keeps the ordinary path: GPU → Store RAM, followed by background RAM →
+SSD offload. PUT completion therefore does not wait for an additional GDS
+write of the caller's GPU buffer. The ordinary SSD writer retains record CRCs.
 
----
+This is an experimental read integration. Functional validation and serving
+benchmarks are separate: successful cuFile calls can use compatibility mode
+and do not establish direct DMA or a latency/throughput improvement.
 
 ## How It Works
 
 ### Hardware constraint: co-location
 
-cuFile DMA uses PCIe P2P — the GPU directly addresses the local NVMe
-controller. The GPU and the NVMe must therefore be on the **same
-machine**, which means the store process that owns the SSD pool and the
-inference-engine ranks (e.g., vLLM / SGLang) holding GPU KV cache are
-co-located on each GPU node.
-Cross-node reads are served by the store's regular offload RPC server.
+The requester must be on the same host as the Store owner and have access to
+the same `kv_cache.data` file. They may run in different processes and have
+different RPC endpoints. File paths are configured locally; the requester
+does not open a path supplied by an RPC response.
 
-### Write modes: standalone vs. separated store
-
-GDS has two integration modes, depending on whether the store and the
-inference engine share a process.
-
-**Standalone mode (same process).** The engine and the store live in one
-process, so GPU pointers and the `OffsetAllocator` are both local — no
-RPC is involved. A `Put` submits the GDS task on the client's worker
-pool (`DirectGdsOffload` → `BatchOffload` → `WriteRecord`) in parallel
-with the RDMA `BatchPut`, then waits for the DMA future.
-
-**Normal mode (separated store, `gds_client_only`).** The store service
-is a separate process that owns the single `OffsetAllocator` and the
-data file (`kv_cache.data`); engine ranks hold GPU pointers but no
-allocator, so allocation and I/O are separated:
-
-```
-Put (engine rank)                                 store_service
-═══════════════                                   ═════════════
-1. RPC: ReserveOffloadSpace(keys, sizes)  ────►   allocate offsets,
-                                                  insert entry (dirty),
-                                                  stamp placeholder header
-2. cuFileWrite DMA → kv_cache.data          (parallel with step 3)
-3. BatchPut → RDMA → store DRAM                 (regular path)
-4. wait DMA (120 s timeout)
-5. RPC: CompleteOffloadSpace(keys)        ────►   clear dirty flag
-6. NotifyOffloadSuccess                   ────►   master records DISK replica
-```
-
-- **Two-phase commit.** A reserved entry is `dirty` (invisible to reads)
-  until the client acknowledges DMA completion. A store-side heartbeat
-  reclaims reservations whose client died mid-write (quarantine timeout).
-- **Placeholder header + header-last commit.** Both
-  `ReserveOffloadSpace` (normal mode) and the `BatchOffload` GDS branch
-  (standalone mode) stamp a placeholder header carrying an unknown flag
-  bit before the write path starts; `WriteRecord` then writes the value
-  first and the real header last. Any failure (crash, timeout, I/O
-  error) leaves the placeholder on disk, so crash recovery rejects the
-  torn record instead of serving stale data.
-- **Slice coalescing.** Adjacent GPU slices from the same allocation
-  (e.g. KV blocks inside one per-layer tensor) are merged and submitted
-  as a single `cuFileWrite`, cutting DMA calls from O(blocks) to
-  O(layers). Set `MOONCAKE_GDS_NO_MERGE=1` to disable merging and
-  revert to per-slice writes (escape hatch / A-B comparison).
-
-### Buffer registration
-
-`cuFile` DMA requires the GPU buffer to be registered with the kernel
-driver (`cuFileBufRegister`). Registering *request-shaped* spans churns:
-coalescing boundaries vary per request, so the same memory is
-deregistered and re-registered constantly, which fragments the
-`nvidia-fs` driver's internal mappings and eventually fails with ENOMEM
-on long runs. `GdsContext` therefore keeps a registration cache whose
-entries are **allocation-snapped**: on a cache miss the whole GPU
-allocation containing the slice (queried via `cuMemGetAddressRange`) is
-registered once and kept until shutdown, so steady-state I/O is pure
-cache hits with zero register/deregister calls. When the vendor driver
-cannot report allocation bounds, the requested span is registered as-is
-(legacy behavior).
-
-The design rests on three premises:
-
-1. **Stable arenas.** The DMA'd memory (KV cache tensors, staging
-   pools) is allocated at engine startup and not freed mid-run. CUDA
-   stream-level async execution does not affect this — kernels in
-   flight do not move virtual addresses. (Data *readiness* — not DMAing
-   bytes a kernel has not produced yet — is a separate concern owned by
-   the engine's stream synchronization.)
-2. **Reliable allocation queries.** `cuMemGetAddressRange` returns the
-   bounds of the whole `cudaMalloc` segment (larger than the tensor
-   carved from it — still valid VA), and also works for VMM
-   (`cuMemMap`) and IPC-imported pointers.
-3. **Few live allocations.** The live extent count equals the number of
-   `cudaMalloc` segments touched by GDS (tens), orders of magnitude
-   below the registration-cache cap (8192). The cap's LRU eviction is a
-   safety net that should never fire; it logs a warning when it does,
-   because firing means premise 1 is broken.
-
-Allocator configurations that weaken premise 1:
-
-- `PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync` — the stream-ordered
-  mempool recycles virtual addresses. Keep the default native caching
-  allocator.
-- `expandable_segments:True` — VMM segments grow in place; each growth
-  triggers one deregister/re-register of that segment (bounded,
-  self-healing), not steady churn.
-- Engine sleep/wake cycles that free and re-allocate KV cache — stale
-  extents are never deregistered until shutdown; they accumulate until
-  the cap evicts them (with the warning above).
+Cross-host reads and unavailable GDS use the existing SSD → Store RAM →
+requester GPU path. The normal Transfer Engine transport remains necessary
+for PUT and fallback reads.
 
 ### Read path
 
-- Local hit (same node): `DirectGdsBatchLoad` → `ReadRecord` →
-  `cuFileRead` DMA straight into GPU memory.
-- Cross-node hit: the master points the requester at the store's offload
-  RPC server, which reads from disk and returns the data over RDMA.
+For a GPU GET from a separate Store process:
+
+1. The existing replica metadata supplies the owner's offload RPC endpoint.
+2. `acquire_local_disk_read` resolves the tenant-scoped keys and expected
+   sizes. The owner retains each allocation and the data-file reference and
+   returns an opaque read ID, host boot ID, file device/inode, and record offsets.
+3. The requester verifies the host and its already-opened file identity.
+   `ReadRecord` validates each record header/key/size, then calls synchronous
+   `cuFileRead` into the supplied GPU slices. Adjacent destination slices are
+   coalesced within a record; nonadjacent slices are read separately.
+4. After all submitted I/O has drained, `complete_local_disk_read` releases
+   the retained references. The owner validates the backend generation before
+   acknowledging success. A destructive reset or owner restart invalidates
+   outstanding reads.
+5. GET succeeds only after the reads and owner acknowledgement succeed.
+   Otherwise it retries through the existing RAM path, or returns an error
+   if that retry also fails. Partially read GPU bytes must not be consumed
+   until GET completes successfully.
+
+Same-process GPU reads use the same validation and completion path, with
+local acquire/complete calls instead of RPCs. CPU destinations keep
+using ordinary file I/O. No vLLM scheduler change is required: the caller
+provides GPU destination buffers and waits for the existing GET completion.
+
+### Buffer registration
+
+The context caches cuFile registrations, preferring the containing GPU
+allocation when its bounds are available. A smaller slice at the allocation
+base reuses the existing registration. `unregister_buffer` drains context I/O
+and evicts overlapping registrations before Transfer Engine unregistration.
+Callers must unregister buffers before freeing or recycling their storage and
+must not free a buffer while a GET using it is outstanding.
+
+Record I/O, registration replacement, and teardown are serialized per GDS
+context in this iteration. This bounds in-flight device I/O and prevents
+registration eviction during a read. It may limit throughput; benchmarking
+must measure that cost before introducing concurrent submission.
+
+### Write modes: standalone vs. separated store
+
+The draft's GPU write paths remain available only with the explicit
+`MOONCAKE_ENABLE_GDS_WRITE=1` opt-in. Standalone mode uses `DirectGdsOffload`;
+separated Store mode uses reserve/write/complete RPC coordination and
+`MOONCAKE_GDS_STORE_SERVICE_ADDR`. Both participating processes must enable
+writes for the reservation protocol. These experimental write paths have
+separate completion and buffer-lifetime concerns and are outside the
+read-focused functional validation. Keep writes disabled for read experiments.
 
 ### Vendor abstraction
 
-Vendor-specific GDS APIs are isolated behind `GdsDeviceOps`
-(`include/gds/gds_device_ops.h`), mirroring the existing
-`src/device/` accelerator abstraction: one pure-virtual interface, one
-`.cpp` per vendor, a single factory dispatch point. NVIDIA (cuFile) is
-implemented; Hygon / Ascend / Moore Threads are stubs; a fallback
-implementation always compiles, so the code builds and cleanly reports
-`GDS_NOT_AVAILABLE` on machines without GDS hardware.
+`GdsDeviceOps` isolates vendor APIs. NVIDIA cuFile is implemented; the other
+vendor implementations are stubs. Builds without a usable GDS implementation
+return `GDS_NOT_AVAILABLE` and retain the ordinary offload/reload path.
 
 ### Backend support
 
-Only `offset_allocator_storage_backend` supports GDS. The blocker is
-not offset precision — bucket offsets are equally deterministic — but
-that GDS DMA requires the raw GPU pointer to reach `cuFileWrite`
-without any CPU staging. The other two backends destroy that
-precondition on their write paths:
-
-- **FilePerKey** merges all slices into a CPU `std::string`
-  (`ConcatSlicesToString`) before writing.
-- **Bucket** assembles objects into CPU-side bucket buffers
-  (`BuildBucket` / `WriteBucket`).
-
-Because both backends only accept host pointers, the offload path
-performs a D2H copy into pinned staging buffers *before* the backend
-ever sees the data (`FileStorage::OffloadObjects`), so there is no GPU
-pointer left to DMA from. `OffsetAllocatorStorageBackend` is the only
-backend that forwards `Slice.ptr` untouched to the I/O layer
-(`WriteRecord` → `cuFileWrite`).
-
----
+Only `offset_allocator_storage_backend` implements the retained-offset read
+protocol. The Store owns its allocator and key index. A read-only requester
+opens the existing data file without creation/truncation and does not recover,
+remove, or checkpoint the owner's metadata, or mount another Store disk segment.
 
 ## Usage
 
 ### Build
 
 ```bash
-cmake -DUSE_GDS_BACKEND=ON ...
+cmake -S . -B build -DUSE_CUDA=ON -DUSE_GDS_BACKEND=ON
+cmake --build build -j
 ```
 
-**NVIDIA (cuFile).** The `libcufile` userspace library and the
-`nvidia_fs` kernel module must be installed.  The kernel module is
-not auto-loaded — load it explicitly before starting any GDS process:
-
-```bash
-sudo modprobe nvidia_fs
-```
-
-Verify the device nodes appear:
-
-```bash
-ls /dev/nvidia-fs*   # should show /dev/nvidia-fs or /dev/nvidia-fs0
-```
-
-If the module is installed but not loaded, `ProbeDeviceNode()` returns
-false, `GDS_NOT_AVAILABLE` is reported, and the entire GDS path falls
-back to CPU pwrite.
-
-**Other vendors (Hygon / Ascend / Moore Threads).** Each vendor has
-its own kernel driver and userspace library, loaded and configured
-according to the vendor's documentation.  The `GdsDeviceOps` factory
-(`gds_device_factory.cpp`) probes the corresponding device node at
-startup; the fallback path is shared.  Contact your GPU vendor for
-GDS driver installation instructions.
+Install the matching CUDA/cuFile userspace libraries and GDS driver. This
+implementation's NVIDIA availability probe requires an `nvidia-fs` device
+node. Consult the [NVIDIA GDS troubleshooting guide](https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/index.html)
+for supported filesystems, devices, and how to distinguish direct and
+compatibility I/O.
 
 ### store_service
 
+Start the ordinary SSD offload service first, with the offset allocator backend:
+
 ```bash
-export MOONCAKE_ENABLE_GDS=1
+export MOONCAKE_ENABLE_GDS_WRITE=0
 export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=offset_allocator_storage_backend
 export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/mnt/nvme/offload
-export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=96636764160   # e.g. 90 GiB
+export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=96636764160  # example: 90 GiB
 ```
+
+The service needs `enable_ssd_offload=true`. It can export retained read
+offsets without enabling cuFile in the owner process. Enable GDS reads there
+only if that process also performs local GPU reads.
 
 ### Inference engine (each rank, same node)
 
 ```bash
-export MOONCAKE_ENABLE_GDS=1
+export MOONCAKE_ENABLE_GDS_READ=1
+export MOONCAKE_ENABLE_GDS_WRITE=0
 export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=offset_allocator_storage_backend
-export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/mnt/nvme/offload  # same path as store
-export MOONCAKE_GDS_STORE_SERVICE_ADDR=127.0.0.1:PORT      # store coro_rpc address
+export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH=/mnt/nvme/offload
 ```
 
-Engine ranks run with `global_segment_size=0` (normal mode: the rank
-contributes no memory segment and runs no allocator); the separated
-store owns the memory pool and the SSD tier.
+Engine ranks use `enable_ssd_offload=false` and typically
+`global_segment_size=0`; the separate Store owns RAM and SSD capacity. Start
+them after the owner has created the data file. The read path discovers the
+owner through replica metadata; `MOONCAKE_GDS_STORE_SERVICE_ADDR` is not needed
+for reads.
 
 ### Environment variables
 
 | Variable | Used by | Description |
 |----------|---------|-------------|
-| `MOONCAKE_ENABLE_GDS` | store + engine | Enable GDS DMA (default off). |
-| `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR` | store + engine | Must be `offset_allocator_storage_backend`. |
-| `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` | store + engine | Shared data-file directory (same value on both sides). |
-| `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | store | Data-file capacity (pre-allocated via `posix_fallocate`). |
-| `MOONCAKE_GDS_STORE_SERVICE_ADDR` | engine | store coro_rpc address for reserve/complete. |
-| `MOONCAKE_GDS_NUM_WORKERS` | engine | DMA worker pool size (default `min(4, hw_concurrency)`). |
-| `MOONCAKE_GDS_NO_MERGE` | store + engine | `1` disables slice coalescing (fallback / A-B testing). |
-| `MOONCAKE_GDS_RETRY_DRIVER` | store + engine | `1` retries `cuFileDriverOpen` after a failed first probe. |
-| `MOONCAKE_GDS_ALLOW_REOPEN` | store | **Test only.** Deletes the existing data file on restart. |
+| `MOONCAKE_ENABLE_GDS_READ` | requester | Enable reads; defaults to the legacy GDS flag, otherwise off. |
+| `MOONCAKE_ENABLE_GDS_WRITE` | owner + requester | Explicit experimental GPU-write opt-in; default off. |
+| `MOONCAKE_ENABLE_GDS` | requester | Legacy read-enable default; does not enable GPU writes. |
+| `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR` | both | Use `offset_allocator_storage_backend`. |
+| `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` | both | Directory containing the shared data file. |
+| `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` | owner | SSD pool capacity. |
+| `MOONCAKE_GDS_READ_MAX_LEASES` | owner | Maximum outstanding read batches; default 64. |
+| `MOONCAKE_GDS_READ_MAX_PINNED_BYTES` | owner | Maximum retained record bytes, including headers/padding; default 64 GiB. |
+| `MOONCAKE_GDS_RETRY_DRIVER` | requester | Retry driver initialization after a failed first probe. |
 
 ### Production notes
 
-- **Never set `MOONCAKE_GDS_ALLOW_REOPEN=1` in production.** Without it,
-  the store refuses to start when a data file exists, protecting your
-  data; with it, restart silently discards the SSD tier.
-- The data file must sit on a local ext4 (mounted with `data=ordered`)
-  or xfs filesystem. Linux software RAID **RAID-0 is supported** by
-  `nvidia-fs.ko` (its block-layer callbacks resolve the stripe mapping);
-  other RAID levels are not. Note that RAID-0 works via the `nvidia-fs`
-  path — GDS in PCI P2PDMA mode is not supported with RAID. Loop devices
-  are not supported. See NVIDIA's
-  [GDS troubleshooting guide](https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/index.html)
-  for the authoritative compatibility list.
-- The offload RPC handlers are **unauthenticated** and bind `0.0.0.0`
-  (cross-node reads require reachability). Restrict the offload RPC port
-  to a trusted network via firewall / security-group rules.
-- When diagnosing DMA failures (`cuFileWrite` errors), check
-  `/proc/driver/nvidia-fs/stats` and run with `GLOG_v=1` — the write
-  path logs coalescing decisions, registration failures, and `errno`.
-- In steady state the `BufRegister`/`BufDeregister` counters in
-  `/proc/driver/nvidia-fs/stats` should go **flat after warmup**
-  (allocations are registered once). Counters that keep climbing with
-  request rate mean allocation-snapping is failing (e.g. the vendor
-  driver cannot report allocation bounds) and the legacy span-shaped
-  registration path is active — watch for the
-  `allocation snapping may be failing` warning in the logs.
-- Keep the inference engine on PyTorch's default native caching
-  allocator — do **not** set `PYTORCH_CUDA_ALLOC_CONF` with
-  `backend:cudaMallocAsync` (recycled virtual addresses break the
-  stable-arena premise). See **Buffer registration** above.
-- Keep `MOONCAKE_GDS_NO_MERGE` **unset** in normal production. It exists
-  for A/B comparison of the coalescing write path and as an escape
-  hatch if a driver version misbehaves with merged writes; leaving it
-  on permanently costs ~4× more `cuFileWrite` calls and buffer
-  registrations per record.
-
----
+- The offload RPC handlers share the existing trusted-cluster network boundary.
+- Read pins do not expire on a timer: an expired timer does not prove that a
+  remote process has stopped DMA. A lost response or crashed requester can
+  leave pins until owner teardown. Count and byte caps bound that capacity
+  loss; subsequent reads fall back through RAM when the caps are reached.
+- An owner restart that changes the data-file inode causes cached requester
+  handles to fail identity checks. Reinitialize the requester to resume GDS
+  reads against the new file; meanwhile ordinary reload remains the fallback.
+- Use `GLOG_v=1` for acquisition/read/completion fallback reasons. C++
+  `RealClient` exposes `get_gds_read_count`, `get_gds_read_bytes`,
+  `get_gds_read_fallback_count`, and `get_offload_rpc_read_count` for the
+  retained-offset read path. Success counts are batches, not keys. These are
+  diagnostic counters, not proof of hardware-direct I/O.
 
 ## Limitations
 
-- Only `offset_allocator_storage_backend`; 4 GiB max object size.
-- store and inference engine must be co-located (GDS hardware constraint).
-- GDS-written records do not carry a CRC: the value never passes
-  through the CPU, so there is nothing to checksum on the write side,
-  and the header is written with `flags=0` so recovery skips the CRC
-  check for these records. Recovery correctness relies on the
-  placeholder + checkpoint-ordering mechanism instead.
-- `BatchPutWhenPreferSameNode` does not trigger GDS offload.
+- Same-host, shared-file access and the offset allocator backend are required.
+- Record I/O is synchronous and serialized per context; cross-record batching
+  and asynchronous device queues remain future performance work.
+- The direct reader validates metadata but does not recompute the value CRC
+  on GPU. CPU-written records still carry their CRC for recovery validation.
+- Automatic reclamation of pins from crashed requesters is not implemented.
+- Destination HBM must already be allocated. GDS does not remove that allocation
+  requirement or implement speculative KV prefetch into Store DRAM.
+- GPU-write correctness and serving performance require separate evaluation.
 
----
+## Functional tests
+
+```bash
+cmake --build build --target local_disk_read_test gds_context_test gds_read_functional_test
+ctest --test-dir build -R '^(local_disk_read_test|gds_context_test)$' --output-on-failure
+MOONCAKE_RUN_GDS_FUNCTIONAL=1 ctest --test-dir build -R '^gds_read_functional_test$' --output-on-failure
+```
+
+The GPU test uses separate owner/requester processes, ordinary GPU PUT plus
+background SSD offload, removes RAM replicas, and verifies aligned, unaligned,
+and fragmented GPU reads byte-for-byte. It also forces owner pin exhaustion
+and checks that the public GET API returns the same bytes through fallback.
+The test also checks same-process reads and unregister waiting for an
+admitted batch. Temporary test files and the owner's log are retained under the printed
+`/tmp/mooncake-gds-functional-*` path for diagnosis. This test measures
+correctness, not serving performance.
 
 ## Future Work
 
 ### Dedicated GDS replica
 
-The current integration registers GDS-written data as ordinary DISK
-replicas through the existing offload metadata path, and coordinates
-clients with a Reserve/Complete RPC protocol on the side. This was a
-deliberate "quick and usable" choice: zero master changes and full
-interoperability with the non-GDS read path.
-
-A dedicated **GDS replica type** is the natural next step: making
-GPU-direct disk writes a first-class replica in the master's metadata
-and lifecycle (allocation, eviction, recovery) rather than an overlay on
-the DRAM-tier offload framework. That would simplify the reservation
-protocol, give the master direct visibility into GDS capacity and
-placement, and allow GDS-specific policies (e.g. replica priorities
-between DRAM, CPU SSD, and GPU-direct SSD). Configuration and internal
-protocols described in this document may change when that lands.
+Reads currently reuse `LOCAL_DISK` replica metadata. A dedicated replica type
+is optional future architecture work, not a prerequisite for this read path.
+Before optimizing submission, measure cold SSD reloads and a DRAM-prefetch
+baseline in an inference workload, including TTFT, GPU time, CPU time, and
+verified direct-versus-compatibility I/O.

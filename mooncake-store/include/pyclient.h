@@ -169,6 +169,12 @@ class ClientRequester {
     void release_offload_buffer(const std::string &client_addr,
                                 uint64_t batch_id);
 
+    tl::expected<LocalDiskReadLease, ErrorCode> acquire_local_disk_read(
+        const std::string &owner, const std::vector<std::string> &keys,
+        const std::vector<int64_t> &sizes);
+    tl::expected<bool, ErrorCode> complete_local_disk_read(
+        const std::string &owner, const UUID &id);
+
     // GDS two-phase commit: request file offsets from store_service.
     tl::expected<BatchReserveOffloadSpaceResponse, ErrorCode>
     batch_reserve_offload_space(const std::string &store_addr,

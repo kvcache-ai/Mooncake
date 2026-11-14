@@ -1055,6 +1055,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         offload_rpc_server_
             ->register_handler<&RealClient::release_offload_buffer>(this);
         offload_rpc_server_
+            ->register_handler<&RealClient::acquire_local_disk_read>(this);
+        offload_rpc_server_
+            ->register_handler<&RealClient::complete_local_disk_read>(this);
+        offload_rpc_server_
             ->register_handler<&RealClient::batch_reserve_offload_space>(this);
         offload_rpc_server_
             ->register_handler<&RealClient::batch_complete_offload_space>(this);
@@ -1138,7 +1142,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                     // unauthenticated, same as the regular offload server
                     // above; RPC-layer caller authentication is separate
                     // hardening work, out of scope here.
-                    if (start_offload_rpc_server && !offload_rpc_server_) {
+                    if (gds_config.enable_gds_write &&
+                        start_offload_rpc_server && !offload_rpc_server_) {
                         offload_rpc_server_ =
                             std::make_unique<coro_rpc::coro_rpc_server>(
                                 1, 0, "0.0.0.0");
@@ -1146,6 +1151,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                             &RealClient::batch_get_offload_object>(this);
                         offload_rpc_server_->register_handler<
                             &RealClient::release_offload_buffer>(this);
+                        offload_rpc_server_->register_handler<
+                            &RealClient::acquire_local_disk_read>(this);
+                        offload_rpc_server_->register_handler<
+                            &RealClient::complete_local_disk_read>(this);
                         offload_rpc_server_->register_handler<
                             &RealClient::batch_reserve_offload_space>(this);
                         offload_rpc_server_->register_handler<
@@ -1416,9 +1425,26 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_dummy_client_monitor();
     stop_http_server();
 
+    // Dummy reads already hold dummy_client_mutex_ before entering the disk
+    // path. Match that order, and never hold either lock while joining services.
+    std::unique_lock dummy_reads(dummy_client_mutex_);
+    std::unique_lock disk_reads(disk_read_buffer_mutex_);
+
     if (!client_) {
         // Not initialized or already cleaned; treat as success for idempotence
         return {};
+    }
+    {
+        std::unique_lock lock(registered_buffer_mutex_);
+        for (const auto &[buffer, size] : registered_buffer_sizes_) {
+            if (file_storage_) file_storage_->UnregisterGdsBuffer(buffer, size);
+            auto result = client_->unregisterLocalMemory(buffer, true);
+            if (!result) {
+                LOG(WARNING) << "Failed to unregister user buffer during teardown: "
+                             << result.error();
+            }
+        }
+        registered_buffer_sizes_.clear();
     }
     if (client_buffer_allocator_ && client_buffer_allocator_->size() > 0 &&
         protocol != "cxl") {
@@ -1455,7 +1481,6 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     local_hostname = "";
     device_name = "";
     protocol = "";
-    std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     auto shm_it = shm_contexts_.begin();
     while (shm_it != shm_contexts_.end()) {
         auto &context = shm_it->second;
@@ -3255,41 +3280,6 @@ RealClient::batch_get_buffer_internal(
         allocateSlices(slices, replica, buffer_handle->ptr());
 
         if (replica.is_local_disk_replica()) {
-            // GDS fast path: if this node IS the storage node (local SSD)
-            // AND GDS is active, skip the RPC and call BatchLoad directly.
-            // GdsContext::ReadRecord internally handles cuFileRead vs pread.
-            bool gds_local_read =
-                (file_storage_ && file_storage_->config_.enable_gds &&
-                 file_storage_->IsGdsEnabled() &&
-                 replica.get_local_disk_descriptor().transport_endpoint ==
-                     local_rpc_addr);
-            if (gds_local_read) {
-                std::string storage_key =
-                    MakeTenantScopedStorageKey(client_->tenant_id(), key);
-                std::unordered_map<std::string, Slice> load_batch;
-                load_batch[storage_key] =
-                    Slice{buffer_handle->ptr(), total_size};
-                auto load_res = file_storage_->DirectGdsBatchLoad(load_batch);
-                if (load_res) {
-                    final_results[i] = std::make_shared<BufferHandle>(
-                        std::move(*buffer_handle));
-                    continue;  // GDS read succeeded — skip RPC
-                }
-                LOG(WARNING) << "GDS local BatchLoad failed for key: " << key
-                             << ", falling back to RPC path";
-                // GDS-only mode has no offload RPC server — the RPC
-                // fallback will fail. Skip it now with a clear error
-                // rather than producing a cryptic "connection refused".
-                if (!offload_rpc_server_) {
-                    LOG(ERROR) << "GDS-only mode: no RPC server for SSD "
-                               << "read fallback on key '" << key << "'. "
-                               << "The DISK replica is unreachable. Check "
-                               << "nvidia-fs.ko status and NVMe health. "
-                               << "Skipping this key.";
-                    continue;  // no RPC attempt
-                }
-            }
-
             // LOCAL_DISK: buffer is allocated and registered via
             // client_buffer_allocator_, route to SSD RPC path below.
             disk_ops.emplace_back(DiskKeyOp{
@@ -3448,9 +3438,17 @@ int RealClient::register_buffer(void *buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void *buffer) {
+    std::unique_lock disk_reads(disk_read_buffer_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(registered_buffer_mutex_);
+        auto registered = registered_buffer_sizes_.find(buffer);
+        if (file_storage_ && registered != registered_buffer_sizes_.end()) {
+            file_storage_->UnregisterGdsBuffer(buffer, registered->second);
+        }
     }
     auto unregister_result = client_->unregisterLocalMemory(buffer, true);
     if (!unregister_result) {
@@ -4298,6 +4296,7 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_from_internal(
     // Call client BatchPut and return the vector<expected> directly
     // -- GDS parallel offload -- (normal-mode: in-process BatchOffload)
     bool gds_enabled = (file_storage_ && file_storage_->config_.enable_gds &&
+                        file_storage_->config_.enable_gds_write &&
                         file_storage_->IsGdsEnabled());
 
     if (!gds_enabled) {
@@ -5361,64 +5360,6 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                        std::unordered_map<std::string, std::vector<Slice>>>
         offload_objects;
 
-    // ── GDS local read: bypass RPC for LOCAL_DISK on this node ──
-    // When this node is the storage node AND GDS is active,
-    // DirectGdsBatchLoad uses cuFileRead DMA directly into user GPU buffers.
-    bool gds_read_enabled =
-        (file_storage_ && file_storage_->config_.enable_gds &&
-         file_storage_->IsGdsEnabled());
-    std::unordered_set<std::string> gds_read_keys;  // keys handled locally
-
-    if (gds_read_enabled) {
-        for (auto &op_it : valid_local_disk_operations) {
-            const Replica::Descriptor *rptr = nullptr;
-            for (const auto &r : op_it.second.query_result.replicas) {
-                if (r.is_local_disk_replica()) {
-                    rptr = &r;
-                    break;
-                }
-            }
-            if (!rptr) continue;
-            if (rptr->get_local_disk_descriptor().transport_endpoint !=
-                local_rpc_addr)
-                continue;
-
-            // GDS local read: SSD -> user buffers via one cuFileRead per
-            // slice (multi-fragment values are read consecutively into
-            // each destination slice — no staging copies).
-            std::string storage_key =
-                MakeTenantScopedStorageKey(client_->tenant_id(), op_it.first);
-            std::unordered_map<std::string, std::vector<Slice>> load_batch;
-            load_batch[storage_key] = op_it.second.slices;
-            auto load_res = file_storage_->DirectGdsBatchLoadMulti(load_batch);
-            if (!load_res) {
-                LOG(WARNING)
-                    << "GDS local BatchLoad failed for key: " << op_it.first
-                    << " (" << load_res.error() << ")";
-                if (!offload_rpc_server_) {
-                    LOG(ERROR)
-                        << "GDS-only mode: no RPC server for SSD "
-                        << "read fallback on key '" << op_it.first << "'. "
-                        << "The DISK replica is unreachable. "
-                        << "Suppressing RPC attempt to avoid misleading "
-                           "errors.";
-                    results[op_it.second.original_index] =
-                        tl::make_unexpected(ErrorCode::GDS_IO_FAIL);
-                    gds_read_keys.insert(op_it.first);  // skip RPC retry
-                    continue;
-                }
-                continue;  // leave in valid_local_disk_operations -> RPC
-                           // fallback
-            }
-            // Success: mark as handled, skip RPC
-            gds_read_keys.insert(op_it.first);
-        }
-        // Remove successfully handled keys from the RPC queue
-        for (const auto &k : gds_read_keys) {
-            valid_local_disk_operations.erase(k);
-        }
-    }
-
     for (const auto &op_it : valid_local_disk_operations) {
         // Find the LOCAL_DISK replica from the list — replicas may be in
         // any order from Master.
@@ -5599,6 +5540,7 @@ RealClient::batch_put_from_multi_buffers_internal(
     }
     // GDS parallel offload (same pattern as batch_put_from_internal)
     bool gds_enabled = (file_storage_ && file_storage_->config_.enable_gds &&
+                        file_storage_->config_.enable_gds_write &&
                         file_storage_->IsGdsEnabled());
 
     if (!gds_enabled) {
@@ -5906,65 +5848,6 @@ RealClient::batch_get_into_multi_buffers_internal(
         // register_buffer(), so the offload RDMA can scatter the on-disk blob
         // into non-contiguous per-layer GPU destinations natively — no temp
         // CPU buffer or H2D copy needed.
-
-        // ── GDS local read: if this IS the storage node, skip RPC ──
-        bool gds_read_enabled =
-            (file_storage_ && file_storage_->config_.enable_gds &&
-             file_storage_->IsGdsEnabled());
-        std::unordered_set<std::string> gds_read_keys;
-
-        if (gds_read_enabled) {
-            for (auto &[key, op] : valid_local_disk_ops) {
-                if (!op.is_local_disk) continue;
-                const Replica::Descriptor *rptr = nullptr;
-                for (const auto &r : op.query_result.replicas) {
-                    if (r.is_local_disk_replica()) {
-                        rptr = &r;
-                        break;
-                    }
-                }
-                if (!rptr) continue;
-                if (rptr->get_local_disk_descriptor().transport_endpoint !=
-                    local_rpc_addr)
-                    continue;
-
-                std::string sk =
-                    MakeTenantScopedStorageKey(client_->tenant_id(), key);
-
-                // Multi-fragment read: issue one GDS read per destination
-                // fragment — the value is read consecutively into each
-                // (per-layer) GPU buffer directly, no staging copies.
-                if (op.buffers.empty()) continue;
-                std::unordered_map<std::string, std::vector<Slice>> lb;
-                auto &dest_slices = lb[sk];
-                dest_slices.reserve(op.buffers.size());
-                for (size_t j = 0; j < op.buffers.size(); ++j) {
-                    dest_slices.push_back(Slice{op.buffers[j], op.sizes[j]});
-                }
-                auto lr = file_storage_->DirectGdsBatchLoadMulti(lb);
-                if (!lr) {
-                    LOG(WARNING) << "GDS local read failed for key=" << key
-                                 << " (" << lr.error() << ")";
-                    if (!offload_rpc_server_) {
-                        LOG(ERROR)
-                            << "GDS-only mode: no RPC server for SSD read "
-                            << "fallback on key '" << key << "'. "
-                            << "The DISK replica is unreachable. "
-                            << "Suppressing RPC attempt to avoid misleading "
-                               "errors.";
-                        gds_read_keys.insert(key);  // skip RPC retry
-                        results[op.original_index] =
-                            tl::make_unexpected(ErrorCode::GDS_IO_FAIL);
-                        continue;
-                    }
-                    continue;
-                }
-                gds_read_keys.insert(key);
-            }
-        }
-
-        // Remove GDS-handled keys from the RPC queue
-        for (const auto &k : gds_read_keys) valid_local_disk_ops.erase(k);
 
         {
             std::unordered_map<
@@ -6515,11 +6398,30 @@ tl::expected<void, ErrorCode>
 RealClient::batch_get_into_offload_object_internal(
     const std::string &target_rpc_service_addr,
     std::unordered_map<std::string, std::vector<Slice>> &objects) {
-    offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
+    // Hold buffer admission across owner RPCs, every record, and fallback.
+    // Unregister/teardown wait for the entire batch, not just one cuFile call.
+    std::shared_lock disk_reads(disk_read_buffer_mutex_);
+    if (!client_ || closed_.load(std::memory_order_acquire)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (file_storage_ && file_storage_->config_.enable_gds_read &&
+        file_storage_->IsGdsEnabled()) {
+        auto runtime = device::GetAcceleratorRegistry().RuntimeAccelerators(true);
+        for (const auto& [key, slices] : objects) {
+            for (const auto& slice : slices) {
+                if (!slice.size || !runtime.FindDeviceForPointer(slice.ptr)) continue;
+                const auto region = resolve_writable_buffer_region(slice.ptr);
+                if (!region || slice.size > region->size - region->offset) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+            }
+        }
+    }
     auto start_time = std::chrono::steady_clock::now();
     std::vector<std::string> keys;
     std::vector<std::string> storage_keys;
     std::vector<int64_t> sizes;
+    std::vector<std::vector<Slice>> destinations;
     const TenantId tenant_id(client_->tenant_id());
     for (const auto &object_it : objects) {
         keys.emplace_back(object_it.first);
@@ -6527,7 +6429,13 @@ RealClient::batch_get_into_offload_object_internal(
         int64_t total = 0;
         for (const auto &s : object_it.second) total += s.size;
         sizes.emplace_back(total);
+        destinations.push_back(object_it.second);
     }
+    if (try_local_disk_read(target_rpc_service_addr, storage_keys, sizes,
+                            destinations)) {
+        return {};
+    }
+    offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
     auto batchGetResp = client_requester_->batch_get_offload_object(
         target_rpc_service_addr, storage_keys, sizes);
     if (!batchGetResp) {
@@ -6622,6 +6530,19 @@ tl::expected<void, ErrorCode> ClientRequester::batch_complete_offload_space(
     const BatchCompleteOffloadSpaceRequest &req) {
     return invoke_rpc<&RealClient::batch_complete_offload_space, void>(
         store_addr, req);
+}
+
+tl::expected<LocalDiskReadLease, ErrorCode>
+ClientRequester::acquire_local_disk_read(const std::string &owner,
+                                         const std::vector<std::string> &keys,
+                                         const std::vector<int64_t> &sizes) {
+    return invoke_rpc<&RealClient::acquire_local_disk_read, LocalDiskReadLease>(
+        owner, keys, sizes);
+}
+
+tl::expected<bool, ErrorCode> ClientRequester::complete_local_disk_read(
+    const std::string &owner, const UUID &id) {
+    return invoke_rpc<&RealClient::complete_local_disk_read, bool>(owner, id);
 }
 
 void ClientRequester::release_offload_buffer(const std::string &client_addr,

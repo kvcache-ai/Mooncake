@@ -27,12 +27,14 @@ set(MOONCAKE_STORE_SOURCES
     client_buffer.cpp
     aligned_client_buffer.cpp
     real_client.cpp
+    real_client_gds.cpp
     registered_pinned_memory.cpp
     dummy_client.cpp
     uds_transport.cpp
     shm_helper.cpp
     http_metadata_server.cpp
     file_storage.cpp
+    local_disk_read.cpp
     serialize/serializer.cpp
     storage/distributed/distributed_storage_backend.cpp
     device/accelerator_device.cpp

@@ -55,6 +55,15 @@ class FileStorage {
      */
     bool ReleaseBuffer(uint64_t batch_id);
 
+    tl::expected<LocalDiskReadLease, ErrorCode> AcquireDiskRead(
+        const std::vector<std::string>& keys,
+        const std::vector<int64_t>& sizes);
+    bool CompleteDiskRead(const UUID& id);
+    tl::expected<void, ErrorCode> ReadDiskLease(
+        const LocalDiskReadLease& lease,
+        const std::vector<std::vector<Slice>>& destinations);
+    void UnregisterGdsBuffer(void* buffer, size_t size);
+
     // ── GDS two-phase commit (Part B: normal-mode + GDS) ──
 
     // store_service side: allocate offsets for vLLM DMA writes.
@@ -100,7 +109,12 @@ class FileStorage {
         std::unordered_map<std::string, std::vector<Slice>>& batch_object);
 
    private:
+    std::mutex disk_read_mutex_;
+    std::map<UUID, OffsetAllocatorStorageBackend::PinnedDiskRead> disk_reads_;
+    uint64_t disk_read_bytes_ = 0;
+
     friend class FileStorageTest;
+    friend class LocalDiskReadTest;
     friend class FileStoragePromotionTest;
     struct AllocatedBatch {
         uint64_t batch_id;

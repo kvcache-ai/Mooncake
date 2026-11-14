@@ -122,7 +122,7 @@ tl::expected<void, ErrorCode> GdsContext::Init(
     }
 
     enabled_ = true;
-    LOG(INFO) << "GDS initialized: native mode enabled, data_file="
+    LOG(INFO) << "GDS initialized: cuFile context enabled, data_file="
               << data_file_path << ", capacity=" << capacity;
     return {};
 #else
@@ -140,8 +140,10 @@ tl::expected<void, ErrorCode> GdsContext::Init(
 // store_service.
 // ===================================================================
 tl::expected<void, ErrorCode> GdsContext::InitClientDma(
-    const std::string& existing_file_path) {
+    const std::string& existing_file_path, bool read_only) {
 #ifdef USE_GDS_BACKEND
+    SharedMutexLocker io_lock(&io_mutex_);
+    enabled_ = false;
     if (!ops_) ops_ = CreateGdsDeviceOps();
     if (!ops_->ProbeDeviceNode()) {
         LOG(WARNING) << "GDS InitClientDma: device node not available";
@@ -196,7 +198,8 @@ tl::expected<void, ErrorCode> GdsContext::InitClientDma(
     }
 
     // Open the existing file — no O_CREAT, no O_TRUNC.
-    gds_fd_ = ::open(existing_file_path.c_str(), O_CLOEXEC | O_RDWR);
+    gds_fd_ = ::open(existing_file_path.c_str(),
+                     O_CLOEXEC | (read_only ? O_RDONLY : O_RDWR));
     if (gds_fd_ < 0) {
         LOG(ERROR) << "GDS InitClientDma: cannot open " << existing_file_path
                    << ": " << strerror(errno);
@@ -352,7 +355,8 @@ bool GdsContext::ProbeGdsAvailable(const std::string& data_dir) {
         }
     }
 
-    LOG(INFO) << "GDS probe: SUCCESS, native mode available";
+    LOG(INFO)
+        << "GDS probe: read/write verified (cuFile may use compatibility mode)";
     return true;
 #else
     (void)data_dir;
@@ -386,7 +390,9 @@ tl::expected<void, ErrorCode> GdsContext::WriteRecord(
     }
     uint32_t vsz = static_cast<uint32_t>(t);
 
-    SharedMutexLocker io_lock(&io_mutex_, shared_lock);
+    SharedMutexLocker io_lock(&io_mutex_);
+    if (!enabled_ || !ops_)
+        return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
 
     // Value region (DMA/pwrite) BEFORE header+key+pad.
     GdsDeviceFileHandle cfh = cu_file_handle_;
@@ -403,8 +409,8 @@ tl::expected<void, ErrorCode> GdsContext::WriteRecord(
         [&](size_t upto) -> tl::expected<void, ErrorCode> {
         if (!coalescing_gpu || coalesced_size == 0) return {};
 
-        bool buf_ok =
-            EnsureBufferRegistered(slices[coalesced_start].ptr, coalesced_size);
+        bool buf_ok = EnsureBufferRegisteredLocked(slices[coalesced_start].ptr,
+                                                   coalesced_size);
         if (!buf_ok) {
             VLOG(1) << "GDS WRITE: coalesced buffer not registered, relying on"
                     << " cuFile bounce buffer for ptr="
@@ -556,11 +562,22 @@ tl::expected<void, ErrorCode> GdsContext::WriteRecord(
 // ===================================================================
 tl::expected<void, ErrorCode> GdsContext::ReadRecord(
     const std::string& key, const std::vector<Slice>& dest_slices,
-    uint64_t offset, uint32_t expected_value_size) {
+    uint64_t offset, uint32_t expected_value_size, uint64_t expected_device,
+    uint64_t expected_inode) {
 #ifdef USE_GDS_BACKEND
-    // Shared mode: concurrent reads/writes use explicit offsets;
-    // Shutdown() takes the exclusive mode to drain us.
-    SharedMutexLocker io_lock(&io_mutex_, shared_lock);
+    // Serialize record I/O with registration replacement and shutdown.
+    SharedMutexLocker io_lock(&io_mutex_);
+    if (!enabled_ || !ops_)
+        return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+
+    if (expected_inode != 0) {
+        struct stat file_stat{};
+        if (::fstat(gds_fd_, &file_stat) != 0 ||
+            static_cast<uint64_t>(file_stat.st_dev) != expected_device ||
+            static_cast<uint64_t>(file_stat.st_ino) != expected_inode) {
+            return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+        }
+    }
 
     char hdr_buf[RecordHeader::SIZE];
     if (::pread(gds_fd_, hdr_buf, RecordHeader::SIZE,
@@ -590,7 +607,26 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
 
     // The destination slices must exactly cover the stored value.
     size_t total = 0;
-    for (const auto& s : dest_slices) total += s.size;
+    std::vector<Slice> coalesced;
+    coalesced.reserve(dest_slices.size());
+    for (const auto& slice : dest_slices) {
+        if (slice.size > expected_value_size - total ||
+            (slice.size && !slice.ptr)) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        total += slice.size;
+        if (!slice.size) continue;
+        if (!coalesced.empty() &&
+            reinterpret_cast<uintptr_t>(slice.ptr) >
+                reinterpret_cast<uintptr_t>(coalesced.back().ptr) &&
+            reinterpret_cast<uintptr_t>(slice.ptr) -
+                    reinterpret_cast<uintptr_t>(coalesced.back().ptr) ==
+                coalesced.back().size) {
+            coalesced.back().size += slice.size;
+        } else {
+            coalesced.push_back(slice);
+        }
+    }
     if (total != expected_value_size) {
         LOG(ERROR) << "ReadRecord: destination size " << total
                    << " != stored value size " << expected_value_size
@@ -603,7 +639,7 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
     auto rd_runtime =
         device::GetAcceleratorRegistry().RuntimeAccelerators(true);
 
-    for (const auto& dest_slice : dest_slices) {
+    for (const auto& dest_slice : coalesced) {
         if (dest_slice.size == 0) continue;
         if (!dest_slice.ptr)
             return tl::make_unexpected(ErrorCode::FILE_INVALID_BUFFER);
@@ -617,7 +653,7 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
 
             // Use registration cache to avoid repeated Register/Deregister.
             bool buf_ok =
-                EnsureBufferRegistered(dest_slice.ptr, dest_slice.size);
+                EnsureBufferRegisteredLocked(dest_slice.ptr, dest_slice.size);
             if (!buf_ok) {
                 VLOG(1) << "GDS READ: buffer not registered, relying on "
                         << "cuFile bounce buffer for ptr=" << dest_slice.ptr
@@ -626,7 +662,7 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
 
             ssize_t r = ops_->Read(cfh, dest_slice.ptr, dest_slice.size,
                                    static_cast<off_t>(vo));
-            VLOG(1) << "[GDS READ] cuFileRead DMA: size=" << dest_slice.size
+            VLOG(1) << "[GDS READ] cuFileRead: size=" << dest_slice.size
                     << " offset=" << vo << " ret=" << r;
             if (r != static_cast<ssize_t>(dest_slice.size))
                 return tl::make_unexpected(ErrorCode::GDS_IO_FAIL);
@@ -664,40 +700,25 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
 // ===================================================================
 void GdsContext::Shutdown() {
 #ifdef USE_GDS_BACKEND
-    if (!ops_) {
-        // Init() was never called or failed before creating ops_.
-        enabled_ = false;
-        return;
-    }
-
-    // Hold buf_mutex_ to prevent data race with EnsureBufferRegistered()
-    // if Shutdown() is called while an I/O thread is still running.
+    SharedMutexLocker io_lock(&io_mutex_);
+    enabled_ = false;
+    if (!ops_) return;
     {
         MutexLocker lock(&buf_mutex_);
-        for (auto& [ptr, size] : registered_buffers_) {
-            (void)size;
+        for (auto& [ptr, extent] : registered_buffers_) {
+            (void)extent;
             ops_->BufDeregister(ptr);
         }
         registered_buffers_.clear();
     }
-
-    // Drain any in-flight WriteRecord/ReadRecord (they hold io_mutex_ in
-    // shared mode) before deregistering the file handle and closing the
-    // fd — tearing those down mid-DMA is UB in cuFile.
-    {
-        SharedMutexLocker io_lock(&io_mutex_);
-        if (cu_file_handle_) {
-            ops_->FileHandleDeregister(cu_file_handle_);
-            cu_file_handle_ = nullptr;
-        }
-
-        if (gds_fd_ >= 0) {
-            ::close(gds_fd_);
-            gds_fd_ = -1;
-        }
+    if (cu_file_handle_) {
+        ops_->FileHandleDeregister(cu_file_handle_);
+        cu_file_handle_ = nullptr;
     }
-
-    enabled_ = false;
+    if (gds_fd_ >= 0) {
+        ::close(gds_fd_);
+        gds_fd_ = -1;
+    }
     ops_.reset();
 #endif
 }
@@ -819,12 +840,39 @@ bool GdsContext::RegisterAndCache(void* gpu_ptr, size_t size) {
 // containment (handles per-slice lookups after coalescing).  Misses are
 // registered allocation-snapped (see RegisterAndCache).
 bool GdsContext::EnsureBufferRegistered(void* gpu_ptr, size_t size) {
+    SharedMutexLocker io_lock(&io_mutex_);
+    if (!ops_) return false;
+    return EnsureBufferRegisteredLocked(gpu_ptr, size);
+}
+
+void GdsContext::UnregisterBuffer(void* gpu_ptr, size_t size) {
+#ifdef USE_GDS_BACKEND
+    SharedMutexLocker io_lock(&io_mutex_);
+    MutexLocker lock(&buf_mutex_);
+    if (!ops_ || size == 0) return;
+    const auto start = reinterpret_cast<uintptr_t>(gpu_ptr);
+    for (auto it = registered_buffers_.begin();
+         it != registered_buffers_.end();) {
+        const auto base = reinterpret_cast<uintptr_t>(it->first);
+        const bool overlaps = base <= start ? start - base < it->second.size
+                                            : base - start < size;
+        if (overlaps) {
+            ops_->BufDeregister(it->first);
+            it = registered_buffers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+#endif
+}
+
+bool GdsContext::EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size) {
 #ifdef USE_GDS_BACKEND
     MutexLocker lock(&buf_mutex_);
 
     auto it = registered_buffers_.find(gpu_ptr);
     if (it != registered_buffers_.end()) {
-        if (it->second.size == size) {
+        if (it->second.size >= size) {
             it->second.lru_tick = ++lru_clock_;
             return true;
         }

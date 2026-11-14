@@ -715,6 +715,17 @@ class RealClient : public PyClient {
      */
     bool release_offload_buffer(uint64_t batch_id);
 
+    tl::expected<LocalDiskReadLease, ErrorCode> acquire_local_disk_read(
+        const std::vector<std::string> &keys,
+        const std::vector<int64_t> &sizes);
+    bool complete_local_disk_read(const UUID &id);
+
+    int64_t get_gds_read_count() const { return gds_read_count_.load(); }
+    int64_t get_gds_read_bytes() const { return gds_read_bytes_.load(); }
+    int64_t get_gds_read_fallback_count() const {
+        return gds_read_fallback_count_.load();
+    }
+
     /**
      * @brief Retrieves multiple stored objects from a remote service.
      * @param target_rpc_service_addr Address of the remote RPC service (e.g.,
@@ -876,6 +887,7 @@ class RealClient : public PyClient {
     mutable std::shared_mutex dummy_client_mutex_;
     std::unordered_map<UUID, ShmContext, boost::hash<UUID>> shm_contexts_;
 
+    std::shared_mutex disk_read_buffer_mutex_;
     mutable std::shared_mutex registered_buffer_mutex_;
     std::unordered_map<void *, size_t> registered_buffer_sizes_;
     std::optional<WritableBufferRegion> local_buffer_region_;
@@ -909,7 +921,15 @@ class RealClient : public PyClient {
     std::atomic<bool> closed_{false};
 
     // Counts every LOCAL_DISK read served via peer offload-RPC.
+    bool try_local_disk_read(
+        const std::string &owner, const std::vector<std::string> &keys,
+        const std::vector<int64_t> &sizes,
+        const std::vector<std::vector<Slice>> &destinations);
+
     std::atomic<int64_t> offload_rpc_read_count_{0};
+    std::atomic<int64_t> gds_read_count_{0};
+    std::atomic<int64_t> gds_read_bytes_{0};
+    std::atomic<int64_t> gds_read_fallback_count_{0};
 
     // store_service coro_rpc address for normal-mode GDS
     // Reserve/Complete RPCs. Set via MOONCAKE_GDS_STORE_SERVICE_ADDR.

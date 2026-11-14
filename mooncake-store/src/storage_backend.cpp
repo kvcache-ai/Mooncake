@@ -3678,7 +3678,8 @@ OffsetAllocatorStorageBackend::CompleteOffloadSpace(const std::string& key) {
 
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::WriteAtOffset(
     const std::string& key, const std::vector<Slice>& slices, uint64_t offset) {
-    if (!gds_ctx_ || !gds_ctx_->enabled_) {
+    if (!file_storage_config_.enable_gds_write || !gds_ctx_ ||
+        !gds_ctx_->enabled_) {
         return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
     }
     // WriteRecord handles IsDevicePointer detection internally:
@@ -3777,6 +3778,22 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         if (initialized_.load(std::memory_order_acquire)) {
             LOG(ERROR) << "Storage backend already initialized";
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+
+        // A reader must never recover, delete metadata, create, or truncate
+        // the owner's file. Open only the explicitly configured existing file.
+        if (file_storage_config_.gds_client_only) {
+            data_file_path_ = GetDataFilePath();
+            if (gds_ctx_) {
+                auto result = gds_ctx_->InitClientDma(
+                    data_file_path_, !file_storage_config_.enable_gds_write);
+                if (!result) {
+                    gds_ctx_->Shutdown();
+                    gds_ctx_.reset();
+                }
+            }
+            initialized_.store(true, std::memory_order_release);
+            return {};
         }
 
         // Validate capacity - allocator requires positive capacity
@@ -3925,19 +3942,6 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
         // Get data file path
         data_file_path_ = GetDataFilePath();
 
-        // GDS client_only mode: file is owned by store_service, just
-        // initialize DMA context on the existing file.
-        if (gds_ctx_ && file_storage_config_.gds_client_only) {
-            auto gds_init = gds_ctx_->InitClientDma(data_file_path_);
-            if (!gds_init) {
-                LOG(WARNING)
-                    << "GDS client-only init failed (err=" << gds_init.error()
-                    << "), falling back to non-GDS I/O";
-                gds_ctx_->Shutdown();
-                gds_ctx_.reset();
-            }
-        }
-
         // Skip file creation when GDS is active (non-client-only).
         // Also skip in gds_client_only mode: the file is owned by
         // store_service and creating it here would O_TRUNC shared data.
@@ -3979,11 +3983,12 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::Init() {
                 data_file_->SetDeleteOnWriteFail(false);
             }
 
-            // GDS full Init (normal mode): file is now created and
-            // fallocated.
+            // Register the file already opened by the ordinary writer.
+            // Init() may unlink/recreate it, leaving data_file_ on a different
+            // inode from the GDS reader.
             if (gds_ctx_ && !file_storage_config_.gds_client_only) {
-                auto gds_init = gds_ctx_->Init(data_file_path_,
-                                               static_cast<size_t>(capacity_));
+                auto gds_init = gds_ctx_->InitClientDma(
+                    data_file_path_, !file_storage_config_.enable_gds_write);
                 if (!gds_init) {
                     LOG(WARNING) << "GDS init failed (err=" << gds_init.error()
                                  << "), falling back to non-GDS I/O";
@@ -5008,6 +5013,7 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
                             std::vector<StorageObjectMetadata>& metadatas)>
         complete_handler,
     EvictionHandler eviction_handler) {
+    SharedMutexLocker lifecycle(&read_lifecycle_mutex_, shared_lock);
     // ================================================================
     // SINGLE-WRITER PRECONDITION
     //
@@ -5111,7 +5117,8 @@ tl::expected<int64_t, ErrorCode> OffsetAllocatorStorageBackend::BatchOffload(
         // own header (seq=0, flags=0) — CRC computed here would be
         // discarded, and checksumming device memory from the CPU is
         // invalid anyway.  Disable CRC whenever the GDS path is active.
-        const bool use_gds = gds_ctx_ && gds_ctx_->enabled_;
+        const bool use_gds = file_storage_config_.enable_gds_write &&
+                             gds_ctx_ && gds_ctx_->enabled_;
 
         RecordHeader header{.key_len = static_cast<uint32_t>(key.size()),
                             .value_len = value_size,
@@ -5484,6 +5491,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
 
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoadMultiDest(
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
+    SharedMutexLocker lifecycle(&read_lifecycle_mutex_, shared_lock);
     if (!initialized_.load(std::memory_order_acquire)) {
         LOG(ERROR)
             << "Storage backend is not initialized. Call Init() before use.";
@@ -5563,7 +5571,8 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoadMultiDest(
         // GDS read path: one cuFileRead per slice directly into the
         // caller-supplied GPU/CPU buffer.  Bypasses header/key validation
         // below (already done at write time).
-        if (gds_ctx_ && gds_ctx_->enabled_) {
+        if (file_storage_config_.enable_gds_read && gds_ctx_ &&
+            gds_ctx_->enabled_) {
             auto rec = gds_ctx_->ReadRecord(plan.key, plan.dest_slices,
                                             plan.offset, plan.value_size);
             if (!rec) return tl::make_unexpected(rec.error());
@@ -5782,6 +5791,9 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ScanMeta(
 }
 
 void OffsetAllocatorStorageBackend::RemoveAll() {
+    SharedMutexLocker lifecycle(&read_lifecycle_mutex_);
+    read_generation_.fetch_add(1, std::memory_order_release);
+    if (file_storage_config_.gds_client_only) return;
     // Acquire exclusive locks on all shards to safely clear the maps and
     // reset counters. The single-arg SharedMutexLocker constructor takes
     // exclusive mode (see mutex.h), so map.clear() is safe. The shard locks

@@ -20,6 +20,7 @@
 #include "mutex.h"
 #include "offset_allocator/offset_allocator.h"
 #include "types.h"
+#include "gds/local_disk_read.h"
 
 namespace mooncake {
 struct OffloadSpaceReservation;
@@ -339,6 +340,11 @@ struct FileStorageConfig {
 
     // ── GDS ──
     bool enable_gds = false;  // env: MOONCAKE_ENABLE_GDS
+    // The legacy switch enables reads. GPU writes require explicit opt-in.
+    bool enable_gds_read = true;
+    bool enable_gds_write = false;
+    size_t gds_read_max_leases = 64;
+    uint64_t gds_read_max_pinned_bytes = 64ULL * 1024 * 1024 * 1024;
 
     // GDS-only mode: skip RegisterLocalMemory (MR slots not consumed)
     // and skip offload RPC server. Used when MOONCAKE_ENABLE_GDS=1
@@ -1322,6 +1328,25 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         return eviction_skips_.load(std::memory_order_relaxed);
     }
 
+    struct PinnedDiskRead {
+        LocalDiskReadLease descriptor;
+        uint64_t generation = 0;
+        uint64_t bytes = 0;
+        std::shared_ptr<void> retention;
+    };
+    tl::expected<PinnedDiskRead, ErrorCode> PinDiskRead(
+        const std::vector<std::string>& keys,
+        const std::vector<int64_t>& sizes);
+    bool IsReadGenerationCurrent(uint64_t generation) const {
+        return generation == read_generation_.load(std::memory_order_acquire);
+    }
+    tl::expected<void, ErrorCode> ReadDiskLease(
+        const LocalDiskReadLease& lease,
+        const std::vector<std::vector<Slice>>& destinations);
+    void UnregisterGdsBuffer(void* buffer, size_t size) {
+        if (gds_ctx_) gds_ctx_->UnregisterBuffer(buffer, size);
+    }
+
     void RemoveAll() override;
 
     // On-disk record layout v3 (single definition, shared by the write,
@@ -1466,6 +1491,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     };
 
    private:
+    SharedMutex read_lifecycle_mutex_;
+    std::atomic<uint64_t> read_generation_{1};
     // Maximum key length accepted by BatchOffload and trusted on recovery.
     // Write-side enforcement (BatchOffload) and recovery-side validation
     // (RebuildShardMapsFromAllocator) must agree on this bound.

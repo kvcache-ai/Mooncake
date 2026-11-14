@@ -5,6 +5,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <filesystem>
+#include <future>
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
 
 namespace mooncake {
 
@@ -206,8 +210,8 @@ class FakeGdsDeviceOps final : public GdsDeviceOps {
     ssize_t Write(GdsDeviceFileHandle, void*, size_t, off_t) override {
         return -1;
     }
-    ssize_t Read(GdsDeviceFileHandle, void*, size_t, off_t) override {
-        return -1;
+    ssize_t Read(GdsDeviceFileHandle, void*, size_t size, off_t) override {
+        return read ? read(size) : -1;
     }
     void* Malloc(size_t) override { return nullptr; }
     void Free(void*) override {}
@@ -224,6 +228,7 @@ class FakeGdsDeviceOps final : public GdsDeviceOps {
     void* alloc_base = nullptr;
     size_t alloc_size = 0;
     const void* last_query_ptr = nullptr;
+    std::function<ssize_t(size_t)> read;
 };
 
 class GdsRegistrationTest : public ::testing::Test {
@@ -255,9 +260,75 @@ TEST_F(GdsRegistrationTest, AllocationSnapping_SingleRegistration) {
     // Interior slices hit — no further driver calls.
     EXPECT_TRUE(ctx_.EnsureBufferRegistered(alloc + 8192, 4096));
     EXPECT_TRUE(ctx_.EnsureBufferRegistered(alloc, 1 << 20));
+    EXPECT_TRUE(ctx_.EnsureBufferRegistered(alloc, 4096));
     EXPECT_EQ(fake_->register_calls.size(), 1u);
     EXPECT_TRUE(fake_->deregister_calls.empty());
 }
+
+TEST_F(GdsRegistrationTest, UnregisterInteriorSliceEvictsContainingAllocation) {
+    char* alloc = reinterpret_cast<char*>(0x100000000ULL);
+    fake_->alloc_base = alloc;
+    fake_->alloc_size = 1 << 20;
+    ASSERT_TRUE(ctx_.EnsureBufferRegistered(alloc, 4096));
+    ctx_.UnregisterBuffer(alloc + 4096, 4096);
+    EXPECT_TRUE(ctx_.registered_buffers_.empty());
+    ASSERT_EQ(fake_->deregister_calls.size(), 1u);
+    EXPECT_EQ(fake_->deregister_calls.front(), alloc);
+    EXPECT_TRUE(ctx_.EnsureBufferRegistered(alloc, 4096));
+    EXPECT_EQ(fake_->register_calls.size(), 2u);
+}
+
+#ifdef USE_CUDA
+TEST_F(GdsContextTest, ShutdownDrainsReadBeforeDeregisteringBuffers) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        GTEST_SKIP() << "CUDA pointer classification requires a GPU";
+    }
+    void* gpu = nullptr;
+    ASSERT_EQ(cudaMalloc(&gpu, 4096), cudaSuccess);
+    GdsContext ctx;
+    auto fake = std::make_unique<FakeGdsDeviceOps>();
+    fake->alloc_base = gpu;
+    fake->alloc_size = 4096;
+    std::promise<void> entered, drain;
+    auto entered_future = entered.get_future();
+    auto drain_future = drain.get_future();
+    fake->read = [&](size_t size) {
+        entered.set_value();
+        drain_future.wait();
+        return static_cast<ssize_t>(size);
+    };
+    ctx.ops_ = std::move(fake);
+    ctx.gds_fd_ =
+        open((test_dir_ + "/blocking-read").c_str(), O_CREAT | O_RDWR, 0600);
+    ASSERT_GE(ctx.gds_fd_, 0);
+    RecordHeader header{.key_len = 1, .value_len = 4096};
+    char bytes[RecordHeader::SIZE];
+    header.WriteTo(bytes);
+    ASSERT_EQ(pwrite(ctx.gds_fd_, bytes, sizeof(bytes), 0), sizeof(bytes));
+    ASSERT_EQ(pwrite(ctx.gds_fd_, "k", 1, sizeof(bytes)), 1);
+    ctx.enabled_ = true;
+    auto reading = std::async(std::launch::async, [&] {
+        return ctx.ReadRecord("k", {{gpu, 4096}}, 0, 4096);
+    });
+    const auto entered_status =
+        entered_future.wait_for(std::chrono::seconds(5));
+    // Always unblock the fake on failure, so a failed test cannot hang.
+    if (entered_status != std::future_status::ready) {
+        drain.set_value();
+        FAIL() << "Read did not enter device I/O";
+    }
+    auto shutdown = std::async(std::launch::async, [&] { ctx.Shutdown(); });
+    EXPECT_EQ(shutdown.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+    drain.set_value();
+    EXPECT_TRUE(reading.get());
+    shutdown.get();
+    EXPECT_TRUE(ctx.registered_buffers_.empty());
+    EXPECT_FALSE(ctx.enabled_);
+    EXPECT_EQ(cudaFree(gpu), cudaSuccess);
+}
+#endif
 
 // Same base with a different size replaces the old registration with a
 // fresh (allocation-snapped) one.

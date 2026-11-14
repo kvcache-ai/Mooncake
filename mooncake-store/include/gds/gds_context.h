@@ -162,13 +162,8 @@ struct GdsContext {
     void* cu_file_handle_ = nullptr;     // GdsDeviceFileHandle (via ops_)
     std::unique_ptr<GdsDeviceOps> ops_;  // vendor implementation
 
-    // Concurrency: record I/O (WriteRecord/ReadRecord) takes this mutex in
-    // SHARED mode — pwrite/cuFileWrite/cuFileRead all carry explicit file
-    // offsets, so concurrent records never interleave and cuFile is
-    // thread-safe per handle.  Read-before-DMA-complete is prevented by the
-    // dirty_ flag on ObjectEntry, not by this lock.  Shutdown() takes it in
-    // EXCLUSIVE mode to drain in-flight DMA before deregistering the handle
-    // and closing the fd.
+    // Serialize record I/O with registration changes and teardown. A cached
+    // registration must remain valid through the complete cuFile operation.
     SharedMutex io_mutex_;
 
     // Buffer registration cache. WriteRecord/ReadRecord call
@@ -201,7 +196,7 @@ struct GdsContext {
     // Used by vLLM in normal-mode + GDS to obtain a cuFile handle on the
     // shared kv_cache.data for DMA writes.
     tl::expected<void, ErrorCode> InitClientDma(
-        const std::string& existing_file_path);
+        const std::string& existing_file_path, bool read_only = false);
 
     // Release: registered_buffers_ -> cu_file_handle_ -> gds_fd_
     // (cuFile requires buffers deregistered before handle deregister)
@@ -228,7 +223,8 @@ struct GdsContext {
     //     GPU dst -> cuFileRead (DMA), CPU dst -> ::pread (fallback)
     tl::expected<void, ErrorCode> ReadRecord(
         const std::string& key, const std::vector<Slice>& dest_slices,
-        uint64_t offset, uint32_t expected_value_size);
+        uint64_t offset, uint32_t expected_value_size,
+        uint64_t expected_device = 0, uint64_t expected_inode = 0);
 
     // Register a GPU buffer for GDS I/O. Checks the registration cache:
     // if (ptr, size) is already covered by a registered extent, returns
@@ -238,6 +234,10 @@ struct GdsContext {
     // registered as-is. Registration failure does not block I/O —
     // cuFile falls back to an internal bounce buffer.
     bool EnsureBufferRegistered(void* gpu_ptr, size_t size);
+    void UnregisterBuffer(void* gpu_ptr, size_t size);
+
+    // Caller holds io_mutex_ exclusively, including through the following I/O.
+    bool EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size);
 
     bool IsRangeCovered(void* ptr, size_t size);
 
