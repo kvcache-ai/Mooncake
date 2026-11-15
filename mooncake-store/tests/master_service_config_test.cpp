@@ -146,6 +146,33 @@ TEST_F(MetricsBootstrapConfigTest, RejectsOutOfRangeCommandLinePort) {
                  std::invalid_argument);
 }
 
+TEST(MasterServiceConfigTest, OpLogRepairRecordSizeDefaultsAndPropagates) {
+    MasterConfig master{};
+    EXPECT_EQ(1024u * 1024, master.oplog_repair_max_batch_record_bytes);
+    EXPECT_EQ(1024u * 1024,
+              MasterServiceConfig{}.oplog_repair_max_batch_record_bytes);
+    EXPECT_EQ(1024u * 1024, MasterServiceConfig::builder()
+                                .build()
+                                .oplog_repair_max_batch_record_bytes);
+
+    constexpr uint32_t configured_bytes = 2 * 1024 * 1024;
+    master.oplog_repair_max_batch_record_bytes = configured_bytes;
+    const MasterServiceSupervisorConfig supervisor(master);
+    const WrappedMasterServiceConfig from_master(master, 1);
+    const WrappedMasterServiceConfig from_supervisor(supervisor, 1);
+    EXPECT_EQ(configured_bytes, supervisor.oplog_repair_max_batch_record_bytes);
+    EXPECT_EQ(
+        configured_bytes,
+        MasterServiceConfig(from_master).oplog_repair_max_batch_record_bytes);
+    EXPECT_EQ(configured_bytes, MasterServiceConfig(from_supervisor)
+                                    .oplog_repair_max_batch_record_bytes);
+    EXPECT_EQ(configured_bytes,
+              MasterServiceConfig::builder()
+                  .set_oplog_repair_max_batch_record_bytes(configured_bytes)
+                  .build()
+                  .oplog_repair_max_batch_record_bytes);
+}
+
 TEST(MasterServiceConfigTest, StandbyPollPageSizeDefaultsAndPropagates) {
     MasterConfig master_config{};
     EXPECT_EQ(256u, master_config.oplog_standby_max_batches_per_poll);

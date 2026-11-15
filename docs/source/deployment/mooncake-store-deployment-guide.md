@@ -594,7 +594,8 @@ For metadata-preserving failover, enable OpLog on every master that can be elect
 - `--oplog_prune_chunk_batch_count`: Maximum batch ID positions covered by one delete request. Defaults to `10`; must be greater than zero when `enable_oplog_snapshot=true`.
 - `--oplog_prune_max_batches_per_second`: Average pruning rate limit in batch ID positions per second. Defaults to `50`; must be greater than zero when `enable_oplog_snapshot=true`. This limits ID advancement rather than deleted bytes.
 - `--oplog_poll_interval_ms`: Base polling and retry delay for the batch standby, in milliseconds.
-- `--oplog_batch_max_entries`: Maximum number of entries admitted to an ordered batch. Defaults to `1024`.
+- `--oplog_batch_max_entries`: Maximum number of entries admitted to an ordered batch. Defaults to `1024`. A standby restore repair group bypasses this limit and is written as one indivisible record.
+- `--oplog_repair_max_batch_record_bytes`: Maximum encoded bytes for a standby restore repair record, even when the group is below the normal entry limit. Defaults to `1048576` (1 MiB) and must be positive. The YAML/JSON key has the same name; an explicit CLI value overrides it. Before raising the budget, make sure etcd's `--etcd_max_send_message_bytes` on the master and `--max-request-bytes` on the etcd server can accommodate the full transaction, including keys and comparisons. With Redis, make sure the record fits the configured bulk-string limit and the full command fits the deployment's request limits.
 - `--batch_oplog_retry_timeout_sec`: Maximum consecutive retryable batch-standby failure window in seconds (default `180`).
 
 For the new batch OpLog snapshot path, configure:
@@ -978,7 +979,8 @@ mooncake_master \
 | `--oplog_prune_chunk_batch_count` | `10` | Maximum batch ID positions per delete request; must be positive when batch snapshots are enabled |
 | `--oplog_prune_max_batches_per_second` | `50` | Average pruning rate limit in batch ID positions per second; must be positive when batch snapshots are enabled |
 | `--oplog_poll_interval_ms` | `1000` | Base polling and retry delay for the batch standby, in milliseconds |
-| `--oplog_batch_max_entries` | `1024` | Maximum number of entries admitted to an ordered batch |
+| `--oplog_batch_max_entries` | `1024` | Maximum number of entries admitted to an ordered batch; standby restore repair groups are exempt |
+| `--oplog_repair_max_batch_record_bytes` | `1048576` | Positive encoded byte limit for every standby restore repair record; the backend must accept the full write |
 | `--batch_oplog_retry_timeout_sec` | `180` | Maximum consecutive retryable batch-standby failure window in seconds |
 
 **Batch OpLog Snapshot**

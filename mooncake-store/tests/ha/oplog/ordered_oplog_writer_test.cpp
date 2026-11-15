@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -24,6 +25,7 @@
 
 #include <unistd.h>
 
+#include "ha/oplog/oplog_batch_codec.h"
 #include "ha_metric_manager.h"
 
 namespace mooncake::test {
@@ -234,6 +236,36 @@ class FakeBatchWriter {
     size_t block_after_writes_{0};
     bool blocked_{false};
     bool blocked_write_active_{false};
+};
+
+class UnblockWritesOnExit {
+   public:
+    explicit UnblockWritesOnExit(FakeBatchWriter& storage)
+        : storage_(storage) {}
+    ~UnblockWritesOnExit() { storage_.UnblockWrites(); }
+
+   private:
+    FakeBatchWriter& storage_;
+};
+
+class ReleaseCallbackOnExit {
+   public:
+    explicit ReleaseCallbackOnExit(std::promise<void>& release_callback)
+        : release_callback_(release_callback) {}
+    ReleaseCallbackOnExit(const ReleaseCallbackOnExit&) = delete;
+    ReleaseCallbackOnExit& operator=(const ReleaseCallbackOnExit&) = delete;
+    ~ReleaseCallbackOnExit() { Release(); }
+
+    void Release() {
+        if (!released_) {
+            release_callback_.set_value();
+            released_ = true;
+        }
+    }
+
+   private:
+    std::promise<void>& release_callback_;
+    bool released_{false};
 };
 
 OpLogEntry MakeEntry(std::string key = "key", std::string payload = "value") {
@@ -1892,6 +1924,61 @@ TEST(OrderedOpLogWriterCallbackTest, SlowCallbackDoesNotPreventNextBatchWrite) {
     writer.Stop();
 }
 
+TEST(OrderedOpLogWriterCallbackTest, QueuesOnlyRealCallbacksInSequenceOrder) {
+    FakeBatchWriter storage;
+    std::vector<uint64_t> callback_sequences;
+    std::promise<void> callback_started;
+    auto started = callback_started.get_future();
+    OrderedOpLogWriter writer({}, [&](const auto& batch, const auto& prefix) {
+        return storage.Write(batch, prefix);
+    });
+    writer.ActivateRuntimeMetrics();
+    writer.Start();
+
+    std::promise<void> release_callback;
+    auto release = release_callback.get_future().share();
+    ReleaseCallbackOnExit release_on_exit(release_callback);
+    auto first = writer.Reserve();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(writer.Commit(std::move(*first), MakeEntry("first"),
+                              [&, release](const OpLogEntry& entry) {
+                                  callback_started.set_value();
+                                  release.wait();
+                                  callback_sequences.push_back(
+                                      entry.sequence_id);
+                              }));
+    ASSERT_EQ(std::future_status::ready,
+              started.wait_for(std::chrono::seconds(5)));
+
+    auto empty_callbacks = writer.ReserveBatch(2);
+    ASSERT_TRUE(empty_callbacks.has_value());
+    ASSERT_TRUE(writer.CommitBatch(std::move(*empty_callbacks),
+                                   {MakeEntry("null1"), MakeEntry("null2")},
+                                   nullptr));
+    auto real_callbacks = writer.ReserveBatch(2);
+    ASSERT_TRUE(real_callbacks.has_value());
+    auto last = writer.CommitBatch(
+        std::move(*real_callbacks), {MakeEntry("real1"), MakeEntry("real2")},
+        [&](const OpLogEntry& entry) {
+            callback_sequences.push_back(entry.sequence_id);
+        });
+    ASSERT_TRUE(last.has_value());
+    EXPECT_EQ(
+        ErrorCode::OK,
+        writer.AwaitDurable(last->back().sequence_id(), std::chrono::seconds(5))
+            .get());
+    EXPECT_EQ(
+        2u,
+        HAMetricManager::instance().get_writer_runtime().callback_queue_depth);
+
+    release_on_exit.Release();
+    writer.Stop();
+    EXPECT_EQ((std::vector<uint64_t>{1, 4, 5}), callback_sequences);
+    EXPECT_EQ(
+        0u,
+        HAMetricManager::instance().get_writer_runtime().callback_queue_depth);
+}
+
 TEST(OrderedOpLogWriterAdmissionTest, CommitBatchSealsWholeGroupIntoOneRecord) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
@@ -2001,6 +2088,274 @@ TEST(OrderedOpLogWriterAdmissionTest, ReserveBatchEnforcesAdmissionCap) {
     ASSERT_FALSE(zero.has_value());
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, zero.error());
 }
+
+TEST(OrderedOpLogWriterAdmissionTest,
+     ReserveBatchAllowsOversizeIndivisibleGroup) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 2},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+
+    auto reservation = writer.ReserveBatch(6, /*allow_oversize=*/true);
+    ASSERT_TRUE(reservation.has_value());
+    std::vector<OpLogEntry> entries;
+    for (int i = 0; i < 6; ++i) {
+        entries.push_back(MakeEntry("key" + std::to_string(i)));
+    }
+    ASSERT_TRUE(writer
+                    .CommitBatch(std::move(*reservation), std::move(entries),
+                                 [](const auto&) {})
+                    .has_value());
+    ASSERT_TRUE(storage.WaitForWrites(1));
+    writer.Stop();
+
+    const auto batches = storage.Batches();
+    ASSERT_EQ(1u, batches.size());
+    ASSERT_EQ(6u, batches[0].entries.size());
+    EXPECT_EQ(1u, batches[0].first_seq);
+    EXPECT_EQ(6u, batches[0].last_seq);
+}
+
+TEST(OrderedOpLogWriterAdmissionTest,
+     OversizeAdmissionKeepsNormalBackpressure) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 3},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+
+    auto first = writer.Reserve();
+    ASSERT_TRUE(first.has_value());
+    auto no_room = writer.ReserveBatch(3);
+    ASSERT_FALSE(no_room.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, no_room.error());
+
+    auto within_count_cap = writer.ReserveBatch(3, /*allow_oversize=*/true);
+    ASSERT_TRUE(within_count_cap.has_value());
+    auto stacked = writer.ReserveBatch(4, /*allow_oversize=*/true);
+    ASSERT_FALSE(stacked.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, stacked.error());
+    auto normal = writer.Reserve();
+    ASSERT_FALSE(normal.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, normal.error());
+    writer.Abort(std::move(*within_count_cap));
+
+    auto oversize = writer.ReserveBatch(4, /*allow_oversize=*/true);
+    ASSERT_TRUE(oversize.has_value());
+    writer.Abort(std::move(*first));
+    writer.Abort(std::move(*oversize));
+
+    auto zero = writer.ReserveBatch(0, /*allow_oversize=*/true);
+    ASSERT_FALSE(zero.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, zero.error());
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterAdmissionTest,
+     OversizeGroupOverRecordLimitIsRejectedWithoutTerminal) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 2,
+                                 .max_batch_record_bytes = 1},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+
+    auto reservation = writer.ReserveBatch(3, /*allow_oversize=*/true);
+    ASSERT_TRUE(reservation.has_value());
+    std::vector<OpLogEntry> entries;
+    for (int i = 0; i < 3; ++i) {
+        entries.push_back(MakeEntry("over" + std::to_string(i)));
+    }
+    auto committed = writer.CommitBatch(std::move(*reservation),
+                                        std::move(entries), [](const auto&) {});
+    ASSERT_FALSE(committed.has_value());
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, committed.error());
+    EXPECT_TRUE(writer.IsAccepting());
+    EXPECT_FALSE(writer.GetTerminalState().has_value());
+    auto retry = writer.ReserveBatch(3, /*allow_oversize=*/true);
+    ASSERT_TRUE(retry.has_value());
+    writer.Abort(std::move(*retry));
+
+    // The rejected reservation released its slots and consumed no sequence
+    // id; the next commit starts at sequence 1.
+    auto next = writer.Reserve();
+    ASSERT_TRUE(next.has_value());
+    auto next_handle =
+        writer.Commit(std::move(*next), MakeEntry("after"), [](const auto&) {});
+    ASSERT_TRUE(next_handle.has_value());
+    EXPECT_EQ(1u, next_handle->sequence_id());
+    ASSERT_TRUE(storage.WaitForWrites(1));
+    const auto batches = storage.Batches();
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ(1u, batches[0].first_seq);
+    EXPECT_EQ(1u, batches[0].last_seq);
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterAdmissionTest, RepairGroupEnforcesExactRecordBudget) {
+    const std::vector<OpLogEntry> entries{
+        MakeEntry("a\"\\3", std::string("\0\xff"
+                                        "ab",
+                                        4)),
+        MakeEntry("b", "x")};
+    // Use the real encoder, adding independent decimal-width headroom for the
+    // three record IDs and the checksum. A one-byte difference need not
+    // correspond to a one-byte change in the input payload after base64.
+    const OpLogBatchRecord sample{
+        .batch_id = 1, .first_seq = 1, .last_seq = 2, .entries = entries};
+    const auto encoded = EncodeOpLogBatchRecord(sample);
+    OpLogBatchRecord decoded;
+    ASSERT_TRUE(DecodeOpLogBatchRecord(encoded, &decoded));
+    const size_t id_width =
+        std::to_string(std::numeric_limits<uint64_t>::max()).size();
+    const size_t checksum_width =
+        std::to_string(std::numeric_limits<uint32_t>::max()).size();
+    const size_t limit = encoded.size() + 3 * (id_width - 1) + checksum_width -
+                         std::to_string(decoded.checksum).size();
+
+    for (const size_t max_entries : {1u, 3u}) {
+        for (const size_t budget : {limit, limit - 1}) {
+            SCOPED_TRACE(::testing::Message() << "max_entries=" << max_entries
+                                              << ", budget=" << budget);
+            FakeBatchWriter storage;
+            OrderedOpLogWriter writer(
+                {.max_entries_per_batch = max_entries,
+                 .max_batch_record_bytes = budget},
+                [&](const auto& batch, const auto& prefix) {
+                    return storage.Write(batch, prefix);
+                });
+            writer.Start();
+            auto group = writer.ReserveBatch(entries.size(), true);
+            ASSERT_TRUE(group.has_value());
+            auto committed =
+                writer.CommitBatch(std::move(*group), entries, nullptr);
+            if (budget == limit) {
+                ASSERT_TRUE(committed.has_value());
+                ASSERT_TRUE(storage.WaitForWrites(1));
+                const auto batches = storage.Batches();
+                ASSERT_EQ(1u, batches.size());
+                ASSERT_EQ(2u, batches.front().entries.size());
+                EXPECT_EQ(1u, batches.front().first_seq);
+                EXPECT_EQ(2u, batches.front().last_seq);
+                EXPECT_LE(EncodeOpLogBatchRecord(batches.front()).size(),
+                          limit);
+                writer.Stop();
+                continue;
+            }
+
+            ASSERT_FALSE(committed.has_value());
+            EXPECT_EQ(ErrorCode::INVALID_PARAMS, committed.error());
+            EXPECT_TRUE(storage.Batches().empty());
+            EXPECT_FALSE(writer.GetTerminalState().has_value());
+            auto next = writer.Reserve();
+            ASSERT_TRUE(next.has_value());
+            auto pending =
+                writer.Commit(std::move(*next), MakeEntry("after"), nullptr);
+            ASSERT_TRUE(pending.has_value());
+            EXPECT_EQ(1u, pending->sequence_id());
+            writer.Stop();
+        }
+    }
+}
+
+class RepairRecordIsolationTest : public ::testing::TestWithParam<size_t> {};
+
+TEST_P(RepairRecordIsolationTest,
+       OversizeGroupStartsNewRecordInsteadOfMergingPendingEntries) {
+    const size_t group_size = GetParam();
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 3},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+
+    storage.BlockWrites();
+    UnblockWritesOnExit unblock_on_exit(storage);
+    auto first = writer.Reserve();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(
+        writer.Commit(std::move(*first), MakeEntry("first"), [](const auto&) {})
+            .has_value());
+    ASSERT_TRUE(storage.WaitForBlockedWrite());
+
+    // The second normal entry stays queued behind the blocked write.
+    auto second = writer.Reserve();
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(
+        writer
+            .Commit(std::move(*second), MakeEntry("second"), [](const auto&) {})
+            .has_value());
+
+    // Reserve the trailing slot before the oversize group; the group
+    // consumes the remaining admission budget while it is pending.
+    auto after = writer.Reserve();
+    ASSERT_TRUE(after.has_value());
+
+    auto group = writer.ReserveBatch(group_size, /*allow_oversize=*/true);
+    ASSERT_TRUE(group.has_value());
+    std::vector<OpLogEntry> entries;
+    for (size_t i = 0; i < group_size; ++i) {
+        entries.push_back(MakeEntry("group" + std::to_string(i)));
+    }
+    ASSERT_TRUE(writer
+                    .CommitBatch(std::move(*group), std::move(entries),
+                                 [](const auto&) {})
+                    .has_value());
+    auto stacked = writer.ReserveBatch(1, /*allow_oversize=*/true);
+    ASSERT_FALSE(stacked.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, stacked.error());
+    auto normal = writer.Reserve();
+    ASSERT_FALSE(normal.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, normal.error());
+
+    // A trailing normal entry committed after the group must not be appended
+    // to the group's record.
+    ASSERT_TRUE(
+        writer.Commit(std::move(*after), MakeEntry("after"), [](const auto&) {})
+            .has_value());
+
+    // After the first two writes, hold the repair write in flight. Its slot is
+    // available as soon as the group seals, not only when it becomes durable.
+    storage.BlockAfterWrites(2);
+    storage.UnblockWrites();
+    ASSERT_TRUE(storage.WaitForAttempts(3));
+    ASSERT_TRUE(storage.WaitForBlockedWrite());
+    auto next_group = writer.ReserveBatch(1, /*allow_oversize=*/true);
+    ASSERT_TRUE(next_group.has_value());
+    writer.Abort(std::move(*next_group));
+    storage.UnblockWrites();
+    ASSERT_TRUE(storage.WaitForWrites(4));
+    const auto batches = storage.Batches();
+    ASSERT_EQ(4u, batches.size());
+    EXPECT_EQ(1u, batches[0].entries.size());
+    EXPECT_EQ("first", batches[0].entries[0].object_key);
+    EXPECT_EQ(1u, batches[1].entries.size());
+    EXPECT_EQ("second", batches[1].entries[0].object_key);
+    ASSERT_EQ(group_size, batches[2].entries.size());
+    EXPECT_EQ("group0", batches[2].entries[0].object_key);
+    EXPECT_EQ(3u, batches[2].first_seq);
+    EXPECT_EQ(2 + group_size, batches[2].last_seq);
+    EXPECT_EQ(1u, batches[3].entries.size());
+    EXPECT_EQ("after", batches[3].entries[0].object_key);
+    EXPECT_EQ(3 + group_size, batches[3].first_seq);
+    writer.Stop();
+}
+
+INSTANTIATE_TEST_SUITE_P(AboveAndBelowCountCap, RepairRecordIsolationTest,
+                         ::testing::Values(5u, 2u));
 
 TEST(OrderedOpLogWriterAdmissionTest, CommitBatchRejectsSlotMismatch) {
     FakeBatchWriter storage;
