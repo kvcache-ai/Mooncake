@@ -1350,9 +1350,6 @@ class RealClient : public PyClient {
     void RecordRemountLocked(const UUID &client_id, const ShmContext &context);
     void ClearRemountSegmentLocked(const UUID &client_id,
                                    uint64_t dummy_base_addr);
-    // unmap_shm_internal is an RPC handler, so its signature stays fixed.
-    tl::expected<void, ErrorCode> UnmapShmContext(const UUID &client_id,
-                                                  bool require_remount);
 
     mutable std::shared_mutex registered_buffer_mutex_;
     // Reserve each address while TE and NoF registration run without the lock.
@@ -1514,7 +1511,8 @@ class RealClient : public PyClient {
         UUID client_id_;
     };
     // Call with dummy_client_mutex_ held exclusively.
-    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id);
+    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id,
+                                                   bool require_remount);
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
         const UUID &client_id);
     bool try_expire_dummy_client(const UUID &client_id);

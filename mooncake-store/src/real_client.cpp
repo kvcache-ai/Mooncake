@@ -3613,17 +3613,13 @@ void RealClient::ClearRemountSegmentLocked(const UUID &client_id,
 
 tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
     const UUID &client_id) {
-    return UnmapShmContext(client_id, /*require_remount=*/false);
-}
-
-tl::expected<void, ErrorCode> RealClient::UnmapShmContext(
-    const UUID &client_id, bool require_remount) {
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    return unmap_shm_locked(client_id);
+    remount_required_.erase(client_id);
+    return unmap_shm_locked(client_id, /*require_remount=*/false);
 }
 
 tl::expected<void, ErrorCode> RealClient::unmap_shm_locked(
-    const UUID &client_id) {
+    const UUID &client_id, bool require_remount) {
     auto it = shm_contexts_.find(client_id);
     if (it == shm_contexts_.end()) {
         LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
@@ -9753,34 +9749,16 @@ tl::expected<PingResponse, ErrorCode> RealClient::ping(const UUID &client_id) {
         it->second.needs_remount = false;
     }
     ClientStatus client_status =
-<<<<<<< HEAD
         healthy ? ClientStatus::OK : ClientStatus::UNDEFINED;
     if (needs_remount) {
         client_status = ClientStatus::NEED_REMOUNT;
         LOG(INFO) << "client_id=" << client_id << ", action=need_remount";
-||||||| parent of 51267266 ([Store] Make expired dummy clients remount their shared memory)
-        client_->is_ping_healthy() ? ClientStatus::OK : ClientStatus::UNDEFINED;
-
-    PodUUID pod_client_id = {client_id.first, client_id.second};
-    if (!dummy_client_ping_queue_.push(pod_client_id)) {
-        // Queue is full
-        LOG(ERROR) << "client_id=" << client_id
-                   << ", error=dummy_client_ping_queue_";
-        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-=======
-        client_->is_ping_healthy() ? ClientStatus::OK : ClientStatus::UNDEFINED;
-    if (client_status == ClientStatus::OK &&
-        remount_required_.contains(client_id)) {
-        client_status = ClientStatus::NEED_REMOUNT;
     }
-
-    PodUUID pod_client_id = {client_id.first, client_id.second};
-    if (!dummy_client_ping_queue_.push(pod_client_id)) {
-        // Queue is full
-        LOG(ERROR) << "client_id=" << client_id
-                   << ", error=dummy_client_ping_queue_";
-        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
->>>>>>> 51267266 ([Store] Make expired dummy clients remount their shared memory)
+    if (client_status == ClientStatus::OK) {
+        std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+        if (remount_required_.contains(client_id)) {
+            client_status = ClientStatus::NEED_REMOUNT;
+        }
     }
     return PingResponse(view_version_, client_status);
 }
@@ -9789,7 +9767,6 @@ void RealClient::dummy_client_monitor_func() {
     const auto ttl = std::chrono::seconds(dummy_client_live_ttl_sec_);
     while (dummy_client_monitor_running_) {
         std::vector<UUID> expired_clients;
-<<<<<<< HEAD
         {
             std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
             const auto now = std::chrono::steady_clock::now();
@@ -9797,47 +9774,6 @@ void RealClient::dummy_client_monitor_func() {
                 if (now - heartbeat.last_seen > ttl &&
                     !pending_dummy_registrations_.contains(id)) {
                     expired_clients.push_back(id);
-||||||| parent of 51267266 ([Store] Make expired dummy clients remount their shared memory)
-        for (auto it = client_ttl.begin(); it != client_ttl.end();) {
-            if (it->second < now) {
-                LOG(INFO) << "client_id=" << it->first
-                          << ", action=client_expired";
-                expired_clients.push_back(it->first);
-                it = client_ttl.erase(it);
-            } else {
-                ++it;
-            }
-        }
-
-        // Update the client status to NEED_REMOUNT
-        if (!expired_clients.empty()) {
-            for (auto &client_id : expired_clients) {
-                // Unmap mapped_shms associated with this client
-                if (globalConfig().ascend_agent_mode) {
-                    ascend_unmap_shm_internal(client_id);
-                } else {
-                    unmap_shm_internal(client_id);
-=======
-        for (auto it = client_ttl.begin(); it != client_ttl.end();) {
-            if (it->second < now) {
-                LOG(INFO) << "client_id=" << it->first
-                          << ", action=client_expired";
-                expired_clients.push_back(it->first);
-                it = client_ttl.erase(it);
-            } else {
-                ++it;
-            }
-        }
-
-        // Update the client status to NEED_REMOUNT
-        if (!expired_clients.empty()) {
-            for (auto &client_id : expired_clients) {
-                // Unmap mapped_shms associated with this client
-                if (globalConfig().ascend_agent_mode) {
-                    ascend_unmap_shm_internal(client_id);
-                } else {
-                    UnmapShmContext(client_id, /*require_remount=*/true);
->>>>>>> 51267266 ([Store] Make expired dummy clients remount their shared memory)
                 }
             }
         }
@@ -9877,7 +9813,7 @@ bool RealClient::try_expire_dummy_client(const UUID &client_id) {
     if (globalConfig().ascend_agent_mode) {
         ascend_unmap_shm_locked(client_id);
     } else {
-        unmap_shm_locked(client_id);
+        unmap_shm_locked(client_id, /*require_remount=*/true);
     }
     return true;
 }
