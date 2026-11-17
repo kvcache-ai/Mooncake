@@ -1468,6 +1468,7 @@ Client::CreateWithError(const std::string& local_hostname,
                 CreateFailure{err, retryable_on_new_endpoint});
         }
     } else {
+        client->owns_transfer_engine_ = false;
         client->transfer_engine_ = transfer_engine;
         LOG(INFO) << "Use existing transfer engine instance. Skip its "
                      "initialization.";
