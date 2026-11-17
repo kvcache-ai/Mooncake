@@ -6413,3 +6413,15 @@ def test_shared_cleanup_does_not_suppress_corrupt_present_manifest(
     with pytest.raises(json.JSONDecodeError):
         MooncakeBundleTransfer(store).remove_bundle({"manifest_key": key})
     assert native.objects[key] == b"not-json"
+
+def test_bundle_buffer_pool_exposes_existing_transport_pool_readonly():
+    sentinel = object()
+    transfer = MooncakeBundleTransfer(object(), buffer_pool=sentinel)
+    assert transfer.buffer_pool is sentinel
+    with pytest.raises(AttributeError):
+        transfer.buffer_pool = None
+
+
+def test_bundle_buffer_pool_without_native_support_keeps_fallback():
+    transfer = MooncakeBundleTransfer(object())
+    assert transfer.buffer_pool is None
