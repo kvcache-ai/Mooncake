@@ -383,6 +383,8 @@ struct StorageValueSpan {
     uint64_t offset = 0;
     uint64_t object_size = 0;
     Slice slice;
+    // Zero identifies an unversioned record.
+    ObjectIncarnation expected_incarnation{};
 };
 
 class StorageBackendInterface {
@@ -893,7 +895,7 @@ class StorageBackendAdaptor : public StorageBackendInterface {
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
-        const StreamWriter* writer);
+        const StreamWriter* writer, const ObjectVersions* versions = nullptr);
 
     const FilePerKeyConfig file_per_key_config_;
 
@@ -1001,6 +1003,10 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
+
+    tl::expected<void, ErrorCode> BatchLoad(
+        std::unordered_map<std::string, Slice>& batched_slices,
+        const ObjectVersions& expected_incarnations);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
@@ -1176,7 +1182,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
-        const StreamWriter* writer);
+        const StreamWriter* writer, const ObjectVersions* versions = nullptr);
 
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
@@ -1770,7 +1776,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
-        const StreamWriter* writer);
+        const StreamWriter* writer, const ObjectVersions* versions = nullptr);
 
     tl::expected<void, ErrorCode> ReadOffsetValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
