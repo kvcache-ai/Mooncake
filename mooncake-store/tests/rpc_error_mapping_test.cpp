@@ -247,6 +247,11 @@ TEST_F(TcpRpcEnvTest, MasterClientSurfacesNotSupportedAndIncompatibleErrors) {
     ASSERT_FALSE(probe.has_value());
     EXPECT_EQ(probe.error(), ErrorCode::RPC_NOT_SUPPORTED);
 
+    auto completion = client.NotifyOffloadSuccess(
+        generate_uuid(), std::vector<OffloadTaskItem>{}, {});
+    ASSERT_FALSE(completion.has_value());
+    EXPECT_EQ(completion.error(), ErrorCode::OFFLOAD_NOT_DISPATCHED);
+
     auto batch_probe = client.BatchProbeKey({"k1", "k2"});
     ASSERT_EQ(batch_probe.size(), 2u);
     for (const auto& entry : batch_probe) {

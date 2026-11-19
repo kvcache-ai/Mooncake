@@ -6,6 +6,7 @@
 
 #include <csignal>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
 #include <ylt/util/tl/expected.hpp>
@@ -508,9 +509,15 @@ template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
     Args&&... args) {
+    constexpr bool offload_completion =
+        std::is_same_v<RpcNameTraits<ServiceMethod>,
+                       RpcNameTraits<&MasterRpcContract::NotifyOffloadSuccess>>;
+    constexpr auto not_dispatched = offload_completion
+                                        ? ErrorCode::OFFLOAD_NOT_DISPATCHED
+                                        : ErrorCode::RPC_FAIL;
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
-        return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        return tl::make_unexpected(not_dispatched);
     }
     // Increment RPC counter
     if (metrics_) {
@@ -528,7 +535,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 });
             if (!ret.has_value()) {
                 LOG(ERROR) << "Client not available";
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                co_return tl::make_unexpected(not_dispatched);
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
@@ -538,6 +545,11 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                            << RpcNameTraits<ServiceMethod>::value
                            << ", error=" << toString(err_code)
                            << ", detail=" << result.error().msg;
+                if constexpr (offload_completion) {
+                    if (err_code == ErrorCode::RPC_NOT_SUPPORTED) {
+                        co_return tl::make_unexpected(not_dispatched);
+                    }
+                }
                 co_return tl::make_unexpected(err_code);
             }
             if (metrics_) {

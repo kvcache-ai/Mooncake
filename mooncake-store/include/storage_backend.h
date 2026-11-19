@@ -1351,13 +1351,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     };
 
     /**
-     * @brief Rollback a committed bucket from the local index when
-     * NotifyOffloadSuccess fails after local commit. Removes keys from
+     * @brief Roll back a committed bucket when the master could not
+     * have published its keys. Removes keys from
      * object_bucket_map_, removes the bucket from buckets_ and lru_index_,
      * waits for inflight reads to drain, then cleans up on-disk files.
-     *
-     * Called from BatchOffload when complete_handler fails after the local
-     * index has already been committed.
      *
      * @param bucket_id The bucket ID to roll back.
      * @param keys The keys that were committed.
