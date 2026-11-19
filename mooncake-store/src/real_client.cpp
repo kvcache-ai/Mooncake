@@ -5237,6 +5237,17 @@ RealClient::resolve_writable_buffer_region(void *buffer) const {
 bool RealClient::can_use_direct_memory_read(const Replica::Descriptor &replica,
                                             void *buffer, size_t size) const {
     if (!replica.is_memory_replica()) return false;
+#ifdef USE_TPU
+    // TENT stages TPU memory through its own host buffers, in chunks, whatever
+    // the replica's protocol, so it takes a TPU destination as it is. The
+    // classic engine cannot address TPU memory and keeps the staging copy.
+    const auto *device = device::GetAcceleratorRegistry()
+                             .RuntimeAccelerators()
+                             .FindDeviceForPointer(buffer);
+    if (device && device->Vendor() == device::AcceleratorVendor::kTpu) {
+        return client_ && client_->IsUsingTent();
+    }
+#endif
     // The selected replica's descriptor controls Transfer Engine routing.
     // NVLink accepts ordinary CUDA allocations as local endpoints, while RDMA
     // requires the destination range to have a local memory registration.
