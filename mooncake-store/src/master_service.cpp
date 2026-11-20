@@ -4931,7 +4931,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     const auto write_mode = DetermineReplicaWriteMode(config);
     size_t allocated_memory_replicas = 0;
     size_t allocated_nof_replicas = 0;
-    bool has_enough_memory_segments = false;
+    bool should_request_memory_eviction = false;
 
     if (config.replica_num > 0) {
         std::vector<std::string> preferred_segments;
@@ -5004,11 +5004,13 @@ auto MasterService::AllocateReplicas(const std::string& key,
             (allocation_result &&
              allocation_result->size() != config.replica_num)) {
             const auto resolved = AllocationStrategy::ResolvePlacement(config);
-            has_enough_memory_segments =
-                allocator_snapshot
-                    .FilterForFabric(resolved ? resolved->fabric_domain
-                                              : std::string{})
-                    .hasEnoughServingNames(config.replica_num);
+            const auto eligible = allocator_snapshot.FilterForFabric(
+                resolved ? resolved->fabric_domain : std::string{});
+            // Eviction cannot help a value larger than every serving
+            // segment either.
+            should_request_memory_eviction =
+                eligible.hasEnoughServingNames(config.replica_num) &&
+                eligible.hasServingCapacityFor(value_length);
         }
 
         if (!allocation_result.has_value()) {
@@ -5019,7 +5021,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             }
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
-                if (has_enough_memory_segments) {
+                if (should_request_memory_eviction) {
                     need_mem_eviction_ = true;
                     if (eviction_ratio_ > 0.0) {
                         memory_eviction_->coordinator
@@ -5077,7 +5079,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             MasterMetricManager::instance().inc_put_start_alloc_failures();
             if (config.replica_num > 0 &&
                 allocated_memory_replicas != config.replica_num &&
-                has_enough_memory_segments) {
+                should_request_memory_eviction) {
                 need_mem_eviction_ = true;
                 if (eviction_ratio_ > 0.0) {
                     memory_eviction_->coordinator.NotifyMemoryAllocFailure();
