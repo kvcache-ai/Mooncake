@@ -54,7 +54,7 @@ class Namespace final : private route::RouteObserver {
     Namespace(const Namespace&) = delete;
     Namespace& operator=(const Namespace&) = delete;
 
-    route::ObjectRoute objects;
+    route::ObjectRoute objects;  // key -> Object
 
     const TenantId& id() const { return id_; }
 
@@ -88,7 +88,7 @@ class Namespace final : private route::RouteObserver {
 
     // The order eviction visits this namespace's objects in.
     [[nodiscard]] const EvictionIndex& eviction_index() const {
-        return *eviction_index_;
+        return *eviction_index_;  // 淘汰顺序
     }
 
     // --- Work in flight ------------------------------------------------------
@@ -101,6 +101,7 @@ class Namespace final : private route::RouteObserver {
     // work as of the last write guard on it. A write cursor neither starts nor
     // finishes such work.
 
+    // namespace 下仍未完成操作的 key
     // The listed keys, as a snapshot to resolve again: an object can finish,
     // be torn down or be replaced once the stripe lock is released.
     [[nodiscard]] std::vector<std::string> InFlightKeys() const {
@@ -178,7 +179,7 @@ class Namespace final : private route::RouteObserver {
     }
 
     const TenantId id_;
-    NamespacePolicy* const policy_;
+    NamespacePolicy* const policy_;  // tenant quota 等策略
     const std::unique_ptr<PolicyAttachment> attachment_;
 
     // The keys with work in flight, and the keys eviction may visit.

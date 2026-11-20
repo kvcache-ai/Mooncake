@@ -19,6 +19,7 @@ bool SegmentAllocatorRegistration::IsServing() const {
     return !record || record->IsServing();
 }
 
+// 相当于包了一层关于 segment 对应 client 生命/存活性的判断
 std::unique_ptr<AllocatedBuffer> SegmentAllocatorRegistration::Allocate(
     size_t size) const {
     if (!allocation_lifetime_.isAvailable()) {

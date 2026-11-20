@@ -68,7 +68,7 @@ class Transport {
         static constexpr uint64_t kNoTaskGroup = 0;
 
         OpCode opcode;
-        void *source;
+        void* source;
         SegmentID target_id;
         uint64_t target_offset;
         size_t length;
@@ -118,35 +118,35 @@ class Transport {
     // keeping the pointer ergonomics (`->`, bool, store/load) the transports
     // rely on.
     struct SliceTaskPtr {
-        std::atomic<TransferTask *> value{nullptr};
+        std::atomic<TransferTask*> value{nullptr};
 
         SliceTaskPtr() = default;
-        SliceTaskPtr(const SliceTaskPtr &) = delete;
-        SliceTaskPtr &operator=(const SliceTaskPtr &) = delete;
+        SliceTaskPtr(const SliceTaskPtr&) = delete;
+        SliceTaskPtr& operator=(const SliceTaskPtr&) = delete;
 
-        SliceTaskPtr(SliceTaskPtr &&other) noexcept
+        SliceTaskPtr(SliceTaskPtr&& other) noexcept
             : value(other.value.load(std::memory_order_relaxed)) {}
 
-        SliceTaskPtr &operator=(SliceTaskPtr &&other) noexcept {
+        SliceTaskPtr& operator=(SliceTaskPtr&& other) noexcept {
             value.store(other.value.load(std::memory_order_relaxed),
                         std::memory_order_relaxed);
             return *this;
         }
 
-        SliceTaskPtr &operator=(TransferTask *task) {
+        SliceTaskPtr& operator=(TransferTask* task) {
             value.store(task, std::memory_order_seq_cst);
             return *this;
         }
 
-        TransferTask *operator->() const {
+        TransferTask* operator->() const {
             return value.load(std::memory_order_seq_cst);
         }
 
-        operator TransferTask *() const {
+        operator TransferTask*() const {
             return value.load(std::memory_order_seq_cst);
         }
 
-        TransferTask *load(
+        TransferTask* load(
             std::memory_order order = std::memory_order_seq_cst) const {
             return value.load(order);
         }
@@ -163,8 +163,8 @@ class Transport {
     // minimize overhead on hot paths. The caller must ensure that
     // the underlying BatchDesc object remains alive and valid for
     // as long as the handle is in use.
-    static inline BatchDesc &toBatchDesc(BatchID id) {
-        return *reinterpret_cast<BatchDesc *>(id);
+    static inline BatchDesc& toBatchDesc(BatchID id) {
+        return *reinterpret_cast<BatchDesc*>(id);
     }
 
     // Slice must be allocated on heap, as it will delete self on markSuccess
@@ -179,7 +179,7 @@ class Transport {
             bool observe_success;
         };
 
-        void *source_addr;
+        void* source_addr;
         size_t length;
         TransferRequest::OpCode opcode;
         SegmentID target_id;
@@ -187,8 +187,8 @@ class Transport {
         // Non-owning pointer into the process-lifetime NIC-path intern pool.
         // When set, peerNicPath() returns *interned_peer_nic_path so the
         // mapping path does not allocate a per-slice std::string.
-        const std::string *interned_peer_nic_path = nullptr;
-        const std::string &peerNicPath() const {
+        const std::string* interned_peer_nic_path = nullptr;
+        const std::string& peerNicPath() const {
             return interned_peer_nic_path ? *interned_peer_nic_path
                                           : peer_nic_path;
         }
@@ -208,12 +208,12 @@ class Transport {
         // Optional resource cleanup invoked exactly once before the slice is
         // deleted or returned to the thread-local cache. The callback must not
         // delete the slice.
-        using CleanupCallback = void (*)(Slice *);
+        using CleanupCallback = void (*)(Slice*);
         CleanupCallback cleanup_callback = nullptr;
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         adaptive_congestion_control::Permit rdma_congestion_control_permit;
-        void *rdma_congestion_control_route = nullptr;
-        RdmaEndPoint *rdma_congestion_control_endpoint = nullptr;
+        void* rdma_congestion_control_route = nullptr;
+        RdmaEndPoint* rdma_congestion_control_endpoint = nullptr;
         uint64_t rdma_congestion_control_endpoint_generation = 0;
 #endif
 
@@ -224,30 +224,30 @@ class Transport {
                 mr_key_t dest_rkey;
                 int lkey_index;
                 int rkey_index;
-                std::atomic<int> *qp_depth;
+                std::atomic<int>* qp_depth;
                 uint32_t retry_cnt;
                 uint32_t max_retry_cnt;
-                RdmaEndPoint *endpoint;  // Endpoint used for this transfer
+                RdmaEndPoint* endpoint;  // Endpoint used for this transfer
                 RdmaCompletionToken auto_gid_token;
                 int qp_index;
             } rdma;
             struct {
                 uint64_t dest_addr;
-                volatile int *jetty_depth;
+                volatile int* jetty_depth;
                 uint32_t retry_cnt;
                 uint32_t max_retry_cnt;
-                void *r_seg;
-                void *l_seg;
-                void *endpoint;
+                void* r_seg;
+                void* l_seg;
+                void* endpoint;
             } ub;
             struct {
-                void *dest_addr;
-                void *cuda_stream;  // cudaStream_t, used by async NVLink
+                void* dest_addr;
+                void* cuda_stream;  // cudaStream_t, used by async NVLink
                                     // transport
                 int cuda_device;    // device that owns cuda_stream
             } local;
             struct {
-                void *event;  // cudaEvent_t
+                void* event;  // cudaEvent_t
                 int device_id;
             } nccl;
             struct {
@@ -257,17 +257,17 @@ class Transport {
                 uint64_t offset;
                 int cufile_desc;
                 uint64_t start;
-                const char *file_path;
+                const char* file_path;
             } nvmeof;
             struct {
-                void *dest_addr;
+                void* dest_addr;
             } cxl;
             struct {
                 uint64_t dest_addr;
             } hccl;
             struct {
                 uint64_t dest_addr;
-                void *handle;
+                void* handle;
                 int64_t start_time;
                 int32_t engine_id;
             } ascend_direct;
@@ -286,6 +286,7 @@ class Transport {
         static constexpr uint64_t kCompletionSealBit = 1ull << 63;
         static constexpr uint64_t kCompletionDoneMask = kCompletionSealBit - 1;
 
+        // 标记当前 slice 的完成状态，然后进一步透给上层整体的 batch task
         // Every slice must be marked exactly once; the pin protocol below
         // assumes a single terminal publish per slice.
         void markSuccess() {
@@ -296,7 +297,7 @@ class Transport {
             // so its store may stay outside the pin.
             CompletionCallbackPin pin(task);
             status = Slice::SUCCESS;
-            TransferTask *t = task.load(std::memory_order_acquire);
+            TransferTask* t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->transferred_bytes, length, __ATOMIC_RELAXED);
             __atomic_fetch_add(&t->success_slice_count, 1, __ATOMIC_ACQ_REL);
             // Second CQ RMW: handshake word. success_slice_count stays for
@@ -309,18 +310,18 @@ class Transport {
         void markFailed() {
             CompletionCallbackPin pin(task);
             status = Slice::FAILED;
-            TransferTask *t = task.load(std::memory_order_acquire);
+            TransferTask* t = task.load(std::memory_order_acquire);
             __atomic_fetch_add(&t->failed_slice_count, 1, __ATOMIC_ACQ_REL);
             const uint64_t state =
                 __atomic_add_fetch(&t->completion_state, 1, __ATOMIC_ACQ_REL);
             finishIfComplete(t, state, true);
         }
 
-        static void unsealTaskSubmission(TransferTask *task) {
+        static void unsealTaskSubmission(TransferTask* task) {
             __atomic_store_n(&task->completion_state, 0, __ATOMIC_RELEASE);
         }
 
-        static void sealTaskSubmission(TransferTask *task) {
+        static void sealTaskSubmission(TransferTask* task) {
             CompletionCallbackPin pin(task);
             const uint64_t state = __atomic_or_fetch(
                 &task->completion_state, kCompletionSealBit, __ATOMIC_ACQ_REL);
@@ -330,13 +331,15 @@ class Transport {
         volatile int64_t ts;
 
        private:
-        static inline void finishIfComplete(TransferTask *task, uint64_t state,
+        //  注意这里的去重是如何做的呢
+        static inline void finishIfComplete(TransferTask* task, uint64_t state,
                                             bool is_failed) {
             // Handshake / dummy slices are not attached to a BatchDesc.
             if (!task->batch_id) return;
+            // 最后还要作用到 batch desc 上来判断当前整体的 batch 任务是否成功
             // Callers hold a pin on this BatchDesc across the publish and
             // this callback; see CompletionCallbackPin.
-            auto &batch_desc = toBatchDesc(task->batch_id);
+            auto& batch_desc = toBatchDesc(task->batch_id);
             if (is_failed) {
                 batch_desc.has_failure.store(true, std::memory_order_relaxed);
             }
@@ -410,7 +413,7 @@ class Transport {
         // the publish and the callback; freeBatchID() defers deletion until
         // the pin count drains. Handshake/dummy slices have no BatchDesc.
         struct CompletionCallbackPin {
-            explicit CompletionCallbackPin(TransferTask *task) : task_(task) {
+            explicit CompletionCallbackPin(TransferTask* task) : task_(task) {
                 if (task_ && task_->batch_id) {
                     toBatchDesc(task_->batch_id)
                         .active_completion_callbacks.fetch_add(
@@ -426,12 +429,12 @@ class Transport {
                             1, std::memory_order_acq_rel);
                 }
             }
-            CompletionCallbackPin(const CompletionCallbackPin &) = delete;
-            CompletionCallbackPin &operator=(const CompletionCallbackPin &) =
+            CompletionCallbackPin(const CompletionCallbackPin&) = delete;
+            CompletionCallbackPin& operator=(const CompletionCallbackPin&) =
                 delete;
 
            private:
-            TransferTask *task_;
+            TransferTask* task_;
         };
     };
 
@@ -447,8 +450,8 @@ class Transport {
             }
         }
 
-        Slice *allocate() {
-            Slice *slice;
+        Slice* allocate() {
+            Slice* slice;
 
             if (head_ - tail_ == 0) {
                 slice = new Slice();
@@ -462,7 +465,7 @@ class Transport {
             return slice;
         }
 
-        void deallocate(Slice *slice) {
+        void deallocate(Slice* slice) {
             // Clear before invoking so a cached slice cannot carry a
             // transport-specific cleanup callback into its next use.
             auto cleanup = slice->cleanup_callback;
@@ -485,7 +488,7 @@ class Transport {
         }
 
         const static size_t kLazyDeleteSliceCapacity = 4096;
-        std::vector<Slice *> lazy_delete_slices_;
+        std::vector<Slice*> lazy_delete_slices_;
         uint64_t head_, tail_;
     };
 
@@ -511,7 +514,7 @@ class Transport {
         // MultiTransport::submitTransfer(). Used to delegate
         // transport-specific completion polling (e.g., CUDA stream
         // query for NVLink async transfers) in getTransferStatus().
-        Transport *transport_ = nullptr;
+        Transport* transport_ = nullptr;
 
 #ifdef WITH_METRICS
         // Stamped once at submit and never cleared; zero means not stamped.
@@ -533,15 +536,15 @@ class Transport {
 #ifdef USE_ASCEND_HETEROGENEOUS
         // need to modify the request's source address, changing it from an NPU
         // address to a CPU address.
-        TransferRequest *request = nullptr;
+        TransferRequest* request = nullptr;
 #else
-        const TransferRequest *request = nullptr;
+        const TransferRequest* request = nullptr;
 #endif
         size_t request_count = 1;
         // record the slice list for freeing objects
-        std::vector<Slice *> slice_list;
-        ~TransferTask() {
-            for (auto &slice : slice_list)
+        std::vector<Slice*> slice_list;
+        ~TransferTask() {  // 整个任务完成之时才去 release 归属的全部 slice
+            for (auto& slice : slice_list)
                 Transport::getSliceCache().deallocate(slice);
         }
     };
@@ -550,7 +553,7 @@ class Transport {
         BatchID id;
         size_t batch_size;
         std::vector<TransferTask> task_list;
-        void *context;  // for transport implementers.
+        void* context;  // for transport implementers.
         int64_t start_timestamp;
 
         // Track batch progress and notifies waiters
@@ -596,19 +599,19 @@ class Transport {
     /// @return The number of successfully submitted transfers on success. If
     /// that number is less than nr, errno is set.
     virtual Status submitTransfer(
-        BatchID batch_id, const std::vector<TransferRequest> &entries) = 0;
+        BatchID batch_id, const std::vector<TransferRequest>& entries) = 0;
 
     // Implementations must publish every slice synchronously before this
     // method returns. After any return status, no worker may append or publish
     // additional slices for these tasks.
     virtual Status submitTransferTask(
-        const std::vector<TransferTask *> &task_list) {
+        const std::vector<TransferTask*>& task_list) {
         return Status::NotImplemented(
             "Transport::submitTransferTask is not implemented");
     }
 
     virtual Status submitTransferTaskGroup(
-        const std::vector<TransferTask *> &task_list) {
+        const std::vector<TransferTask*>& task_list) {
         return submitTransferTask(task_list);
     }
 
@@ -627,22 +630,22 @@ class Transport {
     /// @return Return 1 on completed (either success or failure); 0 if still in
     /// progress.
     virtual Status getTransferStatus(BatchID batch_id, size_t task_id,
-                                     TransferStatus &status) = 0;
+                                     TransferStatus& status) = 0;
 
-    std::shared_ptr<TransferMetadata> &meta() { return metadata_; }
+    std::shared_ptr<TransferMetadata>& meta() { return metadata_; }
 
     struct BufferEntry {
-        void *addr;
+        void* addr;
         size_t length;
     };
 
-    virtual Status OpenChannel(const std::string &segment_name, SegmentID sid) {
+    virtual Status OpenChannel(const std::string& segment_name, SegmentID sid) {
         return Status::OK();
     }
     virtual Status CheckStatus(SegmentID sid) { return Status::OK(); }
 
    protected:
-    virtual int install(std::string &local_server_name,
+    virtual int install(std::string& local_server_name,
                         std::shared_ptr<TransferMetadata> meta,
                         std::shared_ptr<Topology> topo);
 
@@ -652,29 +655,29 @@ class Transport {
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
 
-    static ThreadLocalSliceCache &getSliceCache();
+    static ThreadLocalSliceCache& getSliceCache();
 
    private:
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
-    static void releaseCongestionPermit(Slice *slice);
+    static void releaseCongestionPermit(Slice* slice);
 #endif
 
-    virtual int registerLocalMemory(void *addr, size_t length,
-                                    const std::string &location,
+    virtual int registerLocalMemory(void* addr, size_t length,
+                                    const std::string& location,
                                     bool remote_accessible,
                                     bool update_metadata = true) = 0;
 
-    virtual int unregisterLocalMemory(void *addr,
+    virtual int unregisterLocalMemory(void* addr,
                                       bool update_metadata = true) = 0;
 
     virtual int registerLocalMemoryBatch(
-        const std::vector<BufferEntry> &buffer_list,
-        const std::string &location) = 0;
+        const std::vector<BufferEntry>& buffer_list,
+        const std::string& location) = 0;
 
     virtual int unregisterLocalMemoryBatch(
-        const std::vector<void *> &addr_list) = 0;
+        const std::vector<void*>& addr_list) = 0;
 
-    virtual const char *getName() const = 0;
+    virtual const char* getName() const = 0;
 };
 }  // namespace mooncake
 

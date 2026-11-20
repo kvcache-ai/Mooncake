@@ -53,7 +53,7 @@ namespace {
 // buffer.protocol checks below): descs published by this transport, plus
 // legacy descs with no protocol field. Without this, RDMA's removal can
 // erase a same-address desc belonging to HIP/nvlink, which now filter.
-bool isOwnRdmaDesc(const TransferMetadata::BufferDesc &desc) {
+bool isOwnRdmaDesc(const TransferMetadata::BufferDesc& desc) {
 #ifdef ENABLE_MULTI_PROTOCOL
     return desc.protocol.empty() || desc.protocol == "rdma";
 #else
@@ -67,7 +67,7 @@ static bool MCIbRelaxedOrderingEnabled = false;
 static int MCIbRelaxedOrderingMode = 2;
 
 static std::string resolveBufferLocation(
-    const TransferMetadata::BufferDesc &buffer, uint64_t offset) {
+    const TransferMetadata::BufferDesc& buffer, uint64_t offset) {
     std::string location = buffer.name;
     SegmentsLocationInfo seg_info;
     if (parseSegmentsLocation(buffer.name, seg_info)) {
@@ -81,10 +81,10 @@ static std::string resolveBufferLocation(
 // address is unique; only then do they answer what a first-match scan would.
 // Descriptors with overlapping MRs, or whose index is out of sync with
 // `buffers`, keep the plain scan, which is first-match by construction.
-static const BufferRangeIndex *uniqueCoverageIndex(
-    const TransferMetadata::SegmentDesc *desc) {
+static const BufferRangeIndex* uniqueCoverageIndex(
+    const TransferMetadata::SegmentDesc* desc) {
     if (!desc) return nullptr;
-    const BufferRangeIndex &index = desc->buffer_range_index;
+    const BufferRangeIndex& index = desc->buffer_range_index;
     if (index.size() != desc->buffers.size() || index.overlaps())
         return nullptr;
     return &index;
@@ -94,14 +94,14 @@ static const BufferRangeIndex *uniqueCoverageIndex(
 // the previous hit across slices of one request and across consecutive
 // requests in the same MR; -1 means no hit yet.
 static uint64_t bytesUntilBufferEnd(
-    const TransferMetadata::SegmentDesc *segment_desc, uint64_t address,
-    bool require_remote_key, int *last_buffer_idx = nullptr) {
+    const TransferMetadata::SegmentDesc* segment_desc, uint64_t address,
+    bool require_remote_key, int* last_buffer_idx = nullptr) {
     if (!segment_desc || segment_desc->buffers.empty()) return 0;
-    const auto &buffers = segment_desc->buffers;
+    const auto& buffers = segment_desc->buffers;
 
     auto is_valid_buffer = [&](int i) {
         if (i < 0 || static_cast<size_t>(i) >= buffers.size()) return false;
-        const auto &buffer = buffers[static_cast<size_t>(i)];
+        const auto& buffer = buffers[static_cast<size_t>(i)];
 #ifdef ENABLE_MULTI_PROTOCOL
         if (!buffer.protocol.empty() && buffer.protocol != "rdma") return false;
 #endif
@@ -111,11 +111,11 @@ static uint64_t bytesUntilBufferEnd(
     };
 
     auto remaining_in = [&](int i) {
-        const auto &buffer = buffers[static_cast<size_t>(i)];
+        const auto& buffer = buffers[static_cast<size_t>(i)];
         return buffer.length - (address - buffer.addr);
     };
 
-    if (const BufferRangeIndex *index = uniqueCoverageIndex(segment_desc)) {
+    if (const BufferRangeIndex* index = uniqueCoverageIndex(segment_desc)) {
         if (last_buffer_idx && is_valid_buffer(*last_buffer_idx))
             return remaining_in(*last_buffer_idx);
         const int found = index->findCovering(address, 0);
@@ -138,15 +138,15 @@ static uint64_t bytesUntilBufferEnd(
 
 // Calculate slice length capped at MR boundary to avoid multi-MR WRs.
 struct SliceLengthCalculator {
-    const Transport::TransferRequest &request;
+    const Transport::TransferRequest& request;
     size_t block_size;
     size_t fragment_size;
-    const TransferMetadata::SegmentDesc *local_desc;
-    const TransferMetadata::SegmentDesc *target_desc;
+    const TransferMetadata::SegmentDesc* local_desc;
+    const TransferMetadata::SegmentDesc* target_desc;
     // Last-hit MR per side. The caller owns the storage so a hit survives
     // across the consecutive requests that share an MR.
-    int *src_buffer_idx;
-    int *tgt_buffer_idx;
+    int* src_buffer_idx;
+    int* tgt_buffer_idx;
 
     inline size_t calculate(uint64_t offset) {
         const size_t remaining = request.length - offset;
@@ -182,11 +182,11 @@ static int getIbRelaxedOrderingMode() {
 // This function checks for ibv_reg_mr_iova2 symbol which is available
 // in IBVERBS_1.8 and above. The feature is only supported in IBVERBS_1.8+.
 bool has_ibv_reg_mr_iova2(void) {
-    void *sym = dlsym(RTLD_DEFAULT, "ibv_reg_mr_iova2");
+    void* sym = dlsym(RTLD_DEFAULT, "ibv_reg_mr_iova2");
     return sym != NULL;
 }
 
-static void deregKfdPinAnchor(ibv_mr *mr) {
+static void deregKfdPinAnchor(ibv_mr* mr) {
     int ret = ibv_dereg_mr(mr);
     if (ret)
         LOG(WARNING) << "Failed to release KFD pin anchor: " << strerror(ret);
@@ -197,7 +197,7 @@ static void deregKfdPinAnchor(ibv_mr *mr) {
 // the amdgpu driver and on whether any NIC takes a peer-memory MR.
 enum KfdPinAnchorState { kKfdPinUnprobed, kKfdPinAnchor, kKfdPinNoAnchor };
 
-static std::atomic<KfdPinAnchorState> &kfdPinAnchorState() {
+static std::atomic<KfdPinAnchorState>& kfdPinAnchorState() {
     static std::atomic<KfdPinAnchorState> state{
         globalConfig().hip_kfd_pin_fix == HipKfdPinFix::OFF ? kKfdPinNoAnchor
         : globalConfig().hip_kfd_pin_fix == HipKfdPinFix::FORCE
@@ -214,9 +214,9 @@ static constexpr size_t kKfdPinProbeBytes = 64ull << 20;
 // be pinned or exceed the free VRAM that hipMemGetInfo clamps at 0. Anything
 // else, e.g. a concurrent allocation, leaves the decision to the next
 // registration.
-static KfdPinAnchorState probeKfdPin(ibv_pd *pd, int device) {
+static KfdPinAnchorState probeKfdPin(ibv_pd* pd, int device) {
     HipDeviceGuard guard(device);
-    void *buf = nullptr;
+    void* buf = nullptr;
     if (!guard.set_ok() || hipMalloc(&buf, kKfdPinProbeBytes) != hipSuccess) {
         (void)hipGetLastError();
         LOG(WARNING) << "KFD pin probe: cannot allocate its "
@@ -236,7 +236,7 @@ static KfdPinAnchorState probeKfdPin(ibv_pd *pd, int device) {
             if (hipMemGetInfo(&before, &total) != hipSuccess ||
                 before < kKfdPinProbeBytes)
                 break;
-            ibv_mr *mr = ibv_reg_dmabuf_mr(pd, exp.offset, getpagesize(),
+            ibv_mr* mr = ibv_reg_dmabuf_mr(pd, exp.offset, getpagesize(),
                                            reinterpret_cast<uintptr_t>(buf),
                                            exp.fd, IBV_ACCESS_LOCAL_WRITE);
             if (!mr) break;
@@ -294,18 +294,18 @@ RdmaTransport::~RdmaTransport() {
     notify_running_.store(false, std::memory_order_release);
     if (notify_worker_.joinable()) notify_worker_.join();
 #ifdef CONFIG_USE_BATCH_DESC_SET
-    for (auto &entry : batch_desc_set_) delete entry.second;
+    for (auto& entry : batch_desc_set_) delete entry.second;
     batch_desc_set_.clear();
 #endif
     metadata_->removeSegmentDesc(local_server_name_);
     batch_desc_set_.clear();
-    for (auto &[_, anchor] : kfd_pin_anchors_) deregKfdPinAnchor(anchor.mr);
+    for (auto& [_, anchor] : kfd_pin_anchors_) deregKfdPinAnchor(anchor.mr);
     kfd_pin_anchors_.clear();
     kfd_pin_anchor_of_buffer_.clear();
     context_list_.clear();
 }
 
-int RdmaTransport::install(std::string &local_server_name,
+int RdmaTransport::install(std::string& local_server_name,
                            std::shared_ptr<TransferMetadata> meta,
                            std::shared_ptr<Topology> topo) {
     if (topo == nullptr) {
@@ -320,7 +320,7 @@ int RdmaTransport::install(std::string &local_server_name,
     // In dual-NIC environments (e.g. separate TCP and RDMA interfaces),
     // MC_RDMA_BIND_ADDRESS allows NIC paths to use an RDMA-reachable IP
     // while local_server_name_ keeps the TCP-reachable address for P2P.
-    const char *rdma_bind_addr = std::getenv("MC_RDMA_BIND_ADDRESS");
+    const char* rdma_bind_addr = std::getenv("MC_RDMA_BIND_ADDRESS");
     if (rdma_bind_addr && rdma_bind_addr[0] != '\0') {
         auto [host_name, port] = parseHostNameWithPort(local_server_name);
         rdma_server_name_ =
@@ -332,12 +332,14 @@ int RdmaTransport::install(std::string &local_server_name,
         rdma_server_name_ = local_server_name_;
     }
 
+    // 初始化 rdma 资源
     auto ret = initializeRdmaResources();
     if (ret) {
         LOG(ERROR) << "RdmaTransport: cannot initialize RDMA resources";
         return ret;
     }
 
+    // 分配一个本地的 segment id
     ret = allocateLocalSegmentID();
     if (ret) {
         LOG(ERROR) << "Transfer engine cannot be initialized: cannot "
@@ -358,7 +360,7 @@ int RdmaTransport::install(std::string &local_server_name,
     }
 
     if (std::any_of(context_list_.begin(), context_list_.end(),
-                    [](const auto &context) {
+                    [](const auto& context) {
                         return context->nativeNotifyEnabled();
                     })) {
         notify_running_.store(true, std::memory_order_release);
@@ -370,14 +372,14 @@ int RdmaTransport::install(std::string &local_server_name,
 void RdmaTransport::notifyWorkerThread() {
     while (notify_running_.load(std::memory_order_acquire)) {
         int completed = 0;
-        for (const auto &context : context_list_)
+        for (const auto& context : context_list_)
             completed += std::max(0, context->pollNotificationCq());
         if (!completed)
             std::this_thread::sleep_for(std::chrono::microseconds(10));
     }
 }
 
-int RdmaTransport::preTouchMemory(void *addr, size_t length) {
+int RdmaTransport::preTouchMemory(void* addr, size_t length) {
     if (context_list_.size() == 0) {
         // At least one context is required for pre-touch.
         return 0;
@@ -410,7 +412,7 @@ int RdmaTransport::preTouchMemory(void *addr, size_t length) {
         if (thread_i + 1 == num_threads) {
             block_size += length % page_size;
         }
-        void *block_addr = static_cast<char *>(addr) + offset;
+        void* block_addr = static_cast<char*>(addr) + offset;
         threads.emplace_back([this, thread_i, block_addr, block_size,
                               &thread_results]() {
             int ret = context_list_[0]->preTouchMemory(block_addr, block_size);
@@ -419,7 +421,7 @@ int RdmaTransport::preTouchMemory(void *addr, size_t length) {
         offset += block_size;
     }
 
-    for (auto &thread : threads) {
+    for (auto& thread : threads) {
         thread.join();
     }
 
@@ -432,16 +434,16 @@ int RdmaTransport::preTouchMemory(void *addr, size_t length) {
     return 0;
 }
 
-int RdmaTransport::registerLocalMemory(void *addr, size_t length,
-                                       const std::string &name,
+int RdmaTransport::registerLocalMemory(void* addr, size_t length,
+                                       const std::string& name,
                                        bool remote_accessible,
                                        bool update_metadata) {
     return registerLocalMemoryInternal(addr, length, name, remote_accessible,
                                        update_metadata, false);
 }
 
-int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
-                                               const std::string &name,
+int RdmaTransport::registerLocalMemoryInternal(void* addr, size_t length,
+                                               const std::string& name,
                                                bool remote_accessible,
                                                bool update_metadata,
                                                bool force_sequential) {
@@ -470,14 +472,14 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         }
     }
     struct DmabufCloser {
-        DmabufExport &exp;
+        DmabufExport& exp;
         ~DmabufCloser() { RdmaContext::closeDmabufExport(exp); }
     } dmabuf_closer{dmabuf_exp};
 
     // Taken before the first dma-buf pin and dropped after any rollback below.
     struct KfdPinAnchorGuard {
-        RdmaTransport *transport;
-        void *addr;
+        RdmaTransport* transport;
+        void* addr;
         bool held;
         ~KfdPinAnchorGuard() {
             if (held) transport->releaseKfdPinAnchor(addr);
@@ -550,11 +552,11 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         alignment = getpagesize();
     }
 #endif
-    std::vector<std::pair<void *, size_t>> chunks;
+    std::vector<std::pair<void*, size_t>> chunks;
     if (chunk_limit > 0) {
         size_t offset = 0;
         do {
-            auto *chunk_addr = static_cast<char *>(addr) + offset;
+            auto* chunk_addr = static_cast<char*>(addr) + offset;
             const size_t prefix = (uintptr_t)chunk_addr % alignment;
             if (prefix >= chunk_limit) {
                 LOG(ERROR)
@@ -580,8 +582,8 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
     // succeeded, one failed) BEFORE its metadata was committed — that chunk is
     // not a "committed" chunk, so rollbackChunks() below must not touch its
     // (never-added) metadata, but its partial MRs still need releasing.
-    auto unregisterChunkMRs = [&](void *chunk_addr) {
-        for (auto &context : context_list_) {
+    auto unregisterChunkMRs = [&](void* chunk_addr) {
+        for (auto& context : context_list_) {
             int ret = context->unregisterMemoryRegion(chunk_addr);
             if (ret)
                 LOG(WARNING) << "Rollback: failed to unregister chunk MR at "
@@ -625,7 +627,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         length >= (size_t)4 * 1024 * 1024 * 1024;
 
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
-        void *chunk_addr = chunks[ci].first;
+        void* chunk_addr = chunks[ci].first;
         size_t chunk_len = chunks[ci].second;
         const uint64_t chunk_offset = reinterpret_cast<uintptr_t>(chunk_addr) -
                                       reinterpret_cast<uintptr_t>(addr);
@@ -674,7 +676,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
                 });
             }
 
-            for (auto &thread : reg_threads) thread.join();
+            for (auto& thread : reg_threads) thread.join();
 
             for (size_t i = 0; i < ret_codes.size(); ++i) {
                 if (ret_codes[i] != 0) {
@@ -729,7 +731,7 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
 
         // Collect per-context keys for THIS chunk (address-range lookup).
         BufferDesc buffer_desc;
-        for (auto &context : context_list_) {
+        for (auto& context : context_list_) {
             buffer_desc.lkey.push_back(context->lkey(chunk_addr));
             if (remote_accessible)
                 buffer_desc.rkey.push_back(context->rkey(chunk_addr));
@@ -770,18 +772,18 @@ int RdmaTransport::registerLocalMemoryInternal(void *addr, size_t length,
         std::lock_guard<std::mutex> lock(chunk_map_mutex_);
         std::vector<uint64_t> chunk_addrs;
         chunk_addrs.reserve(chunks.size());
-        for (auto &c : chunks) chunk_addrs.push_back((uint64_t)c.first);
+        for (auto& c : chunks) chunk_addrs.push_back((uint64_t)c.first);
         chunk_map_[(uint64_t)addr] = std::move(chunk_addrs);
     }
     kfd_pin_anchor.held = false;
     return 0;
 }
 
-int RdmaTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
+int RdmaTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     return unregisterLocalMemoryInternal(addr, update_metadata, false);
 }
 
-int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
+int RdmaTransport::unregisterLocalMemoryInternal(void* addr,
                                                  bool update_metadata,
                                                  bool force_sequential) {
     // Mooncake#2017: if this base buffer was split into chunks at registration,
@@ -808,7 +810,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
         // chunk); publish once after all removals, below.
         for (uint64_t ca : chunk_addrs) {
             int rc = metadata_->removeLocalMemoryBuffer(
-                reinterpret_cast<void *>(ca), isOwnRdmaDesc,
+                reinterpret_cast<void*>(ca), isOwnRdmaDesc,
                 /*update_metadata=*/false);
             // ERR_ADDRESS_NOT_REGISTERED means an earlier attempt already
             // removed this chunk's metadata and then failed partway through
@@ -836,22 +838,22 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
                 threads.emplace_back([this, &ret_codes, i, &chunk_addrs]() {
                     for (uint64_t ca : chunk_addrs) {
                         int ret = context_list_[i]->unregisterMemoryRegion(
-                            reinterpret_cast<void *>(ca));
+                            reinterpret_cast<void*>(ca));
                         if (ret && !ret_codes[i]) ret_codes[i] = ret;
                     }
                 });
             }
-            for (auto &t : threads) t.join();
+            for (auto& t : threads) t.join();
             for (int rc : ret_codes)
                 if (rc && !mr_err) mr_err = rc;
         } else {
             for (uint64_t ca : chunk_addrs)
-                for (auto &context : context_list_) {
+                for (auto& context : context_list_) {
                     int ret = context->unregisterMemoryRegion(
-                        reinterpret_cast<void *>(ca));
+                        reinterpret_cast<void*>(ca));
                     if (ret) {
                         LOG(ERROR) << "Failed to unregister chunk MR at "
-                                   << reinterpret_cast<void *>(ca);
+                                   << reinterpret_cast<void*>(ca);
                         if (!mr_err) mr_err = ret;
                     }
                 }
@@ -914,7 +916,7 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
             });
         }
 
-        for (auto &thread : unreg_threads) {
+        for (auto& thread : unreg_threads) {
             thread.join();
         }
 
@@ -959,13 +961,13 @@ int RdmaTransport::unregisterLocalMemoryInternal(void *addr,
     return 0;
 }
 
-bool RdmaTransport::acquireKfdPinAnchor(void *addr, const DmabufExport &exp) {
+bool RdmaTransport::acquireKfdPinAnchor(void* addr, const DmabufExport& exp) {
 #ifdef USE_HIP_DMABUF
-    auto &state = kfdPinAnchorState();
+    auto& state = kfdPinAnchorState();
     if (!exp.alloc_base || state.load() == kKfdPinNoAnchor) return false;
     if (state.load() == kKfdPinUnprobed) {
-        ibv_pd *pd = nullptr;
-        for (auto &context : context_list_)
+        ibv_pd* pd = nullptr;
+        for (auto& context : context_list_)
             if ((pd = context->pd())) break;
         if (!pd) return false;
         // HIP registrations wait here instead of pinning during the probe.
@@ -982,10 +984,10 @@ bool RdmaTransport::acquireKfdPinAnchor(void *addr, const DmabufExport &exp) {
              .emplace(reinterpret_cast<uintptr_t>(addr), base)
              .second)
         return false;
-    auto &anchor = kfd_pin_anchors_[base];
+    auto& anchor = kfd_pin_anchors_[base];
     if (!anchor.mr) {
         // The peer-memory client pins the whole allocation for any range.
-        for (auto &context : context_list_) {
+        for (auto& context : context_list_) {
             if (!context->pd()) continue;
             anchor.mr = ibv_reg_mr(context->pd(), exp.alloc_base, getpagesize(),
                                    IBV_ACCESS_LOCAL_WRITE);
@@ -1010,7 +1012,7 @@ bool RdmaTransport::acquireKfdPinAnchor(void *addr, const DmabufExport &exp) {
 #endif
 }
 
-void RdmaTransport::releaseKfdPinAnchor(void *addr) {
+void RdmaTransport::releaseKfdPinAnchor(void* addr) {
     std::lock_guard<std::mutex> lock(kfd_pin_anchor_mutex_);
     auto owner =
         kfd_pin_anchor_of_buffer_.find(reinterpret_cast<uintptr_t>(addr));
@@ -1022,6 +1024,7 @@ void RdmaTransport::releaseKfdPinAnchor(void *addr) {
     kfd_pin_anchors_.erase(anchor);
 }
 
+// 使用 LOCAL_SEGMENT_ID 分配一个 segment
 int RdmaTransport::allocateLocalSegmentID() {
     auto desc = std::make_shared<SegmentDesc>();
     auto old_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
@@ -1038,7 +1041,7 @@ int RdmaTransport::allocateLocalSegmentID() {
 #else
     desc->protocol = "rdma";
 #endif
-    for (auto &entry : context_list_) {
+    for (auto& entry : context_list_) {  // 追加整体的 device 信息
         TransferMetadata::DeviceDesc device_desc;
         device_desc.name = entry->deviceName();
         device_desc.lid = entry->lid();
@@ -1051,9 +1054,9 @@ int RdmaTransport::allocateLocalSegmentID() {
     return 0;
 }
 
-int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
+int RdmaTransport::refreshLocalDeviceDesc(const std::string& device_name,
                                           uint32_t lid,
-                                          const std::string &gid) {
+                                          const std::string& gid) {
     std::lock_guard<std::mutex> guard(local_desc_lock_);
     auto original_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     if (!original_desc) {
@@ -1061,7 +1064,7 @@ int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
     }
 
     auto updated_desc = std::make_shared<SegmentDesc>(*original_desc);
-    for (auto &device : updated_desc->devices) {
+    for (auto& device : updated_desc->devices) {
         if (device.name != device_name) continue;
         device.lid = lid;
         device.gid = gid;
@@ -1080,11 +1083,11 @@ int RdmaTransport::refreshLocalDeviceDesc(const std::string &device_name,
 }
 
 int RdmaTransport::registerLocalMemoryBatch(
-    const std::vector<RdmaTransport::BufferEntry> &buffer_list,
-    const std::string &location) {
+    const std::vector<RdmaTransport::BufferEntry>& buffer_list,
+    const std::string& location) {
 #if defined(USE_CUDA) || defined(USE_SUPA)
     if (!globalConfig().with_nvidia_peermem) {
-        for (auto &buffer : buffer_list) {
+        for (auto& buffer : buffer_list) {
             int ret = registerLocalMemory(buffer.addr, buffer.length, location,
                                           true, false);
             if (ret) {
@@ -1128,13 +1131,13 @@ int RdmaTransport::registerLocalMemoryBatch(
 }
 
 int RdmaTransport::unregisterLocalMemoryBatch(
-    const std::vector<void *> &addr_list) {
+    const std::vector<void*>& addr_list) {
     std::atomic<bool> any_cleaned{false};
     std::atomic<bool> any_not_registered{false};
     // Members whose cleanup completed in this call; their pending records
     // must be restored if the deferred publish below fails.
     std::mutex cleaned_mutex;
-    std::vector<void *> cleaned_addrs;
+    std::vector<void*> cleaned_addrs;
     int first_error = runBoundedRegMrBatch(addr_list.size(), [&](size_t i) {
         int ret = unregisterLocalMemoryInternal(addr_list[i], false, true);
         // NOT_REGISTERED means nothing remains for this member: its metadata
@@ -1170,7 +1173,7 @@ int RdmaTransport::unregisterLocalMemoryBatch(
         // MR cleanup as a no-op (the MRs are already gone) and re-attempts
         // this publish.
         std::lock_guard<std::mutex> lock(pending_dereg_mutex_);
-        for (void *addr : cleaned_addrs) {
+        for (void* addr : cleaned_addrs) {
             pending_dereg_.insert((uint64_t)addr);
         }
     }
@@ -1187,8 +1190,8 @@ int RdmaTransport::unregisterLocalMemoryBatch(
 }
 
 Status RdmaTransport::submitTransfer(
-    BatchID batch_id, const std::vector<TransferRequest> &entries) {
-    auto &batch_desc = *((BatchDesc *)(batch_id));
+    BatchID batch_id, const std::vector<TransferRequest>& entries) {
+    auto& batch_desc = *((BatchDesc*)(batch_id));
     if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         LOG(ERROR) << "RdmaTransport: Exceed the limitation of current batch's "
                       "capacity";
@@ -1199,13 +1202,13 @@ Status RdmaTransport::submitTransfer(
 
     size_t task_id = batch_desc.task_list.size();
     batch_desc.task_list.resize(task_id + entries.size());
-    std::vector<TransferTask *> task_list;
-    for (auto &request : entries) {
-        auto &task = batch_desc.task_list[task_id];
+    std::vector<TransferTask*> task_list;
+    for (auto& request : entries) {
+        auto& task = batch_desc.task_list[task_id];
         ++task_id;
         task.batch_id = batch_id;
 #ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<TransferRequest *>(&request);
+        task.request = const_cast<TransferRequest*>(&request);
 #else
         task.request = &request;
 #endif
@@ -1215,22 +1218,23 @@ Status RdmaTransport::submitTransfer(
 }
 
 Status RdmaTransport::submitTransferTaskWithSeal(
-    const std::vector<TransferTask *> &task_list) {
-    for (auto *task : task_list) Slice::unsealTaskSubmission(task);
+    const std::vector<TransferTask*>& task_list) {
+    for (auto* task : task_list) Slice::unsealTaskSubmission(task);
     auto status = submitTransferTask(task_list);
-    for (auto *task : task_list) Slice::sealTaskSubmission(task);
+    for (auto* task : task_list) Slice::sealTaskSubmission(task);
     return status;
 }
 
+// 各个协议提交上来的 transport 任务
 Status RdmaTransport::submitTransferTask(
-    const std::vector<TransferTask *> &task_list) {
-    std::unordered_map<std::shared_ptr<RdmaContext>, std::vector<Slice *>>
+    const std::vector<TransferTask*>& task_list) {
+    std::unordered_map<std::shared_ptr<RdmaContext>, std::vector<Slice*>>
         slices_to_post;
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
         target_segment_descs;
     auto local_segment_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     assert(local_segment_desc.get());
-    const auto &local_hca_list = local_segment_desc->topology.getHcaList();
+    const auto& local_hca_list = local_segment_desc->topology.getHcaList();
     auto nic_hint_name = [&local_hca_list](int nic_hint) -> std::string_view {
         if (nic_hint < 0 ||
             static_cast<size_t>(nic_hint) >= local_hca_list.size()) {
@@ -1244,8 +1248,10 @@ Status RdmaTransport::submitTransferTask(
     const size_t kSubmitWatermark =
         globalConfig().max_wr * globalConfig().num_qp_per_ep;
     size_t pending_slice_count = 0;
+
+    // 提交任务
     auto flush_pending_slices = [&]() {
-        for (auto &entry : slices_to_post) {
+        for (auto& entry : slices_to_post) {
             if (entry.second.empty()) continue;
             entry.first->submitPostSend(entry.second);
             entry.second.clear();
@@ -1253,8 +1259,8 @@ Status RdmaTransport::submitTransferTask(
         pending_slice_count = 0;
     };
     auto fail_unposted_slices = [&]() {
-        for (auto &entry : slices_to_post)
-            for (auto *slice : entry.second) slice->markFailed();
+        for (auto& entry : slices_to_post)
+            for (auto* slice : entry.second) slice->markFailed();
         slices_to_post.clear();
     };
 
@@ -1264,8 +1270,8 @@ Status RdmaTransport::submitTransferTask(
     // slice.
     auto fail_unstarted_tasks = [&](size_t first_task_index) {
         for (size_t i = first_task_index; i < task_list.size(); ++i) {
-            auto &task = *task_list[i];
-            Slice *slice = getSliceCache().allocate();
+            auto& task = *task_list[i];
+            Slice* slice = getSliceCache().allocate();
             assert(slice);
             slice->source_addr = nullptr;
             slice->length = 0;
@@ -1276,7 +1282,7 @@ Status RdmaTransport::submitTransferTask(
             slice->markFailed();
         }
     };
-    auto fail_task_and_cleanup = [&](TransferTask &task, Slice *slice,
+    auto fail_task_and_cleanup = [&](TransferTask& task, Slice* slice,
                                      size_t task_index) {
         task.total_bytes += slice->length;
         __sync_fetch_and_add(&task.slice_count, 1);
@@ -1293,11 +1299,13 @@ Status RdmaTransport::submitTransferTask(
     SegmentID last_remote_target_id = static_cast<SegmentID>(-1);
     while (task_index < task_list.size()) {
         assert(task_list[task_index]);
-        auto &task = *task_list[task_index];
+        auto& task = *task_list[task_index];
         const size_t current_task_index = task_index;
         assert(task.request);
-        auto &request = task.request[request_index++];
+        auto& request = task.request[request_index++];
         if (request_index == task.request_count) {
+            // 区分 task_index 和 request_index
+            // task_index 可能是聚合之后的,request_index 则是请求内部的
             ++task_index;
             request_index = 0;
         }
@@ -1309,7 +1317,7 @@ Status RdmaTransport::submitTransferTask(
                              metadata_->getSegmentDescByID(request.target_id))
                     .first;
         }
-        const auto &target_segment_desc = target_desc_it->second;
+        const auto& target_segment_desc = target_desc_it->second;
         if (request.target_id != last_remote_target_id) {
             last_remote_buffer_id = -1;
             last_remote_target_id = request.target_id;
@@ -1344,19 +1352,22 @@ Status RdmaTransport::submitTransferTask(
             last_local_device_buffer_id = request_buffer_id;
         }
 
+        // request 切分
+        // 应该是 for 传输优化的
         SliceLengthCalculator slice_calc{request,
                                          kBlockSize,
                                          kFragmentSize,
                                          local_segment_desc.get(),
                                          target_segment_desc.get(),
                                          &last_local_buffer_id,
-                                         &last_remote_buffer_id};
+       `                                 &last_remote_buffer_id};
         for (uint64_t offset = 0; offset < request.length;) {
             size_t slice_length = slice_calc.calculate(offset);
 
-            Slice *slice = getSliceCache().allocate();
+            // slice 分配
+            Slice* slice = getSliceCache().allocate();
             assert(slice);
-            slice->source_addr = (char *)request.source + offset;
+            slice->source_addr = (char*)request.source + offset;
             slice->length = slice_length;
             slice->source_location.clear();
             slice->opcode = request.opcode;
@@ -1367,13 +1378,14 @@ Status RdmaTransport::submitTransferTask(
             slice->target_id = request.target_id;
             slice->status = Slice::PENDING;
             slice->ts = 0;
+            // slice 管理
             task.slice_list.push_back(slice);
 
             int buffer_id = -1, device_id = -1,
                 retry_cnt = request.advise_retry_cnt;
             bool found_device = false;
             if (request_buffer_id >= 0 && request_device_id >= 0) {
-                auto &request_context = context_list_[request_device_id];
+                auto& request_context = context_list_[request_device_id];
                 if (request_context && request_context->active()) {
                     found_device = true;
                     buffer_id = request_buffer_id;
@@ -1400,7 +1412,7 @@ Status RdmaTransport::submitTransferTask(
                     continue;
                 assert(device_id >= 0 &&
                        static_cast<size_t>(device_id) < context_list_.size());
-                auto &context = context_list_[device_id];
+                auto& context = context_list_[device_id];
                 assert(context.get());
                 if (!context->active()) continue;
                 assert(buffer_id >= 0 &&
@@ -1414,7 +1426,7 @@ Status RdmaTransport::submitTransferTask(
                 last_local_device_buffer_id = buffer_id;
                 break;
             }
-            if (!found_device) {
+            if (!found_device) {  // 未找到 alive device
                 auto source_addr = slice->source_addr;
                 fail_task_and_cleanup(task, slice, current_task_index);
                 LOG(ERROR)
@@ -1424,7 +1436,7 @@ Status RdmaTransport::submitTransferTask(
                     "Memory region not registered by any active device(s): " +
                     std::to_string(reinterpret_cast<uintptr_t>(source_addr)));
             } else {
-                auto &context = context_list_[device_id];
+                auto& context = context_list_[device_id];
                 if (!context->active()) {
                     fail_task_and_cleanup(task, slice, current_task_index);
                     LOG(ERROR) << "Device " << device_id << " is not active";
@@ -1444,6 +1456,7 @@ Status RdmaTransport::submitTransferTask(
                 __sync_fetch_and_add(&task.slice_count, 1);
             }
 
+            // 达到组提交阈值则优先发送,使得可以变 prepare + post overlap
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
             if (++pending_slice_count >= kSubmitWatermark)
@@ -1457,13 +1470,14 @@ Status RdmaTransport::submitTransferTask(
     return Status::OK();
 }
 
+// getTransferStatus 收集一个 batch 请求中所有 request 的状态
 Status RdmaTransport::getTransferStatus(BatchID batch_id,
-                                        std::vector<TransferStatus> &status) {
-    auto &batch_desc = *((BatchDesc *)(batch_id));
+                                        std::vector<TransferStatus>& status) {
+    auto& batch_desc = *((BatchDesc*)(batch_id));
     const size_t task_count = batch_desc.task_list.size();
     status.resize(task_count);
     for (size_t task_id = 0; task_id < task_count; task_id++) {
-        auto &task = batch_desc.task_list[task_id];
+        auto& task = batch_desc.task_list[task_id];
         uint64_t success_slice_count =
             __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
         uint64_t failed_slice_count =
@@ -1485,16 +1499,17 @@ Status RdmaTransport::getTransferStatus(BatchID batch_id,
     return Status::OK();
 }
 
+// 获取一个 batch 下单个 task 的状态
 Status RdmaTransport::getTransferStatus(BatchID batch_id, size_t task_id,
-                                        TransferStatus &status) {
-    auto &batch_desc = *((BatchDesc *)(batch_id));
+                                        TransferStatus& status) {
+    auto& batch_desc = *((BatchDesc*)(batch_id));
     const size_t task_count = batch_desc.task_list.size();
     if (task_id >= task_count) {
         return Status::InvalidArgument(
             "RdmaTransport::getTransportStatus invalid argument, batch id: " +
             std::to_string(batch_id));
     }
-    auto &task = batch_desc.task_list[task_id];
+    auto& task = batch_desc.task_list[task_id];
     uint64_t success_slice_count =
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     uint64_t failed_slice_count =
@@ -1514,14 +1529,15 @@ Status RdmaTransport::getTransferStatus(BatchID batch_id, size_t task_id,
     return Status::OK();
 }
 
+// 通过 segment_name 解码出 segment_id
 RdmaTransport::SegmentID RdmaTransport::getSegmentID(
-    const std::string &segment_name) {
+    const std::string& segment_name) {
     return metadata_->getSegmentID(segment_name);
 }
 
 int RdmaTransport::sendNativeNotify(
-    const std::string &peer_server_name,
-    const TransferMetadata::NotifyDesc &notify) {
+    const std::string& peer_server_name,
+    const TransferMetadata::NotifyDesc& notify) {
     if (!RdmaEndPoint::notificationFits(notify)) return ERR_NOT_IMPLEMENTED;
     if (context_list_.empty() || !context_list_.front()->nativeNotifyEnabled())
         return ERR_NOT_IMPLEMENTED;
@@ -1529,8 +1545,8 @@ int RdmaTransport::sendNativeNotify(
     if (!peer) return ERR_METADATA;
     if (peer->devices.empty()) return ERR_NOT_IMPLEMENTED;
     auto context = context_list_.front();
-    const auto *device = &peer->devices.front();
-    for (const auto &candidate : peer->devices)
+    const auto* device = &peer->devices.front();
+    for (const auto& candidate : peer->devices)
         if (candidate.name == context->deviceName()) {
             device = &candidate;
             break;
@@ -1559,8 +1575,8 @@ int RdmaTransport::sendNativeNotify(
     return ret;
 }
 
-int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
-                                          HandShakeDesc &local_desc) {
+int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc& peer_desc,
+                                          HandShakeDesc& local_desc) {
     auto local_nic_name = getNicNameFromNicPath(peer_desc.peer_nic_path);
     if (local_nic_name.empty()) {
         local_desc.reply_msg =
@@ -1570,7 +1586,7 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
 
     std::shared_ptr<RdmaContext> context;
     int index = 0;
-    for (auto &entry : local_topology_->getHcaList()) {
+    for (auto& entry : local_topology_->getHcaList()) {
         if (entry == local_nic_name) {
             context = context_list_[index];
             break;
@@ -1618,11 +1634,12 @@ int RdmaTransport::onSetupRdmaConnections(const HandShakeDesc &peer_desc,
     return ret;
 }
 
+// 初始化 rdma 相关配置
 int RdmaTransport::initializeRdmaResources() {
     auto hca_list = local_topology_->getHcaList();
-    for (auto &device_name : hca_list) {
+    for (auto& device_name : hca_list) {
         auto context = std::make_shared<RdmaContext>(*this, device_name);
-        auto &config = globalConfig();
+        auto& config = globalConfig();
         size_t cq_per_ctx = config.num_cq_per_ctx;
         if (cq_per_ctx < static_cast<size_t>(config.workers_per_ctx)) {
             cq_per_ctx = static_cast<size_t>(config.workers_per_ctx);
@@ -1630,6 +1647,8 @@ int RdmaTransport::initializeRdmaResources() {
                       << " to match workers_per_ctx=" << config.workers_per_ctx
                       << " for worker-owned endpoint polling";
         }
+        // ibv_fork_init
+        // init cq
         int ret = context->construct(
             cq_per_ctx, config.num_comp_channels_per_ctx, config.port,
             config.gid_index, config.max_cqe, config.max_ep_per_ctx);
@@ -1657,7 +1676,8 @@ int RdmaTransport::initializeRdmaResources() {
     return 0;
 }
 
-int RdmaTransport::startHandshakeDaemon(std::string &local_server_name) {
+// startHandshakeDaemon 应该是一个后台握手的守护线程
+int RdmaTransport::startHandshakeDaemon(std::string& local_server_name) {
     return metadata_->startHandshakeDaemon(
         std::bind(&RdmaTransport::onSetupRdmaConnections, this,
                   std::placeholders::_1, std::placeholders::_2),
@@ -1670,7 +1690,7 @@ int RdmaTransport::startHandshakeDaemon(std::string &local_server_name) {
 namespace {
 
 bool isSelectableRdmaBuffer(
-    [[maybe_unused]] const TransferMetadata::BufferDesc &buffer) {
+    [[maybe_unused]] const TransferMetadata::BufferDesc& buffer) {
 #ifdef ENABLE_MULTI_PROTOCOL
     // The RDMA transport must only bind buffers registered under the rdma
     // protocol. Device (hip) buffers alias the same GPU addresses but carry
@@ -1682,8 +1702,8 @@ bool isSelectableRdmaBuffer(
     return true;
 }
 
-int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
-                       const TransferMetadata::BufferDesc &buffer,
+int pickTopologyDevice(RdmaTransport::SegmentDesc* desc,
+                       const TransferMetadata::BufferDesc& buffer,
                        uint64_t offset, std::string_view hint,
                        std::string_view local_hca, int retry_count,
                        bool by_local_hca) {
@@ -1718,18 +1738,18 @@ int pickTopologyDevice(RdmaTransport::SegmentDesc *desc,
     return desc->topology.selectDevice(kWildcardLocation, retry_count);
 }
 
-int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
+int selectDeviceImpl(RdmaTransport::SegmentDesc* desc, uint64_t offset,
                      size_t length, std::string_view hint,
                      std::string_view local_hca, bool by_local_hca,
-                     int &buffer_id, int &device_id, int retry_count,
+                     int& buffer_id, int& device_id, int retry_count,
                      int hint_buffer_id, int hint_device_id) {
     if (desc == nullptr) return ERR_ADDRESS_NOT_REGISTERED;
-    const auto &buffers = desc->buffers;
+    const auto& buffers = desc->buffers;
 
     auto try_buffer = [&](int candidate, bool allow_device_reuse) -> bool {
         if (candidate < 0 || static_cast<size_t>(candidate) >= buffers.size())
             return false;
-        const auto &buffer = buffers[candidate];
+        const auto& buffer = buffers[candidate];
         if (!isSelectableRdmaBuffer(buffer) ||
             !bufferCoversRange(buffer.addr, buffer.length, offset, length)) {
             return false;
@@ -1758,7 +1778,7 @@ int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
         return true;
     };
 
-    if (const BufferRangeIndex *index = uniqueCoverageIndex(desc)) {
+    if (const BufferRangeIndex* index = uniqueCoverageIndex(desc)) {
         if (try_buffer(hint_buffer_id, true)) return 0;
         const int found = index->findCovering(offset, length);
         if (found != hint_buffer_id && try_buffer(found, false)) return 0;
@@ -1774,19 +1794,19 @@ int selectDeviceImpl(RdmaTransport::SegmentDesc *desc, uint64_t offset,
 
 }  // namespace
 
-int RdmaTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
+int RdmaTransport::selectDevice(SegmentDesc* desc, uint64_t offset,
                                 size_t length, std::string_view hint,
-                                int &buffer_id, int &device_id, int retry_count,
+                                int& buffer_id, int& device_id, int retry_count,
                                 int hint_buffer_id, int hint_device_id) {
     return selectDeviceImpl(desc, offset, length, hint, {}, false, buffer_id,
                             device_id, retry_count, hint_buffer_id,
                             hint_device_id);
 }
 
-int RdmaTransport::selectDeviceByLocalHca(SegmentDesc *desc, uint64_t offset,
+int RdmaTransport::selectDeviceByLocalHca(SegmentDesc* desc, uint64_t offset,
                                           size_t length,
                                           std::string_view local_hca,
-                                          int &buffer_id, int &device_id,
+                                          int& buffer_id, int& device_id,
                                           int retry_count, int hint_buffer_id,
                                           int hint_device_id) {
     return selectDeviceImpl(desc, offset, length, {}, local_hca, true,
@@ -1794,8 +1814,8 @@ int RdmaTransport::selectDeviceByLocalHca(SegmentDesc *desc, uint64_t offset,
                             hint_device_id);
 }
 
-int RdmaTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
-                                size_t length, int &buffer_id, int &device_id,
+int RdmaTransport::selectDevice(SegmentDesc* desc, uint64_t offset,
+                                size_t length, int& buffer_id, int& device_id,
                                 int retry_count, int hint_buffer_id,
                                 int hint_device_id) {
     return selectDevice(desc, offset, length, "", buffer_id, device_id,

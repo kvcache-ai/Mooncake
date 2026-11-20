@@ -716,6 +716,7 @@ static std::vector<std::string> ParseDeviceNames(std::string_view value) {
     return devices;
 }
 
+// 解析 master backend 的 sdn
 tl::expected<std::optional<ha::HABackendSpec>, ErrorCode> ParseHABackendSpec(
     const std::string& master_server_entry) {
     const auto delimiter_pos = master_server_entry.find("://");
@@ -760,6 +761,7 @@ tl::expected<void, ErrorCode> CheckRegisterMemoryParams(
     return {};
 }
 
+// 启动时 Client 连接 Master，启动后启动 leader_coordinator 线程
 ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
     auto ha_backend_spec = ParseHABackendSpec(master_server_entry);
     if (!ha_backend_spec) {
@@ -804,7 +806,7 @@ ErrorCode Client::ConnectToMaster(const std::string& master_server_entry) {
                 std::thread([this]() { this->LeaderMonitorThreadMain(); });
         }
         return ErrorCode::OK;
-    } else {
+    } else {  // 直连模式有特殊的 master_server_entry 格式
         auto err = ConnectMasterEndpoint(master_server_entry);
         if (err != ErrorCode::OK) {
             return err;
@@ -837,6 +839,7 @@ ErrorCode Client::ConnectMasterEndpoint(const std::string& address) {
         [this, &address] { return master_client_.Connect(address); });
 }
 
+// 使用 MasterView 进行 master leader 的切换
 ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
     std::lock_guard<std::mutex> lock(leader_switch_mutex_);
 
@@ -915,7 +918,7 @@ void Client::LeaderMonitorThreadMain() {
             }
             continue;
         }
-
+        // master leader 发生变更则主动切换
         auto err = SwitchLeader(view_change->current_view.value());
         if (err != ErrorCode::OK) {
             LOG(WARNING) << "Failed to switch to leader "
@@ -2119,6 +2122,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         return tl::unexpected(err);
     }
 
+    // 汇总分配得到的分片信息
     ReplicaTransferSummary transfer_summary;
     for (const auto& replica : start_result.value()) {
         transfer_summary.RecordAllocatedReplica(replica);
@@ -2129,7 +2133,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
 
     // We must deal with disk replica first, then the disk putrevoke/putend can
     // be called surely
-    if (storage_backend_) {
+    if (storage_backend_) {  // 先存储到本地的 slice 中
         for (auto it = start_result.value().rbegin();
              it != start_result.value().rend(); ++it) {
             const auto& replica = *it;
@@ -2145,6 +2149,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
     for (const auto& replica : start_result.value()) {
         if (replica.is_memory_replica() || replica.is_nof_replica()) {
             // Transfer data using allocated handles from all replicas
+            // 存储 memory 上的 replica
             const auto replica_type = replica.is_memory_replica()
                                           ? ReplicaType::MEMORY
                                           : ReplicaType::NOF_SSD;
@@ -4801,9 +4806,11 @@ void Client::PutToLocalFile(const std::string& key,
         device::PointerInfo info{};
         auto* device =
             runtime_accelerator.FindDeviceForPointer(slice.ptr, &info);
-        if (device) {
+        if (device) {  // 如果数据在 GPU 上，会先通过 pinned host buffer 做拷贝
+            // 从而异步任务就可以不再依赖原始切片缓冲区
             device->SetContext(info.device_id);
             auto buf = pinned_buffer_pool_->Acquire(slice.size);
+            // 传输失败释放本地 pinned_buffer_pool 同时释放当前 key 分配的信息
             if (!device->Copy(buf.data, slice.ptr, slice.size,
                               device::CopyDirection::kDeviceToHost)) {
                 LOG(ERROR) << "D2H copy failed for key: " << key
@@ -4820,7 +4827,7 @@ void Client::PutToLocalFile(const std::string& key,
             }
             value.append(buf.data, slice.size);
             pinned_buffer_pool_->Release(std::move(buf));
-        } else {
+        } else {  // 数据源非 GPU 则可直接拷贝数据，默认为本机内存 slice_ptr
             value.append(static_cast<char*>(slice.ptr), slice.size);
         }
     }
@@ -5429,6 +5436,7 @@ ErrorCode Client::TransferReadRange(
     return TransferReadInternal(replica_descriptor, slices, src_offset);
 }
 
+// 拉取任务执行
 void Client::PollAndDispatchTasks() {
     if (task_running_.load()) {
         auto fetch_result = FetchTasks(kTaskBatchSize);
@@ -5611,6 +5619,7 @@ void Client::StorageHeartbeatThreadMain() {
             auto& segment = it.second;
             segments.emplace_back(segment);
         }
+        // 重新上传所有原来的 Segment
         auto remount_result = master_client_.ReMountSegment(segments);
         if (!remount_result) {
             ErrorCode err = remount_result.error();
@@ -5665,7 +5674,11 @@ void Client::StorageHeartbeatThreadMain() {
                 std::future_status::ready) {
             remount_segment_future = std::future<void>();
         }
-
+        // ! heart_beat
+        // 1. rpc_meta_ 是指 client 的 ip_or_host_name 、rpc_port
+        // 的元信息，这里的 RPC 是指 TE 的握手 RPC
+        // 2. segment_desc 发布 Client 本地的 TE 段描述
+        // 即迷哦奥数了协议、设备、已注册 buffer 的地址、长度和 rkey
         auto ping_result = metrics_
                                ? metrics_->master_heartbeat_metric.ObservePing(
                                      [this] { return master_client_.Ping(); })

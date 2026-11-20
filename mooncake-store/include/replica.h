@@ -953,6 +953,7 @@ class Replica {
     std::atomic<uint32_t> refcnt_{0};
 };
 
+// 一次分配的句柄：地址 + 大小 + 协议
 inline Replica::Descriptor Replica::get_descriptor() const {
     Replica::Descriptor desc;
     desc.id = id_;

@@ -164,6 +164,7 @@ std::optional<UUID> ScopedAllocatorAccess::GetOwnerClientId(
     return it->second;
 }
 
+// 往 segmentManager 上注册
 ErrorCode ScopedSegmentAccess::MountSegment(
     const Segment& segment, const UUID& client_id,
     std::shared_ptr<ClientLivenessRecord> client_liveness) {
@@ -260,6 +261,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
         return ErrorCode::INVALID_PARAMS;
     }
 
+    // 针对这个 segment 再创建内部使用的 bufferallocator
     auto created =
         CreateBufferAllocator(segment_manager_->memory_allocator_, segment.name,
                               buffer, size, segment.te_endpoint);

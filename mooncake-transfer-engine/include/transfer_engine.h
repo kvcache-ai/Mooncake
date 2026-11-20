@@ -44,6 +44,7 @@ inline constexpr int kForegroundGet = 1;
 inline constexpr int kBackgroundPrefetch = 2;
 inline constexpr int kMigration = 3;
 }  // namespace transfer_intent_values
+
 #if (defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA)) && \
     !defined(USE_CXI)
 namespace device {
@@ -146,6 +147,7 @@ class TransferEngine {
         return use_tent_ ? impl_tent_ : nullptr;
     }
 
+    // 获取元数据的连接信息
     // Configuration of the successfully initialized engine, for clients that
     // reuse it without repeating the metadata connection string.
     const std::string& getMetadataConnectionString() const {

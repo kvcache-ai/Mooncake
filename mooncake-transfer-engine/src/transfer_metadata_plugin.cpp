@@ -52,8 +52,8 @@
 #include "error.h"
 
 // Helper function to parse JSON string using thread-safe CharReaderBuilder
-static bool parseJsonString(const std::string &json_str, Json::Value &value,
-                            std::string *error_msg = nullptr) {
+static bool parseJsonString(const std::string& json_str, Json::Value& value,
+                            std::string* error_msg = nullptr) {
     Json::CharReaderBuilder builder;
     std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
     std::string errs;
@@ -74,12 +74,12 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
     static constexpr long kConnectTimeoutSec = 3;
     static constexpr long kCommandTimeoutSec = 3;
 
-    RedisStoragePlugin(const std::string &metadata_uri)
+    RedisStoragePlugin(const std::string& metadata_uri)
         : RedisStoragePlugin(metadata_uri, "", "", 0) {}
 
-    RedisStoragePlugin(const std::string &metadata_uri,
-                       const std::string &username, const std::string &password,
-                       const uint8_t &db_index)
+    RedisStoragePlugin(const std::string& metadata_uri,
+                       const std::string& username, const std::string& password,
+                       const uint8_t& db_index)
         : client_(nullptr),
           metadata_uri_(metadata_uri),
           username_(username),
@@ -97,7 +97,7 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
     // reconnect-and-retry path. Deliberately does not take
     // access_client_mutex_: getWithStatus() takes it, and the mutex is not
     // recursive.
-    virtual bool get(const std::string &key, Json::Value &value) {
+    virtual bool get(const std::string& key, Json::Value& value) {
         const GetResult status = getWithStatus(key, value);
         if (status == GetResult::kNotFound) {
             // A nil reply means the key is absent, which is an expected result
@@ -112,11 +112,11 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
     // Distinguishes a nil reply (key absent — kNotFound) from a connection
     // or command error (kUnavailable) so syncSegmentCache does not purge the
     // cache during a Redis outage.
-    GetResult getWithStatus(const std::string &key,
-                            Json::Value &value) override {
+    GetResult getWithStatus(const std::string& key,
+                            Json::Value& value) override {
         std::lock_guard<std::mutex> lock(access_client_mutex_);
-        redisReply *resp = execLocked("GET", key, [&key](redisContext *ctx) {
-            return static_cast<redisReply *>(
+        redisReply* resp = execLocked("GET", key, [&key](redisContext* ctx) {
+            return static_cast<redisReply*>(
                 redisCommand(ctx, "GET %s", key.c_str()));
         });
         // execLocked() has already rebuilt the connection and retried once, so
@@ -147,13 +147,13 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
         return GetResult::kFound;
     }
 
-    virtual bool set(const std::string &key, const Json::Value &value) {
+    virtual bool set(const std::string& key, const Json::Value& value) {
         std::lock_guard<std::mutex> lock(access_client_mutex_);
         Json::FastWriter writer;
         const std::string json_file = writer.write(value);
-        redisReply *resp =
-            execLocked("SET", key, [&key, &json_file](redisContext *ctx) {
-                return static_cast<redisReply *>(redisCommand(
+        redisReply* resp =
+            execLocked("SET", key, [&key, &json_file](redisContext* ctx) {
+                return static_cast<redisReply*>(redisCommand(
                     ctx, "SET %s %s", key.c_str(), json_file.c_str()));
             });
         if (!resp) return false;
@@ -172,10 +172,10 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
         return true;
     }
 
-    virtual bool remove(const std::string &key) {
+    virtual bool remove(const std::string& key) {
         std::lock_guard<std::mutex> lock(access_client_mutex_);
-        redisReply *resp = execLocked("DEL", key, [&key](redisContext *ctx) {
-            return static_cast<redisReply *>(
+        redisReply* resp = execLocked("DEL", key, [&key](redisContext* ctx) {
+            return static_cast<redisReply*>(
                 redisCommand(ctx, "DEL %s", key.c_str()));
         });
         if (!resp) return false;
@@ -249,13 +249,13 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
 
     bool authenticateLocked() {
         if (!password_.empty()) {
-            redisReply *reply = nullptr;
+            redisReply* reply = nullptr;
             if (!username_.empty()) {
-                reply = static_cast<redisReply *>(redisCommand(
+                reply = static_cast<redisReply*>(redisCommand(
                     client_, "AUTH %b %b", username_.data(), username_.size(),
                     password_.data(), password_.size()));
             } else {
-                reply = static_cast<redisReply *>(redisCommand(
+                reply = static_cast<redisReply*>(redisCommand(
                     client_, "AUTH %b", password_.data(), password_.size()));
             }
             if (!reply || reply->type == REDIS_REPLY_ERROR) {
@@ -268,7 +268,7 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
         }
 
         if (db_index_ != 0) {
-            auto *reply = static_cast<redisReply *>(
+            auto* reply = static_cast<redisReply*>(
                 redisCommand(client_, "SELECT %d", db_index_));
             if (!reply || reply->type == REDIS_REPLY_ERROR) {
                 LOG(ERROR) << "RedisStoragePlugin: failed to select database "
@@ -291,11 +291,11 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
     // answered and rejected the command, and retrying that cannot help.
     // GET/SET/DEL are all idempotent, so the retry is safe.
     template <typename Fn>
-    redisReply *execLocked(const char *op, const std::string &key, Fn &&issue) {
+    redisReply* execLocked(const char* op, const std::string& key, Fn&& issue) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!client_ && !connectLocked()) return nullptr;
 
-            redisReply *resp = issue(client_);
+            redisReply* resp = issue(client_);
             if (resp) return resp;
 
             LOG(WARNING) << "RedisStoragePlugin: " << op << " " << key
@@ -308,7 +308,7 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
         return nullptr;
     }
 
-    redisContext *client_;
+    redisContext* client_;
     const std::string metadata_uri_;
     const std::string username_;
     const std::string password_;
@@ -319,7 +319,7 @@ struct RedisStoragePlugin : public MetadataStoragePlugin {
 
 #ifdef USE_HTTP
 struct HTTPStoragePlugin : public MetadataStoragePlugin {
-    explicit HTTPStoragePlugin(const std::string &metadata_uri)
+    explicit HTTPStoragePlugin(const std::string& metadata_uri)
         : metadata_uri_(metadata_uri) {
         global_init_once();
     }
@@ -332,7 +332,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
     }
 
     struct ThreadLocalCurl {
-        CURL *h = nullptr;
+        CURL* h = nullptr;
         ThreadLocalCurl() {
             h = curl_easy_init();
             if (!h)
@@ -346,34 +346,34 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         ~ThreadLocalCurl() {
             if (h) curl_easy_cleanup(h);
         }
-        ThreadLocalCurl(const ThreadLocalCurl &) = delete;
-        ThreadLocalCurl &operator=(const ThreadLocalCurl &) = delete;
+        ThreadLocalCurl(const ThreadLocalCurl&) = delete;
+        ThreadLocalCurl& operator=(const ThreadLocalCurl&) = delete;
     };
 
-    static CURL *tl_easy() {
+    static CURL* tl_easy() {
         thread_local ThreadLocalCurl tls;
         return tls.h;
     }
 
-    static size_t writeCallback(void *contents, size_t size, size_t nmemb,
-                                void *userp) {
-        auto *out = static_cast<std::string *>(userp);
-        out->append(static_cast<const char *>(contents), size * nmemb);
+    static size_t writeCallback(void* contents, size_t size, size_t nmemb,
+                                void* userp) {
+        auto* out = static_cast<std::string*>(userp);
+        out->append(static_cast<const char*>(contents), size * nmemb);
         return size * nmemb;
     }
 
     // Optional shared-token authentication for the Python HTTP metadata
     // server (#4444): both sides read MC_METADATA_HTTP_TOKEN, and a server
     // with the token set rejects requests without it.
-    static const std::string &authToken() {
+    static const std::string& authToken() {
         static const std::string token = [] {
-            const char *env = std::getenv("MC_METADATA_HTTP_TOKEN");
+            const char* env = std::getenv("MC_METADATA_HTTP_TOKEN");
             return env ? std::string(env) : std::string();
         }();
         return token;
     }
 
-    static curl_slist *appendAuthHeader(curl_slist *headers) {
+    static curl_slist* appendAuthHeader(curl_slist* headers) {
         if (!authToken().empty()) {
             const std::string h = "Authorization: Bearer " + authToken();
             headers = curl_slist_append(headers, h.c_str());
@@ -381,9 +381,9 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         return headers;
     }
 
-    std::string encodeUrl(const std::string &key) const {
-        CURL *h = tl_easy();
-        char *esc =
+    std::string encodeUrl(const std::string& key) const {
+        CURL* h = tl_easy();
+        char* esc =
             curl_easy_escape(h, key.c_str(), static_cast<int>(key.size()));
         std::string url = metadata_uri_ + "?key=" + (esc ? esc : "");
         if (esc) curl_free(esc);
@@ -392,8 +392,8 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
 
     static inline bool is_200(long code) { return code == 200; }
 
-    bool get(const std::string &key, Json::Value &value) override {
-        CURL *h = tl_easy();
+    bool get(const std::string& key, Json::Value& value) override {
+        CURL* h = tl_easy();
         curl_easy_reset(h);
 
         std::string readBody;
@@ -409,7 +409,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         curl_easy_setopt(h, CURLOPT_WRITEDATA, &readBody);
         curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
 
-        struct curl_slist *headers = appendAuthHeader(nullptr);
+        struct curl_slist* headers = appendAuthHeader(nullptr);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
 
         CURLcode rc = curl_easy_perform(h);
@@ -443,9 +443,9 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
     // Distinguishes HTTP 404 (key absent — kNotFound) from curl/network
     // errors and server-side 5xx (kUnavailable) so syncSegmentCache does not
     // purge the cache during an etcd/master outage.
-    GetResult getWithStatus(const std::string &key,
-                            Json::Value &value) override {
-        CURL *h = tl_easy();
+    GetResult getWithStatus(const std::string& key,
+                            Json::Value& value) override {
+        CURL* h = tl_easy();
         curl_easy_reset(h);
 
         std::string readBody;
@@ -461,7 +461,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         curl_easy_setopt(h, CURLOPT_WRITEDATA, &readBody);
         curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
 
-        struct curl_slist *headers = appendAuthHeader(nullptr);
+        struct curl_slist* headers = appendAuthHeader(nullptr);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
 
         CURLcode rc = curl_easy_perform(h);
@@ -493,8 +493,8 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         return GetResult::kFound;
     }
 
-    bool set(const std::string &key, const Json::Value &value) override {
-        CURL *h = tl_easy();
+    bool set(const std::string& key, const Json::Value& value) override {
+        CURL* h = tl_easy();
         curl_easy_reset(h);
 
         Json::StreamWriterBuilder wb;
@@ -517,7 +517,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         curl_easy_setopt(h, CURLOPT_WRITEDATA, &readBody);
         curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
 
-        struct curl_slist *headers = nullptr;
+        struct curl_slist* headers = nullptr;
         headers = curl_slist_append(headers, "Content-Type: application/json");
         headers = appendAuthHeader(headers);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
@@ -542,8 +542,8 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
     }
 
     // ---- DELETE ----
-    bool remove(const std::string &key) override {
-        CURL *h = tl_easy();
+    bool remove(const std::string& key) override {
+        CURL* h = tl_easy();
         curl_easy_reset(h);
 
         std::string readBody;
@@ -559,7 +559,7 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
         curl_easy_setopt(h, CURLOPT_WRITEDATA, &readBody);
         curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
 
-        struct curl_slist *headers = appendAuthHeader(nullptr);
+        struct curl_slist* headers = appendAuthHeader(nullptr);
         curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
 
         CURLcode rc = curl_easy_perform(h);
@@ -591,12 +591,12 @@ struct HTTPStoragePlugin : public MetadataStoragePlugin {
 #ifdef USE_ETCD
 #ifdef USE_ETCD_LEGACY
 struct EtcdStoragePlugin : public MetadataStoragePlugin {
-    EtcdStoragePlugin(const std::string &metadata_uri)
+    EtcdStoragePlugin(const std::string& metadata_uri)
         : client_(metadata_uri), metadata_uri_(metadata_uri) {}
 
     virtual ~EtcdStoragePlugin() {}
 
-    virtual bool get(const std::string &key, Json::Value &value) {
+    virtual bool get(const std::string& key, Json::Value& value) {
         auto resp = client_.get(key);
         if (!resp.is_ok()) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to get " << key << " from "
@@ -617,8 +617,8 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
     // carrying no value, so an empty payload is an authoritative absence;
     // everything else that fails (RPC error, timeout, malformed payload) is
     // reported as unavailability, never as absence.
-    GetResult getWithStatus(const std::string &key,
-                            Json::Value &value) override {
+    GetResult getWithStatus(const std::string& key,
+                            Json::Value& value) override {
         auto resp = client_.get(key);
         if (!resp.is_ok()) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to get " << key << " from "
@@ -636,7 +636,7 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
         return GetResult::kFound;
     }
 
-    virtual bool set(const std::string &key, const Json::Value &value) {
+    virtual bool set(const std::string& key, const Json::Value& value) {
         Json::FastWriter writer;
         const std::string json_file = writer.write(value);
         auto resp = client_.put(key, json_file);
@@ -648,7 +648,7 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
         return true;
     }
 
-    virtual bool remove(const std::string &key) {
+    virtual bool remove(const std::string& key) {
         auto resp = client_.rm(key);
         if (!resp.is_ok()) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to delete " << key
@@ -664,9 +664,9 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
 };
 #else
 struct EtcdStoragePlugin : public MetadataStoragePlugin {
-    EtcdStoragePlugin(const std::string &metadata_uri)
+    EtcdStoragePlugin(const std::string& metadata_uri)
         : metadata_uri_(metadata_uri) {
-        auto ret = NewEtcdClient((char *)metadata_uri_.c_str(), &err_msg_);
+        auto ret = NewEtcdClient((char*)metadata_uri_.c_str(), &err_msg_);
         if (ret) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to connect "
                        << metadata_uri_ << ": " << err_msg_;
@@ -678,9 +678,9 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
 
     virtual ~EtcdStoragePlugin() { EtcdCloseWrapper(); }
 
-    virtual bool get(const std::string &key, Json::Value &value) {
-        char *json_data = nullptr;
-        auto ret = EtcdGetWrapper((char *)key.c_str(), &json_data, &err_msg_);
+    virtual bool get(const std::string& key, Json::Value& value) {
+        char* json_data = nullptr;
+        auto ret = EtcdGetWrapper((char*)key.c_str(), &json_data, &err_msg_);
         if (ret) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to get " << key << " in "
                        << metadata_uri_ << ": " << err_msg_;
@@ -707,10 +707,10 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
     // EtcdGetWrapper reports a missing key as ret == 0 with no payload, so
     // that combination is an authoritative absence; a non-zero return (RPC
     // error, timeout) is unavailability, never absence.
-    GetResult getWithStatus(const std::string &key,
-                            Json::Value &value) override {
-        char *json_data = nullptr;
-        auto ret = EtcdGetWrapper((char *)key.c_str(), &json_data, &err_msg_);
+    GetResult getWithStatus(const std::string& key,
+                            Json::Value& value) override {
+        char* json_data = nullptr;
+        auto ret = EtcdGetWrapper((char*)key.c_str(), &json_data, &err_msg_);
         if (ret) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to get " << key << " in "
                        << metadata_uri_ << ": " << err_msg_;
@@ -734,11 +734,11 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
         return GetResult::kFound;
     }
 
-    virtual bool set(const std::string &key, const Json::Value &value) {
+    virtual bool set(const std::string& key, const Json::Value& value) {
         Json::FastWriter writer;
         const std::string json_file = writer.write(value);
-        auto ret = EtcdPutWrapper((char *)key.c_str(),
-                                  (char *)json_file.c_str(), &err_msg_);
+        auto ret = EtcdPutWrapper((char*)key.c_str(), (char*)json_file.c_str(),
+                                  &err_msg_);
         if (ret) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to set " << key << " in "
                        << metadata_uri_ << ": " << err_msg_;
@@ -750,8 +750,8 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
         return true;
     }
 
-    virtual bool remove(const std::string &key) {
-        auto ret = EtcdDeleteWrapper((char *)key.c_str(), &err_msg_);
+    virtual bool remove(const std::string& key) {
+        auto ret = EtcdDeleteWrapper((char*)key.c_str(), &err_msg_);
         if (ret) {
             LOG(ERROR) << "EtcdStoragePlugin: unable to remove " << key
                        << " in " << metadata_uri_ << ": " << err_msg_;
@@ -764,13 +764,14 @@ struct EtcdStoragePlugin : public MetadataStoragePlugin {
     }
 
     const std::string metadata_uri_;
-    char *err_msg_;
+    char* err_msg_;
 };
 #endif
 #endif  // USE_ETCD
 
+// 连接串解析工作
 std::pair<std::string, std::string> parseConnectionString(
-    const std::string &conn_string) {
+    const std::string& conn_string) {
     std::pair<std::string, std::string> result;
     std::string proto = "etcd";
     std::string domain;
@@ -789,7 +790,7 @@ std::pair<std::string, std::string> parseConnectionString(
 }
 
 std::shared_ptr<MetadataStoragePlugin> MetadataStoragePlugin::Create(
-    const std::string &conn_string) {
+    const std::string& conn_string) {
     auto parsed_conn_string = parseConnectionString(conn_string);
 #ifdef USE_ETCD
     if (parsed_conn_string.first == "etcd") {
@@ -799,14 +800,14 @@ std::shared_ptr<MetadataStoragePlugin> MetadataStoragePlugin::Create(
 
 #ifdef USE_REDIS
     if (parsed_conn_string.first == "redis") {
-        const char *username = std::getenv("MC_REDIS_USERNAME");
+        const char* username = std::getenv("MC_REDIS_USERNAME");
         std::string username_str = username ? username : "";
 
-        const char *password = std::getenv("MC_REDIS_PASSWORD");
+        const char* password = std::getenv("MC_REDIS_PASSWORD");
         std::string password_str = password ? password : "";
 
         uint8_t db_index = 0;
-        const char *db_index_str = std::getenv("MC_REDIS_DB_INDEX");
+        const char* db_index_str = std::getenv("MC_REDIS_DB_INDEX");
         if (db_index_str) {
             try {
                 int index = std::stoi(db_index_str);
@@ -816,7 +817,7 @@ std::shared_ptr<MetadataStoragePlugin> MetadataStoragePlugin::Create(
                     LOG(WARNING) << "Invalid Redis DB index: " << index
                                  << ", using default 0";
                 }
-            } catch (const std::exception &e) {
+            } catch (const std::exception& e) {
                 LOG(WARNING)
                     << "Failed to parse MC_REDIS_DB_INDEX: " << e.what()
                     << ", using default 0";
@@ -842,16 +843,16 @@ std::shared_ptr<MetadataStoragePlugin> MetadataStoragePlugin::Create(
     return nullptr;
 }
 
-static inline const std::string getNetworkAddress(struct sockaddr *addr) {
+static inline const std::string getNetworkAddress(struct sockaddr* addr) {
     if (addr->sa_family == AF_INET) {
-        struct sockaddr_in *sock_addr = (struct sockaddr_in *)addr;
+        struct sockaddr_in* sock_addr = (struct sockaddr_in*)addr;
         char ip[INET_ADDRSTRLEN];
         if (inet_ntop(addr->sa_family, &(sock_addr->sin_addr), ip,
                       INET_ADDRSTRLEN) != NULL)
             return std::string(ip) + ":" +
                    std::to_string(ntohs(sock_addr->sin_port));
     } else if (addr->sa_family == AF_INET6) {
-        struct sockaddr_in6 *sock_addr = (struct sockaddr_in6 *)addr;
+        struct sockaddr_in6* sock_addr = (struct sockaddr_in6*)addr;
         char ip[INET6_ADDRSTRLEN];
         if (inet_ntop(addr->sa_family, &(sock_addr->sin6_addr), ip,
                       INET6_ADDRSTRLEN) != NULL)
@@ -864,7 +865,7 @@ static inline const std::string getNetworkAddress(struct sockaddr *addr) {
 
 struct SocketHandShakePlugin : public HandShakePlugin {
     SocketHandShakePlugin() : listener_running_(false), listen_fd_(-1) {
-        auto &config = globalConfig();
+        auto& config = globalConfig();
         listen_backlog_ = config.handshake_listen_backlog;
     }
 
@@ -900,6 +901,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         on_probe_callback_ = callback;
     }
 
+    // 注册后台监控的 daemon 进程
     virtual int startDaemon(uint16_t listen_port, int sockfd) {
         if (listener_running_) {
             // LOG(INFO) << "SocketHandShakePlugin: listener already running";
@@ -943,7 +945,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 bind_address.sin6_port = htons(listen_port);
                 bind_address.sin6_addr = IN6ADDR_ANY_INIT;
 
-                if (bind(listen_fd_, (sockaddr *)&bind_address,
+                if (bind(listen_fd_, (sockaddr*)&bind_address,
                          sizeof(sockaddr_in6)) < 0) {
                     PLOG(ERROR) << "SocketHandShakePlugin: bind (port "
                                 << listen_port << ")";
@@ -957,7 +959,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 bind_address.sin_port = htons(listen_port);
                 bind_address.sin_addr.s_addr = INADDR_ANY;
 
-                if (bind(listen_fd_, (sockaddr *)&bind_address,
+                if (bind(listen_fd_, (sockaddr*)&bind_address,
                          sizeof(sockaddr_in)) < 0) {
                     PLOG(ERROR) << "SocketHandShakePlugin: bind (port "
                                 << listen_port << ")";
@@ -978,7 +980,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
             while (listener_running_) {
                 sockaddr_in addr;
                 socklen_t addr_len = sizeof(sockaddr_in);
-                int conn_fd = accept(listen_fd_, (sockaddr *)&addr, &addr_len);
+                int conn_fd = accept(listen_fd_, (sockaddr*)&addr, &addr_len);
                 if (conn_fd < 0) {
                     if (errno != EWOULDBLOCK && errno != EINTR)
                         PLOG(ERROR) << "SocketHandShakePlugin: accept()";
@@ -1010,8 +1012,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                     continue;
                 }
 
-                auto peer_hostname =
-                    getNetworkAddress((struct sockaddr *)&addr);
+                auto peer_hostname = getNetworkAddress((struct sockaddr*)&addr);
 
                 Json::Value local, peer;
 
@@ -1034,6 +1035,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
                 }
 
                 // old protocol equals Connection type
+                // 触发 connection hooks 函数
                 if (type == HandShakeRequestType::Connection ||
                     type == HandShakeRequestType::OldProtocol) {
                     if (on_connection_callback_)
@@ -1091,7 +1093,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     }
 
     virtual int sendNotify(std::string ip_or_host_name, uint16_t rpc_port,
-                           const Json::Value &local, Json::Value &peer) {
+                           const Json::Value& local, Json::Value& peer) {
         struct addrinfo hints;
         struct addrinfo *result, *rp;
         memset(&hints, 0, sizeof(hints));
@@ -1127,7 +1129,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     }
 
     virtual int sendProbe(std::string ip_or_host_name, uint16_t rpc_port,
-                          const Json::Value &local, Json::Value &peer) {
+                          const Json::Value& local, Json::Value& peer) {
         struct addrinfo hints;
         struct addrinfo *result, *rp;
         memset(&hints, 0, sizeof(hints));
@@ -1163,7 +1165,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     }
 
     virtual int send(std::string ip_or_host_name, uint16_t rpc_port,
-                     const Json::Value &local, Json::Value &peer) {
+                     const Json::Value& local, Json::Value& peer) {
         struct addrinfo hints;
         struct addrinfo *result, *rp;
         memset(&hints, 0, sizeof(hints));
@@ -1198,7 +1200,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return ret;
     }
 
-    int doConnect(struct addrinfo *addr, int &conn_fd) {
+    int doConnect(struct addrinfo* addr, int& conn_fd) {
         int on = 1;
         conn_fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
         if (conn_fd == -1) {
@@ -1299,8 +1301,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return 0;
     }
 
-    int doSend(struct addrinfo *addr, const Json::Value &local,
-               Json::Value &peer) {
+    int doSend(struct addrinfo* addr, const Json::Value& local,
+               Json::Value& peer) {
         int conn_fd = -1;
         int ret = doConnect(addr, conn_fd);
         if (ret) {
@@ -1339,8 +1341,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
     }
 
     virtual int exchangeMetadata(std::string ip_or_host_name, uint16_t rpc_port,
-                                 const Json::Value &local_metadata,
-                                 Json::Value &peer_metadata) {
+                                 const Json::Value& local_metadata,
+                                 Json::Value& peer_metadata) {
         struct addrinfo hints;
         struct addrinfo *result, *rp;
         memset(&hints, 0, sizeof(hints));
@@ -1375,8 +1377,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return ret;
     }
 
-    int doSendNotify(struct addrinfo *addr, const Json::Value &local_notify,
-                     Json::Value &peer_notify) {
+    int doSendNotify(struct addrinfo* addr, const Json::Value& local_notify,
+                     Json::Value& peer_notify) {
         int conn_fd = -1;
         int ret = doConnect(addr, conn_fd);
         if (ret) {
@@ -1417,8 +1419,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return 0;
     }
 
-    int doSendProbe(struct addrinfo *addr, const Json::Value &local_probe,
-                    Json::Value &peer_probe) {
+    int doSendProbe(struct addrinfo* addr, const Json::Value& local_probe,
+                    Json::Value& peer_probe) {
         int conn_fd = -1;
         int ret = doConnect(addr, conn_fd);
         if (ret) {
@@ -1456,8 +1458,8 @@ struct SocketHandShakePlugin : public HandShakePlugin {
         return 0;
     }
 
-    int doSendMetadata(struct addrinfo *addr, const Json::Value &local_metadata,
-                       Json::Value &peer_metadata) {
+    int doSendMetadata(struct addrinfo* addr, const Json::Value& local_metadata,
+                       Json::Value& peer_metadata) {
         int conn_fd = -1;
         int ret = doConnect(addr, conn_fd);
         if (ret) {
@@ -1510,7 +1512,7 @@ struct SocketHandShakePlugin : public HandShakePlugin {
 };
 
 std::shared_ptr<HandShakePlugin> HandShakePlugin::Create(
-    const std::string &conn_string) {
+    const std::string& conn_string) {
     return std::make_shared<SocketHandShakePlugin>();
 }
 
@@ -1560,7 +1562,7 @@ std::vector<std::string> findLocalIpAddresses() {
     return ips;
 }
 
-uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
+uint16_t findAvailableTcpPort(int& sockfd, bool set_range) {
     static std::random_device rand_gen;
     std::uniform_int_distribution rand_dist;
     int min_port = globalConfig().rpc_min_port;
@@ -1569,8 +1571,8 @@ uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
     if (set_range) {
         min_port = 17000;
         max_port = 35000;
-        const char *min_port_env = std::getenv("ACCL_MIN_PORT");
-        const char *max_port_env = std::getenv("ACCL_MAX_PORT");
+        const char* min_port_env = std::getenv("ACCL_MIN_PORT");
+        const char* max_port_env = std::getenv("ACCL_MAX_PORT");
         if (min_port_env) {
             int val = atoi(min_port_env);
             if (val > 1024 && val < 65536) {
@@ -1611,7 +1613,7 @@ uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
             bind_address.sin6_family = AF_INET6;
             bind_address.sin6_port = htons(port);
             bind_address.sin6_addr = IN6ADDR_ANY_INIT;
-            if (bind(sockfd, (sockaddr *)&bind_address, sizeof(sockaddr_in6)) <
+            if (bind(sockfd, (sockaddr*)&bind_address, sizeof(sockaddr_in6)) <
                 0) {
                 close(sockfd);
                 sockfd = -1;
@@ -1623,7 +1625,7 @@ uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
             bind_address.sin_family = AF_INET;
             bind_address.sin_port = htons(port);
             bind_address.sin_addr.s_addr = INADDR_ANY;
-            if (bind(sockfd, (sockaddr *)&bind_address, sizeof(sockaddr_in)) <
+            if (bind(sockfd, (sockaddr*)&bind_address, sizeof(sockaddr_in)) <
                 0) {
                 close(sockfd);
                 sockfd = -1;

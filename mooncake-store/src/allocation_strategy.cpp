@@ -15,6 +15,9 @@ tl::expected<std::vector<Replica>, ErrorCode> AllocationStrategy::Allocate(
                     preferred_segments, excluded_segments, replica_type);
 }
 
+// 1. AllocateRanked 优先通过 preferred segments 中分配
+// 2. 尝试通过其余的 segment 按照 score（剩余容量） 进行分配，中间会提前排除一些
+// segment
 tl::expected<std::vector<Replica>, ErrorCode>
 SsdFreeRatioFirstAllocationStrategy::Allocate(
     const ScopedAllocatorAccess& placement, const size_t slice_length,
@@ -26,6 +29,7 @@ SsdFreeRatioFirstAllocationStrategy::Allocate(
     return AllocateRanked(
         allocator_manager, slice_length, replica_num, preferred_segments,
         excluded_segments, replica_type, [&](const std::string& name) {
+            // 持锁的实时表
             auto client_id = placement.GetOwnerClientId(name);
             if (!client_id) {
                 return 1.0;
@@ -51,6 +55,7 @@ SsdFreeRatioFirstAllocationStrategy::Allocate(
     return AllocateRanked(
         allocator_manager, slice_length, replica_num, preferred_segments,
         excluded_segments, replica_type, [&](const std::string& name) {
+            // 快照时拷贝过去的副本
             auto client_id = allocator_manager.GetOwnerClientId(name);
             if (!client_id) {
                 return 1.0;

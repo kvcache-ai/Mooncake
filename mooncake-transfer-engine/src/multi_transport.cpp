@@ -366,12 +366,14 @@ Status MultiTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     std::vector<size_t>* task_sizes) {
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    // 超过 batch_size_limit 直接拒绝
     if (!task_sizes &&
         batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
             "Exceed the limitation of batch capacity");
     }
 
+    // 根据每个 target segment 选取 transport
     std::vector<Transport*> transports;
     auto select_status = selectTransports(entries, transports);
     if (!select_status.ok()) return select_status;
@@ -391,17 +393,22 @@ Status MultiTransport::submitTransfer(
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
     if (task_sizes) task_sizes->reserve(entries.size());
+
     for (size_t i = 0; i < entries.size();) {
         size_t count = 1;
         const auto group_id = entries[i].task_group_id;
+
         if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
             transports[i]->supportsGroupedScatter()) {
+            // 这种是属于组聚合操作的方式
+            // 但是需要保证 group_id 和 opcode 都是 match 的
             while (i + count < entries.size() &&
                    entries[i + count].task_group_id == group_id &&
                    entries[i + count].opcode == entries[i].opcode &&
                    transports[i + count] == transports[i])
                 ++count;
         }
+        // 往任务列表上做做任务的装载
         auto& task = task_list.emplace_back();
         task.batch_id = batch_id;
         task.transport_ = transports[i];
@@ -410,20 +417,27 @@ Status MultiTransport::submitTransfer(
 #else
         task.request = &entries[i];
 #endif
+
+        // 应该是任务完成计数,同时也起到当前任务长度技术的作用
         task.request_count = count;
         if (transports[i]->supportsBatchCompletionCounter())
             Transport::Slice::unsealTaskSubmission(&task);
 #ifdef USE_EVENT_DRIVEN_COMPLETION
         if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
 #endif
+        // 记录任务开始
         recordTaskStart(task, entries[i]);
+        // 各 task -> transport 到 task 的映射的方式来提交
         submit_tasks[transports[i]].push_back(&task);
         if (task_sizes) task_sizes->push_back(count);
         i += count;
     }
+
+    // 提交任务
     if (task_sizes) batch_desc.batch_size = task_list.size();
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
+        // 这里是按照目标的 segment 来聚合的,聚合的位置还稍微有所不同
         auto status = entry.first->submitTransferTask(entry.second);
         for (auto* task : entry.second) {
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
@@ -511,6 +525,7 @@ Status MultiTransport::mp_submitTransfer(
 }
 #endif
 
+// 用于用户轮询的状体查询
 Status MultiTransport::getTransferStatus(BatchID batch_id, size_t task_id,
                                          TransferStatus& status) {
     auto& batch_desc = *((BatchDesc*)(batch_id));
@@ -623,6 +638,7 @@ Status MultiTransport::getScatterRequestStatuses(
     return Status::OK();
 }
 
+// 获取某个传输任务的传输状态
 Status MultiTransport::getBatchTransferStatus(BatchID batch_id,
                                               TransferStatus& status) {
     auto& batch_desc = *((BatchDesc*)(batch_id));

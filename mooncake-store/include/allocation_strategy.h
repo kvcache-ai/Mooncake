@@ -478,6 +478,7 @@ class RandomAllocationStrategy : public AllocationStrategy {
  */
 class RankedAllocationStrategy : public RandomAllocationStrategy {
    protected:
+    //  按分数排名，然后得到 top replica_num 个副本
     template <typename ScoreFn>
     tl::expected<std::vector<Replica>, ErrorCode> AllocateRanked(
         const AllocatorManager& allocator_manager, const size_t slice_length,

@@ -46,13 +46,13 @@ namespace mooncake {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 struct ClassicRdmaCongestionControl::RouteState {
     RouteState(adaptive_congestion_control::Config config, std::string path,
-               const ClassicRdmaCongestionControl *owner)
+               const ClassicRdmaCongestionControl* owner)
         : owner(owner), peer_nic_path(std::move(path)), domain(config) {}
 
-    const ClassicRdmaCongestionControl *const owner;
+    const ClassicRdmaCongestionControl* const owner;
     const std::string peer_nic_path;
     adaptive_congestion_control::DomainState domain;
-    std::atomic<RdmaEndPoint *> endpoint{nullptr};
+    std::atomic<RdmaEndPoint*> endpoint{nullptr};
     std::atomic<uint64_t> endpoint_generation{1};
     std::mutex endpoint_mutex;
 };
@@ -68,51 +68,51 @@ ClassicRdmaCongestionControl::ClassicRdmaCongestionControl(
 
 ClassicRdmaCongestionControl::~ClassicRdmaCongestionControl() = default;
 
-ClassicRdmaCongestionControl::RouteState *ClassicRdmaCongestionControl::route(
-    const std::string &peer_nic_path) {
+ClassicRdmaCongestionControl::RouteState* ClassicRdmaCongestionControl::route(
+    const std::string& peer_nic_path) {
     std::lock_guard<std::mutex> lock(routes_mutex_);
-    auto &entry = routes_[peer_nic_path];
+    auto& entry = routes_[peer_nic_path];
     if (!entry) {
         entry = std::make_unique<RouteState>(config_, peer_nic_path, this);
     }
     return entry.get();
 }
 
-void ClassicRdmaCongestionControl::prepare(Transport::Slice *slice,
-                                           const std::string &peer_nic_path) {
+void ClassicRdmaCongestionControl::prepare(Transport::Slice* slice,
+                                           const std::string& peer_nic_path) {
     if (!enabled()) return;
-    auto *current_route =
-        static_cast<RouteState *>(slice->rdma_congestion_control_route);
+    auto* current_route =
+        static_cast<RouteState*>(slice->rdma_congestion_control_route);
     if (current_route != nullptr && current_route->owner == this &&
         current_route->peer_nic_path == peer_nic_path) {
         return;
     }
-    RouteState *next_route = route(peer_nic_path);
+    RouteState* next_route = route(peer_nic_path);
     if (current_route != next_route) releaseUnposted(slice);
     slice->rdma_congestion_control_route = next_route;
 }
 
-void ClassicRdmaCongestionControl::prepare(SliceList &slices,
-                                           const std::string &peer_nic_path) {
+void ClassicRdmaCongestionControl::prepare(SliceList& slices,
+                                           const std::string& peer_nic_path) {
     if (!enabled() || slices.empty()) return;
-    auto *next_route = static_cast<RouteState *>(
-        slices.front()->rdma_congestion_control_route);
+    auto* next_route =
+        static_cast<RouteState*>(slices.front()->rdma_congestion_control_route);
     if (next_route == nullptr || next_route->owner != this ||
         next_route->peer_nic_path != peer_nic_path) {
         next_route = route(peer_nic_path);
     }
-    for (auto *slice : slices) {
-        auto *current_route =
-            static_cast<RouteState *>(slice->rdma_congestion_control_route);
+    for (auto* slice : slices) {
+        auto* current_route =
+            static_cast<RouteState*>(slice->rdma_congestion_control_route);
         if (current_route != next_route) releaseUnposted(slice);
         slice->rdma_congestion_control_route = next_route;
     }
 }
 
-void ClassicRdmaCongestionControl::bindEndpoint(Transport::Slice *slice,
-                                                RdmaEndPoint *endpoint) {
-    auto *state =
-        static_cast<RouteState *>(slice->rdma_congestion_control_route);
+void ClassicRdmaCongestionControl::bindEndpoint(Transport::Slice* slice,
+                                                RdmaEndPoint* endpoint) {
+    auto* state =
+        static_cast<RouteState*>(slice->rdma_congestion_control_route);
     if (state == nullptr) return;
     if (state->endpoint.load(std::memory_order_acquire) == endpoint) return;
     std::lock_guard<std::mutex> lock(state->endpoint_mutex);
@@ -125,9 +125,9 @@ void ClassicRdmaCongestionControl::bindEndpoint(Transport::Slice *slice,
 }
 
 void ClassicRdmaCongestionControl::retireEndpoint(
-    const std::string &peer_nic_path, RdmaEndPoint *endpoint) {
+    const std::string& peer_nic_path, RdmaEndPoint* endpoint) {
     if (!enabled()) return;
-    RouteState *state = nullptr;
+    RouteState* state = nullptr;
     {
         std::lock_guard<std::mutex> lock(routes_mutex_);
         auto it = routes_.find(peer_nic_path);
@@ -143,20 +143,20 @@ void ClassicRdmaCongestionControl::retireEndpoint(
     state->endpoint.store(nullptr, std::memory_order_release);
 }
 
-size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
+size_t ClassicRdmaCongestionControl::gate(SliceList& queued) {
     if (!enabled() || queued.empty()) return queued.size();
     size_t admitted_count = 0;
     size_t cursor = 0;
-    auto *first_route = static_cast<RouteState *>(
-        queued.front()->rdma_congestion_control_route);
+    auto* first_route =
+        static_cast<RouteState*>(queued.front()->rdma_congestion_control_route);
     bool coalesce = mode_ == adaptive_congestion_control::Mode::kEnforce &&
                     first_route != nullptr &&
                     adaptive_congestion_control::snapshot(first_route->domain)
                             .inflight_bytes != 0;
     while (cursor < queued.size()) {
-        auto *slice = queued[cursor];
-        auto *state =
-            static_cast<RouteState *>(slice->rdma_congestion_control_route);
+        auto* slice = queued[cursor];
+        auto* state =
+            static_cast<RouteState*>(slice->rdma_congestion_control_route);
         if (state != first_route) coalesce = false;
         if (state == nullptr) {
             std::swap(queued[admitted_count++], queued[cursor++]);
@@ -200,11 +200,11 @@ size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
     return retained;
 }
 
-void ClassicRdmaCongestionControl::complete(Transport::Slice *slice,
+void ClassicRdmaCongestionControl::complete(Transport::Slice* slice,
                                             ibv_wc_status status,
                                             uint32_t vendor_error) {
-    auto *state =
-        static_cast<RouteState *>(slice->rdma_congestion_control_route);
+    auto* state =
+        static_cast<RouteState*>(slice->rdma_congestion_control_route);
     if (!slice->rdma_congestion_control_permit.active()) return;
     const bool current_endpoint =
         state != nullptr &&
@@ -224,7 +224,7 @@ void ClassicRdmaCongestionControl::complete(Transport::Slice *slice,
                                           result.outcome, result.scope);
 }
 
-void ClassicRdmaCongestionControl::releaseUnposted(Transport::Slice *slice) {
+void ClassicRdmaCongestionControl::releaseUnposted(Transport::Slice* slice) {
     if (!slice->rdma_congestion_control_permit.active()) return;
     adaptive_congestion_control::complete(
         slice->rdma_congestion_control_permit,
@@ -237,8 +237,8 @@ void ClassicRdmaCongestionControl::tick(uint64_t now_ns) {
     adaptive_congestion_control::controlTick(*device_, now_ns);
 
     std::lock_guard<std::mutex> lock(routes_mutex_);
-    for (auto &entry : routes_) {
-        auto &state = *entry.second;
+    for (auto& entry : routes_) {
+        auto& state = *entry.second;
         adaptive_congestion_control::controlTick(state.domain, now_ns);
     }
 }
@@ -265,7 +265,7 @@ loadClassicCongestionControlConfig() {
 #endif
 
 static std::string resolveBufferLocation(
-    const TransferMetadata::BufferDesc &buffer, uint64_t offset) {
+    const TransferMetadata::BufferDesc& buffer, uint64_t offset) {
     std::string location = buffer.name;
     SegmentsLocationInfo seg_info;
     if (parseSegmentsLocation(buffer.name, seg_info)) {
@@ -275,7 +275,7 @@ static std::string resolveBufferLocation(
     return location;
 }
 
-static const std::string &sourceLocationOrUnknown(Transport::Slice *slice) {
+static const std::string& sourceLocationOrUnknown(Transport::Slice* slice) {
     static const std::string kUnknown = "<unknown>";
     return slice->source_location.empty() ? kUnknown : slice->source_location;
 }
@@ -300,12 +300,12 @@ class ActiveEndpointSetupExecutor {
             running_ = false;
         }
         cv_.notify_all();
-        for (auto &worker : workers_) {
+        for (auto& worker : workers_) {
             if (worker.joinable()) worker.join();
         }
     }
 
-    std::future<int> submit(const std::shared_ptr<RdmaEndPoint> &endpoint) {
+    std::future<int> submit(const std::shared_ptr<RdmaEndPoint>& endpoint) {
         std::packaged_task<int()> task(
             [endpoint] { return endpoint->setupConnectionsByActive(); });
         auto future = task.get_future();
@@ -343,7 +343,7 @@ class ActiveEndpointSetupExecutor {
     bool running_;
 };
 
-static ActiveEndpointSetupExecutor &activeEndpointSetupExecutor() {
+static ActiveEndpointSetupExecutor& activeEndpointSetupExecutor() {
     constexpr size_t kActiveEndpointSetupThreadCount = 8;
     static ActiveEndpointSetupExecutor executor(
         kActiveEndpointSetupThreadCount);
@@ -351,10 +351,10 @@ static ActiveEndpointSetupExecutor &activeEndpointSetupExecutor() {
 }
 
 static ActiveEndpointSetupResult setupEndpointByActiveOutsideLifecycleGate(
-    RdmaContext &context, const std::string &peer_nic_path,
-    const std::shared_ptr<RdmaEndPoint> &endpoint,
-    std::unique_lock<std::mutex> &endpoint_lifecycle_lock,
-    const std::function<int()> &drain_cq_while_waiting) {
+    RdmaContext& context, const std::string& peer_nic_path,
+    const std::shared_ptr<RdmaEndPoint>& endpoint,
+    std::unique_lock<std::mutex>& endpoint_lifecycle_lock,
+    const std::function<int()>& drain_cq_while_waiting) {
     const bool had_lifecycle_gate = endpoint_lifecycle_lock.owns_lock();
     if (had_lifecycle_gate) endpoint_lifecycle_lock.unlock();
 
@@ -389,7 +389,7 @@ static ActiveEndpointSetupResult setupEndpointByActiveOutsideLifecycleGate(
             }
         }
         ret = setup_future.get();
-    } catch (const std::exception &ex) {
+    } catch (const std::exception& ex) {
         LOG(ERROR) << "Worker: Active endpoint setup threw: " << ex.what();
     } catch (...) {
         LOG(ERROR)
@@ -402,12 +402,12 @@ static ActiveEndpointSetupResult setupEndpointByActiveOutsideLifecycleGate(
                      endpoint->active() && !endpoint->retired()};
 }
 
-static int selectPeerDevice(RdmaTransport::SegmentDesc *peer_segment_desc,
+static int selectPeerDevice(RdmaTransport::SegmentDesc* peer_segment_desc,
                             uint64_t offset, size_t length,
-                            const std::string &local_hca, int &buffer_id,
-                            int &device_id, int retry_count = 0,
+                            const std::string& local_hca, int& buffer_id,
+                            int& device_id, int retry_count = 0,
                             int hint_buffer_id = -1, int hint_device_id = -1) {
-    const auto &config = globalConfig();
+    const auto& config = globalConfig();
     int ret = 0;
     if (config.enable_hca_peer_affinity) {
         ret = RdmaTransport::selectDeviceByLocalHca(
@@ -430,7 +430,7 @@ static int selectPeerDevice(RdmaTransport::SegmentDesc *peer_segment_desc,
             peer_segment_desc->buffers[buffer_id].rkey.size()) {
         LOG(ERROR) << "[RDMA] No rkey for MR access: seg="
                    << (peer_segment_desc ? peer_segment_desc->name : "null")
-                   << " addr=" << (void *)offset << " len=" << length;
+                   << " addr=" << (void*)offset << " len=" << length;
         return ERR_ADDRESS_NOT_REGISTERED;
     }
 
@@ -449,7 +449,9 @@ static int selectPeerDevice(RdmaTransport::SegmentDesc *peer_segment_desc,
     return 0;
 }
 
-WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
+// rdma_context -> worker_pool
+// WorkerPool 初始化的时候即异步地其中了 polling 的后台线程
+WorkerPool::WorkerPool(RdmaContext& context, int numa_socket_id)
     : context_(context),
       numa_socket_id_(numa_socket_id),
       worker_count_(context.transferWorkerCount()),
@@ -473,7 +475,7 @@ WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
         std::thread(std::bind(&WorkerPool::monitorWorker, this)));
 }
 
-int WorkerPool::postingThreadForPeer(const std::string &peer_nic_path) const {
+int WorkerPool::postingThreadForPeer(const std::string& peer_nic_path) const {
     return context_.postingThreadForPeer(peer_nic_path);
 }
 
@@ -482,14 +484,14 @@ int WorkerPool::cqIndexForPostingThread(int thread_id) const {
 }
 
 void WorkerPool::enqueueSlicesToOwner(int owner_thread,
-                                      const SliceList &slices) {
+                                      const SliceList& slices) {
     if (slices.empty()) return;
     std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[owner_thread]);
-    auto &queues = worker_slice_queue_[owner_thread];
-    const std::string *last_path = nullptr;
-    SliceList *dst = nullptr;
-    for (auto *slice : slices) {
-        const std::string &path = slice->peerNicPath();
+    auto& queues = worker_slice_queue_[owner_thread];
+    const std::string* last_path = nullptr;
+    SliceList* dst = nullptr;
+    for (auto* slice : slices) {
+        const std::string& path = slice->peerNicPath();
         if (dst == nullptr || *last_path != path) {
             last_path = &path;
             dst = &queues[path];
@@ -498,7 +500,7 @@ void WorkerPool::enqueueSlicesToOwner(int owner_thread,
     }
 }
 
-void WorkerPool::enqueueSliceToOwner(Transport::Slice *slice) {
+void WorkerPool::enqueueSliceToOwner(Transport::Slice* slice) {
     const int owner_thread = postingThreadForPeer(slice->peerNicPath());
     if (owner_thread < 0 || owner_thread >= worker_count_) {
         LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
@@ -519,12 +521,13 @@ WorkerPool::~WorkerPool() {
     if (workers_running_) {
         cond_var_.notify_all();
         workers_running_.store(false);
-        for (auto &entry : worker_thread_) entry.join();
+        for (auto& entry : worker_thread_) entry.join();
     }
 }
 
+// 根据筛选得到的
 int WorkerPool::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
+    const std::vector<Transport::Slice*>& slice_list) {
 #ifdef CONFIG_CACHE_SEGMENT_DESC
     thread_local uint64_t tl_last_cache_ts = getCurrentTimeInNano();
     thread_local std::unordered_map<SegmentID,
@@ -537,7 +540,7 @@ int WorkerPool::submitPostSend(
         tl_last_cache_ts = current_ts;
     }
 
-    for (auto &slice : slice_list) {
+    for (auto& slice : slice_list) {
         auto target_id = slice->target_id;
         if (!segment_desc_map.count(target_id)) {
             segment_desc_map[target_id] =
@@ -553,7 +556,7 @@ int WorkerPool::submitPostSend(
 #else
     std::unordered_map<SegmentID, std::shared_ptr<RdmaTransport::SegmentDesc>>
         segment_desc_map;
-    for (auto &slice : slice_list) {
+    for (auto& slice : slice_list) {
         auto target_id = slice->target_id;
         if (!segment_desc_map.count(target_id))
             segment_desc_map[target_id] =
@@ -568,7 +571,7 @@ int WorkerPool::submitPostSend(
     int last_buffer_id = -1;
     int last_device_id = -1;
     SegmentID last_target_id = static_cast<SegmentID>(-1);
-    for (auto &slice : slice_list) {
+    for (auto& slice : slice_list) {
         if (failed_target_ids.count(slice->target_id)) {
             auto ts = failed_target_ids[slice->target_id];
             if (getCurrentTimeInNano() - ts < 100000000ull) {
@@ -578,7 +581,7 @@ int WorkerPool::submitPostSend(
                 failed_target_ids.erase(slice->target_id);
             }
         }
-        auto &peer_segment_desc = segment_desc_map[slice->target_id];
+        auto& peer_segment_desc = segment_desc_map[slice->target_id];
         int buffer_id, device_id;
         if (slice->target_id != last_target_id) {
             last_buffer_id = -1;
@@ -624,7 +627,7 @@ int WorkerPool::submitPostSend(
         }
         slice->rdma.dest_rkey =
             peer_segment_desc->buffers[buffer_id].rkey[device_id];
-        const std::string *peer_nic_path =
+        const std::string* peer_nic_path =
             &peer_segment_desc->internedNicPath(static_cast<size_t>(device_id));
 
         // If selected rail is paused, try alternative devices
@@ -637,7 +640,7 @@ int WorkerPool::submitPostSend(
                         peer_segment_desc->buffers[buffer_id].rkey.size()) {
                     continue;
                 }
-                const auto &alt_path =
+                const auto& alt_path =
                     peer_segment_desc->internedNicPath(alt_dev_id);
                 if (isRailAvailable(alt_path)) {
                     device_id = static_cast<int>(alt_dev_id);
@@ -668,22 +671,23 @@ int WorkerPool::submitPostSend(
                     << peer_segment_desc->devices[device_id].name
                     << ", target_id=" << slice->target_id
                     << ", source_addr=" << slice->source_addr << ", dest_addr="
-                    << reinterpret_cast<void *>(slice->rdma.dest_addr)
+                    << reinterpret_cast<void*>(slice->rdma.dest_addr)
                     << ", length=" << slice->length;
         }
         prepared_slice_list.push_back(slice);
         submitted_slice_count++;
     }
 
+    // 入队准备好传输的 slice_list
     enqueuePreparedSlices(prepared_slice_list, submitted_slice_count);
 
     return 0;
 }
 
-void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
+void WorkerPool::enqueuePreparedSlices(const SliceList& slice_list,
                                        uint64_t submitted_slice_count) {
     std::vector<SliceList> by_owner(static_cast<size_t>(worker_count_));
-    for (auto *slice : slice_list) {
+    for (auto* slice : slice_list) {
         const int owner_thread = postingThreadForPeer(slice->peerNicPath());
         if (owner_thread < 0 || owner_thread >= worker_count_) {
             LOG(ERROR) << "Invalid RDMA worker owner " << owner_thread
@@ -708,14 +712,14 @@ void WorkerPool::enqueuePreparedSlices(const SliceList &slice_list,
 }
 
 int WorkerPool::submitPreparedPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
+    const std::vector<Transport::Slice*>& slice_list) {
     // Called by a different local RNIC's worker during local failover. The
     // slice already carries the chosen peer_nic_path and refreshed local lkey,
     // so enqueue it directly instead of running remote-path selection again.
     SliceList prepared_slice_list;
     uint64_t submitted_slice_count = 0;
 
-    for (auto &slice : slice_list) {
+    for (auto& slice : slice_list) {
         if (slice->peerNicPath().empty()) {
             slice->markFailed();
             continue;
@@ -791,7 +795,7 @@ void WorkerPool::resetContextBreaker(bool context_active) {
 }
 
 void WorkerPool::trackPostedSlices(
-    const std::vector<Transport::Slice *> &slice_list, size_t first,
+    const std::vector<Transport::Slice*>& slice_list, size_t first,
     size_t count) {
     if (!globalConfig().track_rdma_posted_slices) return;
 
@@ -801,7 +805,7 @@ void WorkerPool::trackPostedSlices(
 }
 
 void WorkerPool::untrackPostedSlices(
-    const std::vector<Transport::Slice *> &slice_list, size_t first,
+    const std::vector<Transport::Slice*>& slice_list, size_t first,
     size_t count) {
     if (!globalConfig().track_rdma_posted_slices) return;
 
@@ -811,12 +815,12 @@ void WorkerPool::untrackPostedSlices(
 }
 
 void WorkerPool::performPostSend(int thread_id) {
-    auto &local_slice_queue = collective_slice_queue_[thread_id];
+    auto& local_slice_queue = collective_slice_queue_[thread_id];
     {
         std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[thread_id]);
-        for (auto &entry : worker_slice_queue_[thread_id]) {
+        for (auto& entry : worker_slice_queue_[thread_id]) {
             if (entry.second.empty()) continue;
-            auto &local_entry = local_slice_queue[entry.first];
+            auto& local_entry = local_slice_queue[entry.first];
             local_entry.insert(local_entry.end(), entry.second.begin(),
                                entry.second.end());
         }
@@ -829,7 +833,7 @@ void WorkerPool::performPostSend(int thread_id) {
     if (!context_.active()) {
         auto local_slice_queue_clone = local_slice_queue;
         local_slice_queue.clear();
-        for (auto &entry : local_slice_queue_clone)
+        for (auto& entry : local_slice_queue_clone)
             redispatch(entry.second, thread_id, true);
         return;
     }
@@ -843,7 +847,7 @@ void WorkerPool::performPostSend(int thread_id) {
         auto local_slice_queue_clone = local_slice_queue;
         local_slice_queue.clear();
         bool handoff_to_local_worker = !context_.active();
-        for (auto &entry : local_slice_queue_clone)
+        for (auto& entry : local_slice_queue_clone)
             redispatch(entry.second, thread_id, handoff_to_local_worker);
         return;
     }
@@ -860,11 +864,11 @@ void WorkerPool::performPostSend(int thread_id) {
 #endif
 
     SliceList failed_slice_list;
-    for (auto &entry : local_slice_queue) {
+    for (auto& entry : local_slice_queue) {
         if (entry.second.empty()) continue;
 
 #ifdef USE_FAKE_POST_SEND
-        for (auto &slice : entry.second) slice->markSuccess();
+        for (auto& slice : entry.second) slice->markSuccess();
         processed_slice_count_.fetch_add(entry.second.size());
         entry.second.clear();
 #else
@@ -876,14 +880,14 @@ void WorkerPool::performPostSend(int thread_id) {
         // deadline; only a genuine connection/QP failure can arm or extend it.
         if (!isRailAvailable(entry.first) ||
             context_.isConnectPaused(entry.first)) {
-            for (auto &slice : entry.second) failed_slice_list.push_back(slice);
+            for (auto& slice : entry.second) failed_slice_list.push_back(slice);
             entry.second.clear();
             continue;
         }
         auto endpoint_lifecycle_lock =
             context_.lockEndpointLifecycle(entry.first);
 #ifdef CONFIG_CACHE_ENDPOINT
-        auto &endpoint = endpoint_map[entry.first];
+        auto& endpoint = endpoint_map[entry.first];
         if (endpoint == nullptr || !endpoint->active())
             endpoint = context_.endpoint(entry.first,
                                          cqIndexForPostingThread(thread_id));
@@ -892,7 +896,7 @@ void WorkerPool::performPostSend(int thread_id) {
             context_.endpoint(entry.first, cqIndexForPostingThread(thread_id));
 #endif
         if (!endpoint) {
-            for (auto &slice : entry.second) failed_slice_list.push_back(slice);
+            for (auto& slice : entry.second) failed_slice_list.push_back(slice);
             entry.second.clear();
             continue;
         }
@@ -911,7 +915,7 @@ void WorkerPool::performPostSend(int thread_id) {
 #ifdef CONFIG_CACHE_ENDPOINT
                 endpoint.reset();
 #endif
-                for (auto &slice : entry.second)
+                for (auto& slice : entry.second)
                     failed_slice_list.push_back(slice);
                 entry.second.clear();
                 continue;
@@ -925,7 +929,7 @@ void WorkerPool::performPostSend(int thread_id) {
                 // this context is already known inactive.
                 bool local_context_inactive = !context_.active();
                 bool has_peer_alternative = false;
-                for (auto &slice : entry.second) {
+                for (auto& slice : entry.second) {
                     if (hasAvailablePeerRailAlternative(slice, entry.first)) {
                         has_peer_alternative = true;
                         break;
@@ -954,7 +958,7 @@ void WorkerPool::performPostSend(int thread_id) {
                                                             endpoint.get());
 #endif
                 context_.deleteEndpointByPtr(endpoint.get());
-                for (auto &slice : entry.second) {
+                for (auto& slice : entry.second) {
                     if (!has_peer_alternative && local_context_inactive &&
                         tryHandoffToAnotherLocalWorker(slice)) {
                         processed_slice_count_++;
@@ -978,7 +982,7 @@ void WorkerPool::performPostSend(int thread_id) {
                                                             endpoint.get());
 #endif
                 context_.deleteEndpointByPtr(endpoint.get());
-                for (auto &slice : entry.second)
+                for (auto& slice : entry.second)
                     failed_slice_list.push_back(slice);
                 entry.second.clear();
             }
@@ -1014,7 +1018,7 @@ void WorkerPool::performPostSend(int thread_id) {
         } else {
 #endif
             auto auto_gid_token = endpoint->autoGidCompletionToken();
-            for (auto *slice : entry.second) {
+            for (auto* slice : entry.second) {
                 slice->rdma.endpoint = endpoint.get();
                 slice->rdma.auto_gid_token = auto_gid_token;
             }
@@ -1034,16 +1038,17 @@ void WorkerPool::performPostSend(int thread_id) {
 #endif
     }
 
+    // 对失败传输的 slice 执行重试 or mark failed
     if (!failed_slice_list.empty()) {
         SliceList retry_list;
         SliceList local_retry_list;
-        for (auto &slice : failed_slice_list) {
+        for (auto& slice : failed_slice_list) {
             if (shouldRetrySlice(slice)) {
                 if (!context_.active())
                     local_retry_list.push_back(slice);
                 else
                     retry_list.push_back(slice);
-            } else {
+            } else {  // 重试失败的才会兜底走 mark failed
                 slice->markFailed();
                 processed_slice_count_++;
             }
@@ -1056,6 +1061,8 @@ void WorkerPool::performPostSend(int thread_id) {
     }
 }
 
+// poll 的方式拉取已经完成的任务
+// 根据拉取完成的任务进行标记和完成
 int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     if (context_.cqCount() <= 0) return 0;
     if (thread_id < 0 || thread_id >= worker_count_) return 0;
@@ -1090,9 +1097,9 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
 
     int wr_retired = 0;
     const bool use_fifo = globalConfig().rdma_signal_interval > 1;
-    std::vector<Transport::Slice *> drained;
+    std::vector<Transport::Slice*> drained;
     for (int i = 0; i < nr_poll; ++i) {
-        Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
+        Transport::Slice* completed = (Transport::Slice*)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
         drained.clear();
@@ -1112,7 +1119,7 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         wr_retired += static_cast<int>(drained.size());
         if (globalConfig().track_rdma_posted_slices) {
             std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-            for (auto *slice : drained) posted_slices_.erase(slice);
+            for (auto* slice : drained) posted_slices_.erase(slice);
         }
         const ibv_wc_status prefix_status = wc[i].status == IBV_WC_WR_FLUSH_ERR
                                                 ? IBV_WC_WR_FLUSH_ERR
@@ -1133,8 +1140,9 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
     return nr_poll;
 }
 
+// processCompletions 处理中间部分
 void WorkerPool::processCompletions(int thread_id,
-                                    const std::vector<ibv_wc> &wc_list,
+                                    const std::vector<ibv_wc>& wc_list,
                                     bool defer_local_redispatch) {
     // Slices this call drove to a terminal state, successes and
     // retry-exhausted failures alike; folded into processed_slice_count_,
@@ -1147,7 +1155,7 @@ void WorkerPool::processCompletions(int thread_id,
     // still move data, including IBV_WC_WR_FLUSH_ERR, which only reports WRs
     // the hardware discarded after the QP had already entered ERR.
     int succeeded_slice_count = 0;
-    auto finalize_slice = [&](Transport::Slice *slice, bool success) {
+    auto finalize_slice = [&](Transport::Slice* slice, bool success) {
         if (success) {
             slice->markSuccess();
             succeeded_slice_count++;
@@ -1156,7 +1164,7 @@ void WorkerPool::processCompletions(int thread_id,
         }
         processed_slice_count++;
     };
-    std::unordered_set<RdmaEndPoint *> local_failed_endpoints;
+    std::unordered_set<RdmaEndPoint*> local_failed_endpoints;
     // Peer NIC paths already charged a local-fault error this pass. A QP that
     // takes a local fault completes every WR it still holds, so one burst must
     // count as one error against the path, not one per slice.
@@ -1165,8 +1173,8 @@ void WorkerPool::processCompletions(int thread_id,
     SliceList failed_slice_list;
     SliceList local_failed_slice_list;
 
-    for (const auto &wc : wc_list) {
-        Transport::Slice *slice = (Transport::Slice *)wc.wr_id;
+    for (const auto& wc : wc_list) {
+        Transport::Slice* slice = (Transport::Slice*)wc.wr_id;
         assert(slice);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         if (adaptive_congestion_control_.enabled())
@@ -1212,14 +1220,14 @@ void WorkerPool::processCompletions(int thread_id,
                        << slice->opcode
                        << ", source_addr: " << slice->source_addr
                        << ", length: " << slice->length
-                       << ", dest_addr: " << (void *)slice->rdma.dest_addr
+                       << ", dest_addr: " << (void*)slice->rdma.dest_addr
                        << ", local_nic: " << context_.deviceName()
                        << ", peer_nic: " << slice->peerNicPath()
                        << ", dest_rkey: " << slice->rdma.dest_rkey
                        << ", retry_cnt: " << slice->rdma.retry_cnt
                        << ", max_retry_cnt: " << slice->rdma.max_retry_cnt
                        << "): " << ibv_wc_status_str(wc.status);
-            auto *retry_list = &failed_slice_list;
+            auto* retry_list = &failed_slice_list;
             const bool local_wc_failure = isLocalWcFailure(wc);
             if (!context_.active() || local_wc_failure) {
                 // A local completion fault retires the endpoint, and the slice
@@ -1301,7 +1309,7 @@ void WorkerPool::processCompletions(int thread_id,
     }
 }
 
-bool WorkerPool::recordAutoGidDataPathFailure(Transport::Slice *slice) {
+bool WorkerPool::recordAutoGidDataPathFailure(Transport::Slice* slice) {
     const auto token = slice->rdma.auto_gid_token;
     if (!token.valid || !context_.autoGidSelectionEnabled() ||
         globalConfig().auto_gid_max_retries <= 0) {
@@ -1314,7 +1322,7 @@ bool WorkerPool::recordAutoGidDataPathFailure(Transport::Slice *slice) {
            action != AutoGidDataPathAction::kUnavailable;
 }
 
-void WorkerPool::recordAutoGidDataPathSuccess(Transport::Slice *slice) {
+void WorkerPool::recordAutoGidDataPathSuccess(Transport::Slice* slice) {
     const auto token = slice->rdma.auto_gid_token;
     if (!token.valid) return;
     context_.recordAutoGidCompletion(slice->peerNicPath(),
@@ -1322,7 +1330,7 @@ void WorkerPool::recordAutoGidDataPathSuccess(Transport::Slice *slice) {
                                      /*success=*/true);
 }
 
-void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
+void WorkerPool::redispatch(std::vector<Transport::Slice*>& slice_list,
                             int thread_id, bool handoff_to_local_worker,
                             bool defer_local_redispatch) {
     std::unordered_map<SegmentID, std::shared_ptr<Transport::SegmentDesc>>
@@ -1332,7 +1340,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     // Local handoff keeps the peer RNIC fixed and only switches source RNIC, so
     // it can skip this lookup.
     if (!handoff_to_local_worker) {
-        for (auto &slice : slice_list) {
+        for (auto& slice : slice_list) {
             auto target_id = slice->target_id;
             if (!segment_desc_map.count(target_id)) {
                 segment_desc_map[target_id] =
@@ -1342,7 +1350,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
         }
     }
 
-    for (auto &slice : slice_list) {
+    for (auto& slice : slice_list) {
         if (slice->rdma.retry_cnt >= slice->rdma.max_retry_cnt) {
             slice->markFailed();
             processed_slice_count_++;
@@ -1362,7 +1370,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
 
             // Remote-side/default policy: keep local context fixed and switch
             // remote path.
-            auto &peer_segment_desc = segment_desc_map[slice->target_id];
+            auto& peer_segment_desc = segment_desc_map[slice->target_id];
             int buffer_id, device_id;
             if (!peer_segment_desc ||
                 selectPeerDevice(peer_segment_desc.get(), slice->rdma.dest_addr,
@@ -1371,7 +1379,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
                 LOG(ERROR) << "Worker: Cannot redispatch slice for target "
                            << slice->target_id
                            << ", peer segment unavailable or no target RNIC, "
-                           << "dest_addr=" << (void *)slice->rdma.dest_addr
+                           << "dest_addr=" << (void*)slice->rdma.dest_addr
                            << ", length=" << slice->length
                            << ", retry_cnt=" << slice->rdma.retry_cnt;
                 slice->markFailed();
@@ -1380,7 +1388,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
             }
             slice->rdma.dest_rkey =
                 peer_segment_desc->buffers[buffer_id].rkey[device_id];
-            const std::string *peer_nic_path =
+            const std::string* peer_nic_path =
                 &peer_segment_desc->internedNicPath(
                     static_cast<size_t>(device_id));
             if (!isRailAvailable(*peer_nic_path)) {
@@ -1393,7 +1401,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
                             peer_segment_desc->buffers[buffer_id].rkey.size()) {
                         continue;
                     }
-                    const auto &alt_path =
+                    const auto& alt_path =
                         peer_segment_desc->internedNicPath(alt_dev_id);
                     if (isRailAvailable(alt_path)) {
                         device_id = static_cast<int>(alt_dev_id);
@@ -1431,7 +1439,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
                         << ", target_id=" << slice->target_id
                         << ", source_addr=" << slice->source_addr
                         << ", dest_addr="
-                        << reinterpret_cast<void *>(slice->rdma.dest_addr)
+                        << reinterpret_cast<void*>(slice->rdma.dest_addr)
                         << ", length=" << slice->length
                         << ", retry_cnt=" << slice->rdma.retry_cnt;
             }
@@ -1454,13 +1462,13 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
     }
 }
 
-bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
+bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice* slice) {
     // Local failover changes only the source RNIC. Keep target_id,
     // peer_nic_path, dest_addr, and dest_rkey intact; only replace source_lkey
     // for the selected alternate local context.
     auto local_segment_desc =
         context_.engine().meta()->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    auto &contexts = context_.engine().context_list_;
+    auto& contexts = context_.engine().context_list_;
     if (!local_segment_desc || contexts.size() <= 1) {
         return false;
     }
@@ -1482,12 +1490,12 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
                         static_cast<int>(contexts.size());
         if (device_id == current_ctx_id) continue;
 
-        auto &alt_ctx = contexts[device_id];
+        auto& alt_ctx = contexts[device_id];
         if (!alt_ctx || !alt_ctx->active()) continue;
 
         int buffer_id = -1;
         for (size_t idx = 0; idx < local_segment_desc->buffers.size(); ++idx) {
-            auto &buffer = local_segment_desc->buffers[idx];
+            auto& buffer = local_segment_desc->buffers[idx];
             auto source = reinterpret_cast<uint64_t>(slice->source_addr);
             auto buffer_start = reinterpret_cast<uint64_t>(buffer.addr);
             auto buffer_end = buffer_start + buffer.length;
@@ -1511,7 +1519,7 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
         slice->rdma.endpoint = nullptr;
         slice->ts = 0;
 
-        std::vector<Transport::Slice *> handoff{slice};
+        std::vector<Transport::Slice*> handoff{slice};
         alt_ctx->worker_pool_->submitPreparedPostSend(handoff);
 
         VLOG(1) << "Local-side retry handed slice from worker pool on "
@@ -1532,6 +1540,7 @@ bool WorkerPool::hasOutstandingCq(int thread_id) {
                std::memory_order_relaxed) > 0;
 }
 
+// 工作池
 void WorkerPool::transferWorker(int thread_id) {
     bindToSocket(numa_socket_id_);
     // Busy-poll this long after the pool goes idle before parking
@@ -1563,6 +1572,7 @@ void WorkerPool::transferWorker(int thread_id) {
             }
             continue;
         }
+
         performPostSend(thread_id);
 #ifndef USE_FAKE_POST_SEND
         performPollCq(thread_id);
@@ -1590,7 +1600,7 @@ int WorkerPool::doProcessContextEvents() {
                      << ibv_event_type_str(event.event_type) << " for context "
                      << context_.deviceName();
         if (event.event_type == IBV_EVENT_QP_FATAL) {
-            auto endpoint_ptr = (RdmaEndPoint *)event.element.qp->qp_context;
+            auto endpoint_ptr = (RdmaEndPoint*)event.element.qp->qp_context;
             auto endpoint = context_.getEndpointByPtr(endpoint_ptr);
 
             /**
@@ -1644,7 +1654,7 @@ void WorkerPool::processContextEventForTest(ibv_event_type event_type) {
 
 bool WorkerPool::handleContextEvent(ibv_event_type event_type,
                                     bool injected_for_test,
-                                    struct ibv_async_event *event) {
+                                    struct ibv_async_event* event) {
     if (event_type == IBV_EVENT_DEVICE_FATAL ||
         event_type == IBV_EVENT_CQ_ERR || event_type == IBV_EVENT_WQ_FATAL ||
         event_type == IBV_EVENT_PORT_ERR ||
@@ -1798,14 +1808,14 @@ void WorkerPool::resumePausedContext() {
 }
 
 bool WorkerPool::hasAvailablePeerRailAlternative(
-    Transport::Slice *slice, const std::string &failed_peer_path) {
+    Transport::Slice* slice, const std::string& failed_peer_path) {
     auto peer_segment_desc =
         context_.engine().meta()->getSegmentDescByID(slice->target_id, false);
     if (!peer_segment_desc) return false;
 
     int buffer_id = -1;
     for (size_t idx = 0; idx < peer_segment_desc->buffers.size(); ++idx) {
-        auto &buffer = peer_segment_desc->buffers[idx];
+        auto& buffer = peer_segment_desc->buffers[idx];
         uint64_t buffer_start = reinterpret_cast<uint64_t>(buffer.addr);
         uint64_t buffer_end = buffer_start + buffer.length;
         if (buffer_start <= slice->rdma.dest_addr &&
@@ -1821,7 +1831,7 @@ bool WorkerPool::hasAvailablePeerRailAlternative(
         if (dev_id >= peer_segment_desc->buffers[buffer_id].rkey.size()) {
             continue;
         }
-        const auto &peer_path = peer_segment_desc->internedNicPath(dev_id);
+        const auto& peer_path = peer_segment_desc->internedNicPath(dev_id);
         if (peer_path != failed_peer_path && isRailAvailable(peer_path)) {
             return true;
         }
@@ -1837,7 +1847,7 @@ void WorkerPool::refreshPublishedLocalTopology() {
 
     auto updated_desc = std::make_shared<RdmaTransport::SegmentDesc>(*desc);
     updated_desc->topology = *context_.engine().local_topology_;
-    for (const auto &context : context_.engine().context_list_) {
+    for (const auto& context : context_.engine().context_list_) {
         if (context->active()) continue;
         updated_desc->topology.disableDevice(context->deviceName());
     }
@@ -1954,14 +1964,14 @@ void WorkerPool::monitorWorker() {
                         size_t slice_count = 0;
                         uint64_t total_bytes = 0;
                         uint64_t oldest_post_ts = 0;
-                        void *sample_source_addr = nullptr;
+                        void* sample_source_addr = nullptr;
                         uint64_t sample_dest_addr = 0;
                     };
                     std::unordered_map<std::string, StuckGroup> stuck_groups;
                     {
                         std::lock_guard<std::mutex> lock(posted_slices_mutex_);
-                        for (auto *slice : posted_slices_) {
-                            auto &group = stuck_groups[slice->peerNicPath()];
+                        for (auto* slice : posted_slices_) {
+                            auto& group = stuck_groups[slice->peerNicPath()];
                             group.slice_count++;
                             group.total_bytes += slice->length;
                             if (group.oldest_post_ts == 0 ||
@@ -1974,8 +1984,8 @@ void WorkerPool::monitorWorker() {
                             }
                         }
                     }
-                    for (const auto &entry : stuck_groups) {
-                        const auto &group = entry.second;
+                    for (const auto& entry : stuck_groups) {
+                        const auto& group = entry.second;
                         const uint64_t oldest_age_ms =
                             group.oldest_post_ts > 0 &&
                                     current_ts > group.oldest_post_ts
@@ -1990,7 +2000,7 @@ void WorkerPool::monitorWorker() {
                             << ", oldest_post_age_ms=" << oldest_age_ms
                             << ", sample_source_addr="
                             << group.sample_source_addr << ", sample_dest_addr="
-                            << reinterpret_cast<void *>(group.sample_dest_addr);
+                            << reinterpret_cast<void*>(group.sample_dest_addr);
                     }
                 }
                 last_timeout_log_ns = current_ts;
@@ -2016,10 +2026,10 @@ void WorkerPool::monitorWorker() {
     }
 }
 
-void WorkerPool::markRailFailed(const std::string &peer_nic_path,
+void WorkerPool::markRailFailed(const std::string& peer_nic_path,
                                 bool immediate_pause) {
     std::lock_guard<std::mutex> lock(rail_state_lock_);
-    auto &state = rail_states_[peer_nic_path];
+    auto& state = rail_states_[peer_nic_path];
     uint64_t now = getCurrentTimeInNano();
     // Only errors close together are consecutive. error_count is otherwise
     // never cleared until a pause expires, so isolated failures spread over
@@ -2045,7 +2055,7 @@ void WorkerPool::markRailFailed(const std::string &peer_nic_path,
     }
 }
 
-bool WorkerPool::isRailAvailable(const std::string &peer_nic_path) {
+bool WorkerPool::isRailAvailable(const std::string& peer_nic_path) {
     if (paused_rail_count_.load(std::memory_order_acquire) == 0) return true;
     std::lock_guard<std::mutex> lock(rail_state_lock_);
     // Drop every expired pause while the lock is already held. Otherwise a
@@ -2053,8 +2063,8 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path) {
     // force every later healthy-path check through this lock.
     const uint64_t now = getCurrentTimeInNano();
     int expired = 0;
-    for (auto &entry : rail_states_) {
-        auto &state = entry.second;
+    for (auto& entry : rail_states_) {
+        auto& state = entry.second;
         if (state.pause_until_ns != 0 && now >= state.pause_until_ns) {
             state.error_count = 0;
             state.pause_until_ns = 0;
@@ -2071,12 +2081,12 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path) {
 
 // Unified retry logic: increment retry count and return whether retry is
 // allowed
-bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
+bool WorkerPool::shouldRetrySlice(Transport::Slice* slice) {
     slice->rdma.retry_cnt++;
     return slice->rdma.retry_cnt < slice->rdma.max_retry_cnt;
 }
 
-bool WorkerPool::isLocalWcFailure(const ibv_wc &wc) {
+bool WorkerPool::isLocalWcFailure(const ibv_wc& wc) {
     // IBV_WC_GENERAL_ERR is intentionally not treated as a local RNIC failure.
     // Providers use it for broad connection/path failures too, and disabling
     // the local context here can mask endpoint GID reprobe and remote rail
@@ -2103,8 +2113,8 @@ bool WorkerPool::isLocalWcFailure(const ibv_wc &wc) {
     }
 }
 
-void WorkerPool::handleLocalFailure(const std::string &peer_nic_path,
-                                    RdmaEndPoint *endpoint) {
+void WorkerPool::handleLocalFailure(const std::string& peer_nic_path,
+                                    RdmaEndPoint* endpoint) {
     // Local completion faults can be caused by a poisoned QP/MR as well as a
     // bad RNIC. Retry this slice elsewhere, but only disable the whole context
     // after repeated local failures or an async port/device event.

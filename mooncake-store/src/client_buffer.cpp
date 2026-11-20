@@ -128,6 +128,7 @@ std::vector<Slice> split_into_slices(BufferHandle& handle) {
     return split_into_slices(base, length);
 }
 
+// 将一个大的 buffer 切分为若干个 slices
 std::vector<Slice> split_into_slices(void* buffer, size_t length) {
     std::vector<Slice> slices;
     auto base = static_cast<uint8_t*>(buffer);

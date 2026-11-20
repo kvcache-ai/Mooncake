@@ -43,11 +43,11 @@ constexpr uint8_t kMaxHopLimit = 16;
 constexpr uint8_t kTimeout = 14;
 constexpr uint8_t kRetryCount = 7;
 
-static void fillLocalHandshakeDesc(RdmaContext &context,
-                                   const std::string &peer_nic,
-                                   const std::vector<uint32_t> &qp_num,
-                                   const PeerAutoGidSelection &gid_selection,
-                                   RdmaEndPoint::HandShakeDesc &local_desc) {
+static void fillLocalHandshakeDesc(RdmaContext& context,
+                                   const std::string& peer_nic,
+                                   const std::vector<uint32_t>& qp_num,
+                                   const PeerAutoGidSelection& gid_selection,
+                                   RdmaEndPoint::HandShakeDesc& local_desc) {
     local_desc.local_nic_path = context.nicPath();
     local_desc.local_lid = context.lid();
     local_desc.local_gid = gid_selection.selection.gid;
@@ -59,7 +59,7 @@ static void fillLocalHandshakeDesc(RdmaContext &context,
     local_desc.reply_msg.clear();
 }
 
-static std::string qpListToString(const std::vector<uint32_t> &qp_num) {
+static std::string qpListToString(const std::vector<uint32_t>& qp_num) {
     std::ostringstream oss;
     oss << "[";
     for (size_t i = 0; i < qp_num.size(); ++i) {
@@ -70,7 +70,7 @@ static std::string qpListToString(const std::vector<uint32_t> &qp_num) {
     return oss.str();
 }
 
-static std::string gidToString(const ibv_gid &gid) {
+static std::string gidToString(const ibv_gid& gid) {
     char buffer[48];
     snprintf(buffer, sizeof(buffer),
              "%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:"
@@ -82,7 +82,7 @@ static std::string gidToString(const ibv_gid &gid) {
     return buffer;
 }
 
-RdmaEndPoint::RdmaEndPoint(RdmaContext &context)
+RdmaEndPoint::RdmaEndPoint(RdmaContext& context)
     : context_(context),
       endpoint_id_(context.allocateEndpointId()),
       status_(INITIALIZING),
@@ -113,7 +113,7 @@ RdmaEndPoint::~RdmaEndPoint() {
     }
 }
 
-int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
+int RdmaEndPoint::construct(ibv_cq* cq, size_t num_qp_list,
                             size_t max_sge_per_wr, size_t max_wr_depth,
                             size_t max_inline_bytes) {
     if (status_.load(std::memory_order_relaxed) != INITIALIZING) {
@@ -123,7 +123,7 @@ int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
 
     qp_list_.resize(num_qp_list);
     cq_ = cq;
-    cq_outstanding_ = static_cast<std::atomic<int> *>(cq->cq_context);
+    cq_outstanding_ = static_cast<std::atomic<int>*>(cq->cq_context);
 
     max_wr_depth_ = (int)max_wr_depth;
     max_sge_per_wr_ = max_sge_per_wr;
@@ -364,7 +364,7 @@ bool RdmaEndPoint::finishDestroy() {
     return true;
 }
 
-void RdmaEndPoint::setPeerNicPath(const std::string &peer_nic_path) {
+void RdmaEndPoint::setPeerNicPath(const std::string& peer_nic_path) {
     RWSpinlock::WriteGuard guard(lock_);
     auto curr_status = status_.load(std::memory_order_relaxed);
     if (curr_status != INITIALIZING && curr_status != UNCONNECTED) {
@@ -392,8 +392,8 @@ Transport::Slice::RdmaCompletionToken RdmaEndPoint::autoGidCompletionToken()
 }
 
 void RdmaEndPoint::rememberConnectedAutoGid(
-    const PeerAutoGidSelection &local_selection,
-    const HandShakeDesc &peer_desc) {
+    const PeerAutoGidSelection& local_selection,
+    const HandShakeDesc& peer_desc) {
     if (!local_selection.recovery_enabled) {
         connected_auto_gid_.reset();
         return;
@@ -410,13 +410,13 @@ bool isLocalNotificationFault(ibv_wc_status status) {
 }
 }  // namespace
 
-bool RdmaEndPoint::notificationFits(const TransferMetadata::NotifyDesc &msg) {
+bool RdmaEndPoint::notificationFits(const TransferMetadata::NotifyDesc& msg) {
     return msg.name.size() <= kNotifySlotBytes - kNotifyHeaderBytes &&
            msg.notify_msg.size() <=
                kNotifySlotBytes - kNotifyHeaderBytes - msg.name.size();
 }
 size_t RdmaEndPoint::encodeNotification(
-    char *slot, const TransferMetadata::NotifyDesc &msg) {
+    char* slot, const TransferMetadata::NotifyDesc& msg) {
     if (!notificationFits(msg)) return 0;
     uint32_t name_size = msg.name.size(), msg_size = msg.notify_msg.size();
     std::memcpy(slot, &name_size, 4);
@@ -426,8 +426,8 @@ size_t RdmaEndPoint::encodeNotification(
                 msg_size);
     return kNotifyHeaderBytes + name_size + msg_size;
 }
-bool RdmaEndPoint::decodeNotification(const char *slot, size_t bytes,
-                                      TransferMetadata::NotifyDesc &msg) {
+bool RdmaEndPoint::decodeNotification(const char* slot, size_t bytes,
+                                      TransferMetadata::NotifyDesc& msg) {
     if (bytes < kNotifyHeaderBytes || bytes > kNotifySlotBytes) return false;
     uint32_t name_size = 0, msg_size = 0;
     std::memcpy(&name_size, slot, 4);
@@ -440,7 +440,7 @@ bool RdmaEndPoint::decodeNotification(const char *slot, size_t bytes,
 }
 
 int RdmaEndPoint::postNotificationReceive(size_t slot) {
-    auto &s = notify_;
+    auto& s = notify_;
     ibv_sge sge{};
     sge.addr = reinterpret_cast<uint64_t>(s.recv_buffer.get() +
                                           slot * kNotifySlotBytes);
@@ -453,7 +453,7 @@ int RdmaEndPoint::postNotificationReceive(size_t slot) {
     return ibv_post_recv(s.qp, &wr, &bad) ? ERR_ENDPOINT : 0;
 }
 int RdmaEndPoint::constructNotification() {
-    auto &s = notify_;
+    auto& s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     s.enabled = true;
     s.error = 0;
@@ -496,15 +496,15 @@ uint32_t RdmaEndPoint::notificationQpNum() const {
     std::lock_guard<std::mutex> guard(notify_.mutex);
     return notify_.qp && !notify_.error ? notify_.qp->qp_num : 0;
 }
-int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
+int RdmaEndPoint::connectNotification(const ibv_gid& gid, uint32_t lid,
                                       uint32_t peer_qp, int local_gid_index) {
-    auto &s = notify_;
+    auto& s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     if (s.error) return s.error;
     if (s.connected)
         return s.peer_qp == peer_qp ? 0 : s.fail(ERR_ENDPOINT, true);
     if (!peer_qp) return s.fail(ERR_NOT_IMPLEMENTED);
-    auto &cfg = globalConfig();
+    auto& cfg = globalConfig();
     ibv_qp_attr attr{};
     attr.qp_state = IBV_QPS_RTR;
     attr.path_mtu = std::min(context_.activeMTU(), cfg.mtu_length);
@@ -548,7 +548,7 @@ int RdmaEndPoint::connectNotification(const ibv_gid &gid, uint32_t lid,
     return 0;
 }
 int RdmaEndPoint::sendNotification(
-    const TransferMetadata::NotifyDesc &message) {
+    const TransferMetadata::NotifyDesc& message) {
     if (!notificationFits(message)) return ERR_NOT_IMPLEMENTED;
     auto started = getCurrentTimeInNano();
     while (connected() && !readyToSend()) {
@@ -557,7 +557,7 @@ int RdmaEndPoint::sendNotification(
             return ERR_ENDPOINT;
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
-    auto &s = notify_;
+    auto& s = notify_;
     std::unique_lock<std::mutex> lock(s.mutex, std::defer_lock);
     {
         RWSpinlock::ReadGuard guard(lock_);
@@ -571,7 +571,7 @@ int RdmaEndPoint::sendNotification(
     });
     if (s.error) return s.error;
     if (!s.connected) return ERR_NOT_IMPLEMENTED;
-    char *data =
+    char* data =
         s.send_buffer.get() + (s.next_send % kNotifySlots) * kNotifySlotBytes;
     size_t bytes = encodeNotification(data, message);
     ibv_sge sge{};
@@ -591,8 +591,8 @@ int RdmaEndPoint::sendNotification(
     return 0;
 }
 void RdmaEndPoint::handleNotificationCompletion(
-    const ibv_wc &wc, std::vector<TransferMetadata::NotifyDesc> &received) {
-    auto &s = notify_;
+    const ibv_wc& wc, std::vector<TransferMetadata::NotifyDesc>& received) {
+    auto& s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     if (!s.qp || wc.qp_num != s.qp->qp_num || s.error) return;
     if (wc.status != IBV_WC_SUCCESS) {
@@ -628,7 +628,7 @@ void RdmaEndPoint::stopNotification() {
     }
 }
 int RdmaEndPoint::closeNotification() {
-    auto &s = notify_;
+    auto& s = notify_;
     std::lock_guard<std::mutex> guard(s.mutex);
     s.fail(ERR_ENDPOINT);
     if (s.qp) {
@@ -654,7 +654,7 @@ bool RdmaEndPoint::notificationNeedsReconnect() const {
     return notify_.reconnect_needed;
 }
 
-void RdmaEndPoint::describeNotification(HandShakeDesc &desc) const {
+void RdmaEndPoint::describeNotification(HandShakeDesc& desc) const {
     desc.notify_qp_num = notificationQpNum();
     desc.ctrl_channel = false;
 }
@@ -932,7 +932,7 @@ int RdmaEndPoint::setupConnectionsByActive() {
                         context_.engine().meta()->getSegmentDescByName(
                             peer_server_name);
                     if (segment_desc) {
-                        for (auto &nic : segment_desc->devices) {
+                        for (auto& nic : segment_desc->devices) {
                             if (nic.name == peer_nic_name) {
                                 ret = doSetupConnection(
                                     nic.gid, nic.lid, peer_desc.qp_num,
@@ -1022,8 +1022,8 @@ int RdmaEndPoint::setupConnectionsByActive() {
     }
 }
 
-int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
-                                            HandShakeDesc &local_desc) {
+int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
+                                            HandShakeDesc& local_desc) {
     RWSpinlock::WriteGuard guard(lock_);
     if (peer_desc.ready_ack) {
         if (!connected()) {
@@ -1117,7 +1117,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
 
     status_.store(CONNECTING, std::memory_order_relaxed);
 
-    auto attempt_setup_with_peer = [&](const std::string &peer_gid,
+    auto attempt_setup_with_peer = [&](const std::string& peer_gid,
                                        uint32_t peer_lid) -> int {
         int auto_gid_retry_count = 0;
         for (;;) {
@@ -1189,7 +1189,7 @@ int RdmaEndPoint::setupConnectionsByPassive(const HandShakeDesc &peer_desc,
         auto segment_desc =
             context_.engine().meta()->getSegmentDescByName(peer_server_name);
         if (segment_desc) {
-            for (auto &nic : segment_desc->devices) {
+            for (auto& nic : segment_desc->devices) {
                 if (nic.name == peer_nic_name) {
                     return attempt_setup_with_peer(nic.gid, nic.lid);
                 }
@@ -1232,7 +1232,7 @@ int RdmaEndPoint::disconnectUnlocked() {
     return 0;
 }
 
-int RdmaEndPoint::resetConnection(const std::string &reason) {
+int RdmaEndPoint::resetConnection(const std::string& reason) {
     auto curr_status = status_.load(std::memory_order_acquire);
     if (curr_status != CONNECTING && !isConnectedStatus(curr_status)) return 0;
     ready_wait_start_ts_.store(0, std::memory_order_relaxed);
@@ -1262,8 +1262,8 @@ bool RdmaEndPoint::readyAckTimedOut() const {
            getCurrentTimeInNano() - start_ts > kReadyAckTimeoutNano;
 }
 
-int RdmaEndPoint::sendReadyAck(const std::string &peer_server_name,
-                               const HandShakeDesc &local_desc) {
+int RdmaEndPoint::sendReadyAck(const std::string& peer_server_name,
+                               const HandShakeDesc& local_desc) {
     HandShakeDesc ready_ack_desc = local_desc;
     ready_ack_desc.ready_ack = true;
 
@@ -1301,7 +1301,7 @@ const std::string RdmaEndPoint::toString() const {
 }
 
 size_t RdmaEndPoint::collectPostedCompletions(
-    Transport::Slice *completed, std::vector<Transport::Slice *> &out) {
+    Transport::Slice* completed, std::vector<Transport::Slice*>& out) {
     RWSpinlock::WriteGuard guard(lock_);
     if (posted_fifo_.empty()) return 0;
     const int qp = completed->rdma.qp_index;
@@ -1316,19 +1316,19 @@ size_t RdmaEndPoint::collectPostedCompletions(
 
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 int RdmaEndPoint::submitPostSend(
-    std::vector<Transport::Slice *> &slice_list,
-    std::vector<Transport::Slice *> &failed_slice_list) {
+    std::vector<Transport::Slice*>& slice_list,
+    std::vector<Transport::Slice*>& failed_slice_list) {
     return submitPostSendLimited(slice_list, failed_slice_list,
                                  slice_list.size());
 }
 
 int RdmaEndPoint::submitPostSendLimited(
-    std::vector<Transport::Slice *> &slice_list,
-    std::vector<Transport::Slice *> &failed_slice_list, size_t max_count) {
+    std::vector<Transport::Slice*>& slice_list,
+    std::vector<Transport::Slice*>& failed_slice_list, size_t max_count) {
 #else
 int RdmaEndPoint::submitPostSend(
-    std::vector<Transport::Slice *> &slice_list,
-    std::vector<Transport::Slice *> &failed_slice_list) {
+    std::vector<Transport::Slice*>& slice_list,
+    std::vector<Transport::Slice*>& failed_slice_list) {
 #endif
     RWSpinlock::WriteGuard guard(lock_);
     if (!active_.load(std::memory_order_acquire) ||
@@ -1339,7 +1339,7 @@ int RdmaEndPoint::submitPostSend(
                                  slice_list.begin() + requested);
         slice_list.erase(slice_list.begin(), slice_list.begin() + requested);
 #else
-        for (auto &slice : slice_list) failed_slice_list.push_back(slice);
+        for (auto& slice : slice_list) failed_slice_list.push_back(slice);
         slice_list.clear();
 #endif
         return 0;
@@ -1359,6 +1359,7 @@ int RdmaEndPoint::submitPostSend(
     const bool use_fifo = signal_interval > 1;
     const int period = rdmaSignalPeriod(signal_interval, max_wr_depth_);
 
+    // 一方面考虑 wr 一方面考虑 cq，防止 cq 过载
     // Charge every posted WR to CQ depth. A failed/flushed WR generates a
     // CQE even without IBV_SEND_SIGNALED, so unsignaled posts cannot exceed
     // max_cqe. The unsignaled win is fewer CQEs on the success path.
@@ -1369,6 +1370,7 @@ int RdmaEndPoint::submitPostSend(
     size_t total_posted = 0;
     size_t cursor = 0;
 
+    // 这里是顺序使用 qp 的
     for (size_t qp_index = 0;
          qp_index < num_qp && cq_remaining > 0 && cursor < requested;
          ++qp_index) {
@@ -1378,11 +1380,14 @@ int RdmaEndPoint::submitPostSend(
 
         size_t remaining_qps = num_qp - qp_index;
         size_t remaining_slices = requested - cursor;
+        // 这里是均匀分配每个 qp 均分到 chunk 个
         size_t chunk = (remaining_slices + remaining_qps - 1) / remaining_qps;
         size_t start = cursor;
         size_t end = std::min(start + chunk, requested);
         int assigned_count = (int)(end - start);
 
+        // 这里还是攒批的策略,聚合 sge 形成 sge_list,然后一次性 post_send
+        // 从而减少 doorbell 的开销
         int wr_count = std::min(assigned_count, qp_avail);
         wr_count = std::min(wr_count, cq_remaining);
         if (wr_count <= 0) continue;
@@ -1391,13 +1396,13 @@ int RdmaEndPoint::submitPostSend(
         // them with one clock read rather than one per WR under lock_.
         const int64_t post_ts = getCurrentTimeInNano();
         for (int i = 0; i < wr_count; ++i) {
-            auto *slice = slice_list[start + i];
-            auto &sge = sge_list[i];
+            auto* slice = slice_list[start + i];
+            auto& sge = sge_list[i];
             sge.addr = (uint64_t)slice->source_addr;
             sge.length = slice->length;
             sge.lkey = slice->rdma.source_lkey;
 
-            auto &wr = wr_list[i];
+            auto& wr = wr_list[i];
             memset(&wr, 0, sizeof(ibv_send_wr));
             wr.wr_id = (uint64_t)slice;
             wr.opcode = slice->opcode == Transport::TransferRequest::READ
@@ -1417,9 +1422,10 @@ int RdmaEndPoint::submitPostSend(
             slice->rdma.qp_index = static_cast<int>(qp_index);
         }
 
-        ibv_send_wr *bad_wr = nullptr;
+        ibv_send_wr* bad_wr = nullptr;
         wr_depth_list_[qp_index].fetch_add(wr_count, std::memory_order_acq_rel);
         cq_outstanding_->fetch_add(wr_count, std::memory_order_acq_rel);
+        // 提交 rdma 任务
         // Register before ringing the doorbell. A fast completion may otherwise
         // be polled before the diagnostic registry sees the slice.
         context_.trackPostedSlices(slice_list, start, wr_count);
@@ -1442,7 +1448,7 @@ int RdmaEndPoint::submitPostSend(
             cq_outstanding_->fetch_sub(failed_count, std::memory_order_acq_rel);
         }
         if (use_fifo && posted > 0) {
-            auto &q = posted_fifo_[qp_index];
+            auto& q = posted_fifo_[qp_index];
             q.insert(
                 q.end(), slice_list.begin() + static_cast<ptrdiff_t>(start),
                 slice_list.begin() + static_cast<ptrdiff_t>(start + posted));
@@ -1457,6 +1463,7 @@ int RdmaEndPoint::submitPostSend(
         cursor += wr_count;
         cq_remaining -= wr_count;
     }
+    // 清理这部分已经被提交的任务
     slice_list.erase(slice_list.begin(),
                      slice_list.begin() + (ptrdiff_t)total_posted);
     return 0;
@@ -1471,7 +1478,7 @@ std::vector<uint32_t> RdmaEndPoint::qpNum() const {
     return ret;
 }
 
-static int parseGidString(const std::string &gid_str, ibv_gid &gid_out) {
+static int parseGidString(const std::string& gid_str, ibv_gid& gid_out) {
     if (gid_str.empty()) {
         LOG(ERROR) << "GID string is empty";
         return ERR_INVALID_ARGUMENT;
@@ -1510,10 +1517,10 @@ static int parseGidString(const std::string &gid_str, ibv_gid &gid_out) {
 }
 
 int RdmaEndPoint::doSetupConnection(
-    const std::string &peer_gid, uint32_t peer_lid,
+    const std::string& peer_gid, uint32_t peer_lid,
     std::vector<uint32_t> peer_qp_num_list, int local_gid_index,
-    Status connected_status, std::string *reply_msg,
-    SetupConnectionFailureInfo *failure_info, uint32_t notify_qp_num) {
+    Status connected_status, std::string* reply_msg,
+    SetupConnectionFailureInfo* failure_info, uint32_t notify_qp_num) {
     if (qp_list_.size() != peer_qp_num_list.size()) {
         std::string message =
             "QP count mismatch in peer and local endpoints, check "
@@ -1562,13 +1569,13 @@ int RdmaEndPoint::doSetupConnection(
     return 0;
 }
 
-int RdmaEndPoint::doSetupConnection(int qp_index, const ibv_gid &peer_gid,
+int RdmaEndPoint::doSetupConnection(int qp_index, const ibv_gid& peer_gid,
                                     uint32_t peer_lid, uint32_t peer_qp_num,
-                                    int local_gid_index, std::string *reply_msg,
-                                    SetupConnectionFailureInfo *failure_info) {
+                                    int local_gid_index, std::string* reply_msg,
+                                    SetupConnectionFailureInfo* failure_info) {
     if (qp_index < 0 || qp_index >= (int)qp_list_.size())
         return ERR_INVALID_ARGUMENT;
-    auto &qp = qp_list_[qp_index];
+    auto& qp = qp_list_[qp_index];
 
     // Any state -> RESET, skipped when the QP is already in RESET. Some
     // providers (e.g. irdma on Intel E810) carry out RESET by moving the
@@ -1747,7 +1754,7 @@ int RdmaEndPoint::doSetupConnection(int qp_index, const ibv_gid &peer_gid,
     // different ECMP/LAG paths. Empty list = leave whatever the driver
     // picked. Failure is non-fatal so unsupported devices/firmware degrade
     // gracefully.
-    const auto &sports = globalConfig().mlx5_qp_udp_sports;
+    const auto& sports = globalConfig().mlx5_qp_udp_sports;
     if (!sports.empty()) {
 #ifdef USE_MLX5DV
         uint16_t sport = sports[qp_index % sports.size()];

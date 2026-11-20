@@ -38,25 +38,25 @@ namespace mooncake {
 // port), so cardinality is historical peer endpoints × NICs, not hosts × NICs.
 // Function-local *new storage: lazy, thread-safe init, and no destructor
 // that would UAF slices during static teardown.
-static std::mutex &NicPathInternMu() {
-    static std::mutex &mu = *new std::mutex();
+static std::mutex& NicPathInternMu() {
+    static std::mutex& mu = *new std::mutex();
     return mu;
 }
 
-static std::unordered_map<std::string, std::unique_ptr<std::string>> &
+static std::unordered_map<std::string, std::unique_ptr<std::string>>&
 NicPathInternPool() {
-    static auto &pool =
+    static auto& pool =
         *new std::unordered_map<std::string, std::unique_ptr<std::string>>();
     return pool;
 }
 
-static const std::string &InternNicPath(const std::string &path) {
-    auto &pool = NicPathInternPool();
+static const std::string& InternNicPath(const std::string& path) {
+    auto& pool = NicPathInternPool();
     std::lock_guard<std::mutex> lock(NicPathInternMu());
     auto it = pool.find(path);
     if (it != pool.end()) return *it->second;
     auto owned = std::make_unique<std::string>(path);
-    const std::string *ptr = owned.get();
+    const std::string* ptr = owned.get();
     pool.emplace(path, std::move(owned));
     LOG_EVERY_N(INFO, 128) << "NIC path intern pool size=" << pool.size();
     return *ptr;
@@ -77,8 +77,8 @@ static uint64_t nextWallTimeMetadataVersion(uint64_t local_version,
     return version;
 }
 
-static bool sameRpcMetaDesc(const TransferMetadata::RpcMetaDesc &lhs,
-                            const TransferMetadata::RpcMetaDesc &rhs) {
+static bool sameRpcMetaDesc(const TransferMetadata::RpcMetaDesc& lhs,
+                            const TransferMetadata::RpcMetaDesc& rhs) {
     if (lhs.ip_or_host_name != rhs.ip_or_host_name ||
         lhs.rpc_port != rhs.rpc_port) {
         return false;
@@ -90,9 +90,9 @@ static bool sameRpcMetaDesc(const TransferMetadata::RpcMetaDesc &lhs,
 }
 
 static bool shouldInstallFetchedRpcMetaDesc(
-    const std::string &server_name,
-    const std::optional<TransferMetadata::RpcMetaDesc> &old_desc,
-    const TransferMetadata::RpcMetaDesc &new_desc) {
+    const std::string& server_name,
+    const std::optional<TransferMetadata::RpcMetaDesc>& old_desc,
+    const TransferMetadata::RpcMetaDesc& new_desc) {
     if (!old_desc) return true;
 
     const uint64_t old_version = old_desc->metadata_version;
@@ -122,9 +122,9 @@ static bool shouldInstallFetchedRpcMetaDesc(
 }
 
 static bool shouldInstallFetchedSegmentDesc(
-    const std::string &segment_name, TransferMetadata::SegmentID segment_id,
-    const std::shared_ptr<TransferMetadata::SegmentDesc> &old_desc,
-    const std::shared_ptr<TransferMetadata::SegmentDesc> &new_desc) {
+    const std::string& segment_name, TransferMetadata::SegmentID segment_id,
+    const std::shared_ptr<TransferMetadata::SegmentDesc>& old_desc,
+    const std::shared_ptr<TransferMetadata::SegmentDesc>& new_desc) {
     if (!old_desc || !new_desc) return true;
 
     const uint64_t old_version = old_desc->metadata_version;
@@ -157,7 +157,7 @@ static bool shouldInstallFetchedSegmentDesc(
 
 #ifdef ENABLE_MULTI_PROTOCOL
 // Split comma-separated protocol string into vector
-static std::vector<std::string> splitProtocols(const std::string &protocols) {
+static std::vector<std::string> splitProtocols(const std::string& protocols) {
     std::vector<std::string> result;
     std::stringstream ss(protocols);
     std::string item;
@@ -169,7 +169,7 @@ static std::vector<std::string> splitProtocols(const std::string &protocols) {
 #endif
 
 static inline std::string extractProtocolFromConnString(
-    const std::string &conn_string) {
+    const std::string& conn_string) {
     std::size_t pos = conn_string.find("://");
     if (pos != std::string::npos) {
         return conn_string.substr(0, pos);
@@ -186,22 +186,26 @@ static inline std::string extractProtocolFromConnString(
 static constexpr int kStaleSegmentFailureThreshold = 2;
 
 struct TransferNotifyUtil {
-    static Json::Value encode(const TransferMetadata::NotifyDesc &desc) {
+    static Json::Value encode(const TransferMetadata::NotifyDesc& desc) {
         Json::Value root;
         root["name"] = desc.name;
         root["notify_msg"] = desc.notify_msg;
         return root;
     }
 
-    static int decode(Json::Value root, TransferMetadata::NotifyDesc &desc) {
+    static int decode(Json::Value root, TransferMetadata::NotifyDesc& desc) {
         desc.name = root["name"].asString();
         desc.notify_msg = root["notify_msg"].asString();
         return 0;
     }
 };
 
+/**
+ * @brief Handshake 传输编码专用
+ *
+ */
 struct TransferHandshakeUtil {
-    static Json::Value encode(const TransferMetadata::HandShakeDesc &desc) {
+    static Json::Value encode(const TransferMetadata::HandShakeDesc& desc) {
         Json::Value root;
         root["payload"] = desc.payload;
         root["local_nic_path"] = desc.local_nic_path;
@@ -212,7 +216,7 @@ struct TransferHandshakeUtil {
         root["barex_port"] = desc.barex_port;
 #endif
         Json::Value qpNums(Json::arrayValue);
-        for (const auto &qp : desc.qp_num) qpNums.append(qp);
+        for (const auto& qp : desc.qp_num) qpNums.append(qp);
         root["qp_num"] = qpNums;
         if (desc.ready_ack_supported || desc.ready_ack)
             root["ready_ack"] = desc.ready_ack;
@@ -233,7 +237,7 @@ struct TransferHandshakeUtil {
 
 #ifdef USE_UB
         Json::Value jettyNums(Json::arrayValue);
-        for (const auto &jetty : desc.jetty_num) jettyNums.append(jetty);
+        for (const auto& jetty : desc.jetty_num) jettyNums.append(jetty);
         root["jetty_num"] = jettyNums;
         LOG(INFO) << "Encode: local_nic_path is " << desc.local_nic_path
                   << " peer_nic_path is " << desc.peer_nic_path
@@ -242,7 +246,7 @@ struct TransferHandshakeUtil {
         return root;
     }
 
-    static int decode(Json::Value root, TransferMetadata::HandShakeDesc &desc) {
+    static int decode(Json::Value root, TransferMetadata::HandShakeDesc& desc) {
         desc.payload = root["payload"].asString();
         desc.local_nic_path = root["local_nic_path"].asString();
         if (root.isMember("local_lid") && root["local_lid"].isUInt()) {
@@ -259,7 +263,7 @@ struct TransferHandshakeUtil {
 #ifdef USE_BAREX
         desc.barex_port = root["barex_port"].asInt();
 #endif
-        for (const auto &qp : root["qp_num"])
+        for (const auto& qp : root["qp_num"])
             desc.qp_num.push_back(qp.asUInt());
         desc.ready_ack_supported = root.isMember("ready_ack");
         if (desc.ready_ack_supported && root["ready_ack"].isBool()) {
@@ -299,7 +303,7 @@ struct TransferHandshakeUtil {
 #endif
 
 #ifdef USE_UB
-        for (const auto &jetty : root["jetty_num"]) {
+        for (const auto& jetty : root["jetty_num"]) {
             desc.jetty_num.push_back(jetty.asUInt());
         }
         LOG(INFO) << "Decode: remote_nic_path is " << desc.local_nic_path
@@ -310,13 +314,13 @@ struct TransferHandshakeUtil {
     }
 };
 
-TransferMetadata::TransferMetadata(const std::string &conn_string) {
+TransferMetadata::TransferMetadata(const std::string& conn_string) {
     next_segment_id_.store(1);
 
     std::string protocol = extractProtocolFromConnString(conn_string);
     std::string custom_key;
 
-    const char *custom_prefix = std::getenv("MC_METADATA_CLUSTER_ID");
+    const char* custom_prefix = std::getenv("MC_METADATA_CLUSTER_ID");
     if (custom_prefix != nullptr && strlen(custom_prefix) > 0) {
         custom_key = custom_prefix;
 
@@ -370,7 +374,7 @@ TransferMetadata::~TransferMetadata() {
 }
 
 void TransferMetadata::startMetadataRefreshPollingIfNeeded() {
-    const auto &config = globalConfig();
+    const auto& config = globalConfig();
     if (!config.metacache || config.te_metadata_refresh_interval_seconds == 0) {
         return;
     }
@@ -396,6 +400,11 @@ void TransferMetadata::stopMetadataRefreshPollingThread() {
     }
 }
 
+/**
+ * @brief 定期触发 metadata 同步刷新的触发入口
+ *
+ * @param refresh_interval_seconds
+ */
 void TransferMetadata::metadataRefreshPollingLoop(
     uint64_t refresh_interval_seconds) {
     std::unique_lock<std::mutex> lock(metadata_refresh_mutex_);
@@ -413,7 +422,7 @@ void TransferMetadata::metadataRefreshPollingLoop(
                 LOG(WARNING)
                     << "TE metadata refresh polling failed, ret=" << ret;
             }
-        } catch (const std::exception &e) {
+        } catch (const std::exception& e) {
             LOG(ERROR) << "Exception in TE metadata refresh polling: "
                        << e.what();
         } catch (...) {
@@ -423,8 +432,9 @@ void TransferMetadata::metadataRefreshPollingLoop(
     }
 }
 
+// 拼接获取 metadata 存储使用的 fullkey
 std::string TransferMetadata::getFullMetadataKey(
-    const std::string &segment_name) const {
+    const std::string& segment_name) const {
     if (segment_name.empty()) {
         LOG(WARNING) << "Empty segment_name provided to getFullMetadataKey";
         return common_key_prefix_ + "ram/";
@@ -440,8 +450,8 @@ std::string TransferMetadata::getFullMetadataKey(
     }
 }
 
-int TransferMetadata::receivePeerNotify(const Json::Value &peer_json,
-                                        Json::Value &local_json) {
+int TransferMetadata::receivePeerNotify(const Json::Value& peer_json,
+                                        Json::Value& local_json) {
     RWSpinlock::WriteGuard guard(notify_lock_);
     TransferMetadata::NotifyDesc peer_notify, local_reply;
     TransferNotifyUtil::decode(peer_json, peer_notify);
@@ -464,15 +474,15 @@ int TransferMetadata::receivePeerNotify(const Json::Value &peer_json,
     return 0;
 }
 
-int TransferMetadata::receivePeerProbe(const Json::Value &peer_json,
-                                       Json::Value &local_json) {
+int TransferMetadata::receivePeerProbe(const Json::Value& peer_json,
+                                       Json::Value& local_json) {
     (void)peer_json;
     local_json = Json::Value(Json::objectValue);
     local_json["status"] = "success";
     return 0;
 }
 
-int TransferMetadata::getNotifies(std::vector<NotifyDesc> &notifies) {
+int TransferMetadata::getNotifies(std::vector<NotifyDesc>& notifies) {
     RWSpinlock::WriteGuard guard(notify_lock_);
     if (notifys.size() > 0) {
         std::move(notifys.begin(), notifys.end(), std::back_inserter(notifies));
@@ -481,15 +491,15 @@ int TransferMetadata::getNotifies(std::vector<NotifyDesc> &notifies) {
     return 0;
 }
 
-void TransferMetadata::pushNotify(const NotifyDesc &notify) {
+void TransferMetadata::pushNotify(const NotifyDesc& notify) {
     RWSpinlock::WriteGuard guard(notify_lock_);
     notifys.push_back(notify);
 }
 
 #ifdef ENABLE_MULTI_PROTOCOL
 static int encodeMultiProtocolSegmentDesc(
-    const std::vector<std::string> &protocols,
-    const TransferMetadata::SegmentDesc &desc, Json::Value &segmentJSON) {
+    const std::vector<std::string>& protocols,
+    const TransferMetadata::SegmentDesc& desc, Json::Value& segmentJSON) {
     // Multi-protocol encoding for CXL+TCP or CXL+RDMA combination
     segmentJSON["name"] = desc.name;
     segmentJSON["metadata_version"] =
@@ -498,10 +508,10 @@ static int encodeMultiProtocolSegmentDesc(
         segmentJSON["rdma_server_name"] = desc.rdma_server_name;
     }
     Json::Value protocolJSON(Json::arrayValue);
-    for (const auto &proto : protocols) {
+    for (const auto& proto : protocols) {
         if (proto == "rdma") {
             Json::Value devicesJSON(Json::arrayValue);
-            for (const auto &device : desc.devices) {
+            for (const auto& device : desc.devices) {
                 Json::Value deviceJSON;
                 deviceJSON["name"] = device.name;
                 deviceJSON["lid"] = device.lid;
@@ -519,7 +529,7 @@ static int encodeMultiProtocolSegmentDesc(
     }
 
     Json::Value buffersJSON(Json::arrayValue);
-    for (const auto &buffer : desc.buffers) {
+    for (const auto& buffer : desc.buffers) {
         Json::Value bufferJSON;
         bufferJSON["name"] = buffer.name;
         bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
@@ -530,10 +540,10 @@ static int encodeMultiProtocolSegmentDesc(
         } else if (buffer.protocol == "rdma") {
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
             Json::Value rkeyJSON(Json::arrayValue);
-            for (auto &entry : buffer.rkey) rkeyJSON.append(entry);
+            for (auto& entry : buffer.rkey) rkeyJSON.append(entry);
             bufferJSON["rkey"] = rkeyJSON;
             Json::Value lkeyJSON(Json::arrayValue);
-            for (auto &entry : buffer.lkey) lkeyJSON.append(entry);
+            for (auto& entry : buffer.lkey) lkeyJSON.append(entry);
             bufferJSON["lkey"] = lkeyJSON;
             if (!buffer.shm_name.empty())
                 bufferJSON["shm_name"] = buffer.shm_name;
@@ -564,8 +574,9 @@ static int encodeMultiProtocolSegmentDesc(
 }
 #endif
 
-int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
-                                        Json::Value &segmentJSON) {
+// 编码 SegmentDesc
+int TransferMetadata::encodeSegmentDesc(const SegmentDesc& desc,
+                                        Json::Value& segmentJSON) {
 #ifdef ENABLE_MULTI_PROTOCOL
     // A segment is multi-protocol when more than one transport registered
     // buffers on it (e.g. tcp+hip or rdma+hip for intra-node disagg). Every
@@ -575,7 +586,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
     bool is_multi_protocol = false;
     if (protocols.size() >= 2) {
         is_multi_protocol = true;
-        for (const auto &proto : protocols) {
+        for (const auto& proto : protocols) {
             if (proto != "cxl" && proto != "tcp" && proto != "rdma" &&
                 proto != "hip" && proto != "hylink" && proto != "maca" &&
                 proto != "musa" && proto != "shm") {
@@ -616,7 +627,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["protocol"] == "barex" ||
         segmentJSON["protocol"] == "efa" || segmentJSON["protocol"] == "cxi") {
         Json::Value devicesJSON(Json::arrayValue);
-        for (const auto &device : desc.devices) {
+        for (const auto& device : desc.devices) {
             Json::Value deviceJSON;
             deviceJSON["name"] = device.name;
             deviceJSON["lid"] = device.lid;
@@ -626,16 +637,16 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["devices"] = devicesJSON;
 
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
             bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
             Json::Value rkeyJSON(Json::arrayValue);
-            for (auto &entry : buffer.rkey) rkeyJSON.append(entry);
+            for (auto& entry : buffer.rkey) rkeyJSON.append(entry);
             bufferJSON["rkey"] = rkeyJSON;
             Json::Value lkeyJSON(Json::arrayValue);
-            for (auto &entry : buffer.lkey) lkeyJSON.append(entry);
+            for (auto& entry : buffer.lkey) lkeyJSON.append(entry);
             bufferJSON["lkey"] = lkeyJSON;
             if (!buffer.shm_name.empty())
                 bufferJSON["shm_name"] = buffer.shm_name;
@@ -645,7 +656,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["priority_matrix"] = desc.topology.toJson();
     } else if (segmentJSON["protocol"] == "ub") {
         Json::Value devicesJSON(Json::arrayValue);
-        for (const auto &device : desc.devices) {
+        for (const auto& device : desc.devices) {
             Json::Value deviceJSON;
             deviceJSON["name"] = device.name;
             deviceJSON["eid"] = device.eid;
@@ -654,13 +665,13 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["devices"] = devicesJSON;
 
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
             bufferJSON["length"] = static_cast<Json::UInt64>(buffer.length);
             Json::Value tsegJSON(Json::arrayValue);
-            for (auto &entry : buffer.tseg) tsegJSON.append(entry);
+            for (auto& entry : buffer.tseg) tsegJSON.append(entry);
             bufferJSON["tseg"] = tsegJSON;
             buffersJSON.append(bufferJSON);
         }
@@ -669,7 +680,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
     } else if (segmentJSON["protocol"] == "tcp" ||
                segmentJSON["protocol"] == "flagcx") {
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
@@ -682,7 +693,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["rdma_server_name"] = desc.rdma_server_name;
     } else if (segmentJSON["protocol"] == "nccl") {
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
@@ -693,7 +704,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["buffers"] = buffersJSON;
     } else if (segmentJSON["protocol"] == "ascend") {
         Json::Value devicesJSON(Json::arrayValue);
-        for (const auto &device : desc.devices) {
+        for (const auto& device : desc.devices) {
             Json::Value deviceJSON;
             deviceJSON["name"] = device.name;
             deviceJSON["lid"] = device.lid;
@@ -701,7 +712,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         }
         segmentJSON["devices"] = devicesJSON;
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
@@ -733,7 +744,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
             static_cast<Json::UInt64>(desc.rank_info.devicePort);
         rankInfoJSON["pid"] = static_cast<Json::UInt64>(desc.rank_info.pid);
         Json::Value endpointsJSON(Json::arrayValue);
-        for (const auto &endpoint : desc.rank_info.endpoints) {
+        for (const auto& endpoint : desc.rank_info.endpoints) {
             endpointsJSON.append(endpoint);
         }
         rankInfoJSON["endpoints"] = endpointsJSON;
@@ -749,7 +760,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
                segmentJSON["protocol"] == "sunrise_link" ||
                segmentJSON["protocol"] == "shm") {
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["addr"] = static_cast<Json::UInt64>(buffer.addr);
@@ -763,7 +774,7 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         segmentJSON["cxl_base_addr"] =
             static_cast<Json::UInt64>(desc.cxl_base_addr);
         Json::Value buffersJSON(Json::arrayValue);
-        for (const auto &buffer : desc.buffers) {
+        for (const auto& buffer : desc.buffers) {
             Json::Value bufferJSON;
             bufferJSON["name"] = buffer.name;
             bufferJSON["offset"] = static_cast<Json::UInt64>(buffer.offset);
@@ -779,20 +790,22 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
     return 0;
 }
 
-int TransferMetadata::updateSegmentDesc(const std::string &segment_name,
-                                        const SegmentDesc &desc) {
+int TransferMetadata::updateSegmentDesc(const std::string& segment_name,
+                                        const SegmentDesc& desc) {
     if (p2p_handshake_mode_) {
         return 0;
     }
 
     uint64_t published_version = 0;
     Json::Value existing;
+    // 获取原来已经存储的 segment 信息
     if (storage_plugin_->get(getFullMetadataKey(segment_name), existing) &&
         existing.isMember("metadata_version") &&
         existing["metadata_version"].isUInt64()) {
         published_version = existing["metadata_version"].asUInt64();
     }
 
+    // 更新使用最新的 version，不发生跳变情况默认一般就是墙钟
     SegmentDesc versioned_desc = desc;
     versioned_desc.metadata_version = nextWallTimeMetadataVersion(
         versioned_desc.metadata_version, published_version);
@@ -800,8 +813,9 @@ int TransferMetadata::updateSegmentDesc(const std::string &segment_name,
     return publishSegmentDesc(segment_name, versioned_desc);
 }
 
-int TransferMetadata::publishSegmentDesc(const std::string &segment_name,
-                                         const SegmentDesc &desc) {
+// 存储发布 segment desc
+int TransferMetadata::publishSegmentDesc(const std::string& segment_name,
+                                         const SegmentDesc& desc) {
     if (p2p_handshake_mode_) {
         return 0;
     }
@@ -821,7 +835,7 @@ int TransferMetadata::publishSegmentDesc(const std::string &segment_name,
     return 0;
 }
 
-int TransferMetadata::removeSegmentDesc(const std::string &segment_name) {
+int TransferMetadata::removeSegmentDesc(const std::string& segment_name) {
     if (p2p_handshake_mode_) {
         RWSpinlock::WriteGuard guard(segment_lock_);
         auto iter = segment_name_to_id_map_.find(segment_name);
@@ -845,8 +859,8 @@ int TransferMetadata::removeSegmentDesc(const std::string &segment_name) {
 
 #ifdef ENABLE_MULTI_PROTOCOL
 static std::shared_ptr<TransferMetadata::SegmentDesc>
-decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
-                               const std::string &segment_name) {
+decodeMultiProtocolSegmentDesc(Json::Value& segmentJSON,
+                               const std::string& segment_name) {
     auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
     desc->name = segmentJSON["name"].asString();
     if (segmentJSON.isMember("metadata_version") &&
@@ -866,14 +880,14 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
     if (segmentJSON.isMember("rdma_server_name"))
         desc->rdma_server_name = segmentJSON["rdma_server_name"].asString();
 
-    for (const auto &protocolStr : segmentJSON["protocol"]) {
+    for (const auto& protocolStr : segmentJSON["protocol"]) {
         std::string proto = protocolStr.asString();
         if (!desc->protocol.empty()) desc->protocol += ",";
         desc->protocol += proto;
 
         if (proto == "rdma") {
             if (desc->devices.empty()) {
-                for (const auto &deviceJSON : segmentJSON["devices"]) {
+                for (const auto& deviceJSON : segmentJSON["devices"]) {
                     TransferMetadata::DeviceDesc device;
                     device.name = deviceJSON["name"].asString();
                     device.lid = deviceJSON["lid"].asUInt();
@@ -899,7 +913,7 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
         }
     }
 
-    for (const auto &bufferJSON : segmentJSON["buffers"]) {
+    for (const auto& bufferJSON : segmentJSON["buffers"]) {
         std::string buffer_protocol = bufferJSON["protocol"].asString();
 
         if (buffer_protocol == "cxl") {
@@ -921,11 +935,11 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
             buffer.addr = bufferJSON["addr"].asUInt64();
             buffer.length = bufferJSON["length"].asUInt64();
             buffer.protocol = buffer_protocol;
-            for (const auto &rkeyJSON : bufferJSON["rkey"])
+            for (const auto& rkeyJSON : bufferJSON["rkey"])
                 buffer.rkey.push_back(
                     static_cast<decltype(buffer.rkey)::value_type>(
                         rkeyJSON.asUInt64()));
-            for (const auto &lkeyJSON : bufferJSON["lkey"])
+            for (const auto& lkeyJSON : bufferJSON["lkey"])
                 buffer.lkey.push_back(
                     static_cast<decltype(buffer.lkey)::value_type>(
                         lkeyJSON.asUInt64()));
@@ -1009,8 +1023,8 @@ decodeMultiProtocolSegmentDesc(Json::Value &segmentJSON,
 #endif
 
 std::shared_ptr<TransferMetadata::SegmentDesc>
-TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
-                                    const std::string &segment_name) {
+TransferMetadata::decodeSegmentDesc(Json::Value& segmentJSON,
+                                    const std::string& segment_name) {
 #ifdef ENABLE_MULTI_PROTOCOL
     // Check if this is a multi-protocol scenario (CXL+TCP or CXL+RDMA)
     bool is_multi_protocol = false;
@@ -1020,7 +1034,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             // Every protocol must have a per-buffer parser in
             // decodeMultiProtocolSegmentDesc below.
             is_multi_protocol = true;
-            for (const auto &protocolStr : segmentJSON["protocol"]) {
+            for (const auto& protocolStr : segmentJSON["protocol"]) {
                 std::string proto = protocolStr.asString();
                 if (proto != "cxl" && proto != "tcp" && proto != "rdma" &&
                     proto != "hip" && proto != "hylink" && proto != "maca" &&
@@ -1073,7 +1087,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
 
     if (desc->protocol == "rdma" || desc->protocol == "barex" ||
         desc->protocol == "efa" || desc->protocol == "cxi") {
-        for (const auto &deviceJSON : segmentJSON["devices"]) {
+        for (const auto& deviceJSON : segmentJSON["devices"]) {
             DeviceDesc device;
             device.name = deviceJSON["name"].asString();
             device.lid = deviceJSON["lid"].asUInt();
@@ -1099,16 +1113,16 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                                             desc->protocol == "efa" ||
                                             desc->protocol == "cxi";
 
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.addr = bufferJSON["addr"].asUInt64();
             buffer.length = bufferJSON["length"].asUInt64();
-            for (const auto &rkeyJSON : bufferJSON["rkey"])
+            for (const auto& rkeyJSON : bufferJSON["rkey"])
                 buffer.rkey.push_back(
                     static_cast<decltype(buffer.rkey)::value_type>(
                         rkeyJSON.asUInt64()));
-            for (const auto &lkeyJSON : bufferJSON["lkey"])
+            for (const auto& lkeyJSON : bufferJSON["lkey"])
                 buffer.lkey.push_back(
                     static_cast<decltype(buffer.lkey)::value_type>(
                         lkeyJSON.asUInt64()));
@@ -1139,7 +1153,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                          << segment_name << " protocol " << desc->protocol;
         }
     } else if (desc->protocol == "ub") {
-        for (const auto &deviceJSON : segmentJSON["devices"]) {
+        for (const auto& deviceJSON : segmentJSON["devices"]) {
             DeviceDesc device;
             device.name = deviceJSON["name"].asString();
             device.eid = deviceJSON["eid"].asString();
@@ -1151,12 +1165,12 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             desc->devices.push_back(device);
         }
 
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.addr = bufferJSON["addr"].asUInt64();
             buffer.length = bufferJSON["length"].asUInt64();
-            for (const auto &tsegJSON : bufferJSON["tseg"]) {
+            for (const auto& tsegJSON : bufferJSON["tseg"]) {
                 buffer.tseg.push_back(tsegJSON.asString());
             }
             if (buffer.name.empty() || !buffer.addr || !buffer.length ||
@@ -1175,7 +1189,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                          << segment_name << " protocol " << desc->protocol;
         }
     } else if (desc->protocol == "tcp" || desc->protocol == "flagcx") {
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.addr = bufferJSON["addr"].asUInt64();
@@ -1193,7 +1207,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
         }
         desc->rdma_server_name = segmentJSON["rdma_server_name"].asString();
     } else if (desc->protocol == "nccl") {
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.addr = bufferJSON["addr"].asUInt64();
@@ -1214,7 +1228,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                desc->protocol == "maca" || desc->protocol == "musa" ||
                desc->protocol == "ubshmem" ||
                desc->protocol == "sunrise_link" || desc->protocol == "shm") {
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.addr = bufferJSON["addr"].asUInt64();
@@ -1239,18 +1253,18 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             desc->buffers.push_back(buffer);
         }
     } else if (desc->protocol == "nvmeof") {
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             NVMeoFBufferDesc buffer;
             buffer.file_path = bufferJSON["file_path"].asString();
             buffer.length = bufferJSON["length"].asUInt64();
-            const Json::Value &local_path_map = bufferJSON["local_path_map"];
-            for (const auto &key : local_path_map.getMemberNames()) {
+            const Json::Value& local_path_map = bufferJSON["local_path_map"];
+            for (const auto& key : local_path_map.getMemberNames()) {
                 buffer.local_path_map[key] = local_path_map[key].asString();
             }
             desc->nvmeof_buffers.push_back(buffer);
         }
     } else if (desc->protocol == "ascend") {
-        for (const auto &deviceJSON : segmentJSON["devices"]) {
+        for (const auto& deviceJSON : segmentJSON["devices"]) {
             DeviceDesc device;
             device.name = deviceJSON["name"].asString();
             device.lid = deviceJSON["lid"].asUInt();
@@ -1262,7 +1276,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
             desc->devices.push_back(device);
         }
 
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.addr = bufferJSON["addr"].asUInt64();
@@ -1294,7 +1308,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
         desc->rank_info.devicePort = rankInfoJSON["devicePort"].asUInt64();
         desc->rank_info.pid = rankInfoJSON["pid"].asUInt64();
         if (rankInfoJSON.isMember("endpoints")) {
-            for (const auto &endpointJSON : rankInfoJSON["endpoints"]) {
+            for (const auto& endpointJSON : rankInfoJSON["endpoints"]) {
                 if (endpointJSON.isString()) {
                     desc->rank_info.endpoints.push_back(
                         endpointJSON.asString());
@@ -1304,7 +1318,7 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
     } else if (desc->protocol == "cxl") {
         desc->cxl_name = segmentJSON["cxl_name"].asString();
         desc->cxl_base_addr = segmentJSON["cxl_base_addr"].asUInt64();
-        for (const auto &bufferJSON : segmentJSON["buffers"]) {
+        for (const auto& bufferJSON : segmentJSON["buffers"]) {
             BufferDesc buffer;
             buffer.name = bufferJSON["name"].asString();
             buffer.offset = bufferJSON["offset"].asUInt64();
@@ -1326,8 +1340,8 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
     return desc;
 }
 
-int TransferMetadata::receivePeerMetadata(const Json::Value &peer_json,
-                                          Json::Value &local_json) {
+int TransferMetadata::receivePeerMetadata(const Json::Value& peer_json,
+                                          Json::Value& local_json) {
     // TODO: save to local cache
     // auto peer_desc = decodeSegmentDesc(peer_json,
     // peer_json["name"].asString());
@@ -1345,15 +1359,16 @@ int TransferMetadata::receivePeerMetadata(const Json::Value &peer_json,
     return ret;
 }
 
+// 获取 segment 的 desc
 std::shared_ptr<TransferMetadata::SegmentDesc> TransferMetadata::getSegmentDesc(
-    const std::string &segment_name, GetResult *status) {
+    const std::string& segment_name, GetResult* status) {
     return getSegmentDescInternal(segment_name, false, status);
 }
 
 std::shared_ptr<TransferMetadata::SegmentDesc>
-TransferMetadata::getSegmentDescInternal(const std::string &segment_name,
+TransferMetadata::getSegmentDescInternal(const std::string& segment_name,
                                          bool force_rpc_update,
-                                         GetResult *status) {
+                                         GetResult* status) {
     Json::Value peer_json;
 
     if (p2p_handshake_mode_) {
@@ -1441,14 +1456,14 @@ TransferMetadata::getSegmentDescInternal(const std::string &segment_name,
 void TransferMetadata::SegmentDesc::rebuildInternedNicPaths() {
     interned_nic_paths.clear();
     interned_nic_paths.reserve(devices.size());
-    const auto &server = nicPathServerName();
-    for (const auto &device : devices) {
+    const auto& server = nicPathServerName();
+    for (const auto& device : devices) {
         interned_nic_paths.push_back(
             &InternNicPath(MakeNicPath(server, device.name)));
     }
 }
 
-const std::string &TransferMetadata::SegmentDesc::internedNicPath(
+const std::string& TransferMetadata::SegmentDesc::internedNicPath(
     size_t device_id) const {
     if (device_id >= devices.size()) {
         LOG_EVERY_N(ERROR, 1000)
@@ -1471,7 +1486,7 @@ const std::string &TransferMetadata::SegmentDesc::internedNicPath(
         MakeNicPath(nicPathServerName(), devices[device_id].name));
 }
 
-bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
+bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc& other) const {
     // timestamp, metadata_version, buffer_range_index, and interned_nic_paths
     // are excluded: publication may refresh timestamps, and the last two are
     // derived from `buffers` / `devices`.
@@ -1485,14 +1500,14 @@ bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
            rdma_server_name == other.rdma_server_name;
 }
 
-int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
+int TransferMetadata::syncSegmentCache(const std::string& segment_name) {
     const auto sync_start = std::chrono::steady_clock::now();
 
     // Collect segment names to sync first, then release lock before network I/O
     std::vector<std::string> names_to_sync;
     {
         RWSpinlock::ReadGuard guard(segment_lock_);
-        for (const auto &entry : segment_id_to_desc_map_) {
+        for (const auto& entry : segment_id_to_desc_map_) {
             if (entry.first == LOCAL_SEGMENT_ID) continue;
             if (!segment_name.empty() && entry.second->name != segment_name)
                 continue;
@@ -1518,7 +1533,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
     // touched during network I/O. Transient failures (kUnavailable) do NOT
     // enter this list -- they must not advance the streak.
     std::vector<std::string> failed_names;
-    for (const auto &name : names_to_sync) {
+    for (const auto& name : names_to_sync) {
         GetResult status = GetResult::kUnavailable;
         auto segment_desc = getSegmentDescInternal(name, true, &status);
         if (segment_desc) {
@@ -1541,7 +1556,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
     {
         // Apply updates with write lock
         RWSpinlock::WriteGuard guard(segment_lock_);
-        for (const auto &[name, desc] : updates) {
+        for (const auto& [name, desc] : updates) {
             // A successful fetch ends any prior failure streak for this
             // segment; the entry stays cached. Done under the write lock
             // because segment_failure_counts_ is guarded by segment_lock_.
@@ -1621,7 +1636,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
         // across sync cycles is the signal that the segment is genuinely
         // gone; only then do we drop the cached entry, mirroring the erase
         // pattern in removeSegmentDesc() (segment_id_to_desc_map_ + name map).
-        for (const auto &name : failed_names) {
+        for (const auto& name : failed_names) {
             ++segment_failure_counts_[name];
         }
         for (auto fit = segment_failure_counts_.begin();
@@ -1630,7 +1645,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
                 ++fit;
                 continue;
             }
-            const auto &name = fit->first;
+            const auto& name = fit->first;
             auto name_it = segment_name_to_id_map_.find(name);
             // Only invalidate cached remote entries; LOCAL_SEGMENT_ID is
             // skipped by the collect phase and must never be purged here.
@@ -1651,7 +1666,7 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
     // update passes version checks.
     {
         RWSpinlock::WriteGuard guard(rpc_meta_lock_);
-        for (const auto &name : updated_names) {
+        for (const auto& name : updated_names) {
             rpc_meta_map_.erase(name);
         }
     }
@@ -1673,8 +1688,9 @@ int TransferMetadata::syncSegmentCache(const std::string &segment_name) {
     return 0;
 }
 
+// 通过 segment name 获取得到 segment desc
 std::shared_ptr<TransferMetadata::SegmentDesc>
-TransferMetadata::getSegmentDescByName(const std::string &segment_name,
+TransferMetadata::getSegmentDescByName(const std::string& segment_name,
                                        bool force_update) {
     if (globalConfig().metacache && !force_update) {
         RWSpinlock::ReadGuard guard(segment_lock_);
@@ -1755,14 +1771,18 @@ TransferMetadata::getSegmentDescByID(SegmentID segment_id, bool force_update) {
     }
 }
 
+// 获取 segment 对应的 segment_desc
 TransferMetadata::SegmentID TransferMetadata::getSegmentID(
-    const std::string &segment_name) {
+    const std::string& segment_name) {
     {
+        // 优先使用已经加载的 segment
         RWSpinlock::ReadGuard guard(segment_lock_);
         if (segment_name_to_id_map_.count(segment_name))
             return segment_name_to_id_map_[segment_name];
     }
 
+    // 首次加载或未找到时额外再通过 metadata service 获取 segment
+    // 的元信息
     // Fetch segment descriptor without holding lock (may involve network I/O)
     auto segment_desc = this->getSegmentDesc(segment_name);
     if (!segment_desc) return -1;
@@ -1812,14 +1832,15 @@ int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
         desc = std::make_shared<SegmentDesc>(*it->second);
         desc->metadata_version = nextWallTimeMetadataVersion(
             it->second->metadata_version, published_version);
-        it->second = desc;
+        it->second = desc;  // 更新本地的 segment version 信息
     }
     return this->publishSegmentDesc(desc->name, *desc);
 }
 
+// 新增本地的 segment desc
 int TransferMetadata::addLocalSegment(SegmentID segment_id,
-                                      const std::string &segment_name,
-                                      std::shared_ptr<SegmentDesc> &&desc) {
+                                      const std::string& segment_name,
+                                      std::shared_ptr<SegmentDesc>&& desc) {
     if (desc) desc->rebuildInternedNicPaths();
     RWSpinlock::WriteGuard guard(segment_lock_);
     segment_id_to_desc_map_[segment_id] = desc;
@@ -1827,7 +1848,7 @@ int TransferMetadata::addLocalSegment(SegmentID segment_id,
     return 0;
 }
 
-int TransferMetadata::removeLocalSegment(const std::string &segment_name) {
+int TransferMetadata::removeLocalSegment(const std::string& segment_name) {
     RWSpinlock::WriteGuard guard(segment_lock_);
     if (segment_name_to_id_map_.count(segment_name)) {
         int segment_id = segment_name_to_id_map_[segment_name];
@@ -1837,11 +1858,11 @@ int TransferMetadata::removeLocalSegment(const std::string &segment_name) {
     return 0;
 }
 
-int TransferMetadata::addLocalMemoryBuffer(const BufferDesc &buffer_desc,
+int TransferMetadata::addLocalMemoryBuffer(const BufferDesc& buffer_desc,
                                            bool update_metadata) {
     {
         RWSpinlock::WriteGuard guard(segment_lock_);
-        auto &segment_desc = segment_id_to_desc_map_[LOCAL_SEGMENT_ID];
+        auto& segment_desc = segment_id_to_desc_map_[LOCAL_SEGMENT_ID];
         auto new_segment_desc = std::make_shared<SegmentDesc>(*segment_desc);
         new_segment_desc->buffers.push_back(buffer_desc);
         new_segment_desc->rebuildBufferRangeIndex();
@@ -1851,19 +1872,19 @@ int TransferMetadata::addLocalMemoryBuffer(const BufferDesc &buffer_desc,
     return 0;
 }
 
-int TransferMetadata::removeLocalMemoryBuffer(void *addr,
+int TransferMetadata::removeLocalMemoryBuffer(void* addr,
                                               bool update_metadata) {
     return removeLocalMemoryBuffer(
-        addr, [](const BufferDesc &) { return true; }, update_metadata);
+        addr, [](const BufferDesc&) { return true; }, update_metadata);
 }
 
 int TransferMetadata::removeLocalMemoryBuffer(
-    void *addr, const std::function<bool(const BufferDesc &)> &pred,
+    void* addr, const std::function<bool(const BufferDesc&)>& pred,
     bool update_metadata) {
     bool addr_exist = false;
     {
         RWSpinlock::WriteGuard guard(segment_lock_);
-        auto &segment_desc = segment_id_to_desc_map_[LOCAL_SEGMENT_ID];
+        auto& segment_desc = segment_id_to_desc_map_[LOCAL_SEGMENT_ID];
         auto new_segment_desc = std::make_shared<SegmentDesc>(*segment_desc);
         for (auto iter = new_segment_desc->buffers.begin();
              iter != new_segment_desc->buffers.end(); ++iter) {
@@ -1889,8 +1910,8 @@ int TransferMetadata::removeLocalMemoryBuffer(
     return ERR_ADDRESS_NOT_REGISTERED;
 }
 
-int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
-                                      RpcMetaDesc &desc) {
+int TransferMetadata::addRpcMetaEntry(const std::string& server_name,
+                                      RpcMetaDesc& desc) {
     uint64_t published_version = 0;
     if (p2p_handshake_mode_) {
         desc.metadata_version = 0;
@@ -1908,15 +1929,15 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
 
     if (p2p_handshake_mode_) {
         handshake_plugin_->registerOnMetadataCallBack(
-            [this](const Json::Value &peer, Json::Value &local) -> int {
+            [this](const Json::Value& peer, Json::Value& local) -> int {
                 return receivePeerMetadata(peer, local);
             });
         handshake_plugin_->registerOnNotifyCallBack(
-            [this](const Json::Value &peer, Json::Value &local) -> int {
+            [this](const Json::Value& peer, Json::Value& local) -> int {
                 return receivePeerNotify(peer, local);
             });
         handshake_plugin_->registerOnProbeCallBack(
-            [this](const Json::Value &peer, Json::Value &local) -> int {
+            [this](const Json::Value& peer, Json::Value& local) -> int {
                 return receivePeerProbe(peer, local);
             });
 
@@ -1940,7 +1961,7 @@ int TransferMetadata::addRpcMetaEntry(const std::string &server_name,
     return 0;
 }
 
-int TransferMetadata::removeRpcMetaEntry(const std::string &server_name) {
+int TransferMetadata::removeRpcMetaEntry(const std::string& server_name) {
     if (p2p_handshake_mode_) {
         return 0;
     }
@@ -1951,7 +1972,7 @@ int TransferMetadata::removeRpcMetaEntry(const std::string &server_name) {
     return 0;
 }
 
-int TransferMetadata::rePublishRpcMetaEntry(const std::string &server_name) {
+int TransferMetadata::rePublishRpcMetaEntry(const std::string& server_name) {
     if (p2p_handshake_mode_) {
         return 0;
     }
@@ -1991,13 +2012,13 @@ int TransferMetadata::rePublishRpcMetaEntry(const std::string &server_name) {
     return 0;
 }
 
-int TransferMetadata::getRpcMetaEntry(const std::string &server_name,
-                                      RpcMetaDesc &desc) {
+int TransferMetadata::getRpcMetaEntry(const std::string& server_name,
+                                      RpcMetaDesc& desc) {
     return getRpcMetaEntryInternal(server_name, desc, false);
 }
 
-int TransferMetadata::getRpcMetaEntryInternal(const std::string &server_name,
-                                              RpcMetaDesc &desc,
+int TransferMetadata::getRpcMetaEntryInternal(const std::string& server_name,
+                                              RpcMetaDesc& desc,
                                               bool force_update) {
     if (!force_update) {
         RWSpinlock::ReadGuard guard(rpc_meta_lock_);
@@ -2041,11 +2062,12 @@ int TransferMetadata::getRpcMetaEntryInternal(const std::string &server_name,
     return 0;
 }
 
+// 启动后台的握手的守护进程
 int TransferMetadata::startHandshakeDaemon(
     OnReceiveHandShake on_receive_handshake, uint16_t listen_port, int sockfd) {
     handshake_plugin_->registerOnConnectionCallBack(
-        [on_receive_handshake](const Json::Value &peer,
-                               Json::Value &local) -> int {
+        [on_receive_handshake](const Json::Value& peer,
+                               Json::Value& local) -> int {
             HandShakeDesc local_desc, peer_desc;
             if (TransferHandshakeUtil::decode(peer, peer_desc)) {
                 local_desc.reply_msg = "Invalid handshake notify_rq_depth";
@@ -2071,11 +2093,11 @@ int TransferMetadata::startHandshakeDaemon(
             return 0;
         });
     handshake_plugin_->registerOnNotifyCallBack(
-        [this](const Json::Value &peer, Json::Value &local) -> int {
+        [this](const Json::Value& peer, Json::Value& local) -> int {
             return receivePeerNotify(peer, local);
         });
     handshake_plugin_->registerOnProbeCallBack(
-        [this](const Json::Value &peer, Json::Value &local) -> int {
+        [this](const Json::Value& peer, Json::Value& local) -> int {
             return receivePeerProbe(peer, local);
         });
 
@@ -2086,9 +2108,10 @@ int TransferMetadata::startHandshakeDaemon(
     return 0;
 }
 
-int TransferMetadata::sendHandshake(const std::string &peer_server_name,
-                                    const HandShakeDesc &local_desc,
-                                    HandShakeDesc &peer_desc) {
+// sendHandshake 发送握手信息
+int TransferMetadata::sendHandshake(const std::string& peer_server_name,
+                                    const HandShakeDesc& local_desc,
+                                    HandShakeDesc& peer_desc) {
     RpcMetaDesc peer_location;
     if (getRpcMetaEntry(peer_server_name, peer_location)) {
         return ERR_METADATA;
@@ -2111,9 +2134,9 @@ int TransferMetadata::sendHandshake(const std::string &peer_server_name,
     return 0;
 }
 
-int TransferMetadata::sendNotify(const std::string &peer_server_name,
-                                 const NotifyDesc &local_desc,
-                                 NotifyDesc &peer_desc) {
+int TransferMetadata::sendNotify(const std::string& peer_server_name,
+                                 const NotifyDesc& local_desc,
+                                 NotifyDesc& peer_desc) {
     RpcMetaDesc peer_location;
     if (getRpcMetaEntry(peer_server_name, peer_location)) {
         return ERR_METADATA;
@@ -2132,7 +2155,7 @@ int TransferMetadata::sendNotify(const std::string &peer_server_name,
     return 0;
 }
 
-int TransferMetadata::sendProbe(const std::string &peer_server_name) {
+int TransferMetadata::sendProbe(const std::string& peer_server_name) {
     RpcMetaDesc peer_location;
     if (getRpcMetaEntry(peer_server_name, peer_location)) {
         return ERR_METADATA;

@@ -90,6 +90,7 @@ void ClientOffboardingWorker::DropJob(const ClientOffboardingJob& job,
                << ", reason=" << reason << ", retry_count=" << job.retry_count;
 }
 
+// 离线后台任务处理线程
 void ClientOffboardingWorker::ThreadFunc() {
     LOG(INFO) << "Client offboarding worker started";
     while (true) {
@@ -122,7 +123,7 @@ void ClientOffboardingWorker::ThreadFunc() {
             job = std::move(*next);
             jobs_.erase(next);
         }
-
+        // 处理任务
         if (service_->ProcessClientOffboardingJob(job)) {
             CompleteJob(job);
             continue;

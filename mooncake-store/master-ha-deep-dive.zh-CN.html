@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mooncake Store Master 选主与高可用源码详解</title><style>
+:root{color-scheme:light;--ink:#172d3d;--muted:#52646c;--link:#176172;--edge:#d8e1e3;--paper:#fff;--panel:#f3f6f6;font-family:Arial,'Noto Sans CJK SC','Microsoft YaHei','PingFang SC',sans-serif}
+*{box-sizing:border-box}body{margin:0;background:#fff;color:var(--ink);font-size:16px;line-height:1.82}a{color:var(--link);text-underline-offset:.2em}a:focus-visible,summary:focus-visible{outline:2px solid var(--link);outline-offset:3px}
+.layout{max-width:1470px;margin:auto;display:grid;grid-template-columns:236px minmax(0,970px);justify-content:center;gap:clamp(28px,4vw,68px);padding:0 clamp(18px,3vw,46px)}
+nav{position:sticky;align-self:start;top:0;max-height:100vh;overflow:auto;padding:2.5rem 1.1rem 2rem 0;border-right:1px solid var(--edge);font-size:.82rem;line-height:1.5}nav summary{font-size:1rem;font-weight:bold;margin-bottom:1rem;color:var(--ink)}nav ul{list-style:none;margin:0;padding:0}nav ul ul{margin:.5rem 0 .95rem .15rem;padding-left:.75rem;border-left:1px solid var(--edge)}nav li{margin:.35rem 0}nav>details>ul>li>a{color:var(--ink);font-weight:bold}nav a{text-decoration:none;color:var(--muted)}nav a:hover{text-decoration:underline}
+main{min-width:0;padding:2.5rem 0 6rem}h1,h2,h3,h4{line-height:1.34;color:var(--ink);scroll-margin-top:1rem}h1{font-size:clamp(1.95rem,3vw,3.1rem);letter-spacing:-.035em;margin:.15rem 0 1.25rem}h2{margin:3.3rem 0 1em;padding-top:1.15rem;border-top:2px solid #64858d;font-size:1.75rem}h3{font-size:1.3rem;margin:2.5rem 0 .65rem}h4{font-size:1.08rem}p{margin:.9rem 0}main a{overflow-wrap:anywhere}
+code{font-family:ui-monospace,'Cascadia Code',Consolas,'Noto Sans Mono CJK SC',monospace;font-size:.89em;background:#f0f3f3;border-radius:3px;padding:.08em .25em;overflow-wrap:anywhere}pre{margin:.7rem 0 1rem;padding:.85rem 1rem;background:#f2f5f6;border-left:3px solid #a9b9be;border-radius:3px;overflow-x:auto;line-height:1.55;font-size:.91rem}pre code{background:none;padding:0}
+table{width:100%;border-collapse:collapse;margin:1.1rem 0;font-size:.92rem;overflow-wrap:anywhere}th,td{padding:.5rem .7rem;border-bottom:1px solid var(--edge);vertical-align:top;text-align:left}th{background:#edf2f2}ul,ol{padding-left:1.55rem}li+li{margin-top:.25em}blockquote{margin-inline:0;padding-left:1rem;border-left:3px solid #788e97;color:var(--muted)}
+figure{margin:1.3rem 0;border:1px solid var(--edge);border-radius:6px;overflow:hidden}.diagram-scroll{overflow:auto;background:white}.sequence{display:block;width:100%;height:auto}.mermaid-source{font-size:.87rem;background:#f8fafa;border-top:1px solid var(--edge);padding:.35rem .8rem;color:var(--muted)}summary{cursor:pointer}.mermaid-source pre{max-height:23rem;margin:.45rem 0}img{max-width:100%;height:auto}
+@media(max-width:920px){.layout{grid-template-columns:1fr;gap:0}nav{position:static;max-height:12rem;overflow:auto;padding:.75rem 0;border-right:0;border-bottom:1px solid var(--edge)}nav summary{margin:0}main{padding:1.35rem 0 4rem}}
+@media(max-width:680px){body{font-size:15px}.sequence{min-width:630px}table{display:block;overflow-x:auto}}
+@page{size:A4;margin:14mm 15mm}
+@media print{body{font-size:10.4pt;line-height:1.5;color:#192b33}.layout{display:block;max-width:none;padding:0}nav,.mermaid-source{display:none}main{padding:0}h1{font-size:22pt}h2{break-before:page;margin:0 0 .7em;padding-top:.45em}h3{margin:1.3em 0 .35em}h1,h2,h3,h4{break-after:avoid}pre,figure,tr{break-inside:avoid}pre{white-space:pre-wrap;overflow-wrap:anywhere}figure{margin:.65em 0}.diagram-scroll{overflow:visible}.sequence{min-width:0;max-height:220mm;width:100%;height:auto}table{display:table;overflow:visible}a{color:#294e58}p{orphans:2;widows:2}}
+</style></head><body><div class="layout"><nav aria-label="章节导航"><details open><summary>目录</summary><ul><li><a href="#%E5%85%88%E7%9C%8B%E9%85%8D%E7%BD%AE%E4%B8%8E%E7%BB%84%E4%BB%B6">先看配置与组件</a></li><li><a href="#master-%E6%80%8E%E6%A0%B7%E8%B5%A2%E5%BE%97%E4%B8%80%E4%B8%AA%E4%BB%BB%E6%9C%9F">Master 怎样赢得一个任期</a><ul><li><a href="#etcd-%E4%B8%8A%E7%9A%84%E4%B8%A4%E6%AC%A1%E6%9D%A1%E4%BB%B6%E5%86%99">etcd 上的两次条件写</a></li><li><a href="#%E7%BB%AD%E7%A7%9F%E5%8F%91%E7%8E%B0%E5%A4%B1%E4%B8%BB%E4%B8%8E%E6%97%A7%E8%BF%9E%E6%8E%A5%E7%9A%84%E8%BE%B9%E7%95%8C">续租、发现失主与旧连接的边界</a></li><li><a href="#redis-%E5%92%8C-kubernetes-%E4%B8%8E-etcd-%E7%9A%84%E5%B7%AE%E5%BC%82">Redis 和 Kubernetes 与 etcd 的差异</a></li><li><a href="#%E5%AE%A2%E6%88%B7%E7%AB%AF%E5%A6%82%E4%BD%95%E5%8F%91%E7%8E%B0%E5%B9%B6%E8%BF%9E%E4%B8%8A%E6%96%B0%E4%B8%BB">客户端如何发现并连上新主</a></li></ul></li><li><a href="#%E5%85%83%E6%95%B0%E6%8D%AE-ha-%E5%A6%82%E4%BD%95%E8%AE%B0%E5%BD%95%E5%92%8C%E6%81%A2%E5%A4%8D%E4%B8%80%E6%AC%A1%E5%8F%98%E6%9B%B4">元数据 HA 如何记录和恢复一次变更</a><ul><li><a href="#%E4%B8%80%E6%AC%A1-put%E4%B8%80%E6%AC%A1-remove-%E5%92%8C%E4%B8%80%E6%AC%A1%E6%9D%83%E9%87%8D%E5%8F%91%E5%B8%83%E5%88%86%E5%88%AB%E7%A1%AE%E8%AE%A4%E5%88%B0%E5%93%AA%E9%87%8C">一次 Put、一次 Remove 和一次权重发布分别确认到哪里</a></li><li><a href="#%E6%97%A5%E5%BF%97%E5%86%99%E5%85%A5%E5%99%A8%E5%A6%82%E4%BD%95%E7%BB%99%E5%B9%B6%E5%8F%91%E5%8F%98%E6%9B%B4%E6%8E%92%E5%BA%8F%E5%B9%B6%E9%9A%94%E7%A6%BB%E6%97%A7%E4%B8%BB">日志写入器如何给并发变更排序并隔离旧主</a></li><li><a href="#%E5%A4%87%E6%9C%BA%E6%80%8E%E6%A0%B7%E8%AF%81%E6%98%8E%E8%87%AA%E5%B7%B1%E8%BF%BD%E5%88%B0%E4%BA%86%E5%93%AA%E4%B8%80%E6%9D%A1">备机怎样证明自己追到了哪一条</a></li><li><a href="#%E5%BF%AB%E7%85%A7%E5%A6%82%E4%BD%95%E7%BC%A9%E7%9F%AD%E6%81%A2%E5%A4%8D%E5%8E%86%E5%8F%B2%E4%BB%A5%E5%8F%8A%E4%BD%95%E6%97%B6%E5%85%81%E8%AE%B8%E5%88%A0%E6%97%A7%E6%89%B9%E6%AC%A1">快照如何缩短恢复历史以及何时允许删旧批次</a></li></ul></li><li><a href="#%E6%96%B0%E4%B8%BB%E6%80%8E%E6%A0%B7%E5%AE%89%E8%A3%85%E7%9B%AE%E5%BD%95%E5%B9%B6%E6%81%A2%E5%A4%8D%E4%B8%9A%E5%8A%A1%E8%AF%BB%E5%8F%96">新主怎样安装目录并恢复业务读取</a><ul><li><a href="#%E5%A4%87%E6%9C%BA%E5%A6%82%E4%BD%95%E4%BB%8E%E8%B7%9F%E9%9A%8F%E6%97%A5%E5%BF%97%E8%B5%B0%E5%88%B0%E5%AF%B9%E5%A4%96%E6%9C%8D%E5%8A%A1">备机如何从跟随日志走到对外服务</a></li><li><a href="#%E6%81%A2%E5%A4%8D%E9%81%87%E5%88%B0%E4%B8%8D%E8%83%BD%E5%AE%89%E8%A3%85%E7%9A%84%E7%9B%AE%E5%BD%95%E8%AE%B0%E5%BD%95%E6%80%8E%E4%B9%88%E5%8A%9E">恢复遇到不能安装的目录记录怎么办</a></li><li><a href="#%E6%96%B0%E4%B8%BB%E4%B8%8A%E7%BA%BF%E5%90%8E%E4%B8%80%E4%B8%AA%E5%B7%B2%E6%8C%81%E4%B9%85%E5%8C%96%E7%9A%84-key-%E4%BD%95%E6%97%B6%E5%8F%AF%E4%BB%A5%E8%AF%BB">新主上线后，一个已持久化的 key 何时可以读</a></li></ul></li><li><a href="#%E7%94%A8%E4%B8%80%E6%AC%A1%E6%95%85%E9%9A%9C%E9%AA%8C%E7%AE%97%E6%81%A2%E5%A4%8D%E7%BB%93%E6%9E%9C">用一次故障验算恢复结果</a><ul><li><a href="#%E5%90%8C%E6%A0%B7%E6%94%B6%E5%88%B0-putend-%E6%88%90%E5%8A%9F%E4%B8%BA%E4%BB%80%E4%B9%88%E8%AF%BB%E5%88%B0%E7%9A%84%E7%BB%93%E6%9E%9C%E5%8F%AF%E8%83%BD%E4%B8%8D%E5%90%8C">同样收到 PutEnd 成功，为什么读到的结果可能不同</a></li><li><a href="#%E5%BD%93%E6%97%A7%E4%B8%BB%E9%87%8D%E6%96%B0%E6%B4%BB%E5%8A%A8">当旧主重新活动</a></li><li><a href="#%E6%8A%8A-rto-%E6%8B%86%E6%88%90%E5%9B%9B%E6%AE%B5%E6%8A%8A%E4%B8%BB%E8%8A%82%E7%82%B9%E5%AE%B9%E9%87%8F%E7%8B%AC%E7%AB%8B%E9%87%8F%E5%87%BA%E6%9D%A5">把 RTO 拆成四段，把主节点容量独立量出来</a></li><li><a href="#%E5%AF%B9%E7%85%A7%E6%BA%90%E7%A0%81%E4%B8%AD%E7%9A%84%E6%95%85%E9%9A%9C%E7%94%A8%E4%BE%8B">对照源码中的故障用例</a></li></ul></li></ul></details></nav><main><h1 id="mooncake-store-master-选主与高可用源码详解">Mooncake Store Master 选主与高可用源码详解</h1>
+<p><strong>谁当主由外部协调后端裁决，谁能接管旧目录取决于备机追到了哪一段持久历史。</strong> 两台 Master 不互投选票。以 etcd 为例，两者竞争一个带租约的键。胜者先取得任期，再接管日志、恢复目录、启动业务监听，最后才把可发现的地址写入这个键。只打开 <code>enable_ha</code> 也能切换主节点。若还要求新主接着回答旧 key 在哪里，则需要开启 OpLog，并满足相应的恢复条件。<a href="src/ha/leadership/master_service_supervisor.cpp#L505">选主循环</a> · <a href="src/ha/standby_controller.cpp#L468">备机控制器选择</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L968">就绪发布</a></p>
+<p>本文以本地 C++ <code>mooncake_master</code> 工作树 <code>ywh-read</code> 为准，基线 <code>4704c67f13ff</code>，包括现有本地修改。下文用 M1 表示旧主，M2 表示接管者，B 是持有对象字节的存储节点，C 是读客户端。源码里的 <code>primary</code> 和 <code>leader</code> 在服务阶段指同一个 Master。在预热阶段，一个进程可以已经拥有领导权，却仍未提供可用的业务服务。<a href="control-plane.zh-CN.md">总体架构</a> · <a href="master-core-flows.zh-CN.md">普通读写与副本流程</a></p>
+<p>正文可以按两个问题进入。选主从 <a href="#etcd-%E4%B8%8A%E7%9A%84%E4%B8%A4%E6%AC%A1%E6%9D%A1%E4%BB%B6%E5%86%99">etcd 的两次条件写</a> 开始。元数据 HA 从 <a href="#%E4%B8%80%E6%AC%A1-put%E4%B8%80%E6%AC%A1-remove-%E5%92%8C%E4%B8%80%E6%AC%A1%E6%9D%83%E9%87%8D%E5%8F%91%E5%B8%83%E5%88%86%E5%88%AB%E7%A1%AE%E8%AE%A4%E5%88%B0%E5%93%AA%E9%87%8C">业务写的确认条件</a> 开始。想按时间跟一次故障，可直接看 <a href="#%E5%A4%87%E6%9C%BA%E5%A6%82%E4%BD%95%E4%BB%8E%E8%B7%9F%E9%9A%8F%E6%97%A5%E5%BF%97%E8%B5%B0%E5%88%B0%E5%AF%B9%E5%A4%96%E6%9C%8D%E5%8A%A1">备机晋升</a> 和 <a href="#%E5%90%8C%E6%A0%B7%E6%94%B6%E5%88%B0-putend-%E6%88%90%E5%8A%9F%E4%B8%BA%E4%BB%80%E4%B9%88%E8%AF%BB%E5%88%B0%E7%9A%84%E7%BB%93%E6%9E%9C%E5%8F%AF%E8%83%BD%E4%B8%8D%E5%90%8C">同一个 key 的恢复结果</a>。</p>
+<h2 id="先看配置与组件">先看配置与组件</h2>
+<table>
+<thead>
+<tr>
+<th>当前配置</th>
+<th>如何选出业务主节点</th>
+<th>接管者从哪里取得目录</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>关闭 HA（示例配置的默认值）</td>
+<td>启动单个 Master，直接注册并启动业务 RPC</td>
+<td>这条启动路径没有 HA 备机回放</td>
+</tr>
+<tr>
+<td>开 HA，关 OpLog</td>
+<td>etcd、Redis 或 Kubernetes Lease 可协调多个候选进程，取决于编译选项</td>
+<td><code>NoopStandbyController</code> 导出空上下文。备机可以接任，原主的普通内存对象目录不会由选主同步过来</td>
+</tr>
+<tr>
+<td>开 HA 与 OpLog，关批日志快照</td>
+<td>etcd 或 Redis 选主，也由所选 HA KV 后端保存日志</td>
+<td>备机读批次并维护目录，晋升时做最后追赶，再导出对象、段和权重元数据</td>
+</tr>
+<tr>
+<td>再开 <code>enable_oplog_snapshot</code></td>
+<td>这份代码要求 <strong>etcd + HA + OpLog</strong></td>
+<td>备机可以从快照加后续日志恢复，也可在满足条件时从完整日志起步。目录状态可以分块移交给新主</td>
+</tr>
+</tbody>
+</table>
+<p>这几个开关分别控制外部协调、目录复制和快照引导。HA 配置还要求后端连接信息。使用同一组选举资源和集群标识的候选者才会竞争同一个领导权。备机要由部署方启动，持续有一个可接管进程也是故障恢复的前提。<a href="conf/master.yaml#L46">示例配置</a> · <a href="src/master.cpp#L1494">启动校验</a> · <a href="include/ha/ha_types.h#L71">后端编译开关</a> · <a href="include/ha/snapshot/batch_oplog/config.h#L12">快照配置校验</a> · <a href="src/ha/standby_controller.cpp#L29">备机依赖</a></p>
+<table>
+<thead>
+<tr>
+<th>在源码里看到的量</th>
+<th>它回答的问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>LeadershipSession.owner_token</code></td>
+<td>这次续租、发布或释放是否属于持有该会话的候选者？具体校验方式由后端实现</td>
+</tr>
+<tr>
+<td><code>MasterView.view_version</code></td>
+<td>客户端观察到的是哪一届主？即使主机地址重用，也有独立的视图版本</td>
+</tr>
+<tr>
+<td><code>producer_view</code></td>
+<td>打开 OpLog 后，后端当前允许哪个任期推进日志？</td>
+</tr>
+<tr>
+<td><code>durable_prefix = {batch_id, last_seq}</code></td>
+<td>哪个连续批次以及哪条记录已得到日志后端确认？</td>
+</tr>
+<tr>
+<td>备机的 <code>applied_cursor</code></td>
+<td>这台备机自己的内存目录已处理到哪一批、哪一条？</td>
+</tr>
+<tr>
+<td>对象副本描述符与挂载状态</td>
+<td>新主即使有这个 key，能否向 C 返回一个指向 B 的可用地址？</td>
+</tr>
+</tbody>
+</table>
+<p>视图版本、批号、日志序号属于不同的编号空间。例如换一届主不需要重编旧批次的序号。备机落后三批也不能推断它少了三个对象，一批里可以有多条变更。<a href="include/ha/ha_types.h#L106">会话和视图类型</a> · <a href="include/ha/oplog/oplog_batch_types.h#L15">日志前缀</a> · <a href="include/ha/standby_controller.h#L23">晋升上下文</a> · <a href="src/master_service.cpp#L4675">副本可读判断</a></p>
+<h2 id="master-怎样赢得一个任期">Master 怎样赢得一个任期</h2>
+<p>两个 Master 进程 M1、M2 指向同一个选主后端和集群命名空间时，各自运行 <code>MasterServiceSupervisor</code>。它们之间没有拉票 RPC，也没有由 Master 自己维护的多数派票数。每个 Supervisor 先读协调器视图。有已发布的地址就作为备机跟随该视图。读不到地址就尝试获取领导权。两个候选即使同时判断“没有 Leader”，它们仍要竞争后端的同一份排他记录。接口分别返回 <code>ACQUIRED</code> 和 <code>CONTENDED</code>。只有持有 <code>LeadershipSession</code> 的分支会离开竞选循环，进入晋升。单纯“看不到就绪地址”并不能授权一个候选启动服务。<a href="src/ha/leadership/master_service_supervisor.cpp#L525">竞选循环</a> · <a href="include/ha/leadership/leader_coordinator.h#L21">协调器接口</a> · <a href="include/ha/ha_types.h#L106">会话与视图字段</a></p>
+<h3 id="etcd-上的两次条件写">etcd 上的两次条件写</h3>
+<p>以 M1、M2 同时冷启动为例，图中假设 M1 到达 etcd 的事务先提交。该次竞争的结果取决于条件事务的提交顺序。源码没有按节点名、部署顺序或备机追赶进度给候选排序。<a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L210">etcd 竞争入口</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L625">追赶发生在竞选成功之后</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-1" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="836" height="838" viewBox="0 0 836 838"><title id="diagram-title-1">etcd 上的两次条件写时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="836" height="838" fill="#ffffff" /><g class="frames" /><g class="lifelines"><line x1="94.0" y1="58" x2="94.0" y2="828" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="828" x2="98.0" y2="828" stroke="#8296a2" stroke-width="1.5" /><line x1="310.0" y1="58" x2="310.0" y2="828" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="306.0" y1="828" x2="314.0" y2="828" stroke="#8296a2" stroke-width="1.5" /><line x1="526.0" y1="58" x2="526.0" y2="828" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="522.0" y1="828" x2="530.0" y2="828" stroke="#8296a2" stroke-width="1.5" /><line x1="742.0" y1="58" x2="742.0" y2="828" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="738.0" y1="828" x2="746.0" y2="828" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="106.65" y="75" width="190.71" height="45" fill="white" /><text x="202.0" y="92" font-size="16" text-anchor="middle" fill="#213345">申请 lease M1，以不存</text><text x="202.0" y="114" font-size="16" text-anchor="middle" fill="#213345">在为条件创建预热键</text><line x1="94.0" y1="124" x2="310.0" y2="124" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,120 310.0,124 302.0,128" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="102.96" y="140" width="198.08" height="45" fill="white" /><text x="202.0" y="157" font-size="16" text-anchor="middle" fill="#213345">创建成功，返回本届创建</text><text x="202.0" y="179" font-size="16" text-anchor="middle" fill="#213345">revision</text><line x1="310.0" y1="189" x2="94.0" y2="189" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,185 94.0,189 102.0,193" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="320.09" y="205" width="195.82" height="45" fill="white" /><text x="418.0" y="222" font-size="16" text-anchor="middle" fill="#213345">用 lease M2 对同一个键</text><text x="418.0" y="244" font-size="16" text-anchor="middle" fill="#213345">尝试条件创建</text><line x1="526.0" y1="254" x2="310.0" y2="254" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,250 310.0,254 318.0,258" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="370.8" y="270" width="94.4" height="23" fill="white" /><text x="418.0" y="287" font-size="16" text-anchor="middle" fill="#213345">条件不成立</text><line x1="310.0" y1="297" x2="526.0" y2="297" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="518.0,293 526.0,297 518.0,301" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="322.65" y="313" width="190.71" height="45" fill="white" /><text x="418.0" y="330" font-size="16" text-anchor="middle" fill="#213345">撤销 lease M2，读视图</text><text x="418.0" y="352" font-size="16" text-anchor="middle" fill="#213345">并等待变化</text><line x1="526.0" y1="362" x2="310.0" y2="362" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,358 310.0,362 318.0,366" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="460.13" y="378" width="131.74" height="23" fill="white" /><text x="526.0" y="395" font-size="16" text-anchor="middle" fill="#213345">读 master_view</text><line x1="742.0" y1="405" x2="310.0" y2="405" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,401 310.0,405 318.0,409" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="375.12" y="421" width="301.76" height="23" fill="white" /><text x="526.0" y="438" font-size="16" text-anchor="middle" fill="#213345">键值为预热标记，客户端解释为空视图</text><line x1="310.0" y1="448" x2="742.0" y2="448" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="734.0,444 742.0,448 734.0,452" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="104.09" y="464" width="195.82" height="45" fill="white" /><text x="202.0" y="481" font-size="16" text-anchor="middle" fill="#213345">为 lease M1 启动持续续</text><text x="202.0" y="503" font-size="16" text-anchor="middle" fill="#213345">租</text><line x1="94.0" y1="513" x2="310.0" y2="513" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,509 310.0,513 302.0,517" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="106.1" y="529" width="180.8" height="45" fill="white" /><text x="196.5" y="546" font-size="16" text-anchor="middle" fill="#213345">晋升、恢复、安装失主</text><text x="196.5" y="568" font-size="16" text-anchor="middle" fill="#213345">回调并启动 RPC 监听</text><path d="M 94.0 578 H 131.0 V 596 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,592 94.0,596 102.0,600" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="102.96" y="612" width="198.08" height="67" fill="white" /><text x="202.0" y="629" font-size="16" text-anchor="middle" fill="#213345">比较自己写入的预热值并</text><text x="202.0" y="651" font-size="16" text-anchor="middle" fill="#213345">写入 M1 的地址，保留</text><text x="202.0" y="673" font-size="16" text-anchor="middle" fill="#213345">lease</text><line x1="94.0" y1="683" x2="310.0" y2="683" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,679 310.0,683 302.0,687" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="435.6" y="699" width="180.8" height="23" fill="white" /><text x="526.0" y="716" font-size="16" text-anchor="middle" fill="#213345">变化通知后重新读视图</text><line x1="742.0" y1="726" x2="310.0" y2="726" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,722 310.0,726 318.0,730" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="380.38" y="742" width="291.25" height="23" fill="white" /><text x="526.0" y="759" font-size="16" text-anchor="middle" fill="#213345">M1 的 RPC 地址与本届创建 revision</text><line x1="310.0" y1="769" x2="742.0" y2="769" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="734.0,765 742.0,769 734.0,773" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="278.87" y="785" width="278.25" height="23" fill="white" /><text x="418.0" y="802" font-size="16" text-anchor="middle" fill="#213345">ServiceReady 探测并核对软件版本</text><line x1="742.0" y1="812" x2="94.0" y2="812" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,808 94.0,812 102.0,816" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">候选 Master M1</text><rect x="228.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="310.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">etcd</text><rect x="444.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="526.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">候选 Master M2</text><rect x="660.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="742.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">Store Client</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant M1 as 候选 Master M1
+    participant E as etcd
+    participant M2 as 候选 Master M2
+    participant C as Store Client
+    M1-&gt;&gt;E: 申请 lease M1，以不存在为条件创建预热键
+    E--&gt;&gt;M1: 创建成功，返回本届创建 revision
+    M2-&gt;&gt;E: 用 lease M2 对同一个键尝试条件创建
+    E--&gt;&gt;M2: 条件不成立
+    M2-&gt;&gt;E: 撤销 lease M2，读视图并等待变化
+    C-&gt;&gt;E: 读 master_view
+    E--&gt;&gt;C: 键值为预热标记，客户端解释为空视图
+    M1-&gt;&gt;E: 为 lease M1 启动持续续租
+    M1-&gt;&gt;M1: 晋升、恢复、安装失主回调并启动 RPC 监听
+    M1-&gt;&gt;E: 比较自己写入的预热值并写入 M1 的地址，保留 lease
+    C-&gt;&gt;E: 变化通知后重新读视图
+    E--&gt;&gt;C: M1 的 RPC 地址与本届创建 revision
+    C-&gt;&gt;M1: ServiceReady 探测并核对软件版本
+</code></pre></details></figure>
+<p><strong>第一次条件写决定谁拥有本届任期。</strong> <code>EtcdLeaderCoordinator::TryAcquireLeadership</code> 先申请 lease，用其 ID 的十进制字符串做 <code>owner_token</code>，把 <code>__mooncake_service_warming__:</code> 与 token 拼成值，调用 <code>CreateWithLease</code> 写 <code>mooncake-store/&lt;cluster&gt;/master_view</code>。下面是 C++ 封装实际调用的 Go 事务。第一行比较键的创建 revision 是否为零，第二行把新键绑定本次 lease，第三行在同一事务中提交。失败的 M2 撤销自己的多余 lease，读取当前视图后返回竞争失败。即使 M1 尚未公开地址，这个已存在的预热键也足以挡住 M2。<a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L216">C++ 申请和竞争失败处理</a> · <a href="../mooncake-common/etcd/etcd_wrapper.go#L643">创建事务</a> · <a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L627">键与 token</a></p>
+<pre><code class="language-go">resp, err := txn.If(clientv3.Compare(clientv3.CreateRevision(k), &quot;=&quot;, 0)).
+    Then(clientv3.OpPut(k, v, clientv3.WithLease(clientv3.LeaseID(leaseId)))).
+    Commit()
+</code></pre>
+<p><strong>第二次条件写决定哪个地址可以被发现。</strong> RPC 监听启动后，Supervisor 调用以下 C++ 代码。<code>expected_value</code> 要求键上仍是 M1 当时写的那个 token。若 M1 在预热期间停顿到 lease 过期，M2 即便已经获取同名键，M1 恢复运行时也无法用旧 token 把地址覆盖回去。<code>preserve_lease</code> 使公开后的地址继续与原 lease 同生共死。若此前发布实际成功、回复却丢了，代码复读地址与任期，两者都与该会话相同就按成功处理。<a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L293">对外发布与幂等复查</a> · <a href="../mooncake-common/etcd/etcd_wrapper.go#L1158">保留原租约的 Go 操作</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L928">监听与发布顺序</a></p>
+<pre><code class="language-cpp">const auto warming_value = MakeServiceWarmingValue(session.owner_token);
+err = EtcdHelper::TxnCompareAndPut(
+    {{.key = master_view_key_,
+      .kind = EtcdHelper::TxnCompareKind::kValueEquals,
+      .expected_value = warming_value}},
+    {{.key = master_view_key_,
+      .value = session.view.leader_address,
+      .preserve_lease = true}});
+</code></pre>
+<p>追同一个故障时，最好把三个 ID 写在不同列。etcd <strong>lease ID</strong> 标识这次候选取得的租约，撤销时操作的是这张 lease。<strong>view_version</strong> 取第一次创建键时的事务 revision。普通读取返回该键的 <code>CreateRevision</code>，所以从预热改成地址仍属同一任期。键过期后重建才有新任期。<strong>OpLog sequence ID</strong> 表示业务变更在恢复历史中的位置。一次任期内可以生产许多条。排查“新主有没有追平”要看日志前缀和游标，单看 view 的数字大小只能说明任期先后。<a href="../mooncake-common/etcd/etcd_wrapper.go#L652">创建时返回 revision</a> · <a href="../mooncake-common/etcd/etcd_wrapper.go#L578">读取创建 revision</a> · <a href="src/ha/oplog/ordered_oplog_writer.cpp#L297">日志序号</a></p>
+<h3 id="续租发现失主与旧连接的边界">续租、发现失主与旧连接的边界</h3>
+<p>赢得事务后，Supervisor 马上建立 <code>LeadershipRenewalGuard</code>，把续租和可能很慢的日志追赶并行起来。guard 默认每秒检查 <code>RenewLeadership</code>。在 etcd 实现中，第一次调用创建阻塞在 <code>KeepAlive</code> 的线程，后续检查观察这条线程的状态。Go 封装另建专用于 lease 的 etcd 客户端，以便普通 Store 连接重置时仍能续租。首调的 <code>WaitKeepAliveReady</code> 等的是本地注册了 keepalive 上下文。它本身不能证明下一次网络续租也一定成功。etcd 默认 lease TTL 是 5 秒，<code>ha_leader_lease_ttl_sec</code> 可设 2 至 60 秒。1 秒检查间隔与后端授予的 TTL 是两种时间。<a href="src/ha/leadership/master_service_supervisor.cpp#L98">guard</a> · <a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L363">启动后台 KeepAlive</a> · <a href="../mooncake-common/etcd/etcd_wrapper.go#L934">独立连接</a> · <a href="../mooncake-common/etcd/etcd_wrapper.go#L1000">启动确认条件</a> · <a href="include/types.h#L111">默认值</a> · <a href="src/master.cpp#L330">配置范围</a></p>
+<p>服务前还会检查本届续租是否有效，并安装失主回调。运行中 keepalive 通道关闭或出错后，协调器核对会话 token，再以 <code>exchange(false)</code> 使回调至多触发一次。Supervisor 将管理端服务可用性设为 false、清掉 Leader 标签、切到 standby 状态并停止监听。已进入 worker 的处理还会排空，随后停止该任期的 OpLog writer，释放 lease 并重新进入竞选循环。能主动完成退出时，可以显式撤租加快交接。进程被强杀后，只能等待服务端判定 lease 过期。仓库有专门对照 SIGTERM 和 SIGKILL 的测试。<a href="src/ha/leadership/master_service_supervisor.cpp#L844">服务前复查与失主回调</a> · <a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L373">一次性回调</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L1023">排空顺序</a> · <a href="tests/ha/leadership/high_availability_test.cpp#L2225">两种退出的用例</a></p>
+<p>从这条调用链还能解释两种故障。如果是业务 worker 饱和，但独立的 keepalive 线程仍能续租，仅凭业务延迟上升不会使其他候选获得租约。如果协调后端无法完成条件写，即使两台 Master 都在运行，也无法由这次竞争产生可确认的新主。这两种情况需要分别看业务 RPC 与后端事务的状态。<a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L363">独立的续租循环</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L531">获取失败分支</a></p>
+<p><strong>选主键直接控制的是服务发现。</strong> 它的变更不会瞬时撤回客户端已经排队的请求、业务线程已经拿到的锁，或已经交给 TE 的远端地址。失主回调让旧服务停止接收并排空。开启 OpLog 时，新的生产者任期与批提交事务的比较条件再阻挡旧 writer 向恢复历史追加记录。讨论网络分区时，应逐一说明所指的是“仍可从协调器发现”“旧业务调用还在执行”还是“可以向权威日志提交”。三者的判定位置和时间都不同。<a href="src/ha/leadership/master_service_supervisor.cpp#L884">服务退出</a> · <a href="src/ha/oplog/oplog_batch_storage.cpp#L191">认领生产者任期</a> · <a href="src/ha/oplog/oplog_batch_storage.cpp#L377">提交事务的任期条件</a></p>
+<h3 id="redis-和-kubernetes-与-etcd-的差异">Redis 和 Kubernetes 与 etcd 的差异</h3>
+<table>
+<thead>
+<tr>
+<th>实现</th>
+<th>决定领导权的记录和任期来源</th>
+<th>地址何时可见</th>
+<th>续租与视图观察</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>etcd</td>
+<td>同集群的 <code>master_view</code> 只能条件创建。创建 revision 为任期</td>
+<td>先预热，RPC 监听后以值比较事务公开地址</td>
+<td>clientv3 KeepAlive。等待者先安装 watch 再读，收到事件重新读，无法安装 watch 时短轮询。<a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L197">选主与视图</a> · <a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L442">watch 顺序</a></td>
+</tr>
+<tr>
+<td>Redis</td>
+<td>Lua 原子执行 <code>EXISTS → INCR(master_view_version) → HSET(master_view) → PEXPIRE</code>。hash 和计数器共享 cluster hash tag</td>
+<td>竞争成功的 Lua 已经写入真实 <code>leader_address</code>，所以恢复中的新主可以先被发现，RPC 连接仍可能失败</td>
+<td>固定采用默认 5 秒 TTL，续租间隔为 TTL/3、最低 200 ms。续租、删除分别核对 <code>owner_token</code> 后才执行 <code>PEXPIRE</code>、<code>DEL</code>。视图变化按 200 ms 间隔轮询。<a href="src/ha/leadership/backends/redis/redis_leader_coordinator.cpp#L36">Lua 脚本</a> · <a href="src/ha/leadership/backends/redis/redis_leader_coordinator.cpp#L353">实际地址参数</a> · <a href="src/ha/leadership/backends/redis/redis_leader_coordinator.cpp#L547">轮询</a> · <a href="src/ha/leadership/backends/redis/redis_leader_coordinator.cpp#L670">键与续租间隔</a> · <a href="src/ha/leadership/backends/redis/redis_leader_coordinator.cpp#L849">间隔计算</a></td>
+</tr>
+<tr>
+<td>Kubernetes</td>
+<td>在指定 namespace/name 使用 client-go <code>LeaseLock</code>，holder identity 为 RPC 地址，<code>leaseTransitions</code> 为视图版本</td>
+<td>读取 holder 得到地址。Go 包装层在 <code>renewTime + leaseDurationSeconds</code> 已过期时屏蔽旧 holder</td>
+<td>固定 lease duration 5 秒、renew deadline 3 秒、retry period 1 秒。client-go 负责实际续租，C++ 用 <code>WaitLost</code> 接收失主信号。客户端视图观察为 200 ms 轮询。<a href="src/ha/leadership/backends/k8s/k8s_leader_coordinator.cpp#L21">参数</a> · <a href="src/ha/leadership/backends/k8s/k8s_leader_coordinator.cpp#L108">竞争与任期</a> · <a href="../mooncake-common/k8s-lease/k8s_lease_wrapper.go#L138">client-go 配置</a> · <a href="../mooncake-common/k8s-lease/k8s_lease_wrapper.go#L213">过期识别</a> · <a href="src/ha/leadership/backends/k8s/k8s_leader_coordinator.cpp#L202">失主监听</a> · <a href="src/ha/leadership/backends/k8s/k8s_leader_coordinator.cpp#L264">轮询</a></td>
+</tr>
+</tbody>
+</table>
+<p>这里有一个容易在阅读接口时误解的默认实现。<code>LeaderCoordinator::PublishServiceReady</code> 默认直接返回成功，只有 etcd 协调器覆写成两阶段发布。三种后端的 Supervisor 都会在监听后调用该方法，<strong>该行返回成功的后端含义却不同</strong>。配置上，当前 Store 允许 etcd、Redis 与 OpLog 配合，Kubernetes 只承担此处的选主与发现。批日志快照要求同时启用 HA、OpLog 并选择 etcd 后端。<a href="include/ha/leadership/leader_coordinator.h#L31">接口默认行为</a> · <a href="src/master.cpp#L1504">OpLog 配置校验</a> · <a href="include/ha/snapshot/batch_oplog/config.h#L12">快照模式校验</a></p>
+<h3 id="客户端如何发现并连上新主">客户端如何发现并连上新主</h3>
+<p>客户端传入 HA 入口时，<code>ConnectToMaster</code> 创建对应协调器，先 <code>ReadCurrentView</code>，空视图则等待视图变化，首次等待预算 30 秒。发现地址后通过 <code>SwitchLeader</code> 连接。首次连接失败会由初始化路径返回错误，只有成功后才启动长期视图监控线程。直接传入单个 Master 地址走另一个分支，心跳恢复时也只重连原地址。启用服务端 HA 本身不能替客户端改变发现方式。<a href="src/client_service.cpp#L763">首次发现</a> · <a href="src/client_service.cpp#L74">等待参数</a> · <a href="src/client_service.cpp#L807">直接连接</a> · <a href="src/client_service.cpp#L5736">心跳恢复分支</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-2" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="700" height="747" viewBox="0 0 700 747"><title id="diagram-title-2">客户端如何发现并连上新主时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="700" height="747" fill="#ffffff" /><g class="frames"><rect x="10" y="478" width="680" height="245" fill="none" stroke="#879aa6" rx="3" /></g><g class="lifelines"><line x1="94.0" y1="80" x2="94.0" y2="737" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="737" x2="98.0" y2="737" stroke="#8296a2" stroke-width="1.5" /><line x1="350.0" y1="80" x2="350.0" y2="737" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="346.0" y1="737" x2="354.0" y2="737" stroke="#8296a2" stroke-width="1.5" /><line x1="606.0" y1="80" x2="606.0" y2="737" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="602.0" y1="737" x2="610.0" y2="737" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="108.44" y="97" width="227.12" height="45" fill="white" /><text x="222.0" y="114" font-size="16" text-anchor="middle" fill="#213345">WaitForViewChange，提交</text><text x="222.0" y="136" font-size="16" text-anchor="middle" fill="#213345">已知旧任期</text><line x1="94.0" y1="146" x2="350.0" y2="146" stroke="#176376" stroke-width="1.65" /><polygon points="342.0,142 350.0,146 342.0,150" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="105.68" y="162" width="232.64" height="45" fill="white" /><text x="222.0" y="179" font-size="16" text-anchor="middle" fill="#213345">旧键删除或读到新主预热，当</text><text x="222.0" y="201" font-size="16" text-anchor="middle" fill="#213345">前无地址</text><line x1="350.0" y1="211" x2="94.0" y2="211" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,207 94.0,211 102.0,215" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="108.82" y="227" width="215.36" height="45" fill="white" /><text x="216.5" y="244" font-size="16" text-anchor="middle" fill="#213345">在锁内核对旧任期，清除对</text><text x="216.5" y="266" font-size="16" text-anchor="middle" fill="#213345">应的已知视图</text><path d="M 94.0 276 H 131.0 V 294 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,290 94.0,294 102.0,298" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="387.6" y="310" width="180.8" height="23" fill="white" /><text x="478.0" y="327" font-size="16" text-anchor="middle" fill="#213345">监听启动后发布新地址</text><line x1="606.0" y1="337" x2="350.0" y2="337" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,333 350.0,337 358.0,341" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="183.44" y="353" width="77.12" height="23" fill="white" /><text x="222.0" y="370" font-size="16" text-anchor="middle" fill="#213345">重读视图</text><line x1="94.0" y1="380" x2="350.0" y2="380" stroke="#176376" stroke-width="1.65" /><polygon points="342.0,376 350.0,380 342.0,384" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="150.09" y="396" width="143.83" height="23" fill="white" /><text x="222.0" y="413" font-size="16" text-anchor="middle" fill="#213345">M2 地址与新任期</text><line x1="350.0" y1="423" x2="94.0" y2="423" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,419 94.0,423 102.0,427" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="219.51" y="439" width="260.97" height="23" fill="white" /><text x="350.0" y="456" font-size="16" text-anchor="middle" fill="#213345">通过探测连接执行 ServiceReady</text><line x1="94.0" y1="466" x2="606.0" y2="466" stroke="#176376" stroke-width="1.65" /><polygon points="598.0,462 606.0,466 598.0,470" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="11" y="479" width="678" height="31" fill="#f0f4f5" /><rect x="19" y="484" width="40.41" height="19" rx="3" fill="#dde6e9" /><text x="39.2" y="498" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ALT</text><text x="72.41" y="499" font-size="15" text-anchor="start" fill="#284450">RPC 可达且服务端版本与本地一致</text><rect x="108.82" y="520" width="215.36" height="45" fill="white" /><text x="216.5" y="537" font-size="16" text-anchor="middle" fill="#213345">切换前台与控制连接池，保</text><text x="216.5" y="559" font-size="16" text-anchor="middle" fill="#213345">存新视图</text><path d="M 94.0 569 H 131.0 V 587 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,583 94.0,587 102.0,591" fill="#176376" stroke="#176376" stroke-width="1.4" /><line x1="10" y1="599" x2="690" y2="599" stroke="#879aa6" stroke-dasharray="5 4" stroke-width="1" /><rect x="11" y="600" width="678" height="31" fill="#f0f4f5" /><rect x="19" y="605" width="46.37" height="19" rx="3" fill="#dde6e9" /><text x="42.18" y="619" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ELSE</text><text x="78.37" y="620" font-size="15" text-anchor="start" fill="#284450">RPC 不通或版本不匹配</text><rect x="108.82" y="641" width="215.36" height="45" fill="white" /><text x="216.5" y="658" font-size="16" text-anchor="middle" fill="#213345">保留失败结果，后续监控或</text><text x="216.5" y="680" font-size="16" text-anchor="middle" fill="#213345">心跳再次尝试</text><path d="M 94.0 690 H 131.0 V 708 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,704 94.0,708 102.0,712" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">已连接的 Store</text><text x="94.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">Client</text><rect x="268.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="350.0" y="53.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">etcd 视图</text><rect x="524.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="606.0" y="53.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">新主 M2</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant C as 已连接的 Store Client
+    participant E as etcd 视图
+    participant M2 as 新主 M2
+    C-&gt;&gt;E: WaitForViewChange，提交已知旧任期
+    E--&gt;&gt;C: 旧键删除或读到新主预热，当前无地址
+    C-&gt;&gt;C: 在锁内核对旧任期，清除对应的已知视图
+    M2-&gt;&gt;E: 监听启动后发布新地址
+    C-&gt;&gt;E: 重读视图
+    E--&gt;&gt;C: M2 地址与新任期
+    C-&gt;&gt;M2: 通过探测连接执行 ServiceReady
+    alt RPC 可达且服务端版本与本地一致
+        C-&gt;&gt;C: 切换前台与控制连接池，保存新视图
+    else RPC 不通或版本不匹配
+        C-&gt;&gt;C: 保留失败结果，后续监控或心跳再次尝试
+    end
+</code></pre></details></figure>
+<p>正常监控线程每轮向协调器提交已知的 <code>view_version</code>。etcd watch 只是通知「请重读」。客户端以重新读出的值决定是否切换。空视图分支会在锁内确认当前已知版本与先前观察仍相符，再清理 <code>current_master_view_</code>，避免迟到的空结果覆盖心跳线程刚装好的新视图。连续 Ping 失败达到阈值，心跳线程也会主动向协调器读一次，两条路径最终共用 <code>SwitchLeader</code>。<a href="src/ha/leadership/backends/etcd/etcd_leader_coordinator.cpp#L475">etcd 重读</a> · <a href="src/client_service.cpp#L896">空视图并发保护</a> · <a href="src/client_service.cpp#L5736">心跳重查</a></p>
+<p>下面是 <code>SwitchLeader</code> 中握着 <code>leader_switch_mutex_</code> 做的两项判断。如果当前已有视图，迟到的小版本直接被忽略。同版本、同地址、前次 Ping 正常则复用连接。其余情况进入 <code>MasterClient::Connect</code>，在 HA 运行期通过独立的探测池发 <code>ServiceReady</code>，核对服务端与本地版本字符串，再切前台 RPC 池并保存新视图。<code>ServiceReady</code> 的服务端实现只返回版本。它验证这个 RPC 端点可达且软件版本匹配，并不证明某个 key 的内存段已完成重挂载。<a href="src/client_service.cpp#L840">切换判定</a> · <a href="src/master_client.cpp#L566">探测与切池</a> · <a href="src/rpc_service.cpp#L1620">服务端探测响应</a></p>
+<pre><code class="language-cpp">if (target_view.view_version &lt; current_view.view_version) {
+    return ErrorCode::OK;
+}
+
+if (target_view.view_version == current_view.view_version &amp;&amp;
+    target_view.leader_address == current_view.leader_address &amp;&amp;
+    last_ping_success_.load()) {
+    return ErrorCode::OK;
+}
+</code></pre>
+<h2 id="元数据-ha-如何记录和恢复一次变更">元数据 HA 如何记录和恢复一次变更</h2>
+<h3 id="一次-put一次-remove-和一次权重发布分别确认到哪里">一次 Put、一次 Remove 和一次权重发布分别确认到哪里</h3>
+<p>设存储节点 B 已经收到 <code>block-42</code> 的字节。此时即便 B 很健康，新主将来能否定位它，仍取决于目录记录。普通 <code>PutEnd</code> 在 key 写锁内执行 <code>replica.mark_complete()</code>，随后序列化 <code>MetadataPayload</code>。其中有 writer 的 client ID、对象大小、各副本描述符、组和会话、硬固定状态、校验和及放置关联信息。读租约截止时间在晋升后重新授予。日志内容由这些字段编码，不含对象字节。<a href="src/master_service.cpp#L5590">普通提交</a> · <a href="src/master_service.cpp#L11794">序列化字段</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-3" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="1052" height="552" viewBox="0 0 1052 552"><title id="diagram-title-3">一次 Put、一次 Remove 和一次权重发布分别确认到哪里时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="1052" height="552" fill="#ffffff" /><g class="frames" /><g class="lifelines"><line x1="94.0" y1="58" x2="94.0" y2="542" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="542" x2="98.0" y2="542" stroke="#8296a2" stroke-width="1.5" /><line x1="310.0" y1="58" x2="310.0" y2="542" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="306.0" y1="542" x2="314.0" y2="542" stroke="#8296a2" stroke-width="1.5" /><line x1="526.0" y1="58" x2="526.0" y2="542" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="522.0" y1="542" x2="530.0" y2="542" stroke="#8296a2" stroke-width="1.5" /><line x1="742.0" y1="58" x2="742.0" y2="542" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="738.0" y1="542" x2="746.0" y2="542" stroke="#8296a2" stroke-width="1.5" /><line x1="958.0" y1="58" x2="958.0" y2="542" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="954.0" y1="542" x2="962.0" y2="542" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="108.74" y="75" width="186.52" height="23" fill="white" /><text x="202.0" y="92" font-size="16" text-anchor="middle" fill="#213345">PutEnd，B 已收完数据</text><line x1="94.0" y1="102" x2="310.0" y2="102" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,98 310.0,102 302.0,106" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="326.03" y="118" width="172.94" height="45" fill="white" /><text x="412.5" y="135" font-size="16" text-anchor="middle" fill="#213345">标记 COMPLETE，构</text><text x="412.5" y="157" font-size="16" text-anchor="middle" fill="#213345">造目录记录</text><path d="M 310.0 167 H 347.0 V 185 H 310.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,181 310.0,185 318.0,189" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="334.99" y="201" width="166.02" height="23" fill="white" /><text x="418.0" y="218" font-size="16" text-anchor="middle" fill="#213345">Reserve 与 Commit</text><line x1="310.0" y1="228" x2="526.0" y2="228" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,224 526.0,228 518.0,232" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="336.24" y="244" width="163.52" height="23" fill="white" /><text x="418.0" y="261" font-size="16" text-anchor="middle" fill="#213345">返回序号或入队错误</text><line x1="526.0" y1="271" x2="310.0" y2="271" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="318.0,267 310.0,271 318.0,275" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="102.97" y="287" width="198.06" height="23" fill="white" /><text x="202.0" y="304" font-size="16" text-anchor="middle" fill="#213345">普通 PutEnd 可返回成功</text><line x1="310.0" y1="314" x2="94.0" y2="314" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,310 94.0,314 102.0,318" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="534.96" y="330" width="198.08" height="45" fill="white" /><text x="634.0" y="347" font-size="16" text-anchor="middle" fill="#213345">在本任期提交批次并推进</text><text x="634.0" y="369" font-size="16" text-anchor="middle" fill="#213345">连续前缀</text><line x1="526.0" y1="379" x2="742.0" y2="379" stroke="#176376" stroke-width="1.65" /><polygon points="734.0,375 742.0,379 734.0,383" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="595.44" y="395" width="77.12" height="23" fill="white" /><text x="634.0" y="412" font-size="16" text-anchor="middle" fill="#213345">确认事务</text><line x1="742.0" y1="422" x2="526.0" y2="422" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="534.0,418 526.0,422 534.0,426" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="768.24" y="438" width="163.52" height="23" fill="white" /><text x="850.0" y="455" font-size="16" text-anchor="middle" fill="#213345">读取前缀和后续批次</text><line x1="958.0" y1="465" x2="742.0" y2="465" stroke="#176376" stroke-width="1.65" /><polygon points="750.0,461 742.0,465 750.0,469" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="773.74" y="481" width="163.52" height="23" fill="white" /><text x="855.5" y="498" font-size="16" text-anchor="middle" fill="#213345">按序应用到备机目录</text><path d="M 958.0 508 H 921.0 V 526 H 958.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="950.0,522 958.0,526 950.0,530" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">写入客户端</text><rect x="228.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="310.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">活动 Master</text><rect x="444.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="526.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">有序日志写入器</text><rect x="660.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="742.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">HA 后端</text><rect x="876.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="958.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">备机</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant C as 写入客户端
+    participant M as 活动 Master
+    participant W as 有序日志写入器
+    participant K as HA 后端
+    participant S as 备机
+    C-&gt;&gt;M: PutEnd，B 已收完数据
+    M-&gt;&gt;M: 标记 COMPLETE，构造目录记录
+    M-&gt;&gt;W: Reserve 与 Commit
+    W--&gt;&gt;M: 返回序号或入队错误
+    M--&gt;&gt;C: 普通 PutEnd 可返回成功
+    W-&gt;&gt;K: 在本任期提交批次并推进连续前缀
+    K--&gt;&gt;W: 确认事务
+    S-&gt;&gt;K: 读取前缀和后续批次
+    S-&gt;&gt;S: 按序应用到备机目录
+</code></pre></details></figure>
+<p>图中展示的是客户端先收到回复的一种时序。日志线程也可能先提交。决定故障语义的是业务线程要等待哪一个条件。看 <code>PutEnd</code> 末尾的实际分支，<code>AppendOpLogVisibleBeforeDurable</code> 的返回值代表在本进程内取得序号。记录入队失败只写告警，之后仍可走到函数末尾的 <code>return {};</code>。因此某些已确认的 Put 甚至可能没有进入待写队列，仅用“备机比后端慢几条”无法估算所有已确认写的恢复缺口。<a href="src/master_service.cpp#L5651">PutEnd 失败处理</a> · <a href="src/master_service.cpp#L11894">返回的序号</a></p>
+<pre><code class="language-cpp">auto result = AppendOpLogVisibleBeforeDurable(
+    OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+if (!result) {
+    LOG(WARNING) &lt;&lt; &quot;PutEnd: OpLog queue failed for key=&quot; &lt;&lt; key
+                 &lt;&lt; &quot;, err=&quot; &lt;&lt; static_cast&lt;int&gt;(result.error());
+}
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>操作（HA 与 OpLog 已开启）</th>
+<th>业务成功时已满足的条件</th>
+<th>若在这个时刻失主</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>普通内存 PutEnd</td>
+<td>活动 Master 已完成副本状态更新，尝试记录日志</td>
+<td>尚未进入已提交前缀时，即使 B 仍有字节，恢复目录也可能找不到这次写</td>
+</tr>
+<tr>
+<td>普通 Remove</td>
+<td>成功预留并提交 REMOVE 到队列，然后在同一把 key 锁下将目标标为 REMOVED。预留或入队失败则直接返回错误</td>
+<td>若前一次 Put 已持久化而这次删除尚未持久化，新主可能恢复旧记录。删除日志提交后，旧主上的异步回调才按记录的副本 ID 做物理收尾</td>
+</tr>
+<tr>
+<td>CommitWeightImport 的实际版本变更</td>
+<td>已允许权重元数据变更时，校验整组后排入权重元数据日志，持久回调执行 Publish，调用线程等到结果。幂等无变更另有捷径</td>
+<td>成功确认的这一版发布可在后端保留其记录的前提下重放。成员对象的副本和存储节点仍分别影响可读性</td>
+</tr>
+</tbody>
+</table>
+<p>删除时先保存具体的 replica ID，可以防止旧删除回调误清理同名的新对象。权重操作的等待条件在源码里只有两行，成功来自发布回调，写入器停止等错误也有专门的通知通道。因此“调用已入队”“后端已提交”和“调用者看见成功”要按具体 RPC 解读。<a href="src/master_service.cpp#L7431">先排队再标记</a> · <a href="src/master_service.cpp#L1905">删除回调</a> · <a href="src/master.cpp#L384">权重日志能力开关</a> · <a href="src/weight_store_manager.cpp#L321">权重提交与幂等条件</a> · <a href="src/weight_store_manager.cpp#L62">完成等待</a> · <a href="src/master_store_backend.cpp#L47">持久化错误通知</a></p>
+<pre><code class="language-cpp">completion-&gt;cv.wait(lock, [&amp;] { return completion-&gt;result.has_value(); });
+return std::move(*completion-&gt;result);
+</code></pre>
+<h3 id="日志写入器如何给并发变更排序并隔离旧主">日志写入器如何给并发变更排序并隔离旧主</h3>
+<p><code>ReserveBatch(n)</code> 在互斥锁下检查能否接受请求及开放等待槽数，容量不足返回 <code>TASK_PENDING_LIMIT_EXCEEDED</code>。预留只分配 reservation ID，放弃预留不消耗日志序号。<code>Commit</code> 验证 reservation 和条目后才执行 <code>entry.sequence_id = impl_-&gt;next_sequence_id++;</code> 并入队。成功入队的变更由此获得提交给 writer 的顺序，同一任期的后续批次继续使用连续序号。写线程把连续记录合成批，只有当前批被后端确认后才推进前缀、唤醒相应等待者并交给另一个线程执行回调。需要原子写入多项的 <code>CommitBatch</code> 组不会被拆到两份批记录中。<a href="src/ha/oplog/ordered_oplog_writer.cpp#L273">预留</a> · <a href="src/ha/oplog/ordered_oplog_writer.cpp#L320">分配序号</a> · <a href="src/ha/oplog/ordered_oplog_writer.cpp#L82">保持同组同批</a> · <a href="src/ha/oplog/ordered_oplog_writer.cpp#L605">持久确认</a></p>
+<p>以旧主 M1 的任期 17 为例。后端当前的 <code>durable_prefix</code> 是批 9 的最后一条 100，M1 将第 101 至 104 条打成批 10。除了验证批号正好加一、首序号正好接续，HA 生产路径还在后端做两次值比较。下面节选第一个条件，它随写批事务一同提交。<a href="src/master_service.cpp#L11839">活动主注入任期</a> · <a href="src/ha/oplog/oplog_batch_storage.cpp#L357">连续性校验</a> · <a href="src/ha/oplog/oplog_batch_storage.cpp#L376">完整事务</a></p>
+<pre><code class="language-cpp">txn.compares.push_back(
+    {.key = BuildProducerViewKey(cluster_id_),
+     .kind = KvCompareKind::kValueEquals,
+     .expected_value = std::to_string(*producer_view_version)});
+</code></pre>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-4" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="700" height="708" viewBox="0 0 700 708"><title id="diagram-title-4">日志写入器如何给并发变更排序并隔离旧主时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="700" height="708" fill="#ffffff" /><g class="frames"><rect x="10" y="180" width="680" height="504" fill="none" stroke="#879aa6" rx="3" /></g><g class="lifelines"><line x1="94.0" y1="80" x2="94.0" y2="698" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="698" x2="98.0" y2="698" stroke="#8296a2" stroke-width="1.5" /><line x1="350.0" y1="80" x2="350.0" y2="698" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="346.0" y1="698" x2="354.0" y2="698" stroke="#8296a2" stroke-width="1.5" /><line x1="606.0" y1="80" x2="606.0" y2="698" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="602.0" y1="698" x2="610.0" y2="698" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="108.16" y="97" width="227.68" height="67" fill="white" /><text x="222.0" y="114" font-size="16" text-anchor="middle" fill="#213345">提交批 10，比较</text><text x="222.0" y="136" font-size="16" text-anchor="middle" fill="#213345">producer_view 等于 17、前</text><text x="222.0" y="158" font-size="16" text-anchor="middle" fill="#213345">缀等于批 9 序号 100</text><line x1="94.0" y1="168" x2="350.0" y2="168" stroke="#176376" stroke-width="1.65" /><polygon points="342.0,164 350.0,168 342.0,172" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="11" y="181" width="678" height="31" fill="#f0f4f5" /><rect x="19" y="186" width="40.41" height="19" rx="3" fill="#dde6e9" /><text x="39.2" y="200" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ALT</text><text x="72.41" y="201" font-size="15" text-anchor="start" fill="#284450">批 10 的事务先成功</text><rect x="366.85" y="222" width="211.31" height="45" fill="white" /><text x="472.5" y="239" font-size="16" text-anchor="middle" fill="#213345">同时写批 10 并推进前缀至</text><text x="472.5" y="261" font-size="16" text-anchor="middle" fill="#213345">104</text><path d="M 350.0 271 H 387.0 V 289 H 350.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,285 350.0,289 358.0,293" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="370.24" y="305" width="215.51" height="23" fill="white" /><text x="478.0" y="322" font-size="16" text-anchor="middle" fill="#213345">认领 producer_view 为 18</text><line x1="606.0" y1="332" x2="350.0" y2="332" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,328 350.0,332 358.0,336" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="369.83" y="348" width="216.34" height="23" fill="white" /><text x="478.0" y="365" font-size="16" text-anchor="middle" fill="#213345">从已推进的前缀追赶至 104</text><line x1="606.0" y1="375" x2="350.0" y2="375" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,371 350.0,375 358.0,379" fill="#176376" stroke="#176376" stroke-width="1.4" /><line x1="10" y1="387" x2="690" y2="387" stroke="#879aa6" stroke-dasharray="5 4" stroke-width="1" /><rect x="11" y="388" width="678" height="31" fill="#f0f4f5" /><rect x="19" y="393" width="46.37" height="19" rx="3" fill="#dde6e9" /><text x="42.18" y="407" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ELSE</text><text x="78.37" y="408" font-size="15" text-anchor="start" fill="#284450">M2 先从 17 切换到 18</text><rect x="363.54" y="429" width="228.93" height="45" fill="white" /><text x="478.0" y="446" font-size="16" text-anchor="middle" fill="#213345">CAS 认领 producer_view 为</text><text x="478.0" y="468" font-size="16" text-anchor="middle" fill="#213345">18</text><line x1="606.0" y1="478" x2="350.0" y2="478" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,474 350.0,478 358.0,482" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="140.24" y="494" width="163.52" height="23" fill="white" /><text x="222.0" y="511" font-size="16" text-anchor="middle" fill="#213345">旧任期事务比较失败</text><line x1="350.0" y1="521" x2="94.0" y2="521" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,517 94.0,521 102.0,525" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="108.82" y="537" width="215.36" height="45" fill="white" /><text x="216.5" y="554" font-size="16" text-anchor="middle" fill="#213345">重读任期，写入器进入终止</text><text x="216.5" y="576" font-size="16" text-anchor="middle" fill="#213345">状态</text><path d="M 94.0 586 H 131.0 V 604 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,600 94.0,604 102.0,608" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="361.68" y="620" width="232.64" height="45" fill="white" /><text x="478.0" y="637" font-size="16" text-anchor="middle" fill="#213345">追赶仍有效的前缀，再从它续</text><text x="478.0" y="659" font-size="16" text-anchor="middle" fill="#213345">写</text><line x1="606.0" y1="669" x2="350.0" y2="669" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,665 350.0,669 358.0,673" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">旧主 M1，任期</text><text x="94.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">17</text><rect x="268.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="350.0" y="53.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">HA 后端</text><rect x="524.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="606.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">候选 M2，任期</text><text x="606.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">18</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant M1 as 旧主 M1，任期 17
+    participant K as HA 后端
+    participant M2 as 候选 M2，任期 18
+    M1-&gt;&gt;K: 提交批 10，比较 producer_view 等于 17、前缀等于批 9 序号 100
+    alt 批 10 的事务先成功
+        K-&gt;&gt;K: 同时写批 10 并推进前缀至 104
+        M2-&gt;&gt;K: 认领 producer_view 为 18
+        M2-&gt;&gt;K: 从已推进的前缀追赶至 104
+    else M2 先从 17 切换到 18
+        M2-&gt;&gt;K: CAS 认领 producer_view 为 18
+        K--&gt;&gt;M1: 旧任期事务比较失败
+        M1-&gt;&gt;M1: 重读任期，写入器进入终止状态
+        M2-&gt;&gt;K: 追赶仍有效的前缀，再从它续写
+    end
+</code></pre></details></figure>
+<p>第二个比较要求此前的 <code>durable_prefix</code> 与预期一致，成功动作一次写入 <code>batches/00000000000000000010</code> 和新的 <code>durable_prefix=(10,104)</code>。两项一起生效，备机据此知道应该读到哪里。如果事务成功但回包丢失，写入器会核对任期、后端前缀，并逐项确认已存在的批记录与本次相同，然后才能判作幂等成功。若任期已经改变，会优先返回事务冲突，即使看到相同批也不能凭它恢复旧主写资格。一旦新主成功切换了 <code>producer_view</code>，旧主的批事务便不能再推进后端前缀。旧进程是否已经拒绝所有在途业务请求另受失主监控和服务关闭时序约束。<a href="src/ha/oplog/oplog_batch_storage.cpp#L191">单调认领任期</a> · <a href="src/ha/oplog/oplog_batch_storage.cpp#L383">事务及不确定结果核实</a> · <a href="tests/ha/oplog/oplog_batch_storage_test.cpp#L620">旧主被隔离的测试</a></p>
+<p>etcd 与 Redis 分别实现同一套 <code>HaKvBackend::Txn</code> 接口。etcd 将比较条件和 puts 转成 <code>EtcdHelper::TxnCompareAndPut</code>。Redis 在一次 <code>EVAL</code> 中先检查所有比较条件，再对实际键执行 SET，并用 ZADD 把逻辑键写入有序索引，供备机取一个区间的批次。Redis 的实际键带相同集群 hash tag，如 <code>mooncake-store/{prod}/oplog/durable_prefix</code>。这里的“已持久”具体指 <strong>Mooncake 已取得 HA 后端写批事务的成功语义</strong>。Redis 调用点只等待脚本回复，后端自身发生主从切换或整集群故障时能保留多少历史，取决于所部署后端的持久化与复制条件。<a href="src/ha/kv/etcd_ha_kv_backend.cpp#L93">etcd 事务</a> · <a href="src/ha/kv/redis_ha_kv_backend.cpp#L25">Redis 事务脚本</a> · <a href="src/ha/kv/redis_ha_kv_backend.cpp#L130">键映射</a> · <a href="src/ha/kv/redis_ha_kv_backend.cpp#L455">Redis 成功与错误返回</a></p>
+<p>遇到可重试的后端错误，writer 设置 <code>accepting=false</code>，暂停发放新预留，对同一批从 1 ms 开始指数退避，上限 1 s。成功后恢复准入。未能核实为幂等成功的事务比较失败归类为 <code>kFenced</code>，其他不可重试错误也会进入终止态，由 Supervisor 关闭此任期的服务。区分主备各自的重试配置可以解释故障期间的表现。<code>batch_oplog_retry_timeout_sec</code> 默认 180，备机在最终追赶路径确实读取它。当前生产主写入器构造只设置批大小和起始前缀，<code>OrderedOpLogWriterConfig::retry_timeout</code> 保持默认 0，故单靠可重试错误没有这个固定的 180 秒主端退位上限。失主监测、主动停止或后续遇到不可重试错误仍可能结束任期。<a href="src/ha/oplog/ordered_oplog_writer.cpp#L202">重试分类</a> · <a href="src/ha/oplog/ordered_oplog_writer.cpp#L653">退避与暂停准入</a> · <a href="include/ha/oplog/ordered_oplog_writer.h#L20">主端默认值</a> · <a href="src/master_service.cpp#L11839">构造参数</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L781">终止回调</a> · <a href="src/hot_standby_service.cpp#L540">备机无进展计时</a> · <a href="src/master.cpp#L403">配置默认值</a></p>
+<h3 id="备机怎样证明自己追到了哪一条">备机怎样证明自己追到了哪一条</h3>
+<p><code>PollOnce</code> 先读裁剪下界，若自己的批游标低于下界，返回 <code>REBOOTSTRAP_REQUIRED</code>。随后读取后端前缀 H，对照该批记录的末序号，按批拉取数据并依次调用 <code>ApplyOpLogEntry</code>。批号与首序号都要接续。低于期望的旧条目可以跳过，高于期望表示中间有缺口，当前轮不能把游标直接移到 H。只有本地批号、已扫描末序号与 applier 的下一期望序号同时吻合，才记录已应用的完整前缀。业务状态落在备机自己的 <code>StandbyMetadataStore</code> 与段注册表里。正常回放通过读取 HA 后端完成，活动 Master 不必为每个备机逐条推送。<a href="src/ha/oplog/oplog_batch_standby_reader.cpp#L52">下界与重建信号</a> · <a href="src/ha/oplog/oplog_batch_standby_reader.cpp#L173">连续性与应用</a> · <a href="src/ha/oplog/oplog_batch_standby_reader.cpp#L222">完整游标确认</a> · <a href="src/ha/oplog/oplog_applier.cpp#L85">业务分派</a></p>
+<pre><code class="language-cpp">if (IsSequenceNewer(entry.sequence_id, expected)) {
+    SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP,
+                 false);
+    return result;
+}
+</code></pre>
+<p>例如 H 是 104、备机已应用到 100，这 4 条是可追赶的持久历史。后端保留完整批次且最终追赶成功时，这个差值主要增加恢复时间。已由旧主确认而从未进入后端的 Put 则不会出现在这个差值里，影响的是可恢复的业务状态。日志完整性的检查分布在不同层。外层批序号和校验和错误会受到检查，但当前 <code>ApplyPutEnd</code> 遇到外层可解码、内部元数据无法反序列化的记录时，会走兼容分支写入空元数据并返回。外层在这个 void 分支后仍推进序号。因此检查一次恢复是否成功，应将备机序号、恢复时对记录的校验、实际 key 的可读副本和业务读结果结合起来。<a href="src/ha/oplog/oplog_applier.cpp#L124">序号推进</a> · <a href="src/ha/oplog/oplog_applier.cpp#L181">PUT_END 兼容回退</a> · <a href="src/ha/oplog/oplog_applier.cpp#L48">条目大小与校验</a></p>
+<h3 id="快照如何缩短恢复历史以及何时允许删旧批次">快照如何缩短恢复历史以及何时允许删旧批次</h3>
+<p>当前批快照要同时开启 etcd HA、OpLog 和 <code>enable_oplog_snapshot</code>。由获得独立维护租约的备机制作。备机的回放线程先确认本地游标恰好等于已读的后端前缀，然后在批边界暂停回放，暴露段注册、权重状态和分块遍历对象目录的游标。快照 writer 把段文件、可选的权重元数据与对象块上传到文件系统或 S3，传完对象块即可释放捕获，备机继续追日志。之后再验证制品大小和 CRC32C、写 manifest 并发布指针。在使用文件系统后端时，接管节点需要可以读取制品所在位置。生成快照的这台备机在捕获期间会积压新增日志，前台 Master 继续按自身日志路径工作。<a href="include/ha/snapshot/batch_oplog/config.h#L12">启用条件</a> · <a href="src/hot_standby_service.cpp#L1005">捕获与暂停</a> · <a href="src/ha/snapshot/batch_oplog/writer.cpp#L151">上传和恢复回放</a> · <a href="src/ha/snapshot/batch_oplog/writer.cpp#L184">清单验证</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-5" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="836" height="799" viewBox="0 0 836 799"><title id="diagram-title-5">快照如何缩短恢复历史以及何时允许删旧批次时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="836" height="799" fill="#ffffff" /><g class="frames"><rect x="10" y="453" width="816" height="171" fill="none" stroke="#879aa6" rx="3" /></g><g class="lifelines"><line x1="94.0" y1="58" x2="94.0" y2="789" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="789" x2="98.0" y2="789" stroke="#8296a2" stroke-width="1.5" /><line x1="310.0" y1="58" x2="310.0" y2="789" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="306.0" y1="789" x2="314.0" y2="789" stroke="#8296a2" stroke-width="1.5" /><line x1="526.0" y1="58" x2="526.0" y2="789" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="522.0" y1="789" x2="530.0" y2="789" stroke="#8296a2" stroke-width="1.5" /><line x1="742.0" y1="58" x2="742.0" y2="789" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="738.0" y1="789" x2="746.0" y2="789" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="102.96" y="75" width="198.08" height="45" fill="white" /><text x="202.0" y="92" font-size="16" text-anchor="middle" fill="#213345">获取维护租约并读取最新</text><text x="202.0" y="114" font-size="16" text-anchor="middle" fill="#213345">已发布批号</text><line x1="94.0" y1="124" x2="310.0" y2="124" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,120 310.0,124 302.0,128" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="106.1" y="140" width="180.8" height="45" fill="white" /><text x="196.5" y="157" font-size="16" text-anchor="middle" fill="#213345">在已应用的批边界冻结</text><text x="196.5" y="179" font-size="16" text-anchor="middle" fill="#213345">本次捕获</text><path d="M 94.0 189 H 131.0 V 207 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,203 94.0,207 102.0,211" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="193.68" y="223" width="232.64" height="23" fill="white" /><text x="310.0" y="240" font-size="16" text-anchor="middle" fill="#213345">保存段、权重元数据及对象块</text><line x1="94.0" y1="250" x2="526.0" y2="250" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,246 526.0,250 518.0,254" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="106.1" y="266" width="180.8" height="45" fill="white" /><text x="196.5" y="283" font-size="16" text-anchor="middle" fill="#213345">释放捕获，恢复日志回</text><text x="196.5" y="305" font-size="16" text-anchor="middle" fill="#213345">放</text><path d="M 94.0 315 H 131.0 V 333 H 94.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,329 94.0,333 102.0,337" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="181.42" y="349" width="257.16" height="23" fill="white" /><text x="310.0" y="366" font-size="16" text-anchor="middle" fill="#213345">校验制品，写入并校验 manifest</text><line x1="94.0" y1="376" x2="526.0" y2="376" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,372 526.0,376 518.0,380" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="112.6" y="392" width="178.79" height="45" fill="white" /><text x="202.0" y="409" font-size="16" text-anchor="middle" fill="#213345">条件发布 latest，更新</text><text x="202.0" y="431" font-size="16" text-anchor="middle" fill="#213345">fallback</text><line x1="94.0" y1="441" x2="310.0" y2="441" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,437 310.0,441 302.0,445" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="11" y="454" width="814" height="31" fill="#f0f4f5" /><rect x="19" y="459" width="43.92" height="19" rx="3" fill="#dde6e9" /><text x="40.96" y="473" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">OPT</text><text x="75.92" y="474" font-size="15" text-anchor="start" fill="#284450">已有两份可验证恢复点且执行裁剪</text><rect x="254.16" y="495" width="111.68" height="23" fill="white" /><text x="310.0" y="512" font-size="16" text-anchor="middle" fill="#213345">复核两份制品</text><line x1="94.0" y1="522" x2="526.0" y2="522" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,518 526.0,522 518.0,526" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="108.48" y="538" width="187.04" height="67" fill="white" /><text x="202.0" y="555" font-size="16" text-anchor="middle" fill="#213345">先推进</text><text x="202.0" y="577" font-size="16" text-anchor="middle" fill="#213345">compaction_floor，再</text><text x="202.0" y="599" font-size="16" text-anchor="middle" fill="#213345">删旧批</text><line x1="94.0" y1="609" x2="310.0" y2="609" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,605 310.0,609 302.0,613" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="444.24" y="638" width="163.52" height="23" fill="white" /><text x="526.0" y="655" font-size="16" text-anchor="middle" fill="#213345">读取下界与候选指针</text><line x1="742.0" y1="665" x2="310.0" y2="665" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,661 310.0,665 318.0,669" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="534.96" y="681" width="198.08" height="45" fill="white" /><text x="634.0" y="698" font-size="16" text-anchor="middle" fill="#213345">加载满足下界的可校验基</text><text x="634.0" y="720" font-size="16" text-anchor="middle" fill="#213345">线</text><line x1="742.0" y1="730" x2="526.0" y2="730" stroke="#176376" stroke-width="1.65" /><polygon points="534.0,726 526.0,730 534.0,734" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="418.32" y="746" width="215.36" height="23" fill="white" /><text x="526.0" y="763" font-size="16" text-anchor="middle" fill="#213345">从该批之后回放至持久前缀</text><line x1="742.0" y1="773" x2="310.0" y2="773" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,769 310.0,773 318.0,777" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">制作快照的备机</text><rect x="228.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="310.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">etcd</text><rect x="444.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="526.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">文件系统或 S3</text><rect x="660.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="742.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">新启动的备机</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant S as 制作快照的备机
+    participant K as etcd
+    participant O as 文件系统或 S3
+    participant N as 新启动的备机
+    S-&gt;&gt;K: 获取维护租约并读取最新已发布批号
+    S-&gt;&gt;S: 在已应用的批边界冻结本次捕获
+    S-&gt;&gt;O: 保存段、权重元数据及对象块
+    S-&gt;&gt;S: 释放捕获，恢复日志回放
+    S-&gt;&gt;O: 校验制品，写入并校验 manifest
+    S-&gt;&gt;K: 条件发布 latest，更新 fallback
+    opt 已有两份可验证恢复点且执行裁剪
+        S-&gt;&gt;O: 复核两份制品
+        S-&gt;&gt;K: 先推进 compaction_floor，再删旧批
+    end
+    N-&gt;&gt;K: 读取下界与候选指针
+    N-&gt;&gt;O: 加载满足下界的可校验基线
+    N-&gt;&gt;K: 从该批之后回放至持久前缀
+</code></pre></details></figure>
+<p>以最新快照 90、回退快照 70 为例。发布指针时事务会核对维护锁的 owner token、创建修订号和两个指针的旧值。裁剪器重新验证两份快照，把 70 作为可推进的下界，事务成功后再物理删除相应历史。若这两步之间进程退出，最多暂时多保留旧批，其他节点已经知道它们将被裁剪。恢复先尝试 latest，制品损坏等候选无效时可以尝试合格的 fallback，基础设施读取故障会上抛。若下界已到 70 而两份都不可用，从 0 开始会缺历史，代码返回 <code>INCOMPLETE_OPLOG_CATCH_UP</code>。只有下界允许且历史连续时才有从头回放的退路。<a href="src/ha/snapshot/batch_oplog/batch_oplog_snapshot_publisher.cpp#L119">发布的比较条件</a> · <a href="src/ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.cpp#L125">按回退点选择下界</a> · <a href="src/ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.cpp#L185">推进后再删除</a> · <a href="src/ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.cpp#L468">失败分类及全量回放条件</a></p>
+<h2 id="新主怎样安装目录并恢复业务读取">新主怎样安装目录并恢复业务读取</h2>
+<h3 id="备机如何从跟随日志走到对外服务">备机如何从跟随日志走到对外服务</h3>
+<p>设 M1 是原主，M2 是待命进程。在启用了 OpLog 的部署中，M2 的 Supervisor 和复制线程同时工作。Supervisor 观察领导权，复制线程通过 <code>OpLogBatchStandbyReader</code> 从后端取批次并更新 M2 的本地备机目录。M2 平时没有对业务 Client 开放的读副本服务。某次已观察到的复制延迟很大，只会在就绪检查中触发警告。决定能否投入服务的是随后对持久前缀的最终追赶，以及目录恢复是否成功。<a href="src/ha/standby_controller.cpp#L218">启动跟随</a> · <a href="src/hot_standby_service.cpp#L289">创建读者和复制线程</a> · <a href="src/hot_standby_service.cpp#L466">允许开始晋升的条件</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-6" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="836" height="904" viewBox="0 0 836 904"><title id="diagram-title-6">备机如何从跟随日志走到对外服务时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="836" height="904" fill="#ffffff" /><g class="frames"><rect x="10" y="392" width="816" height="488" fill="none" stroke="#879aa6" rx="3" /></g><g class="lifelines"><line x1="94.0" y1="80" x2="94.0" y2="894" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="894" x2="98.0" y2="894" stroke="#8296a2" stroke-width="1.5" /><line x1="310.0" y1="80" x2="310.0" y2="894" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="306.0" y1="894" x2="314.0" y2="894" stroke="#8296a2" stroke-width="1.5" /><line x1="526.0" y1="80" x2="526.0" y2="894" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="522.0" y1="894" x2="530.0" y2="894" stroke="#8296a2" stroke-width="1.5" /><line x1="742.0" y1="80" x2="742.0" y2="894" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="738.0" y1="894" x2="746.0" y2="894" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="318.96" y="97" width="198.08" height="23" fill="white" /><text x="418.0" y="114" font-size="16" text-anchor="middle" fill="#213345">待命期间持续读取批日志</text><line x1="310.0" y1="124" x2="526.0" y2="124" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,120 526.0,124 518.0,128" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="122.46" y="140" width="375.08" height="23" fill="white" /><text x="310.0" y="157" font-size="16" text-anchor="middle" fill="#213345">获取候选租约，开始续约，认领 producer_view</text><line x1="94.0" y1="167" x2="526.0" y2="167" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,163 526.0,167 518.0,171" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="111.82" y="183" width="180.36" height="45" fill="white" /><text x="202.0" y="200" font-size="16" text-anchor="middle" fill="#213345">PromoteStandbyAnd</text><text x="202.0" y="222" font-size="16" text-anchor="middle" fill="#213345">Export</text><line x1="94.0" y1="232" x2="310.0" y2="232" stroke="#176376" stroke-width="1.65" /><polygon points="302.0,228 310.0,232 302.0,236" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="339.38" y="248" width="146.24" height="23" fill="white" /><text x="412.5" y="265" font-size="16" text-anchor="middle" fill="#213345">停止常规复制循环</text><path d="M 310.0 275 H 347.0 V 293 H 310.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="318.0,289 310.0,293 318.0,297" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="318.08" y="309" width="199.84" height="67" fill="white" /><text x="418.0" y="326" font-size="16" text-anchor="middle" fill="#213345">最后追赶，读取</text><text x="418.0" y="348" font-size="16" text-anchor="middle" fill="#213345">durable_prefix 及余下批</text><text x="418.0" y="370" font-size="16" text-anchor="middle" fill="#213345">次</text><line x1="310.0" y1="380" x2="526.0" y2="380" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,376 526.0,380 518.0,384" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="11" y="393" width="814" height="31" fill="#f0f4f5" /><rect x="19" y="398" width="40.41" height="19" rx="3" fill="#dde6e9" /><text x="39.2" y="412" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ALT</text><text x="72.41" y="413" font-size="15" text-anchor="start" fill="#284450">追赶失败或发现不可恢复缺口</text><rect x="163.44" y="434" width="77.12" height="23" fill="white" /><text x="202.0" y="451" font-size="16" text-anchor="middle" fill="#213345">返回错误</text><line x1="310.0" y1="461" x2="94.0" y2="461" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,457 94.0,461 102.0,465" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="159.12" y="477" width="301.76" height="23" fill="white" /><text x="310.0" y="494" font-size="16" text-anchor="middle" fill="#213345">释放这一任期，恢复待命或按错误退出</text><line x1="94.0" y1="504" x2="526.0" y2="504" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,500 526.0,504 518.0,508" fill="#176376" stroke="#176376" stroke-width="1.4" /><line x1="10" y1="516" x2="826" y2="516" stroke="#879aa6" stroke-dasharray="5 4" stroke-width="1" /><rect x="11" y="517" width="814" height="31" fill="#f0f4f5" /><rect x="19" y="522" width="46.37" height="19" rx="3" fill="#dde6e9" /><text x="42.18" y="536" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ELSE</text><text x="78.37" y="537" font-size="15" text-anchor="start" fill="#284450">已追平持久前缀</text><rect x="102.96" y="558" width="198.08" height="45" fill="white" /><text x="202.0" y="575" font-size="16" text-anchor="middle" fill="#213345">交付目录、已应用序号与</text><text x="202.0" y="597" font-size="16" text-anchor="middle" fill="#213345">段信息</text><line x1="310.0" y1="607" x2="94.0" y2="607" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,603 94.0,607 102.0,611" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="157.3" y="623" width="305.41" height="23" fill="white" /><text x="310.0" y="640" font-size="16" text-anchor="middle" fill="#213345">warmup 持续一个租约周期，期间续约</text><line x1="94.0" y1="650" x2="526.0" y2="650" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,646 526.0,650 518.0,654" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="318.96" y="666" width="198.08" height="23" fill="white" /><text x="418.0" y="683" font-size="16" text-anchor="middle" fill="#213345">将交接状态恢复到新服务</text><line x1="94.0" y1="693" x2="742.0" y2="693" stroke="#176376" stroke-width="1.65" /><polygon points="734.0,689 742.0,693 734.0,697" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="193.68" y="709" width="232.64" height="23" fill="white" /><text x="310.0" y="726" font-size="16" text-anchor="middle" fill="#213345">再次验证租约并安装失主监控</text><line x1="94.0" y1="736" x2="526.0" y2="736" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,732 526.0,736 518.0,740" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="357.61" y="752" width="120.78" height="23" fill="white" /><text x="418.0" y="769" font-size="16" text-anchor="middle" fill="#213345">启动 RPC 监听</text><line x1="94.0" y1="779" x2="742.0" y2="779" stroke="#176376" stroke-width="1.65" /><polygon points="734.0,775 742.0,779 734.0,783" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="149.45" y="795" width="321.1" height="23" fill="white" /><text x="310.0" y="812" font-size="16" text-anchor="middle" fill="#213345">PublishServiceReady 条件发布业务地址</text><line x1="94.0" y1="822" x2="526.0" y2="822" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,818 526.0,822 518.0,826" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="311.06" y="838" width="213.88" height="23" fill="white" /><text x="418.0" y="855" font-size="16" text-anchor="middle" fill="#213345">门控仍有效时切入 Serving</text><line x1="94.0" y1="865" x2="742.0" y2="865" stroke="#176376" stroke-width="1.65" /><polygon points="734.0,861 742.0,865 734.0,869" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">M2 的</text><text x="94.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">Supervisor</text><rect x="228.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="310.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">M2 的 Hot</text><text x="310.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">StandbyService</text><rect x="444.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="526.0" y="53.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">etcd</text><rect x="660.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="742.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">M2 新建的</text><text x="742.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">MasterService</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant M2 as M2 的 Supervisor
+    participant H as M2 的 HotStandbyService
+    participant E as etcd
+    participant M as M2 新建的 MasterService
+    H-&gt;&gt;E: 待命期间持续读取批日志
+    M2-&gt;&gt;E: 获取候选租约，开始续约，认领 producer_view
+    M2-&gt;&gt;H: PromoteStandbyAndExport
+    H-&gt;&gt;H: 停止常规复制循环
+    H-&gt;&gt;E: 最后追赶，读取 durable_prefix 及余下批次
+    alt 追赶失败或发现不可恢复缺口
+        H--&gt;&gt;M2: 返回错误
+        M2-&gt;&gt;E: 释放这一任期，恢复待命或按错误退出
+    else 已追平持久前缀
+        H--&gt;&gt;M2: 交付目录、已应用序号与段信息
+        M2-&gt;&gt;E: warmup 持续一个租约周期，期间续约
+        M2-&gt;&gt;M: 将交接状态恢复到新服务
+        M2-&gt;&gt;E: 再次验证租约并安装失主监控
+        M2-&gt;&gt;M: 启动 RPC 监听
+        M2-&gt;&gt;E: PublishServiceReady 条件发布业务地址
+        M2-&gt;&gt;M: 门控仍有效时切入 Serving
+    end
+</code></pre></details></figure>
+<p>顺序中的第一个关键决定是<strong>先换日志写入任期，再做最后一次追赶</strong>。举例说，旧主的持久前缀是 108，M2 只应用到 105。M2 拿到领导租约后认领新的 <code>producer_view</code>，阻止旧任期继续提交批次。随后让日常复制循环退出，对当前持久前缀做最终核对。下面是 <code>FinalCatchUpBatchRecordsLocked</code> 的退出条件摘录。只要还差批次，函数会继续取日志或按错误重试。若缺少持久前缀且本地已经应用过记录，则不能把“后端读不到进度”解释成“已经追平”。因此，这次恢复能承诺的是经后台提交并可连续重放的历史。已经被 M1 确认、但还只在 M1 内存队列中的变更需要单独判断。<a href="src/ha/leadership/master_service_supervisor.cpp#L625">认领任期再晋升</a> · <a href="src/hot_standby_service.cpp#L709">停止常规复制后追赶</a> · <a href="src/hot_standby_service.cpp#L565">重试与退出判定</a></p>
+<pre><code class="language-cpp">if (GetLocalLastAppliedSequenceIdLocked() &gt;=
+    result.durable_prefix.last_seq) {
+    return ErrorCode::OK;
+}
+</code></pre>
+<p>第二个决定是<strong>把什么交给新的 <code>MasterService</code></strong>。配置直接决定交接的成本和可以恢复的内容。</p>
+<table>
+<thead>
+<tr>
+<th>有效的启动配置</th>
+<th>备机实际持有什么</th>
+<th>晋升如何交接</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>仅开启 HA</td>
+<td>Supervisor 负责竞选，<code>NoopStandbyController</code> 在晋升时返回空的 <code>PromotionContext{}</code></td>
+<td>新服务用空目录进入恢复，再开放 RPC。存储 Client 可以重挂段，但段的地址范围本身不能推导旧 key 与子区间的对应关系。<a href="src/ha/standby_controller.cpp#L79">空上下文</a> · <a href="src/ha/standby_controller.cpp#L468">工厂选择</a> · <a href="tests/ha/leadership/high_availability_test.cpp#L570">对应测试</a></td>
+</tr>
+<tr>
+<td>HA 加 OpLog，关闭批快照</td>
+<td>跟随批日志所得的对象、段和权重状态在 M2 内存中</td>
+<td><code>PromoteAndExportSnapshot</code> 在锁内把目录导出为对象列表、段列表、已应用序号和权重快照，Supervisor 通过 <code>RestoreFromStandby</code> 导入。这里的 snapshot 是进程内交接结构，无需磁盘快照制品。最终追赶这一分支采用 30 秒总期限。<a href="src/hot_standby_service.cpp#L742">导出</a> · <a href="src/hot_standby_service.cpp#L531">两种追赶期限</a></td>
+</tr>
+<tr>
+<td>etcd HA 加 OpLog 与批快照</td>
+<td>备机持有 <code>StandbyMetadataStore</code>、批次游标和段登记</td>
+<td><code>PromoteAndDetachBatchOpLogStore</code> 校验游标与最大副本 ID，移动目录所有权。新主分块遍历它重建自己的在线目录。最终追赶依 <code>batch_oplog_retry_timeout_sec</code> 限制无进展等待，取得进展会刷新计时。成功激活后 Supervisor 才释放交接数据。若在激活前丢主，符合条件时可把非零游标和目录归还待命控制器，减少重复回放。<a href="src/hot_standby_service.cpp#L835">校验并移动备机目录</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L666">保存可重试基线</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L977">成功后释放</a></td>
+</tr>
+</tbody>
+</table>
+<p>第三个决定是<strong>何时开放入口</strong>。这条实现的 <code>WarmupLeadership</code> 从进入 warmup 时按 <code>session.lease_ttl</code> 设置截止时间，期间反复续约，持续一个租约周期。它位于最终追赶之后、恢复到新 MasterService 之前。因此，即使备机早已追平，故障恢复时间也包括这个额外阶段。恢复函数以 CAS 进入 <code>kRecovering</code>，成功进入 <code>kReady</code>，失败进入 <code>kFailed</code>。它会拒绝对已服务实例的覆盖恢复和两个并发恢复。恢复后 Supervisor 再查一次租约并主动续约，随后才注册业务 RPC、安装失主回调、启动监听。etcd 地址发布成功且本地 gate 仍有效，才切入 <code>kServing</code>。这也解释了为什么租约日志、RPC 端口可连接、管理面显示 Serving 的时间戳并不总相同。<a href="src/ha/leadership/master_service_supervisor.cpp#L318">预热循环</a> · <a href="src/master_service.cpp#L3741">恢复状态转换</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L829">恢复后的检查</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L968">发布与本地激活</a></p>
+<p>旧主仍在运行时，失主通知经 <code>ServingStateGate::RequestShutdown</code> 把状态锁存，标记服务不可用并 <code>server.stop()</code>。发布地址的后端调用位于 gate 锁外，失主回调可以在发布阻塞时关闭监听。发布调用随后返回也需要通过 <code>RunIfActive</code> 才能激活。Server 结束后先销毁 worker 池、等待已有工作退出，再停止监控与日志写入器、清除服务状态、释放领导权并尝试重新待命。写入器报告终态错误也能触发停服。这里要区分停止接收新连接、排空已进入的请求、后端拒绝旧任期日志三个事件。进程被直接终止时也无法依赖本地退出回调。<a href="include/ha/leadership/master_service_supervisor.h#L17">门控实现</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L884">失主回调</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L781">写入器终态</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L1021">排空顺序</a></p>
+<h3 id="恢复遇到不能安装的目录记录怎么办">恢复遇到不能安装的目录记录怎么办</h3>
+<p>新主需要把备机记住的描述符变成可分配、可查询的在线状态。<code>RestoreFromStandbyStateCore</code> 先校验输入上下文、权重快照和副本 ID。在分块移交路径，实际最大 ID 还须与移交上下文的预期值一致。随后核对内存段的名称、端点和容量，拒绝会把同一别名映射到两段的输入，再逐对象构造副本并发布到新目录。启用 DFS 且使用非 KVCS 分配器时，恢复函数直接返回 <code>DFS_SERVICE_UNAVAILABLE</code>。分析 HA 覆盖范围时，选举后端和存储介质的恢复实现都要核对。<a href="src/master_service.cpp#L3823">恢复前置条件</a> · <a href="src/master_service.cpp#L3858">副本 ID 核验</a> · <a href="src/master_service.cpp#L3885">段别名核验</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-7" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="700" height="710" viewBox="0 0 700 710"><title id="diagram-title-7">恢复遇到不能安装的目录记录怎么办时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="700" height="710" fill="#ffffff" /><g class="frames"><rect x="10" y="158" width="680" height="528" fill="none" stroke="#879aa6" rx="3" /><rect x="17" y="425" width="666" height="248" fill="none" stroke="#879aa6" rx="3" /></g><g class="lifelines"><line x1="94.0" y1="80" x2="94.0" y2="700" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="700" x2="98.0" y2="700" stroke="#8296a2" stroke-width="1.5" /><line x1="350.0" y1="80" x2="350.0" y2="700" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="346.0" y1="700" x2="354.0" y2="700" stroke="#8296a2" stroke-width="1.5" /><line x1="606.0" y1="80" x2="606.0" y2="700" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="602.0" y1="700" x2="610.0" y2="700" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="102.64" y="97" width="238.72" height="45" fill="white" /><text x="222.0" y="114" font-size="16" text-anchor="middle" fill="#213345">恢复段与对象，核对 ID、端点</text><text x="222.0" y="136" font-size="16" text-anchor="middle" fill="#213345">与占用</text><line x1="94.0" y1="146" x2="350.0" y2="146" stroke="#176376" stroke-width="1.65" /><polygon points="342.0,142 350.0,146 342.0,150" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="11" y="159" width="678" height="31" fill="#f0f4f5" /><rect x="19" y="164" width="40.41" height="19" rx="3" fill="#dde6e9" /><text x="39.2" y="178" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ALT</text><text x="72.41" y="179" font-size="15" text-anchor="start" fill="#284450">输入无效，无法安装</text><rect x="105.68" y="200" width="232.64" height="45" fill="white" /><text x="222.0" y="217" font-size="16" text-anchor="middle" fill="#213345">恢复返回错误，本次服务不对</text><text x="222.0" y="239" font-size="16" text-anchor="middle" fill="#213345">外激活</text><line x1="350.0" y1="249" x2="94.0" y2="249" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,245 94.0,249 102.0,253" fill="#176376" stroke="#176376" stroke-width="1.4" /><line x1="10" y1="261" x2="690" y2="261" stroke="#879aa6" stroke-dasharray="5 4" stroke-width="1" /><rect x="11" y="262" width="678" height="31" fill="#f0f4f5" /><rect x="19" y="267" width="46.37" height="19" rx="3" fill="#dde6e9" /><text x="42.18" y="281" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ELSE</text><text x="78.37" y="282" font-size="15" text-anchor="start" fill="#284450">过滤冲突后需要持久修正，且启用 OpLog</text><rect x="371.92" y="303" width="212.15" height="45" fill="white" /><text x="478.0" y="320" font-size="16" text-anchor="middle" fill="#213345">将所需 REMOVE 与修正的</text><text x="478.0" y="342" font-size="16" text-anchor="middle" fill="#213345">PUT_END 整组入队</text><line x1="350.0" y1="352" x2="606.0" y2="352" stroke="#176376" stroke-width="1.65" /><polygon points="598.0,348 606.0,352 598.0,356" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="399.38" y="368" width="146.24" height="23" fill="white" /><text x="472.5" y="385" font-size="16" text-anchor="middle" fill="#213345">等待日志持久回调</text><path d="M 350.0 395 H 387.0 V 413 H 350.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,409 350.0,413 358.0,417" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="18" y="426" width="664" height="31" fill="#f0f4f5" /><rect x="26" y="431" width="40.41" height="19" rx="3" fill="#dde6e9" /><text x="46.2" y="445" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ALT</text><text x="79.41" y="446" font-size="15" text-anchor="start" fill="#284450">修正持久成功</text><rect x="105.68" y="467" width="232.64" height="45" fill="white" /><text x="222.0" y="484" font-size="16" text-anchor="middle" fill="#213345">采用保留下来的对象与副本，</text><text x="222.0" y="506" font-size="16" text-anchor="middle" fill="#213345">继续就绪检查</text><line x1="350.0" y1="516" x2="94.0" y2="516" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,512 94.0,516 102.0,520" fill="#176376" stroke="#176376" stroke-width="1.4" /><line x1="17" y1="528" x2="683" y2="528" stroke="#879aa6" stroke-dasharray="5 4" stroke-width="1" /><rect x="18" y="529" width="664" height="31" fill="#f0f4f5" /><rect x="26" y="534" width="46.37" height="19" rx="3" fill="#dde6e9" /><text x="49.18" y="548" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">ELSE</text><text x="85.37" y="549" font-size="15" text-anchor="start" fill="#284450">入队失败或修正无法确认</text><rect x="390.74" y="570" width="163.52" height="23" fill="white" /><text x="472.5" y="587" font-size="16" text-anchor="middle" fill="#213345">回滚本地安装与记账</text><path d="M 350.0 597 H 387.0 V 615 H 350.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="358.0,611 350.0,615 358.0,619" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="166.16" y="631" width="111.68" height="23" fill="white" /><text x="222.0" y="648" font-size="16" text-anchor="middle" fill="#213345">返回恢复错误</text><line x1="350.0" y1="658" x2="94.0" y2="658" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="102.0,654 94.0,658 102.0,662" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="53.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">新主 M2</text><rect x="268.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="350.0" y="53.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">在线目录构建</text><rect x="524.0" y="14" width="164" height="66" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="606.0" y="42.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">新任期日志写入</text><text x="606.0" y="65.0" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">器</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant M as 新主 M2
+    participant I as 在线目录构建
+    participant W as 新任期日志写入器
+    M-&gt;&gt;I: 恢复段与对象，核对 ID、端点与占用
+    alt 输入无效，无法安装
+        I--&gt;&gt;M: 恢复返回错误，本次服务不对外激活
+    else 过滤冲突后需要持久修正，且启用 OpLog
+        I-&gt;&gt;W: 将所需 REMOVE 与修正的 PUT_END 整组入队
+        I-&gt;&gt;I: 等待日志持久回调
+        alt 修正持久成功
+            I--&gt;&gt;M: 采用保留下来的对象与副本，继续就绪检查
+        else 入队失败或修正无法确认
+            I-&gt;&gt;I: 回滚本地安装与记账
+            I--&gt;&gt;M: 返回恢复错误
+        end
+    end
+</code></pre></details></figure>
+<p>为什么恢复过程中还要<strong>写</strong>日志？假设恢复算法剔除了一份发生冲突的副本。如果新主只修改自己的内存，下一届再放同一段旧历史，这份副本就可能回来。实现把整对象丢弃编码为 <code>REMOVE</code>，部分副本保留编码为带剩余描述符的 <code>PUT_END</code>，将需要修正的这组记录作为不可拆分的批次提交。下面的分支说明了本轮恢复的确认条件。等待超时设为 0 时会等持久回调，设为正数且到期仍无法确认时，本轮恢复失败。批次若随后迟到提交，下次恢复也可以重新从持久历史判断。<a href="src/master_service.cpp#L4265">修正批的语义</a> · <a href="src/master_service.cpp#L4213">回滚在线安装</a> · <a href="src/master_service.cpp#L4325">等待修正持久化</a></p>
+<pre><code class="language-cpp">if (restore_repair_durable_timeout_ms_ == 0) {
+    durable_future.wait();
+} else {
+    durable_status =
+        durable_future.wait_for(std::chrono::milliseconds(
+            restore_repair_durable_timeout_ms_));
+}
+</code></pre>
+<p>正常恢复还会将后续分配的 replica ID 推进到大于已恢复 ID 的位置。这样，旧副本的身份与接管后创建的新副本才不会复用同一个编号。按副本 ID 延迟删除和条件清理都依赖这个条件。<a href="src/master_service.cpp#L4245">推进副本编号</a> · <a href="tests/ha/master_service_ha_test.cpp#L3079">恢复失败时的编号测试</a></p>
+<h3 id="新主上线后一个已持久化的-key-何时可以读">新主上线后，一个已持久化的 key 何时可以读</h3>
+<p>设 key K 唯一的内存副本位于存储客户端 B，读取方是 C，M2 刚刚恢复了 K 的目录记录。以下仍用 etcd 发现说明。C 需要发现 M2、确认它可连，B 需要让 M2 核实内存范围与占用。这些是两个独立客户端各自推动的步骤。B 的重挂先完成时，C 的第一次查询就可能成功。<a href="src/client_service.cpp#L779">客户端首次发现</a> · <a href="src/master_service.cpp#L3916">新主标记待重挂端点</a></p>
+<figure><div class="diagram-scroll"><svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="diagram-title-8" class="sequence" font-family="Noto Sans CJK SC, Microsoft YaHei, Hiragino Sans GB, PingFang SC, WenQuanYi Micro Hei, sans-serif" width="836" height="972" viewBox="0 0 836 972"><title id="diagram-title-8">新主上线后，一个已持久化的 key 何时可以读时序图</title><desc>从上到下按时间读取。各列为参与者。下方可展开本图的完整 Mermaid 源码。</desc><rect x="0" y="0" width="836" height="972" fill="#ffffff" /><g class="frames"><rect x="10" y="673" width="816" height="124" fill="none" stroke="#879aa6" rx="3" /></g><g class="lifelines"><line x1="94.0" y1="58" x2="94.0" y2="962" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="90.0" y1="962" x2="98.0" y2="962" stroke="#8296a2" stroke-width="1.5" /><line x1="310.0" y1="58" x2="310.0" y2="962" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="306.0" y1="962" x2="314.0" y2="962" stroke="#8296a2" stroke-width="1.5" /><line x1="526.0" y1="58" x2="526.0" y2="962" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="522.0" y1="962" x2="530.0" y2="962" stroke="#8296a2" stroke-width="1.5" /><line x1="742.0" y1="58" x2="742.0" y2="962" stroke="#a8b5be" stroke-dasharray="4 4" stroke-width="1" /><line x1="738.0" y1="962" x2="746.0" y2="962" stroke="#8296a2" stroke-width="1.5" /></g><g class="messages"><rect x="137.52" y="75" width="128.96" height="23" fill="white" /><text x="202.0" y="92" font-size="16" text-anchor="middle" fill="#213345">等待新就绪视图</text><line x1="310.0" y1="102" x2="94.0" y2="102" stroke="#176376" stroke-width="1.65" /><polygon points="102.0,98 94.0,102 102.0,106" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="145.68" y="118" width="112.64" height="45" fill="white" /><text x="202.0" y="135" font-size="16" text-anchor="middle" fill="#213345">业务地址与</text><text x="202.0" y="157" font-size="16" text-anchor="middle" fill="#213345">view_version</text><line x1="94.0" y1="167" x2="310.0" y2="167" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="302.0,163 310.0,167 302.0,171" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="330.71" y="183" width="174.57" height="45" fill="white" /><text x="418.0" y="200" font-size="16" text-anchor="middle" fill="#213345">ServiceReady 并校验</text><text x="418.0" y="222" font-size="16" text-anchor="middle" fill="#213345">Store 版本</text><line x1="310.0" y1="232" x2="526.0" y2="232" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,228 526.0,232 518.0,236" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="344.7" y="248" width="146.59" height="23" fill="white" /><text x="418.0" y="265" font-size="16" text-anchor="middle" fill="#213345">GetReplicaList(K)</text><line x1="310.0" y1="275" x2="526.0" y2="275" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,271 526.0,275 518.0,279" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="318.96" y="291" width="198.08" height="67" fill="white" /><text x="418.0" y="308" font-size="16" text-anchor="middle" fill="#213345">唯一内存副本尚待重挂，</text><text x="418.0" y="330" font-size="16" text-anchor="middle" fill="#213345">REPLICA_IS_NOT_</text><text x="418.0" y="352" font-size="16" text-anchor="middle" fill="#213345">READY</text><line x1="526.0" y1="362" x2="310.0" y2="362" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="318.0,358 310.0,362 318.0,366" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="571.69" y="378" width="124.62" height="23" fill="white" /><text x="634.0" y="395" font-size="16" text-anchor="middle" fill="#213345">Ping(client_id)</text><line x1="742.0" y1="405" x2="526.0" y2="405" stroke="#176376" stroke-width="1.65" /><polygon points="534.0,401 526.0,405 534.0,409" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="558.69" y="421" width="150.61" height="23" fill="white" /><text x="634.0" y="438" font-size="16" text-anchor="middle" fill="#213345">NEED_REMOUNT</text><line x1="526.0" y1="448" x2="742.0" y2="448" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="734.0,444 742.0,448 734.0,452" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="534.77" y="464" width="198.45" height="45" fill="white" /><text x="634.0" y="481" font-size="16" text-anchor="middle" fill="#213345">ReMountSegment(当前</text><text x="634.0" y="503" font-size="16" text-anchor="middle" fill="#213345">仍持有的段)</text><line x1="742.0" y1="513" x2="526.0" y2="513" stroke="#176376" stroke-width="1.65" /><polygon points="534.0,509 526.0,513 534.0,517" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="538.1" y="529" width="180.8" height="67" fill="white" /><text x="628.5" y="546" font-size="16" text-anchor="middle" fill="#213345">校验段并导入活跃区</text><text x="628.5" y="568" font-size="16" text-anchor="middle" fill="#213345">间，更换句柄，解除待</text><text x="628.5" y="590" font-size="16" text-anchor="middle" fill="#213345">重挂标记</text><path d="M 526.0 600 H 563.0 V 618 H 526.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="534.0,614 526.0,618 534.0,622" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="586.8" y="634" width="94.4" height="23" fill="white" /><text x="634.0" y="651" font-size="16" text-anchor="middle" fill="#213345">重挂载结果</text><line x1="526.0" y1="661" x2="742.0" y2="661" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="734.0,657 742.0,661 734.0,665" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="11" y="674" width="814" height="31" fill="#f0f4f5" /><rect x="19" y="679" width="43.92" height="19" rx="3" fill="#dde6e9" /><text x="40.96" y="693" font-size="12" text-anchor="middle" fill="#365965" font-weight="bold">OPT</text><text x="75.92" y="694" font-size="15" text-anchor="start" fill="#284450">B 使用经典 TE 元数据接口</text><rect x="551.56" y="715" width="175.87" height="45" fill="white" /><text x="639.5" y="732" font-size="16" text-anchor="middle" fill="#213345">重新发布 TE 段描述和</text><text x="639.5" y="754" font-size="16" text-anchor="middle" fill="#213345">握手地址</text><path d="M 742.0 764 H 705.0 V 782 H 742.0" fill="none" stroke="#176376" stroke-width="1.65" /><polygon points="734.0,778 742.0,782 734.0,786" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="371.4" y="811" width="93.2" height="23" fill="white" /><text x="418.0" y="828" font-size="16" text-anchor="middle" fill="#213345">再次查询 K</text><line x1="310.0" y1="838" x2="526.0" y2="838" stroke="#176376" stroke-width="1.65" /><polygon points="518.0,834 526.0,838 518.0,842" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="318.96" y="854" width="198.08" height="45" fill="white" /><text x="418.0" y="871" font-size="16" text-anchor="middle" fill="#213345">仍可服务的内存副本描述</text><text x="418.0" y="893" font-size="16" text-anchor="middle" fill="#213345">符及租约</text><line x1="526.0" y1="903" x2="310.0" y2="903" stroke="#176376" stroke-dasharray="6 4" stroke-width="1.65" /><polygon points="318.0,899 310.0,903 318.0,907" fill="#176376" stroke="#176376" stroke-width="1.4" /><rect x="440.62" y="919" width="170.76" height="23" fill="white" /><text x="526.0" y="936" font-size="16" text-anchor="middle" fill="#213345">TE 按地址完成远端读</text><line x1="310.0" y1="946" x2="742.0" y2="946" stroke="#176376" stroke-width="1.65" /><polygon points="734.0,942 742.0,946 734.0,950" fill="#176376" stroke="#176376" stroke-width="1.4" /></g><g class="participants"><rect x="12.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="94.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">etcd</text><rect x="228.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="310.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">读取客户端 C</text><rect x="444.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="526.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">新主 M2</text><rect x="660.0" y="14" width="164" height="44" rx="5" stroke="#a0afbb" fill="#eef3f5" /><text x="742.0" y="42.5" font-size="17" text-anchor="middle" fill="#213345" font-weight="bold">内存持有者 B</text></g></svg></div><details class="mermaid-source"><summary>查看 Mermaid 源码</summary><pre><code>sequenceDiagram
+    participant E as etcd
+    participant C as 读取客户端 C
+    participant M2 as 新主 M2
+    participant B as 内存持有者 B
+    C-&gt;&gt;E: 等待新就绪视图
+    E--&gt;&gt;C: 业务地址与 view_version
+    C-&gt;&gt;M2: ServiceReady 并校验 Store 版本
+    C-&gt;&gt;M2: GetReplicaList(K)
+    M2--&gt;&gt;C: 唯一内存副本尚待重挂，REPLICA_IS_NOT_READY
+    B-&gt;&gt;M2: Ping(client_id)
+    M2--&gt;&gt;B: NEED_REMOUNT
+    B-&gt;&gt;M2: ReMountSegment(当前仍持有的段)
+    M2-&gt;&gt;M2: 校验段并导入活跃区间，更换句柄，解除待重挂标记
+    M2--&gt;&gt;B: 重挂载结果
+    opt B 使用经典 TE 元数据接口
+        B-&gt;&gt;B: 重新发布 TE 段描述和握手地址
+    end
+    C-&gt;&gt;M2: 再次查询 K
+    M2--&gt;&gt;C: 仍可服务的内存副本描述符及租约
+    C-&gt;&gt;B: TE 按地址完成远端读
+</code></pre></details></figure>
+<p><strong>M2 怎样重新获得可信的读地址。</strong> 核心条件只有两行，取自 <code>MasterService::IsReplicaReadable</code>。<a href="src/master_service.cpp#L4675">读取条件</a></p>
+<pre><code class="language-cpp">return replica.is_completed() &amp;&amp; replica.is_available() &amp;&amp;
+       !IsAwaitingRemount(replica);
+</code></pre>
+<p>恢复目录时，原端点还没挂到新主的内存段可以先用占位分配器构造句柄，端点随即进入待重挂集合。查询遇到这种句柄会跳过。若 K 只有这一份，查询可返回 <code>REPLICA_IS_NOT_READY</code>。若还有其他符合条件的副本，读者可以立即使用其他副本。新主从 B 的 Ping 识别其资源登记尚未得到确认，返回 <code>NEED_REMOUNT</code>。B 的后台任务取本地 <code>mounted_segments_</code> 上报实际的段。M2 先核对身份和范围，再在需要修复历史占用时遍历目录，校验、导入活跃区间到 Offset 或 Cachelib 分配器、替换各副本的 buffer 并清除待重挂标志。得到确认后，分配器才能同时避免再次分配 K 已占用的区间，并让查询暴露 K 的原地址。在这条路径上 M2 持有 <code>master_state_mutex_</code> 独占锁，故障后大量段回归会直接占用在线 Master 的时间。<a href="src/master_service.cpp#L4774">查询错误分支</a> · <a href="src/master_service.cpp#L8196">Ping 判定</a> · <a href="src/master_service.cpp#L1204">校验与独占锁</a> · <a href="src/master_service.cpp#L1313">筛选涉及的对象</a> · <a href="src/master_service.cpp#L1388">导入占用</a> · <a href="src/master_service.cpp#L1484">替换与解除隔离</a></p>
+<p><strong>同一个恢复案例有三种可观测结果。</strong> K 的最后一次写只有旧主内存队列收到，且此前没有同名目录记录，新主可能返回 <code>OBJECT_NOT_FOUND</code>。K 的变更已持久且目录恢复成功但 B 尚未重挂，新主可能返回 <code>REPLICA_IS_NOT_READY</code>。K 的描述符已经可查，但经典 TE 的传输元数据服务刚重启或传输链路仍不可用，实际读操作还可能失败。B 的重挂 RPC 即使报错，当前 Client 仍会尝试重新发布可用的经典 TE 描述。段描述与握手地址有独立的重试标志。这也是测量恢复时间时应分别记录“新领导权取得”“首个业务 RPC 成功”和“指定 K 首次确实读出原字节”的原因。若 B 的内存本身已丢失，重放控制面日志不能重造其中的对象字节，应用能否读取取决于其他存活副本或外部重建。<a href="src/master_service.cpp#L5651">普通写的日志确认条件</a> · <a href="src/client_service.cpp#L5616">重挂与 TE 重发</a> · <a href="src/client_service.cpp#L5680">失败后的重试</a></p>
+<h2 id="用一次故障验算恢复结果">用一次故障验算恢复结果</h2>
+<h3 id="同样收到-putend-成功为什么读到的结果可能不同">同样收到 PutEnd 成功，为什么读到的结果可能不同</h3>
+<p>假设 M1 为租户 T 在 B 上写入 <code>block-42</code>，此前持久前缀为 <code>{batch_id=87, last_seq=1040}</code>。假设本次目录更新成功入队、分到序号 1041，下面的 87、1040、1041 只是演算用的编号。这条业务路径可以返回成功而不等待批次提交，持久化与 RPC 回包也可以并行。<a href="src/master_service.cpp#L5651">PutEnd 入队与返回</a> · <a href="src/ha/oplog/oplog_batch_storage.cpp#L377">批次提交</a></p>
+<table>
+<thead>
+<tr>
+<th>在哪个位置停掉 M1</th>
+<th>M2 能从哪部分信息恢复</th>
+<th>C 会看到什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B 已收字节，M1 尚未处理 PutEnd</td>
+<td>针对这个新 key，还没有完成写的目录记录可重放</td>
+<td>即使 B 的内存还在，目录也可能查无此 key</td>
+</tr>
+<tr>
+<td>M1 已经回复成功，1041 只在旧写入器队列中，后端仍到 1040</td>
+<td>M2 可以完整追到 1040。没有可供它补读的 1041</td>
+<td>客户端曾收到成功，新主仍可能查无此 key。后端追赶差值甚至可以为零</td>
+</tr>
+<tr>
+<td>1041 已进入持久前缀，M2 此刻只应用到 1040</td>
+<td>在日志可用、内容有效时，M2 最终追赶会读取 1041，然后才能完成这次带目录的晋升</td>
+<td>M2 可以恢复该对象的目录记录。若 B 是唯一的普通内存副本且端点待重挂载，此时查询仍可报 <code>REPLICA_IS_NOT_READY</code></td>
+</tr>
+<tr>
+<td>M2 已恢复记录，B 也成功导入原地址占用</td>
+<td>新主可把这份有效描述符交给 C。C 的 TE 还须能解析 B 的端点并读到原来的字节</td>
+<td>此时才能通过一次成功 Get 证明这条业务读取路径恢复了</td>
+</tr>
+</tbody>
+</table>
+<p>日志中的 <code>MetadataPayload</code> 有对象长度、写入方、各副本描述符、组、校验和等字段。普通对象的旧读租约没有写进这份 payload，晋升后会授予新租约。权重版本的 lease 则有专门的日志操作。B 的缓冲区字节也没有装入 payload。如果 M1 和唯一持有该内存的 B 一起故障，M2 从日志还原地址和长度不能重建丢失的字节。<a href="src/master_service.cpp#L11794">实际序列化字段</a> · <a href="include/ha/oplog/oplog_types.h#L14">权重租约日志类型</a> · <a href="src/master_service.cpp#L1493">重新授予读租约</a></p>
+<h3 id="当旧主重新活动">当旧主重新活动</h3>
+<p>沿上面的 1041 再看旧主恢复运行的情形。M2 认领新生产者任期后，M1 迟到的旧任期日志批次无法推进持久前缀。判断这种隔离保护了什么，要看三处不同的执行点。发布新视图约束后来发现地址的客户端，旧任期比较约束后续持久日志提交，失主回调使本机停止接新 RPC 并排空在途任务。已经分发到客户端的 TE 描述符、已发出的 RDMA I/O 和一个普通写的成功回包，各有自己的生命周期。上述日志比较没有逐次参与这些操作。它本身不能给每次 Get/Put 提供跨切换的线性一致性证明。<a href="src/ha/leadership/master_service_supervisor.cpp#L1021">本机停服与排空</a> · <a href="src/master_service.cpp#L5651">普通 Put 的完成点</a> · <a href="src/transfer_task.cpp#L1233">TE 按远端地址构造请求</a></p>
+<h3 id="把-rto-拆成四段把主节点容量独立量出来">把 RTO 拆成四段，把主节点容量独立量出来</h3>
+<table>
+<thead>
+<tr>
+<th>时间区间</th>
+<th>观测办法</th>
+<th>主要受什么影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>故障发生 → M2 取得会话</td>
+<td>观察旧 <code>master_view</code> 删除和新预热值创建（etcd）</td>
+<td>主动退租可缩短等待。进程被强制终止时通常要等旧租约的剩余有效期。两种情况都要有健康后端和可竞选节点</td>
+</tr>
+<tr>
+<td>M2 取得会话 → M2 提供服务</td>
+<td>对齐 claim、final catch-up、warmup、restore、业务监听、就绪发布的本机日志，并读 <code>/health.service_ready</code></td>
+<td>未回放的日志量、源代码显式等待的预热租期、要安装的完整目录大小、后端和主机性能</td>
+</tr>
+<tr>
+<td>服务就绪 → C 连接新主</td>
+<td>对齐客户端发现新 view、版本探测成功、更新连接池的时间</td>
+<td>etcd watch 或其他后端的轮询，以及客户端的重试与网络状态</td>
+</tr>
+<tr>
+<td>服务就绪 → 指定 key 首次成功 Get</td>
+<td>同时记录 B 的 Ping、ReMountSegment 结果、C 的 GetReplicaList 和最终 Get</td>
+<td>该 key 所在端点重挂载、存储节点是否存活、是否有其他可读副本、TE 是否可以传输</td>
+</tr>
+</tbody>
+</table>
+<p>后两段会相互重叠。用某个业务 key 的首次读成功定义恢复时间时，应直接记录这次 Get 的时间戳。用管理 HTTP 首次返回 200 会低估它。etcd 的优雅退出与强杀测试也分别记下旧键删除、新主取得和服务恢复。测试断言中的时间预算仅对应那个测试环境。<a href="tests/ha/leadership/high_availability_test.cpp#L2222">两类故障用例</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L318">预热等待</a> · <a href="src/master_admin_service.cpp#L503">HTTP 健康字段</a></p>
+<p>要估算 <strong>RPO（故障可丢失的已确认变更）</strong>，可给测试写入加入唯一业务 key，记录每个客户端的成功确认，再与切换后的可恢复集合对账。后端 <code>durable_prefix.last_seq</code> 减去指定备机的应用序号，只能量出“<strong>已经持久、尚未应用</strong>”的条目，无法计入“<strong>业务已确认、尚未持久</strong>”的变更。也不能用一条日志等同一个业务 key。在启用相应编译采样时，<code>ha_batch_record_commit_to_durable_us</code> 可以辅助定位入队后的延迟。<a href="src/ha_metric_manager.cpp#L151">观测指标</a> · <a href="src/ha/oplog/ordered_oplog_writer.cpp#L594">持久进度采样点</a> · <a href="src/ha/oplog/oplog_applier.cpp#L133">备机应用进度</a></p>
+<p>回到单机瓶颈，稳态下仍是一个活动 Master 回答业务 key 查询并完成放置。备机维护用于接管的目录。启用快照可减少从零重放的历史量，但接管者仍要安装自己的在线对象索引。当前分块路径逐块<strong>复制</strong>备机目录来构造活动目录，直到成功激活才释放移交状态。分块大小限制单次复制的临时对象数，两套表示在晋升期间仍可能共存。压测时可以在相同副本数下逐步增加 key 数，分别采集旧主稳态 RSS、热备稳态 RSS、接管峰值 RSS、最终追赶耗时、恢复安装耗时和同一批 key 首次可读耗时。这样才看得出限制来自单机容量、日志速度还是数据节点重挂载。<a href="src/master_service.cpp#L4182">逐块复制</a> · <a href="src/ha/leadership/master_service_supervisor.cpp#L981">激活后释放移交状态</a> · <a href="src/master_service.cpp#L1204">重挂载时的整体锁</a></p>
+<h3 id="对照源码中的故障用例">对照源码中的故障用例</h3>
+<table>
+<thead>
+<tr>
+<th>想核对的结论</th>
+<th>仓库里对应的测试</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>关 OpLog 的 HA 仍能以空上下文成功启动</td>
+<td><a href="tests/ha/leadership/high_availability_test.cpp#L570">HaWithoutOplogRestoresEmptyContextAndServes</a></td>
+</tr>
+<tr>
+<td>etcd 可以观察到同一任期从预热值变为就绪地址，停服与激活的竞争受到约束</td>
+<td><a href="tests/ha/leadership/high_availability_test.cpp#L2627">预热转就绪</a> · <a href="tests/ha/leadership/high_availability_test.cpp#L500">激活与失主竞争</a></td>
+</tr>
+<tr>
+<td>分到日志序号、后端确认与回调执行有不同完成条件</td>
+<td><a href="tests/ha/oplog/ordered_oplog_writer_test.cpp#L335">等待持久前缀覆盖</a> · <a href="tests/ha/oplog/ordered_oplog_writer_test.cpp#L414">持久化与回调完成</a></td>
+</tr>
+<tr>
+<td>最新快照损坏时可以尝试上一份合格基线，裁剪先记录下界</td>
+<td><a href="tests/ha/snapshot/batch_oplog/provider_test.cpp#L204">快照回退</a> · <a href="tests/ha/snapshot/batch_oplog/pruning_coordinator_test.cpp#L276">裁剪顺序</a></td>
+</tr>
+<tr>
+<td>失败的重挂载仍过滤旧副本，并允许正确的重试</td>
+<td><a href="tests/ha/master_service_ha_test.cpp#L3402">失败与重试</a> · <a href="tests/ha/master_service_ha_test.cpp#L3460">一批多段的失败边界</a></td>
+</tr>
+</tbody>
+</table>
+<p>本文按上述工作树的实现与测试断言解读。示例编号用于说明状态转换，文中的测试链接供对读。本文没有给出实机切主耗时或丢写比例。</p>
+</main></div></body></html>

@@ -14,7 +14,7 @@ ThreadPool::ThreadPool(size_t num_threads) : stop_flag(false) {
                     });
 
                     if (this->stop_flag && this->tasks.empty()) return;
-
+                    // 拉取出来一个 task 然后执行
                     task = std::move(this->tasks.front());
                     this->tasks.pop();
                 }
@@ -30,7 +30,7 @@ void ThreadPool::stop() {
         stop_flag = true;
     }
     condition.notify_all();
-    for (std::thread &worker : workers) {
+    for (std::thread& worker : workers) {
         if (worker.joinable()) worker.join();
     }
 }

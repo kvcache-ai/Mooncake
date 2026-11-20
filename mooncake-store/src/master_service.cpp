@@ -168,6 +168,7 @@ struct MasterService::MemoryEviction {
               allow_soft_pinned_(allow_soft_pinned),
               kind_(kind) {}
 
+        //   制定驱逐计划
         tl::expected<eviction::Plan, eviction::SkipReason> Decide(
             const eviction::Candidate& candidate) const override {
             // A managed weight leaves memory only through its manager.
@@ -1033,6 +1034,7 @@ void MasterService::StopBatchOpLogWriter() {
     if (ordered_oplog_writer_) ordered_oplog_writer_->Stop();
 }
 
+// 获取存储用量的快照
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot{
         .memory = segment_manager_.GetMemoryUsageSnapshot(),
@@ -1053,6 +1055,7 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     return snapshot;
 }
 
+// 挂载注册 segment
 auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
     ErrorCode mount_result = ErrorCode::INTERNAL_ERROR;
@@ -1093,6 +1096,8 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
             }
             return tl::make_unexpected(mount_result);
         }
+
+        // 成功恢复的 segment
         if (observation == ClientLivenessObservation::RECOVERED_ACTIVE) {
             MasterMetricManager::instance().client_liveness_recovered();
             LOG(INFO) << "client_id=" << client_id
@@ -4383,6 +4388,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     return {};
 }
 
+// 查询 client_id 对应的 host/ip
 auto MasterService::QueryIp(const UUID& client_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
@@ -4644,6 +4650,7 @@ bool MasterService::IsAwaitingRemount(const Replica& replica) const {
     return endpoint && invalid_replica_endpoints_.contains(*endpoint);
 }
 
+// Read 操作之前会先校验 replica 的可读性
 bool MasterService::TryGetReadableReplicaDescriptor(
     const Replica& replica, Replica::Descriptor& descriptor) const {
     return IsReplicaReadable(replica) &&
@@ -4724,6 +4731,7 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
     return results;
 }
 
+// 获取某个 key 对应的 replica list 信息
 auto MasterService::GetReplicaList(const std::string& key,
                                    const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
@@ -4784,6 +4792,8 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         MasterMetricManager::instance().inc_file_cache_hit_bytes(
             static_cast<int64_t>(metadata.TotalLength()));
     }
+
+    // 延长对象的 read lease
     MasterMetricManager::instance().inc_valid_get_nums();
     // Grant a lease to the object so it will not be removed
     // when the client is reading it. Read path is group-agnostic: only the
@@ -4921,6 +4931,7 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
     return results;
 }
 
+// 分配数据写入的 replica
 auto MasterService::AllocateReplicas(const std::string& key,
                                      uint64_t value_length,
                                      const ReplicateConfig& config,
@@ -5208,12 +5219,14 @@ auto MasterService::AllocateAndInsertMetadata(
         return tl::make_unexpected(grown.error());
     }
 
+    // 分配写入的 replica
     auto allocation_result = AllocateReplicas(
         key, value_length, config, writer_host_id, dfs_allocation_failed);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
 
+    // 登记分配的元数据
     return InsertMetadata(accessor, client_id, value_length, config, group_id,
                           residency_affinity_id, now, soft_pin_request,
                           std::move(allocation_result.value()),
@@ -5318,6 +5331,7 @@ auto MasterService::PrepareWriteStart(
                           .residency_affinity_id = std::move(*affinity_id)};
 }
 
+// 清理过期写入的数据
 auto MasterService::CleanupStaleBeforeWrite(
     const char* why, MetadataAccessorRW& accessor,
     const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
@@ -5382,6 +5396,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const uint64_t slice_length,
                              const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    // 同一个 tenant_id 的同一个 key 得到同一个 object_id
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "put_start");
@@ -5413,6 +5428,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         if (auto admitted = accessor.Grow(0); !admitted) {
             return tl::make_unexpected(admitted.error());
         }
+        // 1. 清理超过 put_start_discard_timeout 的 processing replica
         if (auto cleaned = CleanupStaleBeforeWrite("PutStart(stale cleanup)",
                                                    accessor, retaining_clients);
             !cleaned) {
@@ -7571,28 +7587,28 @@ long MasterService::RemoveAll(bool force) {
     std::unordered_set<std::string> tenants_with_remaining_objects;
 
     // Remove per object so managed weights and concurrent imports survive.
-    VisitNamespaces([&](const TenantId& tenant_id,
-                        metadata::Namespace& /*ns*/) {
-        const RemoveResult result =
-            RemoveTenantObjects(tenant_id, force, now, nullptr);
-        removed_count += result.removed_count;
-        total_freed_size += result.freed_bytes;
-        // Record the tenant only once the walk actually reached an object. A
-        // tenant row can outlive its objects, and recording it unconditionally
-        // made every empty-but-present tenant look like a fresh wipe and emit
-        // a spurious `cleared`. Under HA+oplog the erase is deferred to the
-        // durable callback, so only a skipped object means the tenant is not
-        // empty.
-        if (track_cleared_tenants && result.saw_object) {
-            tenants_seen.insert(tenant_id.value());
-            if (result.skipped_object) {
-                tenants_with_remaining_objects.insert(tenant_id.value());
+    VisitNamespaces(
+        [&](const TenantId& tenant_id, metadata::Namespace& /*ns*/) {
+            const RemoveResult result =
+                RemoveTenantObjects(tenant_id, force, now, nullptr);
+            removed_count += result.removed_count;
+            total_freed_size += result.freed_bytes;
+            // Record the tenant only once the walk actually reached an object.
+            // A tenant row can outlive its objects, and recording it
+            // unconditionally made every empty-but-present tenant look like a
+            // fresh wipe and emit a spurious `cleared`. Under HA+oplog the
+            // erase is deferred to the durable callback, so only a skipped
+            // object means the tenant is not empty.
+            if (track_cleared_tenants && result.saw_object) {
+                tenants_seen.insert(tenant_id.value());
+                if (result.skipped_object) {
+                    tenants_with_remaining_objects.insert(tenant_id.value());
+                }
             }
-        }
-        if (kv_remove_all_tenant_hook_) {
-            kv_remove_all_tenant_hook_(tenant_id);
-        }
-    });
+            if (kv_remove_all_tenant_hook_) {
+                kv_remove_all_tenant_hook_(tenant_id);
+            }
+        });
 
     // tenants_seen holds only tenants that actually held an object, so this
     // difference is "held objects and lost all of them" — a real wipe. Both
@@ -8183,6 +8199,7 @@ auto MasterService::Ping(const UUID& client_id)
     const auto record_it = client_liveness_records_.find(client_id);
     bool observation_accepted = false;
     if (record_it != client_liveness_records_.end()) {
+        // 更新 client record 的状态
         const auto observation =
             record_it->second->Observe(ClientLivenessRecord::Clock::now());
         observation_accepted =
@@ -11106,6 +11123,7 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
     return best_target;
 }
 
+// 刷新任务状态
 void MasterService::RefreshDrainJobTasks(DrainJob& job) {
     auto read_access = task_manager_.get_read_access();
     std::vector<UUID> finished_task_ids;
@@ -11143,6 +11161,7 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
     }
 }
 
+// 调度一个迁移任务
 void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
     if (job.status == JobStatus::CREATED) {
         job.status = JobStatus::PLANNING;

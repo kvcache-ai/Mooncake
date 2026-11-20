@@ -21,7 +21,7 @@ namespace mooncake {
 
 template <auto Method>
 struct RpcNameTraits;
-
+// 模板特化函数写法
 template <>
 struct RpcNameTraits<&WrappedMasterService::ExistKey> {
     static constexpr const char* value = "ExistKey";

@@ -954,6 +954,7 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
     return result;
 }
 
+// te 注册本地的 memory
 Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                                                std::vector<size_t> size_list,
                                                MemoryOptions& options) {

@@ -39,6 +39,10 @@
 namespace mooncake {
 namespace metadata {
 
+/**
+ * @brief Namespace 的集中管理，tenant_id -> Namespace
+ *
+ */
 class NamespaceTable {
    public:
     // One tenant id in, one initialized namespace out.

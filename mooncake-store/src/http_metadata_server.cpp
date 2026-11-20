@@ -9,6 +9,7 @@
 
 namespace mooncake {
 
+// MetaServer 的核心构造
 HttpMetadataServer::HttpMetadataServer(uint16_t port, const std::string& host)
     : port_(port),
       host_(host),
@@ -19,6 +20,8 @@ HttpMetadataServer::HttpMetadataServer(uint16_t port, const std::string& host)
 
 HttpMetadataServer::~HttpMetadataServer() { stop(); }
 
+// 对外提供类似于几个关于 metadata 管理的核心接口
+// TE 注册 / 发现 KV
 void HttpMetadataServer::init_server() {
     using namespace coro_http;
 

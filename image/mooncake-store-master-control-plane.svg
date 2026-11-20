@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 775" role="img" aria-labelledby="title desc">
+  <title id="title">Mooncake C++ Store 的 Master、Transfer Engine 与数据路径</title>
+  <desc id="desc">两个 Store Client 通过 RPC 访问同一个 Active Master。Master 在内存中维护租户对象目录、副本、段与分配器、客户端存活和任务。可选的 HA 协调、变更日志和 Standby 位于右上。下方两个 Transfer Engine 直接发现传输描述符，并在节点之间读写对象字节。</desc>
+  <defs>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M1 1 L7 4 L1 7" fill="none" stroke="#242424" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="data-arrow" markerWidth="14" markerHeight="14" refX="11" refY="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M2 2 L11 7 L2 12" fill="none" stroke="#171717" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", "WenQuanYi Micro Hei", sans-serif; fill: #171717; }
+      .heading { font-size: 31px; font-weight: 700; }
+      .group-title { font-size: 24px; font-weight: 700; }
+      .card-title { font-size: 20px; font-weight: 700; }
+      .body { font-size: 17px; }
+      .note { font-size: 16px; fill: #343434; }
+      .center { text-anchor: middle; }
+      .frame { fill: #fff; stroke: #171717; stroke-width: 2.2; }
+      .card { fill: #fff; stroke: #292929; stroke-width: 1.5; }
+      .soft { fill: #f5f5f5; }
+      .optional { stroke-dasharray: 7 5; }
+      .line { fill: none; stroke: #242424; stroke-width: 1.8; stroke-linejoin: round; }
+      .discovery { stroke-dasharray: 5 4; }
+      .payload { fill: none; stroke: #171717; stroke-width: 3.5; }
+    </style>
+  </defs>
+  <rect width="1280" height="775" fill="#fff"/>
+  <text class="heading" x="36" y="47">Mooncake Store 的控制面与数据路径</text>
+
+  <g aria-label="正在服务的 Master 进程">
+    <rect class="frame" x="36" y="75" width="740" height="315" rx="9"/>
+    <text class="group-title" x="57" y="113">Active Master</text>
+    <text class="body" x="257" y="112">进程内元数据</text>
+
+    <rect class="card" x="57" y="137" width="222" height="117" rx="4"/>
+    <text class="card-title center" x="168" y="170">对象目录</text>
+    <text class="body center" x="168" y="205">租户 → key → 副本</text>
+    <text class="body center" x="168" y="234">版本、状态与读租约</text>
+
+    <rect class="card" x="294" y="137" width="220" height="117" rx="4"/>
+    <text class="card-title center" x="404" y="170">段与分配器</text>
+    <text class="body center" x="404" y="205">段 ID、名称与容量</text>
+    <text class="body center" x="404" y="234">空间分配与副本放置</text>
+
+    <rect class="card" x="529" y="137" width="225" height="117" rx="4"/>
+    <text class="card-title center" x="641" y="170">客户端与任务</text>
+    <text class="body center" x="641" y="205">存活记录与心跳</text>
+    <text class="body center" x="641" y="234">清理、复制与迁移任务</text>
+
+    <path class="line" d="M168 285 V254 M404 285 V254 M641 285 V254"/>
+    <rect class="card soft" x="57" y="285" width="697" height="80" rx="4"/>
+    <text class="card-title" x="78" y="333">Master RPC</text>
+    <text class="body" x="263" y="332">查询副本 · 分配与提交 · 挂载段 · 心跳与任务</text>
+  </g>
+
+  <g aria-label="可选的高可用协调与恢复">
+    <rect class="frame optional" x="868" y="75" width="376" height="315" rx="9"/>
+    <text class="group-title" x="887" y="113">可选的 Master HA</text>
+
+    <rect class="card" x="886" y="137" width="340" height="59" rx="4"/>
+    <text class="card-title center" x="1056" y="162">选主与发现后端</text>
+    <text class="note center" x="1056" y="185">Leader 租约与地址，例如 etcd</text>
+
+    <rect class="card" x="886" y="206" width="340" height="59" rx="4"/>
+    <text class="card-title center" x="1056" y="231">Batch OpLog 后端</text>
+    <text class="note center" x="1056" y="254">按顺序记录可恢复的元数据变更</text>
+
+    <path class="line" d="M1056 265 V297" marker-end="url(#arrow)"/>
+    <rect class="card soft" x="886" y="297" width="340" height="68" rx="4"/>
+    <text class="card-title center" x="1056" y="325">Standby Master</text>
+    <text class="note center" x="1056" y="350">回放日志 · 生成快照 · 接管前追平</text>
+    <path class="line" d="M776 168 H886" marker-end="url(#arrow)"/>
+    <text class="note center" x="822" y="157">选主</text>
+    <path class="line" d="M776 238 H886" marker-end="url(#arrow)"/>
+    <text class="note center" x="822" y="227">变更</text>
+  </g>
+
+  <g aria-label="两个运行 Store Client 和 Transfer Engine 的节点">
+    <rect class="frame" x="36" y="497" width="350" height="245" rx="9"/>
+    <text class="group-title" x="54" y="534">客户端节点 A</text>
+    <rect class="card" x="54" y="550" width="314" height="46"/>
+    <text class="card-title center" x="211" y="580">Store Client</text>
+    <rect class="card" x="54" y="596" width="314" height="49"/>
+    <text class="card-title center" x="211" y="627">Transfer Engine</text>
+    <path class="line" d="M211 645 V664"/>
+    <rect class="card optional" x="54" y="664" width="314" height="58" rx="4"/>
+    <text class="body center" x="211" y="700">内存段 / 传输缓冲区</text>
+
+    <rect class="frame" x="894" y="497" width="350" height="245" rx="9"/>
+    <text class="group-title" x="912" y="534">客户端节点 B</text>
+    <rect class="card" x="912" y="550" width="314" height="46"/>
+    <text class="card-title center" x="1069" y="580">Store Client</text>
+    <rect class="card" x="912" y="596" width="314" height="49"/>
+    <text class="card-title center" x="1069" y="627">Transfer Engine</text>
+    <path class="line" d="M1069 645 V664"/>
+    <rect class="card optional" x="912" y="664" width="314" height="58" rx="4"/>
+    <text class="body center" x="1069" y="700">内存段 / 传输缓冲区</text>
+  </g>
+
+  <g aria-label="Store 控制面 RPC">
+    <path class="line" d="M310 550 V365" marker-end="url(#arrow)"/>
+    <text class="body" x="151" y="450">Store 控制 RPC</text>
+    <path class="line" d="M1190 550 V448 H669 V365" marker-end="url(#arrow)"/>
+    <text class="body center" x="925" y="438">Store 控制 RPC</text>
+  </g>
+
+  <g aria-label="Transfer Engine 传输元数据交互">
+    <rect class="frame optional" x="454" y="497" width="372" height="152" rx="9"/>
+    <text class="card-title center" x="640" y="532">TE 传输描述符发现</text>
+    <text class="body center" x="640" y="564">段、缓冲区、设备与连接端点</text>
+    <text class="note center" x="640" y="600">后端模式　HTTP / Redis / etcd</text>
+    <text class="note center" x="640" y="628">对端模式　P2PHANDSHAKE</text>
+    <path class="line discovery" d="M368 622 H454" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <path class="line discovery" d="M826 622 H912" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  </g>
+
+  <g aria-label="不经过 Master 的对象数据传输">
+    <path class="payload" d="M368 704 H912" marker-start="url(#data-arrow)" marker-end="url(#data-arrow)"/>
+    <text class="card-title center" x="640" y="691">TE 读写对象字节</text>
+    <text class="note center" x="640" y="732">数据在节点间传输</text>
+  </g>
+</svg>

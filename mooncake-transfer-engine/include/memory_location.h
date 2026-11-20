@@ -34,22 +34,22 @@ struct MemoryLocationEntry {
 // If only_first_page is true, only the location of the first page will be
 // returned. Scan all pages may take a long time, so set only_first_page if only
 // the location of the first page is needed.
-const std::vector<MemoryLocationEntry> getMemoryLocation(void *start,
+const std::vector<MemoryLocationEntry> getMemoryLocation(void* start,
                                                          size_t len,
                                                          bool only_first_page);
 
 // Returns the kernel page size backing the VMA containing addr.
-size_t detectBufferPageSize(void *addr);
+size_t detectBufferPageSize(void* addr);
 
 // True if the VMA containing addr was madvise(MADV_HUGEPAGE)'d. Such memory is
 // anonymous host memory, so it is safe to touch from the CPU.
-bool hasHugepageAdvice(void *addr);
+bool hasHugepageAdvice(void* addr);
 
 // True if [addr, addr + length) is resident and backed only by transparent
 // huge pages: the VMAs overlapping it cover it, and all of their resident
 // memory is THP (smaps Rss == AnonHugePages). The kernel may merge adjacent
 // mappings into one VMA, so this checks whole VMAs; fault the range in first.
-bool isThpBacked(void *addr, size_t length);
+bool isThpBacked(void* addr, size_t length);
 
 const static std::string kWildcardLocation = "*";
 const static std::string kSegmentsLocationPrefix = "segments:";
@@ -74,14 +74,14 @@ struct SegmentsLocationInfo {
 
 // Build a segments location string for buffer registration.
 std::string buildSegmentsLocation(size_t page_size,
-                                  const std::vector<int> &numa_nodes);
+                                  const std::vector<int>& numa_nodes);
 
 // Parse a "segments:..." location string. Returns false on bad format.
-bool parseSegmentsLocation(const std::string &name, SegmentsLocationInfo &info);
+bool parseSegmentsLocation(const std::string& name, SegmentsLocationInfo& info);
 
 // Resolve the actual "cpu:N" location for a given offset within a
 // segments-encoded buffer.
-std::string resolveSegmentsLocation(const SegmentsLocationInfo &info,
+std::string resolveSegmentsLocation(const SegmentsLocationInfo& info,
                                     uint64_t buffer_length, uint64_t offset);
 
 }  // namespace mooncake

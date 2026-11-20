@@ -101,6 +101,7 @@ class ClientLivenessRecord {
         return ObserveAndRun(now, [] { return true; });
     }
 
+    // 记录 client 的存活记录
     template <typename Operation>
     [[nodiscard]] ClientLivenessObservation ObserveAndRun(
         TimePoint now, Operation&& operation) {
@@ -133,6 +134,7 @@ class ClientLivenessRecord {
             std::forward<RetireOperation>(retire_operation));
     }
 
+    // 更新 client record 的状态，核心是使用 last_liveness_at_ 来判断
     template <typename ReserveRetirement, typename RetireOperation>
     [[nodiscard]] ClientLivenessTransition EvaluateAndRetire(
         TimePoint now, Clock::duration active_ttl,
@@ -174,6 +176,7 @@ class ClientLivenessRecord {
     }
 
    private:
+    // 更新 segment record 的状态和时间
     [[nodiscard]] ClientLivenessObservation CommitObservationLocked(
         TimePoint now, ClientLivenessState current_state) {
         last_liveness_at_ = now;

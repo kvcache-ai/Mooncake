@@ -789,6 +789,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 });
             });
 
+        // HA 模式下先通过 oplog 来恢复 standby 元数据
         // Restore is the serving gate: do not register or expose a candidate
         // service until the complete promotion context has been applied.
         // Keep the handoff until serving is established so restore failure

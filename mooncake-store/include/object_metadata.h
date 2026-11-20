@@ -113,7 +113,8 @@ struct ObjectMetadata {
     std::string session_id;
     struct PendingSessionTag {
         std::string session_id;
-        std::unordered_set<ReplicaID> eligible_replica_ids;
+        std::unordered_set<ReplicaID>
+            eligible_replica_ids;  // 关联的候选 replica list
     };
     HeapOptional<PendingSessionTag> pending_session_tag;
 

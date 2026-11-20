@@ -210,6 +210,7 @@ int TransferEngine::freeSharedMemory(void* addr) {
     return impl_->freeSharedMemory(addr);
 }
 
+// 数据面传输入口
 Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     return impl_->submitTransfer(batch_id, entries);

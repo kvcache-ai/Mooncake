@@ -1399,6 +1399,7 @@ void InitClientLivenessConf(const mooncake::DefaultConfig* default_config,
     master_config.client_suspicion_ttl_sec = resolved.suspicion_ttl_sec;
 }
 
+// 后续 metaDataServer 的实例来源
 // Function to start HTTP metadata server
 std::unique_ptr<mooncake::HttpMetadataServer> StartHttpMetadataServer(
     int port, const std::string& host) {
@@ -1429,362 +1430,343 @@ int main(int argc, char* argv[]) {
     gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
-    if (!FLAGS_log_dir.empty()) {
-        // MC_LOG_DIR may have initialized glog (and set FLAGS_log_dir) from
-        // a static initializer before main — see glog_compat.h.
-        mooncake::InitGoogleLoggingOnce(argv[0]);
-        // Merge all master logs into a single journal file in --log_dir,
-        // reusing glog: every record is already written to its own severity
-        // file and all lower ones, so the INFO sink is a complete journal.
-        // Disable the higher-severity files so everything lands in one file.
-        const std::string log_base = FLAGS_log_dir + "/mooncake_master.";
-        google::SetLogDestination(google::GLOG_INFO, log_base.c_str());
-        google::SetLogDestination(google::GLOG_WARNING, "");
-        google::SetLogDestination(google::GLOG_ERROR, "");
-        google::SetLogDestination(google::GLOG_FATAL, "");
-        google::SetLogSymlink(google::GLOG_INFO, "mooncake_master");
-    }
-    mooncake::LogAllocatorStatus();
-    mooncake::InstallAllocatorStatsCollector();
+    // MC_LOG_DIR may have initialized glog (and set FLAGS_log_dir) from
+    // a static initializer before main — see glog_compat.h.
+    mooncake::InitGoogleLoggingOnce(argv[0]);
+    // Merge all master logs into a single journal file in --log_dir,
+    // reusing glog: every record is already written to its own severity
+    // file and all lower ones, so the INFO sink is a complete journal.
+    // Disable the higher-severity files so everything lands in one file.
+    const std::string log_base = FLAGS_log_dir + "/mooncake_master.";
+    google::SetLogDestination(google::GLOG_INFO, log_base.c_str());
+    google::SetLogDestination(google::GLOG_WARNING, "");
+    google::SetLogDestination(google::GLOG_ERROR, "");
+    google::SetLogDestination(google::GLOG_FATAL, "");
+    google::SetLogSymlink(google::GLOG_INFO, "mooncake_master");
+}
+mooncake::LogAllocatorStatus();
+mooncake::InstallAllocatorStatsCollector();
 
-    LOG(INFO) << "Mooncake master version: "
-              << mooncake::MOONCAKE_DISPLAY_VERSION;
+LOG(INFO) << "Mooncake master version: " << mooncake::MOONCAKE_DISPLAY_VERSION;
 
-    // Initialize the master configuration
-    mooncake::MasterConfig master_config;
-    std::string conf_path = FLAGS_config_path;
-    mooncake::DefaultConfig default_config;
-    const mooncake::DefaultConfig* loaded_default_config = nullptr;
-    if (!conf_path.empty()) {
-        default_config.SetPath(conf_path);
-        try {
-            default_config.Load();
-        } catch (const std::exception& e) {
-            LOG(FATAL) << "Failed to initialize default config: " << e.what();
-            return 1;
-        }
-        InitMasterConf(default_config, master_config);
-        loaded_default_config = &default_config;
-    }
-    LoadConfigFromCmdline(master_config, !conf_path.empty());
+// Initialize the master configuration
+mooncake::MasterConfig master_config;
+std::string conf_path = FLAGS_config_path;
+mooncake::DefaultConfig default_config;
+const mooncake::DefaultConfig* loaded_default_config = nullptr;
+if (!conf_path.empty()) {
+    default_config.SetPath(conf_path);
     try {
-        master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
-            loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
-    } catch (const std::exception& error) {
-        LOG(ERROR) << "Invalid metrics bootstrap configuration: "
-                   << error.what();
+        default_config.Load();
+    } catch (const std::exception& e) {
+        LOG(FATAL) << "Failed to initialize default config: " << e.what();
         return 1;
     }
-    try {
-        InitClientLivenessConf(loaded_default_config, master_config);
-    } catch (const std::invalid_argument& error) {
-        LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
-        return 1;
-    }
-    ResolveRpcAddressFromInterfaceOrDie(master_config);
+    InitMasterConf(default_config, master_config);
+    loaded_default_config = &default_config;
+}
+LoadConfigFromCmdline(master_config, !conf_path.empty());
+try {
+    master_config.metrics = mooncake::ResolveMetricsBootstrapConfig(
+        loaded_default_config, GetMetricsBootstrapCommandLineOverrides());
+} catch (const std::exception& error) {
+    LOG(ERROR) << "Invalid metrics bootstrap configuration: " << error.what();
+    return 1;
+}
+try {
+    InitClientLivenessConf(loaded_default_config, master_config);
+} catch (const std::invalid_argument& error) {
+    LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
+    return 1;
+}
+ResolveRpcAddressFromInterfaceOrDie(master_config);
 
-    // Fall back to environment variables for pod identity (K8s Downward API)
-    if (master_config.pod_name.empty()) {
-        const char* env = std::getenv("POD_NAME");
-        if (env) master_config.pod_name = env;
-    }
-    if (master_config.pod_namespace.empty()) {
-        const char* env = std::getenv("POD_NAMESPACE");
-        if (env) master_config.pod_namespace = env;
-    }
+// Fall back to environment variables for pod identity (K8s Downward API)
+if (master_config.pod_name.empty()) {
+    const char* env = std::getenv("POD_NAME");
+    if (env) master_config.pod_name = env;
+}
+if (master_config.pod_namespace.empty()) {
+    const char* env = std::getenv("POD_NAMESPACE");
+    if (env) master_config.pod_namespace = env;
+}
 
-    const std::string ha_backend_connstring =
-        ResolveHABackendConnstring(master_config);
-    if (master_config.enable_ha && ha_backend_connstring.empty()) {
-        LOG(FATAL) << "HA backend connection string must be set when "
-                   << "enable_ha is true, backend_type="
-                   << master_config.ha_backend_type
-                   << ". Only backend_type=etcd may fall back to "
-                   << "etcd_endpoints";
-        return 1;
-    }
-    if (master_config.enable_oplog && !master_config.enable_ha) {
-        LOG(FATAL) << "enable_oplog requires enable_ha=true";
-        return 1;
-    }
-    if (master_config.enable_oplog &&
-        !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
-        LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
-        return 1;
-    }
-    if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
-        LOG(FATAL) << *error;
-        return 1;
-    }
-    if (!master_config.enable_ha && (!ha_backend_connstring.empty() ||
-                                     !master_config.etcd_endpoints.empty())) {
-        LOG(WARNING)
-            << "HA backend connection string is set but will not be used in "
-            << "non-HA mode";
-    }
-    if (!master_config.ha_backend_connstring.empty() &&
-        !master_config.etcd_endpoints.empty() &&
-        master_config.ha_backend_connstring != master_config.etcd_endpoints) {
-        LOG(WARNING) << "Both ha_backend_connstring and etcd_endpoints are "
-                     << "set. Using ha_backend_connstring="
-                     << master_config.ha_backend_connstring
-                     << " for HA coordinator setup";
-    }
-    if (master_config.memory_allocator != "cachelib" &&
-        master_config.memory_allocator != "offset") {
-        LOG(FATAL) << "Invalid memory allocator: "
-                   << master_config.memory_allocator
-                   << ", must be 'cachelib' or 'offset'";
-        return 1;
-    }
+const std::string ha_backend_connstring =
+    ResolveHABackendConnstring(master_config);
+if (master_config.enable_ha && ha_backend_connstring.empty()) {
+    LOG(FATAL) << "HA backend connection string must be set when "
+               << "enable_ha is true, backend_type="
+               << master_config.ha_backend_type
+               << ". Only backend_type=etcd may fall back to "
+               << "etcd_endpoints";
+    return 1;
+}
+if (master_config.enable_oplog && !master_config.enable_ha) {
+    LOG(FATAL) << "enable_oplog requires enable_ha=true";
+    return 1;
+}
+if (master_config.enable_oplog &&
+    !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
+    LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
+    return 1;
+}
+if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
+    LOG(FATAL) << *error;
+    return 1;
+}
+if (!master_config.enable_ha &&
+    (!ha_backend_connstring.empty() || !master_config.etcd_endpoints.empty())) {
+    LOG(WARNING)
+        << "HA backend connection string is set but will not be used in "
+        << "non-HA mode";
+}
+if (!master_config.ha_backend_connstring.empty() &&
+    !master_config.etcd_endpoints.empty() &&
+    master_config.ha_backend_connstring != master_config.etcd_endpoints) {
+    LOG(WARNING) << "Both ha_backend_connstring and etcd_endpoints are "
+                 << "set. Using ha_backend_connstring="
+                 << master_config.ha_backend_connstring
+                 << " for HA coordinator setup";
+}
+if (master_config.memory_allocator != "cachelib" &&
+    master_config.memory_allocator != "offset") {
+    LOG(FATAL) << "Invalid memory allocator: " << master_config.memory_allocator
+               << ", must be 'cachelib' or 'offset'";
+    return 1;
+}
 
-    const auto rpc_protocol_config =
-        mooncake::RpcProtocolConfig::FromEnvironment();
+const auto rpc_protocol_config = mooncake::RpcProtocolConfig::FromEnvironment();
 #ifdef YLT_ENABLE_IBV
-    const std::string protocol = rpc_protocol_config.use_rdma ? "rdma" : "tcp";
+const std::string protocol = rpc_protocol_config.use_rdma ? "rdma" : "tcp";
 #else
-    const std::string protocol = "tcp";
-    if (rpc_protocol_config.use_rdma) {
-        LOG(WARNING) << "RDMA RPC is disabled at compile time; using TCP RPC";
-    }
+const std::string protocol = "tcp";
+if (rpc_protocol_config.use_rdma) {
+    LOG(WARNING) << "RDMA RPC is disabled at compile time; using TCP RPC";
+}
 #endif
 
-    // enable_metadata_cleanup_on_timeout requires a reachable HTTP metadata
-    // server. Two topologies are supported:
-    //   1) Co-located: enable_http_metadata_server=true -> the master cleans
-    //      up via the in-process server (no network overhead).
-    //   2) Separately deployed: the master derives the metadata server address
-    //      from the cluster's existing configuration
-    //      (MOONCAKE_TE_META_DATA_SERVER, or MOONCAKE_CONFIG_PATH json's
-    //      "metadata_server") and cleans up via HTTP DELETE. Only http(s)
-    //      endpoints are supported for now (etcd/redis left for future work).
-    // If neither is available, cleanup is disabled with a warning so the main
-    // process is never affected.
-    std::string http_metadata_remote_url;
-    if (master_config.enable_metadata_cleanup_on_timeout &&
-        !master_config.enable_http_metadata_server) {
-        std::string derived = ResolveMetadataServerForCleanup();
-        if (derived.rfind("http://", 0) == 0 ||
-            derived.rfind("https://", 0) == 0) {
-            http_metadata_remote_url = std::move(derived);
-            LOG(INFO) << "enable_metadata_cleanup_on_timeout: HTTP metadata "
-                         "server is deployed separately; cleanup will target "
-                      << http_metadata_remote_url;
-        } else {
-            LOG(WARNING)
-                << "enable_metadata_cleanup_on_timeout is set to true but "
-                   "enable_http_metadata_server is false and no HTTP metadata "
-                   "server address could be derived from the cluster config "
-                   "(set "
-                   "MOONCAKE_TE_META_DATA_SERVER=http://host:port/metadata "
-                   "or MOONCAKE_CONFIG_PATH). Disabling metadata cleanup on "
-                   "timeout.";
-            master_config.enable_metadata_cleanup_on_timeout = false;
-        }
-    }
-
-    LOG(INFO)
-        << "Master service started on port " << master_config.rpc_port
-        << ", max_threads=" << master_config.rpc_thread_num
-        << ", enable_metric_reporting=" << master_config.metrics.enabled
-        << ", metrics_port=" << master_config.metrics.port
-        << ", metrics_host=" << master_config.metrics.host
-        << ", default_kv_lease_ttl=" << master_config.default_kv_lease_ttl
-        << ", default_kv_soft_pin_ttl=" << master_config.default_kv_soft_pin_ttl
-        << ", max_kv_soft_pin_ttl=" << master_config.max_kv_soft_pin_ttl
-        << ", allow_evict_soft_pinned_objects="
-        << master_config.allow_evict_soft_pinned_objects
-        << ", eviction_ratio=" << master_config.eviction_ratio
-        << ", eviction_high_watermark_ratio="
-        << master_config.eviction_high_watermark_ratio
-        << ", tenant_eviction_high_watermark_ratio="
-        << master_config.tenant_eviction_high_watermark_ratio
-        << ", enable_ha=" << master_config.enable_ha
-        << ", enable_oplog=" << master_config.enable_oplog
-        << ", weight_management_oplog_capability_confirmed="
-        << master_config.weight_management_oplog_capability_confirmed
-        << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
-        << ", snapshot_chunk_object_count="
-        << master_config.snapshot_chunk_object_count
-        << ", enable_offload=" << master_config.enable_offload
-        << ", enable_kv_events=" << master_config.enable_kv_events
-        << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
-        << ", kv_events_backend_id=" << master_config.kv_events_backend_id
-        << ", offload_on_evict=" << master_config.offload_on_evict
-        << ", offload_force_evict=" << master_config.offload_force_evict
-        << ", offloading_queue_limit=" << master_config.offloading_queue_limit
-        << ", offload_cap_ratio=" << master_config.offload_cap_ratio
-        << ", ha_backend_type=" << master_config.ha_backend_type
-        << ", ha_backend_connstring=" << ha_backend_connstring
-        << ", ha_leader_lease_ttl_sec=" << master_config.ha_leader_lease_ttl_sec
-        << ", etcd_endpoints=" << master_config.etcd_endpoints
-        << ", client_active_ttl_sec=" << master_config.client_active_ttl_sec
-        << ", client_suspicion_ttl_sec="
-        << master_config.client_suspicion_ttl_sec
-        << ", rpc_thread_num=" << master_config.rpc_thread_num
-        << ", handler_worker_thread_num="
-        << master_config.handler_worker_thread_num
-        << ", rpc_port=" << master_config.rpc_port
-        << ", rpc_address=" << master_config.rpc_address
-        << ", rpc_interface=" << master_config.rpc_interface
-        << ", rpc_conn_timeout_seconds="
-        << master_config.rpc_conn_timeout_seconds
-        << ", rpc_enable_tcp_no_delay=" << master_config.rpc_enable_tcp_no_delay
-        << ", rpc protocol=" << protocol
-        << ", cluster_id=" << master_config.cluster_id
-        << ", root_fs_dir=" << master_config.root_fs_dir
-        << ", global_file_segment_size="
-        << master_config.global_file_segment_size
-        << ", memory_allocator=" << master_config.memory_allocator
-        << ", enable_http_metadata_server="
-        << master_config.enable_http_metadata_server
-        << ", http_metadata_server_port="
-        << master_config.http_metadata_server_port
-        << ", http_metadata_server_host="
-        << master_config.http_metadata_server_host
-        << ", enable_metadata_cleanup_on_timeout="
-        << master_config.enable_metadata_cleanup_on_timeout
-        << ", put_start_discard_timeout_sec="
-        << master_config.put_start_discard_timeout_sec
-        << ", put_start_release_timeout_sec="
-        << master_config.put_start_release_timeout_sec
-        << ", max_total_finished_tasks="
-        << master_config.max_total_finished_tasks
-        << ", max_total_pending_tasks=" << master_config.max_total_pending_tasks
-        << ", max_total_processing_tasks="
-        << master_config.max_total_processing_tasks
-        << ", pending_task_timeout_sec="
-        << master_config.pending_task_timeout_sec
-        << ", processing_task_timeout_sec="
-        << master_config.processing_task_timeout_sec
-        << ", max_retry_attempts=" << master_config.max_retry_attempts
-        << ", enable_cxl=" << master_config.enable_cxl
-        << ", cxl_path=" << master_config.cxl_path
-        << ", cxl_size=" << master_config.cxl_size;
-
-    // Start HTTP metadata server if enabled
-    std::unique_ptr<mooncake::HttpMetadataServer> http_metadata_server;
-    if (master_config.enable_http_metadata_server) {
-        http_metadata_server =
-            StartHttpMetadataServer(master_config.http_metadata_server_port,
-                                    master_config.http_metadata_server_host);
-
-        if (!http_metadata_server) {
-            LOG(FATAL) << "Failed to start HTTP metadata server";
-            return 1;
-        }
-
-        // Give the server some time to start
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-    }
-
-    // Metadata cleanup on client timeout (used by both the HA and non-HA
-    // paths): prefer the co-located in-process server, else the separate URL.
-    mooncake::HttpMetadataServer* metadata_server_ptr = nullptr;
-    if (master_config.enable_metadata_cleanup_on_timeout &&
-        master_config.enable_http_metadata_server) {
-        metadata_server_ptr = http_metadata_server.get();
-    }
-
-    if (master_config.enable_ha) {
-        // Arm the shutdown bound and the handlers before any lease can be
-        // acquired; without them a SIGTERM kills a leader mid-term. This
-        // call is serial and one-shot from main(): the check-then-store in
-        // StartShutdownWatchdog assumes no concurrent caller.
-        if (!mooncake::StartShutdownWatchdog(
-                mooncake::ha::kHaShutdownDeadline)) {
-            LOG(ERROR) << "Failed to start the shutdown watchdog, "
-                          "refusing to start";
-            return 1;
-        }
-        if (!mooncake::InstallShutdownSignalHandlers()) {
-            PLOG(ERROR) << "Failed to install SIGINT/SIGTERM handlers, "
-                           "refusing to start";
-            return 1;
-        }
-        mooncake::MasterServiceSupervisorConfig supervisor_config{
-            master_config};
-        supervisor_config.http_metadata_server = metadata_server_ptr;
-        supervisor_config.http_metadata_remote_url = http_metadata_remote_url;
-        mooncake::ha::MasterServiceSupervisor supervisor(supervisor_config);
-        const int result = supervisor.Start();
-        // Finish a requested process exit without further main/static
-        // teardown; supervisor-owned cleanup may already have run on this
-        // error path.
-        if (mooncake::ShutdownRequested() || mooncake::ShutdownLatched()) {
-            mooncake::ExitAfterShutdown(result);
-        }
-        return result;
+// enable_metadata_cleanup_on_timeout requires a reachable HTTP metadata
+// server. Two topologies are supported:
+//   1) Co-located: enable_http_metadata_server=true -> the master cleans
+//      up via the in-process server (no network overhead).
+//   2) Separately deployed: the master derives the metadata server address
+//      from the cluster's existing configuration
+//      (MOONCAKE_TE_META_DATA_SERVER, or MOONCAKE_CONFIG_PATH json's
+//      "metadata_server") and cleans up via HTTP DELETE. Only http(s)
+//      endpoints are supported for now (etcd/redis left for future work).
+// If neither is available, cleanup is disabled with a warning so the main
+// process is never affected.
+std::string http_metadata_remote_url;
+if (master_config.enable_metadata_cleanup_on_timeout &&
+    !master_config.enable_http_metadata_server) {
+    std::string derived = ResolveMetadataServerForCleanup();
+    if (derived.rfind("http://", 0) == 0 || derived.rfind("https://", 0) == 0) {
+        http_metadata_remote_url = std::move(derived);
+        LOG(INFO) << "enable_metadata_cleanup_on_timeout: HTTP metadata "
+                     "server is deployed separately; cleanup will target "
+                  << http_metadata_remote_url;
     } else {
-        // version is not used in non-HA mode, just pass a dummy value
-        mooncake::ViewVersionId version = 0;
-        coro_rpc::coro_rpc_server server(
-            master_config.rpc_thread_num, master_config.rpc_port,
-            master_config.rpc_address,
-            std::chrono::seconds(master_config.rpc_conn_timeout_seconds),
-            master_config.rpc_enable_tcp_no_delay);
-        if (rpc_protocol_config.use_rdma) {
-#ifdef YLT_ENABLE_IBV
-            server.init_ibv();
-#else
-            LOG(WARNING)
-                << "RDMA RPC is disabled at compile time; using TCP RPC";
-#endif
-        }
-        auto wrapped_master_service =
-            std::make_shared<mooncake::WrappedMasterService>(
-                mooncake::WrappedMasterServiceConfig(master_config, version),
-                metadata_server_ptr, http_metadata_remote_url);
-        mooncake::MasterAdminServer admin_server(
-            static_cast<uint16_t>(master_config.metrics.port),
-            master_config.metrics.enabled, master_config.metrics.host);
-        if (!admin_server.Start()) {
-            LOG(ERROR) << "Failed to start master admin server";
-            return 1;
-        }
-        admin_server.SetRuntimeState(
-            mooncake::ha::MasterRuntimeState::kServing);
-        admin_server.SetServiceDelegate(wrapped_master_service);
-        admin_server.SetServiceAvailable(true);
-
-        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
-        // has no promotion restore, so it moves Constructed -> Ready ->
-        // Serving explicitly, before the RPC service is registered.
-        wrapped_master_service->MarkReadyForServing();
-        wrapped_master_service->ActivateServing();
-
-        // Declared after the service so that it drains before the service
-        // is destroyed.
-        mooncake::RpcWorkerPool worker_pool(
-            master_config.handler_worker_thread_num);
-        mooncake::RegisterRpcService(server, *wrapped_master_service,
-                                     &worker_pool);
-
-        static std::atomic<bool> shutdown_requested{false};
-        auto signal_handler = [](int /* signum */) {
-            shutdown_requested.store(true);
-        };
-        std::signal(SIGINT, signal_handler);
-        std::signal(SIGTERM, signal_handler);
-
-        int server_result = 0;
-        std::atomic<bool> server_done{false};
-        std::thread server_thread([&server, &server_result, &server_done]() {
-            server_result = server.start();
-            server_done.store(true);
-        });
-
-        while (!shutdown_requested.load() && !server_done.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-
-        server.stop();
-        server_thread.join();
-
-        if (shutdown_requested.load()) {
-            LOG(INFO) << "Shutdown signal received, exiting gracefully";
-            return 0;
-        }
-        return server_result;
+        LOG(WARNING)
+            << "enable_metadata_cleanup_on_timeout is set to true but "
+               "enable_http_metadata_server is false and no HTTP metadata "
+               "server address could be derived from the cluster config "
+               "(set "
+               "MOONCAKE_TE_META_DATA_SERVER=http://host:port/metadata "
+               "or MOONCAKE_CONFIG_PATH). Disabling metadata cleanup on "
+               "timeout.";
+        master_config.enable_metadata_cleanup_on_timeout = false;
     }
+}
+
+LOG(INFO)
+    << "Master service started on port " << master_config.rpc_port
+    << ", max_threads=" << master_config.rpc_thread_num
+    << ", enable_metric_reporting=" << master_config.metrics.enabled
+    << ", metrics_port=" << master_config.metrics.port
+    << ", metrics_host=" << master_config.metrics.host
+    << ", default_kv_lease_ttl=" << master_config.default_kv_lease_ttl
+    << ", default_kv_soft_pin_ttl=" << master_config.default_kv_soft_pin_ttl
+    << ", max_kv_soft_pin_ttl=" << master_config.max_kv_soft_pin_ttl
+    << ", allow_evict_soft_pinned_objects="
+    << master_config.allow_evict_soft_pinned_objects
+    << ", eviction_ratio=" << master_config.eviction_ratio
+    << ", eviction_high_watermark_ratio="
+    << master_config.eviction_high_watermark_ratio
+    << ", tenant_eviction_high_watermark_ratio="
+    << master_config.tenant_eviction_high_watermark_ratio
+    << ", enable_ha=" << master_config.enable_ha
+    << ", enable_oplog=" << master_config.enable_oplog
+    << ", weight_management_oplog_capability_confirmed="
+    << master_config.weight_management_oplog_capability_confirmed
+    << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
+    << ", snapshot_chunk_object_count="
+    << master_config.snapshot_chunk_object_count
+    << ", enable_offload=" << master_config.enable_offload
+    << ", enable_kv_events=" << master_config.enable_kv_events
+    << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
+    << ", kv_events_backend_id=" << master_config.kv_events_backend_id
+    << ", offload_on_evict=" << master_config.offload_on_evict
+    << ", offload_force_evict=" << master_config.offload_force_evict
+    << ", offloading_queue_limit=" << master_config.offloading_queue_limit
+    << ", offload_cap_ratio=" << master_config.offload_cap_ratio
+    << ", ha_backend_type=" << master_config.ha_backend_type
+    << ", ha_backend_connstring=" << ha_backend_connstring
+    << ", ha_leader_lease_ttl_sec=" << master_config.ha_leader_lease_ttl_sec
+    << ", etcd_endpoints=" << master_config.etcd_endpoints
+    << ", client_active_ttl_sec=" << master_config.client_active_ttl_sec
+    << ", client_suspicion_ttl_sec=" << master_config.client_suspicion_ttl_sec
+    << ", rpc_thread_num=" << master_config.rpc_thread_num
+    << ", handler_worker_thread_num=" << master_config.handler_worker_thread_num
+    << ", rpc_port=" << master_config.rpc_port
+    << ", rpc_address=" << master_config.rpc_address
+    << ", rpc_interface=" << master_config.rpc_interface
+    << ", rpc_conn_timeout_seconds=" << master_config.rpc_conn_timeout_seconds
+    << ", rpc_enable_tcp_no_delay=" << master_config.rpc_enable_tcp_no_delay
+    << ", rpc protocol=" << protocol
+    << ", cluster_id=" << master_config.cluster_id
+    << ", root_fs_dir=" << master_config.root_fs_dir
+    << ", global_file_segment_size=" << master_config.global_file_segment_size
+    << ", memory_allocator=" << master_config.memory_allocator
+    << ", enable_http_metadata_server="
+    << master_config.enable_http_metadata_server
+    << ", http_metadata_server_port=" << master_config.http_metadata_server_port
+    << ", http_metadata_server_host=" << master_config.http_metadata_server_host
+    << ", enable_metadata_cleanup_on_timeout="
+    << master_config.enable_metadata_cleanup_on_timeout
+    << ", put_start_discard_timeout_sec="
+    << master_config.put_start_discard_timeout_sec
+    << ", put_start_release_timeout_sec="
+    << master_config.put_start_release_timeout_sec
+    << ", max_total_finished_tasks=" << master_config.max_total_finished_tasks
+    << ", max_total_pending_tasks=" << master_config.max_total_pending_tasks
+    << ", max_total_processing_tasks="
+    << master_config.max_total_processing_tasks
+    << ", pending_task_timeout_sec=" << master_config.pending_task_timeout_sec
+    << ", processing_task_timeout_sec="
+    << master_config.processing_task_timeout_sec
+    << ", max_retry_attempts=" << master_config.max_retry_attempts
+    << ", enable_cxl=" << master_config.enable_cxl
+    << ", cxl_path=" << master_config.cxl_path
+    << ", cxl_size=" << master_config.cxl_size;
+
+// Start HTTP metadata server if enabled
+std::unique_ptr<mooncake::HttpMetadataServer> http_metadata_server;
+if (master_config.enable_http_metadata_server) {
+    http_metadata_server =
+        StartHttpMetadataServer(master_config.http_metadata_server_port,
+                                master_config.http_metadata_server_host);
+
+    if (!http_metadata_server) {
+        LOG(FATAL) << "Failed to start HTTP metadata server";
+        return 1;
+    }
+
+    // Give the server some time to start
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+}
+
+// Metadata cleanup on client timeout (used by both the HA and non-HA
+// paths): prefer the co-located in-process server, else the separate URL.
+mooncake::HttpMetadataServer* metadata_server_ptr = nullptr;
+if (master_config.enable_metadata_cleanup_on_timeout &&
+    master_config.enable_http_metadata_server) {
+    metadata_server_ptr = http_metadata_server.get();
+}
+
+if (master_config.enable_ha) {
+    // Arm the shutdown bound and the handlers before any lease can be
+    // acquired; without them a SIGTERM kills a leader mid-term. This
+    // call is serial and one-shot from main(): the check-then-store in
+    // StartShutdownWatchdog assumes no concurrent caller.
+    if (!mooncake::StartShutdownWatchdog(mooncake::ha::kHaShutdownDeadline)) {
+        LOG(ERROR) << "Failed to start the shutdown watchdog, "
+                      "refusing to start";
+        return 1;
+    }
+    if (!mooncake::InstallShutdownSignalHandlers()) {
+        PLOG(ERROR) << "Failed to install SIGINT/SIGTERM handlers, "
+                       "refusing to start";
+        return 1;
+    }
+    mooncake::MasterServiceSupervisorConfig supervisor_config{master_config};
+    supervisor_config.http_metadata_server = metadata_server_ptr;
+    supervisor_config.http_metadata_remote_url = http_metadata_remote_url;
+    mooncake::ha::MasterServiceSupervisor supervisor(supervisor_config);
+    const int result = supervisor.Start();
+    // Finish a requested process exit without further main/static
+    // teardown; supervisor-owned cleanup may already have run on this
+    // error path.
+    if (mooncake::ShutdownRequested() || mooncake::ShutdownLatched()) {
+        mooncake::ExitAfterShutdown(result);
+    }
+    return result;
+} else {
+    // version is not used in non-HA mode, just pass a dummy value
+    mooncake::ViewVersionId version = 0;
+    coro_rpc::coro_rpc_server server(
+        master_config.rpc_thread_num, master_config.rpc_port,
+        master_config.rpc_address,
+        std::chrono::seconds(master_config.rpc_conn_timeout_seconds),
+        master_config.rpc_enable_tcp_no_delay);
+    if (rpc_protocol_config.use_rdma) {
+#ifdef YLT_ENABLE_IBV
+        server.init_ibv();
+#else
+        LOG(WARNING) << "RDMA RPC is disabled at compile time; using TCP RPC";
+#endif
+    }
+    auto wrapped_master_service =
+        std::make_shared<mooncake::WrappedMasterService>(
+            mooncake::WrappedMasterServiceConfig(master_config, version),
+            metadata_server_ptr, http_metadata_remote_url);
+    mooncake::MasterAdminServer admin_server(
+        static_cast<uint16_t>(master_config.metrics.port),
+        master_config.metrics.enabled, master_config.metrics.host);
+    if (!admin_server.Start()) {
+        LOG(ERROR) << "Failed to start master admin server";
+        return 1;
+    }
+    admin_server.SetRuntimeState(mooncake::ha::MasterRuntimeState::kServing);
+    admin_server.SetServiceDelegate(wrapped_master_service);
+    admin_server.SetServiceAvailable(true);
+
+    // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
+    // has no promotion restore, so it moves Constructed -> Ready ->
+    // Serving explicitly, before the RPC service is registered.
+    wrapped_master_service->MarkReadyForServing();
+    wrapped_master_service->ActivateServing();
+
+    // Declared after the service so that it drains before the service
+    // is destroyed.
+    mooncake::RpcWorkerPool worker_pool(
+        master_config.handler_worker_thread_num);
+    mooncake::RegisterRpcService(server, *wrapped_master_service, &worker_pool);
+
+    static std::atomic<bool> shutdown_requested{false};
+    auto signal_handler = [](int /* signum */) {
+        shutdown_requested.store(true);
+    };
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    int server_result = 0;
+    std::atomic<bool> server_done{false};
+    std::thread server_thread([&server, &server_result, &server_done]() {
+        server_result = server.start();
+        server_done.store(true);
+    });
+
+    while (!shutdown_requested.load() && !server_done.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    server.stop();
+    server_thread.join();
+
+    if (shutdown_requested.load()) {
+        LOG(INFO) << "Shutdown signal received, exiting gracefully";
+        return 0;
+    }
+    return server_result;
+}
 }

@@ -25,7 +25,7 @@
 
 namespace mooncake {
 
-size_t detectBufferPageSize(void *addr) {
+size_t detectBufferPageSize(void* addr) {
     const size_t fallback = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     std::ifstream smaps("/proc/self/smaps");
     if (!smaps.is_open()) return fallback;
@@ -56,8 +56,8 @@ size_t detectBufferPageSize(void *addr) {
 // Parses a smaps VMA header ("start-end perms ..."). Field lines can start
 // with a hex digit too (e.g. "AnonHugePages:"), so a leading hex digit alone
 // does not identify a header.
-static bool parseVmaHeader(const std::string &line, unsigned long *start,
-                           unsigned long *end) {
+static bool parseVmaHeader(const std::string& line, unsigned long* start,
+                           unsigned long* end) {
     char dash = 0;
     return !line.empty() &&
            std::isxdigit(static_cast<unsigned char>(line[0])) &&
@@ -65,7 +65,7 @@ static bool parseVmaHeader(const std::string &line, unsigned long *start,
            dash == '-';
 }
 
-bool hasHugepageAdvice(void *addr) {
+bool hasHugepageAdvice(void* addr) {
     std::ifstream smaps("/proc/self/smaps");
     if (!smaps.is_open()) return false;
 
@@ -85,7 +85,7 @@ bool hasHugepageAdvice(void *addr) {
     return false;
 }
 
-bool isThpBacked(void *addr, size_t length) {
+bool isThpBacked(void* addr, size_t length) {
     std::ifstream smaps("/proc/self/smaps");
     if (!smaps.is_open() || length == 0) return false;
 
@@ -148,7 +148,7 @@ static bool detectCudaDevicePresent() {
 }
 #endif
 
-const std::vector<MemoryLocationEntry> getMemoryLocation(void *start,
+const std::vector<MemoryLocationEntry> getMemoryLocation(void* start,
                                                          size_t len,
                                                          bool only_first_page) {
     std::vector<MemoryLocationEntry> entries;
@@ -184,11 +184,11 @@ const std::vector<MemoryLocationEntry> getMemoryLocation(void *start,
             ? 1
             : (uintptr_t(start) - aligned_start + len + pagesize - 1) /
                   pagesize;
-    void **pages = (void **)malloc(sizeof(void *) * n);
-    int *status = (int *)malloc(sizeof(int) * n);
+    void** pages = (void**)malloc(sizeof(void*) * n);
+    int* status = (int*)malloc(sizeof(int) * n);
 
     for (long long i = 0; i < n; i++) {
-        pages[i] = (void *)((char *)aligned_start + i * pagesize);
+        pages[i] = (void*)((char*)aligned_start + i * pagesize);
     }
 
     int rc = numa_move_pages(0, n, pages, nullptr, status, 0);
@@ -225,7 +225,7 @@ const std::vector<MemoryLocationEntry> getMemoryLocation(void *start,
 /* ------------------------------------------------------------------ */
 
 std::string buildSegmentsLocation(size_t page_size,
-                                  const std::vector<int> &numa_nodes) {
+                                  const std::vector<int>& numa_nodes) {
     std::string result =
         kSegmentsLocationPrefix + std::to_string(page_size) + ":";
     for (size_t i = 0; i < numa_nodes.size(); ++i) {
@@ -235,8 +235,9 @@ std::string buildSegmentsLocation(size_t page_size,
     return result;
 }
 
-bool parseSegmentsLocation(const std::string &name,
-                           SegmentsLocationInfo &info) {
+// 定位 segments 中的具体位置信息，包含 page_size、numa node index
+bool parseSegmentsLocation(const std::string& name,
+                           SegmentsLocationInfo& info) {
     if (name.rfind(kSegmentsLocationPrefix, 0) != 0) return false;
 
     try {
@@ -260,13 +261,13 @@ bool parseSegmentsLocation(const std::string &name,
             }
             pos = (comma == std::string::npos) ? nodes_str.size() : comma + 1;
         }
-    } catch (const std::exception &) {
+    } catch (const std::exception&) {
         return false;
     }
     return !info.numa_nodes.empty();
 }
 
-std::string resolveSegmentsLocation(const SegmentsLocationInfo &info,
+std::string resolveSegmentsLocation(const SegmentsLocationInfo& info,
                                     uint64_t buffer_length, uint64_t offset) {
     size_t n = info.numa_nodes.size();
     if (n == 0) return kWildcardLocation;

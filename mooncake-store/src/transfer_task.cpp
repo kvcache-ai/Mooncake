@@ -1218,6 +1218,7 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         } else
 #endif
         {
+            // openSegment 核心是获取 segment 的详细信息
             seg = engine_.openSegment(handle.transport_endpoint_);
             if (seg == static_cast<uint64_t>(ERR_INVALID_ARGUMENT)) {
                 LOG(ERROR) << "Failed to open segment "
@@ -1228,8 +1229,10 @@ std::optional<TransferFuture> TransferSubmitter::submit_batch(
         for (const auto& slice : slices) {
             TransferRequest request;
             request.opcode = op_code;
+            // 本地接收缓冲区
             request.source = static_cast<char*>(slice.ptr);
             request.target_id = seg;
+            // 远端虚拟地址
             request.target_offset = handle.buffer_address_ + offset;
             request.length = slice.size;
             requests.emplace_back(request);

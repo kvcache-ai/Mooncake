@@ -58,7 +58,7 @@
 #include "transport/transport.h"
 
 namespace mooncake {
-static int isNullGid(union ibv_gid *gid) {
+static int isNullGid(union ibv_gid* gid) {
     for (int i = 0; i < 16; ++i) {
         if (gid->raw[i] != 0) return 0;
     }
@@ -73,21 +73,21 @@ namespace {
 #ifndef MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT
 #define MLX5DV_REG_DMABUF_ACCESS_DATA_DIRECT (1 << 0)
 #endif
-using Mlx5RegDmabufMr = ibv_mr *(*)(ibv_pd *, uint64_t, size_t, uint64_t, int,
+using Mlx5RegDmabufMr = ibv_mr* (*)(ibv_pd*, uint64_t, size_t, uint64_t, int,
                                     int, int);
 
 static Mlx5RegDmabufMr dataDirectRegMr() {
     static const Mlx5RegDmabufMr reg_mr = []() -> Mlx5RegDmabufMr {
         dlerror();
-        void *handle = dlopen("libmlx5.so.1", RTLD_NOW | RTLD_LOCAL);
+        void* handle = dlopen("libmlx5.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
             LOG(ERROR) << "MC_RDMA_DATA_DIRECT cannot load libmlx5: "
                        << dlerror();
             return nullptr;
         }
-        void *symbol = dlvsym(handle, "mlx5dv_reg_dmabuf_mr", "MLX5_1.25");
+        void* symbol = dlvsym(handle, "mlx5dv_reg_dmabuf_mr", "MLX5_1.25");
         if (!symbol) {
-            const char *error = dlerror();
+            const char* error = dlerror();
             LOG(ERROR) << "MC_RDMA_DATA_DIRECT requires "
                           "mlx5dv_reg_dmabuf_mr@MLX5_1.25 in libmlx5"
                        << (error ? std::string(": ") + error : "");
@@ -99,7 +99,7 @@ static Mlx5RegDmabufMr dataDirectRegMr() {
 }
 #endif
 
-bool containsAddress(const MemoryRegionMeta &region, uintptr_t addr) {
+bool containsAddress(const MemoryRegionMeta& region, uintptr_t addr) {
     const auto region_start = reinterpret_cast<uintptr_t>(region.addr);
     const auto region_length = static_cast<uintptr_t>(region.length);
     return region_start <= addr && addr - region_start < region_length;
@@ -112,7 +112,7 @@ bool containsAddress(const MemoryRegionMeta &region, uintptr_t addr) {
 // Result is cached after the first call.
 bool isKernelDmabufSupported() {
     static const bool supported = []() {
-        if (const char *env = std::getenv("MOONCAKE_DISABLE_HIP_DMABUF")) {
+        if (const char* env = std::getenv("MOONCAKE_DISABLE_HIP_DMABUF")) {
             if (std::string(env) != "0") {
                 LOG(INFO)
                     << "HIP dmabuf disabled via MOONCAKE_DISABLE_HIP_DMABUF";
@@ -123,7 +123,7 @@ bool isKernelDmabufSupported() {
         std::string release;
         if (uname(&uts) == 0) release = uts.release;
 
-        const char *needles[] = {"CONFIG_PCI_P2PDMA=y",
+        const char* needles[] = {"CONFIG_PCI_P2PDMA=y",
                                  "CONFIG_DMABUF_MOVE_NOTIFY=y"};
         std::vector<bool> found(2, false);
 
@@ -139,7 +139,7 @@ bool isKernelDmabufSupported() {
             "/lib/modules/" + release + "/build/.config",
         };
 
-        for (const auto &path : candidates) {
+        for (const auto& path : candidates) {
             std::ifstream f(path);
             if (!f.good()) continue;
             // /proc/config.gz is gzipped; we skip it here (the kallsyms
@@ -234,7 +234,7 @@ bool isKernelDmabufSupported() {
 }
 #endif  // USE_HIP_DMABUF
 
-std::string gidBytesToString(const uint8_t *raw) {
+std::string gidBytesToString(const uint8_t* raw) {
     std::string gid_str;
     char buf[16] = {0};
     const static size_t kGidLength = 16;
@@ -246,7 +246,7 @@ std::string gidBytesToString(const uint8_t *raw) {
 }
 }  // namespace
 
-RdmaContext::RdmaContext(RdmaTransport &engine, const std::string &device_name)
+RdmaContext::RdmaContext(RdmaTransport& engine, const std::string& device_name)
     : device_name_(device_name),
       engine_(engine),
       connect_pause_(
@@ -257,6 +257,10 @@ RdmaContext::RdmaContext(RdmaTransport &engine, const std::string &device_name)
       active_(true) {
     static std::once_flag g_once_flag;
     auto fork_init = []() {
+        // 避免因为 COW 机制导致后续的数据损害和静默错误
+        // 调用 ibv_fork_init() 会让 libibverbs 库在后续通过 ibv_reg_mr()
+        // 注册内存时，自动对这些虚拟内存区域调用底层的系统调用
+        // madvise(addr, length, MADV_DONTFORK);
         int ret = ibv_fork_init();
         if (ret)
             LOG(ERROR) << "RDMA context setup failed: fork compatibility: "
@@ -280,7 +284,7 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     }
 
     // Create endpoint store based on configuration
-    auto &config = globalConfig();
+    auto& config = globalConfig();
     if (config.workers_per_ctx <= 0) {
         LOG(ERROR) << "Invalid workers_per_ctx=" << config.workers_per_ctx
                    << " for device " << device_name_;
@@ -334,8 +338,10 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     }
 
     num_comp_channel_ = num_comp_channels;
-    comp_channel_ = new ibv_comp_channel *[num_comp_channels]();
+    comp_channel_ = new ibv_comp_channel*[num_comp_channels]();
     for (size_t i = 0; i < num_comp_channels; ++i) {
+        // 这个建设的是基于文件描述符的事件通知机制
+        // 会通过内核
         comp_channel_[i] = ibv_create_comp_channel(context_);
         if (!comp_channel_[i]) {
             PLOG(ERROR) << "Failed to create completion channel on device "
@@ -358,6 +364,7 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
     }
 
     for (size_t i = 0; i < num_comp_channel_; ++i)
+        // 将非阻塞性的描述符注册到 event_fd 上
         if (joinNonblockingPollList(event_fd_, comp_channel_[i]->fd)) {
             LOG(ERROR) << "Failed to register completion channel " << i
                        << " to epoll";
@@ -368,10 +375,10 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
 
     cq_list_.resize(num_cq_list);
     for (size_t i = 0; i < num_cq_list; ++i) {
-        auto cq =
-            ibv_create_cq(context_, max_cqe,
-                          (void *)&cq_list_[i].outstanding /* CQ context */,
-                          compChannel(), compVector());
+        // 注册 cq 并绑定 comp_channel
+        auto cq = ibv_create_cq(
+            context_, max_cqe, (void*)&cq_list_[i].outstanding /* CQ context */,
+            compChannel(), compVector());
         if (!cq) {
             PLOG(ERROR) << "Failed to create completion queue";
             close(event_fd_);
@@ -391,6 +398,8 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
             return ERR_CONTEXT;
         }
     }
+
+    // 一个 rdma_context 对应了一个 workerPool
     worker_pool_ = std::make_shared<WorkerPool>(*this, socketId());
 
 #ifdef USE_MLX5DV
@@ -412,7 +421,7 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
 }
 
 void RdmaContext::registerNotifyQp(
-    uint32_t qp_num, const std::weak_ptr<RdmaEndPoint> &endpoint) {
+    uint32_t qp_num, const std::weak_ptr<RdmaEndPoint>& endpoint) {
     std::lock_guard<std::mutex> guard(notify_mutex_);
     notify_endpoints_[qp_num] = endpoint;
 }
@@ -423,7 +432,7 @@ void RdmaContext::unregisterNotifyQp(uint32_t qp_num) {
 }
 
 void RdmaContext::dispatchNotificationCompletion(
-    const ibv_wc &wc, std::vector<TransferMetadata::NotifyDesc> &received) {
+    const ibv_wc& wc, std::vector<TransferMetadata::NotifyDesc>& received) {
     std::shared_ptr<RdmaEndPoint> endpoint;
     {
         std::lock_guard<std::mutex> guard(notify_mutex_);
@@ -435,6 +444,7 @@ void RdmaContext::dispatchNotificationCompletion(
     if (endpoint) endpoint->handleNotificationCompletion(wc, received);
 }
 
+// 拉取所有 cq 中的信息
 int RdmaContext::pollNotificationCq() {
     if (!notify_cq_) return 0;
     ibv_wc completions[32];
@@ -446,10 +456,11 @@ int RdmaContext::pollNotificationCq() {
     std::vector<TransferMetadata::NotifyDesc> received;
     for (int i = 0; i < count; ++i)
         dispatchNotificationCompletion(completions[i], received);
-    for (const auto &message : received) engine_.meta()->pushNotify(message);
+    for (const auto& message : received) engine_.meta()->pushNotify(message);
     return count;
 }
 
+// 这个应该是类似于获取系统配置，从而得到 numa node num
 int RdmaContext::socketId() {
     std::string path =
         "/sys/class/infiniband/" + device_name_ + "/device/numa_node";
@@ -500,7 +511,7 @@ int RdmaContext::deconstruct() {
     }
     notify_endpoints_.clear();
 
-    for (auto &[_, entry] : memory_region_map_) {
+    for (auto& [_, entry] : memory_region_map_) {
         if (!entry.mr) continue;  // skipped on a non-paired Data Direct NIC
         int ret = ibv_dereg_mr(entry.mr);
         if (ret) {
@@ -556,7 +567,7 @@ int RdmaContext::deconstruct() {
     return 0;
 }
 
-int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
+int RdmaContext::exportDmabuf(void* addr, size_t length, DmabufExport& out) {
     out = DmabufExport{};
     (void)addr;  // unused on the host-only (#else) build
     (void)length;
@@ -620,7 +631,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         result =
             cuMemGetAddressRange(&allocBase, &allocSize, (CUdeviceptr)addr);
         if (result != CUDA_SUCCESS) {
-            const char *errStr;
+            const char* errStr;
             cuGetErrorString(result, &errStr);
             LOG(ERROR) << "Failed to call cuMemGetAddressRange for "
                        << (uintptr_t)addr << " cuda error=" << errStr;
@@ -694,7 +705,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
             &dmabuf_fd, exportBase, exportSize,
             CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, export_flags);
         if (result != CUDA_SUCCESS) {
-            const char *errStr;
+            const char* errStr;
             cuGetErrorString(result, &errStr);
             LOG(ERROR) << "Failed to retrieve dmabuf for " << (uintptr_t)addr
                        << " base=" << (uintptr_t)exportBase
@@ -778,7 +789,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         hsa_status_t hsaRes = hsa_amd_portable_export_dmabuf(
             allocBase, allocSize, &dmabuf_fd, &hsa_dmabuf_offset);
         if (hsaRes != HSA_STATUS_SUCCESS) {
-            const char *hsaErr = nullptr;
+            const char* hsaErr = nullptr;
             hsa_status_string(hsaRes, &hsaErr);
             LOG(ERROR) << "Failed to retrieve dmabuf for " << (uintptr_t)addr
                        << " base=" << (uintptr_t)allocBase
@@ -801,7 +812,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     return 0;
 }
 
-void RdmaContext::closeDmabufExport(DmabufExport &exp) {
+void RdmaContext::closeDmabufExport(DmabufExport& exp) {
     if (exp.fd >= 0) {
         if (close(exp.fd) != 0) {
             PLOG(WARNING) << "Failed to close dmabuf fd";
@@ -810,10 +821,11 @@ void RdmaContext::closeDmabufExport(DmabufExport &exp) {
     }
 }
 
-int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
+// 注册 mr
+int RdmaContext::registerMemoryRegionInternal(void* addr, size_t length,
                                               int access,
-                                              const DmabufExport &exp,
-                                              MemoryRegionMeta &mrMeta) {
+                                              const DmabufExport& exp,
+                                              MemoryRegionMeta& mrMeta) {
     if (length > (size_t)globalConfig().max_mr_size) {
         // #2017: registerLocalMemory auto-chunks buffers to <= max_mr_size, so
         // no larger buffer should reach here. Fail loudly instead of silently
@@ -911,7 +923,7 @@ int RdmaContext::registerMemoryRegionInternal(void *addr, size_t length,
     return 0;
 }
 
-bool RdmaContext::dataDirectPairedWith(const DmabufExport &exp) {
+bool RdmaContext::dataDirectPairedWith(const DmabufExport& exp) {
     std::call_once(data_direct_root_once_, [this]() {
         data_direct_root_ = dataDirectSysfsRoot(context_);
         if (data_direct_root_.empty()) {
@@ -936,8 +948,8 @@ bool RdmaContext::dataDirectPairedWith(const DmabufExport &exp) {
     return false;
 }
 
-int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access,
-                                      const DmabufExport &exp) {
+int RdmaContext::registerMemoryRegion(void* addr, size_t length, int access,
+                                      const DmabufExport& exp) {
     // Placeholder context for a failed RNIC: no PD to register against.
     if (!pd_) return 0;
     MemoryRegionMeta mrMeta;
@@ -950,7 +962,7 @@ int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access,
     return 0;
 }
 
-int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access) {
+int RdmaContext::registerMemoryRegion(void* addr, size_t length, int access) {
     if (!pd_) return 0;  // placeholder context: skip the dma_buf export too
     // Single-NIC convenience path: export, register, and close the fd here.
     // The shared-fd benefit only matters when a buffer is registered against
@@ -965,7 +977,7 @@ int RdmaContext::registerMemoryRegion(void *addr, size_t length, int access) {
     return ret;
 }
 
-int RdmaContext::unregisterMemoryRegion(void *addr) {
+int RdmaContext::unregisterMemoryRegion(void* addr) {
     RWSpinlock::WriteGuard guard(memory_regions_lock_);
     auto iter = findMemoryRegionContaining(reinterpret_cast<uintptr_t>(addr));
     if (iter == memory_region_map_.end()) {
@@ -980,7 +992,7 @@ int RdmaContext::unregisterMemoryRegion(void *addr) {
     // after-free. We restore fork state on the same range to undo the
     // MADV_DONTFORK applied at register time (see issue #3639).
     size_t region_length = iter->second.mr->length;
-    void *region_addr = static_cast<char *>(iter->second.addr) -
+    void* region_addr = static_cast<char*>(iter->second.addr) -
                         (region_length - iter->second.length);
     if (ibv_dereg_mr(iter->second.mr)) {
         LOG(ERROR) << "Failed to unregister memory " << addr;
@@ -995,7 +1007,7 @@ int RdmaContext::unregisterMemoryRegion(void *addr) {
     return 0;
 }
 
-int RdmaContext::preTouchMemory(void *addr, size_t length) {
+int RdmaContext::preTouchMemory(void* addr, size_t length) {
     if (!pd_) return 0;  // placeholder context
     DmabufExport exp;
     int ret = exportDmabuf(addr, length, exp);
@@ -1015,7 +1027,7 @@ int RdmaContext::preTouchMemory(void *addr, size_t length) {
     return ibv_dereg_mr(mrMeta.mr);
 }
 
-uint32_t RdmaContext::rkey(void *addr) {
+uint32_t RdmaContext::rkey(void* addr) {
     // Placeholder context holds no MRs; its zero key is never selected.
     if (!pd_) return 0;
     RWSpinlock::ReadGuard guard(memory_regions_lock_);
@@ -1027,7 +1039,7 @@ uint32_t RdmaContext::rkey(void *addr) {
     return 0;
 }
 
-uint32_t RdmaContext::lkey(void *addr) {
+uint32_t RdmaContext::lkey(void* addr) {
     if (!pd_) return 0;  // see rkey()
     RWSpinlock::ReadGuard guard(memory_regions_lock_);
     auto iter = findMemoryRegionContaining(reinterpret_cast<uintptr_t>(addr));
@@ -1038,6 +1050,8 @@ uint32_t RdmaContext::lkey(void *addr) {
     return 0;
 }
 
+// 根据 map<base_addr, r_key> 的方式找到 upper 的然后 prev 一下得到目标存储的
+// r_key
 RdmaContext::MemoryRegionMap::iterator RdmaContext::findMemoryRegionContaining(
     uintptr_t addr) {
     auto upper = memory_region_map_.upper_bound(addr);
@@ -1061,14 +1075,14 @@ RdmaContext::findMemoryRegionContaining(uintptr_t addr) const {
 }
 
 std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
-    const std::string &peer_nic_path) {
+    const std::string& peer_nic_path) {
     int cq_index = cqIndexForPeer(peer_nic_path);
     if (cq_index < 0) return nullptr;
     return endpoint(peer_nic_path, cq_index);
 }
 
 std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
-    const std::string &peer_nic_path, int cq_index) {
+    const std::string& peer_nic_path, int cq_index) {
     if (cq_list_.empty()) {
         LOG(ERROR) << "No CQ available for endpoint on " << deviceName();
         return nullptr;
@@ -1096,13 +1110,13 @@ std::shared_ptr<RdmaEndPoint> RdmaContext::endpoint(
 }
 
 std::shared_ptr<RdmaEndPoint> RdmaContext::findEndpoint(
-    const std::string &peer_nic_path) {
+    const std::string& peer_nic_path) {
     if (!endpoint_store_) return nullptr;
     return endpoint_store_->getEndpoint(peer_nic_path);
 }
 
 std::shared_ptr<RdmaEndPoint> RdmaContext::getEndpointByPtr(
-    const RdmaEndPoint *endpoint_ptr) {
+    const RdmaEndPoint* endpoint_ptr) {
     return endpoint_store_->getEndpointByPtr(endpoint_ptr);
 }
 
@@ -1110,11 +1124,11 @@ int RdmaContext::disconnectAllEndpoints() {
     return endpoint_store_->disconnectQPs();
 }
 
-int RdmaContext::deleteEndpoint(const std::string &peer_nic_path) {
+int RdmaContext::deleteEndpoint(const std::string& peer_nic_path) {
     return endpoint_store_->deleteEndpoint(peer_nic_path);
 }
 
-int RdmaContext::deleteEndpointByPtr(const RdmaEndPoint *endpoint_ptr) {
+int RdmaContext::deleteEndpointByPtr(const RdmaEndPoint* endpoint_ptr) {
     // Tearing an endpoint down (path failure / QP fatal) means this peer is
     // failing; pause active reconnection to its address so the CQ poller isn't
     // blocked re-handshaking a likely-gone peer.
@@ -1131,7 +1145,7 @@ int RdmaContext::deleteEndpointByPtr(const RdmaEndPoint *endpoint_ptr) {
     return ret;
 }
 
-void RdmaContext::pauseConnect(const std::string &peer_nic_path) {
+void RdmaContext::pauseConnect(const std::string& peer_nic_path) {
     int ttl_ms = globalConfig().conn_pause_ttl_ms;
     if (ttl_ms <= 0) return;  // disabled
     auto server_name = getServerNameFromNicPath(peer_nic_path);
@@ -1140,7 +1154,7 @@ void RdmaContext::pauseConnect(const std::string &peer_nic_path) {
                             static_cast<uint64_t>(ttl_ms) * 1000000ull);
 }
 
-bool RdmaContext::isConnectPaused(const std::string &peer_nic_path) {
+bool RdmaContext::isConnectPaused(const std::string& peer_nic_path) {
     if (globalConfig().conn_pause_ttl_ms <= 0) return false;  // disabled
     auto server_name = getServerNameFromNicPath(peer_nic_path);
     if (server_name.empty()) return false;
@@ -1179,13 +1193,13 @@ int RdmaContext::gidIndex() const {
     return gid_index_;
 }
 
-ibv_cq *RdmaContext::cq(int cq_index) {
+ibv_cq* RdmaContext::cq(int cq_index) {
     if (cq_list_.empty()) return nullptr;
     if (cq_index < 0) return nullptr;
     return cq_list_[static_cast<size_t>(cq_index) % cq_list_.size()].native;
 }
 
-int RdmaContext::postingThreadForPeer(const std::string &peer_nic_path) const {
+int RdmaContext::postingThreadForPeer(const std::string& peer_nic_path) const {
     if (transfer_worker_count_ <= 0) {
         LOG(ERROR) << "Invalid transfer_worker_count_="
                    << transfer_worker_count_ << " for endpoint on "
@@ -1203,12 +1217,12 @@ int RdmaContext::cqIndexForPostingThread(int thread_id) const {
     return thread_id % cq_count;
 }
 
-int RdmaContext::cqIndexForPeer(const std::string &peer_nic_path) const {
+int RdmaContext::cqIndexForPeer(const std::string& peer_nic_path) const {
     return cqIndexForPostingThread(postingThreadForPeer(peer_nic_path));
 }
 
 std::unique_lock<std::mutex> RdmaContext::lockEndpointLifecycle(
-    const std::string &peer_nic_path) const {
+    const std::string& peer_nic_path) const {
     const int owner_thread = postingThreadForPeer(peer_nic_path);
     if (owner_thread < 0 ||
         static_cast<size_t>(owner_thread) >= endpoint_lifecycle_locks_.size()) {
@@ -1222,13 +1236,13 @@ std::vector<std::unique_lock<std::mutex>>
 RdmaContext::lockAllEndpointLifecycles() const {
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(endpoint_lifecycle_locks_.size());
-    for (auto &lifecycle_lock : endpoint_lifecycle_locks_) {
+    for (auto& lifecycle_lock : endpoint_lifecycle_locks_) {
         locks.emplace_back(*lifecycle_lock);
     }
     return locks;
 }
 
-ibv_comp_channel *RdmaContext::compChannel() {
+ibv_comp_channel* RdmaContext::compChannel() {
     int index = (next_comp_channel_index_++) % num_comp_channel_;
     return comp_channel_[index];
 }
@@ -1237,7 +1251,7 @@ int RdmaContext::compVector() {
     return (next_comp_vector_index_++) % context_->num_comp_vectors;
 }
 
-static inline int ipv6_addr_v4mapped(const struct in6_addr *a) {
+static inline int ipv6_addr_v4mapped(const struct in6_addr* a) {
     return ((a->s6_addr32[0] | a->s6_addr32[1]) |
             (a->s6_addr32[2] ^ htonl(0x0000ffff))) == 0UL ||
            /* IPv4 encoded multicast addresses */
@@ -1246,7 +1260,7 @@ static inline int ipv6_addr_v4mapped(const struct in6_addr *a) {
 }
 
 // Reads the associated network device name for the given GID index from sysfs.
-static std::string readGidNdev(const std::string &device_name, uint8_t port,
+static std::string readGidNdev(const std::string& device_name, uint8_t port,
                                int gid_index) {
     std::string sysfs_path = "/sys/class/infiniband/" + device_name +
                              "/ports/" + std::to_string(port) +
@@ -1261,13 +1275,13 @@ static std::string readGidNdev(const std::string &device_name, uint8_t port,
     return ndev;
 }
 
-static inline bool isOverlayNetwork(const std::string &ndev) {
+static inline bool isOverlayNetwork(const std::string& ndev) {
     return ndev.find("flannel") == 0 || ndev.find("cni") == 0 ||
            ndev.find("calico") == 0 || ndev.find("vxlan") == 0 ||
            ndev.find("docker") == 0 || ndev == "tunl0";
 }
 
-static inline bool isOverlayIPv4(const struct in6_addr *addr) {
+static inline bool isOverlayIPv4(const struct in6_addr* addr) {
     if (!ipv6_addr_v4mapped(addr)) return false;
 
     uint32_t ipv4 = ntohl(addr->s6_addr32[3]);
@@ -1280,11 +1294,11 @@ static inline bool isOverlayIPv4(const struct in6_addr *addr) {
     return false;
 }
 
-static inline bool isLinkLocalIpv6(const struct in6_addr *addr) {
+static inline bool isLinkLocalIpv6(const struct in6_addr* addr) {
     return IN6_IS_ADDR_LINKLOCAL(addr);
 }
 
-static const char *GidNetworkStateToString(GidNetworkState state) {
+static const char* GidNetworkStateToString(GidNetworkState state) {
     switch (state) {
         case GidNetworkState::GID_WITH_NETWORK:
             return "with network device";
@@ -1297,7 +1311,7 @@ static const char *GidNetworkStateToString(GidNetworkState state) {
 }
 
 static GidNetworkState autoGidStateFromSelection(
-    const AutoGidSelection &selection) {
+    const AutoGidSelection& selection) {
     switch (selection.candidate_class) {
         case AutoGidCandidateClass::kNetworkRoutable:
         case AutoGidCandidateClass::kNetworkPrivateV4:
@@ -1313,8 +1327,8 @@ static GidNetworkState autoGidStateFromSelection(
 }
 
 static std::vector<AutoGidCandidate> queryGidCandidates(
-    const std::string &device_name, ibv_context *context,
-    const ibv_port_attr &port_attr, uint8_t port) {
+    const std::string& device_name, ibv_context* context,
+    const ibv_port_attr& port_attr, uint8_t port) {
     std::vector<AutoGidCandidate> candidates;
     candidates.reserve(port_attr.gid_tbl_len);
 
@@ -1329,8 +1343,8 @@ static std::vector<AutoGidCandidate> queryGidCandidates(
             continue;
         }
 
-        const auto *gid_addr =
-            reinterpret_cast<const struct in6_addr *>(gid_entry.gid.raw);
+        const auto* gid_addr =
+            reinterpret_cast<const struct in6_addr*>(gid_entry.gid.raw);
         std::string ndev = readGidNdev(device_name, port, i);
         candidate.gid = gidBytesToString(gid_entry.gid.raw);
         candidate.gid_type = gid_entry.gid_type;
@@ -1348,10 +1362,10 @@ static std::vector<AutoGidCandidate> queryGidCandidates(
     return candidates;
 }
 
-GidNetworkState RdmaContext::findBestGidIndex(const std::string &device_name,
-                                              struct ibv_context *context,
-                                              ibv_port_attr &port_attr,
-                                              uint8_t port, int &gid_index) {
+GidNetworkState RdmaContext::findBestGidIndex(const std::string& device_name,
+                                              struct ibv_context* context,
+                                              ibv_port_attr& port_attr,
+                                              uint8_t port, int& gid_index) {
     gid_index = -1;
     auto candidates = queryGidCandidates(device_name, context, port_attr, port);
     auto selection = selectBestAutoGidCandidate(candidates);
@@ -1367,7 +1381,7 @@ GidNetworkState RdmaContext::findBestGidIndex(const std::string &device_name,
 }
 
 std::vector<AutoGidCandidate> RdmaContext::queryAutoGidCandidates() const {
-    ibv_context *verbs_context = nullptr;
+    ibv_context* verbs_context = nullptr;
     uint8_t port = 0;
     {
         std::lock_guard<std::mutex> guard(gid_lock_);
@@ -1383,9 +1397,9 @@ std::vector<AutoGidCandidate> RdmaContext::queryAutoGidCandidates() const {
 }
 
 PeerAutoGidSelection RdmaContext::preparePeerGidSelection(
-    const std::string &peer_nic_path, std::string_view auto_gid_reprobe_from) {
+    const std::string& peer_nic_path, std::string_view auto_gid_reprobe_from) {
     std::lock_guard<std::mutex> reprobe_guard(gid_reprobe_lock_);
-    const std::string &peer = peer_nic_path;
+    const std::string& peer = peer_nic_path;
     auto context_default = gidSelection();
     AutoGidSelection default_selection{context_default.gid_index,
                                        context_default.gid};
@@ -1398,29 +1412,29 @@ PeerAutoGidSelection RdmaContext::preparePeerGidSelection(
                                          auto_gid_reprobe_from);
 }
 
-void RdmaContext::requestPeerGidAdvance(const std::string &peer_nic_path) {
+void RdmaContext::requestPeerGidAdvance(const std::string& peer_nic_path) {
     auto context_default = gidSelection();
     peer_auto_gid_states_.requestAdvance(
         peer_nic_path, {context_default.gid_index, context_default.gid});
 }
 
 AutoGidDataPathAction RdmaContext::recordAutoGidCompletion(
-    const std::string &peer_nic_path, const AutoGidDataPathAttempt &attempt,
+    const std::string& peer_nic_path, const AutoGidDataPathAttempt& attempt,
     bool success) {
     return peer_auto_gid_states_.recordCompletion(peer_nic_path, attempt,
                                                   success);
 }
 
-void RdmaContext::rememberPeerAdvertisedGid(const std::string &peer_nic_path,
+void RdmaContext::rememberPeerAdvertisedGid(const std::string& peer_nic_path,
                                             std::string_view peer_gid) {
     peer_auto_gid_states_.rememberPeerAdvertisedGid(peer_nic_path, peer_gid);
 }
 
-GidRefreshResult RdmaContext::refreshCurrentGid(std::string *previous_gid,
-                                                std::string *next_gid) {
+GidRefreshResult RdmaContext::refreshCurrentGid(std::string* previous_gid,
+                                                std::string* next_gid) {
     std::unique_lock<std::mutex> reprobe_guard(gid_reprobe_lock_);
     auto current = gidSelection();
-    ibv_context *verbs_context = context_;
+    ibv_context* verbs_context = context_;
     if (!verbs_context) return GidRefreshResult::FAILED;
     int next_gid_index = current.gid_index;
     std::vector<AutoGidSelection> candidates;
@@ -1462,7 +1476,7 @@ GidRefreshResult RdmaContext::refreshCurrentGid(std::string *previous_gid,
     // Endpoint setup acquires its lifecycle lock before the reprobe lock.
     // Release the latter before retiring only invalid peer GID bindings.
     reprobe_guard.unlock();
-    for (const auto &peer : invalidated_peers) {
+    for (const auto& peer : invalidated_peers) {
         auto lifecycle_lock = lockEndpointLifecycle(peer);
         auto endpoint = findEndpoint(peer);
         if (!endpoint) continue;
@@ -1475,7 +1489,7 @@ GidRefreshResult RdmaContext::refreshCurrentGid(std::string *previous_gid,
     return changed ? GidRefreshResult::CHANGED : GidRefreshResult::UNCHANGED;
 }
 
-int RdmaContext::queryPortState(ibv_port_state *state) const {
+int RdmaContext::queryPortState(ibv_port_state* state) const {
     if (!state || !context_) return -1;
     ibv_port_attr port_attr;
     if (ibv_query_port(context_, port_, &port_attr)) {
@@ -1487,11 +1501,11 @@ int RdmaContext::queryPortState(ibv_port_state *state) const {
     return 0;
 }
 
-int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
+int RdmaContext::openRdmaDevice(const std::string& device_name, uint8_t port,
                                 int gid_index) {
     int num_devices = 0;
-    struct ibv_context *context = nullptr;
-    struct ibv_device **devices = ibv_get_device_list(&num_devices);
+    struct ibv_context* context = nullptr;
+    struct ibv_device** devices = ibv_get_device_list(&num_devices);
     if (!devices) {
         LOG(ERROR) << "ibv_get_device_list failed";
         return ERR_DEVICE_NOT_FOUND;
@@ -1564,7 +1578,7 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
             if (engine_.local_topology_) {
                 const auto topology_matrix =
                     engine_.local_topology_->getMatrix();
-                for (const auto &entry : topology_matrix) {
+                for (const auto& entry : topology_matrix) {
                     if (entry.first.rfind(GPU_PREFIX, 0) != 0) continue;
                     bool in_preferred =
                         std::find(entry.second.preferred_hca.begin(),
@@ -1580,7 +1594,7 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
                     try {
                         mapped_gpu_devices.push_back(
                             std::stoi(entry.first.substr(GPU_PREFIX.size())));
-                    } catch (const std::exception &e) {
+                    } catch (const std::exception& e) {
                         LOG(WARNING) << "Ignore malformed topology GPU entry "
                                      << entry.first << ": " << e.what();
                     }
@@ -1749,13 +1763,14 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
         ibv_free_device_list(devices);
         return 0;
 
-    cleanup_context_and_devices: {
-        int close_ret = ibv_close_device(context);
-        if (close_ret) {
-            LOG(ERROR) << "ibv_close_device(" << device_name
-                       << ") failed: " << strerror(close_ret);
+    cleanup_context_and_devices:
+        {
+            int close_ret = ibv_close_device(context);
+            if (close_ret) {
+                LOG(ERROR) << "ibv_close_device(" << device_name
+                           << ") failed: " << strerror(close_ret);
+            }
         }
-    }
         ibv_free_device_list(devices);
         return ERR_CONTEXT;
     }
@@ -1765,6 +1780,7 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
     return ERR_DEVICE_NOT_FOUND;
 }
 
+// 将非阻塞性事件监听 fd 注册到 event_fd 中
 int RdmaContext::joinNonblockingPollList(int event_fd, int data_fd) {
     epoll_event event;
     memset(&event, 0, sizeof(epoll_event));
@@ -1789,7 +1805,7 @@ int RdmaContext::joinNonblockingPollList(int event_fd, int data_fd) {
     return 0;
 }
 
-int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
+int RdmaContext::poll(int num_entries, ibv_wc* wc, int cq_index) {
     int nr_poll = ibv_poll_cq(cq_list_[cq_index].native, num_entries, wc);
     if (nr_poll < 0) {
         LOG(ERROR) << "Failed to poll CQ " << cq_index << " of device "
@@ -1800,18 +1816,18 @@ int RdmaContext::poll(int num_entries, ibv_wc *wc, int cq_index) {
 }
 
 int RdmaContext::submitPostSend(
-    const std::vector<Transport::Slice *> &slice_list) {
+    const std::vector<Transport::Slice*>& slice_list) {
     return worker_pool_->submitPostSend(slice_list);
 }
 
 void RdmaContext::trackPostedSlices(
-    const std::vector<Transport::Slice *> &slice_list, size_t first,
+    const std::vector<Transport::Slice*>& slice_list, size_t first,
     size_t count) {
     worker_pool_->trackPostedSlices(slice_list, first, count);
 }
 
 void RdmaContext::untrackPostedSlices(
-    const std::vector<Transport::Slice *> &slice_list, size_t first,
+    const std::vector<Transport::Slice*>& slice_list, size_t first,
     size_t count) {
     worker_pool_->untrackPostedSlices(slice_list, first, count);
 }
