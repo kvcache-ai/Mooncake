@@ -24,6 +24,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -199,6 +200,37 @@ std::vector<int> ToPyResults(
     converted.reserve(results.size());
     for (const auto &result : results) converted.push_back(to_py_ret(result));
     return converted;
+}
+
+template <typename T>
+void CollectExternalReadResults(
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> &submission,
+    const std::vector<size_t> &indices, std::vector<T> &results) {
+    if (indices.empty()) return;
+    auto set_result = [&](size_t index,
+                          tl::expected<int64_t, ErrorCode> value) {
+        if constexpr (std::is_same_v<T, int>) {
+            results[index] = static_cast<int>(to_py_ret(value));
+        } else {
+            results[index] = std::move(value);
+        }
+    };
+    if (!submission) {
+        for (size_t index : indices) {
+            set_result(index, tl::unexpected(submission.error()));
+        }
+        return;
+    }
+    ExternalStoreBackend::TaskOutput output;
+    auto statuses = submission->Wait(output);
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (statuses[i]) {
+            set_result(indices[i],
+                       static_cast<int64_t>(output.actual_sizes[i]));
+        } else {
+            set_result(indices[i], tl::unexpected(statuses[i].error()));
+        }
+    }
 }
 
 tl::expected<std::vector<std::vector<Slice>>, ErrorCode>
@@ -3289,9 +3321,13 @@ int RealClient::isExist(const std::string &key) {
 
 tl::expected<bool, ErrorCode> RealClient::isExistWithOptions_internal(
     const std::string &key, const ExistOptions &options) {
-    auto result = isExist_internal(key);
-    if (result && *result && options.prefetch_to_memory &&
-        enable_ssd_prefetch_ && prefetcher_) {
+    if (!options.prefetch_to_memory || !enable_ssd_prefetch_ || !prefetcher_ ||
+        !client_) {
+        return isExist_internal(key);
+    }
+    bool external_only = false;
+    auto result = client_->IsExist(key, &external_only);
+    if (result.value_or(false) && !external_only) {
         prefetcher_->TriggerPrefetch({key});
     }
     return result;
@@ -3305,17 +3341,24 @@ int RealClient::isExist(const std::string &key, const ExistOptions &options) {
 std::vector<tl::expected<bool, ErrorCode>>
 RealClient::batchIsExistWithOptions_internal(
     const std::vector<std::string> &keys, const ExistOptions &options) {
-    auto results = batchIsExist_internal(keys);
-    if (options.prefetch_to_memory && enable_ssd_prefetch_ && prefetcher_) {
-        std::vector<std::string> candidates;
-        for (size_t i = 0; i < results.size(); ++i) {
-            if (results[i] && *results[i]) {
-                candidates.push_back(keys[i]);
-            }
+    if (!options.prefetch_to_memory || !enable_ssd_prefetch_ || !prefetcher_ ||
+        !client_ || keys.empty()) {
+        return batchIsExist_internal(keys);
+    }
+    // The prefetcher can only restore native SSD replicas.
+    std::vector<size_t> external_only_indices;
+    auto results = client_->BatchIsExist(keys, &external_only_indices);
+    auto external = external_only_indices.begin();
+    std::vector<std::string> candidates;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (external != external_only_indices.end() && *external == i) {
+            ++external;
+        } else if (results[i].value_or(false)) {
+            candidates.push_back(keys[i]);
         }
-        if (!candidates.empty()) {
-            prefetcher_->TriggerPrefetch(candidates);
-        }
+    }
+    if (!candidates.empty()) {
+        prefetcher_->TriggerPrefetch(candidates);
     }
     return results;
 }
@@ -7351,6 +7394,8 @@ RealClient::batch_get_into_internal(
     std::vector<DiskKeyInfo> disk_operations;
     valid_operations.reserve(num_keys);
 
+    ExternalReadRequests external_requests;
+
     auto local_endpoints = client_->GetLocalEndpoints();
     for (size_t i = 0; i < num_keys; ++i) {
         const auto &key = keys[i];
@@ -7358,6 +7403,13 @@ RealClient::batch_get_into_internal(
         // Handle query failures
         if (!query_results[i]) {
             const auto error = query_results[i].error();
+            if (client_->ShouldGetFromExternalStore(error)) {
+                external_requests.keys.push_back(key);
+                external_requests.targets.push_back(
+                    {Slice{buffers[i], sizes[i]}});
+                external_requests.result_indices.push_back(i);
+                continue;
+            }
             results[i] = tl::unexpected(error);
             if (error != ErrorCode::OBJECT_NOT_FOUND &&
                 error != ErrorCode::REPLICA_IS_NOT_READY) {
@@ -7465,9 +7517,13 @@ RealClient::batch_get_into_internal(
 
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_operations.empty() &&
-        disk_operations.empty()) {
+        disk_operations.empty() && external_requests.keys.empty()) {
         return results;
     }
+
+    // Submit external reads before running the existing load sequence.
+    auto external_read = client_->BatchGetExternalAsync(
+        external_requests.keys, external_requests.targets);
 
     // Prepare batch transfer data structures
     std::vector<std::string> batch_keys;
@@ -7695,6 +7751,8 @@ RealClient::batch_get_into_internal(
     //           << "us, with memory key count: " << valid_operations.size()
     //           << ", offload key count: " << offload_object_count;
 
+    CollectExternalReadResults(external_read, external_requests.result_indices,
+                               results);
     return results;
 }
 
@@ -7838,6 +7896,29 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
     return ToPyResults(internal_results);
 }
 
+std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>>
+RealClient::check_external_get_candidates(
+    const std::vector<ObjectKey> &keys,
+    const std::vector<tl::expected<QueryResult, ErrorCode>> &query_results) {
+    if (!client_->HasExternalStoreBackend()) return {};
+    std::vector<ObjectKey> external_keys;
+    std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>> results;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!query_results[i] &&
+            client_->ShouldGetFromExternalStore(query_results[i].error())) {
+            external_keys.push_back(keys[i]);
+            results.emplace_back(i, false);
+        }
+    }
+    if (external_keys.empty()) return {};
+
+    auto exists = client_->BatchExistsExternal(external_keys);
+    for (size_t i = 0; i < external_keys.size(); ++i) {
+        results[i].second = std::move(exists[i]);
+    }
+    return results;
+}
+
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
     std::vector<int> results(
@@ -7859,8 +7940,24 @@ std::vector<int> RealClient::batch_get_session_start(
     }
     auto local_endpoints = client_->GetLocalEndpoints();
 
+    const auto external_results =
+        check_external_get_candidates(keys, query_results);
+    auto external = external_results.begin();
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
+        if (external != external_results.end() && external->first == i) {
+            const auto &exists = external->second;
+            get_sessions_.erase(keys[i]);
+            if (exists && *exists) {
+                get_sessions_.emplace(keys[i], ExternalReadSource{});
+                results[i] = 0;
+            } else {
+                results[i] = static_cast<int>(
+                    toInt(exists ? query_results[i].error() : exists.error()));
+            }
+            ++external;
+            continue;
+        }
         if (!query_results[i]) {
             results[i] = static_cast<int>(toInt(query_results[i].error()));
             get_sessions_.erase(keys[i]);
@@ -7937,13 +8034,36 @@ bool RealClient::validate_session_range_batch_arguments(
     return false;
 }
 
+tl::expected<void, ErrorCode>
+RealClient::prepare_external_session_range_read_request(
+    const ObjectKey &key, const std::vector<void *> &buffers,
+    const std::vector<size_t> &sizes, const std::vector<size_t> &source_offsets,
+    size_t result_index, ExternalReadRequests &requests) {
+    size_t bytes = 0;
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        if ((!buffers[i] && sizes[i] != 0) ||
+            sizes[i] >
+                static_cast<size_t>(std::numeric_limits<int>::max()) - bytes) {
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        bytes += sizes[i];
+    }
+    if (bytes == 0) return {};
+
+    requests.keys.push_back(key);
+    requests.targets.push_back(SlicesFromBuffers(buffers, sizes));
+    requests.source_offsets.push_back(source_offsets);
+    requests.result_indices.push_back(result_index);
+    return {};
+}
+
 std::vector<RealClient::SessionRangeReadRequest>
 RealClient::prepare_session_range_read_requests(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets,
-    std::vector<int> &results) {
+    std::vector<int> &results, ExternalReadRequests &external_requests) {
     std::vector<SessionRangeReadRequest> requests;
     requests.reserve(keys.size());
 
@@ -7961,21 +8081,30 @@ RealClient::prepare_session_range_read_requests(
 
         auto session = get_sessions_.find(keys[request_index]);
         if (session == get_sessions_.end()) continue;
-        if (session->second.IsLeaseExpired(validation_time)) {
+        const auto *query = std::get_if<QueryResult>(&session->second);
+        if (!query) {
+            auto prepared = prepare_external_session_range_read_request(
+                keys[request_index], buffers, sizes, offsets, request_index,
+                external_requests);
+            results[request_index] =
+                prepared ? 0 : static_cast<int>(toInt(prepared.error()));
+            continue;
+        }
+        const auto &query_result = *query;
+        if (query_result.IsLeaseExpired(validation_time)) {
             get_sessions_.erase(session);
             results[request_index] =
                 static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
             continue;
         }
-        if (session->second.replicas.empty() ||
-            (!StoreHcaAffinityEnabled() &&
-             session->second.replicas.size() != 1)) {
+        if (query_result.replicas.empty() ||
+            (!StoreHcaAffinityEnabled() && query_result.replicas.size() != 1)) {
             results[request_index] =
                 static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
             continue;
         }
 
-        const auto &replica = session->second.replicas.front();
+        const auto &replica = query_result.replicas.front();
         const uint64_t replica_size = calculate_total_size(replica);
         if (replica_size > std::numeric_limits<size_t>::max()) {
             results[request_index] =
@@ -8014,11 +8143,11 @@ RealClient::prepare_session_range_read_requests(
         }
 
         requests.push_back(SessionRangeReadRequest{
-            keys[request_index], request_index, replica, session->second,
+            keys[request_index], request_index, replica, query_result,
             std::vector<void *>(buffers.begin(), buffers.end()),
             std::vector<size_t>(sizes.begin(), sizes.end()),
             std::vector<size_t>(offsets.begin(), offsets.end()),
-            transferred_bytes, session->second.lease_timeout});
+            transferred_bytes, query_result.lease_timeout});
     }
     return requests;
 }
@@ -8612,16 +8741,23 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         return results;
     }
 
+    ExternalReadRequests external_requests;
     auto requests = prepare_session_range_read_requests(
-        keys, all_buffers, all_sizes, all_src_offsets, results);
+        keys, all_buffers, all_sizes, all_src_offsets, results,
+        external_requests);
     auto read_plan =
         classify_session_range_read_requests(std::move(requests), results);
+    auto external_read = client_->BatchGetExternalRangesAsync(
+        external_requests.keys, external_requests.targets,
+        external_requests.source_offsets);
 
     execute_session_memory_range_reads(read_plan.memory_requests, results);
     execute_session_dfs_range_reads(read_plan.dfs_requests, results);
     execute_session_local_disk_range_reads(read_plan.local_disk_requests,
                                            results);
     execute_session_disk_range_reads(read_plan.disk_requests, results);
+    CollectExternalReadResults(external_read, external_requests.result_indices,
+                               results);
     return results;
 }
 
@@ -9458,6 +9594,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::unordered_map<std::string, DiskKeyInfo> valid_local_disk_ops;
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
+    ExternalReadRequests external_requests;
     auto local_endpoints = client_->GetLocalEndpoints();
     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
     for (size_t i = 0; i < num_keys; ++i) {
@@ -9465,6 +9602,19 @@ RealClient::batch_get_into_multi_buffers_internal(
         // Handle query failures
         if (!query_results[i]) {
             const auto error = query_results[i].error();
+            if (client_->ShouldGetFromExternalStore(error)) {
+                if (all_buffers[i].size() != all_sizes[i].size()) {
+                    results.emplace_back(
+                        tl::unexpected(ErrorCode::INVALID_PARAMS));
+                    continue;
+                }
+                external_requests.keys.push_back(key);
+                external_requests.targets.push_back(
+                    SlicesFromBuffers(all_buffers[i], all_sizes[i]));
+                external_requests.result_indices.push_back(i);
+                results.emplace_back(int64_t{0});
+                continue;
+            }
             results.emplace_back(tl::unexpected(error));
             if (error != ErrorCode::OBJECT_NOT_FOUND) {
                 LOG(ERROR) << "Query failed for key '" << key
@@ -9559,10 +9709,16 @@ RealClient::batch_get_into_multi_buffers_internal(
         // Set success result (actual bytes transferred)
         results.emplace_back(static_cast<int64_t>(total_size));
     }
+
     // Early return if no valid operations
-    if (valid_operations.empty() && valid_local_disk_ops.empty()) {
+    if (valid_operations.empty() && valid_local_disk_ops.empty() &&
+        external_requests.keys.empty()) {
         return results;
     }
+
+    // Submit external reads before running the existing load sequence.
+    auto external_read = client_->BatchGetExternalAsync(
+        external_requests.keys, external_requests.targets);
 
     // ---- Memory/NOF replica: existing BatchGet path ----
     if (!valid_operations.empty()) {
@@ -9848,6 +10004,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
+    CollectExternalReadResults(external_read, external_requests.result_indices,
+                               results);
     return results;
 }
 

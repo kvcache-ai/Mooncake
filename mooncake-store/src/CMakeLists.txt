@@ -123,6 +123,7 @@ set(MOONCAKE_STORE_MASTER_HEAVY_SOURCES master_service.cpp rpc_service.cpp)
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
     storage/external/external_store_backend_factory.cpp
+    storage/external/external_store_task.cpp
     common/client_buffer_allocation.cpp
     mmap_arena.cpp
     config/hugepage_config.cpp
@@ -131,6 +132,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_master_address.cpp
     gather_read.cpp
     shared_nvme_kv_backend.cpp
+    client_external_store.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp

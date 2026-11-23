@@ -616,6 +616,14 @@ Client::~Client() {
     hot_cache_handler_.reset();
     UnregisterLocalHotCacheMemory();
     hot_cache_.reset();
+
+    if (external_store_backend_) {
+        auto result = external_store_backend_->Shutdown();
+        if (!result) {
+            LOG(ERROR) << "Failed to shut down external store backend: "
+                       << toString(result.error());
+        }
+    }
 }
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
@@ -1475,6 +1483,11 @@ Client::CreateWithError(const std::string& local_hostname,
     }
 
     client->InitTransferSubmitter();
+
+    auto external = client->InitExternalStoreBackendFromEnvironment();
+    if (!external) {
+        return tl::make_unexpected(CreateFailure{external.error()});
+    }
     // Initialize local hot cache
     err = client->InitLocalHotCache();
     if (err != ErrorCode::OK) {
@@ -4771,26 +4784,63 @@ tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
             addr, length, location, remote_accessible, update_metadata) != 0) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    // Register with both TE and the external backend.
+    if (external_store_backend_) {
+        auto registered =
+            external_store_backend_->RegisterMemory(addr, length, location);
+        if (!registered) {
+            // Roll back TE registration if the external registration fails.
+            auto rollback =
+                transfer_engine_->unregisterLocalMemory(addr, update_metadata);
+            if (rollback != 0) {
+                LOG(ERROR) << "TE registration rollback failed: " << rollback;
+            }
+            return tl::unexpected(registered.error());
+        }
+    }
     return {};
 }
 
 tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     void* addr, bool update_metadata) {
-    const int rc =
+    tl::expected<void, ErrorCode> result;
+    if (external_store_backend_) {
+        auto unregistered = external_store_backend_->UnregisterMemory(addr);
+        if (!unregistered) {
+            result = tl::unexpected(unregistered.error());
+        }
+    }
+    auto te_result =
         transfer_engine_->unregisterLocalMemory(addr, update_metadata);
-    if (rc != 0) {
+    if (te_result != 0) {
+        if (external_store_backend_) {
+            LOG(ERROR) << "TE memory unregistration failed: " << te_result;
+        }
         // Distinguish "not registered" from real failures so callers can
         // tell an already-cleaned buffer apart from a live registration
         // whose deregistration failed.
-        return tl::unexpected(rc == ERR_ADDRESS_NOT_REGISTERED
-                                  ? ErrorCode::NOT_REGISTERED
-                                  : ErrorCode::INVALID_PARAMS);
+        if (result) {
+            result = tl::unexpected(te_result == ERR_ADDRESS_NOT_REGISTERED
+                                        ? ErrorCode::NOT_REGISTERED
+                                        : ErrorCode::INVALID_PARAMS);
+        }
     }
-    return {};
+    return result;
 }
 
-tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
+tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key,
+                                              bool* external_only_hit) {
+    if (external_only_hit) *external_only_hit = false;
+    if (!external_store_backend_) return master_client_.ExistKey(key);
+    auto submitted = BatchExistsExternalAsync({key});
     auto result = master_client_.ExistKey(key);
+    if (!submitted) return result;
+    ExternalStoreBackend::TaskOutput output;
+    auto statuses = submitted->Wait(output);
+    if (statuses.front() && output.exists.front()) {
+        if (external_only_hit) *external_only_hit = !result.value_or(false);
+        return true;
+    }
     return result;
 }
 
@@ -4800,24 +4850,30 @@ tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
-    const std::vector<std::string>& keys) {
+    const std::vector<std::string>& keys,
+    std::vector<size_t>* external_only_indices) {
+    if (external_only_indices) external_only_indices->clear();
+    auto submitted = BatchExistsExternalAsync(keys);
     auto response = master_client_.BatchExistKey(keys);
 
     // Check if we got the expected number of responses
     if (response.size() != keys.size()) {
         LOG(ERROR) << "BatchExistKey response size mismatch. Expected: "
                    << keys.size() << ", Got: " << response.size();
-        // Return vector of RPC_FAIL errors
-        std::vector<tl::expected<bool, ErrorCode>> results;
-        results.reserve(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
-        }
-        return results;
+        response.assign(keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
     }
 
-    // Return the response directly as it's already in the correct
-    // format
+    if (!submitted) return response;
+    ExternalStoreBackend::TaskOutput output;
+    auto statuses = submitted->Wait(output);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (statuses[i] && output.exists[i]) {
+            if (external_only_indices && !response[i].value_or(false)) {
+                external_only_indices->push_back(i);
+            }
+            response[i] = true;
+        }
+    }
     return response;
 }
 
