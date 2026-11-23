@@ -364,11 +364,15 @@ class TransferEnginePy {
 
     int doBuddyAllocate(int class_id);
 
+    Transport::SegmentHandle getOrOpenSegment(const char *target_hostname,
+                                              const char *caller = nullptr);
+
    private:
     std::shared_ptr<TransferEngine> engine_;
     Transport *xport_;
 
     std::mutex mutex_;
+    std::mutex open_mutex_;  // getOrOpenSegment(), cleanups; lock before mutex_
     std::vector<std::stack<char *>> free_list_;
     std::vector<char *> buffer_list_;
     std::unordered_set<char *> large_buffer_list_;
