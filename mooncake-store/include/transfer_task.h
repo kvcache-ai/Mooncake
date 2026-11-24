@@ -609,11 +609,6 @@ class FilereadWorkerPool {
  */
 class TransferSubmitter {
    public:
-    struct FileSubmitResult {
-        std::vector<TransferFuture> futures;
-        ErrorCode error{ErrorCode::OK};
-    };
-
     explicit TransferSubmitter(
         TransferEngine& engine, std::shared_ptr<StorageBackend>& backend,
         const std::string& local_hostname,
@@ -676,10 +671,11 @@ class TransferSubmitter {
 
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
-    /** Submit aligned raw-value I/O to an already-open Tent file segment. */
-    FileSubmitResult submitFile(SegmentHandle segment, uint64_t target_offset,
-                                const std::vector<Slice>& slices,
-                                TransferRequest::OpCode op_code);
+    // Completes every posted GDS operation before returning to the owner of
+    // the GPU buffers and file extent.
+    ErrorCode transferFile(SegmentHandle segment, uint64_t target_offset,
+                           const std::vector<Slice>& slices,
+                           TransferRequest::OpCode op_code);
 
     /**
      * @brief Pure comparison helper: returns true iff both endpoints are

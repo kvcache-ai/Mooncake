@@ -17,10 +17,13 @@
 
 #include <bits/stdint-uintn.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -65,8 +68,10 @@ struct GdsSubBatch : public Transport::SubBatch {
     std::vector<CUfileIOEvents_t> io_events;
     // Stable per-slice status cache indexed by the cookie carried in each IO.
     std::vector<CUfileIOEvents_t> cached_events;
-    bool reusable = true;
+    bool poll_failed = false;
     bool cancel_requested = false;
+    bool submit_uncertain = false;
+    std::chrono::steady_clock::time_point next_warning{};
     std::mutex status_mutex;
     virtual size_t size() const { return io_param_ranges.size(); }
 };
@@ -84,6 +89,8 @@ class GdsTransport : public Transport {
 
     virtual Status uninstall();
 
+    Status quiesce() override;
+
     virtual Status allocateSubBatch(SubBatchRef& batch, size_t max_size);
 
     virtual Status freeSubBatch(SubBatchRef& batch);
@@ -98,6 +105,8 @@ class GdsTransport : public Transport {
                                    const MemoryOptions& options);
 
     virtual Status removeMemoryBuffer(BufferDesc& desc);
+
+    bool tracksLocalBuffer(const BufferDesc& desc) const override;
 
     virtual const char* getName() const { return "gds"; }
 
@@ -114,11 +123,15 @@ class GdsTransport : public Transport {
 
     static bool allBatchIOsTerminal(const GdsSubBatch* batch);
 
+    static bool canPoolHandle(const GdsSubBatch* batch);
+
     static bool isTerminalFailure(TransferStatusEnum status);
 
     static void destroySubBatch(GdsSubBatch* batch);
 
-    void cleanupQuarantinedBatches();
+    void drainBatch(GdsSubBatch* batch);
+
+    void requestCancel(GdsSubBatch* batch);
 
     std::string getGdsFilePath(SegmentID handle);
 
@@ -132,6 +145,11 @@ class GdsTransport : public Transport {
                                 size_t& registered_offset);
 
    private:
+    // Submissions hold a shared lock through validation and SDK dispatch.
+    // Teardown and deregistration take exclusive ownership and poll cuFile
+    // directly, independent of the engine progress worker.
+    mutable std::shared_mutex lifecycle_mutex_;
+    std::atomic<bool> quiescing_{false};
     bool installed_;
     std::string local_segment_name_;
     std::shared_ptr<Topology> local_topology_;
@@ -143,22 +161,14 @@ class GdsTransport : public Transport {
         std::unordered_map<SegmentID, std::shared_ptr<GdsFileContext>>;
     FileContextMap file_context_map_;
 
-    RWSpinlock registered_buffer_lock_;
     std::map<uint64_t, uint64_t> registered_buffers_;
 
     // Object pool for BatchHandle to avoid frequent cuFileBatchIOSetUp/Destroy
     // CUfileBatchHandle_t is reusable per cuFile API documentation
     std::vector<BatchHandle*> handle_pool_;
-    std::mutex handle_pool_lock_;
 
     // Track all allocated sub-batches to clean up on uninstall
     std::vector<GdsSubBatch*> allocated_batches_;
-    std::mutex allocated_batches_lock_;
-
-    // Failed batches may still be referenced by cuFile after cancellation.
-    // Keep their handle and IO storage alive until every slice is terminal.
-    std::vector<GdsSubBatch*> quarantined_batches_;
-    std::mutex quarantined_batches_lock_;
 };
 }  // namespace tent
 }  // namespace mooncake

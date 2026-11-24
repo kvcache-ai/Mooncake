@@ -3770,6 +3770,11 @@ Status TransferEngineImpl::pollTaskStatus(Batch* batch, size_t task_id,
         task.suppress_failover = true;
         return Status::OK();
     }
+    // A posted cuFile batch can modify a prefix before reporting failure.
+    // Only rejection before dispatch permits replay on another file transport.
+    if (result.ok() && task.type == GDS && task_status.s == FAILED) {
+        task.suppress_failover = true;
+    }
     if (result.ok() || task.type != HP_TCP || task_status.s != FAILED) {
         return result;
     }
@@ -4295,6 +4300,58 @@ class BatchGuard {
     BatchID batch_id_;
 };
 }  // namespace
+
+Status TransferEngineImpl::transferGdsBatch(
+    const std::vector<Request>& requests) {
+    if (requests.empty() || requests.size() > getGdsBatchDepth() ||
+        std::any_of(requests.begin(), requests.end(),
+                    [](const Request& r) { return r.transport_hint != GDS; })) {
+        return Status::InvalidArgument("Expected a bounded GDS batch" LOC_MARK);
+    }
+
+    // Store callers borrow their GPU buffers and file extents. Keep one
+    // batch per engine across all readers and writers until cuFile has
+    // settled it and its handle is available for the next caller.
+    std::lock_guard<std::mutex> window(gds_file_batch_mutex_);
+    auto batch_id = allocateBatch(requests.size());
+    if (!batch_id) return Status::TooManyRequests("No free GDS batch" LOC_MARK);
+    BatchGuard guard(*this, batch_id);
+    const Status submitted = submitTransfer(batch_id, requests);
+
+    // Even a synchronous enqueue/submit error can follow publication. Poll
+    // the batch actually published (possibly empty). A status query failure
+    // or an elapsed deadline cannot tell the caller that DMA has stopped.
+    TransferStatus overall{};
+    auto next_warning =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (uint64_t polls = 0;; ++polls) {
+        auto status = getTransferStatus(batch_id, overall);
+        if (status.ok() && overall.s != INITIAL && overall.s != PENDING) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_warning) {
+            LOG(WARNING) << "Still draining GDS batch " << batch_id
+                         << ", last poll: " << status.ToString();
+            next_warning = now + std::chrono::seconds(30);
+        }
+        waitBeforeNextPoll(polls);
+    }
+
+    // freeBatch may defer the parent while the runtime queue holds references.
+    // Every physical owner is now terminal. Release its transport resources
+    // under the same lock used for polling before returning the window credit.
+    {
+        std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+        auto& gds_batch = reinterpret_cast<Batch*>(batch_id)->sub_batch[GDS];
+        if (gds_batch) {
+            CHECK_STATUS(transport_list_[GDS]->freeSubBatch(gds_batch));
+        }
+    }
+    CHECK_STATUS(guard.reset());
+    if (!submitted.ok()) return submitted;
+    if (overall.s != COMPLETED)
+        return Status::InternalError("GDS batch transfer failed" LOC_MARK);
+    return Status::OK();
+}
 
 Status TransferEngineImpl::submitAndWaitTransfer(
     const std::vector<Request>& request_list) {

@@ -1878,11 +1878,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     struct PendingGetTransfer {
         size_t index;
         std::string key;
-        std::vector<TransferFuture> futures;
+        std::optional<TransferFuture> future;
         Replica::Descriptor replica;
         bool cache_used;
-        ErrorCode submission_error;
-        std::optional<GdsStorageManager::ReadLease> gds_read_lease;
     };
     std::vector<PendingGetTransfer> pending_transfers;
     struct TargetReadGroup {
@@ -1985,26 +1983,18 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 continue;
             }
 
-            auto submit_result = transfer_submitter_->submitFile(
+            auto result = transfer_submitter_->transferFile(
                 gds_storage_->segment_handle(), descriptor.value_offset,
                 slices_it->second, TransferRequest::READ);
-            if (submit_result.futures.empty() &&
-                submit_result.error != ErrorCode::OK) {
-                LOG(ERROR) << "Failed to submit GDS read for key: " << key;
-                results[i] = tl::unexpected(submit_result.error);
+            if (result != ErrorCode::OK) {
+                LOG(ERROR) << "GDS read failed for key: " << key;
+                results[i] = tl::unexpected(result);
                 continue;
             }
 
-            VLOG(1) << "Submitted " << submit_result.futures.size()
-                    << " GDS read transfer(s) for key " << key;
-            pending_transfers.push_back(PendingGetTransfer{
-                .index = i,
-                .key = key,
-                .futures = std::move(submit_result.futures),
-                .replica = replica,
-                .cache_used = false,
-                .submission_error = submit_result.error,
-                .gds_read_lease = std::move(read_lease.value())});
+            VLOG(1) << "Completed GDS read transfer(s) for key " << key;
+            // Use the common checksum and cache-admission path below.
+            pending_transfers.push_back({i, key, std::nullopt, replica, false});
             continue;
         }
 
@@ -2068,16 +2058,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         VLOG(1) << "Submitted transfer for key " << key
                 << " using strategy: " << static_cast<int>(future->strategy());
 
-        std::vector<TransferFuture> futures;
-        futures.emplace_back(std::move(*future));
         pending_transfers.push_back(
-            PendingGetTransfer{.index = i,
-                               .key = key,
-                               .futures = std::move(futures),
-                               .replica = replica,
-                               .cache_used = cache_used,
-                               .submission_error = ErrorCode::OK,
-                               .gds_read_lease = std::nullopt});
+            {i, key, std::move(future), replica, cache_used});
     }
 
     for (auto& [endpoint, group] : target_groups) {
@@ -2096,11 +2078,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 results[index] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
                 continue;
             }
-            std::vector<TransferFuture> futures;
-            futures.emplace_back(future->share());
-            pending_transfers.push_back({index, key, std::move(futures),
-                                         group.replicas[j], group.cache_used[j],
-                                         ErrorCode::OK, std::nullopt});
+            pending_transfers.push_back({index, key, future->share(),
+                                         group.replicas[j],
+                                         group.cache_used[j]});
         }
         VLOG(1) << "Submitted batch read of " << group.indexes.size()
                 << " keys from " << endpoint;
@@ -2181,14 +2161,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
 
     // Wait for all transfers to complete
     for (auto& pending : pending_transfers) {
-        ErrorCode result = pending.submission_error;
-        for (auto& future : pending.futures) {
-            const ErrorCode future_result = future.get();
-            if (result == ErrorCode::OK && future_result != ErrorCode::OK) {
-                result = future_result;
-            }
-        }
-        pending.gds_read_lease.reset();
+        const auto result =
+            pending.future ? pending.future->get() : ErrorCode::OK;
 
         // Release the cache block after transfer completes (memcpy is done)
         if (hot_cache_ && pending.cache_used) {
@@ -2686,9 +2660,7 @@ class PutOperation {
     std::optional<GdsStorageManager::Reservation> gds_reservation;
     bool gds_required = false;
     bool master_started = false;
-    size_t submitted_gds_transfers = 0;
-    size_t successful_gds_transfers = 0;
-    ErrorCode gds_error = ErrorCode::OK;
+    ErrorCode gds_error = ErrorCode::TRANSFER_FAIL;
 
     size_t requested_memory_replicas = 0;
     size_t requested_nof_replicas = 0;
@@ -3313,24 +3285,20 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
         }
 
         if (op.gds_required && op.gds_reservation.has_value()) {
-            auto submit_result = transfer_submitter_->submitFile(
+            op.gds_error = transfer_submitter_->transferFile(
                 gds_storage_->segment_handle(),
                 op.gds_reservation->descriptor().value_offset,
                 op.gds_source_slices.empty() ? op.slices : op.gds_source_slices,
                 TransferRequest::WRITE);
-            op.submitted_gds_transfers = submit_result.futures.size();
-            for (auto& future : submit_result.futures) {
-                op.pending_transfers.emplace_back(ReplicaType::GDS,
-                                                  std::move(future));
-            }
-            if (submit_result.error != ErrorCode::OK) {
-                op.gds_error = submit_result.error;
-                op.AppendFailureContext("Failed to submit all GDS transfers");
+            if (op.gds_error != ErrorCode::OK) {
+                op.AppendFailureContext("GDS write failed");
+            } else {
+                VLOG(1) << "Completed GDS write for key " << op.key;
             }
         }
 
         VLOG(1) << "Submitted " << op.pending_transfers.size()
-                << " transfers for key " << op.key;
+                << " asynchronous transfers for key " << op.key;
     }
 
     for (auto& [endpoint, group] : target_groups) {
@@ -3363,16 +3331,6 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
         for (size_t i = 0; i < op.pending_transfers.size(); ++i) {
             auto& pending_transfer = op.pending_transfers[i];
             ErrorCode transfer_result = pending_transfer.future.get();
-            if (pending_transfer.replica_type == ReplicaType::GDS) {
-                if (transfer_result == ErrorCode::OK) {
-                    ++op.successful_gds_transfers;
-                } else if (op.gds_error == ErrorCode::OK) {
-                    op.gds_error = transfer_result;
-                    op.AppendFailureContext("GDS transfer " +
-                                            std::to_string(i) + " failed");
-                }
-                continue;
-            }
             if (transfer_result != ErrorCode::OK) {
                 op.transfer_summary.RecordFailure(pending_transfer.replica_type,
                                                   transfer_result);
@@ -3694,17 +3652,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
             op.ToReplicateConfig(), op.transfer_summary);
         bool gds_survives_regular_failure = false;
         if (op.gds_required) {
-            const bool gds_succeeded =
-                op.gds_error == ErrorCode::OK &&
-                op.submitted_gds_transfers > 0 &&
-                op.successful_gds_transfers == op.submitted_gds_transfers;
-            if (!gds_succeeded) {
+            if (op.gds_error != ErrorCode::OK) {
                 finalize_decision.end_type.reset();
                 finalize_decision.revoke_type = ReplicaType::ALL;
                 finalize_decision.success = false;
-                finalize_decision.error = op.gds_error == ErrorCode::OK
-                                              ? ErrorCode::TRANSFER_FAIL
-                                              : op.gds_error;
+                finalize_decision.error = op.gds_error;
             } else if (finalize_decision.success ||
                        op.requested_dfs_replicas == 0) {
                 // An explicitly requested distributed replica cannot be

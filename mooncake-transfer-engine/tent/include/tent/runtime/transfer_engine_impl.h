@@ -378,6 +378,10 @@ class TransferEngineImpl {
 
     size_t getGdsBatchDepth() const;
 
+    // Serialize Store file batches across callers of this engine. Returns only
+    // after every posted I/O is terminal and its GDS sub-batch is released.
+    Status transferGdsBatch(const std::vector<Request>& requests);
+
     uint64_t lockStageBuffer(const std::string& location);
 
     Status unlockStageBuffer(uint64_t addr);
@@ -725,6 +729,7 @@ class TransferEngineImpl {
     // freelist, and ProgressWorker. Recursive because freeBatch ->
     // lazyFreeBatch -> getTransferStatus can re-enter. See issue #2116.
     std::recursive_mutex progress_mutex_;
+    std::mutex gds_file_batch_mutex_;
     // Guarded by progress_mutex_. Emptied (abandoned on purpose) at the end of
     // deconstruct(), after the transports have been destroyed.
     DeferredStageTeardown deferred_stage_teardown_;

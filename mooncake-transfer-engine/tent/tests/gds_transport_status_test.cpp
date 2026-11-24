@@ -15,6 +15,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -29,6 +33,12 @@
 namespace {
 
 std::vector<CUfileIOEvents_t> reported_events;
+std::atomic<bool> suppress_events{false};
+std::atomic<unsigned> poll_calls{0};
+bool fail_next_poll = false;
+bool fail_next_submit = false;
+bool fail_next_buffer_deregister = false;
+size_t batch_destroy_call_count = 0;
 size_t cancel_call_count = 0;
 size_t handle_register_call_count = 0;
 size_t handle_deregister_call_count = 0;
@@ -53,12 +63,31 @@ extern "C" CUfileError_t __wrap_cuFileDriverGetProperties(
 }
 #endif
 
+extern "C" CUfileError_t __wrap_cuFileBatchIOSetUp(CUfileBatchHandle_t* handle,
+                                                   unsigned) {
+    *handle = reinterpret_cast<CUfileBatchHandle_t>(1);
+    return {};
+}
+
+extern "C" void __wrap_cuFileBatchIODestroy(CUfileBatchHandle_t) {
+    ++batch_destroy_call_count;
+}
+
 extern "C" CUfileError_t __wrap_cuFileBatchIOGetStatus(CUfileBatchHandle_t,
                                                        unsigned,
                                                        unsigned* num_events,
                                                        CUfileIOEvents_t* events,
                                                        timespec*) {
-    const auto count = std::min<size_t>(*num_events, reported_events.size());
+    ++poll_calls;
+    if (fail_next_poll) {
+        fail_next_poll = false;
+        CUfileError_t result{};
+        result.err = CU_FILE_INTERNAL_ERROR;
+        return result;
+    }
+    const auto count =
+        suppress_events ? 0
+                        : std::min<size_t>(*num_events, reported_events.size());
     std::copy_n(reported_events.begin(), count, events);
     *num_events = static_cast<unsigned>(count);
 
@@ -79,7 +108,8 @@ extern "C" CUfileError_t __wrap_cuFileBatchIOSubmit(CUfileBatchHandle_t,
                                                     unsigned) {
     ++batch_submit_call_count;
     CUfileError_t result{};
-    result.err = CU_FILE_SUCCESS;
+    result.err = fail_next_submit ? CU_FILE_INTERNAL_ERROR : CU_FILE_SUCCESS;
+    fail_next_submit = false;
     return result;
 }
 
@@ -115,7 +145,9 @@ extern "C" CUfileError_t __wrap_cuFileBufRegister(const void*, size_t, int) {
 extern "C" CUfileError_t __wrap_cuFileBufDeregister(const void*) {
     ++buf_deregister_call_count;
     CUfileError_t result{};
-    result.err = CU_FILE_SUCCESS;
+    result.err =
+        fail_next_buffer_deregister ? CU_FILE_INTERNAL_ERROR : CU_FILE_SUCCESS;
+    fail_next_buffer_deregister = false;
     return result;
 }
 
@@ -132,6 +164,10 @@ class GdsTransportTestPeer {
     static std::shared_ptr<GdsFileContext> find(GdsTransport& transport,
                                                 SegmentID target_id) {
         return transport.findFileContext(target_id);
+    }
+
+    static bool canPool(const GdsSubBatch& batch) {
+        return GdsTransport::canPoolHandle(&batch);
     }
 
     static TransferStatus aggregate(const std::vector<CUfileIOEvents_t>& events,
@@ -152,12 +188,28 @@ CUfileIOEvents_t makeEvent(CUfileStatus_t status, int64_t bytes = 0,
     return event;
 }
 
+#ifdef USE_XPU_GDS
+constexpr const char* kGdsDeviceLocation = "xpu:0";
+constexpr const char* kOtherDeviceLocation = "cuda:0";
+#else
+constexpr const char* kGdsDeviceLocation = "cuda:0";
+constexpr const char* kOtherDeviceLocation = "xpu:0";
+#endif
+
 TEST(GdsTransportStatusTest, DetectsFailureWhileSiblingIsActive) {
     bool all_terminal = true;
     auto status = GdsTransportTestPeer::aggregate(
         {makeEvent(CUFILE_FAILED), makeEvent(CUFILE_WAITING)}, all_terminal);
 
     EXPECT_EQ(status.s, FAILED);
+    EXPECT_FALSE(all_terminal);
+}
+
+TEST(GdsTransportStatusTest, UnrecognizedEventDoesNotProveCompletion) {
+    bool all_terminal = true;
+    auto status = GdsTransportTestPeer::aggregate(
+        {makeEvent(static_cast<CUfileStatus_t>(0))}, all_terminal);
+    EXPECT_EQ(status.s, PENDING);
     EXPECT_FALSE(all_terminal);
 }
 
@@ -174,10 +226,13 @@ TEST(GdsTransportStatusTest, ReportsPendingWhenNoFailureIsKnown) {
 
 TEST(GdsTransportStatusTest, PublicStatusReportsCompletedBytesWhilePending) {
     GdsTransport transport;
+    std::string segment = "gds-status";
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
     GdsSubBatch batch;
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    for (auto& param : batch.io_params) param.u.batch.size = 1024;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
@@ -194,10 +249,13 @@ TEST(GdsTransportStatusTest, PublicStatusReportsCompletedBytesWhilePending) {
 
 TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
     GdsTransport transport;
+    std::string segment = "gds-status";
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
     GdsSubBatch batch;
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    for (auto& param : batch.io_params) param.u.batch.size = 1024;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
@@ -210,7 +268,7 @@ TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
     EXPECT_EQ(status.s, PENDING);
     EXPECT_EQ(batch.io_param_ranges[0].known_failure, FAILED);
-    EXPECT_FALSE(batch.reusable);
+    EXPECT_FALSE(GdsTransportTestPeer::canPool(batch));
     EXPECT_EQ(cancel_call_count, 1);
 
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
@@ -221,16 +279,19 @@ TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
                        makeEvent(CUFILE_CANCELED, 0, 1)};
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
     EXPECT_EQ(status.s, FAILED);
-    EXPECT_TRUE(batch.reusable);
+    EXPECT_FALSE(GdsTransportTestPeer::canPool(batch));
     EXPECT_EQ(cancel_call_count, 1);
 }
 
 TEST(GdsTransportStatusTest, CancellationDoesNotMaskOriginalFailure) {
     GdsTransport transport;
+    std::string segment = "gds-status";
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
     GdsSubBatch batch;
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    for (auto& param : batch.io_params) param.u.batch.size = 1024;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
@@ -253,10 +314,13 @@ TEST(GdsTransportStatusTest, CancellationDoesNotMaskOriginalFailure) {
 
 TEST(GdsTransportStatusTest, ReusesHandleOnlyAfterWholeBatchIsTerminal) {
     GdsTransport transport;
+    std::string segment = "gds-status";
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
     GdsSubBatch batch;
     BatchHandle batch_handle{};
     batch.batch_handle = &batch_handle;
     batch.io_params.resize(2);
+    for (auto& param : batch.io_params) param.u.batch.size = 1024;
     batch.io_events.resize(2);
     batch.cached_events = {makeEvent(CUFILE_PENDING, 0, 0),
                            makeEvent(CUFILE_PENDING, 0, 1)};
@@ -269,14 +333,14 @@ TEST(GdsTransportStatusTest, ReusesHandleOnlyAfterWholeBatchIsTerminal) {
     TransferStatus status{INITIAL, 0};
     ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
     EXPECT_EQ(status.s, FAILED);
-    EXPECT_FALSE(batch.reusable);
+    EXPECT_FALSE(GdsTransportTestPeer::canPool(batch));
     EXPECT_EQ(cancel_call_count, 0);
 
     reported_events = {makeEvent(CUFILE_FAILED, 0, 0),
                        makeEvent(CUFILE_COMPLETE, 1024, 1)};
     ASSERT_TRUE(transport.getTransferStatus(&batch, 1, status).ok());
     EXPECT_EQ(status.s, COMPLETED);
-    EXPECT_TRUE(batch.reusable);
+    EXPECT_FALSE(GdsTransportTestPeer::canPool(batch));
 }
 
 TEST(GdsTransportStatusTest, AggregatesCompletedBytes) {
@@ -376,10 +440,16 @@ TEST(GdsTransportStatusTest, SubmittedBatchKeepsFileContextDuringUninstall) {
     context.reset();
 
     {
+        BufferDesc desc{};
+        desc.addr = 0x1000;
+        desc.length = 4096;
+        desc.location = kGdsDeviceLocation;
+        ASSERT_TRUE(transport.addMemoryBuffer(desc, MemoryOptions{}).ok());
         GdsSubBatch batch;
         BatchHandle batch_handle{};
         batch.batch_handle = &batch_handle;
         Request request{};
+        request.source = reinterpret_cast<void*>(0x1000);
         request.opcode = Request::WRITE;
         request.target_id = 103;
         request.length = 1;
@@ -407,16 +477,10 @@ TEST(GdsTransportStatusTest, FailurePrecedenceIsCompletionOrderIndependent) {
     EXPECT_TRUE(all_terminal);
 }
 
-#ifdef USE_XPU_GDS
-constexpr const char* kGdsDeviceLocation = "xpu:0";
-constexpr const char* kOtherDeviceLocation = "cuda:0";
-#else
-constexpr const char* kGdsDeviceLocation = "cuda:0";
-constexpr const char* kOtherDeviceLocation = "xpu:0";
-#endif
-
 TEST(GdsTransportStatusTest, RegistersOnlyGdsDeviceBuffers) {
     GdsTransport transport;
+    std::string segment = "gds-registration";
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
     buf_register_call_count = 0;
     buf_deregister_call_count = 0;
 
@@ -426,7 +490,7 @@ TEST(GdsTransportStatusTest, RegistersOnlyGdsDeviceBuffers) {
         desc.length = 4096;
         desc.location = location;
         MemoryOptions options;
-        options.location = location;
+        options.location = kGdsDeviceLocation;
         ASSERT_TRUE(transport.addMemoryBuffer(desc, options).ok()) << location;
         EXPECT_TRUE(desc.transports.empty()) << location;
         ASSERT_TRUE(transport.removeMemoryBuffer(desc).ok()) << location;
@@ -439,13 +503,190 @@ TEST(GdsTransportStatusTest, RegistersOnlyGdsDeviceBuffers) {
     desc.length = 4096;
     desc.location = kGdsDeviceLocation;
     MemoryOptions options;
-    options.location = kGdsDeviceLocation;
     ASSERT_TRUE(transport.addMemoryBuffer(desc, options).ok());
     EXPECT_EQ(buf_register_call_count, 1);
-    ASSERT_EQ(desc.transports.size(), 1u);
-    EXPECT_EQ(desc.transports.front(), GDS);
+    EXPECT_TRUE(desc.transports.empty());
+    EXPECT_TRUE(transport.tracksLocalBuffer(desc));
+    ASSERT_TRUE(transport.addMemoryBuffer(desc, options).ok());
+    EXPECT_EQ(buf_register_call_count, 1);
+    BufferDesc subrange = desc;
+    subrange.length /= 2;
+    EXPECT_FALSE(transport.tracksLocalBuffer(subrange));
+    EXPECT_FALSE(transport.addMemoryBuffer(subrange, options).ok());
+    EXPECT_TRUE(transport.removeMemoryBuffer(subrange).ok());
+    EXPECT_EQ(buf_deregister_call_count, 0);
     ASSERT_TRUE(transport.removeMemoryBuffer(desc).ok());
     EXPECT_EQ(buf_deregister_call_count, 1);
+    EXPECT_FALSE(transport.tracksLocalBuffer(desc));
+}
+
+TEST(GdsTransportStatusTest, UninstallRetriesOnlyFailedBufferDeregistrations) {
+    GdsTransport transport;
+    std::string segment = "gds-unregister-retry";
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
+    BufferDesc first{};
+    first.location = kGdsDeviceLocation;
+    first.addr = 0x10000;
+    first.length = 4096;
+    auto second = first;
+    second.addr += first.length;
+    MemoryOptions options;
+    ASSERT_TRUE(transport.addMemoryBuffer(first, options).ok());
+    ASSERT_TRUE(transport.addMemoryBuffer(second, options).ok());
+    const auto before = buf_deregister_call_count;
+    fail_next_buffer_deregister = true;
+    EXPECT_FALSE(transport.uninstall().ok());
+    EXPECT_TRUE(transport.tracksLocalBuffer(first));
+    EXPECT_FALSE(transport.tracksLocalBuffer(second));
+    EXPECT_EQ(buf_deregister_call_count, before + 2);
+    EXPECT_TRUE(transport.uninstall().ok());
+    EXPECT_EQ(buf_deregister_call_count, before + 3);
+}
+
+class GdsLifecycleTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        int fd = mkstemp(path);
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(close(fd), 0);
+        std::string segment = "gds-lifecycle";
+        ASSERT_TRUE(transport.install(segment, nullptr, nullptr).ok());
+        ASSERT_NE(GdsTransportTestPeer::getOrCreate(transport, 42, path),
+                  nullptr);
+        ASSERT_TRUE(transport.allocateSubBatch(batch, 32).ok());
+        desc.addr = 0x4000;
+        desc.length = 8192;
+        desc.location = kGdsDeviceLocation;
+        MemoryOptions options;
+        options.location = kGdsDeviceLocation;
+        ASSERT_TRUE(transport.addMemoryBuffer(desc, options).ok());
+        request.source = reinterpret_cast<void*>(desc.addr + 4096);
+        request.target_id = 42;
+        request.opcode = Request::READ;
+        request.length = 4096;
+        reported_events.clear();
+        suppress_events = false;
+        fail_next_submit = false;
+        fail_next_poll = false;
+    }
+    void TearDown() override {
+        // Make cleanup independent of whether a test assertion failed.
+        suppress_events = false;
+        reported_events.clear();
+        for (size_t i = 0; i < 32; ++i)
+            reported_events.push_back(makeEvent(CUFILE_COMPLETE, 4096, i));
+        if (batch) EXPECT_TRUE(transport.freeSubBatch(batch).ok());
+        EXPECT_TRUE(transport.uninstall().ok());
+        EXPECT_EQ(unlink(path), 0);
+    }
+
+    GdsTransport transport;
+    Transport::SubBatchRef batch = nullptr;
+    BufferDesc desc{};
+    Request request{};
+    char path[64] = "/tmp/tent-gds-lifecycle-XXXXXX";
+};
+
+TEST_F(GdsLifecycleTest, ValidationLeavesExistingSubmissionIntact) {
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
+    auto* gds = static_cast<GdsSubBatch*>(batch);
+    const auto submitted = batch_submit_call_count;
+    for (int invalid = 0; invalid < 3; ++invalid) {
+        auto bad = request;
+        if (invalid == 0) bad.target_id = 43;
+        if (invalid == 1) bad.source = reinterpret_cast<void*>(desc.addr - 1);
+        if (invalid == 2)
+            bad.source = reinterpret_cast<void*>(desc.addr + desc.length - 1);
+        EXPECT_FALSE(transport.submitTransferTasks(batch, {request, bad}).ok());
+        EXPECT_EQ(submitted, batch_submit_call_count);
+        EXPECT_EQ(gds->file_contexts.size(), 1u);
+        EXPECT_EQ(gds->io_params.size(), 1u);
+        EXPECT_EQ(gds->cached_events.size(), 1u);
+        EXPECT_EQ(gds->size(), 1u);
+    }
+    EXPECT_EQ(gds->io_params[0].u.batch.devPtr_base,
+              reinterpret_cast<void*>(desc.addr));
+    EXPECT_EQ(gds->io_params[0].u.batch.devPtr_offset, 4096);
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
+    EXPECT_EQ(gds->io_params[1].cookie, reinterpret_cast<void*>(2));
+}
+
+TEST_F(GdsLifecycleTest,
+       UncertainSubmissionWaitsForEveryCookieAndNeverReusesHandle) {
+    fail_next_submit = true;
+    const auto submits = batch_submit_call_count;
+    const auto cancels = cancel_call_count;
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request, request}).ok());
+    EXPECT_EQ(submits + 1, batch_submit_call_count);
+    EXPECT_EQ(cancels + 1, cancel_call_count);
+    reported_events = {makeEvent(CUFILE_COMPLETE, 4096, 0)};
+    TransferStatus status{};
+    ASSERT_TRUE(transport.getTransferStatus(batch, 0, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_FALSE(transport.submitTransferTasks(batch, {request}).ok());
+    reported_events = {makeEvent(CUFILE_CANCELED, 0, 1)};
+    ASSERT_TRUE(transport.getTransferStatus(batch, 0, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+    ASSERT_TRUE(transport.getTransferStatus(batch, 1, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(submits + 1, batch_submit_call_count);
+    const auto destroyed = batch_destroy_call_count;
+    EXPECT_TRUE(transport.freeSubBatch(batch).ok());
+    EXPECT_EQ(destroyed + 1, batch_destroy_call_count);
+}
+
+TEST_F(GdsLifecycleTest, PollErrorKeepsBuffersLiveAndShortCompletionFails) {
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
+    fail_next_poll = true;
+    TransferStatus status{};
+    ASSERT_TRUE(transport.getTransferStatus(batch, 0, status).ok());
+    EXPECT_EQ(status.s, PENDING);
+    reported_events = {makeEvent(CUFILE_COMPLETE, 2048, 0)};
+    ASSERT_TRUE(transport.getTransferStatus(batch, 0, status).ok());
+    EXPECT_EQ(status.s, FAILED);
+}
+
+TEST_F(GdsLifecycleTest, QuiescePollsToTerminalAndClosesAdmission) {
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
+    reported_events = {makeEvent(CUFILE_COMPLETE, 4096, 0)};
+    suppress_events = true;
+    auto polls = poll_calls.load();
+    auto quiesced =
+        std::async(std::launch::async, [&] { return transport.quiesce(); });
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (poll_calls.load() == polls &&
+           std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    EXPECT_GT(poll_calls.load(), polls);
+    EXPECT_EQ(quiesced.wait_for(std::chrono::milliseconds(10)),
+              std::future_status::timeout);
+    suppress_events = false;
+    EXPECT_TRUE(quiesced.get().ok());
+    EXPECT_FALSE(transport.submitTransferTasks(batch, {request}).ok());
+    Transport::SubBatchRef extra = nullptr;
+    EXPECT_FALSE(transport.allocateSubBatch(extra, 1).ok());
+    EXPECT_TRUE(transport.removeMemoryBuffer(desc).ok());
+}
+
+TEST_F(GdsLifecycleTest, DeregisterWaitsForAnInFlightInteriorPointer) {
+    ASSERT_TRUE(transport.submitTransferTasks(batch, {request}).ok());
+    reported_events = {makeEvent(CUFILE_COMPLETE, 4096, 0)};
+    suppress_events = true;
+    auto polls = poll_calls.load();
+    auto removed = std::async(
+        std::launch::async, [&] { return transport.removeMemoryBuffer(desc); });
+    const auto until =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (poll_calls.load() == polls &&
+           std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    EXPECT_GT(poll_calls.load(), polls);
+    EXPECT_EQ(removed.wait_for(std::chrono::milliseconds(10)),
+              std::future_status::timeout);
+    suppress_events = false;
+    EXPECT_TRUE(removed.get().ok());
+    EXPECT_FALSE(transport.tracksLocalBuffer(desc));
 }
 
 TEST(GdsTransportStatusTest, ConfiguredDepthLimitsEntriesAfterSplitting) {

@@ -160,6 +160,10 @@ size_t TransferEngine::getGdsBatchDepth() const {
     return impl_ ? impl_->getGdsBatchDepth() : 0;
 }
 
+Status TransferEngine::transferGdsBatch(const std::vector<Request>& requests) {
+    return impl_->transferGdsBatch(requests);
+}
+
 const std::string TransferEngine::getSegmentName() const {
     return impl_->getSegmentName();
 }

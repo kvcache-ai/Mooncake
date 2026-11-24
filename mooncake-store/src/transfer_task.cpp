@@ -1738,16 +1738,17 @@ void TransferSubmitter::appendMemcpyOperations(
     }
 }
 
-TransferSubmitter::FileSubmitResult TransferSubmitter::submitFile(
-    SegmentHandle segment, uint64_t target_offset,
-    const std::vector<Slice>& slices, TransferRequest::OpCode op_code) {
+ErrorCode TransferSubmitter::transferFile(SegmentHandle segment,
+                                          uint64_t target_offset,
+                                          const std::vector<Slice>& slices,
+                                          TransferRequest::OpCode op_code) {
 #ifndef USE_TENT
-    return {{}, ErrorCode::INVALID_PARAMS};
+    return ErrorCode::INVALID_PARAMS;
 #else
     constexpr size_t kGdsAlignment = 4096;
     if (!tent_engine_ || segment == static_cast<SegmentHandle>(-1) ||
         slices.empty() || target_offset % kGdsAlignment != 0) {
-        return {{}, ErrorCode::INVALID_PARAMS};
+        return ErrorCode::INVALID_PARAMS;
     }
 
     uint64_t end = target_offset;
@@ -1756,42 +1757,49 @@ TransferSubmitter::FileSubmitResult TransferSubmitter::submitFile(
         if (!slice.ptr || slice.size == 0 || address % kGdsAlignment != 0 ||
             slice.size % kGdsAlignment != 0 ||
             slice.size > std::numeric_limits<uint64_t>::max() - end) {
-            return {{}, ErrorCode::INVALID_PARAMS};
+            return ErrorCode::INVALID_PARAMS;
         }
         end += slice.size;
     }
 
-    std::vector<std::vector<TransferRequest>> batches;
+    const auto opcode = ToTentOpCode(op_code);
+    if (!opcode) return ErrorCode::INVALID_PARAMS;
+
+    const size_t depth = tent_engine_->getGdsBatchDepth();
+    std::vector<tent::Request> batch;
+    auto submit_batch = [&] {
+        auto status = tent_engine_->transferGdsBatch(batch);
+        if (!status.ok()) {
+            LOG(ERROR) << "GDS batch failed: " << status.ToString();
+        }
+        batch.clear();
+        return status.ok();
+    };
+
+    bool success = true;
     const bool planned = tent::forEachGdsBatchEntry(
-        slices, tent_engine_->getGdsBatchDepth(),
+        slices, depth,
         [&](const Slice& slice, size_t offset, size_t length, bool new_batch) {
-            if (new_batch) batches.emplace_back();
-            TransferRequest request{};
-            request.opcode = op_code;
+            if (!success) return;
+            if (new_batch && !batch.empty() && !submit_batch()) {
+                success = false;
+                return;
+            }
+            tent::Request request{};
+            request.opcode = *opcode;
             request.source = static_cast<char*>(slice.ptr) + offset;
             request.target_id = segment;
             request.target_offset = target_offset;
             request.length = length;
             request.transport_hint = tent::GDS;
-            batches.back().push_back(request);
+            batch.push_back(request);
             target_offset += length;
         });
-    if (!planned) return {{}, ErrorCode::INVALID_PARAMS};
+    if (!planned) return ErrorCode::INVALID_PARAMS;
+    if (!success || !submit_batch()) return ErrorCode::TRANSFER_FAIL;
 
-    FileSubmitResult result;
-    result.futures.reserve(batches.size());
-    for (auto& requests : batches) {
-        auto future = submitTransfer(requests);
-        if (!future.has_value()) {
-            // Already-submitted futures remain owned by the caller and must
-            // be driven to a terminal state before its buffers are reused.
-            result.error = ErrorCode::TRANSFER_FAIL;
-            return result;
-        }
-        result.futures.emplace_back(std::move(future.value()));
-    }
     updateTransferMetrics(slices, op_code);
-    return result;
+    return ErrorCode::OK;
 #endif
 }
 

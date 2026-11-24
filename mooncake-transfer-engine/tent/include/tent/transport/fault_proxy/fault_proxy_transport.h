@@ -73,6 +73,8 @@ class FaultProxyTransport : public Transport {
 
     Status uninstall() override { return real_->uninstall(); }
 
+    Status quiesce() override { return real_->quiesce(); }
+
     // -- Capabilities --------------------------------------------------------
 
     const Capabilities capabilities() const override {
@@ -142,6 +144,10 @@ class FaultProxyTransport : public Transport {
     Status addMemoryBuffer(std::vector<BufferDesc>& desc_list,
                            const MemoryOptions& options) override {
         return real_->addMemoryBuffer(desc_list, options);
+    }
+
+    bool tracksLocalBuffer(const BufferDesc& desc) const override {
+        return real_->tracksLocalBuffer(desc);
     }
 
     Status removeMemoryBuffer(BufferDesc& desc) override {

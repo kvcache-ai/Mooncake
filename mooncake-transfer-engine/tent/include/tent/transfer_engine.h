@@ -289,6 +289,10 @@ class TransferEngine {
     // Effective cuFile entry capacity of the installed GDS transport, or zero.
     size_t getGdsBatchDepth() const;
 
+    // Serialize Store file batches across callers of this engine. Returns only
+    // after every posted I/O is terminal and its GDS sub-batch is released.
+    Status transferGdsBatch(const std::vector<Request>& requests);
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;

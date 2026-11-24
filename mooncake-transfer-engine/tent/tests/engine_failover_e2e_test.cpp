@@ -32,12 +32,15 @@
 
 #include <gtest/gtest.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -140,6 +143,7 @@ class FakeTransport : public Transport {
           force_submit_fail_(force_submit_fail),
           cancellation_supported_(cancellation_supported) {
         caps.dram_to_dram = true;  // so checkAvailability returns true
+        caps.dram_to_file = self_type == GDS || self_type == IOURING;
     }
 
     std::atomic<int> install_calls{0};
@@ -1674,6 +1678,128 @@ TEST(EngineFailoverE2E, SubmitStageFailureFailsOverToSecondary) {
 
     EXPECT_TRUE(engine.freeBatch(batch_id).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+TEST(EngineFailoverE2E, GdsFileWriteOnlyFailsOverBeforeDispatch) {
+    auto config = makeMinimalP2PConfig();
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::tmpfile(), &std::fclose);
+    ASSERT_TRUE(file);
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_EQ(ftruncate(fileno(file.get()), buffer.size()), 0);
+    SegmentID segment;
+    ASSERT_TRUE(
+        engine
+            .openSegment(segment, "file:///proc/self/fd/" +
+                                      std::to_string(fileno(file.get())))
+            .ok());
+
+    for (bool reject_before_submit : {false, true}) {
+        auto gds = std::make_shared<FakeTransport>(
+            GDS, [](const Request&) { return TransferStatus{FAILED, 0}; },
+            FakeTransport::PollStatusFactory{}, reject_before_submit);
+        auto fallback = std::make_shared<FakeTransport>(IOURING);
+        engine.swapTransportForTest(GDS, gds);
+        engine.swapTransportForTest(IOURING, fallback);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        const auto batch = engine.allocateBatch(1);
+        ASSERT_NE(batch, (BatchID)0);
+        Request request{};
+        request.opcode = Request::WRITE;
+        request.source = buffer.data();
+        request.target_id = segment;
+        request.length = buffer.size();
+        ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+        EXPECT_EQ(pollUntilDone(engine, batch, 0).s,
+                  reject_before_submit ? COMPLETED : FAILED);
+        EXPECT_EQ(gds->submit_calls.load(), 1);
+        EXPECT_EQ(fallback->submit_calls.load(), reject_before_submit ? 1 : 0);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    }
+    EXPECT_TRUE(engine.closeSegment(segment).ok());
+}
+
+// Delay physical completion while a second Store caller requests a batch.
+class GdsWindowTransport : public FakeTransport {
+   public:
+    GdsWindowTransport()
+        : FakeTransport(GDS, {}, [this](const Request& req, int) {
+              return release.load() ? TransferStatus{COMPLETED, req.length}
+                                    : TransferStatus{PENDING, 0};
+          }) {
+        caps.max_batch_entries = 2;
+    }
+
+    Status allocateSubBatch(SubBatchRef& batch, size_t size) override {
+        EXPECT_EQ(live_batches.fetch_add(1), 0);
+        return FakeTransport::allocateSubBatch(batch, size);
+    }
+
+    Status freeSubBatch(SubBatchRef& batch) override {
+        EXPECT_EQ(live_batches.fetch_sub(1), 1);
+        return FakeTransport::freeSubBatch(batch);
+    }
+
+    std::atomic<int> live_batches{0};
+    std::atomic<bool> release{false};
+};
+
+TEST(EngineFailoverE2E, GdsReadsAndWritesShareOneBatchUntilReclaimed) {
+    for (bool queued : {false, true}) {
+        auto config = makeMinimalP2PConfig();
+        config->set("enable_runtime_queue", queued);
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        auto gds = std::make_shared<GdsWindowTransport>();
+        engine.swapTransportForTest(GDS, gds);
+
+        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+            std::tmpfile(), &std::fclose);
+        ASSERT_TRUE(file);
+        alignas(4096) char buffer[4096]{};
+        ASSERT_EQ(ftruncate(fileno(file.get()), sizeof(buffer)), 0);
+        SegmentID segment;
+        ASSERT_TRUE(
+            engine
+                .openSegment(segment, "file:///proc/self/fd/" +
+                                          std::to_string(fileno(file.get())))
+                .ok());
+        ASSERT_TRUE(engine.registerLocalMemory(buffer, sizeof(buffer)).ok());
+        Request request{};
+        request.source = buffer;
+        request.target_id = segment;
+        request.length = sizeof(buffer);
+        request.transport_hint = GDS;
+
+        std::promise<void> reader_entered;
+        auto writer = std::async(std::launch::async, [&] {
+            auto write = request;
+            write.opcode = Request::WRITE;
+            return engine.transferGdsBatch({write});
+        });
+        auto reader = std::async(std::launch::async, [&] {
+            auto read = request;
+            read.opcode = Request::READ;
+            reader_entered.set_value();
+            return engine.transferGdsBatch({read});
+        });
+        reader_entered.get_future().wait();
+        EXPECT_EQ(writer.wait_for(std::chrono::milliseconds(30)),
+                  std::future_status::timeout);
+        gds->release.store(true);
+        EXPECT_TRUE(writer.get().ok());
+        EXPECT_TRUE(reader.get().ok());
+        EXPECT_EQ(gds->submit_calls.load(), 2);
+        EXPECT_EQ(gds->live_batches.load(), 0);
+        EXPECT_TRUE(engine.unregisterLocalMemory(buffer, sizeof(buffer)).ok());
+        EXPECT_TRUE(engine.closeSegment(segment).ok());
+    }
 }
 
 TEST(EngineFailoverE2E, SubmitStageFailureExhaustsBudget) {

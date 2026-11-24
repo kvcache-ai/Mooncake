@@ -499,6 +499,8 @@ if(TARGET tent_xport_gds)
     PRIVATE
     "-Wl,--wrap=cuFileDriverOpen"
     "-Wl,--wrap=cuFileDriverGetProperties"
+    "-Wl,--wrap=cuFileBatchIOSetUp"
+    "-Wl,--wrap=cuFileBatchIODestroy"
     "-Wl,--wrap=cuFileBatchIOGetStatus"
     "-Wl,--wrap=cuFileBatchIOCancel"
     "-Wl,--wrap=cuFileBatchIOSubmit"

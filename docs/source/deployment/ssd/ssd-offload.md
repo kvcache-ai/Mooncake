@@ -53,6 +53,26 @@ export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=4294967296
   it re-registers the open file with the same generation. Restarting the
   client creates a new file generation.
 
+### Concurrent reads, writes and shutdown
+
+Store readers and writers sharing a TENT engine use one cuFile batch at a
+time. Each batch can still contain up to the effective `io_batch_depth` I/O
+entries. Store waits for completion and returns the batch handle before the
+next caller acquires the slot. This prevents concurrent KV requests from multiplying the
+number of live batch handles and the temporary GPU buffers required by one
+batch. Serializing batches may reduce peak throughput. Other engines and processes have their own slots and still share
+the GPU's cuFile resources.
+
+A GPU buffer registration belongs to the local GDS transport. File I/O using
+a slice inside the registration uses the registered base and a byte offset.
+Before unregistering a range or shutting down the transport, GDS drains
+the affected I/O. An error from `cuFileBatchIOSubmit` can leave individual
+entries in flight. In that case GDS requests cancellation, retains the
+buffers and file handle, and waits for terminal events. Replaying the write
+could overwrite data twice. If the driver never supplies the events, the
+Store call and shutdown can remain blocked. Check the drain warnings and
+cuFile log when investigating such a stall.
+
 ## Startup Steps
 
 ### Step 1: Create the SSD storage directory
