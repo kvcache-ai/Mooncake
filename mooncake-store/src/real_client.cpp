@@ -7394,7 +7394,7 @@ RealClient::batch_get_into_internal(
     std::vector<DiskKeyInfo> disk_operations;
     valid_operations.reserve(num_keys);
 
-    ExternalReadRequests external_requests;
+    ExternalTransferRequests external_requests;
 
     auto local_endpoints = client_->GetLocalEndpoints();
     for (size_t i = 0; i < num_keys; ++i) {
@@ -7405,7 +7405,7 @@ RealClient::batch_get_into_internal(
             const auto error = query_results[i].error();
             if (client_->ShouldGetFromExternalStore(error)) {
                 external_requests.keys.push_back(key);
-                external_requests.targets.push_back(
+                external_requests.slices.push_back(
                     {Slice{buffers[i], sizes[i]}});
                 external_requests.result_indices.push_back(i);
                 continue;
@@ -7523,7 +7523,7 @@ RealClient::batch_get_into_internal(
 
     // Submit external reads before running the existing load sequence.
     auto external_read = client_->BatchGetExternalAsync(
-        external_requests.keys, external_requests.targets);
+        external_requests.keys, external_requests.slices);
 
     // Prepare batch transfer data structures
     std::vector<std::string> batch_keys;
@@ -8038,7 +8038,7 @@ tl::expected<void, ErrorCode>
 RealClient::prepare_external_session_range_read_request(
     const ObjectKey &key, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const std::vector<size_t> &source_offsets,
-    size_t result_index, ExternalReadRequests &requests) {
+    size_t result_index, ExternalTransferRequests &requests) {
     size_t bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
         if ((!buffers[i] && sizes[i] != 0) ||
@@ -8051,8 +8051,8 @@ RealClient::prepare_external_session_range_read_request(
     if (bytes == 0) return {};
 
     requests.keys.push_back(key);
-    requests.targets.push_back(SlicesFromBuffers(buffers, sizes));
-    requests.source_offsets.push_back(source_offsets);
+    requests.slices.push_back(SlicesFromBuffers(buffers, sizes));
+    requests.offsets.push_back(source_offsets);
     requests.result_indices.push_back(result_index);
     return {};
 }
@@ -8063,7 +8063,7 @@ RealClient::prepare_session_range_read_requests(
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets,
-    std::vector<int> &results, ExternalReadRequests &external_requests) {
+    std::vector<int> &results, ExternalTransferRequests &external_requests) {
     std::vector<SessionRangeReadRequest> requests;
     requests.reserve(keys.size());
 
@@ -8741,15 +8741,15 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         return results;
     }
 
-    ExternalReadRequests external_requests;
+    ExternalTransferRequests external_requests;
     auto requests = prepare_session_range_read_requests(
         keys, all_buffers, all_sizes, all_src_offsets, results,
         external_requests);
     auto read_plan =
         classify_session_range_read_requests(std::move(requests), results);
     auto external_read = client_->BatchGetExternalRangesAsync(
-        external_requests.keys, external_requests.targets,
-        external_requests.source_offsets);
+        external_requests.keys, external_requests.slices,
+        external_requests.offsets);
 
     execute_session_memory_range_reads(read_plan.memory_requests, results);
     execute_session_dfs_range_reads(read_plan.dfs_requests, results);
@@ -8871,12 +8871,15 @@ std::vector<int> RealClient::batch_put_session_start(
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
+    std::vector<size_t> revoke_indices;
+    std::vector<size_t> fallback_indices;
     {
         for (size_t j = 0; j < start_keys.size(); ++j) {
             const size_t i = start_indices[j];
             if (!start_responses[j]) {
                 results[i] =
                     static_cast<int>(toInt(start_responses[j].error()));
+                fallback_indices.push_back(i);
                 continue;
             }
             auto replicas = std::move(start_responses[j].value());
@@ -8911,6 +8914,7 @@ std::vector<int> RealClient::batch_put_session_start(
                     if (!begin) {
                         results[i] = toInt(begin.error());
                         keys_to_revoke.push_back(keys[i]);
+                        revoke_indices.push_back(i);
                         std::lock_guard lock(session_mutex_);
                         put_sessions_[keys[i]] = PutSessionEntry{
                             .replicas = std::move(replicas),
@@ -8922,6 +8926,7 @@ std::vector<int> RealClient::batch_put_session_start(
                     }
                 } else {
                     keys_to_revoke.push_back(keys[i]);
+                    revoke_indices.push_back(i);
                     results[i] = toInt(ErrorCode::INVALID_REPLICA);
                     std::lock_guard lock(session_mutex_);
                     put_sessions_[keys[i]] = PutSessionEntry{
@@ -8952,8 +8957,29 @@ std::vector<int> RealClient::batch_put_session_start(
         std::lock_guard<std::mutex> lock(session_mutex_);
         // These keys never had a writable session. Leave any remaining
         // reservation to the Master and allow a fresh start after it is gone.
-        for (const auto &key : keys_to_revoke) {
-            put_sessions_.erase(key);
+        for (size_t j = 0; j < keys_to_revoke.size(); ++j) {
+            put_sessions_.erase(keys_to_revoke[j]);
+            if (cleanup[j]) {
+                fallback_indices.push_back(revoke_indices[j]);
+            }
+        }
+    }
+    if (!fallback_indices.empty() && client_->HasExternalStoreBackend()) {
+        // Start owns these keys until it returns. Fall back only when there
+        // is no outstanding native reservation to revoke.
+        std::lock_guard lock(session_mutex_);
+        for (const auto i : fallback_indices) {
+            if (keys[i].empty() || sizes[i] == 0) {
+                results[i] = toInt(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            put_sessions_[keys[i]] = PutSessionEntry{
+                .replicas = {},
+                .object_size = static_cast<uint64_t>(sizes[i]),
+                .write_mode = write_mode,
+                .external_only = true,
+            };
+            results[i] = 0;
         }
     }
     return results;
@@ -8979,6 +9005,9 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     std::vector<std::vector<uint64_t>> dst_offsets;
     std::vector<size_t> idx_map;
     std::vector<std::string> inflight_keys;
+    const bool external_enabled = client_->HasExternalStoreBackend();
+    std::vector<size_t> active_indices;
+    ExternalTransferRequests external_requests;
 
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
@@ -9014,6 +9043,18 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             }
             ++it->second.inflight_transfers;
             inflight_keys.push_back(keys[i]);
+            if (external_enabled) {
+                active_indices.push_back(i);
+                if (!it->second.external_error) {
+                    external_requests.keys.push_back(keys[i]);
+                    external_requests.slices.push_back(entry_slices);
+                    external_requests.offsets.push_back(offsets);
+                    external_requests.result_indices.push_back(i);
+                }
+            }
+            if (it->second.external_only || it->second.native_error) {
+                continue;
+            }
             replicas_per_entry.push_back(it->second.replicas);
             cold_requests.push_back(it->second.cold_request);
             slices.push_back(std::move(entry_slices));
@@ -9022,7 +9063,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
         }
     }
 
-    if (replicas_per_entry.empty()) {
+    if (inflight_keys.empty()) {
         return ToPyResults(results);
     }
 
@@ -9046,6 +9087,10 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             self->session_cv_.notify_all();
         }
     } inflight_guard{this, std::move(inflight_keys)};
+
+    auto external = client_->BatchPutExternalRangesAsync(
+        external_requests.keys, external_requests.slices,
+        external_requests.offsets);
 
     std::vector<std::vector<Replica::Descriptor>> hot_replicas;
     std::vector<std::vector<Slice>> hot_slices;
@@ -9092,7 +9137,60 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             results[hot_indices[i]] = std::move(transfer[i]);
     }
     if (cold_transfer.valid()) cold_transfer.get();
+    if (external_enabled) {
+        complete_session_range_put(keys, idx_map, active_indices,
+                                   external_requests, external, results);
+    }
     return ToPyResults(results);
+}
+
+void RealClient::complete_session_range_put(
+    const std::vector<std::string> &keys, const std::vector<size_t> &idx_map,
+    const std::vector<size_t> &active_indices,
+    const ExternalTransferRequests &external_requests,
+    tl::expected<ExternalStoreTaskGuard, ErrorCode> &external,
+    std::vector<tl::expected<int64_t, ErrorCode>> &results) {
+    std::vector<tl::expected<void, ErrorCode>> external_results;
+    if (!external) {
+        external_results.assign(external_requests.result_indices.size(),
+                                tl::unexpected(external.error()));
+    } else {
+        ExternalStoreBackend::TaskOutput output;
+        external_results = external->Wait(output);
+    }
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    for (size_t i : idx_map) {
+        auto &session = put_sessions_.at(keys[i]);
+        if (!results[i] && !session.native_error) {
+            session.native_error = results[i].error();
+        }
+    }
+    for (size_t k = 0; k < external_results.size(); ++k) {
+        const size_t i = external_requests.result_indices[k];
+        auto &session = put_sessions_.at(keys[i]);
+        if (!external_results[k]) {
+            if (!session.external_error) {
+                session.external_error = external_results[k].error();
+                LOG(WARNING) << "External range write failed, key=" << keys[i]
+                             << ", error=" << *session.external_error;
+            }
+        } else if (!results[i]) {
+            int64_t bytes = 0;
+            for (const auto &slice : external_requests.slices[k]) {
+                bytes += static_cast<int64_t>(slice.size);
+            }
+            results[i] = bytes;
+        }
+    }
+    // A destination must have accepted every range to remain viable.
+    for (size_t i : active_indices) {
+        const auto &session = put_sessions_.at(keys[i]);
+        if ((session.external_only || session.native_error) &&
+            session.external_error) {
+            results[i] = tl::unexpected(
+                session.native_error.value_or(*session.external_error));
+        }
+    }
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -9194,6 +9292,8 @@ std::vector<int> RealClient::batch_put_session_end(
         size_t index;
     };
     std::vector<ColdEnd> cold_ends;
+    std::vector<std::string> failed_keys;
+    std::vector<size_t> failed_indices;
     {
         std::unique_lock<std::mutex> lock(session_mutex_);
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -9201,6 +9301,23 @@ std::vector<int> RealClient::batch_put_session_end(
                 continue;
             }
             const auto &session = put_sessions_.at(keys[i]);
+            if (session.external_only) {
+                if (session.external_error) {
+                    results[i] = tl::unexpected(*session.external_error);
+                }
+                put_sessions_.erase(keys[i]);
+                continue;
+            }
+            if (session.native_error) {
+                // A failed range makes the entire native copy incomplete.
+                // Do not publish it even if a later range succeeded.
+                failed_keys.push_back(keys[i]);
+                failed_indices.push_back(i);
+                if (session.external_error) {
+                    results[i] = tl::unexpected(*session.native_error);
+                }
+                continue;
+            }
             if (session.cold_request) {
                 cold_ends.push_back({keys[i],
                                      session.replicas.front()
@@ -9228,6 +9345,15 @@ std::vector<int> RealClient::batch_put_session_end(
             end_keys.push_back(keys[i]);
             end_indices.push_back(i);
             has_nof.push_back(static_cast<char>(nof));
+        }
+    }
+    if (!failed_keys.empty()) {
+        std::vector<tl::expected<void, ErrorCode>> cleanup(failed_keys.size());
+        revoke_put_sessions(failed_keys, cleanup);
+        for (size_t j = 0; j < cleanup.size(); ++j) {
+            if (!cleanup[j]) {
+                results[failed_indices[j]] = tl::unexpected(cleanup[j].error());
+            }
         }
     }
     for (const auto &cold : cold_ends) {
@@ -9354,6 +9480,11 @@ void RealClient::revoke_put_sessions(
         {
             std::lock_guard lock(session_mutex_);
             auto found = put_sessions_.find(revoke_keys[j]);
+            if (found != put_sessions_.end() && found->second.external_only) {
+                // There is no native reservation to revoke.
+                put_sessions_.erase(found);
+                continue;
+            }
             if (found != put_sessions_.end() && found->second.cold_request) {
                 request = found->second.cold_request;
                 endpoint = found->second.replicas.front()
@@ -9594,7 +9725,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     std::unordered_map<std::string, DiskKeyInfo> valid_local_disk_ops;
     std::vector<DuplicateDiskOp> duplicate_disk_ops;
     valid_operations.reserve(num_keys);
-    ExternalReadRequests external_requests;
+    ExternalTransferRequests external_requests;
     auto local_endpoints = client_->GetLocalEndpoints();
     KickPrefetchForDiskHeadedKeys(keys, query_results, local_endpoints);
     for (size_t i = 0; i < num_keys; ++i) {
@@ -9609,7 +9740,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                     continue;
                 }
                 external_requests.keys.push_back(key);
-                external_requests.targets.push_back(
+                external_requests.slices.push_back(
                     SlicesFromBuffers(all_buffers[i], all_sizes[i]));
                 external_requests.result_indices.push_back(i);
                 results.emplace_back(int64_t{0});
@@ -9718,7 +9849,7 @@ RealClient::batch_get_into_multi_buffers_internal(
 
     // Submit external reads before running the existing load sequence.
     auto external_read = client_->BatchGetExternalAsync(
-        external_requests.keys, external_requests.targets);
+        external_requests.keys, external_requests.slices);
 
     // ---- Memory/NOF replica: existing BatchGet path ----
     if (!valid_operations.empty()) {

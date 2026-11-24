@@ -1408,6 +1408,9 @@ class RealClient : public PyClient {
         uint64_t object_size{0};
         ReplicaWriteMode write_mode{ReplicaWriteMode::SINGLE_REPLICA};
         bool writable{true};
+        bool external_only{false};
+        std::optional<ErrorCode> native_error{};
+        std::optional<ErrorCode> external_error{};
         size_t inflight_transfers{0};
         std::optional<ColdWriteRequest> cold_request;
     };
@@ -1587,13 +1590,22 @@ class RealClient : public PyClient {
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
 
     // Per-call external sub-batch, retaining the caller's result indices.
-    struct ExternalReadRequests {
+    struct ExternalTransferRequests {
         std::vector<ObjectKey> keys;
-        std::vector<std::vector<Slice>> targets;
-        // Populated only for range reads; offsets are relative to each object.
-        std::vector<std::vector<size_t>> source_offsets;
+        std::vector<std::vector<Slice>> slices;
+        // Populated only for ranged transfers; offsets are relative to each
+        // object.
+        std::vector<std::vector<size_t>> offsets;
         std::vector<size_t> result_indices;
     };
+
+    void complete_session_range_put(
+        const std::vector<std::string> &keys,
+        const std::vector<size_t> &idx_map,
+        const std::vector<size_t> &active_indices,
+        const ExternalTransferRequests &external_requests,
+        tl::expected<ExternalStoreTaskGuard, ErrorCode> &external,
+        std::vector<tl::expected<int64_t, ErrorCode>> &results);
 
     std::vector<std::pair<size_t, tl::expected<bool, ErrorCode>>>
     check_external_get_candidates(
@@ -1605,7 +1617,7 @@ class RealClient : public PyClient {
         const ObjectKey &key, const std::vector<void *> &buffers,
         const std::vector<size_t> &sizes,
         const std::vector<size_t> &source_offsets, size_t result_index,
-        ExternalReadRequests &requests);
+        ExternalTransferRequests &requests);
 
     struct SessionRangeReadRequest {
         std::string object_key;
@@ -1647,7 +1659,7 @@ class RealClient : public PyClient {
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
         const std::vector<std::vector<size_t>> &all_src_offsets,
-        std::vector<int> &results, ExternalReadRequests &external_requests);
+        std::vector<int> &results, ExternalTransferRequests &external_requests);
 
     SessionRangeReadPlan classify_session_range_read_requests(
         std::vector<SessionRangeReadRequest> requests,
