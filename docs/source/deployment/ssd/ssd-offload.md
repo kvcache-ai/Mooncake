@@ -41,7 +41,13 @@ export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=4294967296
   On NVIDIA systems the effective depth is the smaller of this value and the
   maximum reported by cuFile. To use a custom cuFile configuration, point
   `CUFILE_ENV_PATH_JSON` at it. For direct-I/O validation, set
-  `properties.allow_compat_mode` to `false` in that file.
+  `properties.allow_compat_mode` to `false` in that file. Check the worker's
+  cuFile counters after each phase. Some cuFile versions can process aligned
+  I/O through POSIX when the GPU offset inside a registered range plus the
+  request length exceeds an internal buffer limit. Inspect `PosixBatchProcessed`
+  and the NVFS/P2P entry counts when verifying a direct data path.
+  `properties.per_buffer_cache_size_kb` controls the size of one GPU scratch
+  buffer. `properties.max_device_cache_size_kb` controls their total budget.
 - Store reads the effective depth from the active transport. An I/O entry
   carries at most 16 MiB. A 32 MiB slice therefore consumes two entries.
   GPU addresses, slice lengths and file offsets must be 4 KiB aligned.
