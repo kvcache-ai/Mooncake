@@ -16,6 +16,7 @@
 #include <unordered_set>
 
 #include "client_metric.h"
+#include "gds_storage.h"
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
@@ -115,6 +116,10 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+
+    tl::expected<void, ErrorCode> ConfigureGdsOffload(
+        const std::string& file_path, uint64_t capacity);
+    bool IsGdsOffloadEnabled() const { return gds_storage_ != nullptr; }
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -905,6 +910,12 @@ class Client {
      */
     bool CanReadDfsReplicaIntoHostMemory(
         const Replica::Descriptor& replica) const;
+    const Replica::Descriptor* SelectBatchReadReplica(
+        const std::vector<Replica::Descriptor>& replicas,
+        const std::unordered_set<std::string>& local_endpoints,
+        const std::vector<std::string>& preferred_hcas = {}) const;
+    [[nodiscard]] bool IsLocalGdsDescriptor(
+        const GdsDescriptor& descriptor) const;
 
     /**
      * @brief Check if local hot cache is enabled
@@ -1103,6 +1114,14 @@ class Client {
         const std::string& object_key, const std::vector<Slice>& slices,
         size_t object_size);
 
+    // Caller holds mounted_segments_mutex_. Reuses the open file and
+    // generation.
+    void RepublishGdsRegistration();
+
+    tl::expected<void, ErrorCode> ConfigureFileOffload(
+        const std::string& file_path, uint64_t capacity,
+        const std::string& transport);
+
     void PutToLocalFile(const std::string& object_key,
                         const std::vector<Slice>& slices,
                         const DiskDescriptor& disk_descriptor);
@@ -1209,6 +1228,7 @@ class Client {
     std::unique_ptr<TransferSubmitter> transfer_submitter_;
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
+    std::unique_ptr<GdsStorageManager> gds_storage_;
 
     // Mutex to protect mounted_segments_
     mutable std::mutex mounted_segments_mutex_;
@@ -1273,6 +1293,7 @@ class Client {
     std::thread task_poll_thread_;
     std::atomic<bool> task_poll_running_{false};
     std::atomic<bool> last_ping_success_{false};
+    std::atomic<bool> gds_registration_pending_{false};
     std::atomic<bool> segment_desc_publish_pending_{false};
     std::atomic<bool> rpc_meta_publish_pending_{false};
     ErrorCode ConnectMasterEndpoint(const std::string& address);

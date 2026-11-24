@@ -138,7 +138,7 @@ Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
             // depend on this.
             ControlClient::subscribeSegmentUpdateAsync(peer_rpc_addr,
                                                        local_rpc_addr);
-        } else {
+        } else if (desc_ref->type != SegmentType::File) {
             LOG(ERROR) << "Unexpected empty RPC address, peer: '"
                        << peer_rpc_addr << "', local: '" << local_rpc_addr
                        << "'.";

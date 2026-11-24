@@ -1038,6 +1038,16 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
     return result;
 }
 
+size_t TransferEngineImpl::getGdsBatchDepth() const {
+    const auto& gds = transport_list_[GDS];
+    return gds ? gds->capabilities().max_batch_entries : 0;
+}
+
+bool TransferEngineImpl::hasTransport(TransportType type) const {
+    return type >= 0 && type < kSupportedTransportTypes &&
+           transport_list_[type] != nullptr;
+}
+
 Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                                                std::vector<size_t> size_list,
                                                MemoryOptions& options) {

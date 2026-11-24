@@ -127,6 +127,119 @@ class KvcsWatermarkDriver final : public KvcsDriver {
 };
 
 TEST_F(MasterServiceTest,
+       GdsOnlyMembersShareTheGroupLeaseAndMixedReplicaSurvivesUnregister) {
+    MasterServiceConfig service_config;
+    service_config.default_kv_lease_ttl = 60000;
+    MasterService service(service_config);
+    const auto client = PrepareSimpleSegment(service).client_id;
+    const auto& tenant = TenantId::Default();
+    const std::string storage = "local-nvme";
+    GdsDescriptor gds{client, storage, 17, 0, 4096, 4096};
+    ASSERT_FALSE(service.RegisterGdsStorage(client, storage, 0));
+    ASSERT_TRUE(service.RegisterGdsStorage(client, storage, 17));
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.group_ids = std::vector<std::string>{"group"};
+    ASSERT_TRUE(service.PutStart(client, "mixed", tenant, 4096, config));
+    auto add =
+        service.BatchAddGdsReplicaStart(client, {"mixed"}, {gds}, tenant);
+    ASSERT_TRUE(add.at(0));
+    ASSERT_TRUE(service.PutEnd(client, "mixed", tenant, ReplicaType::ALL));
+    auto lease = GetGroupLeaseForTest(service, "group");
+    ASSERT_NE(nullptr, lease);
+
+    config.group_ids = std::vector<std::string>{"group", ""};
+    auto standalone = gds;
+    gds.value_offset = 4096;
+    standalone.value_offset = 8192;
+    auto created =
+        service.BatchCreateGdsOnlyObjects(client, {"gds-member", "standalone"},
+                                          {gds, standalone}, config, tenant);
+    ASSERT_TRUE(created.at(0));
+    ASSERT_TRUE(created.at(1));
+    ASSERT_FALSE(service.GetReplicaList("gds-member", tenant));
+    ASSERT_TRUE(service.PutEnd(client, "gds-member", tenant, ReplicaType::GDS));
+    ASSERT_TRUE(service.PutEnd(client, "standalone", tenant, ReplicaType::GDS));
+    ASSERT_TRUE(service.GetReplicaList("standalone", tenant));
+    EXPECT_TRUE(lease->IsExpired(std::chrono::system_clock::now()));
+    auto result = service.GetReplicaList("gds-member", tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 1u);
+    EXPECT_EQ(result->replicas[0].get_gds_descriptor(), gds);
+    EXPECT_FALSE(lease->IsExpired(std::chrono::system_clock::now()));
+
+    ASSERT_FALSE(service.UnregisterGdsStorage(client, storage, 16));
+    ASSERT_TRUE(service.UnregisterGdsStorage(client, storage, 17));
+    ASSERT_TRUE(service.UnregisterGdsStorage(client, storage, 17));
+    EXPECT_FALSE(service.GetReplicaList("gds-member", tenant));
+    EXPECT_FALSE(service.GetReplicaList("standalone", tenant));
+    EXPECT_EQ(GetGroupMemberKeysForTest(service, "group"),
+              std::vector<std::string>{"mixed"});
+    EXPECT_EQ(lease, GetGroupLeaseForTest(service, "group"));
+    auto remaining = service.GetReplicaList("mixed", tenant);
+    ASSERT_TRUE(remaining);
+    ASSERT_EQ(remaining->replicas.size(), 1u);
+    EXPECT_TRUE(remaining->replicas[0].is_memory_replica());
+}
+
+TEST_F(MasterServiceTest, GdsOnlyObjectWithoutMemoryIsPreservedOnFailedUpsert) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    GdsDescriptor gds{owner, "gds-only", 15, 0, 4096, 4096};
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, gds.storage_id, 15));
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto created = service.BatchCreateGdsOnlyObjects(owner, {"key"}, {gds},
+                                                     config, tenant);
+    ASSERT_TRUE(created.at(0));
+    ASSERT_TRUE(service.PutEnd(owner, "key", tenant, ReplicaType::GDS));
+    const auto writer = generate_uuid();
+    auto upsert = service.UpsertStart(writer, "key", tenant, 4096, config);
+    EXPECT_FALSE(upsert);
+    auto result = service.GetReplicaList("key", tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 1u);
+    EXPECT_EQ(result->replicas[0].get_gds_descriptor(), gds);
+}
+
+TEST_F(MasterServiceTest,
+       RestoredGdsRequiresRegistrationOfTheSameFileGeneration) {
+    MasterServiceConfig config;
+    config.enable_ha = true;
+    config.enable_oplog = true;
+    config.ha_backend_type = "etcd";
+    MasterService service(config);
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    GdsDescriptor gds{owner, "local-nvme", 11, 4096, 4096, 4096};
+    Replica::Descriptor descriptor;
+    descriptor.id = 1;
+    descriptor.status = ReplicaStatus::COMPLETE;
+    descriptor.set_gds_descriptor(gds);
+    auto decoded = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(descriptor));
+    ASSERT_TRUE(decoded);
+    ASSERT_TRUE(decoded->is_gds_replica());
+    EXPECT_FALSE(decoded->is_disk_replica());
+    EXPECT_EQ(decoded->get_gds_descriptor(), gds);
+    StandbyObjectMetadata metadata;
+    metadata.client_id = owner;
+    metadata.size = gds.value_size;
+    metadata.replicas.push_back(*decoded);
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {{tenant.value(), "key", metadata}}, 0, {}));
+    EXPECT_FALSE(service.GetReplicaList("key", tenant));
+    EXPECT_FALSE(service.RegisterGdsStorage(owner, gds.storage_id, 10));
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, gds.storage_id, 11));
+    auto result = service.GetReplicaList("key", tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 1u);
+    EXPECT_EQ(result->replicas[0].get_gds_descriptor(), gds);
+}
+
+TEST_F(MasterServiceTest,
        KvcsStorageModeSkipsFilesystemAllocatorRecoveryRestriction) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");

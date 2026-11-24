@@ -27,6 +27,7 @@
 #include <mutex>
 #include <unistd.h>
 
+#include "tent/common/gds_batch.h"
 #include "tent/runtime/slab.h"
 
 namespace mooncake {
@@ -264,8 +265,24 @@ Status GdsTransport::install(std::string& local_segment_name,
     local_segment_name_ = local_segment_name;
     local_topology_ = local_topology;
     conf_ = conf;
+    const int depth =
+        conf ? conf->get("transports/gds/io_batch_depth", 32) : 32;
+    if (depth <= 0) {
+        return Status::InvalidArgument(
+            "GDS io_batch_depth must be positive" LOC_MARK);
+    }
+    caps.max_batch_entries = static_cast<size_t>(depth);
+#ifndef USE_XPU_GDS
+    CUfileDrvProps_t properties{};
+    const auto result = cuFileDriverGetProperties(&properties);
+    if (result.err != CU_FILE_SUCCESS || properties.max_batch_io_size == 0) {
+        return Status::InternalError(
+            "Unable to determine cuFile maximum batch size" LOC_MARK);
+    }
+    caps.max_batch_entries =
+        std::min<size_t>(caps.max_batch_entries, properties.max_batch_io_size);
+#endif
     installed_ = true;
-    io_batch_depth_ = conf_->get("transports/gds/io_batch_depth", 32);
 #ifdef USE_XPU_GDS
     // The cuFile-compatible library used on XPU accepts only registered
     // device buffers, and host memory cannot be registered with it, so
@@ -314,6 +331,11 @@ Status GdsTransport::uninstall() {
         }
         file_contexts.clear();
 
+        {
+            RWSpinlock::WriteGuard guard(registered_buffer_lock_);
+            registered_buffers_.clear();
+        }
+
         metadata_.reset();
         installed_ = false;
     }
@@ -339,7 +361,7 @@ Status GdsTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
 
     // If pool is empty or handle size mismatch, create new handle (expensive
     // operation)
-    if (!batch_handle || batch_handle->max_nr != io_batch_depth_) {
+    if (!batch_handle || batch_handle->max_nr != caps.max_batch_entries) {
         // Destroy mismatched handle if exists
         if (batch_handle) {
             cuFileBatchIODestroy(batch_handle->handle);
@@ -347,10 +369,10 @@ Status GdsTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
         }
 
         batch_handle = new BatchHandle();
-        batch_handle->max_nr = io_batch_depth_;
+        batch_handle->max_nr = caps.max_batch_entries;
         // cuFileBatchIOSetUp is time-costly, so we reuse handles
         auto result =
-            cuFileBatchIOSetUp(&batch_handle->handle, io_batch_depth_);
+            cuFileBatchIOSetUp(&batch_handle->handle, caps.max_batch_entries);
         if (result.err != CU_FILE_SUCCESS) {
             delete batch_handle;
             Slab<GdsSubBatch>::Get().deallocate(gds_batch);
@@ -362,12 +384,12 @@ Status GdsTransport::allocateSubBatch(SubBatchRef& batch, size_t max_size) {
 
     gds_batch->batch_handle = batch_handle;
     gds_batch->max_size = max_size;
-    gds_batch->io_events.resize(io_batch_depth_);
+    gds_batch->io_events.resize(caps.max_batch_entries);
     gds_batch->io_params.clear();
-    gds_batch->io_params.reserve(io_batch_depth_);
+    gds_batch->io_params.reserve(caps.max_batch_entries);
     gds_batch->io_param_ranges.clear();
     gds_batch->cached_events.clear();
-    gds_batch->cached_events.reserve(io_batch_depth_);
+    gds_batch->cached_events.reserve(caps.max_batch_entries);
     gds_batch->reusable = true;
     gds_batch->cancel_requested = false;
 
@@ -471,19 +493,58 @@ std::shared_ptr<GdsFileContext> GdsTransport::findFileContext(
     return getOrCreateFileContext(target_id, path);
 }
 
+Status GdsTransport::findRegisteredBuffer(void* source, size_t length,
+                                          void*& registered_base,
+                                          size_t& registered_offset) {
+    const uint64_t source_addr =
+        static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(source));
+
+    // cuFile also accepts host or otherwise unregistered memory on backends
+    // that support it. Preserve the original address for that path.
+    registered_base = source;
+    registered_offset = 0;
+    RWSpinlock::ReadGuard guard(registered_buffer_lock_);
+    auto it = registered_buffers_.upper_bound(source_addr);
+    if (it == registered_buffers_.begin()) return Status::OK();
+    --it;
+    const uint64_t offset = source_addr - it->first;
+    if (offset >= it->second) return Status::OK();
+    if (length > it->second - offset) {
+        return Status::AddressNotRegistered(
+            "GDS source range crosses a registered buffer boundary" LOC_MARK);
+    }
+    registered_base =
+        reinterpret_cast<void*>(static_cast<uintptr_t>(it->first));
+    registered_offset = static_cast<size_t>(offset);
+    return Status::OK();
+}
+
 Status GdsTransport::submitTransferTasks(
     SubBatchRef batch, const std::vector<Request>& request_list) {
-    const static size_t kMaxSliceSize = 16ull << 20;
     auto gds_batch = dynamic_cast<GdsSubBatch*>(batch);
     if (!gds_batch)
         return Status::InvalidArgument("Invalid GDS sub-batch" LOC_MARK);
     size_t num_params = 0;
-    size_t first_param_index = gds_batch->io_params.size();
-    for (auto& request : request_list)
-        num_params += (request.length + kMaxSliceSize - 1) / kMaxSliceSize;
-    if (first_param_index + num_params > io_batch_depth_)
+    const size_t first_param_index = gds_batch->io_params.size();
+    if (first_param_index > caps.max_batch_entries)
         return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
+    size_t remaining = caps.max_batch_entries - first_param_index;
+    for (const auto& request : request_list) {
+        if (request.length == 0)
+            return Status::InvalidArgument("Empty GDS request" LOC_MARK);
+        const size_t count = 1 + (request.length - 1) / kGdsMaxEntryBytes;
+        if (count > remaining)
+            return Status::TooManyRequests("Exceed batch capacity" LOC_MARK);
+        remaining -= count;
+        num_params += count;
+    }
+    if (num_params == 0) return Status::OK();
     for (auto& request : request_list) {
+        void* registered_base = nullptr;
+        size_t registered_offset = 0;
+        CHECK_STATUS(findRegisteredBuffer(request.source, request.length,
+                                          registered_base, registered_offset));
+
         auto context = findFileContext(request.target_id);
         if (!context || !context->ready())
             return Status::InvalidArgument("Invalid remote segment" LOC_MARK);
@@ -491,8 +552,9 @@ Status GdsTransport::submitTransferTasks(
         IOParamRange range;
         range.base = gds_batch->io_params.size();
         for (size_t offset = 0; offset < request.length;
-             offset += kMaxSliceSize) {
-            size_t length = std::min(kMaxSliceSize, request.length - offset);
+             offset += kGdsMaxEntryBytes) {
+            size_t length =
+                std::min(kGdsMaxEntryBytes, request.length - offset);
             const size_t slice_id = gds_batch->io_params.size();
             CUfileIOParams_t params;
             params.mode = CUFILE_BATCH;
@@ -502,8 +564,8 @@ Status GdsTransport::submitTransferTasks(
             // independently, including the first slice (cookie 0 is avoided).
             params.cookie = reinterpret_cast<void*>(
                 static_cast<std::uintptr_t>(slice_id + 1));
-            params.u.batch.devPtr_base = request.source;
-            params.u.batch.devPtr_offset = offset;
+            params.u.batch.devPtr_base = registered_base;
+            params.u.batch.devPtr_offset = registered_offset + offset;
             params.u.batch.file_offset = request.target_offset + offset;
             params.u.batch.size = length;
             params.fh = context->getHandle();
@@ -617,6 +679,10 @@ Status GdsTransport::addMemoryBuffer(BufferDesc& desc,
         return Status::InternalError(
             std::string("Failed to register GDS buffer: Code ") +
             std::to_string(result.err) + LOC_MARK);
+    {
+        RWSpinlock::WriteGuard guard(registered_buffer_lock_);
+        registered_buffers_[desc.addr] = desc.length;
+    }
     desc.transports.push_back(GDS);
     return Status::OK();
 }
@@ -629,6 +695,10 @@ Status GdsTransport::removeMemoryBuffer(BufferDesc& desc) {
         return Status::InternalError(
             std::string("Failed to deregister GDS buffer: Code ") +
             std::to_string(result.err) + LOC_MARK);
+    {
+        RWSpinlock::WriteGuard guard(registered_buffer_lock_);
+        registered_buffers_.erase(desc.addr);
+    }
     return Status::OK();
 }
 

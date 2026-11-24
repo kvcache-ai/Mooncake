@@ -152,6 +152,14 @@ std::optional<Status> TransferEngine::tryParallelBatchTransfer(
 
 bool TransferEngine::available() const { return impl_->available(); }
 
+bool TransferEngine::hasTransport(TransportType type) const {
+    return impl_ && impl_->hasTransport(type);
+}
+
+size_t TransferEngine::getGdsBatchDepth() const {
+    return impl_ ? impl_->getGdsBatchDepth() : 0;
+}
+
 const std::string TransferEngine::getSegmentName() const {
     return impl_->getSegmentName();
 }

@@ -23,6 +23,46 @@
 
 namespace mooncake {
 
+namespace {
+struct DiskDescriptorBeforeGds {
+    std::string file_path;
+    uint64_t object_size;
+};
+YLT_REFL(DiskDescriptorBeforeGds, file_path, object_size);
+
+struct ReplicaDescriptorBeforeGds {
+    ReplicaID id;
+    std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptorBeforeGds,
+                 LocalDiskDescriptor, DistributedFSDescriptor>
+        descriptor;
+    ReplicaStatus status;
+};
+YLT_REFL(ReplicaDescriptorBeforeGds, id, descriptor, status);
+}  // namespace
+
+TEST(GdsDescriptorWireTest, LegacyReadersNeverReceiveTheBackingFile) {
+    GdsDescriptor gds{generate_uuid(), "local-storage", 7, 4096, 4096, 4096};
+    Replica::Descriptor replica;
+    replica.status = ReplicaStatus::COMPLETE;
+    replica.set_gds_descriptor(gds);
+    auto legacy = struct_pack::deserialize<ReplicaDescriptorBeforeGds>(
+        struct_pack::serialize(replica));
+    ASSERT_TRUE(legacy);
+    const auto* disk =
+        std::get_if<DiskDescriptorBeforeGds>(&legacy->descriptor);
+    ASSERT_NE(nullptr, disk);
+    EXPECT_TRUE(disk->file_path.empty());
+    EXPECT_EQ(0u, disk->object_size);
+
+    legacy->descriptor = DiskDescriptorBeforeGds{"/disk/key", 42};
+    auto current = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*legacy));
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->is_disk_replica());
+    EXPECT_FALSE(current->is_gds_replica());
+    EXPECT_EQ(current->get_disk_descriptor().file_path, "/disk/key");
+}
+
 // Test fixture for ClientBufferAllocator tests
 class ClientBufferTest : public ::testing::Test {
    protected:
@@ -498,6 +538,17 @@ TEST_F(ClientBufferTest, CalculateTotalSizeDiskReplica) {
     EXPECT_EQ(total_size, 4096);
 }
 
+TEST_F(ClientBufferTest, CalculateTotalSizeGdsReplica) {
+    Replica::Descriptor replica;
+    GdsDescriptor gds_desc;
+    gds_desc.value_size = 8192;
+
+    replica.set_gds_descriptor(gds_desc);
+    replica.status = ReplicaStatus::COMPLETE;
+
+    EXPECT_EQ(calculate_total_size(replica), 8192);
+}
+
 // Test calculate_total_size function with zero-size memory replica
 TEST_F(ClientBufferTest, CalculateTotalSizeZeroSizeMemoryReplica) {
     // Create a memory replica descriptor with zero size
@@ -585,6 +636,27 @@ TEST_F(ClientBufferTest, AllocateSlicesDiskReplica) {
     }
 
     EXPECT_EQ(total_slice_size, 8192);
+}
+
+TEST_F(ClientBufferTest, AllocateSlicesGdsReplica) {
+    constexpr size_t kValueSize = 8192;
+    auto allocator = ClientBufferAllocator::create(1024 * 1024);
+    ASSERT_NE(allocator, nullptr);
+    auto handle_opt = allocator->allocate(kValueSize);
+    ASSERT_TRUE(handle_opt.has_value());
+    BufferHandle handle = std::move(handle_opt.value());
+
+    Replica::Descriptor replica;
+    GdsDescriptor gds_desc;
+    gds_desc.value_size = kValueSize;
+    replica.set_gds_descriptor(gds_desc);
+    replica.status = ReplicaStatus::COMPLETE;
+
+    std::vector<Slice> slices;
+    EXPECT_EQ(allocateSlices(slices, replica, handle.ptr()), 0);
+    ASSERT_EQ(slices.size(), 1);
+    EXPECT_EQ(slices[0].ptr, handle.ptr());
+    EXPECT_EQ(slices[0].size, kValueSize);
 }
 
 // Test allocateSlices function with zero-size memory replica

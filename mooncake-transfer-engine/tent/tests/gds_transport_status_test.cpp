@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "tent/common/config.h"
+#include "tent/common/gds_batch.h"
 #include "tent/transport/gds/gds_transport.h"
 
 namespace {
@@ -43,6 +44,14 @@ extern "C" CUfileError_t __wrap_cuFileDriverOpen() {
     result.err = CU_FILE_SUCCESS;
     return result;
 }
+
+#ifndef USE_XPU_GDS
+extern "C" CUfileError_t __wrap_cuFileDriverGetProperties(
+    CUfileDrvProps_t* properties) {
+    properties->max_batch_io_size = 32;
+    return {};
+}
+#endif
 
 extern "C" CUfileError_t __wrap_cuFileBatchIOGetStatus(CUfileBatchHandle_t,
                                                        unsigned,
@@ -437,6 +446,34 @@ TEST(GdsTransportStatusTest, RegistersOnlyGdsDeviceBuffers) {
     EXPECT_EQ(desc.transports.front(), GDS);
     ASSERT_TRUE(transport.removeMemoryBuffer(desc).ok());
     EXPECT_EQ(buf_deregister_call_count, 1);
+}
+
+TEST(GdsTransportStatusTest, ConfiguredDepthLimitsEntriesAfterSplitting) {
+    auto config = std::make_shared<Config>();
+    std::string segment = "gds-depth";
+    for (int depth : {1, 2, 32}) {
+        GdsTransport transport;
+        config->set("transports/gds/io_batch_depth", depth);
+        ASSERT_TRUE(transport.install(segment, nullptr, nullptr, config).ok());
+        EXPECT_EQ(transport.capabilities().max_batch_entries,
+                  static_cast<size_t>(depth));
+        GdsSubBatch batch;
+        Request request{};
+        request.length = depth * kGdsMaxEntryBytes + 1;
+        EXPECT_TRUE(transport.submitTransferTasks(&batch, {request})
+                        .IsTooManyRequests());
+        EXPECT_TRUE(batch.io_params.empty());
+        EXPECT_TRUE(batch.io_param_ranges.empty());
+    }
+    GdsTransport transport;
+#ifndef USE_XPU_GDS
+    config->set("transports/gds/io_batch_depth", 128);
+    ASSERT_TRUE(transport.install(segment, nullptr, nullptr, config).ok());
+    EXPECT_EQ(transport.capabilities().max_batch_entries, 32u);
+    ASSERT_TRUE(transport.uninstall().ok());
+#endif
+    config->set("transports/gds/io_batch_depth", 0);
+    EXPECT_FALSE(transport.install(segment, nullptr, nullptr, config).ok());
 }
 
 TEST(GdsTransportStatusTest, FileCapabilitiesMatchCuFileLibrary) {

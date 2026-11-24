@@ -21,6 +21,7 @@
 #include "transfer_engine.h"
 #include "transport/transport.h"
 #ifdef USE_TENT
+#include "tent/common/gds_batch.h"
 #include "tent/transfer_engine.h"
 #endif
 #include "nof/nvmeof_initiator.h"
@@ -1158,8 +1159,11 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         }
 
         future = submitNofOperation(handle, ptr, size, op_code);
-    } else {
+    } else if (replica.is_disk_replica() || replica.is_local_disk_replica()) {
         future = submitFileReadOperation(replica, slices, op_code);
+    } else {
+        LOG(ERROR) << "Unsupported replica type for generic transfer submit";
+        return std::nullopt;
     }
 
     // Update metrics on successful submission
@@ -1732,6 +1736,63 @@ void TransferSubmitter::appendMemcpyOperations(
         offset += slice.size;
         operations.emplace_back(dest, src, slice.size);
     }
+}
+
+TransferSubmitter::FileSubmitResult TransferSubmitter::submitFile(
+    SegmentHandle segment, uint64_t target_offset,
+    const std::vector<Slice>& slices, TransferRequest::OpCode op_code) {
+#ifndef USE_TENT
+    return {{}, ErrorCode::INVALID_PARAMS};
+#else
+    constexpr size_t kGdsAlignment = 4096;
+    if (!tent_engine_ || segment == static_cast<SegmentHandle>(-1) ||
+        slices.empty() || target_offset % kGdsAlignment != 0) {
+        return {{}, ErrorCode::INVALID_PARAMS};
+    }
+
+    uint64_t end = target_offset;
+    for (const auto& slice : slices) {
+        const auto address = reinterpret_cast<uintptr_t>(slice.ptr);
+        if (!slice.ptr || slice.size == 0 || address % kGdsAlignment != 0 ||
+            slice.size % kGdsAlignment != 0 ||
+            slice.size > std::numeric_limits<uint64_t>::max() - end) {
+            return {{}, ErrorCode::INVALID_PARAMS};
+        }
+        end += slice.size;
+    }
+
+    std::vector<std::vector<TransferRequest>> batches;
+    const bool planned = tent::forEachGdsBatchEntry(
+        slices, tent_engine_->getGdsBatchDepth(),
+        [&](const Slice& slice, size_t offset, size_t length, bool new_batch) {
+            if (new_batch) batches.emplace_back();
+            TransferRequest request{};
+            request.opcode = op_code;
+            request.source = static_cast<char*>(slice.ptr) + offset;
+            request.target_id = segment;
+            request.target_offset = target_offset;
+            request.length = length;
+            request.transport_hint = tent::GDS;
+            batches.back().push_back(request);
+            target_offset += length;
+        });
+    if (!planned) return {{}, ErrorCode::INVALID_PARAMS};
+
+    FileSubmitResult result;
+    result.futures.reserve(batches.size());
+    for (auto& requests : batches) {
+        auto future = submitTransfer(requests);
+        if (!future.has_value()) {
+            // Already-submitted futures remain owned by the caller and must
+            // be driven to a terminal state before its buffers are reused.
+            result.error = ErrorCode::TRANSFER_FAIL;
+            return result;
+        }
+        result.futures.emplace_back(std::move(future.value()));
+    }
+    updateTransferMetrics(slices, op_code);
+    return result;
+#endif
 }
 
 std::optional<TransferFuture> TransferSubmitter::submitMemcpyOperation(

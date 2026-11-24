@@ -484,6 +484,12 @@ if(USE_HIP)
   add_test(NAME tent_rocm_platform_test COMMAND tent_rocm_platform_test)
 endif()
 
+add_executable(tent_gds_batch_test gds_batch_test.cpp)
+target_link_libraries(tent_gds_batch_test PRIVATE gtest gtest_main)
+target_include_directories(tent_gds_batch_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_gds_batch_test COMMAND tent_gds_batch_test)
+
 if(TARGET tent_xport_gds)
   add_executable(tent_gds_transport_status_test gds_transport_status_test.cpp)
   target_link_libraries(tent_gds_transport_status_test PRIVATE gtest gtest_main
@@ -492,6 +498,7 @@ if(TARGET tent_xport_gds)
     tent_gds_transport_status_test
     PRIVATE
     "-Wl,--wrap=cuFileDriverOpen"
+    "-Wl,--wrap=cuFileDriverGetProperties"
     "-Wl,--wrap=cuFileBatchIOGetStatus"
     "-Wl,--wrap=cuFileBatchIOCancel"
     "-Wl,--wrap=cuFileBatchIOSubmit"

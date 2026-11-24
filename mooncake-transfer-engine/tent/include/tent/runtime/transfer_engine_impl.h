@@ -374,6 +374,10 @@ class TransferEngineImpl {
 
     Status submitAndWaitTransfer(const std::vector<Request>& request_list);
 
+    bool hasTransport(TransportType type) const;
+
+    size_t getGdsBatchDepth() const;
+
     uint64_t lockStageBuffer(const std::string& location);
 
     Status unlockStageBuffer(uint64_t addr);

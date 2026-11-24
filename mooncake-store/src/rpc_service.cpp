@@ -745,6 +745,48 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     return results;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::RegisterGdsStorage(
+    const UUID& client_id, const std::string& storage_id,
+    uint64_t storage_generation) {
+    return master_service_.RegisterGdsStorage(client_id, storage_id,
+                                              storage_generation);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::UnregisterGdsStorage(
+    const UUID& client_id, const std::string& storage_id,
+    uint64_t storage_generation) {
+    return master_service_.UnregisterGdsStorage(client_id, storage_id,
+                                                storage_generation);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchAddGdsReplicaStart(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const std::string& tenant_id) {
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchAddGdsReplicaStart(
+                client_id, keys, descriptors, resolved_tenant_id);
+        });
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchCreateGdsOnlyObjects(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const ReplicateConfig& config, const std::string& tenant_id) {
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchCreateGdsOnlyObjects(
+                client_id, keys, descriptors, config, resolved_tenant_id);
+        });
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                   const uint64_t slice_length,
@@ -2135,6 +2177,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
         &WrappedMasterService::BatchPutRevoke,
+        &WrappedMasterService::RegisterGdsStorage,
+        &WrappedMasterService::UnregisterGdsStorage,
+        &WrappedMasterService::BatchAddGdsReplicaStart,
+        &WrappedMasterService::BatchCreateGdsOnlyObjects,
         &WrappedMasterService::UpsertStart, &WrappedMasterService::UpsertEnd,
         &WrappedMasterService::UpsertRevoke,
         &WrappedMasterService::BatchUpsertStart,

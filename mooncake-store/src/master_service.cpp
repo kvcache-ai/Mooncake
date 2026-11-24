@@ -2024,7 +2024,8 @@ MasterService::BuildStaleHandleCleanupPlan(
     return BuildStaleHandleCleanupPlan(metadata, [](const Replica& replica) {
         return (replica.has_invalid_mem_handle() ||
                 replica.has_invalid_nof_handle() ||
-                replica.has_stale_local_disk_client()) &&
+                replica.has_stale_local_disk_client() ||
+                replica.has_stale_gds_client()) &&
                replica.is_completed();
     });
 }
@@ -2468,7 +2469,8 @@ void MasterService::ClearInvalidHandlesLocked() {
     (void)ClearStaleHandles([](const Replica& replica) {
         return (replica.has_invalid_mem_handle() ||
                 replica.has_invalid_nof_handle() ||
-                replica.has_stale_local_disk_client()) &&
+                replica.has_stale_local_disk_client() ||
+                replica.has_stale_gds_client()) &&
                replica.is_completed();
     });
 }
@@ -2613,6 +2615,9 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         if (!job.metadata_cleanup_accepted) {
             const auto cleanup_result =
                 ClearStaleHandles([&job](const Replica& replica) {
+                    if (replica.is_gds_replica()) {
+                        return replica.isAffiliatedWith(job.retired_session);
+                    }
                     if (!replica.is_completed()) {
                         return false;
                     }
@@ -2652,6 +2657,14 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                     << "client_id=" << job.client_id
                     << ", action=wait_client_offboarding_processing_replica";
                 return false;
+            }
+            {
+                std::unique_lock storage_lock(gds_storage_mutex_);
+                const auto it = gds_storages_.find(job.client_id);
+                if (it != gds_storages_.end() &&
+                    it->second.owner_session == job.retired_session) {
+                    gds_storages_.erase(it);
+                }
             }
             job.metadata_cleanup_accepted = true;
         }
@@ -3231,6 +3244,7 @@ struct MasterService::LegacyRestoreContext {
     // Owners of restored local-disk replicas; staged until the restore
     // commits.
     ClientSessionRegistry::RestoreBatch& owners;
+    GdsStorageRegistry& gds_registrations;
 
     struct AcceptedEntry {
         const StandbyObjectEntry* entry;
@@ -3247,6 +3261,37 @@ struct MasterService::LegacyRestoreContext {
     std::unordered_map<size_t, std::unordered_set<size_t>> discarded_replicas;
     std::vector<PreparedObject> prepared;
 };
+
+tl::expected<Replica, ErrorCode> MasterService::RestoreGdsReplica(
+    const Replica::Descriptor& desc, uint64_t object_size,
+    ClientSessionRegistry::RestoreBatch& owners,
+    GdsStorageRegistry& registrations) {
+    const auto& d = desc.get_gds_descriptor();
+    if (d.storage_id.empty() || d.storage_generation == 0 ||
+        d.value_size == 0 || d.value_size != object_size ||
+        d.allocated_size < d.value_size ||
+        d.value_offset > UINT64_MAX - d.allocated_size) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto it = registrations.find(d.owner_client_id);
+    if (it == registrations.end()) {
+        // A recovered session alone cannot certify the same backing file.
+        // Explicit registration of this exact generation makes it readable.
+        it = registrations
+                 .emplace(d.owner_client_id,
+                          GdsStorageIdentity{
+                              d.storage_id, d.storage_generation,
+                              owners.FindOrCreate(d.owner_client_id),
+                              std::make_shared<std::atomic<bool>>(false)})
+                 .first;
+    }
+    if (it->second.storage_id != d.storage_id ||
+        it->second.generation != d.storage_generation) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return Replica(desc.id, d, desc.status, it->second.owner_session,
+                   it->second.registered);
+}
 
 void MasterService::NoteLegacyStandbyRejection(LegacyRestoreContext& ctx,
                                                const StandbyObjectEntry& entry,
@@ -3492,6 +3537,16 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     local_disk_desc.object_size,
                     local_disk_desc.transport_endpoint, desc.status,
                     ctx.owners.FindOrCreate(local_disk_desc.client_id)));
+            } else if (desc.is_gds_replica()) {
+                auto gds = RestoreGdsReplica(desc, standby_meta.size,
+                                             ctx.owners, ctx.gds_registrations);
+                if (!gds) {
+                    NoteLegacyStandbyRejection(ctx, entry,
+                                               "invalid_gds_descriptor");
+                    construction_ok = false;
+                    break;
+                }
+                replicas.push_back(std::move(*gds));
             } else if (desc.is_dfs_replica()) {
                 const auto& dfs_desc = desc.get_dfs_descriptor();
                 if (!use_kvcs_ || dfs_desc.object_size != standby_meta.size) {
@@ -3920,6 +3975,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // own state back before reporting the error.
     std::vector<std::pair<TenantId, route::ObjectRef>> installed;
 
+    auto restored_gds_storages = gds_storages_;
     const auto restore_chunk =
         [&](const std::vector<StandbyObjectEntry>& objects)
         -> tl::expected<void, ErrorCode> {
@@ -4073,6 +4129,12 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         local_disk_desc.object_size,
                         local_disk_desc.transport_endpoint, desc.status,
                         restore.FindOrCreate(local_disk_desc.client_id)));
+                } else if (desc.is_gds_replica()) {
+                    auto gds =
+                        RestoreGdsReplica(desc, standby_meta.size, restore,
+                                          restored_gds_storages);
+                    if (!gds) return tl::unexpected(gds.error());
+                    replicas.push_back(std::move(*gds));
                 } else if (desc.is_dfs_replica()) {
                     const auto& dfs_desc = desc.get_dfs_descriptor();
                     if (!use_kvcs_ ||
@@ -4116,12 +4178,17 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     };
 
     if (legacy_objects) {
-        LegacyRestoreContext legacy_ctx{
-            *legacy_objects,     memory_segments_by_alias,
-            restored_allocators, restored_accounted_memory_bytes,
-            rejected_count,      already_existing_count,
-            repair_remove_keys,  repair_canonical_keys,
-            installed,           restore};
+        LegacyRestoreContext legacy_ctx{*legacy_objects,
+                                        memory_segments_by_alias,
+                                        restored_allocators,
+                                        restored_accounted_memory_bytes,
+                                        rejected_count,
+                                        already_existing_count,
+                                        repair_remove_keys,
+                                        repair_canonical_keys,
+                                        installed,
+                                        restore,
+                                        restored_gds_storages};
         if (auto r = ValidateLegacyStandbyEntries(legacy_ctx); !r) {
             return tl::make_unexpected(r.error());
         }
@@ -4330,6 +4397,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                      << " stale replicas on unloaded segments, skipped "
                      << skipped_stale_object_count << " objects";
     }
+    gds_storages_ = std::move(restored_gds_storages);
     restore.Commit();
     return {};
 }
@@ -5458,7 +5526,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                     !replica.has_invalid_mem_handle()) ||
                    (replica.is_nof_replica() &&
                     !replica.has_invalid_nof_handle()) ||
-                   replica.is_dfs_replica();
+                   replica.is_dfs_replica() || replica.is_gds_replica();
         }
         if (replica_type == ReplicaType::MEMORY) {
             return replica.is_memory_replica() &&
@@ -5770,7 +5838,8 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         metadata.GetFirstReplica([replica_type](const Replica& replica) {
             if (replica_type == ReplicaType::ALL) {
                 return (replica.is_memory_replica() ||
-                        replica.is_nof_replica() || replica.is_dfs_replica()) &&
+                        replica.is_nof_replica() || replica.is_dfs_replica() ||
+                        replica.is_gds_replica()) &&
                        !replica.is_processing();
             }
             return replica.type() == replica_type && !replica.is_processing();
@@ -5787,7 +5856,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         }
         if (replica_type == ReplicaType::ALL) {
             return r.is_memory_replica() || r.is_nof_replica() ||
-                   r.is_dfs_replica();
+                   r.is_dfs_replica() || r.is_gds_replica();
         }
         return r.type() == replica_type;
     };
@@ -5881,6 +5950,187 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
     for (const auto& key : keys) {
         results.emplace_back(
             PutRevoke(client_id, key, tenant_id, replica_type));
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> MasterService::RegisterGdsStorage(
+    const UUID& client_id, const std::string& storage_id,
+    uint64_t storage_generation) {
+    if (storage_id.empty() || storage_generation == 0) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto registration = client_sessions_.BeginRegistration(client_id);
+    if (!registration) {
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    std::shared_lock state_lock(master_state_mutex_);
+    std::unique_lock storage_lock(gds_storage_mutex_);
+    auto [it, inserted] = gds_storages_.try_emplace(
+        client_id, GdsStorageIdentity{
+                       storage_id, storage_generation, registration->Session(),
+                       std::make_shared<std::atomic<bool>>(true)});
+    if (!inserted && (it->second.retiring ||
+                      it->second.owner_session != registration->Session() ||
+                      it->second.storage_id != storage_id ||
+                      it->second.generation != storage_generation)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    it->second.registered->store(true);
+    storage_lock.unlock();
+    state_lock.unlock();
+    registration->Commit();
+    return {};
+}
+
+tl::expected<void, ErrorCode> MasterService::UnregisterGdsStorage(
+    const UUID& client_id, const std::string& storage_id,
+    uint64_t storage_generation) {
+    std::shared_lock state_lock(master_state_mutex_);
+    std::unique_lock storage_lock(gds_storage_mutex_);
+    auto it = gds_storages_.find(client_id);
+    if (it == gds_storages_.end()) return {};
+    if (it->second.storage_id != storage_id ||
+        it->second.generation != storage_generation) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    // Fence new attachments before sweeping. On a persistence failure the
+    // same unregister may retry, while writers still cannot add descriptors.
+    it->second.retiring = true;
+    it->second.registered->store(false);
+    auto result = ClearStaleHandles([&](const Replica& replica) {
+        if (!replica.is_gds_replica()) return false;
+        const auto& d = replica.get_gds_descriptor();
+        return d.owner_client_id == client_id && d.storage_id == storage_id &&
+               d.storage_generation == storage_generation;
+    });
+    if (result) gds_storages_.erase(it);
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchAddGdsReplicaStart(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors, const TenantId& tenant_id) {
+    if (keys.size() != descriptors.size()) {
+        return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    std::shared_lock state_lock(master_state_mutex_);
+    std::shared_lock storage_lock(gds_storage_mutex_);
+    const auto it = gds_storages_.find(client_id);
+    if (it == gds_storages_.end()) {
+        return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& d = descriptors[i];
+        if (!it->second.Matches(d, client_id)) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
+        MetadataAccessorRW accessor(
+            this, MakeObjectIdentityForRequest(keys[i], tenant_id));
+        if (!accessor.Exists()) {
+            results.emplace_back(tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            continue;
+        }
+        auto& metadata = accessor.Get();
+        if (metadata.client_id != client_id) {
+            results.emplace_back(tl::unexpected(ErrorCode::ILLEGAL_CLIENT));
+            continue;
+        }
+        if (metadata.TotalLength() != d.value_size) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
+        if (auto* existing = metadata.GetFirstReplica(
+                [](const Replica& r) { return r.is_gds_replica(); })) {
+            if (existing->get_gds_descriptor() == d &&
+                (existing->is_processing() || existing->is_completed())) {
+                results.emplace_back();
+            } else {
+                results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            }
+            continue;
+        }
+        if (!accessor.InProcessing()) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_WRITE));
+            continue;
+        }
+        std::vector<Replica> replicas;
+        replicas.emplace_back(d, ReplicaStatus::PROCESSING,
+                              it->second.owner_session, it->second.registered);
+        metadata.AddReplicas(std::move(replicas));
+        results.emplace_back();
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> MasterService::CreateGdsOnlyObject(
+    const UUID& client_id, const std::string& key,
+    const GdsDescriptor& descriptor, const ReplicateConfig& config,
+    const TenantId& tenant_id) {
+    const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
+                                  descriptor.value_size, config, "gds_only");
+    if (!plan) return tl::unexpected(plan.error());
+
+    std::optional<std::unique_lock<std::mutex>> group_lock;
+    if (!plan->group_id.empty() &&
+        weight_manager_.IsManagedGroup(plan->group_id)) {
+        group_lock.emplace(
+            weight_manager_.LockGroup(object_id.tenant_id, plan->group_id));
+        if (!weight_manager_.AllowsGroupMemberMutation(plan->group_id)) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+    }
+    {
+        std::shared_lock state_lock(master_state_mutex_);
+        std::shared_lock storage_lock(gds_storage_mutex_);
+        const auto it = gds_storages_.find(client_id);
+        if (it == gds_storages_.end() ||
+            !it->second.Matches(descriptor, client_id)) {
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        MetadataAccessorRW accessor(this, object_id,
+                                    MetadataAccessorRW::CreateKey{});
+        if (auto admitted = accessor.Grow(0); !admitted)
+            return tl::unexpected(admitted.error());
+        if (accessor.IsPublished()) {
+            return tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        std::vector<Replica> replicas;
+        replicas.emplace_back(descriptor, ReplicaStatus::PROCESSING,
+                              it->second.owner_session, it->second.registered);
+        auto inserted = InsertMetadata(
+            accessor, client_id, descriptor.value_size, config, plan->group_id,
+            plan->residency_affinity_id, std::chrono::system_clock::now(),
+            plan->soft_pin_request, std::move(replicas));
+        if (!inserted) return tl::unexpected(inserted.error());
+    }
+    if (group_lock)
+        weight_manager_.RecordImportWrite(object_id.tenant_id, plan->group_id);
+    return {};
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchCreateGdsOnlyObjects(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const ReplicateConfig& config, const TenantId& tenant_id) {
+    if (keys.size() != descriptors.size() ||
+        !config.HasValidKeyHints(keys.size()) ||
+        !config.ValidSessionIds(keys.size())) {
+        return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        results.emplace_back(
+            CreateGdsOnlyObject(client_id, keys[i], descriptors[i],
+                                config.ForSingleKey(i), tenant_id));
     }
     return results;
 }
@@ -6178,8 +6428,13 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 const bool has_bucket_dfs_replica =
                     bucket_allocator_ != nullptr &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
+                // A writer may be a different client than the one owning a
+                // GDS extent. It cannot overwrite that file in place.
+                const bool has_gds_replica = metadata.HasReplica(
+                    [](const Replica& r) { return r.is_gds_replica(); });
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
-                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
+                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs &&
+                    !has_gds_replica) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
 
@@ -6248,7 +6503,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // old metadata so an allocation failure leaves the old object
                 // readable instead of turning it into OBJECT_NOT_FOUND.
                 std::optional<std::vector<Replica>> replacement_replicas;
-                if (has_read_lease) {
+                if (has_read_lease || has_gds_replica) {
                     auto grown = accessor.Grow(SaturatingMultiply(
                         slice_length, allocation_config.replica_num));
                     if (!grown) {
@@ -7747,7 +8002,8 @@ bool MasterService::CleanupStaleHandles(const std::string& key,
         key, tenant_id, metadata, state, [](const Replica& replica) {
             return (replica.has_invalid_mem_handle() ||
                     replica.has_invalid_nof_handle() ||
-                    replica.has_stale_local_disk_client()) &&
+                    replica.has_stale_local_disk_client() ||
+                    replica.has_stale_gds_client()) &&
                    replica.is_completed();
         });
 }
@@ -7756,10 +8012,21 @@ bool MasterService::CleanupStaleHandles(
     const std::string& /*key*/, const TenantId& /*tenant_id*/,
     ObjectMetadata& metadata, route::ObjectState& state,
     const std::function<bool(const Replica&)>& is_stale) {
+    const bool detached_pending_gds =
+        state.is_processing && metadata.HasReplica([&](const Replica& r) {
+            return r.is_gds_replica() && r.is_processing() && is_stale(r);
+        });
     std::vector<ReplicaID> removed_replica_ids;
     EraseReplicasWithCacheTotalAccounting(metadata, is_stale,
                                           &removed_replica_ids);
     CancelPromotionTaskForRemovedReplicas(metadata, state, removed_replica_ids);
+
+    // A detached PROCESSING GDS replica may have been the last pending
+    // part of a mixed write. Keep the surviving key's write state consistent.
+    if (detached_pending_gds &&
+        metadata.AllReplicas(&Replica::fn_is_completed)) {
+        state.is_processing = false;
+    }
 
     // Return true if no valid replicas remain after cleanup
     return !metadata.IsValid();
@@ -11566,6 +11833,11 @@ MasterService::KvMediaMasks MasterService::KvMediaMasksForMetadata(
         } else if (replica.is_local_disk_replica()) {
             masks.retained |= KvEventPublisher::kMediumDisk;
             if (complete && !replica.has_stale_local_disk_client()) {
+                masks.live |= KvEventPublisher::kMediumDisk;
+            }
+        } else if (replica.is_gds_replica()) {
+            masks.retained |= KvEventPublisher::kMediumDisk;
+            if (complete && replica.is_available()) {
                 masks.live |= KvEventPublisher::kMediumDisk;
             }
         } else if (replica.is_disk_replica() || replica.is_dfs_replica()) {

@@ -284,6 +284,11 @@ class TransferEngine {
    public:
     bool available() const;
 
+    bool hasTransport(TransportType type) const;
+
+    // Effective cuFile entry capacity of the installed GDS transport, or zero.
+    size_t getGdsBatchDepth() const;
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;

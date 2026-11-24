@@ -486,6 +486,21 @@ class MasterService {
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
 
+    tl::expected<void, ErrorCode> RegisterGdsStorage(
+        const UUID& client_id, const std::string& storage_id,
+        uint64_t storage_generation);
+    tl::expected<void, ErrorCode> UnregisterGdsStorage(
+        const UUID& client_id, const std::string& storage_id,
+        uint64_t storage_generation);
+    std::vector<tl::expected<void, ErrorCode>> BatchAddGdsReplicaStart(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<GdsDescriptor>& descriptors,
+        const TenantId& tenant_id);
+    std::vector<tl::expected<void, ErrorCode>> BatchCreateGdsOnlyObjects(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<GdsDescriptor>& descriptors,
+        const ReplicateConfig& config, const TenantId& tenant_id);
+
     /**
      * @brief Start an upsert operation. If the key does not exist, behaves
      * like PutStart. If the key exists with the same size, performs in-place
@@ -1487,6 +1502,10 @@ class MasterService {
                         std::optional<std::chrono::system_clock::time_point>
                             committed_soft_pin_timeout = std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+    tl::expected<void, ErrorCode> CreateGdsOnlyObject(
+        const UUID& client_id, const std::string& key,
+        const GdsDescriptor& descriptor, const ReplicateConfig& config,
+        const TenantId& tenant_id);
 
     // Helper: allocate replicas, publish the object under the key `accessor`
     // holds, which must hold none, and return descriptor list.  Shared by
@@ -2089,6 +2108,30 @@ class MasterService {
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
+
+    struct GdsStorageIdentity {
+        std::string storage_id;
+        uint64_t generation;
+        ClientSessionSharedPtr owner_session;
+        std::shared_ptr<std::atomic<bool>> registered;
+        bool retiring = false;
+
+        bool Matches(const GdsDescriptor& d, const UUID& client) const {
+            return registered->load() && owner_session->IsServing() &&
+                   d.owner_client_id == client && d.storage_id == storage_id &&
+                   d.storage_generation == generation && d.value_size != 0 &&
+                   d.allocated_size >= d.value_size &&
+                   d.value_offset <= UINT64_MAX - d.allocated_size;
+        }
+    };
+    mutable std::shared_mutex gds_storage_mutex_;
+    using GdsStorageRegistry =
+        std::unordered_map<UUID, GdsStorageIdentity, boost::hash<UUID>>;
+    GdsStorageRegistry gds_storages_;
+    static tl::expected<Replica, ErrorCode> RestoreGdsReplica(
+        const Replica::Descriptor& desc, uint64_t object_size,
+        ClientSessionRegistry::RestoreBatch& owners,
+        GdsStorageRegistry& registrations);
 
     mutable std::shared_mutex master_state_mutex_;
 

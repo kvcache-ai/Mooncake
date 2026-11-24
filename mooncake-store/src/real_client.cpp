@@ -1102,6 +1102,25 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                      "MOONCAKE_ENABLE_EMBEDDED_MASTER";
         enable_embedded_master = true;
     }
+
+    bool enable_gds_offload = false;
+    if (const char *value = std::getenv("MOONCAKE_GDS_OFFLOAD_ENABLED")) {
+        const std::string enabled(value);
+        if (enabled != "0" && enabled != "1") {
+            LOG(ERROR) << "MOONCAKE_GDS_OFFLOAD_ENABLED must be 0 or 1";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        enable_gds_offload = enabled == "1";
+    }
+    const char *gds_path_env = std::getenv("MOONCAKE_GDS_OFFLOAD_PATH");
+    const std::string gds_offload_path =
+        gds_path_env == nullptr ? "" : gds_path_env;
+
+    if (enable_gds_offload && gds_offload_path.empty()) {
+        LOG(ERROR) << "MOONCAKE_GDS_OFFLOAD_PATH must be set when GDS "
+                      "offload is enabled";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
 #ifdef USE_ASCEND_DIRECT
     if (protocol == "ascend" && globalConfig().ascend_agent_mode) {
         auto ascend_setup = setup_ascend_internal(local_buffer_size);
@@ -1219,6 +1238,23 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         LOG(ERROR) << "EGM Store requires the classic NVLink transport; "
                       "check MC_MS_AUTO_DISC and MC_FORCE_MNNVL";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    if (enable_gds_offload) {
+        const auto file_storage_config = FileStorageConfig::FromEnvironment();
+        if (file_storage_config.total_size_limit <= 0) {
+            LOG(ERROR) << "GDS offload requires a positive SSD capacity";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        const auto capacity =
+            static_cast<uint64_t>(file_storage_config.total_size_limit);
+        auto offload_result =
+            client_->ConfigureGdsOffload(gds_offload_path, capacity);
+        if (!offload_result) {
+            LOG(ERROR) << "Failed to initialize file offload: "
+                       << toString(offload_result.error());
+            return tl::unexpected(offload_result.error());
+        }
     }
 
     // Local_buffer_size is allowed to be 0, but we only register memory when
@@ -7042,8 +7078,8 @@ RealClient::batch_get_into_internal(
 
         // Select best replica: prefer local MEMORY, any MEMORY, local NOF,
         // any NOF, LOCAL_DISK, DFS, then DISK.
-        const auto *best_replica =
-            SelectBestReplica(query_result_values.replicas, local_endpoints);
+        const auto *best_replica = client_->SelectBatchReadReplica(
+            query_result_values.replicas, local_endpoints);
         if (!best_replica) {
             LOG(ERROR) << "No usable replica for key: " << key;
             results[i] = tl::unexpected(ErrorCode::INVALID_REPLICA);
@@ -8864,8 +8900,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         // Select best replica: prefer local MEMORY, any MEMORY, local NOF,
         // any NOF, LOCAL_DISK, DFS, then DISK. Master may return multiple
         // replicas in any order, so always scan.
-        const auto *best_replica =
-            SelectBestReplica(query_result_values.replicas, local_endpoints);
+        const auto *best_replica = client_->SelectBatchReadReplica(
+            query_result_values.replicas, local_endpoints);
         if (!best_replica) {
             LOG(ERROR) << "No usable replica for key: " << key;
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_REPLICA));
@@ -8874,6 +8910,14 @@ RealClient::batch_get_into_multi_buffers_internal(
         const auto replica = *best_replica;
         uint64_t total_size = calculate_total_size(replica);
         const auto &sizes = all_sizes[i];
+        const auto &buffers = all_buffers[i];
+        if (buffers.size() != sizes.size()) {
+            LOG(ERROR) << "Buffer/size count mismatch for key '" << key
+                       << "': buffers=" << buffers.size()
+                       << ", sizes=" << sizes.size();
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
         uint64_t dst_total_size = 0;
         for (auto &size : sizes) {
             dst_total_size += size;
@@ -8886,10 +8930,10 @@ RealClient::batch_get_into_multi_buffers_internal(
             continue;
         }
         // Create slices for this key's buffer
-        const auto &buffers = all_buffers[i];
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
-        if (replica.is_memory_replica() || replica.is_nof_replica() ||
+        if (replica.is_gds_replica() || replica.is_memory_replica() ||
+            replica.is_nof_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
             // MEMORY / NOF: RDMA directly to the user buffers. DFS into host
