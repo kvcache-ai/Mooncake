@@ -1261,22 +1261,27 @@ tl::expected<void, ErrorCode> Client::ConfigureGdsOffload(
 tl::expected<void, ErrorCode> Client::ConfigureFileOffload(
     const std::string& file_path, uint64_t capacity,
     const std::string& transport) {
-    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
-    if (!transfer_engine_ || !transfer_submitter_ || gds_storage_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    {
+        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        if (!transfer_engine_ || !transfer_submitter_ || gds_storage_) {
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        auto storage =
+            std::make_unique<GdsStorageManager>(*transfer_engine_, client_id_);
+        auto init_result = storage->Init(file_path, capacity, transport);
+        if (!init_result) {
+            return tl::unexpected(init_result.error());
+        }
+        auto register_result = master_client_.RegisterGdsStorage(
+            storage->storage_id(), storage->generation());
+        if (!register_result) {
+            return tl::unexpected(register_result.error());
+        }
+        gds_storage_ = std::move(storage);
     }
-    auto storage =
-        std::make_unique<GdsStorageManager>(*transfer_engine_, client_id_);
-    auto init_result = storage->Init(file_path, capacity, transport);
-    if (!init_result) {
-        return tl::unexpected(init_result.error());
-    }
-    auto register_result = master_client_.RegisterGdsStorage(
-        storage->storage_id(), storage->generation());
-    if (!register_result) {
-        return tl::unexpected(register_result.error());
-    }
-    gds_storage_ = std::move(storage);
+
+    // GDS-only owners also need heartbeats to keep their replicas readable.
+    EnsureStorageControlPlaneStarted();
     return {};
 }
 

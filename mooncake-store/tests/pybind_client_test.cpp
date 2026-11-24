@@ -171,6 +171,10 @@ class RealClientTest : public ::testing::Test {
     std::string master_address_;
     std::string ssd_path_;
 
+#ifdef MOONCAKE_TEST_CUDA_GDS
+    void CheckGdsRoundTrip(bool mount_memory);
+#endif
+
     void StartMasterAndSetupClient() {
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
             << "Failed to start in-proc master";
@@ -2701,7 +2705,7 @@ TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
 }
 
 #ifdef MOONCAKE_TEST_CUDA_GDS
-TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
+void RealClientTest::CheckGdsRoundTrip(bool mount_memory) {
     if (!std::getenv("MOONCAKE_RUN_GDS_TEST")) {
         GTEST_SKIP() << "Set MOONCAKE_RUN_GDS_TEST=1 to run the GDS test";
     }
@@ -2749,11 +2753,11 @@ TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
     const std::string client_address = "localhost:17813";
     auto transfer_engine = std::make_shared<TransferEngine>();
     ASSERT_EQ(transfer_engine->init("P2PHANDSHAKE", client_address), 0);
-    ASSERT_EQ(
-        py_client_->setup_real(client_address, "P2PHANDSHAKE", 16 * 1024 * 1024,
-                               0, "tcp", "", master_address_, transfer_engine,
-                               "", false, "", "default"),
-        0);
+    const size_t segment_size = mount_memory ? 16 * 1024 * 1024 : 0;
+    ASSERT_EQ(py_client_->setup_real(
+                  client_address, "P2PHANDSHAKE", segment_size, 0, "tcp", "",
+                  master_address_, transfer_engine, "", false, "", "default"),
+              0);
 
     constexpr size_t kSliceSize = 4096;
     constexpr size_t kSliceCount = 2;
@@ -2801,7 +2805,7 @@ TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
             gds_descriptor = &replica.get_gds_descriptor();
         }
     }
-    ASSERT_TRUE(found_complete_memory);
+    ASSERT_EQ(found_complete_memory, mount_memory);
     ASSERT_NE(gds_descriptor, nullptr);
     ASSERT_EQ(gds_descriptor->value_size, kObjectSize);
     ASSERT_EQ(gds_descriptor->value_offset % kSliceSize, 0u);
@@ -2810,24 +2814,38 @@ TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
         {destination.data(),
          static_cast<char*>(destination.data()) + kSliceSize}};
 
-    // With both replicas present, BatchGet must keep the existing MEMORY-first
-    // behavior.
-    auto get_results = py_client_->batch_get_into_multi_buffers(
-        keys, destination_buffers, all_sizes, false);
-    ASSERT_EQ(get_results, std::vector<int>({static_cast<int>(kObjectSize)}));
     std::vector<uint8_t> actual(kObjectSize);
-    ASSERT_EQ(::cudaMemcpy(actual.data(), destination.data(), actual.size(),
-                           cudaMemcpyDeviceToHost),
-              cudaSuccess);
-    ASSERT_EQ(actual, expected);
-    ASSERT_EQ(::cudaMemset(destination.data(), 0, destination.size()),
-              cudaSuccess);
+    if (mount_memory) {
+        // With both replicas present, BatchGet must keep the existing
+        // MEMORY-first behavior.
+        const auto get_results = py_client_->batch_get_into_multi_buffers(
+            keys, destination_buffers, all_sizes, false);
+        ASSERT_EQ(get_results,
+                  std::vector<int>({static_cast<int>(kObjectSize)}));
+        ASSERT_EQ(::cudaMemcpy(actual.data(), destination.data(), actual.size(),
+                               cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(actual, expected);
+        ASSERT_EQ(::cudaMemset(destination.data(), 0, destination.size()),
+                  cudaSuccess);
 
-    // Remove only the MEMORY replica. BatchReplicaClear requires the metadata
-    // read lease above to expire; the GDS replica has no segment name and is
-    // therefore retained.
-    std::this_thread::sleep_for(std::chrono::milliseconds(kLeaseTtlMs + 20));
-    ASSERT_EQ(py_client_->batch_replica_clear(keys, client_address), keys);
+        // Remove only the MEMORY replica. BatchReplicaClear requires the
+        // metadata read lease above to expire; the GDS replica has no segment
+        // name and is therefore retained.
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(kLeaseTtlMs + 20));
+        ASSERT_EQ(py_client_->batch_replica_clear(keys, client_address), keys);
+    } else {
+        const std::vector<std::string> probes{key, key + "_missing"};
+        const std::vector<int> expected_hits{1, 0};
+        ASSERT_EQ(py_client_->batchIsExist(probes), expected_hits);
+        // An owner without a mounted DRAM segment still needs to send Pings.
+        // Without them the master marks it SUSPECTED and hides its file.
+        std::this_thread::sleep_for(
+            std::chrono::seconds(DEFAULT_CLIENT_LIVE_TTL_SEC + 2));
+        ASSERT_EQ(py_client_->batchIsExist(probes), expected_hits);
+        ASSERT_EQ(py_client_->batchProbeKey(probes), expected_hits);
+    }
 
     const auto gds_only_replicas = py_client_->get_replica_desc(key);
     ASSERT_FALSE(gds_only_replicas.empty());
@@ -2841,7 +2859,7 @@ TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
                                            ReplicaStatus::COMPLETE;
                             }));
 
-    get_results = py_client_->batch_get_into_multi_buffers(
+    const auto get_results = py_client_->batch_get_into_multi_buffers(
         keys, destination_buffers, all_sizes, false);
     ASSERT_EQ(get_results, std::vector<int>({static_cast<int>(kObjectSize)}));
 
@@ -2853,6 +2871,15 @@ TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
     EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
     EXPECT_EQ(py_client_->unregister_buffer(source.data()), 0);
 }
+
+TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
+    CheckGdsRoundTrip(/*mount_memory=*/true);
+}
+
+TEST_F(RealClientTest, GdsOnlyOwnerRemainsReadableAfterClientTtl) {
+    CheckGdsRoundTrip(/*mount_memory=*/false);
+}
+
 #endif
 
 TEST_F(RealClientTest, TestBatchAndNormalGetReplicaDesc) {

@@ -15,6 +15,44 @@ In both modes, all SSD reads and writes happen within the Real Client (embedded 
 
 SSD offload does not use the master's `--root_fs_dir` option. Configure the local disk path on each Real Client with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`; the master tracks offloaded objects as `LOCAL_DISK` replicas. `--root_fs_dir` is a legacy parameter from an older persistence path and may cause issues when used with `--enable_offload=true`.
 
+## GPU-direct local replicas (GDS)
+
+A Real Client using TENT can write a local NVMe replica during a batch PUT from
+GPU memory. If the master cannot allocate a memory replica because of capacity
+or tenant quota, eligible keys can complete on GDS alone. The same client can
+later load those KV blocks into GPU memory with a batch GET. This is useful for
+repeated prompts whose prefixes have left the GPU cache.
+
+Configure each writing client with its own absolute file path on a
+GDS-capable filesystem. The parent directory must exist. Initialization
+truncates this file, so use a dedicated file for each worker. The example
+allocates 4 GiB and requests up to 32 I/O entries per batch.
+
+```bash
+export MC_USE_TENT=1
+export MC_STORE_MEMCPY=0
+export MC_TENT_CONF='{"transports":{"tcp":{"enable":true},"gds":{"enable":true,"io_batch_depth":32},"io_uring":{"enable":false}}}'
+export MOONCAKE_GDS_OFFLOAD_ENABLED=1
+export MOONCAKE_GDS_OFFLOAD_PATH=/mnt/local-nvme/mooncake-worker0.data
+export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=4294967296
+```
+
+- TENT's `transports.gds.io_batch_depth` must be positive and defaults to 32.
+  On NVIDIA systems the effective depth is the smaller of this value and the
+  maximum reported by cuFile. To use a custom cuFile configuration, point
+  `CUFILE_ENV_PATH_JSON` at it. For direct-I/O validation, set
+  `properties.allow_compat_mode` to `false` in that file.
+- Store reads the effective depth from the active transport. An I/O entry
+  carries at most 16 MiB. A 32 MiB slice therefore consumes two entries.
+  GPU addresses, slice lengths and file offsets must be 4 KiB aligned.
+- `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` sets the file capacity. vLLM KV
+  block sizes and the number of keys in a Store request can be chosen
+  independently of the TENT batch depth.
+- A GDS-only client may contribute zero bytes of distributed memory. It keeps
+  its owner session alive through the Store heartbeat. After a master restart
+  it re-registers the open file with the same generation. Restarting the
+  client creates a new file generation.
+
 ## Startup Steps
 
 ### Step 1: Create the SSD storage directory
