@@ -122,6 +122,7 @@ These flags control when the master asks clients to persist objects to SSD, whet
 | `--offload_on_evict_async` | `false` | Asynchronous offload-on-evict, see {ref}`below <ssd-offload-async-offload-on-evict>`. Needs `--offload_on_evict=true` and no OpLog |
 | `--offload_on_evict_stall_ms` | `30000` | Async offload-on-evict: a store that has reported none of its copies in flight for this long is stalled. Must be greater than `0` |
 | `--offload_on_evict_backoff_ms` | `200` | Async offload-on-evict: how long a cycle that queued and freed nothing holds back the next one |
+| `--offload_ordered_buckets` | `false` | Hand each client its offload tasks in the order they were queued instead of hash order, so that objects queued together share a bucket. Takes effect with `--enable_offload=true` — see {ref}`Ordered bucket packing <ssd-offload-ordered-buckets>` |
 | `--promotion_on_hit` | `false` | Promote SSD-resident objects back to DRAM after read hits |
 | `--promotion_admission_threshold` | `2` | Minimum CountMinSketch count before promotion is admitted. Set `1` to disable second-touch gating |
 | `--promotion_max_per_heartbeat` | `1` | Maximum promotion tasks returned to one client per heartbeat. Keep conservative for large objects because each task does SSD read plus memory write |
@@ -328,6 +329,37 @@ size of written buckets count only keys and values, so it suits large values.
 Offloaded data is not left in the page cache. Where the filesystem refuses
 `O_DIRECT`, the same aligned writes go through the page cache. Buckets written
 this way remain readable with the option off.
+
+(ssd-offload-ordered-buckets)=
+
+### Ordered bucket packing
+
+A client packs the objects of one heartbeat into buckets in the order the
+master hands them over. By default that is the hash order of the master's
+offload queue, so a bucket holds an arbitrary subset of the objects queued for
+the client between two heartbeats. Objects written together, such as the KV
+blocks of one prefix, end up in several buckets. Reading them back then touches
+several bucket files, and with `lru` eviction a read also refreshes the
+unrelated objects that share those buckets.
+
+Start the master with `--offload_ordered_buckets=true` (or
+`offload_ordered_buckets: true` in its config file) to keep the order. The
+clients need no setting:
+
+- The master hands each client its offload tasks in the order they were
+  queued: at `PutEnd`, or by eviction with `--offload_on_evict=true`. A task
+  removed before the heartbeat is skipped; one queued again takes its new
+  place.
+- The client packs buckets in that order. With
+  `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS=0` (the default), the partial last
+  bucket of one heartbeat opens the first bucket of the next, so objects
+  queued on either side of a heartbeat still share a bucket.
+
+Only which objects share a bucket follows the order; the layout of the objects
+inside a bucket file is unchanged. The master logs a line at startup when the
+flag is on. The on-disk format does not change, and buckets written either way
+stay readable. A real client's in-process master (`enable_embedded_master`)
+cannot turn ordered delivery on, so its clients keep hash order.
 
 (ssd-offload-multiple-disks)=
 
