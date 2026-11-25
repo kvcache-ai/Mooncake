@@ -22,6 +22,8 @@ struct OffloadConfig {
     bool offload_on_evict_async = false;
     // A store whose copies in flight have not ended for this long is stalled.
     uint64_t offload_on_evict_stall_ms = 30000;
+    // How long a round that made no progress holds the next one back.
+    uint64_t offload_on_evict_backoff_ms = 200;
 
     void Validate() const {
         if (std::isnan(offload_cap_ratio) || offload_cap_ratio < 0.0 ||
