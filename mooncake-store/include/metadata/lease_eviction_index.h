@@ -40,8 +40,12 @@
 //   route deterministically by Fibonacci-hashing their shared `Lease*` pointer
 //   (`LockShardForGroup`).
 // - Subsequent rank updates and removals go straight to `LockRecordedShard`.
-// - A scan schedules due (rank, shard) buckets in ascending rank order, taking
-//   only the oldest age band needed for small targets and widening on demand.
+// - A serial walk (Scan) takes due (rank, shard) buckets in ascending rank
+//   order as it reaches them: each shard also keeps its bucket ranks in order,
+//   so a run that stops early reads only what it got to. A range scan
+//   (ScanRanges), for a run whose callbacks all support concurrency (on one
+//   worker or several), schedules them before the workers start, taking only
+//   the oldest age band needed for small targets and widening on demand.
 
 #include <atomic>
 #include <bit>
@@ -93,6 +97,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
     struct Shard;
     struct LockedShard;
     class ShardedCursor;
+    class SerialCursor;
 
     void OnRead(const route::ReadGuard& guard) override;
     void OnWrite(const route::WriteGuard& guard) override;
@@ -111,6 +116,9 @@ class LeaseEvictionIndex final : public EvictionIndex {
     // `defer_until_soft_pin_expiry`, its soft pin's if that is later and the
     // key is on its own.
     [[nodiscard]] Rank RankOf(const ObjectMetadata& metadata) const;
+    // Cursor::StillAt for either cursor.
+    [[nodiscard]] bool StillFiledAt(const route::WriteGuard& guard,
+                                    const Entry& entry) const;
     static Rank BucketOf(Clock::time_point deadline);
 
     static std::atomic<uint64_t> next_index_id_;
