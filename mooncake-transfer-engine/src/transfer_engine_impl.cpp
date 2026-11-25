@@ -127,7 +127,8 @@ static std::string loadTopologyJsonFile(const std::string& path) {
 int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
-                             uint64_t rpc_port) {
+                             uint64_t rpc_port,
+                             const std::string& metadata_cluster_id) {
     rpc_meta_entry_conflict_ = false;
     TransferMetadata::RpcMetaDesc desc;
     RpcSocketGuard rpc_socket_guard{desc.sockfd};
@@ -298,7 +299,8 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
               << "";
 
-    metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
+    metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string,
+                                                   metadata_cluster_id);
     // init() has many failure exits, and barex may never start at all, so
     // release the reserved port on every path out of here. When barex does
     // start, startHandshakeDaemon() has already closed the fd before binding

@@ -958,7 +958,7 @@ void Client::EnsureStorageControlPlaneStarted() {
 ErrorCode Client::InitTransferEngine(
     const std::string& local_hostname, const std::string& metadata_connstring,
     const std::string& protocol, const std::optional<std::string>& device_names,
-    bool& retryable_on_new_endpoint) {
+    const std::string& metadata_cluster_id, bool& retryable_on_new_endpoint) {
     retryable_on_new_endpoint = false;
     // TEs created through the Store entry (Client::Create ->
     // InitTransferEngine) are tagged so ascend_direct can resolve a per-role
@@ -1028,8 +1028,9 @@ ErrorCode Client::InitTransferEngine(
         }
     }
     auto [hostname, port] = parseHostNameWithPort(local_hostname);
+    // Keep the protocol already selected by setAutoDiscover().
     int rc = transfer_engine_->init(metadata_connstring, local_hostname,
-                                    hostname, port);
+                                    hostname, port, "", metadata_cluster_id);
     if (rc != 0) {
         LOG(ERROR) << "Failed to initialize transfer engine, rc=" << rc;
         retryable_on_new_endpoint = rc == ERR_RPC_META_CONFLICT;
@@ -1287,11 +1288,12 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::string& master_server_entry,
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
-    std::shared_ptr<NVMeoFInitiator> nof_initiator) {
-    auto result =
-        CreateWithError(local_hostname, metadata_connstring, protocol,
-                        device_names, master_server_entry, transfer_engine,
-                        std::move(labels), tenant_id, std::move(nof_initiator));
+    std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    const std::string& metadata_cluster_id) {
+    auto result = CreateWithError(
+        local_hostname, metadata_connstring, protocol, device_names,
+        master_server_entry, transfer_engine, std::move(labels), tenant_id,
+        std::move(nof_initiator), metadata_cluster_id);
     if (!result) {
         return std::nullopt;
     }
@@ -1307,7 +1309,8 @@ Client::CreateWithError(const std::string& local_hostname,
                         const std::shared_ptr<TransferEngine>& transfer_engine,
                         std::map<std::string, std::string> labels,
                         const std::string& tenant_id,
-                        std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+                        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+                        const std::string& metadata_cluster_id) {
     // Reused engines retain their metadata mode. In particular, P2PHANDSHAKE
     // must publish the engine's actual endpoint rather than the Store hostname.
     const auto& resolved_metadata =
@@ -1419,9 +1422,9 @@ Client::CreateWithError(const std::string& local_hostname,
     if (transfer_engine == nullptr) {
         client->transfer_engine_ = std::make_shared<TransferEngine>();
         bool retryable_on_new_endpoint = false;
-        err = client->InitTransferEngine(local_hostname, metadata_connstring,
-                                         protocol, device_names,
-                                         retryable_on_new_endpoint);
+        err = client->InitTransferEngine(
+            local_hostname, metadata_connstring, protocol, device_names,
+            metadata_cluster_id, retryable_on_new_endpoint);
         if (err != ErrorCode::OK) {
             LOG(ERROR) << "Failed to initialize transfer engine";
             return tl::make_unexpected(
