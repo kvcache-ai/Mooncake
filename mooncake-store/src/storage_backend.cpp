@@ -2955,9 +2955,10 @@ BucketStorageBackend::GetStoreMetadata() {
 tl::expected<void, ErrorCode> BucketStorageBackend::AllocateOffloadingBuckets(
     const std::unordered_map<std::string, int64_t>& offloading_objects,
     std::vector<std::vector<std::string>>& buckets_keys,
-    std::vector<std::string>* deferred_keys) {
+    std::vector<std::string>* deferred_keys,
+    const std::vector<std::string>* key_order) {
     return GroupOffloadingKeysByBucket(offloading_objects, buckets_keys,
-                                       deferred_keys);
+                                       deferred_keys, key_order);
 }
 
 void BucketStorageBackend::ClearUngroupedOffloadingObjects() {
@@ -2979,7 +2980,8 @@ size_t BucketStorageBackend::UngroupedOffloadingObjectsSize() const {
 tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
     const std::unordered_map<std::string, int64_t>& offloading_objects,
     std::vector<std::vector<std::string>>& buckets_keys,
-    std::vector<std::string>* deferred_keys) {
+    std::vector<std::string>* deferred_keys,
+    const std::vector<std::string>* key_order) {
     MutexLocker offloading_locker(&offloading_mutex_);
     if (offloading_objects.empty()) {
         return {};
@@ -3004,7 +3006,31 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
         return {};
     }
     bool carryover_loaded = false;
-    auto it = offloading_objects.cbegin();
+    // Packing order: key_order (FileStorage passes the order in which the
+    // master delivered the tasks), then the objects it does not list, in the
+    // map's iteration order. Consecutive entries share a bucket. key_order
+    // entries that are not in offloading_objects, and repeated ones, are
+    // skipped.
+    using Entry = std::pair<const std::string, int64_t>;
+    std::vector<const Entry*> entries;
+    entries.reserve(offloading_objects.size());
+    std::unordered_set<const Entry*> listed;
+    if (key_order != nullptr) {
+        listed.reserve(offloading_objects.size());
+        for (const auto& key : *key_order) {
+            auto found = offloading_objects.find(key);
+            if (found != offloading_objects.end() &&
+                listed.insert(&*found).second) {
+                entries.push_back(&*found);
+            }
+        }
+    }
+    if (entries.size() < offloading_objects.size()) {
+        for (const auto& entry : offloading_objects) {
+            if (!listed.contains(&entry)) entries.push_back(&entry);
+        }
+    }
+    auto it = entries.cbegin();
     int64_t residue_count = static_cast<int64_t>(offloading_objects.size() +
                                                  carryover_objects.size());
     int64_t total_count = residue_count;
@@ -3014,7 +3040,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
         return IsExist(key);
     };
 
-    while (it != offloading_objects.cend()) {
+    while (it != entries.cend()) {
         std::vector<std::string> bucket_keys;
         std::unordered_map<std::string, int64_t> bucket_objects;
         int64_t bucket_data_size = 0;
@@ -3033,7 +3059,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
 
         while (static_cast<int64_t>(bucket_keys.size()) <
                bucket_backend_config_.bucket_keys_limit) {
-            if (it == offloading_objects.cend()) {
+            if (it == entries.cend()) {
                 if (bucket_backend_config_.flush_partial_buckets) {
                     // Keep these keys in the current cycle, while FileStorage
                     // still has their tasks and source replicas are pinned.
@@ -3060,41 +3086,42 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                 return {};
             }
 
-            if (carryover_objects.find(it->first) != carryover_objects.end()) {
+            const auto& [key, size] = **it;
+            if (carryover_objects.find(key) != carryover_objects.end()) {
                 ++it;
                 continue;
             }
 
-            if (it->second > bucket_backend_config_.bucket_size_limit) {
+            if (size > bucket_backend_config_.bucket_size_limit) {
                 VLOG(1) << "Object size exceeds bucket size limit: "
-                        << "key=" << it->first << ", object_size=" << it->second
+                        << "key=" << key << ", object_size=" << size
                         << ", limit="
                         << bucket_backend_config_.bucket_size_limit;
                 ++it;
                 continue;
             }
 
-            auto is_exist_result = is_exist_func(it->first);
+            auto is_exist_result = is_exist_func(key);
             if (!is_exist_result) {
                 LOG(ERROR) << "Failed to check existence in storage backend: "
-                           << "key=" << it->first
+                           << "key=" << key
                            << ", error=" << is_exist_result.error();
             }
             if (is_exist_result && is_exist_result.value()) {
                 VLOG(1) << "Key already exists in storage backend, skipping: "
-                        << "key=" << it->first;
+                        << "key=" << key;
                 ++it;
                 continue;
             }
 
-            if (bucket_data_size + it->second >
+            if (bucket_data_size + size >
                 bucket_backend_config_.bucket_size_limit) {
                 break;
             }
 
-            bucket_data_size += it->second;
-            bucket_keys.push_back(it->first);
-            bucket_objects.emplace(it->first, it->second);
+            bucket_data_size += size;
+            bucket_keys.push_back(key);
+            bucket_objects.emplace(key, size);
             ++it;
 
             if (bucket_data_size == bucket_backend_config_.bucket_size_limit) {
