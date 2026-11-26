@@ -1959,4 +1959,339 @@ TEST_F(SegmentTest, QuerySegments) {
     ASSERT_EQ(capacity, 0);
 }
 
+TEST_F(SegmentTest,
+       SharedAllocatorSnapshotReusesPointerAndRefreshesOnMutations) {
+    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    const UUID client_id = generate_uuid();
+    auto session = SessionFor(client_id);
+
+    Segment seg1;
+    seg1.id = generate_uuid();
+    seg1.name = "cached_seg_1";
+    seg1.size = 16 * 1024 * 1024;
+    seg1.base = 0x100000000ULL;
+    seg1.protocol = "rdma";
+
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.MountSegment(seg1, session), ErrorCode::OK);
+    }
+
+    // Repeated reads without topology changes reuse the exact same snapshot.
+    std::shared_ptr<const AllocatorManager> snap1;
+    std::shared_ptr<const AllocatorManager> snap2;
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        snap1 = access.GetSharedAllocatorSnapshot();
+    }
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        snap2 = access.GetSharedAllocatorSnapshot();
+    }
+    ASSERT_NE(snap1, nullptr);
+    EXPECT_EQ(snap1.get(), snap2.get());
+    EXPECT_EQ(snap1->getNames().size(), 1u);
+    EXPECT_EQ(snap1->GetOwnerClientId("cached_seg_1"), client_id);
+
+    // Status change to DRAINING removes it from the refreshed snapshot while
+    // keeping previously retained snapshots immutable.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.SetSegmentStatusByName("cached_seg_1",
+                                                SegmentStatus::DRAINING),
+                  ErrorCode::OK);
+    }
+    std::shared_ptr<const AllocatorManager> snap_draining;
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        snap_draining = access.GetSharedAllocatorSnapshot();
+    }
+    EXPECT_NE(snap_draining.get(), snap1.get());
+    EXPECT_TRUE(snap_draining->getNames().empty());
+    EXPECT_EQ(snap1->getNames().size(), 1u);
+
+    // Draining source_segment lookup still resolves metadata via fallback,
+    // without adding the draining segment back to allocatable names.
+    std::shared_ptr<const AllocatorManager> snap_with_source;
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        snap_with_source = access.GetSharedAllocatorSnapshot("cached_seg_1");
+    }
+    ASSERT_NE(snap_with_source, nullptr);
+    EXPECT_NE(snap_with_source->GetSegmentMetadata("cached_seg_1"), nullptr);
+    EXPECT_TRUE(snap_with_source->getNames().empty());
+
+    // Restoring status to OK publishes it again in the cached snapshot, and
+    // passing an active source_segment reuses the cached snapshot pointer.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(
+            access.SetSegmentStatusByName("cached_seg_1", SegmentStatus::OK),
+            ErrorCode::OK);
+    }
+    std::shared_ptr<const AllocatorManager> snap_restored;
+    std::shared_ptr<const AllocatorManager> snap_restored_src;
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        snap_restored = access.GetSharedAllocatorSnapshot();
+        snap_restored_src = access.GetSharedAllocatorSnapshot("cached_seg_1");
+    }
+    EXPECT_EQ(snap_restored->getNames().size(), 1u);
+    EXPECT_EQ(snap_restored.get(), snap_restored_src.get());
+
+    // Unmounting refreshes the cached snapshot again.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        size_t dec_cap = 0;
+        ASSERT_EQ(access.PrepareUnmountSegment(seg1.id, dec_cap),
+                  ErrorCode::OK);
+        ASSERT_EQ(access.CommitUnmountSegment(seg1.id, client_id, dec_cap),
+                  ErrorCode::OK);
+    }
+    std::shared_ptr<const AllocatorManager> snap_unmounted;
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        snap_unmounted = access.GetSharedAllocatorSnapshot();
+    }
+    EXPECT_NE(snap_unmounted.get(), snap_restored.get());
+    EXPECT_TRUE(snap_unmounted->getNames().empty());
+
+    // ScopedSegmentAccess move construction transfers ownership cleanly and
+    // refreshes the cache once when the moved-to guard exits.
+    Segment seg_a;
+    seg_a.id = generate_uuid();
+    seg_a.name = "shared_name_seg";
+    seg_a.size = 16 * 1024 * 1024;
+    seg_a.base = 0x200000000ULL;
+    seg_a.protocol = "rdma";
+
+    Segment seg_b = seg_a;
+    seg_b.id = generate_uuid();
+    seg_b.base = 0x210000000ULL;
+    {
+        auto moved_guard = std::make_unique<ScopedSegmentAccess>(
+            segment_manager.getSegmentAccess());
+        ASSERT_EQ(moved_guard->MountSegment(seg_a, session), ErrorCode::OK);
+        ASSERT_EQ(moved_guard->MountSegment(seg_b, session), ErrorCode::OK);
+    }
+    // Reverse-unmounting B while A shares the same name: indexed segment
+    // rebinds to A, and GetSharedAllocatorSnapshot(name) must match
+    // SnapshotAllocatorManager(name) metadata exactly.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        size_t dec_cap = 0;
+        ASSERT_EQ(access.PrepareUnmountSegment(seg_b.id, dec_cap),
+                  ErrorCode::OK);
+        ASSERT_EQ(access.CommitUnmountSegment(seg_b.id, client_id, dec_cap),
+                  ErrorCode::OK);
+    }
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        auto shared_src = access.GetSharedAllocatorSnapshot("shared_name_seg");
+        auto direct_src = access.SnapshotAllocatorManager("shared_name_seg");
+        ASSERT_NE(shared_src, nullptr);
+        ASSERT_NE(shared_src->GetSegmentMetadata("shared_name_seg"), nullptr);
+        ASSERT_NE(direct_src.GetSegmentMetadata("shared_name_seg"), nullptr);
+        EXPECT_EQ(*shared_src->GetSegmentMetadata("shared_name_seg"),
+                  *direct_src.GetSegmentMetadata("shared_name_seg"));
+        EXPECT_EQ(shared_src->GetSegmentMetadata("shared_name_seg")->id,
+                  seg_a.id);
+    }
+}
+
+TEST_F(SegmentTest,
+       SharedAllocatorSnapshotRefreshesOnDrainSourceAndOtherPaths) {
+    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    const UUID client_id = generate_uuid();
+    auto session = SessionFor(client_id);
+
+    const auto get_snapshot = [&]() {
+        auto access = segment_manager.getAllocatorAccess();
+        return access.GetSharedAllocatorSnapshot();
+    };
+
+    // 1. MountSegment locality replay refreshes cached metadata.
+    Segment seg;
+    seg.id = generate_uuid();
+    seg.name = "mutation_paths_seg";
+    seg.size = 16 * 1024 * 1024;
+    seg.base = 0x100000000ULL;
+    seg.protocol = "rdma";
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.MountSegment(seg, session), ErrorCode::OK);
+    }
+    auto snap_before_locality = get_snapshot();
+    ASSERT_NE(snap_before_locality->GetSegmentMetadata(seg.name), nullptr);
+    EXPECT_FALSE(snap_before_locality->GetSegmentMetadata(seg.name)
+                     ->locality.has_value());
+
+    Segment seg_with_locality = seg;
+    seg_with_locality.locality =
+        SegmentLocality{.numa_node = 1, .hca_names = {"mlx5_0"}};
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.MountSegment(seg_with_locality, session),
+                  ErrorCode::SEGMENT_ALREADY_EXISTS);
+    }
+    auto snap_after_locality = get_snapshot();
+    EXPECT_NE(snap_after_locality.get(), snap_before_locality.get());
+    ASSERT_NE(snap_after_locality->GetSegmentMetadata(seg.name), nullptr);
+    ASSERT_TRUE(snap_after_locality->GetSegmentMetadata(seg.name)
+                    ->locality.has_value());
+    EXPECT_EQ(*snap_after_locality->GetSegmentMetadata(seg.name)->locality,
+              *seg_with_locality.locality);
+
+    // 2. BindClientSession refreshes the cached snapshot with the new session.
+    auto replacement_session = std::make_shared<ClientLivenessRecord>(
+        client_id, ClientLivenessRecord::Clock::now());
+    {
+        auto access = segment_manager.getSegmentAccess();
+        access.BindClientSession(replacement_session);
+    }
+    auto snap_after_bind = get_snapshot();
+    EXPECT_NE(snap_after_bind.get(), snap_after_locality.get());
+    const auto* bound_regs = snap_after_bind->getAllocators(seg.name);
+    ASSERT_NE(bound_regs, nullptr);
+    ASSERT_EQ(bound_regs->size(), 1u);
+    {
+        auto bound_buf = (*bound_regs)[0]->Allocate(1024);
+        ASSERT_TRUE(bound_buf);
+        EXPECT_EQ(bound_buf->getClientSession(), replacement_session);
+    }
+
+    // 3. ReplaceAllocators refreshes the cached snapshot with the new
+    // allocator.
+    auto expected_alloc = (*bound_regs)[0]->GetAllocator();
+    auto replacement_alloc =
+        CreateBufferAllocator(BufferAllocatorType::OFFSET, seg.name, seg.base,
+                              seg.size, seg.te_endpoint, seg.protocol);
+    ASSERT_TRUE(replacement_alloc.has_value());
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_TRUE(access.ReplaceAllocators(
+            {{seg.id, expected_alloc, *replacement_alloc}}));
+    }
+    auto snap_after_replace = get_snapshot();
+    EXPECT_NE(snap_after_replace.get(), snap_after_bind.get());
+    const auto* replaced_regs = snap_after_replace->getAllocators(seg.name);
+    ASSERT_NE(replaced_regs, nullptr);
+    ASSERT_EQ(replaced_regs->size(), 1u);
+    EXPECT_EQ((*replaced_regs)[0]->GetAllocator(), *replacement_alloc);
+
+    // 4. FenceDrainSource and SetDrainSourceStatus refresh the cached snapshot
+    // across all registrations sharing a segment name.
+    Segment seg_peer = seg_with_locality;
+    seg_peer.id = generate_uuid();
+    seg_peer.base = 0x110000000ULL;
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.MountSegment(seg_peer, replacement_session),
+                  ErrorCode::OK);
+    }
+    auto snap_two_regs = get_snapshot();
+    const auto* two_regs = snap_two_regs->getAllocators(seg.name);
+    ASSERT_NE(two_regs, nullptr);
+    EXPECT_EQ(two_regs->size(), 2u);
+
+    {
+        auto access = segment_manager.getSegmentAccess();
+        access.FenceDrainSource(seg.name);
+    }
+    auto snap_fenced = get_snapshot();
+    EXPECT_NE(snap_fenced.get(), snap_two_regs.get());
+    EXPECT_TRUE(snap_fenced->getNames().empty());
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        auto src_snap = access.GetSharedAllocatorSnapshot(seg.name);
+        ASSERT_NE(src_snap, nullptr);
+        EXPECT_NE(src_snap->GetSegmentMetadata(seg.name), nullptr);
+        EXPECT_TRUE(src_snap->getNames().empty());
+    }
+
+    {
+        auto access = segment_manager.getSegmentAccess();
+        access.ReleaseDrainSourceFence(seg.name);
+        access.SetDrainSourceStatus(seg.name, SegmentStatus::OK);
+    }
+    auto snap_drain_restored = get_snapshot();
+    EXPECT_NE(snap_drain_restored.get(), snap_fenced.get());
+    const auto* restored_regs = snap_drain_restored->getAllocators(seg.name);
+    ASSERT_NE(restored_regs, nullptr);
+    EXPECT_EQ(restored_regs->size(), 2u);
+
+    {
+        auto access = segment_manager.getSegmentAccess();
+        access.SetDrainSourceStatus(seg.name, SegmentStatus::DRAINED);
+    }
+    auto snap_drained = get_snapshot();
+    EXPECT_NE(snap_drained.get(), snap_drain_restored.get());
+    EXPECT_TRUE(snap_drained->getNames().empty());
+
+    // Restore both to OK so we can exercise PrepareGracefulUnmountSegment.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        access.SetDrainSourceStatus(seg.name, SegmentStatus::OK);
+    }
+    auto snap_before_graceful = get_snapshot();
+    ASSERT_NE(snap_before_graceful->getAllocators(seg.name), nullptr);
+    ASSERT_EQ(snap_before_graceful->getAllocators(seg.name)->size(), 2u);
+
+    // 5. PrepareGracefulUnmountSegment refreshes the cached snapshot.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.PrepareGracefulUnmountSegment(seg_peer.id),
+                  ErrorCode::OK);
+    }
+    auto snap_after_graceful_one = get_snapshot();
+    EXPECT_NE(snap_after_graceful_one.get(), snap_before_graceful.get());
+    ASSERT_NE(snap_after_graceful_one->getAllocators(seg.name), nullptr);
+    EXPECT_EQ(snap_after_graceful_one->getAllocators(seg.name)->size(), 1u);
+
+    {
+        auto access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(access.PrepareGracefulUnmountSegment(seg.id), ErrorCode::OK);
+    }
+    auto snap_after_graceful_all = get_snapshot();
+    EXPECT_NE(snap_after_graceful_all.get(), snap_after_graceful_one.get());
+    EXPECT_TRUE(snap_after_graceful_all->getNames().empty());
+
+    // 6. CommitUnmountSegment(..., retain_name_registration=true) retains owner
+    // registration until ReleaseUnmountedSegmentName refreshes the cache.
+    {
+        auto access = segment_manager.getSegmentAccess();
+        size_t dec_cap = 0;
+        ASSERT_EQ(access.PrepareUnmountSegment(seg_peer.id, dec_cap),
+                  ErrorCode::OK);
+        ASSERT_EQ(access.CommitUnmountSegment(seg_peer.id, client_id, dec_cap),
+                  ErrorCode::OK);
+        ASSERT_EQ(access.PrepareUnmountSegment(seg.id, dec_cap), ErrorCode::OK);
+        ASSERT_EQ(
+            access.CommitUnmountSegment(seg.id, client_id, dec_cap,
+                                        /*retain_name_registration=*/true),
+            ErrorCode::OK);
+    }
+    auto snap_retained = get_snapshot();
+    EXPECT_TRUE(snap_retained->getNames().empty());
+    EXPECT_EQ(snap_retained->GetOwnerClientId(seg.name), client_id);
+    {
+        auto access = segment_manager.getAllocatorAccess();
+        auto shared_retained = access.GetSharedAllocatorSnapshot(seg.name);
+        auto direct_retained = access.SnapshotAllocatorManager(seg.name);
+        EXPECT_EQ(shared_retained.get(), snap_retained.get());
+        EXPECT_EQ(shared_retained->GetSegmentMetadata(seg.name), nullptr);
+        EXPECT_EQ(direct_retained.GetSegmentMetadata(seg.name), nullptr);
+        EXPECT_EQ(shared_retained->GetOwnerClientId(seg.name),
+                  direct_retained.GetOwnerClientId(seg.name));
+    }
+
+    {
+        auto access = segment_manager.getSegmentAccess();
+        access.ReleaseUnmountedSegmentName(seg.id, seg.name);
+    }
+    auto snap_released = get_snapshot();
+    EXPECT_NE(snap_released.get(), snap_retained.get());
+    EXPECT_EQ(snap_released->GetOwnerClientId(seg.name), std::nullopt);
+}
+
 }  // namespace mooncake
