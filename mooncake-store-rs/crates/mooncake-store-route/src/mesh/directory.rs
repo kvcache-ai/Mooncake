@@ -977,44 +977,36 @@ impl EmbeddedWrhRouteDirectory {
             return Ok(false);
         }
 
+        let groups = groups
+            .into_values()
+            .map(|(authority, indices)| {
+                let batch_keys = indices
+                    .iter()
+                    .map(|index| keys[*index].clone())
+                    .collect::<Vec<_>>();
+                (authority, indices, batch_keys)
+            })
+            .collect::<Vec<_>>();
         let mut replies = (groups.len() > 1).then(|| {
-            let batch_keys = groups
-                .values()
-                .map(|(_, indices)| {
-                    indices
-                        .iter()
-                        .map(|index| keys[*index].clone())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
             let batches = groups
-                .values()
-                .zip(&batch_keys)
-                .map(|((authority, _), keys)| (authority, keys.as_slice()))
+                .iter()
+                .map(|(authority, _, keys)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
-            let outcomes = self.read_authority_batches(
+            self.read_authority_batches(
                 &batches,
                 |authority, keys| self.contains_authority_batch(authority, keys),
                 |remote| {
                     self.authority_client
                         .batch_contains_routes_many(&self.namespace, remote)
                 },
-            );
-            batch_keys.into_iter().zip(outcomes)
+            )
+            .into_iter()
         });
-        for (_, (authority, indices)) in groups {
-            let (batch_keys, outcome) =
-                replies
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .unwrap_or_else(|| {
-                        let batch_keys = indices
-                            .iter()
-                            .map(|index| keys[*index].clone())
-                            .collect::<Vec<_>>();
-                        let outcome = self.contains_authority_batch(&authority, &batch_keys);
-                        (batch_keys, outcome)
-                    });
+        for (authority, indices, batch_keys) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.contains_authority_batch(&authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     if results.len() != batch_keys.len() {
@@ -1117,44 +1109,36 @@ impl EmbeddedWrhRouteDirectory {
             return Ok(false);
         }
 
+        let groups = groups
+            .into_values()
+            .map(|(authority, indices)| {
+                let batch_keys = indices
+                    .iter()
+                    .map(|index| keys[*index].clone())
+                    .collect::<Vec<_>>();
+                (authority, indices, batch_keys)
+            })
+            .collect::<Vec<_>>();
         let mut replies = (groups.len() > 1).then(|| {
-            let batch_keys = groups
-                .values()
-                .map(|(_, indices)| {
-                    indices
-                        .iter()
-                        .map(|index| keys[*index].clone())
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
             let batches = groups
-                .values()
-                .zip(&batch_keys)
-                .map(|((authority, _), keys)| (authority, keys.as_slice()))
+                .iter()
+                .map(|(authority, _, keys)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
-            let outcomes = self.read_authority_batches(
+            self.read_authority_batches(
                 &batches,
                 |authority, keys| self.read_authority_batch(authority, keys),
                 |remote| {
                     self.authority_client
                         .batch_get_routes_many(&self.namespace, remote)
                 },
-            );
-            batch_keys.into_iter().zip(outcomes)
+            )
+            .into_iter()
         });
-        for (_, (authority, indices)) in groups {
-            let (batch_keys, outcome) =
-                replies
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .unwrap_or_else(|| {
-                        let batch_keys = indices
-                            .iter()
-                            .map(|index| keys[*index].clone())
-                            .collect::<Vec<_>>();
-                        let outcome = self.read_authority_batch(&authority, &batch_keys);
-                        (batch_keys, outcome)
-                    });
+        for (authority, indices, batch_keys) in groups {
+            let outcome = replies
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.read_authority_batch(&authority, &batch_keys));
             match outcome {
                 Ok(results) => {
                     for ((index, key), result) in indices.into_iter().zip(batch_keys).zip(results) {
@@ -1667,9 +1651,10 @@ impl EmbeddedWrhRouteDirectory {
                 entry.2.push((index, rank));
             }
         }
+        let groups = groups.into_values().collect::<Vec<_>>();
         let mut replies = (groups.len() > 1).then(|| {
             let batches = groups
-                .values()
+                .iter()
                 .map(|(authority, keys, _)| (authority, keys.as_slice()))
                 .collect::<Vec<_>>();
             self.read_authority_batches(
@@ -1682,7 +1667,7 @@ impl EmbeddedWrhRouteDirectory {
             )
             .into_iter()
         });
-        for (authority, batch_keys, assignments) in groups.into_values() {
+        for (authority, batch_keys, assignments) in groups {
             let outcome = replies
                 .as_mut()
                 .and_then(Iterator::next)
