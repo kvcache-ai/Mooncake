@@ -32,6 +32,8 @@ PEER_COPY_LOG = "use peer copies"
 # Logged once for every same-host peer whose receive buffers a communicator
 # cannot map.
 UNMAPPED_PEER_LOG = "Cannot map the collective receive buffer"
+# Logged once for a same-host peer slot whose kept mappings reached the limit.
+KEPT_LIMIT_LOG = "use Transfer Engine from now on"
 
 # Each collective below moves more than one 16 MiB collective buffer per
 # rank, so it is split into several chunks, and odd element counts leave a
@@ -40,7 +42,7 @@ ALL_REDUCE_NUMEL = 5 * 1024 * 1024 + 3
 PER_RANK_NUMEL = 2 * 1024 * 1024 + 401
 INT8_NUMEL = 20 * 1024 * 1024 + 7
 
-# The replacement case gives this in-group rank's slot to a new process.
+# The replacement cases give this in-group rank's slot to new processes.
 REPLACED_RANK = 1
 # 8000001 floats split into an even number of chunks (4, 6, 8) for 2, 3 and 4
 # ranks; see _replacement_worker.
@@ -569,6 +571,81 @@ def _replacement_worker(ctx: MooncakePGWorkerContext, rank_one_exited) -> None:
     )
 
 
+def _repeated_replacement_worker(ctx: MooncakePGWorkerContext, slot_freed) -> None:
+    """Gives rank 1's slot to a new process twice.
+
+    Each replacement retires the survivors' mapping of the process before, and
+    the survivors keep it open. After two kept mappings of the slot, they map
+    no further process in it: they send the last one's pieces through Transfer
+    Engine, while it still stores into them through its own mappings.
+    `slot_freed[i]` is set once the i-th process of the slot has exited.
+    """
+    _use_legacy_worker("auto")
+    # Count the mappings from the INFO log, as in _routing_worker.
+    os.environ.pop("MC_LOG_DIR", None)
+    os.environ["MC_LOG_LEVEL"] = "INFO"
+    if ctx.proc_rank == REPLACED_RANK:
+        occupant = 0
+    elif ctx.proc_rank >= ctx.world_size:
+        occupant = ctx.proc_rank - ctx.world_size + 1
+    else:
+        occupant = None
+    rank = REPLACED_RANK if occupant is not None else ctx.rank
+    errors = []
+    lines = []
+    with native_stderr(lines):
+        if occupant:
+            if not slot_freed[occupant - 1].wait(timeout=240.0):
+                raise TimeoutError("timed out waiting for the slot to be freed")
+            device = ctx.init_group(rank=rank, is_extension=True)
+            pg.join_group(ctx.get_backend())
+        else:
+            device = ctx.init_group()
+        backend = ctx.get_backend()
+        ops = _ReplacementCollectives(device, rank, ctx.world_size)
+        for round_index in range(len(slot_freed) + 1):
+            if occupant is not None and round_index != occupant:
+                continue
+            if occupant is None and round_index:
+                if not slot_freed[round_index - 1].wait(timeout=120.0):
+                    raise TimeoutError("timed out waiting for the slot to be freed")
+                wait_until(
+                    lambda: pg.get_peer_state(backend, [REPLACED_RANK])[0],
+                    timeout_s=60.0,
+                    poll_interval_s=0.05,
+                    description=f"rank {rank} waiting for replacement {round_index}",
+                )
+                response = pg.activate_ranks(backend, [REPLACED_RANK])
+                assert response.status == pg.ProposalStatus.Applied, (
+                    "activating the replacement should apply, "
+                    f"got {response.status}: {response.reject_reason}"
+                )
+            salt = 100 * round_index
+            ops.fill(salt)
+            ops.run()
+            torch.cuda.synchronize(device)
+            ops.check(errors, f"round {round_index}", salt)
+        if occupant is not None and occupant < len(slot_freed):
+            response = pg.deactivate_ranks(backend, [REPLACED_RANK])
+            assert response.status == pg.ProposalStatus.Applied, (
+                "self-deactivation should apply, "
+                f"got {response.status}: {response.reject_reason}"
+            )
+            dist.destroy_process_group()
+    ctx.record_result(
+        {
+            "role": "survivor" if occupant is None else "occupant",
+            "errors": errors,
+            "mapped_peers": sum(PEER_COPY_LOG in line for line in lines),
+            "mapped_replaced_rank": sum(
+                f"rank {REPLACED_RANK} {PEER_COPY_LOG}" in line for line in lines
+            ),
+            "kept_limit": sum(KEPT_LIMIT_LOG in line for line in lines),
+            "unmapped_peers": sum(UNMAPPED_PEER_LOG in line for line in lines),
+        }
+    )
+
+
 @contextmanager
 def _preload_ipc_open_fault():
     """Builds the cudaIpcOpenMemHandle shim and preloads it into the workers
@@ -791,6 +868,37 @@ class TestMooncakePGPeerCopyCUDA(MooncakePGCUDABackendTestCase):
                 self.assertEqual(row["mapped_replaced_rank"], 2, f"rank {row['rank']}")
             elif row["role"] == "replacement":
                 self.assertEqual(row["mapped_peers"], self.world_size - 1)
+
+    def test_peer_slot_unmapped_after_two_replacements(self) -> None:
+        # Without NVLink nothing is mapped, so nothing could be kept.
+        if not _all_pairs_have_nvlink(self.world_size):
+            self.skipTest("peer copies need NVLink between all ranks")
+        context = mp.get_context("spawn")
+        slot_freed = (context.Event(), context.Event())
+        rows = self.spawn_backend_and_collect(
+            _repeated_replacement_worker,
+            slot_freed,
+            nprocs=self.world_size + 2,
+            timeout_s=300.0,
+            # The processes that leave cannot signal once their teardown has run.
+            process_exit_events={
+                REPLACED_RANK: slot_freed[0],
+                self.world_size: slot_freed[1],
+            },
+        )
+        self.assert_no_errors(rows)
+        for row in rows:
+            rank = row["rank"]
+            self.assertEqual(row["unmapped_peers"], 0, f"rank {rank}")
+            if row["role"] == "survivor":
+                # The first two processes of rank 1, not the third.
+                self.assertEqual(row["mapped_replaced_rank"], 2, f"rank {rank}")
+                self.assertEqual(row["kept_limit"], 1, f"rank {rank}")
+            else:
+                self.assertEqual(
+                    row["mapped_peers"], self.world_size - 1, f"rank {rank}"
+                )
+                self.assertEqual(row["kept_limit"], 0, f"rank {rank}")
 
     def test_collective_routing_after_failed_peer_import(self) -> None:
         # Without NVLink a rank imports nothing, so nothing could fail.
