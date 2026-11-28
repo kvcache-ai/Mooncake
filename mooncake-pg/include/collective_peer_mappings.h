@@ -32,9 +32,9 @@ struct CollectivePeerTable {
     void* recvBuffers[kMaxNumRanks][2] = {};
 };
 
-// Mappings of the collective receive buffers of same-host peers whose GPUs are
-// connected to this one by NVLink, exported and imported through Transfer
-// Engine's device P2P API.
+// Mappings of the collective receive buffers of same-host peers whose GPUs this
+// one can access, by default only those connected to it by NVLink, exported
+// and imported through Transfer Engine's device P2P API.
 //
 // A communicator exports both receive buffers in its endpoint. Applying a
 // GroupView records the peers' exports and retires the mapping of a peer whose
@@ -64,10 +64,12 @@ class CollectivePeerMappings {
     CollectivePeerMappings& operator=(const CollectivePeerMappings&) = delete;
 
     // Exports both receive buffers of a GPU communicator, each buffer_size
-    // bytes. When they cannot be exported, logs why and leaves peer copies
+    // bytes. Of the peers' exports, only those of GPUs this one can access are
+    // mapped, and with `nvlink_only` only those of GPUs it reaches over NVLink.
+    // When the buffers cannot be exported, logs why and leaves peer copies
     // disabled, so every chunk keeps going through Transfer Engine writes.
     void initialize(int device_index, InGroupRank self_rank, void* recv_buffer0,
-                    void* recv_buffer1, size_t buffer_size);
+                    void* recv_buffer1, size_t buffer_size, bool nvlink_only);
 
     bool enabled() const { return enabled_.load(std::memory_order_acquire); }
 
@@ -119,8 +121,9 @@ class CollectivePeerMappings {
     InGroupRank self_rank_ = kInvalidInGroupRank;
     void* local_recv_buffers_[2] = {};
     CollectivePeerEndpoint local_endpoint_;
-    // Visible GPUs this GPU reaches over NVLink; only their exports are mapped.
-    std::vector<DeviceUUID> nvlink_peers_;
+    // Visible GPUs this GPU stores into (see initialize()); only their exports
+    // are mapped.
+    std::vector<DeviceUUID> copy_peers_;
     // replacedAt[j]: version at which rank j's last mapping was retired.
     uint64_t* replaced_at_host_ = nullptr;
     const uint64_t* replaced_at_device_ = nullptr;
