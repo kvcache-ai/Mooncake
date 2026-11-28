@@ -232,13 +232,26 @@ static std::atomic<KfdPinAnchorState> &kfdPinAnchorState() {
 
 static constexpr size_t kKfdPinProbeBytes = 64ull << 20;
 
-// Pins one page of a private, never-pinned allocation through dma-buf: a fixed
-// driver keeps KFD free VRAM flat, one that charges dma-buf pins twice drops it
-// by the whole allocation. A caller's buffer cannot serve, as it may already
-// be pinned or exceed the free VRAM that hipMemGetInfo clamps at 0. Anything
-// else, e.g. a concurrent allocation, leaves the decision to the next
-// registration.
-static KfdPinAnchorState probeKfdPin(ibv_pd *pd, int device) {
+// Strip trailing device index digits so mixed-vendor hosts (e.g. mlx5_0 +
+// ionic_0..7) probe one context per HCA driver family rather than repeating
+// identical probes across every port of the same driver.
+static std::string kfdPinProbeHcaFamily(const std::string &name) {
+    size_t end = name.size();
+    while (end > 0 && name[end - 1] >= '0' && name[end - 1] <= '9') --end;
+    return name.substr(0, end);
+}
+
+// Pins one page of a private, never-pinned allocation through dma-buf on one
+// context per HCA driver family: a fixed driver keeps KFD free VRAM flat, one
+// that charges dma-buf pins twice drops it by the whole allocation. Mixed-HCA
+// hosts (e.g. a dynamic-dmabuf mlx5 NIC listed before static-pin ionic NICs)
+// must probe each family, because any static-pinning HCA triggers the KFD
+// double-charge. A caller's buffer cannot serve, as it may already be pinned or
+// exceed the free VRAM that hipMemGetInfo clamps at 0. Anything else, e.g. a
+// concurrent allocation, leaves the decision to the next registration.
+static KfdPinAnchorState probeKfdPin(
+    const std::vector<std::pair<std::string, ibv_pd *>> &probe_pds,
+    int device) {
     HipDeviceGuard guard(device);
     void *buf = nullptr;
     if (!guard.set_ok() || hipMalloc(&buf, kKfdPinProbeBytes) != hipSuccess) {
@@ -250,44 +263,63 @@ static KfdPinAnchorState probeKfdPin(ibv_pd *pd, int device) {
     }
     DmabufExport exp;
     const int64_t size = kKfdPinProbeBytes;
-    int64_t drop = 0;
     KfdPinAnchorState result = kKfdPinUnprobed;
     if (RdmaContext::exportDmabuf(buf, kKfdPinProbeBytes, exp) == 0 &&
         exp.method == DmabufExport::Method::kDmabufReg) {
-        for (int attempt = 0; attempt < 3 && result == kKfdPinUnprobed;
-             ++attempt) {
-            size_t before = 0, after = 0, total = 0;
-            if (hipMemGetInfo(&before, &total) != hipSuccess ||
-                before < kKfdPinProbeBytes)
-                break;
-            ibv_mr *mr = ibv_reg_dmabuf_mr(pd, exp.offset, getpagesize(),
-                                           reinterpret_cast<uintptr_t>(buf),
-                                           exp.fd, IBV_ACCESS_LOCAL_WRITE);
-            if (!mr) break;
-            const bool measured = hipMemGetInfo(&after, &total) == hipSuccess;
-            if (int ret = ibv_dereg_mr(mr)) {
-                LOG(WARNING) << "Failed to deregister KFD pin probe MR: "
-                             << strerror(ret);
+        bool any_inconclusive = false;
+        for (const auto &[hca_name, pd] : probe_pds) {
+            int64_t drop = 0;
+            KfdPinAnchorState ctx_result = kKfdPinUnprobed;
+            for (int attempt = 0; attempt < 3 && ctx_result == kKfdPinUnprobed;
+                 ++attempt) {
+                size_t before = 0, after = 0, total = 0;
+                if (hipMemGetInfo(&before, &total) != hipSuccess ||
+                    before < kKfdPinProbeBytes)
+                    break;
+                ibv_mr *mr = ibv_reg_dmabuf_mr(pd, exp.offset, getpagesize(),
+                                               reinterpret_cast<uintptr_t>(buf),
+                                               exp.fd, IBV_ACCESS_LOCAL_WRITE);
+                if (!mr) break;
+                const bool measured =
+                    hipMemGetInfo(&after, &total) == hipSuccess;
+                if (int ret = ibv_dereg_mr(mr)) {
+                    LOG(WARNING) << "Failed to deregister KFD pin probe MR: "
+                                 << strerror(ret);
+                    break;
+                }
+                if (!measured) break;
+                drop = (int64_t)before - (int64_t)after;
+                if (std::llabs(drop) < size / 4)
+                    ctx_result = kKfdPinNoAnchor;
+                else if (std::llabs(drop - size) < size / 4)
+                    ctx_result = kKfdPinAnchor;
+            }
+            LOG(INFO) << "KFD pin probe (" << hca_name
+                      << "): a dma-buf pin of a private " << (size >> 20)
+                      << " MiB allocation lowered KFD free VRAM by "
+                      << drop / (1 << 20) << " MiB; "
+                      << (ctx_result == kKfdPinAnchor
+                              ? "holding one peer-memory pin per registered "
+                                "allocation"
+                          : ctx_result == kKfdPinNoAnchor
+                              ? "the driver counts it once, no anchor needed"
+                              : "inconclusive, probing again at the next "
+                                "registration");
+            if (ctx_result == kKfdPinAnchor) {
+                result = kKfdPinAnchor;
                 break;
             }
-            if (!measured) break;
-            drop = (int64_t)before - (int64_t)after;
-            if (std::llabs(drop) < size / 4)
-                result = kKfdPinNoAnchor;
-            else if (std::llabs(drop - size) < size / 4)
-                result = kKfdPinAnchor;
+            if (ctx_result == kKfdPinUnprobed) any_inconclusive = true;
         }
+        if (result != kKfdPinAnchor && !probe_pds.empty())
+            result = any_inconclusive ? kKfdPinUnprobed : kKfdPinNoAnchor;
+    } else {
+        LOG(INFO) << "KFD pin probe: dma-buf export unavailable on GPU "
+                  << device << "; inconclusive, probing again at the next "
+                  << "registration";
     }
     RdmaContext::closeDmabufExport(exp);
     (void)hipFree(buf);
-    LOG(INFO) << "KFD pin probe: a dma-buf pin of a private " << (size >> 20)
-              << " MiB allocation lowered KFD free VRAM by " << drop / (1 << 20)
-              << " MiB; "
-              << (result == kKfdPinAnchor ? "holding one peer-memory pin per "
-                                            "registered allocation"
-                  : result == kKfdPinNoAnchor
-                      ? "the driver counts it once, no anchor needed"
-                      : "inconclusive, probing again at the next registration");
     return result;
 }
 #endif
@@ -1566,15 +1598,22 @@ bool RdmaTransport::acquireKfdPinAnchor(void *addr, const DmabufExport &exp) {
     auto &state = kfdPinAnchorState();
     if (!exp.alloc_base || state.load() == kKfdPinNoAnchor) return false;
     if (state.load() == kKfdPinUnprobed) {
-        ibv_pd *pd = nullptr;
-        for (auto &context : context_list_)
-            if ((pd = context->pd())) break;
-        if (!pd) return false;
+        std::vector<std::pair<std::string, ibv_pd *>> probe_pds;
+        std::set<std::string> seen_families;
+        for (auto &context : context_list_) {
+            ibv_pd *pd = context->pd();
+            if (!pd) continue;
+            if (seen_families
+                    .insert(kfdPinProbeHcaFamily(context->deviceName()))
+                    .second)
+                probe_pds.emplace_back(context->deviceName(), pd);
+        }
+        if (probe_pds.empty()) return false;
         // HIP registrations wait here instead of pinning during the probe.
         static std::mutex probe_mutex;
         std::lock_guard<std::mutex> lock(probe_mutex);
         if (state.load() == kKfdPinUnprobed)
-            state.store(probeKfdPin(pd, exp.device));
+            state.store(probeKfdPin(probe_pds, exp.device));
         if (state.load() != kKfdPinAnchor) return false;
     }
 
