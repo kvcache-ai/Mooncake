@@ -224,34 +224,54 @@ registers their send, receive, and synchronization buffers.
 The worker records transfer failures in `failed_ranks_hint` and reports to the
 Agent; membership is not changed on the collective worker side.
 
-On CUDA, a GPU communicator also exports its two receive buffers in its group
-endpoint through Transfer Engine's device P2P API, and peers that report the
-same kernel boot ID and whose GPUs reach it over NVLink import them. For every
-chunk, a copy kernel on the collective's enqueue stream stores the local piece
-and the pieces for mapped peers directly into their receive buffers. A copy that
-stores into peers runs after the enqueue kernel, once the host worker has
-checked that those peers have read the buffer half's last run, the same check
-that precedes its own writes; a copy of the local piece alone runs before the
-chunk is handed to the host worker. The host worker writes only the remaining
-pieces, for peers on other hosts or peers that are not mapped, through Transfer
-Engine, and it still exchanges the peers' synchronization flags through Transfer
-Engine, so a collective completes as before. A local piece stored by a copy
-needs no loopback flag. Mappings are opened by the thread that issues
-collectives, never by the host worker, and stay open until the communicator
-shuts down. When a peer's endpoint changes to other buffers, its pieces of
-chunks resolved from the older mapping are sent through Transfer Engine instead.
-Set `MOONCAKE_PG_DISABLE_NVLINK_COPY=1` to send every chunk through Transfer
-Engine.
+On CUDA, a GPU communicator of the legacy collective path also exports its two
+receive buffers in its group endpoint through Transfer Engine's device P2P API,
+and peers that report the same kernel boot ID import them as the policy
+described below allows. For every chunk, a copy kernel on the collective's
+enqueue stream stores the local piece and the pieces for mapped peers directly
+into their receive buffers. A copy that stores into peers runs after the enqueue
+kernel, once the host worker has checked that those peers have read the buffer
+half's last run, the same check that precedes its own writes; a copy of the
+local piece alone runs before the chunk is handed to the host worker. The host
+worker writes only the remaining pieces, for peers on other hosts or peers that
+are not mapped, through Transfer Engine, and it still exchanges the peers'
+synchronization flags through Transfer Engine, so a collective completes as
+before. A local piece stored by a copy needs no loopback flag.
+
+Mappings are opened by the thread that issues collectives, never by the host
+worker and never during a stream capture. A communicator opens its peers'
+mappings when it is created or joins a group, so that a first collective issued
+under a capture finds them, and ranks already in a group open a joiner's
+mappings at their next collective outside a capture. When a peer's endpoint
+changes to other buffers, its pieces of chunks resolved from the older mapping
+are sent through Transfer Engine instead. No mapping is closed before the
+communicator shuts down: nothing tracks when the copies that passed their
+version check before a retirement, eager or in a graph replay, finish, and
+`cudaIpcCloseMemHandle` waits for every running kernel of the context and stalls
+launches from other threads meanwhile, while an enqueue kernel spins until its
+peers issue the collective, so closing a mapping while collectives are in flight
+could deadlock. Retired mappings are kept, and so are imports that cannot be
+used: one opened after the peer moved on, or one buffer of a peer whose other
+buffer failed to import.
+
+`MOONCAKE_PG_NVLINK_COPY` sets the policy. `auto`, the default, maps the peers
+whose GPUs this GPU reaches over NVLink (peer access with native atomics). `on`
+also maps the peers reachable only over PCIe; how well peer-to-peer over PCIe
+works depends on the host's topology, so `auto` leaves them out. `off` exports
+and maps nothing, so every chunk to and from that communicator, its own pieces
+included, goes through Transfer Engine.
 
 Nothing orders a peer's `cudaFree` of its buffers against this rank's use and
 `cudaIpcCloseMemHandle` of the mapping, and a departed peer's mapping is not
 retired until a later endpoint replaces it, so this rank's stores can go through
 a mapping whose exporter has freed the buffers or exited. CUDA leaves that order
 undefined. On driver 580.126.20 the calls returned success, the mapping kept the
-old pages, and new allocations in the exporter stayed clean. Other drivers were
-not tried. A retired mapping keeps the exporter's buffer allocated on its GPU
-until this rank's communicator shuts down. In that test every replaced peer left
-its two receive buffers, 32 MiB, allocated.
+old pages, new allocations in the exporter stayed clean, and each kept import
+held the exporter's two receive buffers, 32 MiB, allocated on its GPU until this
+rank's communicator shut down. Other drivers were not tried. So a communicator
+keeps at most two imports per peer slot (up to 64 MiB): after the second, it
+maps no later process in that slot, sends that slot's chunks through Transfer
+Engine, and logs a warning.
 
 ### P2P
 
@@ -530,7 +550,7 @@ The PG tests are the executable contracts for current behavior:
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `test_pg_init_functional.py`       | Initialization, single rank, subgroup creation, destruction, and reinitialization                                                    |
 | `test_pg_collectives.py`           | Collective coverage                                                                                                                  |
-| `test_pg_peer_copy.py`             | Same-host peer copies, Transfer Engine fallback, inactive rank slots, graph replay, peer replacement, failed imports, subgroups      |
+| `test_pg_peer_copy.py`             | Peer-copy policies, Transfer Engine fallback, inactive slots, graph replay, repeated peer replacement, failed imports, subgroups     |
 | `test_pg_p2p.py`                   | Direct and batched P2P, ordering, multiple senders, and failure detection                                                            |
 | `test_pg_elastic.py`               | Automatic and manual failure handling, scale-up, process replacement, graceful leave, subgroup extension, holes, and in-place rejoin |
 | `test_pg_inference_topologies.py`  | TP, PP, DP, EP, and prefill/decode group layouts                                                                                     |
