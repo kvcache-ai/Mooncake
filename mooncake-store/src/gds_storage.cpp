@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -13,21 +14,19 @@
 
 namespace mooncake {
 
-GdsStorageManager::Reservation::Reservation(
-    GdsStorageManager* manager, std::string key, GdsDescriptor descriptor,
-    offset_allocator::OffsetAllocationHandle&& allocation)
+GdsStorageManager::Reservation::Reservation(GdsStorageManager* manager,
+                                            PendingQueue queue_node,
+                                            GdsDescriptor descriptor)
     : manager_(manager),
-      key_(std::move(key)),
-      descriptor_(std::move(descriptor)),
-      allocation_(std::move(allocation)) {}
+      queue_node_(std::move(queue_node)),
+      descriptor_(std::move(descriptor)) {}
 
 GdsStorageManager::Reservation::~Reservation() { Reset(); }
 
 GdsStorageManager::Reservation::Reservation(Reservation&& other) noexcept
     : manager_(other.manager_),
-      key_(std::move(other.key_)),
-      descriptor_(std::move(other.descriptor_)),
-      allocation_(std::move(other.allocation_)) {
+      queue_node_(std::move(other.queue_node_)),
+      descriptor_(std::move(other.descriptor_)) {
     other.manager_ = nullptr;
 }
 
@@ -38,16 +37,15 @@ GdsStorageManager::Reservation& GdsStorageManager::Reservation::operator=(
     }
     Reset();
     manager_ = other.manager_;
-    key_ = std::move(other.key_);
+    queue_node_ = std::move(other.queue_node_);
     descriptor_ = std::move(other.descriptor_);
-    allocation_ = std::move(other.allocation_);
     other.manager_ = nullptr;
     return *this;
 }
 
 void GdsStorageManager::Reservation::Reset() {
     if (manager_) {
-        manager_->Abort(*this);
+        manager_->Preserve(*this);
     }
 }
 
@@ -74,7 +72,7 @@ tl::expected<uint64_t, ErrorCode> GdsStorageManager::AlignSize(uint64_t size) {
 
 tl::expected<void, ErrorCode> GdsStorageManager::Init(
     const std::string& file_path, uint64_t capacity,
-    const std::string& transport) {
+    const std::string& transport, uint64_t pending_limit_bytes) {
     namespace fs = std::filesystem;
     if (transport != "gds") {
         LOG(ERROR) << "Unsupported file offload transport: " << transport;
@@ -149,27 +147,76 @@ tl::expected<void, ErrorCode> GdsStorageManager::Init(
                   std::to_string(owner_client_id_.second);
     file_path_ = file_path;
     capacity_ = capacity;
+    stats_.pending_limit_bytes = pending_limit_bytes == 0
+                                     ? capacity
+                                     : std::min(capacity, pending_limit_bytes);
     segment_handle_ = segment;
     LOG(INFO) << "Initialized GDS file offload, path=" << file_path_
               << ", capacity=" << capacity_;
     return {};
 }
 
+void GdsStorageManager::SetWriteEpoch(std::optional<UUID> epoch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    write_epoch_ = std::move(epoch);
+}
+
+uint64_t GdsStorageManager::StartFloor(const UUID& epoch) const {
+    const auto first = active_starts_.lower_bound({epoch, 0});
+    if (first != active_starts_.end() && first->first == epoch) {
+        return first->second - 1;
+    }
+    return next_allocation_id_ - 1;
+}
+
+std::pair<UUID, uint64_t> GdsStorageManager::GetStartFloor() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!write_epoch_) return {};
+    return {*write_epoch_, StartFloor(*write_epoch_)};
+}
+
+void GdsStorageManager::FinishStart(const GdsDescriptor& descriptor) {
+    if (const auto& token = descriptor.write_token) {
+        active_starts_.erase({token->epoch, token->allocation_id});
+    }
+}
+
+uint64_t GdsStorageManager::ChargedBytes() const {
+    // The allocator accounts for the handle until its last read lease drops.
+    return allocator_
+               ? allocator_->get_metrics().allocated_size_ - confirmed_bytes_
+               : 0;
+}
+
 tl::expected<GdsStorageManager::Reservation, ErrorCode>
 GdsStorageManager::Reserve(const std::string& key, uint64_t value_size) {
-    auto allocated_size = AlignSize(value_size);
-    if (!allocated_size || allocated_size.value() > capacity_) {
-        return tl::unexpected(allocated_size ? ErrorCode::NO_AVAILABLE_HANDLE
-                                             : allocated_size.error());
-    }
+    auto aligned = AlignSize(value_size);
+    if (!aligned) return tl::unexpected(aligned.error());
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!allocator_ || reserved_keys_.count(key) != 0 ||
-        entries_.count(key) != 0) {
-        return tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+    if (!allocator_) return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+        return tl::unexpected(it->second.state == State::Confirmed
+                                  ? ErrorCode::OBJECT_ALREADY_EXISTS
+                                  : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    auto allocation = allocator_->allocate(allocated_size.value());
-    if (!allocation.has_value()) {
+    // The allocator rounds aligned requests up to a size bin. Charge exactly
+    // what the physical allocation consumes, including this rounding.
+    const auto bytes = allocator_->normalizedAllocationSize(*aligned);
+    if (bytes == 0 || bytes > capacity_) {
+        ++stats_.allocation_failures;
+        return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    if (bytes > stats_.pending_limit_bytes - ChargedBytes()) {
+        ++stats_.quota_rejections;
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (write_epoch_ && next_allocation_id_ == 0) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    auto allocation = allocator_->allocate(bytes);
+    if (!allocation) {
+        ++stats_.allocation_failures;
         return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     if (allocation->address() % kAlignment != 0) {
@@ -177,59 +224,149 @@ GdsStorageManager::Reserve(const std::string& key, uint64_t value_size) {
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    reserved_keys_.insert(key);
-    GdsDescriptor descriptor{owner_client_id_, storage_id_,
-                             generation_,      allocation->address(),
-                             value_size,       allocated_size.value()};
-    return Reservation(this, key, std::move(descriptor),
-                       std::move(allocation.value()));
+    GdsDescriptor descriptor{owner_client_id_,      storage_id_, generation_,
+                             allocation->address(), value_size,  bytes};
+    if (write_epoch_) {
+        const auto floor = StartFloor(*write_epoch_);
+        descriptor.write_token =
+            GdsWriteToken{*write_epoch_, next_allocation_id_++, floor};
+    }
+    auto handle = std::make_shared<offset_allocator::OffsetAllocationHandle>(
+        std::move(*allocation));
+    PendingQueue queue_node{key};
+    entries_.emplace(key, Entry{descriptor, std::move(handle)});
+    if (const auto& token = descriptor.write_token) {
+        try {
+            active_starts_.emplace(token->epoch, token->allocation_id);
+        } catch (...) {
+            entries_.erase(key);
+            throw;
+        }
+    }
+    return Reservation(this, std::move(queue_node), std::move(descriptor));
 }
 
-bool GdsStorageManager::Owns(const Reservation& reservation) const {
-    return reservation.manager_ == this && reservation.allocation_.has_value();
+GdsStorageManager::Entry* GdsStorageManager::FindReservation(
+    const Reservation& reservation) {
+    if (reservation.manager_ != this) return nullptr;
+    const auto it = entries_.find(reservation.queue_node_.front());
+    if (it == entries_.end() ||
+        it->second.descriptor != reservation.descriptor_)
+        return nullptr;
+    return &it->second;
+}
+
+void GdsStorageManager::Expose(Reservation& reservation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto* entry = FindReservation(reservation);
+        entry && entry->state == State::Reserved) {
+        entry->state = State::Exposed;
+    }
 }
 
 tl::expected<void, ErrorCode> GdsStorageManager::Commit(
     Reservation& reservation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!Owns(reservation) || reserved_keys_.count(reservation.key_) == 0) {
+    auto* entry = FindReservation(reservation);
+    if (!entry || entry->state != State::Exposed) {
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto allocation =
-        std::make_shared<offset_allocator::OffsetAllocationHandle>(
-            std::move(reservation.allocation_.value()));
-    entries_.emplace(reservation.key_, Entry{reservation.descriptor_,
-                                             std::move(allocation), true});
-    reserved_keys_.erase(reservation.key_);
-    reservation.manager_ = nullptr;
-    reservation.allocation_.reset();
+    entry->data_ready = true;
     return {};
 }
 
-void GdsStorageManager::Abort(Reservation& reservation) {
+void GdsStorageManager::Confirm(Reservation& reservation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!Owns(reservation)) {
+    auto* entry = FindReservation(reservation);
+    if (entry && entry->state == State::Exposed && entry->data_ready) {
+        FinishStart(entry->descriptor);
+        entry->state = State::Confirmed;
+        confirmed_bytes_ += entry->descriptor.allocated_size;
         reservation.manager_ = nullptr;
-        return;
     }
-    reserved_keys_.erase(reservation.key_);
-    reservation.allocation_.reset();
-    reservation.manager_ = nullptr;
+}
+
+void GdsStorageManager::Release(Reservation& reservation) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (FindReservation(reservation)) {
+        FinishStart(reservation.descriptor_);
+        entries_.erase(reservation.queue_node_.front());
+        reservation.manager_ = nullptr;
+    }
 }
 
 void GdsStorageManager::Preserve(Reservation& reservation) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!Owns(reservation)) {
-        return;
+    auto* entry = FindReservation(reservation);
+    if (!entry) return;
+    FinishStart(entry->descriptor);
+    if (entry->state == State::Exposed) {
+        entry->queue_position = reservation.queue_node_.begin();
+        pending_.splice(pending_.end(), reservation.queue_node_);
+        entry->pending_since = std::chrono::steady_clock::now();
+        entry->state = State::Pending;
+        stats_.pending_bytes += entry->descriptor.allocated_size;
+    } else if (entry->state == State::Reserved) {
+        entries_.erase(reservation.queue_node_.front());
     }
-    auto allocation =
-        std::make_shared<offset_allocator::OffsetAllocationHandle>(
-            std::move(reservation.allocation_.value()));
-    entries_.emplace(reservation.key_, Entry{reservation.descriptor_,
-                                             std::move(allocation), false});
-    reserved_keys_.erase(reservation.key_);
     reservation.manager_ = nullptr;
-    reservation.allocation_.reset();
+}
+
+std::vector<GdsStorageManager::Pending> GdsStorageManager::SnapshotPending(
+    size_t limit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto count = std::min(limit, pending_.size());
+    std::vector<Pending> snapshot;
+    snapshot.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (next_pending_ == pending_.end()) next_pending_ = pending_.begin();
+        const auto& key = *next_pending_++;
+        const auto& entry = entries_.at(key);
+        // Legacy descriptors can alias a later allocation at the same offset.
+        if (entry.descriptor.write_token) {
+            snapshot.push_back({key, entry.descriptor, entry.data_ready});
+        }
+    }
+    return snapshot;
+}
+
+bool GdsStorageManager::ResolvePending(const std::string& key,
+                                       const GdsDescriptor& descriptor,
+                                       bool committed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = entries_.find(key);
+    if (!descriptor.write_token || it == entries_.end()) return false;
+    auto& entry = it->second;
+    if (entry.state != State::Pending || entry.descriptor != descriptor ||
+        (committed && !entry.data_ready)) {
+        return false;
+    }
+    if (next_pending_ == entry.queue_position) ++next_pending_;
+    pending_.erase(entry.queue_position);
+    stats_.pending_bytes -= descriptor.allocated_size;
+    if (committed) {
+        entry.state = State::Confirmed;
+        confirmed_bytes_ += descriptor.allocated_size;
+        ++stats_.reconciled_committed;
+    } else {
+        entries_.erase(it);
+        ++stats_.reconciled_released;
+    }
+    return true;
+}
+
+GdsStorageManager::Stats GdsStorageManager::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stats snapshot = stats_;
+    snapshot.charged_bytes = ChargedBytes();
+    snapshot.pending_count = pending_.size();
+    if (!pending_.empty()) {
+        const auto age = std::chrono::steady_clock::now() -
+                         entries_.at(pending_.front()).pending_since;
+        snapshot.oldest_pending_age_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+    }
+    return snapshot;
 }
 
 bool GdsStorageManager::MatchesStorage(const GdsDescriptor& descriptor) const {
@@ -247,17 +384,8 @@ GdsStorageManager::AcquireRead(const std::string& key,
 
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = entries_.find(key);
-    if (it == entries_.end() || !it->second.finalized) {
-        return tl::unexpected(ErrorCode::INVALID_REPLICA);
-    }
-
-    const auto& current = it->second.descriptor;
-    if (current.owner_client_id != expected_descriptor.owner_client_id ||
-        current.storage_id != expected_descriptor.storage_id ||
-        current.storage_generation != expected_descriptor.storage_generation ||
-        current.value_offset != expected_descriptor.value_offset ||
-        current.value_size != expected_descriptor.value_size ||
-        current.allocated_size != expected_descriptor.allocated_size) {
+    if (it == entries_.end() || !it->second.data_ready ||
+        it->second.descriptor != expected_descriptor) {
         return tl::unexpected(ErrorCode::INVALID_REPLICA);
     }
 

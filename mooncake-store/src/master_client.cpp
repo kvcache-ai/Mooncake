@@ -121,6 +121,31 @@ struct RpcNameTraits<&WrappedMasterService::BatchPutRevoke> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::GetGdsWriteEpoch> {
+    static constexpr const char* value = "GetGdsWriteEpoch";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchFinalizeGdsWrites> {
+    static constexpr const char* value = "BatchFinalizeGdsWrites";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchReconcileGdsWrites> {
+    static constexpr const char* value = "BatchReconcileGdsWrites";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchAddFencedGdsReplicaStart> {
+    static constexpr const char* value = "BatchAddFencedGdsReplicaStart";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchCreateFencedGdsOnlyObjects> {
+    static constexpr const char* value = "BatchCreateFencedGdsOnlyObjects";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::RegisterGdsStorage> {
     static constexpr const char* value = "RegisterGdsStorage";
 };
@@ -940,6 +965,34 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
     return result;
 }
 
+tl::expected<UUID, ErrorCode> MasterClient::GetGdsWriteEpoch(
+    const std::string& storage_id, uint64_t generation) {
+    return invoke_rpc<&WrappedMasterService::GetGdsWriteEpoch, UUID>(
+        client_id_, storage_id, generation);
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchFinalizeGdsWrites(
+    const std::vector<ObjectMeta>& objects,
+    const std::vector<GdsDescriptor>& descriptors, ReplicaType type,
+    bool commit) {
+    return invoke_batch_rpc<&WrappedMasterService::BatchFinalizeGdsWrites,
+                            void>(objects.size(), client_id_, objects,
+                                  descriptors, type, commit,
+                                  tenant_id_.value());
+}
+
+std::vector<tl::expected<GdsReconcileDecision, ErrorCode>>
+MasterClient::BatchReconcileGdsWrites(
+    const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const std::vector<uint8_t>& locally_committed,
+    const std::pair<UUID, uint64_t>& start_floor) {
+    return invoke_batch_rpc<&WrappedMasterService::BatchReconcileGdsWrites,
+                            GdsReconcileDecision>(
+        keys.size(), client_id_, keys, descriptors, locally_committed,
+        tenant_id_.value(), start_floor);
+}
+
 tl::expected<void, ErrorCode> MasterClient::RegisterGdsStorage(
     const std::string& storage_id, uint64_t storage_generation) {
     return invoke_rpc<&WrappedMasterService::RegisterGdsStorage, void>(
@@ -956,6 +1009,13 @@ std::vector<tl::expected<void, ErrorCode>>
 MasterClient::BatchAddGdsReplicaStart(
     const std::vector<std::string>& keys,
     const std::vector<GdsDescriptor>& descriptors) {
+    if (std::any_of(
+            descriptors.begin(), descriptors.end(),
+            [](const GdsDescriptor& d) { return d.write_token.has_value(); })) {
+        return invoke_batch_rpc<
+            &WrappedMasterService::BatchAddFencedGdsReplicaStart, void>(
+            keys.size(), client_id_, keys, descriptors, tenant_id_.value());
+    }
     return invoke_batch_rpc<&WrappedMasterService::BatchAddGdsReplicaStart,
                             void>(keys.size(), client_id_, keys, descriptors,
                                   tenant_id_.value());
@@ -966,6 +1026,14 @@ MasterClient::BatchCreateGdsOnlyObjects(
     const std::vector<std::string>& keys,
     const std::vector<GdsDescriptor>& descriptors,
     const ReplicateConfig& config) {
+    if (std::any_of(
+            descriptors.begin(), descriptors.end(),
+            [](const GdsDescriptor& d) { return d.write_token.has_value(); })) {
+        return invoke_batch_rpc<
+            &WrappedMasterService::BatchCreateFencedGdsOnlyObjects, void>(
+            keys.size(), client_id_, keys, descriptors, config,
+            tenant_id_.value());
+    }
     return invoke_batch_rpc<&WrappedMasterService::BatchCreateGdsOnlyObjects,
                             void>(keys.size(), client_id_, keys, descriptors,
                                   config, tenant_id_.value());

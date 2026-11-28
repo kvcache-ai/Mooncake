@@ -59,6 +59,30 @@ export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=4294967296
   it re-registers the open file with the same generation. Restarting the
   client creates a new file generation.
 
+### Pending writes and SSD space reclamation
+
+Upgrade the master before enabling GDS on an updated client. The client
+negotiates a write epoch when registering its file, and gives each allocation
+a distinct ID. If a create or finalize reply is lost, the PUT reports its
+error and the client retains the extent for background reconciliation. A
+retry for the same key while it is pending returns
+`UNAVAILABLE_IN_CURRENT_STATUS`.
+
+To bound the amount of SSD space at risk during an outage, set
+`MOONCAKE_GDS_PENDING_LIMIT_BYTES` to a positive number of bytes up to the
+file capacity (the default). Admission charges aligned allocations, including
+in-flight writes. Confirmed replicas still occupy space in the file. When
+the budget is full, existing reads and reconciliation can continue.
+
+The client polls the master in batches of up to 64 with a 1–30 second retry
+interval. A published replica keeps its local data. Reuse requires master
+confirmation that the allocation is retired and completion of local reads
+holding a lease. In HA mode, release requires a fenced leader view and a
+durable ordered-log acknowledgement. Without that evidence, the client
+keeps the allocation pending. Inspect `mooncake_gds_pending_bytes`,
+`mooncake_gds_oldest_pending_age_ms` and `mooncake_gds_quota_rejections_total`
+in the client metrics when diagnosing pressure.
+
 ### Concurrent reads, writes and shutdown
 
 Store readers and writers sharing a TENT engine use one cuFile batch at a

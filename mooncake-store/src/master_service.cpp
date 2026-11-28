@@ -5501,11 +5501,37 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
     return result;
 }
 
+namespace {
+// A legacy ALL/GDS finalizer cannot decide the fate of a fenced allocation.
+// A fenced finalizer also guards split MEMORY/NOF/DFS actions for this write.
+bool MatchesGdsFinalize(const ObjectMetadata& metadata, ReplicaType type,
+                        const GdsDescriptor* expected) {
+    for (const auto& r : metadata.GetAllReplicas()) {
+        if (!r.is_gds_replica()) continue;
+        const auto& actual = r.get_gds_descriptor();
+        if (expected) return expected->write_token && actual == *expected;
+        return !actual.write_token ||
+               (type != ReplicaType::ALL && type != ReplicaType::GDS);
+    }
+    return expected == nullptr;
+}
+}  // namespace
+
 auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                           const TenantId& tenant_id, ReplicaType replica_type)
+                           const TenantId& tenant_id, ReplicaType replica_type,
+                           const GdsDescriptor* expected_gds)
     -> tl::expected<void, ErrorCode> {
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    std::shared_lock storage_lock(gds_storage_mutex_, std::defer_lock);
+    if (expected_gds) {
+        storage_lock.lock();
+        const auto it = gds_storages_.find(client_id);
+        if (it == gds_storages_.end() || !expected_gds->write_token ||
+            !it->second.AllowsStart(*expected_gds, client_id)) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
+    }
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
@@ -5520,6 +5546,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
 
+    if (!MatchesGdsFinalize(metadata, replica_type, expected_gds)) {
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     auto is_target_replica = [replica_type](const Replica& replica) {
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
@@ -5812,10 +5841,33 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
 
 auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               const TenantId& tenant_id,
-                              ReplicaType replica_type)
+                              ReplicaType replica_type,
+                              const GdsDescriptor* expected_gds, bool reconcile)
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    std::unique_lock storage_lock(gds_storage_mutex_, std::defer_lock);
+    GdsStorageIdentity* storage = nullptr;
+    GdsStorageIdentity::TokenKey token_key{};
+    if (expected_gds) {
+        storage_lock.lock();
+        const auto it = gds_storages_.find(client_id);
+        if (it == gds_storages_.end() || !expected_gds->write_token ||
+            !it->second.Matches(*expected_gds, client_id)) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
+        storage = &it->second;
+        const auto& token = *expected_gds->write_token;
+        if (token.epoch == UUID{} || token.allocation_id == 0 ||
+            storage->write_epoch == UUID{} ||
+            (!reconcile && token.epoch != storage->write_epoch)) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
+        token_key = {token.epoch, token.allocation_id};
+        if (storage->retired.contains(token_key)) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
+    }
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
         LOG(INFO) << "key=" << key << ", info=object_not_found";
@@ -5834,6 +5886,9 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
+    if (!MatchesGdsFinalize(metadata, replica_type, expected_gds)) {
+        return tl::unexpected(ErrorCode::INVALID_WRITE);
+    }
     auto processing_rep =
         metadata.GetFirstReplica([replica_type](const Replica& replica) {
             if (replica_type == ReplicaType::ALL) {
@@ -5861,6 +5916,23 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return r.type() == replica_type;
     };
 
+    std::shared_ptr<std::atomic<bool>> durable;
+    if (storage && (replica_type == ReplicaType::ALL ||
+                    replica_type == ReplicaType::GDS)) {
+        if ((enable_ha_ && view_version_ == 0) ||
+            ((enable_ha_ || enable_oplog_) &&
+             (!enable_oplog_ || !ordered_oplog_writer_))) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        if (expected_gds->write_token->epoch == storage->write_epoch) {
+            storage->start_floor = std::max(
+                storage->start_floor, expected_gds->write_token->start_floor);
+        }
+        if (!storage->HasRetirementRoom()) {
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        durable = std::make_shared<std::atomic<bool>>(false);
+    }
     if (enable_oplog_ && ordered_oplog_writer_) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
@@ -5871,39 +5943,45 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         }
         metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
             removed_ids.push_back(r.id());
-            r.mark_removed();
         });
-        metadata.ClearPendingSoftPinIfNoViableReplica();
-        metadata.ClearSessionTagIfNoViableReplica();
-
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
-        if (remaining.empty()) {
-            persist_result = AppendReservedOpLogWithDurableFinalize(
-                std::move(reservation.value()), OpType::REMOVE,
-                tenant_id.value(), key, {},
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
-        } else {
-            persist_result = AppendReservedOpLogWithDurableFinalize(
-                std::move(reservation.value()), OpType::PUT_END,
-                tenant_id.value(), key,
-                SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
-                                                                remaining),
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
-        }
-        if (!persist_result) {
-            return tl::make_unexpected(persist_result.error());
+        auto mark_removed = [&] {
+            metadata.VisitReplicas(target_pred,
+                                   [](Replica& r) { r.mark_removed(); });
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
+        };
+        if (!durable) mark_removed();
+        auto callback = [this, durable, removed_ids = std::move(removed_ids)](
+                            const OpLogEntry& entry) {
+            FinalizeRemovedReplicasAfterDurable(entry, removed_ids);
+            if (durable) durable->store(true);
+        };
+        auto persist = AppendReservedOpLogWithDurableFinalize(
+            std::move(reservation.value()),
+            remaining.empty() ? OpType::REMOVE : OpType::PUT_END,
+            tenant_id.value(), key,
+            remaining.empty() ? std::string{}
+                              : SerializeMetadataForOpLogFromReplicaDescriptors(
+                                    metadata, remaining),
+            std::move(callback));
+        if (!persist) return tl::unexpected(persist.error());
+        if (durable) {
+            // A retryable enqueue failure must leave the exact replica
+            // PROCESSING. The durable callback takes this same object lock
+            // before removing it.
+            mark_removed();
+            storage->retired.emplace(
+                token_key, GdsRetirement{object_id, *expected_gds, durable});
+            return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         return {};
     }
 
+    if (durable) {
+        durable->store(true);
+        storage->retired.emplace(
+            token_key, GdsRetirement{object_id, *expected_gds, durable, true});
+    }
     EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
     metadata.ClearPendingSoftPinIfNoViableReplica();
     metadata.ClearSessionTagIfNoViableReplica();
@@ -5952,6 +6030,177 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPutRevoke(
             PutRevoke(client_id, key, tenant_id, replica_type));
     }
     return results;
+}
+
+tl::expected<UUID, ErrorCode> MasterService::GetGdsWriteEpoch(
+    const UUID& client_id, const std::string& storage_id, uint64_t generation) {
+    std::shared_lock state_lock(master_state_mutex_);
+    std::unique_lock storage_lock(gds_storage_mutex_);
+    auto it = gds_storages_.find(client_id);
+    if (it == gds_storages_.end() || it->second.retiring ||
+        !it->second.registered->load() ||
+        !it->second.owner_session->IsServing() ||
+        it->second.storage_id != storage_id ||
+        it->second.generation != generation) {
+        return tl::unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    auto& epoch = it->second.write_epoch;
+    if (epoch == UUID{}) epoch = generate_uuid();
+    return epoch;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterService::BatchFinalizeGdsWrites(
+    const UUID& client_id, const std::vector<ObjectMeta>& objects,
+    const std::vector<GdsDescriptor>& descriptors, ReplicaType type,
+    bool commit, const TenantId& tenant_id) {
+    if (objects.size() != descriptors.size()) {
+        return {objects.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(objects.size());
+    for (size_t i = 0; i < objects.size(); ++i) {
+        results.emplace_back(commit
+                                 ? PutEnd(client_id, objects[i], tenant_id,
+                                          type, &descriptors[i])
+                                 : PutRevoke(client_id, objects[i].key,
+                                             tenant_id, type, &descriptors[i]));
+    }
+    return results;
+}
+
+std::vector<tl::expected<GdsReconcileDecision, ErrorCode>>
+MasterService::BatchReconcileGdsWrites(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const std::vector<uint8_t>& locally_committed, const TenantId& tenant_id,
+    const std::pair<UUID, uint64_t>& start_floor) {
+    if (keys.size() != descriptors.size() ||
+        keys.size() != locally_committed.size()) {
+        return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    std::vector<tl::expected<GdsReconcileDecision, ErrorCode>> results;
+    results.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (locally_committed[i] > 1) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
+            continue;
+        }
+        results.emplace_back(ReconcileGdsWrite(
+            client_id, keys[i], descriptors[i], locally_committed[i] != 0,
+            tenant_id, start_floor));
+    }
+    return results;
+}
+
+tl::expected<GdsReconcileDecision, ErrorCode> MasterService::ReconcileGdsWrite(
+    const UUID& client_id, const std::string& key, const GdsDescriptor& d,
+    bool locally_committed, const TenantId& tenant_id,
+    const std::pair<UUID, uint64_t>& start_floor) {
+    if (!d.write_token || d.write_token->epoch == UUID{} ||
+        d.write_token->allocation_id == 0 || d.owner_client_id != client_id) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    {
+        std::shared_lock state_lock(master_state_mutex_);
+        // All Start handlers hold this lock shared through metadata
+        // publication. Taking it exclusively linearizes retirement with late
+        // Start delivery.
+        std::unique_lock storage_lock(gds_storage_mutex_);
+        const auto it = gds_storages_.find(client_id);
+        if (it == gds_storages_.end() || it->second.write_epoch == UUID{} ||
+            !it->second.Matches(d, client_id)) {
+            return GdsReconcileDecision::Retry;
+        }
+        auto& storage = it->second;
+        if (start_floor.first == storage.write_epoch) {
+            storage.start_floor =
+                std::max(storage.start_floor, start_floor.second);
+        }
+        const GdsStorageIdentity::TokenKey token{d.write_token->epoch,
+                                                 d.write_token->allocation_id};
+        auto fence = storage.retired.find(token);
+        if (fence != storage.retired.end()) {
+            auto& retired = fence->second;
+            if (retired.object.tenant_id != object_id.tenant_id ||
+                retired.object.user_key != key || retired.descriptor != d) {
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            if (!retired.durable->load()) return GdsReconcileDecision::Retry;
+            retired.release_reported = true;
+            return GdsReconcileDecision::Release;
+        }
+        // Preserve unpublished/transitioning state for inspection. A normal
+        // read accessor would clean invalid metadata and lose this distinction.
+        MetadataAccessorRW accessor(
+            this, object_id,
+            MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+        Replica* exact = nullptr;
+        if (accessor.IsPublished()) {
+            exact = accessor.Get().GetFirstReplica([&](const Replica& r) {
+                if (!r.is_gds_replica()) return false;
+                const auto& actual = r.get_gds_descriptor();
+                return actual.write_token &&
+                       actual.write_token->epoch == token.first &&
+                       actual.write_token->allocation_id == token.second;
+            });
+            if (exact && exact->get_gds_descriptor() != d) {
+                // A reused token with a conflicting extent is a protocol
+                // error, never evidence that the caller can release it.
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+        }
+        if (exact && exact->is_completed()) {
+            return locally_committed ? GdsReconcileDecision::Keep
+                                     : GdsReconcileDecision::Retry;
+        }
+        if (!exact) {
+            if (!storage.HasRetirementRoom())
+                return GdsReconcileDecision::Retry;
+            auto durable = std::make_shared<std::atomic<bool>>(false);
+            if (enable_ha_ || enable_oplog_) {
+                if (!enable_oplog_ || !ordered_oplog_writer_ ||
+                    (enable_ha_ && view_version_ == 0)) {
+                    return GdsReconcileDecision::Retry;
+                }
+                OpType op = OpType::REMOVE;
+                std::string payload;
+                if (accessor.IsPublished()) {
+                    const auto& current = accessor.Get();
+                    if (accessor.GetState().HasWorkInFlight() ||
+                        !current.IsValid() ||
+                        current.TotalLength() != current.GetPart(0).length() ||
+                        !current.AllReplicas(&Replica::fn_is_completed)) {
+                        return GdsReconcileDecision::Retry;
+                    }
+                    // Record the replacement exactly as published. Its durable
+                    // image prevents replay from resurrecting the old offset.
+                    op = OpType::PUT_END;
+                    payload = SerializeMetadataForOpLog(current);
+                }
+                auto enqueued = AppendOpLogWithDurableFinalize(
+                    op, object_id.tenant_id.value(), key, payload,
+                    [durable](const OpLogEntry&) { durable->store(true); });
+                if (!enqueued) return tl::unexpected(enqueued.error());
+            } else {
+                durable->store(true);
+            }
+            const bool ready = durable->load();
+            storage.retired.emplace(
+                token, GdsRetirement{object_id, d, durable, ready});
+            return ready ? GdsReconcileDecision::Release
+                         : GdsReconcileDecision::Retry;
+        }
+        // COMMITTING/REMOVED can still be owned by another HA transition.
+        if (!exact->is_processing()) return GdsReconcileDecision::Retry;
+    }
+    // Drop locks before invoking the normal guarded revoke, which rechecks both
+    // the exact descriptor and the current object publication under the shard.
+    auto revoked =
+        PutRevoke(client_id, key, tenant_id, ReplicaType::GDS, &d, true);
+    return revoked ? GdsReconcileDecision::Release
+                   : GdsReconcileDecision::Retry;
 }
 
 tl::expected<void, ErrorCode> MasterService::RegisterGdsStorage(
@@ -6026,7 +6275,7 @@ MasterService::BatchAddGdsReplicaStart(
     results.reserve(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
         const auto& d = descriptors[i];
-        if (!it->second.Matches(d, client_id)) {
+        if (!it->second.AllowsStart(d, client_id)) {
             results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
             continue;
         }
@@ -6053,6 +6302,11 @@ MasterService::BatchAddGdsReplicaStart(
             } else {
                 results.emplace_back(tl::unexpected(ErrorCode::INVALID_PARAMS));
             }
+            continue;
+        }
+        if (d.write_token &&
+            d.write_token->allocation_id <= it->second.start_floor) {
+            results.emplace_back(tl::unexpected(ErrorCode::INVALID_WRITE));
             continue;
         }
         if (!accessor.InProcessing()) {
@@ -6091,7 +6345,7 @@ tl::expected<void, ErrorCode> MasterService::CreateGdsOnlyObject(
         std::shared_lock storage_lock(gds_storage_mutex_);
         const auto it = gds_storages_.find(client_id);
         if (it == gds_storages_.end() ||
-            !it->second.Matches(descriptor, client_id)) {
+            !it->second.AllowsStart(descriptor, client_id)) {
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         MetadataAccessorRW accessor(this, object_id,
@@ -6099,7 +6353,19 @@ tl::expected<void, ErrorCode> MasterService::CreateGdsOnlyObject(
         if (auto admitted = accessor.Grow(0); !admitted)
             return tl::unexpected(admitted.error());
         if (accessor.IsPublished()) {
+            if (descriptor.write_token &&
+                accessor.Get().HasReplica([&](const Replica& r) {
+                    return r.is_gds_replica() &&
+                           r.get_gds_descriptor() == descriptor &&
+                           (r.is_processing() || r.is_completed());
+                })) {
+                return {};
+            }
             return tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        if (descriptor.write_token &&
+            descriptor.write_token->allocation_id <= it->second.start_floor) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
         }
         std::vector<Replica> replicas;
         replicas.emplace_back(descriptor, ReplicaStatus::PROCESSING,

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "rpc_types.h"
 
 namespace mooncake {
 
@@ -38,7 +39,109 @@ struct ReplicaDescriptorBeforeGds {
     ReplicaStatus status;
 };
 YLT_REFL(ReplicaDescriptorBeforeGds, id, descriptor, status);
+
+struct GdsDescriptorBeforeFencing {
+    UUID owner;
+    std::string storage;
+    uint64_t generation, offset, size, allocated;
+};
+YLT_REFL(GdsDescriptorBeforeFencing, owner, storage, generation, offset, size,
+         allocated);
+
+struct DiskDescriptorBeforeFencing {
+    std::string file_path;
+    uint64_t object_size;
+    struct_pack::compatible<GdsDescriptorBeforeFencing, 5> gds;
+};
+YLT_REFL(DiskDescriptorBeforeFencing, file_path, object_size, gds);
+
+struct ReplicaDescriptorBeforeFencing {
+    ReplicaID id;
+    std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptorBeforeFencing,
+                 LocalDiskDescriptor, DistributedFSDescriptor>
+        descriptor;
+    ReplicaStatus status;
+};
+YLT_REFL(ReplicaDescriptorBeforeFencing, id, descriptor, status);
 }  // namespace
+
+TEST(GdsDescriptorWireTest, FencedBatchesRoundTripAndLegacyStartsHaveNoToken) {
+    GdsDescriptor d{generate_uuid(), "store", 3, 4096, 4096, 4096};
+    const auto epoch = generate_uuid();
+    d.write_token = GdsWriteToken{epoch, 1};
+    auto other = d;
+    other.write_token = GdsWriteToken{epoch, 2};
+    const std::vector<GdsDescriptor> batch{d, other};
+    auto decoded = struct_pack::deserialize<std::vector<GdsDescriptor>>(
+        struct_pack::serialize(batch));
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(batch, *decoded);
+
+    GdsDescriptorBeforeFencing legacy{
+        d.owner_client_id, "store", 3, 4096, 4096, 4096};
+    auto current =
+        struct_pack::deserialize<GdsDescriptor>(struct_pack::serialize(legacy));
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->value_offset, d.value_offset);
+    EXPECT_FALSE(current->write_token.has_value());
+}
+
+TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
+    GdsDescriptor d{generate_uuid(), "store", 3, 4096, 4096, 4096};
+    Replica::Descriptor tokenless;
+    tokenless.set_gds_descriptor(d);
+    tokenless.status = ReplicaStatus::COMPLETE;
+    d.write_token = GdsWriteToken{generate_uuid(), 21, 19};
+    Replica::Descriptor fenced = tokenless;
+    fenced.set_gds_descriptor(d);
+    auto direct = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(fenced));
+    ASSERT_TRUE(direct);
+    ASSERT_TRUE(direct->is_gds_replica());
+    EXPECT_EQ(direct->get_gds_descriptor(), d);
+
+    Replica::Descriptor plain = tokenless;
+    plain.descriptor_variant = DiskDescriptor{"/disk/key", 42};
+    GetReplicaListResponse query({plain, fenced, tokenless, fenced}, 88, 17);
+    query.resolved_tenant_id = "tenant";
+    using BatchResponse =
+        std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>;
+    BatchResponse batch{tl::unexpected(ErrorCode::OBJECT_NOT_FOUND), query};
+    auto decoded =
+        struct_pack::deserialize<BatchResponse>(struct_pack::serialize(batch));
+    ASSERT_TRUE(decoded);
+    ASSERT_EQ(decoded->size(), 2u);
+    ASSERT_FALSE(decoded->at(0));
+    EXPECT_EQ(decoded->at(0).error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE(decoded->at(1));
+    const auto& result = *decoded->at(1);
+    ASSERT_EQ(4u, result.replicas.size());
+    EXPECT_TRUE(result.replicas[0].is_disk_replica());
+    ASSERT_TRUE(result.replicas[1].is_gds_replica());
+    EXPECT_EQ(result.replicas[1].get_gds_descriptor(), d);
+    ASSERT_TRUE(result.replicas[2].is_gds_replica());
+    EXPECT_FALSE(result.replicas[2].get_gds_descriptor().write_token);
+    EXPECT_EQ(result.replicas[3].get_gds_descriptor(), d);
+    EXPECT_EQ(result.lease_ttl_ms, 88u);
+    EXPECT_EQ(result.object_checksum, 17u);
+
+    // The old GDS reader still sees the six original fields. Its serialized
+    // replica can be read back without inventing a token for that allocation.
+    auto legacy = struct_pack::deserialize<ReplicaDescriptorBeforeFencing>(
+        struct_pack::serialize(fenced));
+    ASSERT_TRUE(legacy);
+    const auto* disk =
+        std::get_if<DiskDescriptorBeforeFencing>(&legacy->descriptor);
+    ASSERT_NE(disk, nullptr);
+    ASSERT_TRUE(disk->gds);
+    EXPECT_EQ(disk->gds->generation, d.storage_generation);
+    EXPECT_EQ(disk->gds->offset, d.value_offset);
+    auto restored = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*legacy));
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->is_gds_replica());
+    EXPECT_EQ(restored->get_gds_descriptor(), tokenless.get_gds_descriptor());
+}
 
 TEST(GdsDescriptorWireTest, LegacyReadersNeverReceiveTheBackingFile) {
     GdsDescriptor gds{generate_uuid(), "local-storage", 7, 4096, 4096, 4096};

@@ -4,6 +4,7 @@
 #include <glog/logging.h>
 
 #include "ascii_string.h"
+#include "environment_value_parser.h"
 #include "allocator.h"
 #include "segment.h"
 #include "nof/nof_runtime.h"
@@ -21,6 +22,7 @@
 #include <future>
 #include <iomanip>
 #include <limits>
+#include <map>
 #if defined(__linux__)
 #include <numa.h>
 #endif
@@ -503,6 +505,11 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    if (gds_reconciler_.joinable()) {
+        gds_reconciler_.request_stop();
+        gds_reconciler_.join();
+    }
+
     task_poll_running_ = false;
     if (task_poll_thread_.joinable()) {
         task_poll_thread_.join();
@@ -1268,7 +1275,18 @@ tl::expected<void, ErrorCode> Client::ConfigureFileOffload(
         }
         auto storage =
             std::make_unique<GdsStorageManager>(*transfer_engine_, client_id_);
-        auto init_result = storage->Init(file_path, capacity, transport);
+        uint64_t pending_limit = capacity;
+        if (const char* raw = std::getenv("MOONCAKE_GDS_PENDING_LIMIT_BYTES")) {
+            auto limit = TryParseEnvironmentValue<uint64_t>(raw);
+            if (!limit || *limit == 0 || *limit > capacity) {
+                LOG(ERROR) << "MOONCAKE_GDS_PENDING_LIMIT_BYTES must be in "
+                              "[1, file capacity]";
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            pending_limit = *limit;
+        }
+        auto init_result =
+            storage->Init(file_path, capacity, transport, pending_limit);
         if (!init_result) {
             return tl::unexpected(init_result.error());
         }
@@ -1277,7 +1295,17 @@ tl::expected<void, ErrorCode> Client::ConfigureFileOffload(
         if (!register_result) {
             return tl::unexpected(register_result.error());
         }
+        auto epoch = master_client_.GetGdsWriteEpoch(storage->storage_id(),
+                                                     storage->generation());
+        if (!epoch) {
+            (void)master_client_.UnregisterGdsStorage(storage->storage_id(),
+                                                      storage->generation());
+            return tl::unexpected(epoch.error());
+        }
+        storage->SetWriteEpoch(*epoch);
         gds_storage_ = std::move(storage);
+        gds_reconciler_ = std::jthread(
+            [this](std::stop_token stop) { ReconcileGdsWrites(stop); });
     }
 
     // GDS-only owners also need heartbeats to keep their replicas readable.
@@ -1289,11 +1317,100 @@ void Client::RepublishGdsRegistration() {
     if (!gds_storage_) return;
     auto result = master_client_.RegisterGdsStorage(gds_storage_->storage_id(),
                                                     gds_storage_->generation());
-    if (!result) {
-        LOG(WARNING) << "Failed to re-register local GDS file: "
-                     << toString(result.error());
-        gds_registration_pending_.store(true);
+    if (result) {
+        auto epoch = master_client_.GetGdsWriteEpoch(
+            gds_storage_->storage_id(), gds_storage_->generation());
+        if (epoch) {
+            gds_storage_->SetWriteEpoch(*epoch);
+            return;
+        }
+        result = tl::unexpected(epoch.error());
     }
+    LOG(WARNING) << "Failed to re-register local GDS file: "
+                 << toString(result.error());
+    gds_registration_pending_.store(true);
+}
+
+void Client::ReconcileGdsWrites(std::stop_token stop) {
+    using namespace std::chrono_literals;
+    constexpr size_t kBatchSize = 64;
+    std::condition_variable_any cv;
+    std::mutex wait_mutex;
+    std::unique_lock wait_lock(wait_mutex);
+    auto interval = 1s;
+    while (!stop.stop_requested()) {
+        cv.wait_for(wait_lock, stop, interval, [] { return false; });
+        if (stop.stop_requested()) break;
+        auto pending = gds_storage_->SnapshotPending(kBatchSize);
+        if (pending.empty()) {
+            interval = 1s;
+            continue;
+        }
+        std::vector<std::string> keys;
+        std::vector<GdsDescriptor> descriptors;
+        std::vector<uint8_t> ready;
+        for (const auto& item : pending) {
+            keys.push_back(item.key);
+            descriptors.push_back(item.descriptor);
+            ready.push_back(item.data_ready);
+        }
+        auto decisions = master_client_.BatchReconcileGdsWrites(
+            keys, descriptors, ready, gds_storage_->GetStartFloor());
+        bool progressed = false;
+        if (decisions.size() == keys.size()) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (!decisions[i]) continue;
+                switch (*decisions[i]) {
+                    case GdsReconcileDecision::Keep:
+                    case GdsReconcileDecision::Release:
+                        progressed |= gds_storage_->ResolvePending(
+                            keys[i], descriptors[i],
+                            *decisions[i] == GdsReconcileDecision::Keep);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+        interval = progressed ? 1s : std::min(interval * 2, 30s);
+    }
+}
+
+void Client::AppendGdsMetrics(std::string& output) const {
+    GdsStorageManager::Stats stats;
+    {
+        std::lock_guard lock(mounted_segments_mutex_);
+        if (!gds_storage_) return;
+        stats = gds_storage_->GetStats();
+    }
+    auto gauge = [&](const char* name, const char* help, uint64_t value) {
+        ylt::metric::gauge_t metric(name, help, metrics_->sample_labels);
+        metric.update(value);
+        metric.serialize(output);
+    };
+    auto counter = [&](const char* name, const char* help, uint64_t value) {
+        ylt::metric::counter_t metric(name, help, metrics_->sample_labels);
+        metric.inc(value);
+        metric.serialize(output);
+    };
+    gauge("mooncake_gds_pending_count",
+          "Extents awaiting master reconciliation", stats.pending_count);
+    gauge("mooncake_gds_pending_bytes", "Aligned bytes awaiting reconciliation",
+          stats.pending_bytes);
+    gauge("mooncake_gds_oldest_pending_age_ms",
+          "Age of the oldest pending extent", stats.oldest_pending_age_ms);
+    gauge("mooncake_gds_charged_bytes",
+          "Bytes charged against GDS write admission", stats.charged_bytes);
+    gauge("mooncake_gds_pending_limit_bytes",
+          "Local GDS write admission budget", stats.pending_limit_bytes);
+    counter("mooncake_gds_quota_rejections_total",
+            "Writes refused by the admission limit", stats.quota_rejections);
+    counter("mooncake_gds_allocation_failures_total",
+            "Failed physical extent allocations", stats.allocation_failures);
+    counter("mooncake_gds_reconciled_committed_total",
+            "Reconciled published extents", stats.reconciled_committed);
+    counter("mooncake_gds_reconciled_released_total",
+            "Reconciled retired extents", stats.reconciled_released);
 }
 
 bool Client::IsLocalGdsDescriptor(const GdsDescriptor& descriptor) const {
@@ -2658,6 +2775,9 @@ class PutOperation {
     std::vector<PendingTransferRecord> pending_transfers;
     std::vector<Slice> gds_source_slices;
     std::optional<GdsStorageManager::Reservation> gds_reservation;
+    // All split finalizers must carry the reservation's original identity,
+    // even after the GDS-specific action has been acknowledged.
+    bool gds_start_sent = false;
     bool gds_required = false;
     bool master_started = false;
     ErrorCode gds_error = ErrorCode::TRANSFER_FAIL;
@@ -3025,6 +3145,11 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
 
     if (!gds_fallback_keys.empty()) {
         auto fallback_config = config.ForKeySubset(gds_fallback_positions);
+        for (size_t index : gds_fallback_indices) {
+            auto& op = ops[index];
+            gds_storage_->Expose(*op.gds_reservation);
+            op.gds_start_sent = true;
+        }
         auto fallback_responses = master_client_.BatchCreateGdsOnlyObjects(
             gds_fallback_keys, gds_fallback_descriptors, fallback_config);
         if (fallback_responses.size() != gds_fallback_indices.size()) {
@@ -3055,6 +3180,8 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
             auto& op = ops[index];
             if (!op.IsResolved() && !op.replicas.empty() &&
                 op.gds_reservation.has_value()) {
+                gds_storage_->Expose(*op.gds_reservation);
+                op.gds_start_sent = true;
                 gds_keys.emplace_back(op.key);
                 gds_descriptors.emplace_back(op.gds_reservation->descriptor());
                 gds_indices.emplace_back(index);
@@ -3563,57 +3690,28 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
 }
 
 void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
-    struct BatchFinalizeGroup {
-        std::vector<std::string> keys;
-        std::vector<size_t> indices;
-    };
-
-    BatchFinalizeGroup end_all_group;
-    BatchFinalizeGroup end_memory_group;
-    BatchFinalizeGroup end_nof_group;
-    BatchFinalizeGroup end_gds_group;
-    BatchFinalizeGroup revoke_all_group;
-    BatchFinalizeGroup revoke_memory_group;
-    BatchFinalizeGroup revoke_nof_group;
-    BatchFinalizeGroup revoke_gds_group;
+    using FinalizeGroups = std::map<ReplicaType, std::vector<size_t>>;
+    FinalizeGroups end_groups;
+    FinalizeGroups revoke_groups;
 
     std::vector<size_t> pending_finalize_actions(ops.size(), 0);
     std::vector<bool> should_succeed(ops.size(), false);
     std::vector<ErrorCode> terminal_errors(ops.size(), ErrorCode::OK);
     std::vector<std::optional<ErrorCode>> finalize_rpc_errors(ops.size());
 
-    auto add_group_entry = [](BatchFinalizeGroup& group, const std::string& key,
-                              size_t index) {
-        group.keys.emplace_back(key);
-        group.indices.emplace_back(index);
-    };
-
     auto add_finalize_action =
         [&](const std::optional<ReplicaType>& replica_type, bool is_end,
-            const std::string& key, size_t index) {
+            size_t index) {
             if (!replica_type.has_value()) {
                 return;
             }
             switch (*replica_type) {
                 case ReplicaType::ALL:
-                    add_group_entry(is_end ? end_all_group : revoke_all_group,
-                                    key, index);
-                    ++pending_finalize_actions[index];
-                    break;
                 case ReplicaType::MEMORY:
-                    add_group_entry(
-                        is_end ? end_memory_group : revoke_memory_group, key,
-                        index);
-                    ++pending_finalize_actions[index];
-                    break;
                 case ReplicaType::NOF_SSD:
-                    add_group_entry(is_end ? end_nof_group : revoke_nof_group,
-                                    key, index);
-                    ++pending_finalize_actions[index];
-                    break;
                 case ReplicaType::GDS:
-                    add_group_entry(is_end ? end_gds_group : revoke_gds_group,
-                                    key, index);
+                    (is_end ? end_groups : revoke_groups)[*replica_type]
+                        .push_back(index);
                     ++pending_finalize_actions[index];
                     break;
                 default:
@@ -3637,7 +3735,7 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
                 terminal_errors[i] = op.result.has_value()
                                          ? ErrorCode::INTERNAL_ERROR
                                          : op.result.error();
-                add_finalize_action(ReplicaType::ALL, false, op.key, i);
+                add_finalize_action(ReplicaType::ALL, false, i);
             }
             continue;
         }
@@ -3679,92 +3777,79 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         }
         should_succeed[i] = finalize_decision.success;
         terminal_errors[i] = finalize_decision.error;
-        add_finalize_action(finalize_decision.end_type, true, op.key, i);
+        add_finalize_action(finalize_decision.end_type, true, i);
         if (op.gds_required && finalize_decision.success &&
             finalize_decision.end_type != ReplicaType::ALL &&
             finalize_decision.end_type != ReplicaType::GDS) {
-            add_finalize_action(ReplicaType::GDS, true, op.key, i);
+            add_finalize_action(ReplicaType::GDS, true, i);
         }
         if (gds_survives_regular_failure) {
             if (op.transfer_summary.allocated_memory_replicas > 0) {
-                add_finalize_action(ReplicaType::MEMORY, false, op.key, i);
+                add_finalize_action(ReplicaType::MEMORY, false, i);
             }
             if (op.transfer_summary.allocated_nof_replicas > 0) {
-                add_finalize_action(ReplicaType::NOF_SSD, false, op.key, i);
+                add_finalize_action(ReplicaType::NOF_SSD, false, i);
             }
         } else {
-            add_finalize_action(finalize_decision.revoke_type, false, op.key,
-                                i);
+            add_finalize_action(finalize_decision.revoke_type, false, i);
         }
     }
 
-    auto process_end_group = [&](BatchFinalizeGroup& group,
-                                 ReplicaType replica_type) {
-        if (group.keys.empty()) {
-            return;
-        }
-        std::vector<ObjectMeta> object_metas;
-        object_metas.reserve(group.indices.size());
-        for (size_t i = 0; i < group.indices.size(); ++i) {
-            object_metas.emplace_back(ObjectMeta{
-                group.keys[i], ops[group.indices[i]].object_checksum});
-        }
-        auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
-        if (responses.size() != group.keys.size()) {
-            for (size_t idx : group.indices) {
-                finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
-                complete_finalize_action(idx);
+    auto process_group = [&](const std::vector<size_t>& group, ReplicaType type,
+                             bool commit) {
+        // A pre-attach failure may have only ordinary replicas. Keep these
+        // operations on the original RPC even in a mixed client batch.
+        for (bool fenced : {false, true}) {
+            std::vector<size_t> indices;
+            std::vector<ObjectMeta> objects;
+            std::vector<std::string> keys;
+            std::vector<GdsDescriptor> descriptors;
+            for (size_t index : group) {
+                const auto& op = ops[index];
+                if (op.gds_start_sent != fenced) continue;
+                indices.push_back(index);
+                if (commit || fenced)
+                    objects.push_back({op.key, op.object_checksum});
+                else
+                    keys.push_back(op.key);
+                if (fenced)
+                    descriptors.push_back(op.gds_reservation->descriptor());
             }
-            return;
-        }
-        for (size_t i = 0; i < responses.size(); ++i) {
-            const size_t op_idx = group.indices[i];
-            if (!responses[i]) {
-                finalize_rpc_errors[op_idx] = responses[i].error();
-                LOG(ERROR) << "Failed to BatchPutEnd key " << group.keys[i]
-                           << ": " << toString(responses[i].error());
-                complete_finalize_action(op_idx);
-                continue;
+            if (indices.empty()) continue;
+            std::vector<tl::expected<void, ErrorCode>> responses;
+            if (fenced) {
+                responses = master_client_.BatchFinalizeGdsWrites(
+                    objects, descriptors, type, commit);
+            } else if (commit) {
+                responses = master_client_.BatchPutEnd(objects, type);
+            } else {
+                responses = master_client_.BatchPutRevoke(keys, type);
             }
-            complete_finalize_action(op_idx);
+            for (size_t i = 0; i < indices.size(); ++i) {
+                size_t index = indices[i];
+                complete_finalize_action(index);
+                if (responses.size() != indices.size()) {
+                    finalize_rpc_errors[index] = ErrorCode::RPC_FAIL;
+                } else if (!responses[i]) {
+                    finalize_rpc_errors[index] = responses[i].error();
+                } else if (fenced && (type == ReplicaType::ALL ||
+                                      type == ReplicaType::GDS)) {
+                    auto& reservation = *ops[index].gds_reservation;
+                    if (commit)
+                        gds_storage_->Confirm(reservation);
+                    else
+                        gds_storage_->Release(reservation);
+                }
+            }
         }
     };
 
-    auto process_revoke_group = [&](BatchFinalizeGroup& group,
-                                    ReplicaType replica_type) {
-        if (group.keys.empty()) {
-            return;
-        }
-        auto responses =
-            master_client_.BatchPutRevoke(group.keys, replica_type);
-        if (responses.size() != group.keys.size()) {
-            for (size_t idx : group.indices) {
-                finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
-                complete_finalize_action(idx);
-            }
-            return;
-        }
-        for (size_t i = 0; i < responses.size(); ++i) {
-            const size_t op_idx = group.indices[i];
-            if (!responses[i]) {
-                finalize_rpc_errors[op_idx] = responses[i].error();
-                LOG(ERROR) << "Failed to BatchPutRevoke key " << group.keys[i]
-                           << ": " << toString(responses[i].error());
-                complete_finalize_action(op_idx);
-                continue;
-            }
-            complete_finalize_action(op_idx);
-        }
-    };
-
-    process_end_group(end_all_group, ReplicaType::ALL);
-    process_end_group(end_memory_group, ReplicaType::MEMORY);
-    process_end_group(end_nof_group, ReplicaType::NOF_SSD);
-    process_end_group(end_gds_group, ReplicaType::GDS);
-    process_revoke_group(revoke_all_group, ReplicaType::ALL);
-    process_revoke_group(revoke_memory_group, ReplicaType::MEMORY);
-    process_revoke_group(revoke_nof_group, ReplicaType::NOF_SSD);
-    process_revoke_group(revoke_gds_group, ReplicaType::GDS);
+    for (const auto& [type, group] : end_groups) {
+        process_group(group, type, true);
+    }
+    for (const auto& [type, group] : revoke_groups) {
+        process_group(group, type, false);
+    }
 
     auto append_finalize_error_context = [&](PutOperation& op, size_t index) {
         if (finalize_rpc_errors[index].has_value()) {
@@ -3782,20 +3867,11 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (op.IsResolved()) {
             if (!op.IsSuccessful()) {
                 append_finalize_error_context(op, i);
-                if ((finalize_rpc_errors[i].has_value() ||
-                     pending_finalize_actions[i] != 0) &&
-                    op.gds_reservation.has_value() &&
-                    op.gds_reservation->valid()) {
-                    gds_storage_->Preserve(op.gds_reservation.value());
-                }
             }
             continue;
         }
         if (finalize_rpc_errors[i].has_value() ||
             pending_finalize_actions[i] != 0) {
-            if (op.gds_reservation.has_value() && op.gds_reservation->valid()) {
-                gds_storage_->Preserve(op.gds_reservation.value());
-            }
             if (!should_succeed[i] && terminal_errors[i] != ErrorCode::OK) {
                 append_finalize_error_context(op, i);
                 op.SetTerminalError(

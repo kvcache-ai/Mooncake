@@ -2960,6 +2960,115 @@ TEST_F(MasterServiceHATest,
         disk_owner));
 }
 
+TEST_F(MasterServiceHATest, GdsReclaimWaitsForDurableRemovalCallback) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_view_version(1)
+                      .set_cluster_id("gds_reclaim_durability")
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    writer->HoldCallbacks();
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, "ssd", 4));
+    auto epoch = service.GetGdsWriteEpoch(owner, "ssd", 4);
+    ASSERT_TRUE(epoch);
+    GdsDescriptor d{owner, "ssd", 4, 0, 4096, 4096};
+    d.write_token = GdsWriteToken{*epoch, 1};
+    ReplicateConfig options;
+    options.replica_num = 1;
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {"key"}, {d}, options, tenant)
+            .at(0));
+    auto reconcile = [&] {
+        return service
+            .BatchReconcileGdsWrites(owner, {"key"}, {d}, {0}, tenant,
+                                     {*epoch, 1})
+            .at(0);
+    };
+    ASSERT_EQ(reconcile().value(), GdsReconcileDecision::Retry);
+    ASSERT_TRUE(writer->WaitForSubmittedCount(1, std::chrono::seconds(2)));
+    EXPECT_EQ(reconcile().value(), GdsReconcileDecision::Retry);
+    ASSERT_TRUE(writer->RunCallbacksThrough(1, std::chrono::seconds(2)));
+    EXPECT_EQ(reconcile().value(), GdsReconcileDecision::Release);
+    EXPECT_FALSE(
+        service.BatchCreateGdsOnlyObjects(owner, {"key"}, {d}, options, tenant)
+            .at(0));
+
+    // A healthy replacement may live indefinitely. Persist its exact image so
+    // a missing older descriptor can still be reclaimed without deleting it.
+    auto replacement = d;
+    replacement.write_token->allocation_id = 2;
+    ASSERT_TRUE(service
+                    .BatchCreateGdsOnlyObjects(owner, {"key"}, {replacement},
+                                               options, tenant)
+                    .at(0));
+    ASSERT_TRUE(service
+                    .BatchFinalizeGdsWrites(
+                        owner, {ObjectMeta{"key", std::nullopt}}, {replacement},
+                        ReplicaType::ALL, true, tenant)
+                    .at(0));
+    ASSERT_TRUE(writer->RunCallbacksThrough(2, std::chrono::seconds(2)));
+    auto other = d;
+    other.write_token->allocation_id = 3;
+    auto check_other = [&] {
+        return service
+            .BatchReconcileGdsWrites(owner, {"key"}, {other}, {0}, tenant,
+                                     {*epoch, 3})
+            .at(0);
+    };
+    ASSERT_EQ(check_other().value(), GdsReconcileDecision::Retry);
+    ASSERT_TRUE(writer->RunCallbacksThrough(3, std::chrono::seconds(2)));
+    ASSERT_EQ(check_other().value(), GdsReconcileDecision::Release);
+    ASSERT_EQ(service.GetReplicaList("key", tenant)
+                  .value()
+                  .replicas.at(0)
+                  .get_gds_descriptor(),
+              replacement);
+}
+
+TEST_F(MasterServiceHATest, GdsReclaimRetriesRejectedEnqueue) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_view_version(1)
+                      .set_cluster_id("gds_reclaim_enqueue")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, "ssd", 1));
+    auto epoch = service.GetGdsWriteEpoch(owner, "ssd", 1);
+    ASSERT_TRUE(epoch);
+    GdsDescriptor d{owner, "ssd", 1, 0, 4096, 4096};
+    d.write_token = GdsWriteToken{*epoch, 1};
+    ReplicateConfig options;
+    options.replica_num = 1;
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {"key"}, {d}, options, tenant)
+            .at(0));
+    auto reconcile = [&] {
+        return service.BatchReconcileGdsWrites(owner, {"key"}, {d}, {0}, tenant)
+            .at(0);
+    };
+    writer->RejectNextCommit();
+    EXPECT_EQ(reconcile().value(), GdsReconcileDecision::Retry);
+    EXPECT_EQ(reconcile().value(), GdsReconcileDecision::Retry);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (reconcile().value() == GdsReconcileDecision::Release) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    FAIL() << "Accepted retry did not retire the extent";
+}
+
 TEST_F(MasterServiceHATest, RestoreDiscardRepairTimeoutThenRetrySucceeds) {
     const std::string cluster_id = "test_restore_repair_timeout_retry";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();

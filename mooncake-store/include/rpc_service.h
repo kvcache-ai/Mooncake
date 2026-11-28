@@ -137,6 +137,28 @@ class WrappedMasterService {
         ReplicaType replica_type = ReplicaType::ALL,
         const std::string& tenant_id = "default");
 
+    tl::expected<UUID, ErrorCode> GetGdsWriteEpoch(
+        const UUID& client_id, const std::string& storage_id,
+        uint64_t generation);
+    std::vector<tl::expected<void, ErrorCode>> BatchFinalizeGdsWrites(
+        const UUID& client_id, const std::vector<ObjectMeta>& objects,
+        const std::vector<GdsDescriptor>& descriptors, ReplicaType type,
+        bool commit, const std::string& tenant_id);
+    std::vector<tl::expected<GdsReconcileDecision, ErrorCode>>
+    BatchReconcileGdsWrites(const UUID& client_id,
+                            const std::vector<std::string>& keys,
+                            const std::vector<GdsDescriptor>& descriptors,
+                            const std::vector<uint8_t>& locally_committed,
+                            const std::string& tenant_id,
+                            const std::pair<UUID, uint64_t>& start_floor);
+    std::vector<tl::expected<void, ErrorCode>> BatchAddFencedGdsReplicaStart(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<GdsDescriptor>& descriptors,
+        const std::string& tenant_id);
+    std::vector<tl::expected<void, ErrorCode>> BatchCreateFencedGdsOnlyObjects(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<GdsDescriptor>& descriptors,
+        const ReplicateConfig& config, const std::string& tenant_id);
     tl::expected<void, ErrorCode> RegisterGdsStorage(
         const UUID& client_id, const std::string& storage_id,
         uint64_t storage_generation);

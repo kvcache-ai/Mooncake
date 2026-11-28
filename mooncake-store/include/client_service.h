@@ -820,7 +820,9 @@ class Client {
         if (metrics_ == nullptr) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        return metrics_->summary_metrics();
+        auto summary = metrics_->summary_metrics();
+        AppendGdsMetrics(summary);
+        return summary;
     }
 
     tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
@@ -844,6 +846,7 @@ class Client {
         }
         std::string str;
         metrics_->serialize(str);
+        AppendGdsMetrics(str);
         return str;
     }
 
@@ -1117,6 +1120,8 @@ class Client {
     // Caller holds mounted_segments_mutex_. Reuses the open file and
     // generation.
     void RepublishGdsRegistration();
+    void ReconcileGdsWrites(std::stop_token stop);
+    void AppendGdsMetrics(std::string& output) const;
 
     tl::expected<void, ErrorCode> ConfigureFileOffload(
         const std::string& file_path, uint64_t capacity,
@@ -1229,6 +1234,7 @@ class Client {
     // NoF initiator injected by RealClient; nullptr when NoF is unavailable.
     std::shared_ptr<NVMeoFInitiator> nof_initiator_;
     std::unique_ptr<GdsStorageManager> gds_storage_;
+    std::jthread gds_reconciler_;
 
     // Mutex to protect mounted_segments_
     mutable std::mutex mounted_segments_mutex_;

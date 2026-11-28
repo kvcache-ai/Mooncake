@@ -386,6 +386,18 @@ struct NoFDescriptor {
     YLT_REFL(NoFDescriptor, buffer_descriptor);
 };
 
+struct GdsWriteToken {
+    UUID epoch;
+    uint64_t allocation_id = 0;
+    // Frozen at reservation time. All earlier first-Start RPCs up to this
+    // sequence have either completed or been abandoned by this owner.
+    uint64_t start_floor = 0;
+    YLT_REFL(GdsWriteToken, epoch, allocation_id, start_floor);
+    bool operator==(const GdsWriteToken&) const = default;
+};
+
+enum class GdsReconcileDecision : uint8_t { Retry, Keep, Release };
+
 struct GdsDescriptor {
     UUID owner_client_id;
     std::string storage_id;
@@ -393,8 +405,9 @@ struct GdsDescriptor {
     uint64_t value_offset = 0;
     uint64_t value_size = 0;
     uint64_t allocated_size = 0;
+    struct_pack::compatible<GdsWriteToken, 6> write_token{};
     YLT_REFL(GdsDescriptor, owner_client_id, storage_id, storage_generation,
-             value_offset, value_size, allocated_size);
+             value_offset, value_size, allocated_size, write_token);
     bool operator==(const GdsDescriptor&) const = default;
 };
 
@@ -403,8 +416,18 @@ struct DiskDescriptor {
     uint64_t object_size = 0;
     // Extending the existing variant would change the struct_pack type hash
     // even for MEMORY. Legacy readers see an unusable (empty) path for GDS.
-    struct_pack::compatible<GdsDescriptor, 5> gds;
-    YLT_REFL(DiskDescriptor, file_path, object_size, gds);
+    struct_pack::compatible<GdsDescriptor, 5> gds{};
+    // struct_pack does not descend into an earlier compatible field when
+    // writing a later version. Expose the token as a sibling on the wire.
+    // Version 5 has populated gds by the time version 6 is decoded.
+    struct_pack::compatible<GdsWriteToken, 6> unused_disk_token{};
+    constexpr auto& gds_token() {
+        return gds ? gds->write_token : unused_disk_token;
+    }
+    constexpr const auto& gds_token() const {
+        return gds ? gds->write_token : unused_disk_token;
+    }
+    YLT_REFL(DiskDescriptor, file_path, object_size, gds, gds_token());
 };
 
 struct LocalDiskDescriptor {

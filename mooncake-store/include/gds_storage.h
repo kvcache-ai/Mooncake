@@ -1,14 +1,17 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -20,8 +23,30 @@
 namespace mooncake {
 
 class GdsStorageManager {
+    using PendingQueue = std::list<std::string>;
+
    public:
     static constexpr size_t kAlignment = 4096;
+
+    struct Pending {
+        std::string key;
+        GdsDescriptor descriptor;
+        bool data_ready;
+    };
+
+    struct Stats {
+        uint64_t pending_count{};
+        uint64_t pending_bytes{};
+        uint64_t oldest_pending_age_ms{};
+        // Includes active writes, pending reconciliation, and retired read
+        // leases.
+        uint64_t charged_bytes{};
+        uint64_t pending_limit_bytes{};
+        uint64_t quota_rejections{};
+        uint64_t allocation_failures{};
+        uint64_t reconciled_committed{};
+        uint64_t reconciled_released{};
+    };
 
     class ReadLease {
        public:
@@ -59,16 +84,16 @@ class GdsStorageManager {
 
        private:
         friend class GdsStorageManager;
-        Reservation(GdsStorageManager* manager, std::string key,
-                    GdsDescriptor descriptor,
-                    offset_allocator::OffsetAllocationHandle&& allocation);
+        Reservation(GdsStorageManager* manager, PendingQueue queue_node,
+                    GdsDescriptor descriptor);
 
         void Reset();
 
         GdsStorageManager* manager_{nullptr};
-        std::string key_;
+        // Preallocate the queue node before any RPC. Losing a reply must not
+        // require allocating memory from a reservation destructor.
+        PendingQueue queue_node_;
         GdsDescriptor descriptor_{};
-        std::optional<offset_allocator::OffsetAllocationHandle> allocation_;
     };
 
     GdsStorageManager(TransferEngine& engine, UUID owner_client_id);
@@ -79,12 +104,27 @@ class GdsStorageManager {
 
     tl::expected<void, ErrorCode> Init(const std::string& file_path,
                                        uint64_t capacity,
-                                       const std::string& transport = "gds");
+                                       const std::string& transport = "gds",
+                                       uint64_t pending_limit_bytes = 0);
+    void SetWriteEpoch(std::optional<UUID> epoch);
+    // All first Start requests through this allocation ID have either
+    // completed locally or entered reconciliation. Only valid for this epoch.
+    std::pair<UUID, uint64_t> GetStartFloor() const;
     tl::expected<Reservation, ErrorCode> Reserve(const std::string& key,
                                                  uint64_t value_size);
+    // Call before sending a descriptor to the master. From this point an
+    // abandoned reservation must survive until the master proves its fate.
+    void Expose(Reservation& reservation);
+    // Written bytes can be read as soon as the master starts publishing them,
+    // even if its End reply has not arrived at the client yet.
     tl::expected<void, ErrorCode> Commit(Reservation& reservation);
-    void Abort(Reservation& reservation);
+    void Confirm(Reservation& reservation);
+    void Release(Reservation& reservation);
     void Preserve(Reservation& reservation);
+    std::vector<Pending> SnapshotPending(size_t limit);
+    bool ResolvePending(const std::string& key, const GdsDescriptor& descriptor,
+                        bool committed);
+    Stats GetStats() const;
     tl::expected<ReadLease, ErrorCode> AcquireRead(
         const std::string& key, const GdsDescriptor& expected_descriptor);
 
@@ -96,14 +136,22 @@ class GdsStorageManager {
     const std::string& file_path() const { return file_path_; }
 
    private:
+    friend class GdsStorageTest;
+    enum class State { Reserved, Exposed, Pending, Confirmed };
     struct Entry {
         GdsDescriptor descriptor;
         std::shared_ptr<offset_allocator::OffsetAllocationHandle> allocation;
-        bool finalized{false};
+        State state{State::Reserved};
+        bool data_ready{false};
+        std::chrono::steady_clock::time_point pending_since{};
+        PendingQueue::iterator queue_position{};
     };
 
     static tl::expected<uint64_t, ErrorCode> AlignSize(uint64_t size);
-    bool Owns(const Reservation& reservation) const;
+    Entry* FindReservation(const Reservation& reservation);
+    uint64_t StartFloor(const UUID& epoch) const;
+    void FinishStart(const GdsDescriptor& descriptor);
+    uint64_t ChargedBytes() const;
 
     TransferEngine& engine_;
     UUID owner_client_id_;
@@ -114,9 +162,15 @@ class GdsStorageManager {
     SegmentHandle segment_handle_{static_cast<SegmentHandle>(-1)};
     std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
 
-    std::mutex mutex_;
-    std::unordered_set<std::string> reserved_keys_;
+    mutable std::mutex mutex_;
+    std::optional<UUID> write_epoch_;
+    uint64_t next_allocation_id_{1};
+    std::set<std::pair<UUID, uint64_t>> active_starts_;
+    uint64_t confirmed_bytes_{0};
+    Stats stats_;
     std::unordered_map<std::string, Entry> entries_;
+    PendingQueue pending_;
+    PendingQueue::iterator next_pending_{pending_.end()};
 };
 
 }  // namespace mooncake
