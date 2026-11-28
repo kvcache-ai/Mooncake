@@ -25,7 +25,7 @@ from pg_test_utils import (
     wait_until,
 )
 
-DISABLE_NVLINK_COPY_ENV = "MOONCAKE_PG_DISABLE_NVLINK_COPY"
+NVLINK_COPY_ENV = "MOONCAKE_PG_NVLINK_COPY"
 GPU_COLLECTIVE_BACKEND_ENV = "MOONCAKE_PG_PREFERRED_GPU_COLLECTIVE_BACKEND"
 # Logged at INFO level once for every same-host peer a communicator maps.
 PEER_COPY_LOG = "use peer copies"
@@ -49,10 +49,15 @@ REPLACEMENT_NUMEL = 8_000_001
 UNMAPPING_RANK = 1
 
 
-def _use_legacy_worker(peer_copies: bool) -> None:
+def _use_legacy_worker(policy: str | None) -> None:
+    """Selects the legacy worker and the peer-copy policy; None leaves the
+    policy at its default."""
     # Both are read when a communicator is created, before init_group().
     os.environ[GPU_COLLECTIVE_BACKEND_ENV] = "legacy"
-    os.environ[DISABLE_NVLINK_COPY_ENV] = "0" if peer_copies else "1"
+    if policy is None:
+        os.environ.pop(NVLINK_COPY_ENV, None)
+    else:
+        os.environ[NVLINK_COPY_ENV] = policy
 
 
 def _pattern(numel: int, salt: int, dtype, device, modulus: int = 61):
@@ -120,6 +125,17 @@ def _routing_errors(ctx: MooncakePGWorkerContext) -> list:
         torch.cat([_pattern(numel, peer, dtype, device) for peer in ranks]),
     )
 
+    # Other values than above, so that a piece left from all_gather_into_tensor
+    # in the receive buffer cannot pass.
+    gathered_list = [torch.empty(numel, dtype=dtype, device=device) for _ in ranks]
+    dist.all_gather(gathered_list, _pattern(numel, 500 + rank, dtype, device))
+    _check(
+        errors,
+        "all_gather",
+        torch.cat(gathered_list),
+        torch.cat([_pattern(numel, 500 + peer, dtype, device) for peer in ranks]),
+    )
+
     scattered = torch.empty(numel, dtype=dtype, device=device)
     dist.reduce_scatter_tensor(
         scattered,
@@ -184,10 +200,10 @@ def _routing_errors(ctx: MooncakePGWorkerContext) -> list:
 
 def _routing_worker(
     ctx: MooncakePGWorkerContext,
-    peer_copies: bool,
+    policy: str | None,
     extra_slots: int,
 ) -> None:
-    _use_legacy_worker(peer_copies)
+    _use_legacy_worker(policy)
     # Count the mapped peers from the INFO log, so that a peer left unmapped
     # cannot pass for the peer-copy path. The log does not show that a copy ran,
     # so a fallback to Transfer Engine after mapping still passes.
@@ -207,10 +223,20 @@ def _routing_worker(
     )
 
 
+def _invalid_policy_worker(ctx: MooncakePGWorkerContext, policy: str) -> None:
+    _use_legacy_worker(policy)
+    try:
+        ctx.init_group()
+    except RuntimeError as error:
+        ctx.record_result({"error": str(error)})
+    else:
+        ctx.record_result({"error": None})
+
+
 def _back_to_back_worker(ctx: MooncakePGWorkerContext) -> None:
     """Consecutive multi-chunk collectives on one stream alternate task slots
     and buffer halves while earlier ones are still in flight."""
-    _use_legacy_worker(peer_copies=True)
+    _use_legacy_worker("auto")
     device = ctx.init_group()
     stream = torch.cuda.Stream(device=device)
     stream.wait_stream(torch.cuda.current_stream(device))
@@ -253,7 +279,7 @@ def _default_stream_dependency_worker(
     stream (as the TENT NVLink transport does through cudaStreamPerThread),
     rank 0 never returns from B and the case times out.
     """
-    _use_legacy_worker(peer_copies=True)
+    _use_legacy_worker("auto")
     device = ctx.init_group()
     stream_a = torch.cuda.Stream(device=device)
     stream_b = torch.cuda.Stream(device=device)
@@ -292,7 +318,7 @@ def _default_stream_dependency_worker(
 
 def _graph_worker(ctx: MooncakePGWorkerContext) -> None:
     """Replays a captured multi-chunk all_reduce with fresh inputs."""
-    _use_legacy_worker(peer_copies=True)
+    _use_legacy_worker("auto")
     device = ctx.init_group()
     # A replay reuses the receive-buffer halves fixed at capture. 8000001
     # floats split into an even number of chunks (4, 6, 8) for 2, 3 and 4
@@ -340,7 +366,7 @@ def _subgroup_lifecycle_worker(ctx: MooncakePGWorkerContext) -> None:
     through Transfer Engine, and a flag write with an old rkey fails with a remote
     access error. A retry that succeeds does not show in the collective's result.
     """
-    _use_legacy_worker(peer_copies=True)
+    _use_legacy_worker("auto")
     # Count failed writes from the Transfer Engine log on stderr.
     os.environ.pop("MC_LOG_DIR", None)
     device = ctx.init_group()
@@ -460,7 +486,7 @@ def _replacement_worker(ctx: MooncakePGWorkerContext, rank_one_exited) -> None:
     capture on half 0, after collectives of an even number of chunks, so both
     use the same halves.
     """
-    _use_legacy_worker(peer_copies=True)
+    _use_legacy_worker("auto")
     # Count the mappings from the INFO log, as in _routing_worker.
     os.environ.pop("MC_LOG_DIR", None)
     os.environ["MC_LOG_LEVEL"] = "INFO"
@@ -585,7 +611,7 @@ def _preload_ipc_open_fault():
 def _import_failure_worker(ctx: MooncakePGWorkerContext, fault_library: str) -> None:
     """Rank 1 cannot map the receive buffers of its peers, which still map its
     own. Its pieces of every chunk must go through Transfer Engine."""
-    _use_legacy_worker(peer_copies=True)
+    _use_legacy_worker("auto")
     fault = ctypes.CDLL(fault_library)
     fault.mooncakePgTestFailIpcOpens.argtypes = [ctypes.c_int]
     fault.mooncakePgTestFailIpcOpens.restype = None
@@ -610,30 +636,45 @@ def _import_failure_worker(ctx: MooncakePGWorkerContext, fault_library: str) -> 
     )
 
 
-def _all_pairs_have_nvlink(device_count: int) -> bool:
-    """True when NVLink connects every pair of the first `device_count` GPUs.
-    Like the backend's findNvlinkPeers(), this takes peer access with native
-    atomics as NVLink."""
+def _copies_into(src: int, dst: int, nvlink_only: bool) -> bool:
+    """Whether GPU `src` stores peer copies into GPU `dst`, as the backend's
+    findCopyPeers() decides: peer access and, with `nvlink_only` (auto), native
+    atomics, which it takes as NVLink."""
+    if not torch.cuda.can_device_access_peer(src, dst):
+        return False
+    if not nvlink_only:
+        return True
     # torch has loaded the CUDA runtime, so its soname resolves to that copy.
     cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
     native_atomic_supported = 3  # cudaDevP2PAttrNativeAtomicSupported
     native_atomics = ctypes.c_int()
-
-    def connected(src: int, dst: int) -> bool:
-        return (
-            torch.cuda.can_device_access_peer(src, dst)
-            and cudart.cudaDeviceGetP2PAttribute(
-                ctypes.byref(native_atomics), native_atomic_supported, src, dst
-            )
-            == 0
-            and native_atomics.value != 0
+    return (
+        cudart.cudaDeviceGetP2PAttribute(
+            ctypes.byref(native_atomics), native_atomic_supported, src, dst
         )
+        == 0
+        and native_atomics.value != 0
+    )
 
-    return all(
-        connected(src, dst)
+
+def _copy_peer_counts(device_count: int, nvlink_only: bool) -> list[int]:
+    """For each of the first `device_count` GPUs, how many of the others it
+    stores peer copies into."""
+    return [
+        sum(
+            _copies_into(src, dst, nvlink_only)
+            for dst in range(device_count)
+            if dst != src
+        )
         for src in range(device_count)
-        for dst in range(device_count)
-        if src != dst
+    ]
+
+
+def _all_pairs_have_nvlink(device_count: int) -> bool:
+    """True when NVLink connects every pair of the first `device_count` GPUs."""
+    return all(
+        count == device_count - 1
+        for count in _copy_peer_counts(device_count, nvlink_only=True)
     )
 
 
@@ -659,23 +700,54 @@ class TestMooncakePGPeerCopyCUDA(MooncakePGCUDABackendTestCase):
                 "peers; check its '[PG] Cannot ...' warnings",
             )
 
+    def assert_copy_peers(self, rows: list[dict], nvlink_only: bool) -> None:
+        expected = _copy_peer_counts(self.world_size, nvlink_only)
+        for row in rows:
+            self.assertEqual(
+                row["mapped_peers"],
+                expected[row["rank"]],
+                f"rank {row['rank']} mapped an unexpected number of same-host "
+                "peers; check its '[PG] Cannot ...' warnings",
+            )
+
     def test_collective_routing_with_peer_copies(self) -> None:
-        rows = self.spawn_backend_and_collect(_routing_worker, True, 0)
+        # The default policy, auto.
+        rows = self.spawn_backend_and_collect(_routing_worker, None, 0)
         self.assert_no_errors(rows)
-        if _all_pairs_have_nvlink(self.world_size):
-            self.assert_mapped_peers(rows, self.world_size - 1)
+        self.assert_copy_peers(rows, nvlink_only=True)
+
+    def test_collective_routing_with_peer_copies_on(self) -> None:
+        rows = self.spawn_backend_and_collect(_routing_worker, "on", 0)
+        self.assert_no_errors(rows)
+        self.assert_copy_peers(rows, nvlink_only=False)
 
     def test_collective_routing_through_transfer_engine(self) -> None:
         # The fallback when peer copies are unavailable or disabled.
-        rows = self.spawn_backend_and_collect(_routing_worker, False, 0)
+        rows = self.spawn_backend_and_collect(_routing_worker, "off", 0)
         self.assert_no_errors(rows)
         self.assert_mapped_peers(rows, 0)
 
+    def test_invalid_policy_fails_group_creation(self) -> None:
+        # A value of the old 0/1 switch, and an empty one. One rank only: a
+        # rank that fails first ends the store and the Coordinator it hosts,
+        # which others may still wait on, so they would fail with another
+        # error.
+        for policy in ("1", ""):
+            rows = self.spawn_backend_and_collect(
+                _invalid_policy_worker, policy, world_size=1
+            )
+            self.assert_all_ok(rows)
+            for row in rows:
+                self.assertIn(
+                    "MOONCAKE_PG_NVLINK_COPY must be",
+                    row["error"] or "",
+                    f"rank {row['rank']} with {policy!r}",
+                )
+
     def test_collective_routing_with_inactive_rank_slots(self) -> None:
-        rows = self.spawn_backend_and_collect(_routing_worker, True, 2)
+        rows = self.spawn_backend_and_collect(_routing_worker, "auto", 2)
         self.assert_no_errors(rows)
-        if _all_pairs_have_nvlink(self.world_size):
-            self.assert_mapped_peers(rows, self.world_size - 1)
+        self.assert_copy_peers(rows, nvlink_only=True)
 
     def test_back_to_back_multichunk_collectives(self) -> None:
         self.assert_no_errors(self.spawn_backend_and_collect(_back_to_back_worker))
