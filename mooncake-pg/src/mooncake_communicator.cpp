@@ -53,9 +53,6 @@ constexpr size_t kDefaultPeerAccessibleCapacity =
 constexpr size_t kDefaultLocalStagingCapacity =
     kDefaultDeviceCollectiveBufferSize;
 
-#endif
-
-#if MOONCAKE_PG_HAS_COLLECTIVE_V2 || defined(USE_CUDA)
 PGResult<void> applyRouteDisableEnvironment(const char* variable,
                                             bool& enabled) {
     const char* raw_value = std::getenv(variable);
@@ -67,9 +64,7 @@ PGResult<void> applyRouteDisableEnvironment(const char* variable,
     enabled = value == "0";
     return {};
 }
-#endif
 
-#if MOONCAKE_PG_HAS_COLLECTIVE_V2
 PGResult<DeviceRouteConfig> loadDeviceRouteConfigFromEnvironment() {
     DeviceRouteConfig config;
     PG_TRY(applyRouteDisableEnvironment("MOONCAKE_PG_DISABLE_P2P_ROUTE",
@@ -88,6 +83,20 @@ loadCollectiveAlgorithmFromEnvironment() {
     return parseCollectiveAlgorithm(raw_value ? std::string_view(raw_value)
                                               : std::string_view("auto"));
 }
+
+#if defined(USE_CUDA)
+PGResult<void> applyNvlinkCopyEnvironment(bool& enabled, bool& nvlink_only) {
+    const char* raw_value = std::getenv("MOONCAKE_PG_NVLINK_COPY");
+    if (!raw_value) return {};
+
+    const std::string_view value(raw_value);
+    PG_VALIDATE_ARG(value == "auto" || value == "on" || value == "off",
+                    "MOONCAKE_PG_NVLINK_COPY must be 'auto', 'on', or 'off'");
+    enabled = value != "off";
+    nvlink_only = value == "auto";
+    return {};
+}
+#endif
 
 void copyDeviceToDevice(void* dst, const void* src, size_t bytes,
                         cudaStream_t stream) {
@@ -560,12 +569,13 @@ PGResult<void> MooncakeCommunicator::initialize(
     auto initial_rank_order = std::move(config.global_ranks);
 
 #if defined(USE_CUDA)
-    // Same-host peers connected by NVLink store collective chunks straight
-    // into the receive buffers through peer copies unless they are disabled.
+    // Same-host peers store collective chunks straight into the receive
+    // buffers through peer copies, by default only those reached over NVLink.
     // The device backend's P2P route has a switch of its own.
     bool peer_copy_enabled = true;
-    PG_TRY(applyRouteDisableEnvironment("MOONCAKE_PG_DISABLE_NVLINK_COPY",
-                                        peer_copy_enabled));
+    bool peer_copy_nvlink_only = true;
+    PG_TRY(
+        applyNvlinkCopyEnvironment(peer_copy_enabled, peer_copy_nvlink_only));
 #endif
 
     // Memory location for device-specific buffers. Always kWildcardLocation for
@@ -653,7 +663,8 @@ PGResult<void> MooncakeCommunicator::initialize(
 #if defined(USE_CUDA)
     if (!is_cpu_ && peer_copy_enabled) {
         peer_mappings_.initialize(device_index_, rank_, recv_buffer_[0],
-                                  recv_buffer_[1], kBufferSize);
+                                  recv_buffer_[1], kBufferSize,
+                                  peer_copy_nvlink_only);
     }
 #endif
 

@@ -31,17 +31,28 @@ const std::string& localHostId() {
     return host_id;
 }
 
-// Peer copies use NVLink only. This takes the visible GPUs that `device_index`
-// reaches with peer access and native atomics as the GPUs connected to it by
-// NVLink. The device backend scans for the peers of its LL protocol the same
-// way (P2pRoute::create()), but its P2P route maps peers without this filter.
-bool findNvlinkPeers(int device_index, DeviceUUID& self,
-                     std::vector<DeviceUUID>& peers) {
+// True when a CUDA query succeeded. A failed one leaves its error as the
+// thread's last error, which a later launch check would report, so it is
+// cleared here, as the device P2P API does for its own calls.
+bool succeeded(cudaError_t error) {
+    if (error == cudaSuccess) return true;
+    (void)cudaGetLastError();
+    return false;
+}
+
+// Takes the visible GPUs that `device_index` reaches with peer access as the
+// targets of peer copies. With `nvlink_only` they also need native atomics,
+// which tell NVLink from PCIe; a copy itself makes only plain stores and
+// system-scope fences. The device backend scans for the peers of its LL
+// protocol the same way (P2pRoute::create()), but its P2P route maps peers
+// without this filter.
+bool findCopyPeers(int device_index, bool nvlink_only, DeviceUUID& self,
+                   std::vector<DeviceUUID>& peers) {
     cudaDeviceProp properties{};
     static_assert(sizeof(properties.uuid.bytes) == sizeof(DeviceUUID));
     int device_count = 0;
-    if (cudaGetDeviceProperties(&properties, device_index) != cudaSuccess ||
-        cudaGetDeviceCount(&device_count) != cudaSuccess) {
+    if (!succeeded(cudaGetDeviceProperties(&properties, device_index)) ||
+        !succeeded(cudaGetDeviceCount(&device_count))) {
         return false;
     }
     std::memcpy(self.data(), properties.uuid.bytes, self.size());
@@ -49,14 +60,15 @@ bool findNvlinkPeers(int device_index, DeviceUUID& self,
         if (peer == device_index) continue;
         int accessible = 0;
         int native_atomics = 0;
-        if (cudaDeviceCanAccessPeer(&accessible, device_index, peer) !=
-                cudaSuccess ||
+        if (!succeeded(
+                cudaDeviceCanAccessPeer(&accessible, device_index, peer)) ||
             !accessible ||
-            cudaDeviceGetP2PAttribute(&native_atomics,
-                                      cudaDevP2PAttrNativeAtomicSupported,
-                                      device_index, peer) != cudaSuccess ||
-            !native_atomics ||
-            cudaGetDeviceProperties(&properties, peer) != cudaSuccess) {
+            (nvlink_only &&
+             (!succeeded(cudaDeviceGetP2PAttribute(
+                  &native_atomics, cudaDevP2PAttrNativeAtomicSupported,
+                  device_index, peer)) ||
+              !native_atomics)) ||
+            !succeeded(cudaGetDeviceProperties(&properties, peer))) {
             continue;
         }
         DeviceUUID uuid;
@@ -80,7 +92,7 @@ CollectivePeerMappings::~CollectivePeerMappings() {
 
 void CollectivePeerMappings::initialize(int device_index, InGroupRank self_rank,
                                         void* recv_buffer0, void* recv_buffer1,
-                                        size_t buffer_size) {
+                                        size_t buffer_size, bool nvlink_only) {
 #if defined(USE_CUDA)
     const std::string& host_id = localHostId();
     if (host_id.empty()) {
@@ -100,9 +112,9 @@ void CollectivePeerMappings::initialize(int device_index, InGroupRank self_rank,
         return;
     }
     DeviceUUID device_uuid{};
-    std::vector<DeviceUUID> nvlink_peers;
-    if (!findNvlinkPeers(device_index, device_uuid, nvlink_peers)) {
-        LOG(WARNING) << "[PG] Cannot query the NVLink peers of GPU "
+    std::vector<DeviceUUID> copy_peers;
+    if (!findCopyPeers(device_index, nvlink_only, device_uuid, copy_peers)) {
+        LOG(WARNING) << "[PG] Cannot query the peer GPUs of GPU "
                      << device_index
                      << "; collective chunks use Transfer Engine for every "
                         "peer";
@@ -149,7 +161,7 @@ void CollectivePeerMappings::initialize(int device_index, InGroupRank self_rank,
         .device_uuid = device_uuid,
         .recv_buffer_handles = std::move(handles),
     };
-    nvlink_peers_ = std::move(nvlink_peers);
+    copy_peers_ = std::move(copy_peers);
     replaced_at_host_ = static_cast<uint64_t*>(replaced_at_host);
     replaced_at_device_ = static_cast<const uint64_t*>(replaced_at_device);
     enabled_.store(true, std::memory_order_release);
@@ -159,6 +171,7 @@ void CollectivePeerMappings::initialize(int device_index, InGroupRank self_rank,
     (void)recv_buffer0;
     (void)recv_buffer1;
     (void)buffer_size;
+    (void)nvlink_only;
 #endif
 }
 
@@ -181,8 +194,8 @@ void CollectivePeerMappings::updatePeers(const GroupView& view) {
         if (!endpoint->collective_peer) continue;
         const auto& peer_export = *endpoint->collective_peer;
         if (peer_export.host_id != local_endpoint_.host_id) continue;
-        if (std::find(nvlink_peers_.begin(), nvlink_peers_.end(),
-                      peer_export.device_uuid) == nvlink_peers_.end()) {
+        if (std::find(copy_peers_.begin(), copy_peers_.end(),
+                      peer_export.device_uuid) == copy_peers_.end()) {
             continue;
         }
         if (peer_export.recv_buffer_handles.size() != 2) continue;
@@ -200,8 +213,8 @@ void CollectivePeerMappings::updatePeers(const GroupView& view) {
         slot.exported = std::move(exports[peer]);
         // An endpoint without the mapped buffers belongs to a new process or
         // communicator, even one exporting nothing this rank can map (another
-        // host or a GPU without NVLink, an older build, or peer copies
-        // disabled there). Without an endpoint, e.g. while the peer is
+        // host or a GPU this one does not copy to, an older build, or peer
+        // copies disabled there). Without an endpoint, e.g. while the peer is
         // deactivated, the mapping is kept in case the same buffers come back.
         if (has_endpoint[peer] && !slot.mapped.empty() &&
             slot.exported != slot.mapped) {

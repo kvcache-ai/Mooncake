@@ -172,9 +172,9 @@ struct DeviceGroupEndpoint {
 };
 
 // Transfer Engine P2P exports of the two collective receive buffers. A peer
-// whose host_id is equal and whose GPU reaches device_uuid over NVLink may map
-// them and store chunks directly instead of going through Transfer Engine
-// writes.
+// whose host_id is equal and whose peer-copy policy (MOONCAKE_PG_NVLINK_COPY)
+// admits device_uuid may map them and store chunks directly instead of going
+// through Transfer Engine writes.
 struct CollectivePeerEndpoint {
     // Kernel boot id of the publishing process.
     std::string host_id;
