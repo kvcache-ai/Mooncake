@@ -211,6 +211,7 @@ void CollectivePeerMappings::updatePeers(const GroupView& view) {
         if (peer == self_rank_) continue;
         auto& slot = slots_[peer];
         slot.exported = std::move(exports[peer]);
+        slot.has_endpoint = has_endpoint[peer];
         // An endpoint without the mapped buffers belongs to a new process or
         // communicator, even one exporting nothing this rank can map (another
         // host or a GPU this one does not copy to, an older build, or peer
@@ -222,7 +223,8 @@ void CollectivePeerMappings::updatePeers(const GroupView& view) {
         }
         slot.usable = !slot.mapped.empty() && slot.exported == slot.mapped;
         if (!slot.exported.empty() && slot.mapped.empty() &&
-            slot.exported != slot.failed) {
+            slot.exported != slot.failed &&
+            slot.kept < kMaxKeptImportsPerPeer) {
             open_pending_.store(true, std::memory_order_release);
         }
     }
@@ -273,7 +275,8 @@ void CollectivePeerMappings::openRecordedPeers() {
         for (int peer = 0; peer < static_cast<int>(kMaxNumRanks); ++peer) {
             const auto& slot = slots_[peer];
             if (peer == self_rank_ || slot.exported.empty() ||
-                !slot.mapped.empty() || slot.exported == slot.failed) {
+                !slot.mapped.empty() || slot.exported == slot.failed ||
+                slot.kept >= kMaxKeptImportsPerPeer) {
                 continue;
             }
             to_open[peer] = slot.exported;
@@ -296,25 +299,25 @@ void CollectivePeerMappings::openRecordedPeers() {
         if (to_open[peer].empty()) continue;
         Mapping mappings[2];
         const bool opened = openPeer(peer, to_open[peer], mappings);
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            auto& slot = slots_[peer];
-            if (slot.exported == to_open[peer]) {
-                if (opened) {
-                    slot.mapped = std::move(to_open[peer]);
-                    slot.mappings[0] = std::move(mappings[0]);
-                    slot.mappings[1] = std::move(mappings[1]);
-                    slot.failed.clear();
-                    slot.usable = true;
-                } else {
-                    slot.failed = std::move(to_open[peer]);
-                }
-            }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        auto& slot = slots_[peer];
+        const bool current = slot.exported == to_open[peer];
+        // Without an endpoint the peer may come back with the same buffers, so
+        // the import becomes its mapping, as in updatePeers().
+        if (opened && (current || !slot.has_endpoint)) {
+            slot.mapped = std::move(to_open[peer]);
+            slot.mappings[0] = std::move(mappings[0]);
+            slot.mappings[1] = std::move(mappings[1]);
+            slot.failed.clear();
+            slot.usable = current;
+            LOG(INFO) << "[PG] Collective chunks for same-host in-group rank "
+                      << peer << " use peer copies";
+            continue;
         }
-        // A mapping still here was opened after the peer moved on. No kernel
-        // has seen it, so it is closed right away, outside state_mutex_.
-        mappings[0].reset();
-        mappings[1].reset();
+        if (current) slot.failed = std::move(to_open[peer]);
+        // Opened after the peer moved on, or only one of the two buffers: no
+        // table holds it, but it is kept rather than closed.
+        if (mappings[0] || mappings[1]) keepLocked(peer, mappings);
     }
 #endif
 }
@@ -328,13 +331,9 @@ bool CollectivePeerMappings::openPeer(InGroupRank peer, const Handles& handles,
             LOG(WARNING) << "[PG] Cannot map the collective receive buffer of "
                             "same-host in-group rank "
                          << peer << "; its chunks use Transfer Engine";
-            mappings[0].reset();
-            mappings[1].reset();
             return false;
         }
     }
-    LOG(INFO) << "[PG] Collective chunks for same-host in-group rank " << peer
-              << " use peer copies";
     return true;
 #else
     (void)peer;
@@ -344,10 +343,22 @@ bool CollectivePeerMappings::openPeer(InGroupRank peer, const Handles& handles,
 #endif
 }
 
+void CollectivePeerMappings::keepLocked(InGroupRank peer,
+                                        Mapping (&mappings)[2]) {
+    for (auto& mapping : mappings) {
+        if (mapping) retired_.push_back(std::move(mapping));
+    }
+    if (++slots_[peer].kept == kMaxKeptImportsPerPeer) {
+        LOG(WARNING) << "[PG] Collective chunks for same-host in-group rank "
+                     << peer << " use Transfer Engine from now on: "
+                     << kMaxKeptImportsPerPeer
+                     << " of its mappings are kept until shutdown";
+    }
+}
+
 void CollectivePeerMappings::retireLocked(InGroupRank peer) {
     auto& slot = slots_[peer];
-    retired_.push_back(std::move(slot.mappings[0]));
-    retired_.push_back(std::move(slot.mappings[1]));
+    keepLocked(peer, slot.mappings);
     slot.mapped.clear();
     slot.usable = false;
     std::atomic_ref<uint64_t>(replaced_at_host_[peer])
