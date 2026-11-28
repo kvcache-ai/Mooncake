@@ -21,7 +21,7 @@ class P2pMapping;
 // Device pointers through which the issuing GPU stores collective chunks
 // directly into receive buffers, resolved once per collective.
 struct CollectivePeerTable {
-    // Number of retired mappings when this table was resolved.
+    // Number of retirements when this table was resolved.
     uint64_t version = 0;
     // Device-visible replacedAt array of CollectivePeerMappings; null when
     // peer copies are disabled.
@@ -47,12 +47,22 @@ struct CollectivePeerTable {
 // rank j resolved from an older table that starts afterwards skips rank j, and
 // the host worker resends that piece through Transfer Engine. A copy that
 // passed the check before may still store through the old mapping; the worker
-// checks the version again after the copy and resends that piece too. Mappings
-// stay open until release(), because nothing tracks when such copies finish. A
-// peer that only stops and resumes exporting the same buffers keeps its
-// mapping and version. So does a peer that freed those buffers and left
-// without a new view: this rank's stores still go through the mapping, until a
-// later endpoint retires it.
+// checks the version again after the copy and resends that piece too. A peer
+// that only stops and resumes exporting the same buffers keeps its mapping and
+// version. So does a peer that freed those buffers and left without a new
+// view: this rank's stores still go through the mapping, until a later
+// endpoint retires it.
+//
+// No mapping is closed before release(). Nothing tracks when the copies that
+// passed the check finish, and cudaIpcCloseMemHandle() waits for every running
+// kernel of the context and stalls launches from other threads meanwhile,
+// while an enqueue kernel spins until its peers issue the collective: closing
+// a mapping while collectives are in flight could deadlock. So retired
+// mappings are kept, and so are imports that cannot be used: one opened after
+// the peer moved on, or one buffer of a peer whose other buffer failed to
+// import. A kept import holds the exporter's receive buffers allocated on its
+// GPU, so once kMaxKeptImportsPerPeer imports of a rank slot are kept, the
+// slot is not mapped again and its chunks use Transfer Engine.
 class CollectivePeerMappings {
    public:
     CollectivePeerMappings();
@@ -107,13 +117,23 @@ class CollectivePeerMappings {
         Mapping mappings[2];
         // Last export that could not be mapped; it is not retried.
         Handles failed;
+        // Number of imports of this slot kept open until release().
+        uint32_t kept = 0;
+        // The latest GroupView carries an endpoint for this rank.
+        bool has_endpoint = false;
         // Chunks may be stored through the mapping: mapped == exported.
         bool usable = false;
     };
 
+    static constexpr uint32_t kMaxKeptImportsPerPeer = 2;
+
     void openRecordedPeers();
+    // On failure, `mappings` keeps the buffer that was mapped, if any.
     bool openPeer(InGroupRank peer, const Handles& handles,
                   Mapping (&mappings)[2]);
+    // Keeps an import of `peer` open until release(), and logs once the slot
+    // reaches kMaxKeptImportsPerPeer.
+    void keepLocked(InGroupRank peer, Mapping (&mappings)[2]);
     void retireLocked(InGroupRank peer);
 
     std::atomic<bool> enabled_{false};
