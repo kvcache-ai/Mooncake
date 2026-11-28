@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -50,6 +51,10 @@ struct OffloadingTask {
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
     std::optional<uint64_t> weight_operation_id;
+    // Async offload-on-evict: the offload's charge to the eviction ledger
+    // (eviction::OffloadLedger::Credit), given back when the task goes.
+    // Empty otherwise.
+    std::shared_ptr<void> credit;
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
