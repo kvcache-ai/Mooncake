@@ -281,12 +281,19 @@ int AscendDirectTransport::allocateLocalSegmentID() {
 }
 
 int32_t AscendDirectTransport::resolveLocalEngine(
-    const TransferRequest& request) const {
+    const TransferRequest& request,
+    std::optional<int32_t>& caller_engine) const {
     // A non-agent transport has one engine, regardless of its ACL device id.
     if (!agent_mode_) return 0;
     const int32_t engine = local_memory_routing_.Resolve(
         reinterpret_cast<uintptr_t>(request.source), request.length,
-        CurrentEngineIfBound);
+        [&caller_engine] {
+            // Cache negative results too. Single-engine ranges never call this.
+            if (!caller_engine.has_value()) {
+                caller_engine = CurrentEngineIfBound();
+            }
+            return *caller_engine;
+        });
     return engine >= 0 &&
                    static_cast<size_t>(engine) < local_engine_contexts_.size()
                ? engine
@@ -326,8 +333,9 @@ Status AscendDirectTransport::submitTransfer(
     // Preflight every local range before publishing any task in this batch.
     std::vector<int32_t> engine_ids;
     engine_ids.reserve(entries.size());
+    std::optional<int32_t> caller_engine;
     for (const auto& request : entries) {
-        const int32_t engine = resolveLocalEngine(request);
+        const int32_t engine = resolveLocalEngine(request, caller_engine);
         if (engine < 0) {
             return Status::Context("Cannot resolve Ascend local memory engine");
         }
@@ -358,6 +366,7 @@ Status AscendDirectTransport::submitTransfer(
 
 Status AscendDirectTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
+    std::optional<int32_t> caller_engine;
     bool routing_failed = false;
     std::vector<Slice*> slice_list;
     slice_list.reserve(task_list.size());
@@ -369,7 +378,7 @@ Status AscendDirectTransport::submitTransferTask(
         auto& request = *task.request;
         task.total_bytes = request.length;
         Slice* slice = getSliceCache().allocate();
-        const int32_t engine = resolveLocalEngine(request);
+        const int32_t engine = resolveLocalEngine(request, caller_engine);
         routing_failed |= engine < 0;
         InitializeSlice(request, engine, &task, slice);
         task.slice_list.push_back(slice);

@@ -17,6 +17,7 @@
 #define ASCEND_DIRECT_TRANSPORT_H
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <condition_variable>
@@ -74,7 +75,8 @@ class AscendDirectTransport : public Transport {
 
    private:
     int allocateLocalSegmentID();
-    int32_t resolveLocalEngine(const TransferRequest& request) const;
+    int32_t resolveLocalEngine(const TransferRequest& request,
+                               std::optional<int32_t>& caller_engine) const;
     void recordLocalMemoryRouting(const BufferDesc& buffer, bool all_engines,
                                   bool use_buffer_pool);
 
