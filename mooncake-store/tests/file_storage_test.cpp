@@ -753,6 +753,7 @@ class FileStorageTest : public ::testing::Test {
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = 2;
         bucket_config.flush_partial_buckets = false;
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
         std::shared_ptr<BucketStorageBackend> backend;
         if (capacity_limit) {
             backend =
