@@ -2,6 +2,8 @@
 
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <random>
 #include <stdexcept>
 
@@ -70,6 +72,20 @@ Integer randomUniform(Integer lower_bound, Integer upper_bound,
 template <std::integral Integer>
 Integer randomUniform(Integer lower_bound, Integer upper_bound) {
     return randomUniform(lower_bound, upper_bound, threadLocalRandomEngine());
+}
+
+// File incarnations need fresh entropy even in a child of a process that
+// already initialized its thread-local PRNG. Propagate entropy failures.
+template <typename MakeEntropySource>
+uint64_t freshRandomNonzeroUint64(MakeEntropySource make_entropy_source) {
+    auto entropy = make_entropy_source();
+    return randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max(),
+                                   entropy);
+}
+
+inline uint64_t freshRandomNonzeroUint64() {
+    return freshRandomNonzeroUint64(
+        [] { return std::random_device("/dev/urandom"); });
 }
 
 }  // namespace mooncake

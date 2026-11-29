@@ -38,6 +38,7 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+add_store_test(gds_storage_test gds_storage_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
@@ -386,6 +387,10 @@ endif()
 if(USE_CUDA)
   target_compile_definitions(pybind_client_test PRIVATE MOONCAKE_TEST_CUDA_H2D)
   target_link_libraries(pybind_client_test PRIVATE CUDA::cudart)
+  if(USE_TENT AND TARGET tent_xport_gds)
+    target_compile_definitions(pybind_client_test
+                               PRIVATE MOONCAKE_TEST_CUDA_GDS)
+  endif()
 elseif(USE_XPU)
   # -fsycl already propagates from transfer_engine (TENT platform_xpu).
   target_compile_definitions(pybind_client_test PRIVATE MOONCAKE_TEST_XPU_H2D)

@@ -444,7 +444,8 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
-                const TenantId& tenant_id, ReplicaType replica_type)
+                const TenantId& tenant_id, ReplicaType replica_type,
+                const GdsDescriptor* expected_gds = nullptr)
         -> tl::expected<void, ErrorCode>;
 
     auto PutEnd(const UUID& client_id, const std::string& key,
@@ -465,8 +466,9 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
-                   const TenantId& tenant_id, ReplicaType replica_type)
-        -> tl::expected<void, ErrorCode>;
+                   const TenantId& tenant_id, ReplicaType replica_type,
+                   const GdsDescriptor* expected_gds = nullptr,
+                   bool reconcile = false) -> tl::expected<void, ErrorCode>;
 
     /**
      * @brief Complete a batch of put operations
@@ -485,6 +487,35 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type = ReplicaType::ALL);
+
+    tl::expected<UUID, ErrorCode> GetGdsWriteEpoch(
+        const UUID& client_id, const std::string& storage_id,
+        uint64_t generation);
+    std::vector<tl::expected<void, ErrorCode>> BatchFinalizeGdsWrites(
+        const UUID& client_id, const std::vector<ObjectMeta>& objects,
+        const std::vector<GdsDescriptor>& descriptors, ReplicaType type,
+        bool commit, const TenantId& tenant_id);
+    std::vector<tl::expected<GdsReconcileDecision, ErrorCode>>
+    BatchReconcileGdsWrites(const UUID& client_id,
+                            const std::vector<std::string>& keys,
+                            const std::vector<GdsDescriptor>& descriptors,
+                            const std::vector<uint8_t>& locally_committed,
+                            const TenantId& tenant_id,
+                            const std::pair<UUID, uint64_t>& start_floor = {});
+    tl::expected<void, ErrorCode> RegisterGdsStorage(
+        const UUID& client_id, const std::string& storage_id,
+        uint64_t storage_generation);
+    tl::expected<void, ErrorCode> UnregisterGdsStorage(
+        const UUID& client_id, const std::string& storage_id,
+        uint64_t storage_generation);
+    std::vector<tl::expected<void, ErrorCode>> BatchAddGdsReplicaStart(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<GdsDescriptor>& descriptors,
+        const TenantId& tenant_id);
+    std::vector<tl::expected<void, ErrorCode>> BatchCreateGdsOnlyObjects(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        const std::vector<GdsDescriptor>& descriptors,
+        const ReplicateConfig& config, const TenantId& tenant_id);
 
     /**
      * @brief Start an upsert operation. If the key does not exist, behaves
@@ -1487,6 +1518,10 @@ class MasterService {
                         std::optional<std::chrono::system_clock::time_point>
                             committed_soft_pin_timeout = std::nullopt)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+    tl::expected<void, ErrorCode> CreateGdsOnlyObject(
+        const UUID& client_id, const std::string& key,
+        const GdsDescriptor& descriptor, const ReplicateConfig& config,
+        const TenantId& tenant_id);
 
     // Helper: allocate replicas, publish the object under the key `accessor`
     // holds, which must hold none, and return descriptor list.  Shared by
@@ -2091,6 +2126,71 @@ class MasterService {
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
+
+    // Retirement records live with one registered file. A master restart or a
+    // new registration issues a fresh epoch, so old Start/End RPCs cannot run.
+    struct GdsRetirement {
+        ObjectIdentity object;
+        GdsDescriptor descriptor;
+        std::shared_ptr<std::atomic<bool>> durable;
+        bool release_reported = false;
+    };
+    struct GdsStorageIdentity {
+        std::string storage_id;
+        uint64_t generation;
+        ClientSessionSharedPtr owner_session;
+        std::shared_ptr<std::atomic<bool>> registered;
+        bool retiring = false;
+        UUID write_epoch{};
+        uint64_t start_floor = 0;
+        using TokenKey = std::pair<UUID, uint64_t>;
+        std::unordered_map<TokenKey, GdsRetirement, boost::hash<TokenKey>>
+            retired{};
+        static constexpr size_t kMaxRetirements = 4096;
+
+        // The client floor closes only first Start admission. Existing exact
+        // allocations can still be finalized, even below this frontier.
+        bool HasRetirementRoom() {
+            if (retired.size() < kMaxRetirements) return true;
+            std::erase_if(retired, [&](const auto& entry) {
+                const auto& [token, record] = entry;
+                return record.release_reported && record.durable->load() &&
+                       (token.first != write_epoch ||
+                        token.second <= start_floor);
+            });
+            return retired.size() < kMaxRetirements;
+        }
+
+        bool AllowsStart(const GdsDescriptor& d, const UUID& client) const {
+            if (!Matches(d, client)) return false;
+            if (!d.write_token) return write_epoch == UUID{};
+            const auto& token = *d.write_token;
+            return token.start_floor < token.allocation_id &&
+                   token.epoch != UUID{} && token.epoch == write_epoch &&
+                   !retired.contains({token.epoch, token.allocation_id});
+        }
+
+        bool Matches(const GdsDescriptor& d, const UUID& client) const {
+            return registered->load() && owner_session->IsServing() &&
+                   d.owner_client_id == client && d.storage_id == storage_id &&
+                   d.storage_generation == generation && d.value_size != 0 &&
+                   d.allocated_size >= d.value_size &&
+                   d.value_offset <= UINT64_MAX - d.allocated_size;
+        }
+    };
+    mutable std::shared_mutex gds_storage_mutex_;
+    using GdsStorageRegistry =
+        std::unordered_map<UUID, GdsStorageIdentity, boost::hash<UUID>>;
+    GdsStorageRegistry gds_storages_;
+    tl::expected<GdsReconcileDecision, ErrorCode> ReconcileGdsWrite(
+        const UUID& client_id, const std::string& key,
+        const GdsDescriptor& descriptor, bool locally_committed,
+        const TenantId& tenant_id,
+        const std::pair<UUID, uint64_t>& start_floor);
+    static tl::expected<Replica, ErrorCode> RestoreGdsReplica(
+        const Replica::Descriptor& desc, uint64_t object_size,
+        ClientSessionRegistry::RestoreBatch& owners,
+        GdsStorageRegistry& registrations);
 
     mutable std::shared_mutex master_state_mutex_;
 

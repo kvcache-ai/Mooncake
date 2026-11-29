@@ -42,6 +42,7 @@ inline std::ostream& operator<<(std::ostream& os,
                              {ReplicaType::LOCAL_DISK, "LOCAL_DISK"},
                              {ReplicaType::NOF_SSD, "NOF_SSD"},
                              {ReplicaType::ALL, "ALL"},
+                             {ReplicaType::GDS, "GDS"},
                              {ReplicaType::DFS, "DFS"}};
 
     os << (replica_type_strings.count(replicaType)
@@ -385,10 +386,48 @@ struct NoFDescriptor {
     YLT_REFL(NoFDescriptor, buffer_descriptor);
 };
 
+struct GdsWriteToken {
+    UUID epoch;
+    uint64_t allocation_id = 0;
+    // Frozen at reservation time. All earlier first-Start RPCs up to this
+    // sequence have either completed or been abandoned by this owner.
+    uint64_t start_floor = 0;
+    YLT_REFL(GdsWriteToken, epoch, allocation_id, start_floor);
+    bool operator==(const GdsWriteToken&) const = default;
+};
+
+enum class GdsReconcileDecision : uint8_t { Retry, Keep, Release };
+
+struct GdsDescriptor {
+    UUID owner_client_id;
+    std::string storage_id;
+    uint64_t storage_generation = 0;
+    uint64_t value_offset = 0;
+    uint64_t value_size = 0;
+    uint64_t allocated_size = 0;
+    struct_pack::compatible<GdsWriteToken, 6> write_token{};
+    YLT_REFL(GdsDescriptor, owner_client_id, storage_id, storage_generation,
+             value_offset, value_size, allocated_size, write_token);
+    bool operator==(const GdsDescriptor&) const = default;
+};
+
 struct DiskDescriptor {
     std::string file_path{};
     uint64_t object_size = 0;
-    YLT_REFL(DiskDescriptor, file_path, object_size);
+    // Extending the existing variant would change the struct_pack type hash
+    // even for MEMORY. Legacy readers see an unusable (empty) path for GDS.
+    struct_pack::compatible<GdsDescriptor, 5> gds{};
+    // struct_pack does not descend into an earlier compatible field when
+    // writing a later version. Expose the token as a sibling on the wire.
+    // Version 5 has populated gds by the time version 6 is decoded.
+    struct_pack::compatible<GdsWriteToken, 6> unused_disk_token{};
+    constexpr auto& gds_token() {
+        return gds ? gds->write_token : unused_disk_token;
+    }
+    constexpr const auto& gds_token() const {
+        return gds ? gds->write_token : unused_disk_token;
+    }
+    YLT_REFL(DiskDescriptor, file_path, object_size, gds, gds_token());
 };
 
 struct LocalDiskDescriptor {
@@ -396,6 +435,12 @@ struct LocalDiskDescriptor {
     uint64_t object_size = 0;
     std::string transport_endpoint;
     YLT_REFL(LocalDiskDescriptor, client_id, object_size, transport_endpoint);
+};
+
+struct GdsReplicaData {
+    GdsDescriptor descriptor;
+    ClientSessionSharedPtr owner_session;
+    std::shared_ptr<std::atomic<bool>> storage_registered;
 };
 
 class Replica {
@@ -428,6 +473,12 @@ class Replica {
     // dfs replica constructor
     Replica(DistributedFSDescriptor descriptor, ReplicaStatus status)
         : Replica(next_id_.fetch_add(1), std::move(descriptor), status) {}
+
+    Replica(GdsDescriptor descriptor, ReplicaStatus status,
+            ClientSessionSharedPtr owner_session,
+            std::shared_ptr<std::atomic<bool>> registered)
+        : Replica(next_id_.fetch_add(1), std::move(descriptor), status,
+                  std::move(owner_session), std::move(registered)) {}
 
     ~Replica() {
         if (status_ == ReplicaStatus::UNDEFINED) return;
@@ -503,6 +554,11 @@ class Replica {
             const auto* record = (*local)->owner_session.get();
             return record != nullptr && record->IsServing();
         }
+        if (is_gds_replica()) {
+            const auto& gds = *std::get<std::unique_ptr<GdsReplicaData>>(data_);
+            return gds.storage_registered->load() &&
+                   gds.owner_session->IsServing();
+        }
         return true;
     }
 
@@ -577,6 +633,20 @@ class Replica {
 
     [[nodiscard]] static bool fn_is_local_disk_replica(const Replica& replica) {
         return replica.is_local_disk_replica();
+    }
+
+    [[nodiscard]] bool is_gds_replica() const noexcept {
+        return std::holds_alternative<std::unique_ptr<GdsReplicaData>>(data_);
+    }
+
+    [[nodiscard]] const GdsDescriptor& get_gds_descriptor() const {
+        return std::get<std::unique_ptr<GdsReplicaData>>(data_)->descriptor;
+    }
+
+    [[nodiscard]] bool has_stale_gds_client() const noexcept {
+        if (!is_gds_replica()) return false;
+        const auto& owner = getClientSession();
+        return !owner || !owner->ShouldRetainResources();
     }
 
     [[nodiscard]] bool is_dfs_replica() const {
@@ -669,6 +739,10 @@ class Replica {
                 std::get_if<std::unique_ptr<LocalDiskReplicaData>>(&data_)) {
             return (*local)->owner_session;
         }
+        if (const auto* gds =
+                std::get_if<std::unique_ptr<GdsReplicaData>>(&data_)) {
+            return (*gds)->owner_session;
+        }
         return kNoSession;
     }
 
@@ -749,6 +823,9 @@ class Replica {
             const std::unique_ptr<LocalDiskReplicaData>&) const {
             return ReplicaType::LOCAL_DISK;
         }
+        ReplicaType operator()(const std::unique_ptr<GdsReplicaData>&) const {
+            return ReplicaType::GDS;
+        }
         ReplicaType operator()(const std::unique_ptr<DfsReplicaData>&) const {
             return ReplicaType::DFS;
         }
@@ -780,11 +857,13 @@ class Replica {
         }
 
         bool is_disk_replica() noexcept {
-            return std::holds_alternative<DiskDescriptor>(descriptor_variant);
+            return std::holds_alternative<DiskDescriptor>(descriptor_variant) &&
+                   !is_gds_replica();
         }
 
         bool is_disk_replica() const noexcept {
-            return std::holds_alternative<DiskDescriptor>(descriptor_variant);
+            return std::holds_alternative<DiskDescriptor>(descriptor_variant) &&
+                   !is_gds_replica();
         }
 
         bool is_local_disk_replica() noexcept {
@@ -805,6 +884,19 @@ class Replica {
         bool is_dfs_replica() const noexcept {
             return std::holds_alternative<DistributedFSDescriptor>(
                 descriptor_variant);
+        }
+
+        bool is_gds_replica() const noexcept {
+            const auto* disk = std::get_if<DiskDescriptor>(&descriptor_variant);
+            return disk && disk->gds.has_value();
+        }
+
+        const GdsDescriptor& get_gds_descriptor() const {
+            return std::get<DiskDescriptor>(descriptor_variant).gds.value();
+        }
+
+        void set_gds_descriptor(const GdsDescriptor& descriptor) {
+            descriptor_variant = DiskDescriptor{"", 0, descriptor};
         }
 
         MemoryDescriptor& get_memory_descriptor() {
@@ -891,7 +983,8 @@ class Replica {
     // DFS 64 B) for the replicas that never use them.
     using Data = std::variant<
         MemoryReplicaData, NoFReplicaData, std::unique_ptr<DiskReplicaData>,
-        std::unique_ptr<LocalDiskReplicaData>, std::unique_ptr<DfsReplicaData>>;
+        std::unique_ptr<LocalDiskReplicaData>, std::unique_ptr<DfsReplicaData>,
+        std::unique_ptr<GdsReplicaData>>;
 
     static Data MakeBufferedData(std::unique_ptr<AllocatedBuffer> buffer,
                                  ReplicaType replica_type) {
@@ -963,6 +1056,16 @@ class Replica {
         MasterMetricManager::instance().inc_allocated_file_size(object_size);
     }
 
+    Replica(ReplicaID id, GdsDescriptor descriptor, ReplicaStatus status,
+            ClientSessionSharedPtr owner_session,
+            std::shared_ptr<std::atomic<bool>> registered)
+        : id_(id),
+          data_(std::make_unique<GdsReplicaData>(
+              GdsReplicaData{std::move(descriptor), std::move(owner_session),
+                             std::move(registered)})),
+          status_(status),
+          refcnt_(0) {}
+
     Replica(ReplicaID id, DistributedFSDescriptor descriptor,
             ReplicaStatus status)
         : id_(id),
@@ -1028,6 +1131,8 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         desc.descriptor_variant = std::move(local_disk_desc);
     } else if (is_dfs_replica()) {
         desc.descriptor_variant = DfsData(data_).descriptor;
+    } else if (is_gds_replica()) {
+        desc.set_gds_descriptor(get_gds_descriptor());
     }
 
     return desc;
@@ -1100,6 +1205,12 @@ inline std::ostream& operator<<(std::ostream& os, const Replica& replica) {
         os << "type: LOCAL_DISK, client_id: " << disk_data.client_id
            << ", object_size: " << disk_data.object_size
            << ", transport_endpoint: " << disk_data.transport_endpoint;
+    } else if (replica.is_gds_replica()) {
+        const auto& gds = replica.get_gds_descriptor();
+        os << "type: GDS, storage_id: " << gds.storage_id
+           << ", generation: " << gds.storage_generation
+           << ", offset: " << gds.value_offset
+           << ", object_size: " << gds.value_size;
     } else if (replica.is_dfs_replica()) {
         const auto& dfs_data = Replica::DfsData(replica.data_);
         os << "type: DFS, file_path: " << dfs_data.descriptor.file_path

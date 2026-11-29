@@ -127,6 +127,365 @@ class KvcsWatermarkDriver final : public KvcsDriver {
 };
 
 TEST_F(MasterServiceTest,
+       GdsOnlyMembersShareTheGroupLeaseAndMixedReplicaSurvivesUnregister) {
+    MasterServiceConfig service_config;
+    service_config.default_kv_lease_ttl = 60000;
+    MasterService service(service_config);
+    const auto client = PrepareSimpleSegment(service).client_id;
+    const auto& tenant = TenantId::Default();
+    const std::string storage = "local-nvme";
+    GdsDescriptor gds{client, storage, 17, 0, 4096, 4096};
+    ASSERT_FALSE(service.RegisterGdsStorage(client, storage, 0));
+    ASSERT_TRUE(service.RegisterGdsStorage(client, storage, 17));
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.group_ids = std::vector<std::string>{"group"};
+    ASSERT_TRUE(service.PutStart(client, "mixed", tenant, 4096, config));
+    auto add =
+        service.BatchAddGdsReplicaStart(client, {"mixed"}, {gds}, tenant);
+    ASSERT_TRUE(add.at(0));
+    ASSERT_TRUE(service.PutEnd(client, "mixed", tenant, ReplicaType::ALL));
+    auto lease = GetGroupLeaseForTest(service, "group");
+    ASSERT_NE(nullptr, lease);
+
+    config.group_ids = std::vector<std::string>{"group", ""};
+    auto standalone = gds;
+    gds.value_offset = 4096;
+    standalone.value_offset = 8192;
+    auto created =
+        service.BatchCreateGdsOnlyObjects(client, {"gds-member", "standalone"},
+                                          {gds, standalone}, config, tenant);
+    ASSERT_TRUE(created.at(0));
+    ASSERT_TRUE(created.at(1));
+    ASSERT_FALSE(service.GetReplicaList("gds-member", tenant));
+    ASSERT_TRUE(service.PutEnd(client, "gds-member", tenant, ReplicaType::GDS));
+    ASSERT_TRUE(service.PutEnd(client, "standalone", tenant, ReplicaType::GDS));
+    ASSERT_TRUE(service.GetReplicaList("standalone", tenant));
+    EXPECT_TRUE(lease->IsExpired(std::chrono::system_clock::now()));
+    auto result = service.GetReplicaList("gds-member", tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 1u);
+    EXPECT_EQ(result->replicas[0].get_gds_descriptor(), gds);
+    EXPECT_FALSE(lease->IsExpired(std::chrono::system_clock::now()));
+
+    ASSERT_FALSE(service.UnregisterGdsStorage(client, storage, 16));
+    ASSERT_TRUE(service.UnregisterGdsStorage(client, storage, 17));
+    ASSERT_TRUE(service.UnregisterGdsStorage(client, storage, 17));
+    EXPECT_FALSE(service.GetReplicaList("gds-member", tenant));
+    EXPECT_FALSE(service.GetReplicaList("standalone", tenant));
+    EXPECT_EQ(GetGroupMemberKeysForTest(service, "group"),
+              std::vector<std::string>{"mixed"});
+    EXPECT_EQ(lease, GetGroupLeaseForTest(service, "group"));
+    auto remaining = service.GetReplicaList("mixed", tenant);
+    ASSERT_TRUE(remaining);
+    ASSERT_EQ(remaining->replicas.size(), 1u);
+    EXPECT_TRUE(remaining->replicas[0].is_memory_replica());
+}
+
+TEST_F(MasterServiceTest,
+       GdsLateRegistrationAndUnregistrationPreserveActiveGeneration) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    const std::string storage = "same-file";
+    const std::string key = "same-key";
+    constexpr uint64_t generation_a = 7;
+    constexpr uint64_t generation_b = (uint64_t{1} << 32) | generation_a;
+    ReplicateConfig config;
+    config.replica_num = 1;
+    GdsDescriptor a{owner, storage, generation_a, 0, 4096, 4096};
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, storage, generation_a));
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {key}, {a}, config, tenant)
+            .at(0));
+    ASSERT_TRUE(service.PutEnd(owner, key, tenant, ReplicaType::GDS));
+    ASSERT_TRUE(service.GetReplicaList(key, tenant));
+    ASSERT_TRUE(service.UnregisterGdsStorage(owner, storage, generation_a));
+    auto removed = service.GetReplicaList(key, tenant);
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, storage, generation_b));
+    auto epoch = service.GetGdsWriteEpoch(owner, storage, generation_b);
+    ASSERT_TRUE(epoch);
+    auto b = a;
+    b.storage_generation = generation_b;
+    b.write_token = GdsWriteToken{*epoch, 1};
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {key}, {b}, config, tenant)
+            .at(0));
+    ASSERT_TRUE(service
+                    .BatchFinalizeGdsWrites(owner,
+                                            {ObjectMeta{key, std::nullopt}},
+                                            {b}, ReplicaType::GDS, true, tenant)
+                    .at(0));
+    auto published = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(published->replicas.size(), 1u);
+    const auto replica_id = published->replicas.front().id;
+    auto expect_b_readable = [&] {
+        auto read = service.GetReplicaList(key, tenant);
+        ASSERT_TRUE(read);
+        ASSERT_EQ(read->replicas.size(), 1u);
+        const auto& surviving = read->replicas.front();
+        ASSERT_TRUE(surviving.is_gds_replica());
+        EXPECT_EQ(surviving.id, replica_id);
+        EXPECT_EQ(surviving.get_gds_descriptor(), b);
+        auto current_epoch =
+            service.GetGdsWriteEpoch(owner, storage, generation_b);
+        ASSERT_TRUE(current_epoch);
+        EXPECT_EQ(*current_epoch, *epoch);
+    };
+
+    auto late_register =
+        service.RegisterGdsStorage(owner, storage, generation_a);
+    ASSERT_FALSE(late_register);
+    EXPECT_EQ(late_register.error(), ErrorCode::INVALID_PARAMS);
+    expect_b_readable();
+    auto late_unregister =
+        service.UnregisterGdsStorage(owner, storage, generation_a);
+    ASSERT_FALSE(late_unregister);
+    EXPECT_EQ(late_unregister.error(), ErrorCode::INVALID_PARAMS);
+    expect_b_readable();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, storage, generation_b));
+    expect_b_readable();
+}
+
+TEST_F(MasterServiceTest, GdsFencedReclaimRejectsLateWritesToReusedExtent) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    GdsDescriptor first{owner, "ssd", 1, 0, 4096, 4096};
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, "ssd", 1));
+    auto epoch = service.GetGdsWriteEpoch(owner, "ssd", 1);
+    ASSERT_TRUE(epoch);
+    first.write_token = GdsWriteToken{*epoch, 1};
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto start = [&](const GdsDescriptor& d) {
+        return service
+            .BatchCreateGdsOnlyObjects(owner, {"key"}, {d}, config, tenant)
+            .at(0);
+    };
+    auto finalize = [&](const GdsDescriptor& d, bool commit) {
+        return service
+            .BatchFinalizeGdsWrites(owner, {ObjectMeta{"key", std::nullopt}},
+                                    {d}, ReplicaType::ALL, commit, tenant)
+            .at(0);
+    };
+    auto reconcile = [&](const GdsDescriptor& d, uint8_t committed) {
+        return service
+            .BatchReconcileGdsWrites(owner, {"key"}, {d}, {committed}, tenant)
+            .at(0);
+    };
+    ASSERT_TRUE(start(first));
+    ASSERT_TRUE(start(first));  // Retry after a lost Start response.
+    EXPECT_FALSE(service.PutEnd(owner, "key", tenant, ReplicaType::ALL));
+    EXPECT_FALSE(service.PutRevoke(owner, "key", tenant, ReplicaType::ALL));
+    ASSERT_EQ(reconcile(first, 0).value(), GdsReconcileDecision::Release);
+    ASSERT_EQ(reconcile(first, 0).value(), GdsReconcileDecision::Release);
+    ASSERT_FALSE(start(first));
+
+    auto next = first;
+    next.write_token->allocation_id = 2;
+    ASSERT_TRUE(start(next));
+    EXPECT_FALSE(
+        service.BatchAddGdsReplicaStart(owner, {"key"}, {first}, tenant).at(0));
+    EXPECT_FALSE(finalize(first, true));
+    EXPECT_FALSE(finalize(first, false));
+    EXPECT_FALSE(service.PutEnd(owner, "key", tenant, ReplicaType::GDS));
+    EXPECT_FALSE(service.GetReplicaList("key", tenant));
+    ASSERT_TRUE(finalize(next, true));
+    auto conflicting = next;
+    conflicting.value_offset += 4096;
+    EXPECT_FALSE(reconcile(conflicting, 1));
+    ASSERT_EQ(reconcile(next, 1).value(), GdsReconcileDecision::Keep);
+    ASSERT_EQ(reconcile(next, 0).value(), GdsReconcileDecision::Retry);
+    auto replicas = service.GetReplicaList("key", tenant);
+    ASSERT_TRUE(replicas);
+    ASSERT_EQ(replicas->replicas.at(0).get_gds_descriptor(), next);
+}
+
+TEST_F(MasterServiceTest, GdsFencedMixedBatchPreservesReadableMemory) {
+    MasterService service;
+    const auto owner = PrepareSimpleSegment(service).client_id;
+    const auto& tenant = TenantId::Default();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, "ssd", 3));
+    const auto epoch = service.GetGdsWriteEpoch(owner, "ssd", 3);
+    ASSERT_TRUE(epoch);
+    GdsDescriptor d{owner, "ssd", 3, 4096, 4096, 4096};
+    d.write_token = GdsWriteToken{*epoch, 5};
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(service.PutStart(owner, "mixed", tenant, 4096, config));
+    ASSERT_TRUE(
+        service.BatchAddGdsReplicaStart(owner, {"mixed"}, {d}, tenant).at(0));
+    auto wrong = d;
+    ++wrong.write_token->allocation_id;
+    auto finalized = service.BatchFinalizeGdsWrites(
+        owner,
+        {ObjectMeta{"mixed", std::nullopt}, ObjectMeta{"mixed", std::nullopt}},
+        {d, wrong}, ReplicaType::MEMORY, true, tenant);
+    ASSERT_EQ(finalized.size(), 2u);
+    EXPECT_TRUE(finalized[0]);
+    EXPECT_FALSE(finalized[1]);
+    auto result = service.BatchReconcileGdsWrites(owner, {"mixed"}, {d}, {0},
+                                                  tenant, {*epoch, 6});
+    ASSERT_EQ(result.at(0).value(), GdsReconcileDecision::Release);
+    auto replicas = service.GetReplicaList("mixed", tenant);
+    ASSERT_TRUE(replicas);
+    ASSERT_EQ(replicas->replicas.size(), 1u);
+    EXPECT_TRUE(replicas->replicas.front().is_memory_replica());
+}
+
+TEST_F(MasterServiceTest,
+       GdsFencedFloorBoundsRetirementsAndAllowsOutOfOrderFinalize) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, "ssd", 3));
+    auto epoch = service.GetGdsWriteEpoch(owner, "ssd", 3);
+    ASSERT_TRUE(epoch);
+    GdsDescriptor d{owner, "ssd", 3, 4096, 4096, 4096};
+    d.write_token = GdsWriteToken{*epoch, 1};
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {"live"}, {d}, config, tenant)
+            .at(0));
+    auto gone = d;
+    // All first Starts for these lower sequences are now closed by the owner.
+    // Fill the bounded retirement ledger with confirmed but un-compacted
+    // records.
+    for (uint64_t i = 2; i <= 4097; ++i) {
+        gone.write_token->allocation_id = i;
+        ASSERT_EQ(
+            service
+                .BatchReconcileGdsWrites(owner, {"other"}, {gone}, {0}, tenant)
+                .at(0)
+                .value(),
+            GdsReconcileDecision::Release);
+    }
+    ++gone.write_token->allocation_id;
+    auto reconcile = [&](uint64_t floor) {
+        return service
+            .BatchReconcileGdsWrites(owner, {"other"}, {gone}, {0}, tenant,
+                                     {*epoch, floor})
+            .at(0);
+    };
+    ASSERT_EQ(reconcile(0).value(), GdsReconcileDecision::Retry);
+    ASSERT_EQ(reconcile(4097).value(), GdsReconcileDecision::Release);
+    auto first_retired = gone;
+    first_retired.write_token->allocation_id = 2;
+    EXPECT_FALSE(service
+                     .BatchCreateGdsOnlyObjects(owner, {"other"},
+                                                {first_retired}, config, tenant)
+                     .at(0));
+    ASSERT_TRUE(service
+                    .BatchFinalizeGdsWrites(owner,
+                                            {ObjectMeta{"live", std::nullopt}},
+                                            {d}, ReplicaType::GDS, true, tenant)
+                    .at(0));
+}
+
+TEST_F(MasterServiceTest, GdsFencedReclaimBeforeStartPreventsLatePublication) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, "ssd", 3));
+    auto epoch = service.GetGdsWriteEpoch(owner, "ssd", 3);
+    ASSERT_TRUE(epoch);
+    GdsDescriptor d{owner, "ssd", 3, 4096, 4096, 4096};
+    d.write_token = GdsWriteToken{*epoch, 7};
+    auto result =
+        service.BatchReconcileGdsWrites(owner, {"late"}, {d}, {0}, tenant);
+    ASSERT_EQ(result.at(0).value(), GdsReconcileDecision::Release);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    EXPECT_FALSE(
+        service.BatchCreateGdsOnlyObjects(owner, {"late"}, {d}, config, tenant)
+            .at(0));
+    d.write_token.reset();
+    EXPECT_FALSE(
+        service.BatchCreateGdsOnlyObjects(owner, {"late"}, {d}, config, tenant)
+            .at(0));
+}
+
+TEST_F(MasterServiceTest, GdsOnlyObjectWithoutMemoryIsPreservedOnFailedUpsert) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    GdsDescriptor gds{owner, "gds-only", 15, 0, 4096, 4096};
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, gds.storage_id, 15));
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto created = service.BatchCreateGdsOnlyObjects(owner, {"key"}, {gds},
+                                                     config, tenant);
+    ASSERT_TRUE(created.at(0));
+    ASSERT_TRUE(service.PutEnd(owner, "key", tenant, ReplicaType::GDS));
+    const auto writer = generate_uuid();
+    auto upsert = service.UpsertStart(writer, "key", tenant, 4096, config);
+    EXPECT_FALSE(upsert);
+    auto result = service.GetReplicaList("key", tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 1u);
+    EXPECT_EQ(result->replicas[0].get_gds_descriptor(), gds);
+}
+
+TEST_F(MasterServiceTest,
+       RestoredGdsRequiresRegistrationOfTheSameFileGeneration) {
+    MasterServiceConfig config;
+    config.enable_ha = true;
+    config.enable_oplog = true;
+    config.ha_backend_type = "etcd";
+    MasterService service(config);
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    GdsDescriptor gds{owner, "local-nvme", 11, 4096, 4096, 4096};
+    const auto old_epoch = generate_uuid();
+    gds.write_token = GdsWriteToken{old_epoch, 3};
+    Replica::Descriptor descriptor;
+    descriptor.id = 1;
+    descriptor.status = ReplicaStatus::COMPLETE;
+    descriptor.set_gds_descriptor(gds);
+    auto decoded = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(descriptor));
+    ASSERT_TRUE(decoded);
+    ASSERT_TRUE(decoded->is_gds_replica());
+    EXPECT_FALSE(decoded->is_disk_replica());
+    EXPECT_EQ(decoded->get_gds_descriptor(), gds);
+    StandbyObjectMetadata metadata;
+    metadata.client_id = owner;
+    metadata.size = gds.value_size;
+    metadata.replicas.push_back(*decoded);
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {{tenant.value(), "key", metadata}}, 0, {}));
+    EXPECT_FALSE(service.GetReplicaList("key", tenant));
+    EXPECT_FALSE(service.RegisterGdsStorage(owner, gds.storage_id, 10));
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, gds.storage_id, 11));
+    auto epoch = service.GetGdsWriteEpoch(owner, gds.storage_id, 11);
+    ASSERT_TRUE(epoch);
+    EXPECT_NE(*epoch, old_epoch);
+    EXPECT_EQ(
+        service.BatchReconcileGdsWrites(owner, {"key"}, {gds}, {1}, tenant)
+            .at(0)
+            .value(),
+        GdsReconcileDecision::Keep);
+    EXPECT_FALSE(
+        service
+            .BatchFinalizeGdsWrites(owner, {ObjectMeta{"key", std::nullopt}},
+                                    {gds}, ReplicaType::ALL, true, tenant)
+            .at(0));
+    EXPECT_FALSE(
+        service.BatchAddGdsReplicaStart(owner, {"key"}, {gds}, tenant).at(0));
+    auto result = service.GetReplicaList("key", tenant);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->replicas.size(), 1u);
+    EXPECT_EQ(result->replicas[0].get_gds_descriptor(), gds);
+}
+
+TEST_F(MasterServiceTest,
        KvcsStorageModeSkipsFilesystemAllocatorRecoveryRestriction) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
     ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");

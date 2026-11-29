@@ -14,14 +14,170 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
+#include "rpc_types.h"
 
 namespace mooncake {
+
+namespace {
+struct DiskDescriptorBeforeGds {
+    std::string file_path;
+    uint64_t object_size;
+};
+YLT_REFL(DiskDescriptorBeforeGds, file_path, object_size);
+
+struct ReplicaDescriptorBeforeGds {
+    ReplicaID id;
+    std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptorBeforeGds,
+                 LocalDiskDescriptor, DistributedFSDescriptor>
+        descriptor;
+    ReplicaStatus status;
+};
+YLT_REFL(ReplicaDescriptorBeforeGds, id, descriptor, status);
+
+struct GdsDescriptorBeforeFencing {
+    UUID owner;
+    std::string storage;
+    uint64_t generation, offset, size, allocated;
+};
+YLT_REFL(GdsDescriptorBeforeFencing, owner, storage, generation, offset, size,
+         allocated);
+
+struct DiskDescriptorBeforeFencing {
+    std::string file_path;
+    uint64_t object_size;
+    struct_pack::compatible<GdsDescriptorBeforeFencing, 5> gds;
+};
+YLT_REFL(DiskDescriptorBeforeFencing, file_path, object_size, gds);
+
+struct ReplicaDescriptorBeforeFencing {
+    ReplicaID id;
+    std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptorBeforeFencing,
+                 LocalDiskDescriptor, DistributedFSDescriptor>
+        descriptor;
+    ReplicaStatus status;
+};
+YLT_REFL(ReplicaDescriptorBeforeFencing, id, descriptor, status);
+}  // namespace
+
+TEST(GdsDescriptorWireTest, FencedBatchesRoundTripAndLegacyStartsHaveNoToken) {
+    GdsDescriptor d{generate_uuid(), "store", 3, 4096, 4096, 4096};
+    const auto epoch = generate_uuid();
+    d.write_token = GdsWriteToken{epoch, 1};
+    auto other = d;
+    other.write_token = GdsWriteToken{epoch, 2};
+    const std::vector<GdsDescriptor> batch{d, other};
+    auto decoded = struct_pack::deserialize<std::vector<GdsDescriptor>>(
+        struct_pack::serialize(batch));
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(batch, *decoded);
+
+    GdsDescriptorBeforeFencing legacy{
+        d.owner_client_id, "store", 3, 4096, 4096, 4096};
+    auto current =
+        struct_pack::deserialize<GdsDescriptor>(struct_pack::serialize(legacy));
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->value_offset, d.value_offset);
+    EXPECT_FALSE(current->write_token.has_value());
+}
+
+TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
+    GdsDescriptor d{
+        generate_uuid(), "store", (uint64_t{1} << 32) + 1, 4096, 4096, 4096};
+    Replica::Descriptor tokenless;
+    tokenless.set_gds_descriptor(d);
+    tokenless.status = ReplicaStatus::COMPLETE;
+    d.storage_generation = std::numeric_limits<uint64_t>::max();
+    d.write_token = GdsWriteToken{generate_uuid(), 21, 19};
+    Replica::Descriptor fenced = tokenless;
+    fenced.set_gds_descriptor(d);
+    auto direct = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(fenced));
+    ASSERT_TRUE(direct);
+    ASSERT_TRUE(direct->is_gds_replica());
+    EXPECT_EQ(direct->get_gds_descriptor(), d);
+
+    Replica::Descriptor plain = tokenless;
+    plain.descriptor_variant = DiskDescriptor{"/disk/key", 42};
+    auto high_bit = d;
+    high_bit.storage_generation = uint64_t{1} << 63;
+    high_bit.write_token->allocation_id = 22;
+    auto high_bit_replica = fenced;
+    high_bit_replica.set_gds_descriptor(high_bit);
+    GetReplicaListResponse query({plain, fenced, tokenless, high_bit_replica},
+                                 88, 17);
+    query.resolved_tenant_id = "tenant";
+    using BatchResponse =
+        std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>;
+    BatchResponse batch{tl::unexpected(ErrorCode::OBJECT_NOT_FOUND), query};
+    auto decoded =
+        struct_pack::deserialize<BatchResponse>(struct_pack::serialize(batch));
+    ASSERT_TRUE(decoded);
+    ASSERT_EQ(decoded->size(), 2u);
+    ASSERT_FALSE(decoded->at(0));
+    EXPECT_EQ(decoded->at(0).error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE(decoded->at(1));
+    const auto& result = *decoded->at(1);
+    ASSERT_EQ(4u, result.replicas.size());
+    EXPECT_TRUE(result.replicas[0].is_disk_replica());
+    ASSERT_TRUE(result.replicas[1].is_gds_replica());
+    EXPECT_EQ(result.replicas[1].get_gds_descriptor(), d);
+    ASSERT_TRUE(result.replicas[2].is_gds_replica());
+    EXPECT_EQ(result.replicas[2].get_gds_descriptor(),
+              tokenless.get_gds_descriptor());
+    ASSERT_TRUE(result.replicas[3].is_gds_replica());
+    EXPECT_EQ(result.replicas[3].get_gds_descriptor(), high_bit);
+    EXPECT_EQ(result.lease_ttl_ms, 88u);
+    EXPECT_EQ(result.object_checksum, 17u);
+
+    // The old GDS reader still sees the six original fields. Its serialized
+    // replica can be read back without inventing a token for that allocation.
+    auto legacy = struct_pack::deserialize<ReplicaDescriptorBeforeFencing>(
+        struct_pack::serialize(fenced));
+    ASSERT_TRUE(legacy);
+    const auto* disk =
+        std::get_if<DiskDescriptorBeforeFencing>(&legacy->descriptor);
+    ASSERT_NE(disk, nullptr);
+    ASSERT_TRUE(disk->gds);
+    EXPECT_EQ(disk->gds->generation, d.storage_generation);
+    EXPECT_EQ(disk->gds->offset, d.value_offset);
+    auto restored = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*legacy));
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->is_gds_replica());
+    auto expected_legacy = d;
+    expected_legacy.write_token.reset();
+    EXPECT_EQ(restored->get_gds_descriptor(), expected_legacy);
+}
+
+TEST(GdsDescriptorWireTest, LegacyReadersNeverReceiveTheBackingFile) {
+    GdsDescriptor gds{generate_uuid(), "local-storage", 7, 4096, 4096, 4096};
+    Replica::Descriptor replica;
+    replica.status = ReplicaStatus::COMPLETE;
+    replica.set_gds_descriptor(gds);
+    auto legacy = struct_pack::deserialize<ReplicaDescriptorBeforeGds>(
+        struct_pack::serialize(replica));
+    ASSERT_TRUE(legacy);
+    const auto* disk =
+        std::get_if<DiskDescriptorBeforeGds>(&legacy->descriptor);
+    ASSERT_NE(nullptr, disk);
+    EXPECT_TRUE(disk->file_path.empty());
+    EXPECT_EQ(0u, disk->object_size);
+
+    legacy->descriptor = DiskDescriptorBeforeGds{"/disk/key", 42};
+    auto current = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*legacy));
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->is_disk_replica());
+    EXPECT_FALSE(current->is_gds_replica());
+    EXPECT_EQ(current->get_disk_descriptor().file_path, "/disk/key");
+}
 
 // Test fixture for ClientBufferAllocator tests
 class ClientBufferTest : public ::testing::Test {
@@ -498,6 +654,17 @@ TEST_F(ClientBufferTest, CalculateTotalSizeDiskReplica) {
     EXPECT_EQ(total_size, 4096);
 }
 
+TEST_F(ClientBufferTest, CalculateTotalSizeGdsReplica) {
+    Replica::Descriptor replica;
+    GdsDescriptor gds_desc;
+    gds_desc.value_size = 8192;
+
+    replica.set_gds_descriptor(gds_desc);
+    replica.status = ReplicaStatus::COMPLETE;
+
+    EXPECT_EQ(calculate_total_size(replica), 8192);
+}
+
 // Test calculate_total_size function with zero-size memory replica
 TEST_F(ClientBufferTest, CalculateTotalSizeZeroSizeMemoryReplica) {
     // Create a memory replica descriptor with zero size
@@ -585,6 +752,27 @@ TEST_F(ClientBufferTest, AllocateSlicesDiskReplica) {
     }
 
     EXPECT_EQ(total_slice_size, 8192);
+}
+
+TEST_F(ClientBufferTest, AllocateSlicesGdsReplica) {
+    constexpr size_t kValueSize = 8192;
+    auto allocator = ClientBufferAllocator::create(1024 * 1024);
+    ASSERT_NE(allocator, nullptr);
+    auto handle_opt = allocator->allocate(kValueSize);
+    ASSERT_TRUE(handle_opt.has_value());
+    BufferHandle handle = std::move(handle_opt.value());
+
+    Replica::Descriptor replica;
+    GdsDescriptor gds_desc;
+    gds_desc.value_size = kValueSize;
+    replica.set_gds_descriptor(gds_desc);
+    replica.status = ReplicaStatus::COMPLETE;
+
+    std::vector<Slice> slices;
+    EXPECT_EQ(allocateSlices(slices, replica, handle.ptr()), 0);
+    ASSERT_EQ(slices.size(), 1);
+    EXPECT_EQ(slices[0].ptr, handle.ptr());
+    EXPECT_EQ(slices[0].size, kValueSize);
 }
 
 // Test allocateSlices function with zero-size memory replica

@@ -31,6 +31,7 @@ enum class ReplicaType {
     LOCAL_DISK = 2,  // Local disk replica
     NOF_SSD = 3,     // Nvme-oF SSD replica
     ALL = 4,         // All synchronous replicas in put finalize path
+    GDS = 5,         // Client-local GDS file replica
     DFS = 100,       // Distributed filesystem page-offset replica
 };
 

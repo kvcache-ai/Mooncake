@@ -745,6 +745,108 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     return results;
 }
 
+tl::expected<UUID, ErrorCode> WrappedMasterService::GetGdsWriteEpoch(
+    const UUID& client_id, const std::string& storage_id, uint64_t generation) {
+    return master_service_.GetGdsWriteEpoch(client_id, storage_id, generation);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchFinalizeGdsWrites(
+    const UUID& client_id, const std::vector<ObjectMeta>& objects,
+    const std::vector<GdsDescriptor>& descriptors, ReplicaType type,
+    bool commit, const std::string& tenant_id) {
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        objects.size(), [&](const TenantId& tenant) {
+            return master_service_.BatchFinalizeGdsWrites(
+                client_id, objects, descriptors, type, commit, tenant);
+        });
+}
+
+std::vector<tl::expected<GdsReconcileDecision, ErrorCode>>
+WrappedMasterService::BatchReconcileGdsWrites(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const std::vector<uint8_t>& locally_committed, const std::string& tenant_id,
+    const std::pair<UUID, uint64_t>& start_floor) {
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& tenant) {
+            return master_service_.BatchReconcileGdsWrites(
+                client_id, keys, descriptors, locally_committed, tenant,
+                start_floor);
+        });
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchAddFencedGdsReplicaStart(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const std::string& tenant_id) {
+    if (std::any_of(descriptors.begin(), descriptors.end(),
+                    [](const GdsDescriptor& d) { return !d.write_token; })) {
+        return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    return BatchAddGdsReplicaStart(client_id, keys, descriptors, tenant_id);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchCreateFencedGdsOnlyObjects(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const ReplicateConfig& config, const std::string& tenant_id) {
+    if (std::any_of(descriptors.begin(), descriptors.end(),
+                    [](const GdsDescriptor& d) { return !d.write_token; })) {
+        return {keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS)};
+    }
+    return BatchCreateGdsOnlyObjects(client_id, keys, descriptors, config,
+                                     tenant_id);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::RegisterGdsStorage(
+    const UUID& client_id, const std::string& storage_id,
+    uint64_t storage_generation) {
+    return master_service_.RegisterGdsStorage(client_id, storage_id,
+                                              storage_generation);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::UnregisterGdsStorage(
+    const UUID& client_id, const std::string& storage_id,
+    uint64_t storage_generation) {
+    return master_service_.UnregisterGdsStorage(client_id, storage_id,
+                                                storage_generation);
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchAddGdsReplicaStart(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const std::string& tenant_id) {
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchAddGdsReplicaStart(
+                client_id, keys, descriptors, resolved_tenant_id);
+        });
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchCreateGdsOnlyObjects(
+    const UUID& client_id, const std::vector<std::string>& keys,
+    const std::vector<GdsDescriptor>& descriptors,
+    const ReplicateConfig& config, const std::string& tenant_id) {
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchCreateGdsOnlyObjects(
+                client_id, keys, descriptors, config, resolved_tenant_id);
+        });
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                   const uint64_t slice_length,
@@ -2135,6 +2237,15 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
         &WrappedMasterService::BatchPutRevoke,
+        &WrappedMasterService::GetGdsWriteEpoch,
+        &WrappedMasterService::BatchFinalizeGdsWrites,
+        &WrappedMasterService::BatchReconcileGdsWrites,
+        &WrappedMasterService::BatchAddFencedGdsReplicaStart,
+        &WrappedMasterService::BatchCreateFencedGdsOnlyObjects,
+        &WrappedMasterService::RegisterGdsStorage,
+        &WrappedMasterService::UnregisterGdsStorage,
+        &WrappedMasterService::BatchAddGdsReplicaStart,
+        &WrappedMasterService::BatchCreateGdsOnlyObjects,
         &WrappedMasterService::UpsertStart, &WrappedMasterService::UpsertEnd,
         &WrappedMasterService::UpsertRevoke,
         &WrappedMasterService::BatchUpsertStart,

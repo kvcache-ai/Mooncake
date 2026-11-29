@@ -9,6 +9,42 @@
 
 using namespace mooncake;
 
+namespace {
+// This source has exactly the target range. There is no implementation-specific
+// rescaling to account for when injecting the two boundaries.
+struct FixedEntropy {
+    using result_type = uint64_t;
+    static constexpr uint64_t min() { return 1; }
+    static constexpr uint64_t max() { return UINT64_MAX; }
+    uint64_t operator()() const { return sample; }
+    uint64_t sample;
+};
+}  // namespace
+
+TEST(RandomTest, FreshNonzeroValueConsultsANewSourceForEveryCall) {
+    size_t calls = 0;
+    auto make_entropy = [&] {
+        return FixedEntropy{++calls == 1 ? uint64_t{1} : UINT64_MAX};
+    };
+    EXPECT_EQ(freshRandomNonzeroUint64(make_entropy), 1u);
+    EXPECT_EQ(freshRandomNonzeroUint64(make_entropy), UINT64_MAX);
+    EXPECT_EQ(calls, 2u);
+}
+
+TEST(RandomTest, FreshNonzeroValuePropagatesEntropyFailure) {
+    auto unavailable = []() -> FixedEntropy {
+        throw std::runtime_error("entropy unavailable");
+    };
+    EXPECT_THROW(freshRandomNonzeroUint64(unavailable), std::runtime_error);
+    struct UnreadableEntropy : FixedEntropy {
+        uint64_t operator()() const {
+            throw std::runtime_error("entropy read failed");
+        }
+    };
+    EXPECT_THROW(freshRandomNonzeroUint64([] { return UnreadableEntropy{}; }),
+                 std::runtime_error);
+}
+
 TEST(RandomTest, ReusesEngineWithinThread) {
     EXPECT_EQ(&threadLocalRandomEngine(), &threadLocalRandomEngine());
 }

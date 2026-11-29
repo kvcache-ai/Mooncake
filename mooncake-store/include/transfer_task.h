@@ -671,6 +671,12 @@ class TransferSubmitter {
 
     [[nodiscard]] bool canUseLocalMemcpy(const std::string& endpoint) const;
 
+    // Completes every posted GDS operation before returning to the owner of
+    // the GPU buffers and file extent.
+    ErrorCode transferFile(SegmentHandle segment, uint64_t target_offset,
+                           const std::vector<Slice>& slices,
+                           TransferRequest::OpCode op_code);
+
     /**
      * @brief Pure comparison helper: returns true iff both endpoints are
      * non-empty and identical. Exposed for unit testing of the locality

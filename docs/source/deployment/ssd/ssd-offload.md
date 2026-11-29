@@ -15,6 +15,98 @@ In both modes, all SSD reads and writes happen within the Real Client (embedded 
 
 SSD offload does not use the master's `--root_fs_dir` option. Configure the local disk path on each Real Client with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`; the master tracks offloaded objects as `LOCAL_DISK` replicas. `--root_fs_dir` is a legacy parameter from an older persistence path and may cause issues when used with `--enable_offload=true`.
 
+## GPU-direct local replicas (GDS)
+
+A Real Client using TENT can write a local NVMe replica during a batch PUT from
+GPU memory. If the master cannot allocate a memory replica because of capacity
+or tenant quota, eligible keys can complete on GDS alone. The same client can
+later load those KV blocks into GPU memory with a batch GET. This is useful for
+repeated prompts whose prefixes have left the GPU cache.
+
+Configure each writing client with its own absolute file path on a
+GDS-capable filesystem. The parent directory must exist. Initialization
+truncates this file, so use a dedicated file for each worker. The example
+allocates 4 GiB and requests up to 32 I/O entries per batch.
+
+```bash
+export MC_USE_TENT=1
+export MC_STORE_MEMCPY=0
+export MC_TENT_CONF='{"transports":{"tcp":{"enable":true},"gds":{"enable":true,"io_batch_depth":32},"io_uring":{"enable":false}}}'
+export MOONCAKE_GDS_OFFLOAD_ENABLED=1
+export MOONCAKE_GDS_OFFLOAD_PATH=/mnt/local-nvme/mooncake-worker0.data
+export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=4294967296
+```
+
+- TENT's `transports.gds.io_batch_depth` must be positive and defaults to 32.
+  On NVIDIA systems the effective depth is the smaller of this value and the
+  maximum reported by cuFile. To use a custom cuFile configuration, point
+  `CUFILE_ENV_PATH_JSON` at it. For direct-I/O validation, set
+  `properties.allow_compat_mode` to `false` in that file. Check the worker's
+  cuFile counters after each phase. Some cuFile versions can process aligned
+  I/O through POSIX when the GPU offset inside a registered range plus the
+  request length exceeds an internal buffer limit. Inspect `PosixBatchProcessed`
+  and the NVFS/P2P entry counts when verifying a direct data path.
+  `properties.per_buffer_cache_size_kb` controls the size of one GPU scratch
+  buffer. `properties.max_device_cache_size_kb` controls their total budget.
+- Store reads the effective depth from the active transport. An I/O entry
+  carries at most 16 MiB. A 32 MiB slice therefore consumes two entries.
+  GPU addresses, slice lengths and file offsets must be 4 KiB aligned.
+- `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` sets the file capacity. vLLM KV
+  block sizes and the number of keys in a Store request can be chosen
+  independently of the TENT batch depth.
+- A GDS-only client may contribute zero bytes of distributed memory. Its
+  heartbeat re-registers the same open file after a master restart. Restored
+  GDS replicas become readable when the owner registers the original generation.
+- Restarting the client truncates its backing file, even when the path is
+  unchanged. Each file creation samples a nonzero 64-bit generation from
+  system randomness before truncation. Readers check the generation before
+  submitting I/O, so an old descriptor cannot read a reused offset when the
+  generations differ. Random generations have a finite collision probability.
+
+### Pending writes and SSD space reclamation
+
+Upgrade the master before enabling GDS on an updated client. The client
+negotiates a write epoch when registering its file, and gives each allocation
+a distinct ID. If a create or finalize reply is lost, the PUT reports its
+error and the client retains the extent for background reconciliation. A
+retry for the same key while it is pending returns
+`UNAVAILABLE_IN_CURRENT_STATUS`.
+
+To bound the amount of SSD space at risk during an outage, set
+`MOONCAKE_GDS_PENDING_LIMIT_BYTES` to a positive number of bytes up to the
+file capacity (the default). Admission charges aligned allocations, including
+in-flight writes. Confirmed replicas still occupy space in the file. When
+the budget is full, existing reads and reconciliation can continue.
+
+The client polls the master in batches of up to 64 with a 1–30 second retry
+interval. A published replica keeps its local data. Reuse requires master
+confirmation that the allocation is retired and completion of local reads
+holding a lease. In HA mode, release requires a fenced leader view and a
+durable ordered-log acknowledgement. Without that evidence, the client
+keeps the allocation pending. Inspect `mooncake_gds_pending_bytes`,
+`mooncake_gds_oldest_pending_age_ms` and `mooncake_gds_quota_rejections_total`
+in the client metrics when diagnosing pressure.
+
+### Concurrent reads, writes and shutdown
+
+Store readers and writers sharing a TENT engine use one cuFile batch at a
+time. Each batch can still contain up to the effective `io_batch_depth` I/O
+entries. Store waits for completion and returns the batch handle before the
+next caller acquires the slot. This prevents concurrent KV requests from multiplying the
+number of live batch handles and the temporary GPU buffers required by one
+batch. Serializing batches may reduce peak throughput. Other engines and processes have their own slots and still share
+the GPU's cuFile resources.
+
+A GPU buffer registration belongs to the local GDS transport. File I/O using
+a slice inside the registration uses the registered base and a byte offset.
+Before unregistering a range or shutting down the transport, GDS drains
+the affected I/O. An error from `cuFileBatchIOSubmit` can leave individual
+entries in flight. In that case GDS requests cancellation, retains the
+buffers and file handle, and waits for terminal events. Replaying the write
+could overwrite data twice. If the driver never supplies the events, the
+Store call and shutdown can remain blocked. Check the drain warnings and
+cuFile log when investigating such a stall.
+
 ## Startup Steps
 
 ### Step 1: Create the SSD storage directory

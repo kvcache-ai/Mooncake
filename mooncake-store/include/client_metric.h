@@ -971,6 +971,8 @@ struct ClientMetricConfig {
 };
 
 struct ClientMetric {
+    // Also used for gauges sampled on demand from the local GDS allocator.
+    const std::map<std::string, std::string> sample_labels;
     TransferMetric transfer_metric;
     MasterClientMetric master_client_metric;
     TransferOperationMetric transfer_operation_metric;

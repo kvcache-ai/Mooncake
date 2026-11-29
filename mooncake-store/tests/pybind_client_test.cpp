@@ -102,6 +102,37 @@ TEST(TransportRegistrationLimitTest, ClassifiesProtocols) {
     EXPECT_EQ(GetTransportRegistrationLimit("cxi"), kMaxMrSize);
 }
 
+#ifdef MOONCAKE_TEST_CUDA_GDS
+class AlignedCudaAllocation {
+   public:
+    ~AlignedCudaAllocation() {
+        if (base_) {
+            (void)::cudaFree(base_);
+        }
+    }
+
+    cudaError_t Allocate(size_t size, size_t alignment) {
+        size_ = size;
+        auto error = ::cudaMalloc(&base_, size + alignment);
+        if (error != cudaSuccess) {
+            return error;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(base_);
+        const uintptr_t aligned = (base + alignment - 1) & ~(alignment - 1);
+        data_ = reinterpret_cast<void*>(aligned);
+        return cudaSuccess;
+    }
+
+    void* data() const { return data_; }
+    size_t size() const { return size_; }
+
+   private:
+    void* base_{nullptr};
+    void* data_{nullptr};
+    size_t size_{0};
+};
+#endif
+
 class RealClientTest : public ::testing::Test {
    protected:
     static void SetUpTestSuite() {
@@ -139,6 +170,10 @@ class RealClientTest : public ::testing::Test {
     mooncake::testing::InProcMaster master_;
     std::string master_address_;
     std::string ssd_path_;
+
+#ifdef MOONCAKE_TEST_CUDA_GDS
+    void CheckGdsRoundTrip(bool mount_memory);
+#endif
 
     void StartMasterAndSetupClient() {
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
@@ -2668,6 +2703,304 @@ TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
     ASSERT_EQ(py_client_->unregister_buffer(src.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
 }
+
+#ifdef MOONCAKE_TEST_CUDA_GDS
+void RealClientTest::CheckGdsRoundTrip(bool mount_memory) {
+    if (!std::getenv("MOONCAKE_RUN_GDS_TEST")) {
+        GTEST_SKIP() << "Set MOONCAKE_RUN_GDS_TEST=1 to run the GDS test";
+    }
+    const char* test_path_env = std::getenv("MOONCAKE_GDS_TEST_PATH");
+    if (!test_path_env || !*test_path_env) {
+        GTEST_SKIP() << "Set MOONCAKE_GDS_TEST_PATH to a disposable file on "
+                        "a GDS-capable filesystem";
+    }
+
+    int device_count = 0;
+    if (::cudaGetDeviceCount(&device_count) != cudaSuccess ||
+        device_count == 0) {
+        GTEST_SKIP() << "No CUDA device is available";
+    }
+    ASSERT_EQ(::cudaSetDevice(0), cudaSuccess);
+
+    std::string gds_path = std::string(test_path_env) + ".XXXXXX";
+    const int fd = ::mkstemp(gds_path.data());
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::close(fd), 0);
+    struct FileCleanup {
+        explicit FileCleanup(std::string path) : path(std::move(path)) {}
+        ~FileCleanup() { (void)::unlink(path.c_str()); }
+        std::string path;
+    } file_cleanup(gds_path);
+
+    ScopedEnvVar use_tent("MC_USE_TENT", "1");
+    ScopedEnvVar disable_memcpy("MC_STORE_MEMCPY", "0");
+    ScopedEnvVar capacity("MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES",
+                          "16777216");
+    ScopedEnvVar enable_gds_offload("MOONCAKE_GDS_OFFLOAD_ENABLED", "1");
+    ScopedEnvVar gds_offload_path("MOONCAKE_GDS_OFFLOAD_PATH",
+                                  gds_path.c_str());
+    ScopedEnvVar tent_config(
+        "MC_TENT_CONF",
+        R"({"transports":{"tcp":{"enable":true},"gds":{"enable":true,"io_batch_depth":1},"io_uring":{"enable":false}}})");
+
+    constexpr uint64_t kLeaseTtlMs = 20;
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(kLeaseTtlMs)
+                                  .build()))
+        << "Failed to start in-proc master";
+    master_address_ = master_.master_address();
+
+    const std::string client_address = "localhost:17813";
+    auto transfer_engine = std::make_shared<TransferEngine>();
+    ASSERT_EQ(transfer_engine->init("P2PHANDSHAKE", client_address), 0);
+    const size_t segment_size = mount_memory ? 16 * 1024 * 1024 : 0;
+    ASSERT_EQ(py_client_->setup_real(
+                  client_address, "P2PHANDSHAKE", segment_size, 0, "tcp", "",
+                  master_address_, transfer_engine, "", false, "", "default"),
+              0);
+
+    constexpr size_t kSliceSize = 4096;
+    constexpr size_t kSliceCount = 2;
+    constexpr size_t kObjectSize = kSliceSize * kSliceCount;
+    AlignedCudaAllocation source;
+    AlignedCudaAllocation destination;
+    ASSERT_EQ(source.Allocate(kObjectSize, kSliceSize), cudaSuccess);
+    ASSERT_EQ(destination.Allocate(kObjectSize, kSliceSize), cudaSuccess);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(source.data()) % kSliceSize, 0u);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(destination.data()) % kSliceSize, 0u);
+
+    std::vector<uint8_t> expected(kObjectSize);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+    }
+    ASSERT_EQ(::cudaMemcpy(source.data(), expected.data(), expected.size(),
+                           cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(::cudaMemset(destination.data(), 0, destination.size()),
+              cudaSuccess);
+
+    ASSERT_EQ(py_client_->register_buffer(source.data(), source.size()), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(destination.data(), destination.size()), 0);
+
+    const std::string key = "gds_batch_put_multi_buffers";
+    std::vector<std::string> keys{key};
+    std::vector<std::vector<void*>> all_buffers{
+        {source.data(), static_cast<char*>(source.data()) + kSliceSize}};
+    std::vector<std::vector<size_t>> all_sizes{{kSliceSize, kSliceSize}};
+    auto put_results = py_client_->batch_put_from_multi_buffers(
+        keys, all_buffers, all_sizes, ReplicateConfig{});
+    ASSERT_EQ(put_results, std::vector<int>({0}));
+
+    const auto replicas = py_client_->get_replica_desc(key);
+    const GdsDescriptor* gds_descriptor = nullptr;
+    bool found_complete_memory = false;
+    for (const auto& replica : replicas) {
+        if (replica.is_memory_replica() &&
+            replica.status == ReplicaStatus::COMPLETE) {
+            found_complete_memory = true;
+        }
+        if (replica.is_gds_replica() &&
+            replica.status == ReplicaStatus::COMPLETE) {
+            gds_descriptor = &replica.get_gds_descriptor();
+        }
+    }
+    ASSERT_EQ(found_complete_memory, mount_memory);
+    ASSERT_NE(gds_descriptor, nullptr);
+    ASSERT_EQ(gds_descriptor->value_size, kObjectSize);
+    ASSERT_EQ(gds_descriptor->value_offset % kSliceSize, 0u);
+
+    std::vector<std::vector<void*>> destination_buffers{
+        {destination.data(),
+         static_cast<char*>(destination.data()) + kSliceSize}};
+
+    std::vector<uint8_t> actual(kObjectSize);
+    if (mount_memory) {
+        // With both replicas present, BatchGet must keep the existing
+        // MEMORY-first behavior.
+        const auto get_results = py_client_->batch_get_into_multi_buffers(
+            keys, destination_buffers, all_sizes, false);
+        ASSERT_EQ(get_results,
+                  std::vector<int>({static_cast<int>(kObjectSize)}));
+        ASSERT_EQ(::cudaMemcpy(actual.data(), destination.data(), actual.size(),
+                               cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(actual, expected);
+        ASSERT_EQ(::cudaMemset(destination.data(), 0, destination.size()),
+                  cudaSuccess);
+
+        // Remove only the MEMORY replica. BatchReplicaClear requires the
+        // metadata read lease above to expire; the GDS replica has no segment
+        // name and is therefore retained.
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(kLeaseTtlMs + 20));
+        ASSERT_EQ(py_client_->batch_replica_clear(keys, client_address), keys);
+    } else {
+        const std::vector<std::string> probes{key, key + "_missing"};
+        const std::vector<int> expected_hits{1, 0};
+        ASSERT_EQ(py_client_->batchIsExist(probes), expected_hits);
+        // An owner without a mounted DRAM segment still needs to send Pings.
+        // Without them the master marks it SUSPECTED and hides its file.
+        std::this_thread::sleep_for(
+            std::chrono::seconds(DEFAULT_CLIENT_LIVE_TTL_SEC + 2));
+        ASSERT_EQ(py_client_->batchIsExist(probes), expected_hits);
+        ASSERT_EQ(py_client_->batchProbeKey(probes), expected_hits);
+    }
+
+    const auto gds_only_replicas = py_client_->get_replica_desc(key);
+    ASSERT_FALSE(gds_only_replicas.empty());
+    for (const auto& replica : gds_only_replicas) {
+        EXPECT_FALSE(replica.is_memory_replica());
+    }
+    ASSERT_TRUE(std::any_of(gds_only_replicas.begin(), gds_only_replicas.end(),
+                            [](const Replica::Descriptor& replica) {
+                                return replica.is_gds_replica() &&
+                                       replica.status ==
+                                           ReplicaStatus::COMPLETE;
+                            }));
+
+    const auto get_results = py_client_->batch_get_into_multi_buffers(
+        keys, destination_buffers, all_sizes, false);
+    ASSERT_EQ(get_results, std::vector<int>({static_cast<int>(kObjectSize)}));
+
+    ASSERT_EQ(::cudaMemcpy(actual.data(), destination.data(), actual.size(),
+                           cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(actual, expected);
+
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(source.data()), 0);
+}
+
+TEST_F(RealClientTest, BatchPutMultiBuffersWritesGdsAndReadsBack) {
+    CheckGdsRoundTrip(/*mount_memory=*/true);
+}
+
+TEST_F(RealClientTest, GdsOnlyOwnerRemainsReadableAfterClientTtl) {
+    CheckGdsRoundTrip(/*mount_memory=*/false);
+}
+
+TEST_F(RealClientTest, RecreatedGdsFileRejectsPreviousGenerationBeforeGpuRead) {
+    const char* test_path = std::getenv("MOONCAKE_GDS_TEST_PATH");
+    int count = 0;
+    if (!std::getenv("MOONCAKE_RUN_GDS_TEST") || !test_path || !*test_path ||
+        ::cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+        GTEST_SKIP() << "Requires CUDA, MOONCAKE_RUN_GDS_TEST and a disposable "
+                        "MOONCAKE_GDS_TEST_PATH on a GDS filesystem";
+    }
+    ASSERT_EQ(::cudaSetDevice(0), cudaSuccess);
+    std::string path = std::string(test_path) + ".XXXXXX";
+    const int fd = ::mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::close(fd), 0);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { (void)::unlink(path.c_str()); }
+    } cleanup{path};
+    ScopedEnvVar tent("MC_USE_TENT", "1");
+    ScopedEnvVar conf(
+        "MC_TENT_CONF",
+        R"({"transports":{"tcp":{"enable":true},"gds":{"enable":true,"io_batch_depth":1},"io_uring":{"enable":false}}})");
+    ASSERT_TRUE(master_.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(5000).build()));
+
+    constexpr size_t bytes = 8192;
+    const std::string key = "gds_recreated_file";
+    AlignedCudaAllocation source, destination;
+    ASSERT_EQ(source.Allocate(bytes, 4096), cudaSuccess);
+    ASSERT_EQ(destination.Allocate(bytes, 4096), cudaSuccess);
+    std::vector<std::vector<Slice>> writes{{{source.data(), bytes}}};
+    std::unordered_map<std::string, std::vector<Slice>> reads{
+        {key, {{destination.data(), bytes}}}};
+    const std::vector<uint8_t> sentinel(bytes, 0xc7);
+    std::vector<uint8_t> expected(bytes), actual(bytes);
+    std::optional<Replica::Descriptor> previous;
+    for (int instance = 0; instance < 2; ++instance) {
+        // Each client owns a new open/truncate cycle. Its destructor retires
+        // the previous registration on the same running master.
+        const std::string address =
+            instance == 0 ? "localhost:17831" : "localhost:17832";
+        auto engine = std::make_shared<TransferEngine>();
+        ASSERT_EQ(engine->init("P2PHANDSHAKE", address), 0);
+        auto owner = Client::Create(address, "P2PHANDSHAKE", "tcp", {},
+                                    master_.master_address(), engine);
+        ASSERT_TRUE(owner);
+        auto& client = **owner;
+        ASSERT_TRUE(client.ConfigureGdsOffload(path, bytes));
+        ASSERT_TRUE(client.RegisterLocalMemory(source.data(), bytes, "*"));
+        ASSERT_TRUE(client.RegisterLocalMemory(destination.data(), bytes, "*"));
+        if (instance) {
+            auto miss = client.Query(key);
+            ASSERT_FALSE(miss);
+            EXPECT_EQ(miss.error(), ErrorCode::OBJECT_NOT_FOUND);
+        }
+        for (size_t i = 0; i < bytes; ++i) {
+            expected[i] = static_cast<uint8_t>(i * 37 + (instance ? 99 : 11));
+        }
+        ASSERT_EQ(::cudaMemcpy(source.data(), expected.data(), bytes,
+                               cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        auto put = client.BatchPut({key}, writes, {});
+        ASSERT_EQ(put.size(), 1u);
+        ASSERT_TRUE(put.front()) << toString(put.front().error());
+        auto query = client.Query(key);
+        ASSERT_TRUE(query);
+        ASSERT_EQ(query->replicas.size(), 1u);
+        const auto replica = query->replicas.front();
+        ASSERT_TRUE(replica.is_gds_replica());
+        const auto current = replica.get_gds_descriptor();
+        ASSERT_TRUE(current.write_token);
+        EXPECT_NE(current.storage_generation, 0u);
+        EXPECT_EQ(current.value_offset, 0u);
+        EXPECT_EQ(current.value_size, bytes);
+        LOG(INFO) << "GDS file instance=" << instance << " key=" << key
+                  << " owner=" << current.owner_client_id
+                  << " storage=" << current.storage_id
+                  << " generation=" << current.storage_generation
+                  << " allocation=" << current.write_token->allocation_id
+                  << " offset=" << current.value_offset << " bytes=" << bytes;
+        if (previous) {
+            const auto& old = previous->get_gds_descriptor();
+            ASSERT_NE(old.storage_generation, current.storage_generation);
+            ASSERT_NE(old.owner_client_id, current.owner_client_id);
+            auto generation_only = current;
+            generation_only.storage_generation = old.storage_generation;
+            auto replay = replica;
+            replay.set_gds_descriptor(generation_only);
+            // Exercise both the actual old reply and an otherwise identical
+            // current descriptor. Reuse the current lease deadline so that
+            // lease expiry cannot make either rejection pass.
+            for (const auto& stale : {*previous, replay}) {
+                ASSERT_EQ(::cudaMemset(destination.data(), 0xc7, bytes),
+                          cudaSuccess);
+                QueryResult stale_query({stale}, query->lease_timeout);
+                auto result = client.BatchGet({key}, {stale_query}, reads);
+                ASSERT_EQ(result.size(), 1u);
+                ASSERT_FALSE(result.front());
+                EXPECT_EQ(result.front().error(), ErrorCode::INVALID_REPLICA);
+                ASSERT_EQ(::cudaMemcpy(actual.data(), destination.data(), bytes,
+                                       cudaMemcpyDeviceToHost),
+                          cudaSuccess);
+                EXPECT_EQ(actual, sentinel);
+                LOG(INFO) << "Rejected stale GDS read rc="
+                          << toString(result.front().error())
+                          << " sentinel_bytes=" << bytes;
+            }
+        }
+        auto get = client.BatchGet({key}, {*query}, reads);
+        ASSERT_EQ(get.size(), 1u);
+        ASSERT_TRUE(get.front()) << toString(get.front().error());
+        ASSERT_EQ(::cudaMemcpy(actual.data(), destination.data(), bytes,
+                               cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(actual, expected);
+        EXPECT_TRUE(client.unregisterLocalMemory(destination.data()));
+        EXPECT_TRUE(client.unregisterLocalMemory(source.data()));
+        previous = replica;
+    }
+}
+
+#endif
 
 TEST_F(RealClientTest, TestBatchAndNormalGetReplicaDesc) {
     // Start in-proc master

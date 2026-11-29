@@ -42,6 +42,7 @@ struct Capabilities {
     bool gpu_to_gpu = false;
     bool dram_to_file = false;
     bool gpu_to_file = false;
+    size_t max_batch_entries = 0;  // Zero when no entry limit is advertised.
 };
 
 class Transport {
