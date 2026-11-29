@@ -7,6 +7,7 @@
 #include <exception>
 #include <future>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -14,8 +15,8 @@
 
 #include "common.h"
 #include "config.h"
+#include "control_plane/collective_selection.h"
 #include "error_types.h"
-#include "control_plane/collective_algorithm_policy.h"
 #include "gpu_runtime.h"
 #include "memory_location.h"
 #include "pg_host_ip_resolve.h"
@@ -80,11 +81,10 @@ PGResult<DeviceRouteConfig> loadDeviceRouteConfigFromEnvironment() {
 }
 #endif
 
-PGResult<std::optional<DeviceAllReduceAlgorithm>>
-loadCollectiveAlgorithmFromEnvironment() {
-    const char* raw_value = std::getenv("MOONCAKE_PG_COLLECTIVE_ALGORITHM");
-    return parseCollectiveAlgorithm(raw_value ? std::string_view(raw_value)
-                                              : std::string_view("auto"));
+PGResult<std::optional<std::vector<DeviceCollectiveAlgorithmChoice>>>
+loadCollectiveAlgorithmChoicesFromEnvironment() {
+    const char* value = std::getenv("MOONCAKE_PG_COLLECTIVE_ALGORITHM");
+    return parseCollectiveAlgorithmChoices(value ? value : "");
 }
 
 void copyDeviceToDevice(void* dst, const void* src, size_t bytes,
@@ -298,12 +298,11 @@ PGResult<std::string> MooncakePGContext::launchCoordinator() {
     PG_VALIDATE_STATE(global_rank == 0,
                       "only global rank 0 may start the coordinator");
     if (!coordinator_host) {
-        // The coordinator publishes one algorithm policy for every rank.
-        PG_TRY(auto all_reduce_algorithm,
-               loadCollectiveAlgorithmFromEnvironment());
+        PG_TRY(auto collective_algorithm_choices_override,
+               loadCollectiveAlgorithmChoicesFromEnvironment());
         auto candidate = std::make_unique<CoordinatorHost>(
             host_ip, max_world_size, fault_reconciliation_window_us,
-            all_reduce_algorithm);
+            std::move(collective_algorithm_choices_override));
         PG_TRY(candidate->start());
         coordinator_host = std::move(candidate);
     }
@@ -1055,15 +1054,10 @@ PGResult<void> MooncakeCommunicator::allReduceGpu(
         PG_ASSERT(device_collective_,
                   "new GPU collective backend is selected without a local "
                   "runtime");
-        if (!isDeviceAllReduceCombinationSupported(datatype, op)) {
-            return makePGError(
-                PGErrorCode::NotSupported,
-                "datatype/reduction combination is not supported by device "
-                "AllReduce");
-        }
-        return device_collective_->enqueueAllReduce(send_buffer, recv_buffer,
-                                                    count, datatype, op, stream,
-                                                    failed_ranks_hint);
+        return device_collective_->enqueue(
+            AllReduceRequest{send_buffer, recv_buffer, count, datatype, op,
+                             failed_ranks_hint},
+            stream);
     }
 #else
     PG_ASSERT(gpu_collective_backend_ != GpuCollectiveBackend::New,
@@ -1128,6 +1122,20 @@ PGResult<void> MooncakeCommunicator::allGatherGpu(
     PG_TRY(checkBuffer(recv_buffer, send_bytes, "receive buffer"));
     PG_TRY(
         initializeFailedRanksHint(failed_ranks_hint, failed_ranks_hint_count));
+#if MOONCAKE_PG_HAS_COLLECTIVE_V2
+    if (gpu_collective_backend_ == GpuCollectiveBackend::New) {
+        PG_ASSERT(device_collective_,
+                  "new GPU collective backend is selected without a local "
+                  "runtime");
+        return device_collective_->enqueue(
+            AllGatherRequest{send_buffer, recv_buffer, count, datatype,
+                             failed_ranks_hint},
+            stream);
+    }
+#else
+    PG_ASSERT(gpu_collective_backend_ != GpuCollectiveBackend::New,
+              "new GPU collective backend is unavailable in this build");
+#endif
     const int active_size = getSize();
     worker_->putTaskCuda(
         OpType::AllGather, send_bytes, 0, meta_, stream, failed_ranks_hint,
@@ -1980,7 +1988,7 @@ void MooncakeCommunicator::applyGroupState(
     if (active_ranks_mirror_ && active_ranks_mirror_is_device_ &&
         active_ranks_mirror_device_index_ == device_index_) {
 #if MOONCAKE_PG_HAS_COLLECTIVE_V2
-        if (effective_gpu_collective_backend == GpuCollectiveBackend::New) {
+        if (device_collective_) {
             mirror_update_in_kernel = device_collective_->hasPendingRecovery();
         }
 #endif
