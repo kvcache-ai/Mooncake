@@ -1352,18 +1352,16 @@ bool UringFile::register_global_buffer(void* buffer, size_t length) {
 }
 
 bool UringFile::is_supported() {
-    static const bool supported = [] {
-        struct io_uring ring {};
-        const int ret = io_uring_queue_init(1, &ring, 0);
-        if (ret < 0) {
-            LOG(ERROR) << "[UringFile] io_uring unavailable: "
-                       << strerror(-ret);
-            return false;
-        }
-        io_uring_queue_exit(&ring);
-        return true;
-    }();
-    return supported;
+    // Probe at storage construction so transient resource failures do not
+    // disable io_uring for the lifetime of the process.
+    struct io_uring ring{};
+    const int ret = io_uring_queue_init(1, &ring, 0);
+    if (ret < 0) {
+        LOG(ERROR) << "[UringFile] io_uring unavailable: " << strerror(-ret);
+        return false;
+    }
+    io_uring_queue_exit(&ring);
+    return true;
 }
 
 void UringFile::unregister_global_buffer() {

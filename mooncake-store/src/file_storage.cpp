@@ -115,6 +115,16 @@ FileStorage::FileStorage(const FileStorageConfig& config,
                          std::shared_ptr<Client> client,
                          const std::string& local_rpc_addr,
                          SsdMetric* ssd_metric)
+#ifdef USE_URING
+    : FileStorage(config, std::move(client), local_rpc_addr, ssd_metric,
+                  UringFile::is_supported) {
+}
+
+FileStorage::FileStorage(const FileStorageConfig& config,
+                         std::shared_ptr<Client> client,
+                         const std::string& local_rpc_addr,
+                         SsdMetric* ssd_metric, bool (*uring_supported)())
+#endif
     : config_(config),
       client_(client),
       ssd_metric_(ssd_metric),
@@ -127,7 +137,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
 #ifdef USE_URING
-    if (config_.use_uring && !UringFile::is_supported()) {
+    if (config_.use_uring && !uring_supported()) {
         LOG(ERROR) << "MOONCAKE_OFFLOAD_USE_URING is set but io_uring is "
                       "unavailable; using POSIX file I/O";
         config_.use_uring = false;

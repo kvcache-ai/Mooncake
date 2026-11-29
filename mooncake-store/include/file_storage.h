@@ -182,6 +182,12 @@ class FileStorage {
 
    private:
     friend class FileStorageTest;
+#ifdef USE_URING
+    // Inject the capability probe without changing process-global state.
+    FileStorage(const FileStorageConfig& config, std::shared_ptr<Client> client,
+                const std::string& local_rpc_addr, SsdMetric* ssd_metric,
+                bool (*uring_supported)());
+#endif
     friend class FileStorageShutdownTestPeer;
     std::mutex shutdown_mutex_;
     bool staging_registered_ = false;
