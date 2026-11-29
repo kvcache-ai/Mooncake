@@ -441,15 +441,28 @@ if(USE_MNNVL)
     set_tests_properties(nvlink_host_numa_allocation_test
                          PROPERTIES LABELS "nvlink_vmm_unit")
 
-    if(UNIX AND NOT APPLE)
-      # GPU-free: the caller-sync CUDA calls are wrapped at link time and IPC
-      # opens go through a fake policy.
+    # --wrap only rewrites references linked into the executable, so the test
+    # needs a static transfer_engine.
+    if(UNIX
+       AND NOT APPLE
+       AND NOT BUILD_SHARED_LIBS)
+      # GPU-free: the CUDA calls on the submit path are wrapped at link time
+      # and IPC opens and batch copies go through a fake policy.
       add_executable(nvlink_submit_atomicity_test
                      ${WORKSPACE}/nvlink_submit_atomicity_test.cpp)
       target_link_libraries(nvlink_submit_atomicity_test
                             PUBLIC transfer_engine gtest gtest_main)
-      foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaEventCreateWithFlags
-                          cudaEventRecord cudaEventSynchronize cudaEventDestroy)
+      foreach(
+        cuda_symbol
+        cudaGetDevice
+        cudaSetDevice
+        cudaEventCreateWithFlags
+        cudaEventRecord
+        cudaEventSynchronize
+        cudaEventDestroy
+        cudaStreamCreateWithFlags
+        cudaStreamDestroy
+        cudaStreamQuery)
         target_link_options(nvlink_submit_atomicity_test PRIVATE
                             "-Wl,--wrap=${cuda_symbol}")
       endforeach()

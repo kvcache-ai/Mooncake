@@ -15,8 +15,9 @@
 // Regression test for classic NvlinkTransport submission atomicity: when a
 // later request's destination cannot be relocated, no earlier task may keep a
 // pending slice, otherwise MultiTransport::freeBatchID defers the batch
-// forever. The CUDA calls on the caller-sync path are wrapped at link time and
-// IPC opens go through a fake policy, so the test runs without a GPU.
+// forever. The CUDA calls on the submit path are wrapped at link time, and IPC
+// opens and batch copies go through a fake policy, so the test runs without a
+// GPU.
 
 #include <gtest/gtest.h>
 
@@ -52,20 +53,37 @@ cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
 
 cudaError_t __wrap_cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
 
+cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* stream,
+                                             unsigned int) {
+    *stream = reinterpret_cast<cudaStream_t>(1);
+    return cudaSuccess;
+}
+
+cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
+
+cudaError_t __wrap_cudaStreamQuery(cudaStream_t) { return cudaSuccess; }
+
 }  // extern "C"
 
 namespace mooncake {
 namespace {
 
 using TransferRequest = Transport::TransferRequest;
+using TransferStatus = Transport::TransferStatus;
+using TransferStatusEnum = Transport::TransferStatusEnum;
 using TransferTask = Transport::TransferTask;
 
 constexpr Transport::SegmentID kRemoteSegment = 42;
+constexpr Transport::SegmentID kUnknownSegment = 43;
 constexpr uint64_t kOpenableAddress = 0x800000;
 constexpr uint64_t kFailingAddress = 0x900000;
 constexpr size_t kRemoteLength = 0x1000;
+constexpr uint64_t kMappedAddress = 0x40000000;
+constexpr uint64_t kRemoteOffset = 64;
 
 // Opens the IPC handle of the "openable" buffer and fails every other one.
+// Batch copies are accepted without touching memory and their destinations
+// are recorded.
 class FakeIpcPolicy : public GpuIpcTransportPolicy {
    public:
     const char* protocol() const override { return "nvlink"; }
@@ -81,7 +99,7 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
                                  int& opened_device) const override {
         ++open_calls;
         if (location != "openable") return cudaErrorPeerAccessUnsupported;
-        *address = reinterpret_cast<void*>(0x40000000);
+        *address = reinterpret_cast<void*>(kMappedAddress);
         opened_device = 0;
         return cudaSuccess;
     }
@@ -90,7 +108,17 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
         return cudaSuccess;
     }
 
+    bool submitBatchCopies(const std::vector<void*>&,
+                           const std::vector<void*>& dsts,
+                           const std::vector<size_t>&, cudaStream_t,
+                           size_t& fail_index) const override {
+        copied_dsts.insert(copied_dsts.end(), dsts.begin(), dsts.end());
+        fail_index = dsts.size();
+        return true;
+    }
+
     mutable int open_calls = 0;
+    mutable std::vector<void*> copied_dsts;
 };
 
 class TestNvlinkTransport : public NvlinkTransport {
@@ -127,20 +155,21 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         batches_ = std::make_unique<MultiTransport>(metadata_, server_name_);
     }
 
-    static TransferRequest localRequest() {
+    static TransferRequest localRequest(uint64_t target_offset = 0x200000) {
         TransferRequest request;
         request.opcode = TransferRequest::WRITE;
         request.source = reinterpret_cast<void*>(0x100000);
         request.target_id = LOCAL_SEGMENT_ID;
-        request.target_offset = 0x200000;
+        request.target_offset = target_offset;
         request.length = 256;
         return request;
     }
 
-    static TransferRequest remoteRequest(uint64_t buffer_addr) {
+    static TransferRequest remoteRequest(
+        uint64_t buffer_addr, Transport::SegmentID segment = kRemoteSegment) {
         auto request = localRequest();
-        request.target_id = kRemoteSegment;
-        request.target_offset = buffer_addr + 64;
+        request.target_id = segment;
+        request.target_offset = buffer_addr + kRemoteOffset;
         return request;
     }
 
@@ -151,15 +180,44 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
                 remoteRequest(kFailingAddress)};
     }
 
-    void expectRejectedWithoutSlices(Transport::BatchID batch_id,
-                                     const std::vector<TransferTask*>& tasks,
-                                     const Status& status) {
-        EXPECT_FALSE(status.ok());
-        EXPECT_EQ(policy_->open_calls, 2);
+    // Every destination resolves; the remote one maps into the fake IPC range.
+    static std::vector<TransferRequest> resolvableRequests() {
+        return {localRequest(0x200000), remoteRequest(kOpenableAddress),
+                localRequest(0x300000)};
+    }
+
+    static std::vector<void*> expectedDestinations() {
+        return {reinterpret_cast<void*>(0x200000),
+                reinterpret_cast<void*>(kMappedAddress + kRemoteOffset),
+                reinterpret_cast<void*>(0x300000)};
+    }
+
+    std::vector<TransferTask*> prepareTasks(
+        Transport::BatchID batch_id, std::vector<TransferRequest>& requests) {
+        auto& batch = Transport::toBatchDesc(batch_id);
+        batch.task_list.resize(requests.size());
+        std::vector<TransferTask*> tasks;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            batch.task_list[i].batch_id = batch_id;
+            batch.task_list[i].request = &requests[i];
+            tasks.push_back(&batch.task_list[i]);
+        }
+        return tasks;
+    }
+
+    void expectOneSlicePerTask(Transport::BatchID batch_id,
+                               const std::vector<TransferTask*>& tasks) {
+        const auto expected = expectedDestinations();
+        ASSERT_EQ(tasks.size(), expected.size());
+        EXPECT_EQ(policy_->copied_dsts, expected);
         for (size_t i = 0; i < tasks.size(); ++i) {
             SCOPED_TRACE("task " + std::to_string(i));
-            EXPECT_TRUE(tasks[i]->slice_list.empty());
-            EXPECT_EQ(tasks[i]->slice_count, 0u);
+            ASSERT_EQ(tasks[i]->slice_list.size(), 1u);
+            EXPECT_EQ(tasks[i]->slice_list[0]->local.dest_addr, expected[i]);
+            TransferStatus status;
+            ASSERT_TRUE(
+                transport_->getTransferStatus(batch_id, i, status).ok());
+            EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
         }
         EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
     }
@@ -172,35 +230,89 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
 };
 
 TEST_F(NvlinkSubmitAtomicityTest,
-       SubmitTransferRejectsWholeRequestGroupBeforePublishingSlices) {
+       SubmitTransferRejectsWholeRequestGroupBeforeAddingTasks) {
     const auto requests = requestsWithLateFailure();
     auto batch_id = batches_->allocateBatchID(requests.size());
 
     auto status = transport_->submitTransfer(batch_id, requests);
 
-    auto& batch = *reinterpret_cast<Transport::BatchDesc*>(batch_id);
-    ASSERT_EQ(batch.task_list.size(), requests.size());
-    std::vector<TransferTask*> tasks;
-    for (auto& task : batch.task_list) tasks.push_back(&task);
-    expectRejectedWithoutSlices(batch_id, tasks, status);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(policy_->open_calls, 2);
+    EXPECT_TRUE(policy_->copied_dsts.empty());
+    // The rejected group leaves no task behind, so it neither leaks the
+    // batch nor uses up its capacity: a full-size retry still fits.
+    EXPECT_TRUE(Transport::toBatchDesc(batch_id).task_list.empty());
+    const std::vector<TransferRequest> retry = {localRequest(), localRequest(),
+                                                localRequest()};
+    EXPECT_TRUE(transport_->submitTransfer(batch_id, retry).ok());
+    EXPECT_EQ(Transport::toBatchDesc(batch_id).task_list.size(), retry.size());
+    for (size_t i = 0; i < retry.size(); ++i) {
+        TransferStatus task_status;
+        ASSERT_TRUE(
+            transport_->getTransferStatus(batch_id, i, task_status).ok());
+    }
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
 }
 
 TEST_F(NvlinkSubmitAtomicityTest,
-       SubmitTransferTaskRejectsWholeTaskGroupBeforePublishingSlices) {
+       SubmitTransferTaskFailsWholeTaskGroupBeforeCopying) {
     auto requests = requestsWithLateFailure();
     auto batch_id = batches_->allocateBatchID(requests.size());
-    auto& batch = *reinterpret_cast<Transport::BatchDesc*>(batch_id);
-    batch.task_list.resize(requests.size());
-    std::vector<TransferTask*> tasks;
-    for (size_t i = 0; i < requests.size(); ++i) {
-        batch.task_list[i].batch_id = batch_id;
-        batch.task_list[i].request = &requests[i];
-        tasks.push_back(&batch.task_list[i]);
-    }
+    auto tasks = prepareTasks(batch_id, requests);
 
     auto status = transport_->submitTransferTask(tasks);
 
-    expectRejectedWithoutSlices(batch_id, tasks, status);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(policy_->open_calls, 2);
+    EXPECT_TRUE(policy_->copied_dsts.empty());
+    // The tasks already exist, so each must read as FAILED rather than as an
+    // empty task that looks COMPLETED with zero bytes.
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        SCOPED_TRACE("task " + std::to_string(i));
+        ASSERT_EQ(tasks[i]->slice_list.size(), 1u);
+        EXPECT_EQ(tasks[i]->failed_slice_count, 1u);
+        TransferStatus task_status;
+        ASSERT_TRUE(batches_->getTransferStatus(batch_id, i, task_status).ok());
+        EXPECT_EQ(task_status.s, TransferStatusEnum::FAILED);
+        EXPECT_EQ(task_status.transferred_bytes, 0u);
+    }
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, UnknownTargetSegmentIsRejected) {
+    auto requests = std::vector<TransferRequest>{
+        localRequest(), remoteRequest(kOpenableAddress, kUnknownSegment)};
+    auto batch_id = batches_->allocateBatchID(requests.size());
+    auto tasks = prepareTasks(batch_id, requests);
+
+    EXPECT_FALSE(transport_->submitTransferTask(tasks).ok());
+    EXPECT_EQ(policy_->open_calls, 0);
+    for (auto* task : tasks) EXPECT_EQ(task->failed_slice_count, 1u);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       SubmitTransferPairsEachTaskWithItsResolvedTarget) {
+    const auto requests = resolvableRequests();
+    auto batch_id = batches_->allocateBatchID(requests.size());
+
+    ASSERT_TRUE(transport_->submitTransfer(batch_id, requests).ok());
+
+    std::vector<TransferTask*> tasks;
+    for (auto& task : Transport::toBatchDesc(batch_id).task_list)
+        tasks.push_back(&task);
+    expectOneSlicePerTask(batch_id, tasks);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       SubmitTransferTaskPairsEachTaskWithItsResolvedTarget) {
+    auto requests = resolvableRequests();
+    auto batch_id = batches_->allocateBatchID(requests.size());
+    auto tasks = prepareTasks(batch_id, requests);
+
+    ASSERT_TRUE(transport_->submitTransferTask(tasks).ok());
+
+    expectOneSlicePerTask(batch_id, tasks);
 }
 
 }  // namespace

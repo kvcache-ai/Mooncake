@@ -779,9 +779,6 @@ Status NvlinkTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
-    size_t task_id = batch_desc.task_list.size();
-    batch_desc.task_list.resize(task_id + entries.size());
-
     // Synchronize with the caller's GPU work (e.g., PyTorch gather operations)
     // that produced the source data. We use cudaEventSynchronize (CPU-blocking)
     // instead of cudaStreamWaitEvent to avoid expensive cross-device event
@@ -803,9 +800,10 @@ Status NvlinkTransport::submitTransfer(
                                std::string(cudaGetErrorString(sync_err)));
     }
 
-    // Resolve every destination before publishing any slice. Otherwise a
+    // Resolve every destination before adding any task or slice. Otherwise a
     // later relocation failure leaves earlier slices pending forever and
-    // freeBatchID keeps deferring the batch.
+    // freeBatchID keeps deferring the batch; a rejected group also leaves the
+    // batch's capacity untouched.
     std::vector<uint64_t> resolved_targets;
     resolved_targets.reserve(entries.size());
     for (const auto &request : entries) {
@@ -817,6 +815,9 @@ Status NvlinkTransport::submitTransfer(
         }
         resolved_targets.push_back(dest_addr);
     }
+
+    size_t task_id = batch_desc.task_list.size();
+    batch_desc.task_list.resize(task_id + entries.size());
 
     // Phase 1: Prepare slices and collect memcpy parameters
     std::vector<void *> dsts, srcs;
@@ -948,6 +949,27 @@ Status NvlinkTransport::submitTransferTask(
                                std::string(cudaGetErrorString(sync_err)));
     }
 
+    // MultiTransport already published these tasks to the caller. On a
+    // rejected group, give each one a failed slice so polling reports FAILED,
+    // not an empty task that reads as COMPLETED with zero bytes.
+    auto fail_rejected_tasks = [&task_list]() {
+        for (auto *task : task_list) {
+            const auto &request = *task->request;
+            task->total_bytes = request.length;
+            Slice *slice = getSliceCache().allocate();
+            slice->source_addr = (char *)request.source;
+            slice->length = request.length;
+            slice->opcode = request.opcode;
+            slice->task = task;
+            slice->target_id = request.target_id;
+            slice->status = Slice::PENDING;
+            slice->ts = getCurrentTimeInNano();
+            task->slice_list.push_back(slice);
+            __sync_fetch_and_add(&task->slice_count, 1);
+            slice->markFailed();
+        }
+    };
+
     // Keep submission atomic on relocation failures, as in submitTransfer():
     // no task may keep a pending slice when another request cannot be mapped.
     std::vector<uint64_t> resolved_targets;
@@ -960,7 +982,10 @@ Status NvlinkTransport::submitTransferTask(
         if (request.target_id != LOCAL_SEGMENT_ID) {
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
                                                  request.target_id);
-            if (rc) return Status::Memory("device memory not registered");
+            if (rc) {
+                fail_rejected_tasks();
+                return Status::Memory("device memory not registered");
+            }
         }
         resolved_targets.push_back(dest_addr);
     }
@@ -1352,6 +1377,10 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                  uint64_t length,
                                                  uint64_t target_id) {
     auto desc = metadata_->getSegmentDescByID(target_id);
+    if (!desc) {
+        LOG(ERROR) << "NvlinkTransport: unknown target segment " << target_id;
+        return ERR_INVALID_ARGUMENT;
+    }
     int index = 0;
     for (auto &entry : desc->buffers) {
         if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
@@ -1413,6 +1442,7 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                         LOG(ERROR)
                             << "NvlinkTransport: cuMemAddressReserve failed: "
                             << result;
+                        cuMemRelease(handle);
                         return -1;
                     }
                     result = cuMemMap((CUdeviceptr)shm_addr, entry.length, 0,
@@ -1420,6 +1450,8 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR)
                             << "NvlinkTransport: cuMemMap failed: " << result;
+                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
+                        cuMemRelease(handle);
                         return -1;
                     }
 
@@ -1439,6 +1471,9 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
                                    << result;
+                        cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
+                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
+                        cuMemRelease(handle);
                         return -1;
                     }
                     OpenedShmEntry shm_entry;
