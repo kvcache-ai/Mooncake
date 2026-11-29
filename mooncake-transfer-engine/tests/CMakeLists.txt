@@ -440,6 +440,22 @@ if(USE_MNNVL)
              COMMAND nvlink_host_numa_allocation_test)
     set_tests_properties(nvlink_host_numa_allocation_test
                          PROPERTIES LABELS "nvlink_vmm_unit")
+
+    if(UNIX AND NOT APPLE)
+      # GPU-free: the caller-sync CUDA calls are wrapped at link time and IPC
+      # opens go through a fake policy.
+      add_executable(nvlink_submit_atomicity_test
+                     ${WORKSPACE}/nvlink_submit_atomicity_test.cpp)
+      target_link_libraries(nvlink_submit_atomicity_test
+                            PUBLIC transfer_engine gtest gtest_main)
+      foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaEventCreateWithFlags
+                          cudaEventRecord cudaEventSynchronize cudaEventDestroy)
+        target_link_options(nvlink_submit_atomicity_test PRIVATE
+                            "-Wl,--wrap=${cuda_symbol}")
+      endforeach()
+      add_test(NAME nvlink_submit_atomicity_test
+               COMMAND nvlink_submit_atomicity_test)
+    endif()
   endif()
 endif()
 
