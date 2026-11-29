@@ -12,6 +12,8 @@
 
 #include <glog/logging.h>
 
+#include "random.h"
+
 namespace mooncake {
 
 GdsStorageManager::Reservation::Reservation(GdsStorageManager* manager,
@@ -73,7 +75,6 @@ tl::expected<uint64_t, ErrorCode> GdsStorageManager::AlignSize(uint64_t size) {
 tl::expected<void, ErrorCode> GdsStorageManager::Init(
     const std::string& file_path, uint64_t capacity,
     const std::string& transport, uint64_t pending_limit_bytes) {
-    namespace fs = std::filesystem;
     if (transport != "gds") {
         LOG(ERROR) << "Unsupported file offload transport: " << transport;
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -89,6 +90,21 @@ tl::expected<void, ErrorCode> GdsStorageManager::Init(
                "disabled";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    return InitFile(file_path, capacity, pending_limit_bytes,
+                    freshRandomNonzeroUint64,
+                    [](TransferEngine& engine, const std::string& segment) {
+                        return engine.openSegment(segment);
+                    });
+}
+
+tl::expected<void, ErrorCode> GdsStorageManager::InitFile(
+    const std::string& file_path, uint64_t capacity,
+    uint64_t pending_limit_bytes, uint64_t (*new_generation)(),
+    SegmentHandle (*open_segment)(TransferEngine&, const std::string&)) {
+    namespace fs = std::filesystem;
+    if (segment_handle_ != static_cast<SegmentHandle>(-1)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const fs::path path(file_path);
     if (file_path.empty() || !path.is_absolute() || capacity == 0) {
         LOG(ERROR) << "File offload requires an absolute file path and a "
@@ -102,6 +118,13 @@ tl::expected<void, ErrorCode> GdsStorageManager::Init(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    uint64_t generation;
+    try {
+        generation = new_generation();
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Cannot generate a GDS file generation: " << error.what();
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
     const int fd =
         ::open(file_path.c_str(), O_CLOEXEC | O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
@@ -128,7 +151,7 @@ tl::expected<void, ErrorCode> GdsStorageManager::Init(
     }
 
     const std::string segment_name = "file://" + file_path;
-    const SegmentHandle segment = engine_.openSegment(segment_name);
+    const SegmentHandle segment = open_segment(engine_, segment_name);
     if (segment == static_cast<SegmentHandle>(-1)) {
         LOG(ERROR) << "Failed to open Tent file offload segment "
                    << segment_name;
@@ -136,13 +159,7 @@ tl::expected<void, ErrorCode> GdsStorageManager::Init(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    generation_ = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-    generation_ ^= owner_client_id_.first ^ owner_client_id_.second;
-    if (generation_ == 0) {
-        generation_ = 1;
-    }
+    generation_ = generation;
     storage_id_ = std::to_string(owner_client_id_.first) + "-" +
                   std::to_string(owner_client_id_.second);
     file_path_ = file_path;

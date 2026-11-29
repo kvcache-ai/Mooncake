@@ -1,9 +1,13 @@
 #include "gds_storage.h"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <barrier>
+#include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -26,8 +30,144 @@ class GdsStorageTest : public ::testing::Test {
     }
 
     TransferEngine engine_;
+    // File creation, allocator setup, and generation publication run exactly as
+    // in Init. Only the transport's segment handle is simulated for CPU tests.
+    struct FileManager : GdsStorageManager {
+        explicit FileManager(TransferEngine& engine)
+            : GdsStorageManager(engine, UUID{1, 2}) {}
+        ~FileManager() { segment_handle_ = static_cast<SegmentHandle>(-1); }
+        auto Open(const std::string& path, uint64_t (*generation)(),
+                  bool segment_available = true) {
+            return InitFile(
+                path, kPage, kPage, generation,
+                segment_available
+                ? +[](TransferEngine&,
+                      const std::string&) -> SegmentHandle { return 1; }
+                : +[](TransferEngine&, const std::string&) -> SegmentHandle {
+                      return static_cast<SegmentHandle>(-1);
+                  });
+        }
+    };
+
+    struct TemporaryFile {
+        std::string path = ::testing::TempDir() + "gds-generation-XXXXXX";
+        int fd = ::mkstemp(path.data());
+        ~TemporaryFile() {
+            if (fd >= 0) {
+                ::close(fd);
+                ::unlink(path.c_str());
+            }
+        }
+    };
     GdsStorageManager storage_{engine_, UUID{1, 2}};
 };
+
+TEST_F(GdsStorageTest, FileGenerationFailurePrecedesTruncation) {
+    TemporaryFile file;
+    ASSERT_GE(file.fd, 0);
+    constexpr char marker[] = "original bytes";
+    ASSERT_EQ(::write(file.fd, marker, sizeof(marker)), sizeof(marker));
+
+    FileManager owner(engine_);
+    auto failure = owner.Open(file.path, []() -> uint64_t {
+        throw std::runtime_error("entropy unavailable");
+    });
+    ASSERT_FALSE(failure);
+    EXPECT_EQ(failure.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(owner.generation(), 0u);
+    EXPECT_TRUE(owner.file_path().empty());
+    char actual[sizeof(marker)]{};
+    ASSERT_EQ(::pread(file.fd, actual, sizeof(actual), 0), sizeof(actual));
+    EXPECT_EQ(std::memcmp(marker, actual, sizeof(actual)), 0);
+
+    // Even after a candidate is drawn, an unusable segment must not publish it.
+    EXPECT_FALSE(owner.Open(file.path, [] { return UINT64_MAX; }, false));
+    EXPECT_EQ(owner.generation(), 0u);
+    EXPECT_TRUE(owner.storage_id().empty());
+}
+
+TEST_F(GdsStorageTest, FileGenerationIsPublishedOnceForEachSuccessfulOpen) {
+    TemporaryFile file;
+    ASSERT_GE(file.fd, 0);
+    {
+        FileManager first(engine_);
+        ASSERT_TRUE(first.Open(file.path, [] { return uint64_t{1}; }));
+        EXPECT_EQ(first.generation(), 1u);
+        auto reopen = first.Open(file.path, []() -> uint64_t {
+            ADD_FAILURE() << "an open file must keep its generation";
+            return UINT64_MAX;
+        });
+        ASSERT_FALSE(reopen);
+        EXPECT_EQ(first.generation(), 1u);
+    }
+    FileManager second(engine_);
+    ASSERT_TRUE(second.Open(file.path, [] { return UINT64_MAX; }));
+    EXPECT_EQ(second.generation(), UINT64_MAX);
+    second.SetWriteEpoch(UUID{11, 12});
+    EXPECT_EQ(second.generation(), UINT64_MAX);
+}
+
+TEST_F(GdsStorageTest, RebuiltFileRejectsOnlyTheOldGenerationBeforeRead) {
+    TemporaryFile file;
+    ASSERT_GE(file.fd, 0);
+    GdsDescriptor original;
+    std::array<unsigned char, kPage> data{};
+    {
+        FileManager first(engine_);
+        ASSERT_TRUE(first.Open(file.path, [] { return uint64_t{7}; }));
+        first.SetWriteEpoch(UUID{3, 4});
+        auto write = first.Reserve("key", data.size());
+        ASSERT_TRUE(write);
+        first.Expose(*write);
+        data.fill(0xa1);
+        ASSERT_EQ(::pwrite(file.fd, data.data(), data.size(),
+                           write->descriptor().value_offset),
+                  static_cast<ssize_t>(data.size()));
+        ASSERT_TRUE(first.Commit(*write));
+        first.Confirm(*write);
+        original = write->descriptor();
+        ASSERT_TRUE(first.AcquireRead("key", original));
+    }
+
+    FileManager second(engine_);
+    ASSERT_TRUE(second.Open(file.path, [] { return uint64_t{8}; }));
+    second.SetWriteEpoch(UUID{3, 4});
+    auto write = second.Reserve("key", data.size());
+    ASSERT_TRUE(write);
+    second.Expose(*write);
+    data.fill(0xb2);
+    ASSERT_EQ(::pwrite(file.fd, data.data(), data.size(),
+                       write->descriptor().value_offset),
+              static_cast<ssize_t>(data.size()));
+    ASSERT_TRUE(second.Commit(*write));
+    second.Confirm(*write);
+    const auto current = write->descriptor();
+    auto stale = current;
+    stale.storage_generation = original.storage_generation;
+    ASSERT_EQ(stale,
+              original);  // Includes the offset and the full write token.
+
+    std::array<unsigned char, kPage> actual{};
+    actual.fill(0xcc);
+    const auto untouched = actual;
+    auto read = [&](const GdsDescriptor& descriptor) -> ErrorCode {
+        auto lease = second.AcquireRead("key", descriptor);
+        if (!lease) return lease.error();
+        return ::pread(file.fd, actual.data(), actual.size(),
+                       descriptor.value_offset) ==
+                       static_cast<ssize_t>(actual.size())
+                   ? ErrorCode::OK
+                   : ErrorCode::FILE_READ_FAIL;
+    };
+    EXPECT_EQ(read(stale), ErrorCode::INVALID_REPLICA);
+    EXPECT_EQ(actual, untouched);
+    auto other_owner = current;
+    other_owner.owner_client_id = UUID{9, 10};
+    EXPECT_EQ(read(other_owner), ErrorCode::INVALID_REPLICA);
+    EXPECT_EQ(actual, untouched);
+    ASSERT_EQ(read(current), ErrorCode::OK);
+    EXPECT_EQ(actual, data);
+}
 
 TEST_F(GdsStorageTest, UnsentReservationsReturnCreditAndExposedOnesSurvive) {
     {

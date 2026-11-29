@@ -54,10 +54,14 @@ export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES=4294967296
 - `MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES` sets the file capacity. vLLM KV
   block sizes and the number of keys in a Store request can be chosen
   independently of the TENT batch depth.
-- A GDS-only client may contribute zero bytes of distributed memory. It keeps
-  its owner session alive through the Store heartbeat. After a master restart
-  it re-registers the open file with the same generation. Restarting the
-  client creates a new file generation.
+- A GDS-only client may contribute zero bytes of distributed memory. Its
+  heartbeat re-registers the same open file after a master restart. Restored
+  GDS replicas become readable when the owner registers the original generation.
+- Restarting the client truncates its backing file, even when the path is
+  unchanged. Each file creation samples a nonzero 64-bit generation from
+  system randomness before truncation. Readers check the generation before
+  submitting I/O, so an old descriptor cannot read a reused offset when the
+  generations differ. Random generations have a finite collision probability.
 
 ### Pending writes and SSD space reclamation
 

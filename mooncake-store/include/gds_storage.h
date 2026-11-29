@@ -148,6 +148,10 @@ class GdsStorageManager {
     };
 
     static tl::expected<uint64_t, ErrorCode> AlignSize(uint64_t size);
+    tl::expected<void, ErrorCode> InitFile(
+        const std::string& file_path, uint64_t capacity,
+        uint64_t pending_limit_bytes, uint64_t (*new_generation)(),
+        SegmentHandle (*open_segment)(TransferEngine&, const std::string&));
     Entry* FindReservation(const Reservation& reservation);
     uint64_t StartFloor(const UUID& epoch) const;
     void FinishStart(const GdsDescriptor& descriptor);
