@@ -64,6 +64,16 @@ typedef struct tent_status tent_status_t;
 
 typedef void* tent_engine_t;
 
+/* Integer-returning operations return 0 on success or the negative native
+ * mooncake::tent::Status::Code on failure (not errno). For example, -2 is
+ * TooManyRequests and -134 is RpcConnectionError. Invalid arguments remain
+ * -1; wrapper allocation failures return -199 (InternalError).
+ * tent_available is a boolean query. Pointer/handle/void return values are
+ * unchanged. Transfer state in tent_status_t is separate from the return code
+ * of a status query: a successful query can report STATUS_FAILED.
+ * An error code alone is not proof of physical quiescence or permission to
+ * replay a batch: earlier accepted tasks may have taken effect. */
+
 struct tent_buffer_info {
     uint64_t base, length;
     char location[64];
@@ -109,6 +119,15 @@ typedef struct tent_notifi_info tent_notifi_info;
 #define TRANSPORT_TCP (7)
 #define TRANSPORT_ASCEND_DIRECT (8)
 #define TRANSPORT_SUNRISE_LINK (9)
+#define TRANSPORT_TPU (10)
+#define TRANSPORT_UB (11)
+#define TRANSPORT_MPCOMM (12)
+#define TRANSPORT_HP_TCP (13)
+#define TRANSPORT_XPU (14)
+#define TRANSPORT_HYLINK (15)
+#define TRANSPORT_FABRIC (16)
+#define TRANSPORT_MLU (17)
+#define TRANSPORT_MEMFABRIC (18)
 
 struct tent_memory_options {
     char location[64];
@@ -167,12 +186,18 @@ int tent_submit_notif(tent_engine_t engine, tent_batch_id_t batch_id,
 int tent_send_notifs(tent_engine_t engine, tent_segment_id_t handle,
                      const char* name, const char* message);
 
+/* Free the previous result before reusing info. Successful empty polls return
+ * zero records and a null pointer. */
 int tent_recv_notifs(tent_engine_t engine, tent_notifi_info* info);
 
+/* Release records and reset info so it can be reused or freed again. */
 void tent_free_notifs(tent_notifi_info* info);
 
 int tent_task_status(tent_engine_t engine, tent_batch_id_t batch_id,
                      size_t task_id, tent_status_t* status);
+
+int tent_cancel_task(tent_engine_t engine, tent_batch_id_t batch_id,
+                     size_t task_id);
 
 int tent_overall_status(tent_engine_t engine, tent_batch_id_t batch_id,
                         tent_status_t* status);
@@ -201,6 +226,18 @@ int tent_register_memory_batch_ex(tent_engine_t engine, void** addrs,
 int tent_task_status_list(tent_engine_t engine, tent_batch_id_t batch_id,
                           tent_status_t* statuses, size_t* count);
 
+// Only NICs currently able to carry traffic are reported (see NicLoadStats).
+struct tent_nic_load_stat {
+    char device_name[64];
+    uint64_t inflight_bytes;
+    double ewma_bandwidth_bps;
+};
+
+typedef struct tent_nic_load_stat tent_nic_load_stat_t;
+
+int tent_get_nic_load_stats(tent_engine_t engine, tent_nic_load_stat_t* stats,
+                            size_t* count);
+
 #ifdef __cplusplus
 }
 #endif  // __cplusplus
@@ -211,6 +248,9 @@ int tent_task_status_list(tent_engine_t engine, tent_batch_id_t batch_id,
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <chrono>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -220,9 +260,13 @@ int tent_task_status_list(tent_engine_t engine, tent_batch_id_t batch_id,
 #include "tent/common/types.h"
 
 namespace mooncake {
+class TransferEngine;
+class TransferEngineImplTestPeer;
+class BatchSubmitExecutor;
 namespace tent {
 class TransferEngineImpl;
 class Config;
+class Topology;
 class TransferEngine {
    public:
     TransferEngine();
@@ -242,11 +286,24 @@ class TransferEngine {
 
     bool hasTransport(TransportType type) const;
 
+    // Effective cuFile entry capacity of the installed GDS transport, or zero.
+    size_t getGdsBatchDepth() const;
+
+    // Serialize Store file batches across callers of this engine. Returns only
+    // after every posted I/O is terminal and its GDS sub-batch is released.
+    Status transferGdsBatch(const std::vector<Request>& requests);
+
     const std::string getSegmentName() const;
 
     const std::string getRpcServerAddress() const;
 
     uint16_t getRpcServerPort() const;
+
+    // Returns the live local topology (nics/mems). Empty if engine unavailable.
+    std::shared_ptr<Topology> getLocalTopology() const;
+
+    // Native {"nics","mems"} JSON dump (includes rank0/1/2). "{}" if empty.
+    std::string getLocalTopologyString() const;
 
    public:
     Status exportLocalSegment(std::string& shared_handle);
@@ -266,6 +323,21 @@ class TransferEngine {
 
     Status freeLocalMemory(void* addr);
 
+    // Map the published GVA region starting at gva on the
+    // caller's current device, at the same numeric address as its owner.
+    // Both map and unmap take the published region base.
+    // Success is idempotent and makes the region ready for direct kernel
+    // access. NVLINK and MNNVL support CUDA VMM regions; POSIX FD import
+    // uses pidfd_getfd and requires permission to access the exporting process.
+    Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                           TransportType type = UNSPEC);
+
+    // gva must be the published region base. The application synchronizes
+    // kernels and transfers using the region before unmapping it. The owner
+    // unregisters/frees only after all peers have finished using it.
+    Status unmapRemoteMemory(SegmentID peer, void* gva,
+                             TransportType type = UNSPEC);
+
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
 
@@ -278,6 +350,9 @@ class TransferEngine {
     Status unregisterLocalMemory(std::vector<void*> addr_list,
                                  std::vector<size_t> size_list = {});
 
+    // GVA allocations require synchronization and local unregistration before
+    // freeLocalMemory. Explicit transport uninstall requires them to be freed;
+    // final engine destruction ends their lifetime.
     // advanced buffer allocate function
     Status allocateLocalMemory(void** addr, size_t size,
                                MemoryOptions& options);
@@ -297,9 +372,33 @@ class TransferEngine {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<Request>& request_list);
 
+    using SubBatchRequestBuilder =
+        std::function<std::vector<Request>(size_t begin, size_t end)>;
+    struct ParallelBatchTransferFailureInfo {
+        // At least one engine submit API returned an error.
+        bool submit_failed = false;
+        // Only native FAILED/TIMEOUT errors, without parent expiry/shutdown.
+        bool retryable = false;
+    };
+    // Opt-in synchronous path for independent ranges to one peer.
+    // nullopt means disabled, below threshold, or unsupported before publish.
+    // The builder runs once per sub-batch and must return the requested range
+    // as valid READ/WRITE requests to peer, preserving every request field.
+    // The caller must ensure that all requests can execute independently;
+    // these preconditions are not checked by scanning the built requests.
+    std::optional<Status> tryParallelBatchTransfer(
+        SegmentID peer, size_t count, const SubBatchRequestBuilder& builder,
+        std::chrono::nanoseconds timeout,
+        ParallelBatchTransferFailureInfo* failure_info = nullptr);
+
     Status submitTransfer(BatchID batch_id,
                           const std::vector<Request>& request_list,
                           const Notification& notifi);
+
+    // Best-effort task cancellation. Work that has not reached the transport
+    // is prevented from being submitted. Device work already posted may still
+    // complete, so callers must continue polling for a terminal status.
+    Status cancelTransfer(BatchID batch_id, size_t task_id);
 
     Status sendNotification(SegmentID target_id, const Notification& notifi);
 
@@ -315,6 +414,17 @@ class TransferEngine {
 
     Status getTransferStatus(BatchID batch_id, TransferStatus& overall_status);
 
+    // Blocks until every task in the batch terminates. status_list gets one
+    // entry per request; with a null status_list, a task that did not complete
+    // fails the call. On timeout the queued tasks are canceled and in-flight
+    // tasks are asked to stop; without status_list the call returns TimedOut,
+    // so the caller must confirm the tasks stopped before reusing the buffers.
+    // A PENDING entry means the engine may still touch that request's memory
+    // (0 waits forever). The batch stays owned by the caller.
+    Status waitTransfer(BatchID batch_id,
+                        std::vector<TransferStatus>* status_list = nullptr,
+                        uint64_t timeout_ms = 0);
+
     // Drive one progress step on a batch and return its aggregated status.
     // Unlike getTransferStatus, this always allows internal failover/resubmit
     // regardless of enable_auto_failover_on_poll. The call is non-blocking and
@@ -323,8 +433,22 @@ class TransferEngine {
     // progress later"; terminal states (COMPLETED/FAILED) will not be revived.
     Status progressBatch(BatchID batch_id, TransferStatus& overall_status);
 
+    Status getNicLoadStats(std::vector<NicLoadStats>& stats) const;
+
+    bool supportsParallelBatchSubmit(SegmentID peer) const;
+
+    bool isBatchSubmitEligible(size_t count) const;
+
    private:
+    struct TentSubBatchAdapter;
+
+    Status submitTransferRequiringPostSubmitCancellation(
+        BatchID batch_id, const std::vector<Request>& request_list);
+
     std::unique_ptr<TransferEngineImpl> impl_;
+    std::shared_ptr<BatchSubmitExecutor> batch_submit_executor_;
+    friend class ::mooncake::TransferEngine;
+    friend class ::mooncake::TransferEngineImplTestPeer;
 };
 }  // namespace tent
 }  // namespace mooncake

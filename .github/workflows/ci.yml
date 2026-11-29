@@ -2,432 +2,320 @@ name: 'Build & Test (Linux)'
 
 on:
   push:
-    branches: [ "main" ]
+    branches:
+      - "main"
+      - "release/**"
   pull_request:
-    branches: [ "main" ]
-    types: [opened, synchronize, reopened, labeled]
+    branches:
+      - "main"
+      - "release/**"
+    # Labels must not restart or cancel in-progress runs. For a same-SHA
+    # retrigger, rerun the existing GitHub Actions run.
+    types: [opened, synchronize, reopened]
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
+# A branch push lets the running build finish: a full run outlasts the gap
+# between merges, so cancelling on every push left main with no completed
+# result. Newer pushes still replace the one pending run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+env:
+  # Only push/schedule builds write: PR-scoped entries are invisible to
+  # other PRs and would evict the main entries every PR reads.
+  SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}
 
 jobs:
-  build:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
+  fast-checks:
+    name: Fast lint, format, contract, and path checks
     runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        python-version: ['3.10', '3.12']
-    env:
-      CI: "true"
-      SCCACHE_GHA_ENABLED: "true"
-
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
+      tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
+      store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
+      docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
     steps:
     - uses: actions/checkout@v4
       with:
+        fetch-depth: 0
         persist-credentials: false
 
-    - name: Set up Python ${{ matrix.python-version }}
+    - uses: dorny/paths-filter@v3
+      if: github.event_name != 'workflow_dispatch'
+      id: filter
+      with:
+        # PRs use their base branch; pushes compare against the previous push
+        # on this ref, including release branches.
+        base: ${{ github.event_name == 'push' && github.ref || '' }}
+        filters: |
+          src:
+            - 'mooncake-common/**'
+            - 'mooncake-conductor/**'
+            - 'mooncake-ep/**'
+            - 'mooncake-integration/**'
+            - 'mooncake-p2p-store/**'
+            - 'mooncake-pg/**'
+            - 'mooncake-reshard/**'
+            - 'mooncake-rl/**'
+            - 'mooncake-store/**'
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-wheel/**'
+            - 'python/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - 'dependencies.sh'
+            - 'scripts/build_wheel.sh'
+            - 'scripts/smoke_conductor_wheel.py'
+            - 'scripts/test_installation.sh'
+            - 'scripts/run_standalone_store_e2e.sh'
+            - 'scripts/test_upsert_api.py'
+            - 'scripts/test_copy_move_api.py'
+            - 'scripts/test_drain_http_api.py'
+            - 'scripts/ci/check_wheel_typing.sh'
+            - 'scripts/ci/cmake_lld.cmake'
+            - 'scripts/ci/wheel_typing/**'
+            - 'scripts/ci/run_rpc_smoke.sh'
+            - 'scripts/ci/run_ssd_offload_smoke.sh'
+            - 'scripts/ci/run_store_api_smoke.sh'
+            - 'scripts/ci/services.sh'
+            - 'scripts/e2e/python/verify_rocm_wheel.py'
+            - 'scripts/e2e/python/verify_xpu_wheel.py'
+            - '.github/actions/**'
+            - '.github/workflows/ci.yml'
+            - '.github/workflows/_build-wheel.yaml'
+            - '.github/workflows/ci_rocm.yml'
+            - '.github/workflows/ci_xpu.yml'
+          tent:
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-store/src/transfer_task.cpp'
+            - 'mooncake-store/tests/transfer_task_test.cpp'
+            - 'mooncake-store/tests/CMakeLists.txt'
+            - 'mooncake-common/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - 'dependencies.sh'
+            - 'scripts/ci/cmake_lld.cmake'
+            - 'scripts/ci/run_tent_cpu_profile.sh'
+            - 'scripts/ci/run_transfer_engine_rust_smoke.sh'
+            - 'scripts/ci/services.sh'
+            - '.github/actions/**'
+            - '.github/workflows/ci.yml'
+          store_rs:
+            - 'mooncake-store-rs/**'
+            - 'python/mooncake/store/__init__.py'
+            - 'python/mooncake/store/rs/**'
+            - 'python/tests/store/rs/**'
+            - 'mooncake-common/include/**'
+            - 'mooncake-common/FindYLT.cmake'
+            - 'mooncake-transfer-engine/include/**'
+            - 'mooncake-transfer-engine/tent/include/**'
+            - 'scripts/ci/cmake_lld.cmake'
+            - 'scripts/ci/run_store_rs_smoke.sh'
+            - 'CMakeLists.txt'
+            - 'dependencies.sh'
+            - '.github/workflows/ci.yml'
+          docs:
+            - 'docs/**'
+            - '.github/workflows/ci.yml'
+
+    - name: Set up Python 3.10 and 3.12
       uses: actions/setup-python@v5
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: |
+          3.10
+          3.12
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Install and start etcd
+    - name: Install Python check and format tools
       run: |
-        wget https://github.com/etcd-io/etcd/releases/download/v3.6.1/etcd-v3.6.1-linux-amd64.tar.gz
-        tar xzf etcd-v3.6.1-linux-amd64.tar.gz
-        sudo mv etcd-v3.6.1-linux-amd64/etcd* /usr/local/bin/
-        etcd --advertise-client-urls http://127.0.0.1:2379 --listen-client-urls http://127.0.0.1:2379 &
-        sleep 3 # Give etcd time to start
-        etcdctl --endpoints=http://127.0.0.1:2379 endpoint health
+        python -m pip install --disable-pip-version-check \
+          ruff==0.6.9 pyright==1.1.411 packaging pytest==8.3.5 pyyaml \
+          clang-format==20.1.8 numpy msgpack hypothesis==6.141.0
+        python3.10 -m pip install --disable-pip-version-check \
+          numpy pytest msgpack hypothesis==6.141.0
       shell: bash
 
-    - name: Free up disk space
+    - name: Resolve base ref
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        EVENT_BEFORE: ${{ github.event.before }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /opt/ghc
-        sudo rm -rf /opt/hostedtoolcache/CodeQL
-
-    - name: Install CUDA Toolkit
-      uses: Jimver/cuda-toolkit@v0.2.24
-      with:
-        cuda: '12.8.1'
-        linux-local-args: '["--toolkit"]'
-        method: 'network'
-        sub-packages: '["nvcc"]'
-
-    - name: Install coverage tools and build utilities
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y lcov gcovr ninja-build
-
-    - name: Test HugeTLB sizing helper
-      run: |
-        python3 scripts/test_hicache_hugepage_requirements.py
-      shell: bash
-
-    - name: Set up coverage compilation flags
-      run: |
-        echo "Setting up coverage compilation flags..."
-        echo "CXXFLAGS=--coverage" >> $GITHUB_ENV
-        echo "CFLAGS=--coverage" >> $GITHUB_ENV
-        echo "LDFLAGS=--coverage" >> $GITHUB_ENV
-      shell: bash
-
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-    - name: Configure project with coverage support
-      run: |
-        sudo apt update -y
-        sudo bash -x dependencies.sh -y
-        mkdir build
-        cd build
-        cmake -G Ninja .. -DUSE_HTTP=ON -DUSE_CXL=ON -DUSE_UB=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON -DENABLE_ASAN=ON -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Debug -DENABLE_DEBUG_SYMBOLS=OFF
-      shell: bash
-
-    - name: Build project
-      run: |
-        cd build
-        cmake --build .
-        sudo cmake --install .
-      shell: bash
-
-    - name: Build nvlink_allocator.so
-      run: |
-        mkdir -p build/mooncake-transfer-engine/nvlink-allocator
-        cd mooncake-transfer-engine/nvlink-allocator
-        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/
-      shell: bash
-
-    - name: Run sccache stat for check
-      if: ${{ env.SCCACHE_PATH != '' }}
-      shell: bash
-      run: ${SCCACHE_PATH} --show-stats
-
-    - name: Start Metadata Server
-      run: |
-        cd mooncake-transfer-engine/example/http-metadata-server-python
-        pip install aiohttp
-        python ./bootstrap_server.py &
-      shell: bash
-
-    - name: Run Mooncake Store Rust smoke test and benchmark
-      run: |
-        $GITHUB_WORKSPACE/build/mooncake-store/src/mooncake_master \
-          --eviction_high_watermark_ratio=0.95 \
-          --cluster_id=ci_rust_test_cluster \
-          --port 50051 &
-        MASTER_PID=$!
-        sleep 3
-        cd mooncake-store/rust
-        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/build/mooncake-asio:$GITHUB_WORKSPACE/build/mooncake-store/src:$GITHUB_WORKSPACE/build/mooncake-store/src/cachelib_memory_allocator:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base:$GITHUB_WORKSPACE/build/mooncake-common/etcd:$LD_LIBRARY_PATH
-        export MOONCAKE_BUILD_DIR=$GITHUB_WORKSPACE/build
-        export MOONCAKE_STORE_LIB_DIR=$GITHUB_WORKSPACE/build/mooncake-store/src
-        export MOONCAKE_STORE_INCLUDE_DIR=$GITHUB_WORKSPACE/mooncake-store/include
-        # This job builds Mooncake with -DENABLE_ASAN=ON, so the C++ libraries
-        # the Rust package links against carry undefined __asan_* references. Opt
-        # in to linking the ASan runtime; build.rs emits -lasan first, which
-        # keeps libasan first in the initial library list as ASan requires.
-        # Non-sanitized builds leave this unset and link without ASan.
-        export MOONCAKE_LINK_ASAN=1
-        export MC_METADATA_SERVER=http://127.0.0.1:8080/metadata
-        export MC_RUST_STORE_RUN_INTEGRATION=true
-        export MC_RUST_STORE_MASTER_ADDR=127.0.0.1:50051
-        export MC_RUST_STORE_LOCAL_HOSTNAME=127.0.0.1
-        export MC_RUST_STORE_PROTOCOL=tcp
-        export MC_RUST_STORE_DEVICE_NAME=
-        cargo test --test minimal_smoke -- --nocapture
-        MC_RUST_BENCH_ITERATIONS=4 \
-        MC_RUST_BENCH_VALUE_SIZE=4096 \
-        MC_RUST_BENCH_WARMUP=1 \
-          cargo run --release --example store_benchmark
-        kill $MASTER_PID 2>/dev/null || true
-      shell: bash
-
-    - name: Run Go store binding integration tests
-      run: |
-        $GITHUB_WORKSPACE/build/mooncake-store/src/mooncake_master \
-          --eviction_high_watermark_ratio=0.95 \
-          --cluster_id=ci_go_test_cluster \
-          --port 50051 &
-        MASTER_PID=$!
-        sleep 3
-        cd mooncake-store/go
-        export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/build/mooncake-common:$GITHUB_WORKSPACE/build/mooncake-store/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base:$GITHUB_WORKSPACE/build/mooncake-common/etcd
-        export CGO_ENABLED=1
-        export CGO_CFLAGS="-I$GITHUB_WORKSPACE/mooncake-store/include -I$GITHUB_WORKSPACE/mooncake-transfer-engine/include"
-        export CGO_LDFLAGS="-L$GITHUB_WORKSPACE/build/mooncake-store/src -L$GITHUB_WORKSPACE/build/mooncake-store/src/cachelib_memory_allocator -L$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src -L$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base -L$GITHUB_WORKSPACE/build/mooncake-common -L$GITHUB_WORKSPACE/build/mooncake-common/etcd -lmooncake_store -lcachelib_memory_allocator -ltransfer_engine -lbase -lasio -letcd_wrapper -lstdc++ -lnuma -lglog -lgflags -libverbs -lmlx5 -ljsoncpp -lzstd -lcurl -luring -lasan -lm -lgcov -lxxhash -lyaml-cpp"
-        # Link cudart if CUDA is available (needed for D2H staging in mooncake_store)
-        if [ -d /usr/local/cuda/lib64 ]; then export CGO_LDFLAGS="$CGO_LDFLAGS -L/usr/local/cuda/lib64 -lcudart"; fi
-        ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 MC_METADATA_SERVER=http://127.0.0.1:8080/metadata go test -v ./tests/...
-        kill $MASTER_PID 2>/dev/null || true
-      shell: bash
-
-    - name: Test (in build env) with coverage
-      run: |
-        cd build
-        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
-        ldconfig -v || echo "always continue"
-        MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 ctest -j --output-on-failure
-      shell: bash
-
-    - name: Drain HTTP E2E test
-      if: matrix.python-version == '3.12'
-      run: |
-        cd build
-        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
-        # Keep the sanitizer gate on the C++ integration test. The Python
-        # drain script is manual/nightly only because pybind + ASan teardown in
-        # a Python host process is not stable.
-        DEFAULT_KV_LEASE_TTL=500 ./mooncake-store/tests/task_integration_test --gtest_filter='TaskExecutorIntegrationTest.DrainJobCompleteFlow'
-      shell: bash
-
-    - name: Generate coverage report
-      id: coverage
-      run: |
-        cd build
-        echo "=== Starting coverage report generation ==="
-        echo "Current directory: $(pwd)"
-
-        echo "=== Looking for .gcda files ==="
-        find . -name "*.gcda" 2>/dev/null | head -10 || echo "No .gcda files found"
-
-        echo "=== Running lcov ==="
-        lcov --capture --directory . --output-file coverage.info 2>&1 || {
-          echo "WARNING: lcov failed to capture coverage data"
-          echo "Creating minimal lcov-compliant coverage file to allow CI to continue"
-          echo "TN:dummy" > coverage.filtered.info
-          echo "SF:/dev/null" >> coverage.filtered.info
-          echo "DA:0,0" >> coverage.filtered.info
-          echo "end_of_record" >> coverage.filtered.info
-          echo "coverage_failed=true" >> $GITHUB_OUTPUT
-          exit 0  # Exit successfully, do not block CI
-        }
-
-        echo "=== Processing coverage data ==="
-        lcov --remove coverage.info '/usr/*' '*/test/*' '*/third_party/*' '*/benchmarks/*' --output-file coverage.filtered.info 2>&1 || true
-
-        echo "=== Generating HTML report ==="
-        genhtml coverage.filtered.info --output-directory coverage_report 2>&1 || echo "genhtml failed, continuing..."
-
-        echo "=== Coverage summary ==="
-        lcov --list coverage.filtered.info 2>&1 || echo "lcov list failed"
-
-        echo "=== Coverage report generation completed ==="
-      shell: bash
-
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v4
-      with:
-        files: build/coverage.filtered.info
-        flags: unittests
-        name: code-coverage-report
-        token: ${{ secrets.CODECOV_TOKEN }}
-        fail_ci_if_error: false
-      continue-on-error: true
-
-    - name: Check coverage status
-      if: always()
-      run: |
-        if [ "${{ steps.coverage.outputs.coverage_failed }}" = "true" ]; then
-          echo "⚠️ Coverage collection failed but CI continued"
-          echo "::warning::Code coverage collection failed. Please check the build logs."
+        if [ "${EVENT_NAME}" = "pull_request" ]; then
+          # For PRs: compare against the target branch.
+          base_ref="origin/${PR_BASE_REF}"
+        elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+          # Manual runs have no previous push SHA.
+          base_ref="origin/${DEFAULT_BRANCH}"
+        elif [ "${EVENT_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+          # New branch push, compare against default branch.
+          base_ref="origin/${DEFAULT_BRANCH}"
+        elif [ -n "${EVENT_BEFORE}" ]; then
+          # Normal push (single or multiple commits).
+          base_ref="${EVENT_BEFORE}"
         else
-          echo "✅ Coverage collected successfully"
+          base_ref="HEAD^"
+        fi
+        echo "Comparing against: ${base_ref}"
+        echo "BASE_REF=${base_ref}" >> "$GITHUB_ENV"
+      shell: bash
+
+    - name: Spell Check Repo
+      id: typos
+      continue-on-error: true
+      uses: crate-ci/typos@v1.30.2
+
+    - name: Check code format
+      id: code_format
+      continue-on-error: true
+      run: |
+        # Check script exists and is executable
+        if [[ ! -x ./scripts/code_format.sh ]]; then
+          echo "Error: code_format.sh not found or not executable"
+          exit 1
         fi
 
-    - name: Generate Python version tag
-      id: generate_tag_build
-      run: |
-        echo "python_version_tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> $GITHUB_OUTPUT
+        ./scripts/code_format.sh --check --changed-lines --base "${BASE_REF}"
       shell: bash
 
-    # In CI, build_wheel.sh removes build/ to free disk (CI=true); set FREE_BUILD_DIR=1 locally to enable.
-    - name: Build Python wheel
+    - name: Check changed Python files
+      id: python_checks
+      continue-on-error: true
       run: |
-        PYTHON_VERSION=${{ matrix.python-version }} OUTPUT_DIR=dist-py${{ steps.generate_tag_build.outputs.python_version_tag }} ./scripts/build_wheel.sh
+        mapfile -d '' python_files < <(
+          git diff --name-only --diff-filter=ACMR -z "${BASE_REF}"...HEAD -- \
+            '*.py' \
+            ':(exclude)extern/**' \
+            ':(exclude)FAST25-release/**'
+        )
+        if [ "${#python_files[@]}" -eq 0 ]; then
+          echo "No changed Python files to check."
+          exit 0
+        fi
+
+        status=0
+        ruff check "${python_files[@]}" || status=1
+        python scripts/ci/check_changed_python_format.py \
+          "${BASE_REF}" "${python_files[@]}" || status=1
+        exit "$status"
       shell: bash
 
-    - name: Upload wheel for ZMQ test job
-      uses: actions/upload-artifact@v4
-      with:
-        name: wheel-build-py${{ steps.generate_tag_build.outputs.python_version_tag }}
-        path: mooncake-wheel/dist-py${{ steps.generate_tag_build.outputs.python_version_tag }}/*.whl
-
-  build-musa:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    runs-on: ubuntu-22.04
-    container: mthreads/musa:rc4.3.0-devel-ubuntu22.04-amd64
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Mark repository as safe
-      run: git config --global --add safe.directory $GITHUB_WORKSPACE
+    - name: Check canonical reshard contract types
+      id: reshard_types
+      continue-on-error: true
+      run: bash scripts/check_reshard_types.sh
       shell: bash
 
-    - name: Configure project
-      run: |
-        apt update -y
-        apt install -y ninja-build
-        bash -x dependencies.sh -y
-        mkdir build
-        cd build
-        cmake -G Ninja .. -DUSE_MUSA=ON -DUSE_MNNVL=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON -DUSE_CXL=ON -DUSE_TCP=ON -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DENABLE_DEBUG_SYMBOLS=OFF
+    - name: Run focused release gate tests
+      id: release_gate_tests
+      continue-on-error: true
+      run: python -m pytest -q mooncake-wheel/tests/test_testpypi_wheel_gate.py
       shell: bash
 
-    - name: Build project
-      run: |
-        cd build
-        source ~/.bashrc
-        cmake --build .
-        cmake --install .
+    - name: Test CI service and smoke scripts
+      id: ci_script_tests
+      continue-on-error: true
+      run: python -m unittest discover -s scripts/ci/tests -v
       shell: bash
 
-  build-arm64:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    runs-on: ubuntu-22.04-arm
-    strategy:
-      matrix:
-        python-version: ['3.10', '3.12']
-    env:
-      CI: "true"
-      CU13_BUILD: "1"
-      TORCH_CUDA_ARCH_LIST: "9.0"
-      SCCACHE_GHA_ENABLED: "true"
-      CUDA_HOME: "/usr/local/cuda"
-
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Free up disk space
+    - name: Run focused shell regression tests
+      id: shell_regression_tests
+      continue-on-error: true
       run: |
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /opt/ghc
-        sudo rm -rf /opt/hostedtoolcache/CodeQL
-
-    - name: Install CUDA Toolkit 13.0 (arm64 SBSA)
-      run: |
-        wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/sbsa/cuda-keyring_1.1-1_all.deb
-        sudo dpkg -i cuda-keyring_1.1-1_all.deb
-        sudo apt-get update
-        sudo apt-get install -y cuda-toolkit-13-0
-        echo "/usr/local/cuda/bin" >> $GITHUB_PATH
-        /usr/local/cuda/bin/nvcc --version
+        status=0
+        bash scripts/tone_tests/tests/test_common_cleanup.sh || status=1
+        python3 -m unittest discover -s scripts/tone_tests/tests -p 'test_*.py' || status=1
+        exit "$status"
       shell: bash
 
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-    - name: Configure project
+    - name: Run CPU table, facade and range-plan contracts without a native build
+      id: engram_contracts
+      continue-on-error: true
+      env:
+        # mooncake-wheel holds the pure-Python modules the installed wheel
+        # merges into the package, such as mooncake._partial_read.
+        PYTHONPATH: ${{ github.workspace }}/python:${{ github.workspace }}/mooncake-wheel
       run: |
-        sudo apt update -y
-        sudo bash -x dependencies.sh -y
-        mkdir build
-        cd build
-        cmake -G Ninja .. -DUSE_HTTP=ON -DUSE_CUDA=ON -DUSE_MNNVL=ON -DWITH_EP=OFF -DWITH_STORE_RUST=OFF -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Release
-      shell: bash
-
-    - name: Build project
-      run: |
-        export CUDA_HOME=/usr/local/cuda
-        for dir in /usr/local/cuda/lib64/stubs /usr/local/cuda/targets/*/lib/stubs; do
-          if [ -d "$dir" ]; then
-            export LIBRARY_PATH="$dir:${LIBRARY_PATH:-}"
-          fi
+        status=0
+        for py in python3.10 python3.12; do
+          echo "=== Running Engram CPU contracts with ${py} ==="
+          "${py}" -m pytest -q scripts/test_engram_tables.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py || status=1
         done
-        cd build
-        cmake --build .
-        sudo cmake --install .
+        exit "$status"
       shell: bash
 
-    - name: Run sccache stat for check
-      if: ${{ env.SCCACHE_PATH != '' }}
-      shell: bash
-      run: ${SCCACHE_PATH} --show-stats
-
-    - name: Generate Python version tag
-      id: generate_tag_arm64
+    - name: Verify fast-checks results
+      env:
+        TYPOS_OUTCOME: ${{ steps.typos.outcome }}
+        CODE_FORMAT_OUTCOME: ${{ steps.code_format.outcome }}
+        PYTHON_CHECKS_OUTCOME: ${{ steps.python_checks.outcome }}
+        RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
+        RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
+        CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
+        SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
+        ENGRAM_CONTRACTS_OUTCOME: ${{ steps.engram_contracts.outcome }}
       run: |
-        echo "python_version_tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> $GITHUB_OUTPUT
+        failed=()
+        check_outcome() {
+          local label="$1" outcome="$2"
+          echo "${label}: ${outcome}"
+          if [ "${outcome}" != "success" ]; then
+            echo "::error::${label} did not succeed (outcome: ${outcome})"
+            failed+=("${label}")
+          fi
+        }
+
+        check_outcome "Spell Check Repo" "${TYPOS_OUTCOME}"
+        check_outcome "Check code format" "${CODE_FORMAT_OUTCOME}"
+        check_outcome "Check changed Python files" "${PYTHON_CHECKS_OUTCOME}"
+        check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
+        check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"
+        check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
+        check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
+        check_outcome "Run CPU table, facade and range-plan contracts" "${ENGRAM_CONTRACTS_OUTCOME}"
+
+        if [ "${#failed[@]}" -gt 0 ]; then
+          echo "Failed fast-checks (${#failed[@]}): ${failed[*]}"
+          exit 1
+        fi
       shell: bash
 
-    - name: Build Python wheel
-      run: |
-        PYTHON_VERSION=${{ matrix.python-version }} OUTPUT_DIR=dist-py${{ steps.generate_tag_arm64.outputs.python_version_tag }} ./scripts/build_wheel.sh
-      shell: bash
-
-    - name: Upload wheel artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: wheel-arm64-cuda13-py${{ steps.generate_tag_arm64.outputs.python_version_tag }}
-        path: mooncake-wheel/dist-py${{ steps.generate_tag_arm64.outputs.python_version_tag }}/*.whl
+  # Build the artifact tested below through the exact release wheel path. The
+  # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
+  build-wheel:
+    needs: [fast-checks]
+    if: &run-ci-for-source-changes needs.fast-checks.outputs.src == 'true'
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      python-versions: '["3.10", "3.12"]'
+      artifact-prefix: mooncake-wheel-ci
+      version-override: 0.0.0.dev0
 
   test-wheel-ubuntu:
-    needs: [spell-check, clang-format, build-flags]
-    if: >-
-      needs.build-flags.result == 'success' &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
+    needs: [build-wheel]
     strategy:
       matrix:
-        ubuntu-version: [ubuntu-22.04, ubuntu-24.04]
-        python-version: ['3.10', '3.12']
+        include:
+          - ubuntu-version: ubuntu-22.04
+            python-version: '3.12'
+            artifact: mooncake-wheel-ci-py312
+            torch-pip-extra-args: ''
+          - ubuntu-version: ubuntu-24.04
+            python-version: '3.10'
+            artifact: mooncake-wheel-ci-py310
+            torch-pip-extra-args: '--index-url https://download.pytorch.org/whl/cpu'
     runs-on: ${{ matrix.ubuntu-version }}
+    timeout-minutes: 90
     steps:
     - uses: actions/checkout@v4
       with:
@@ -437,17 +325,11 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
-
-    - name: Generate Python version tag
-      id: generate_tag_test
-      run: |
-        echo "python_version_tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> $GITHUB_OUTPUT
-      shell: bash
 
     - name: Download wheel artifact
       uses: actions/download-artifact@v4
       with:
-        name: mooncake-wheel-ubuntu-py${{ steps.generate_tag_test.outputs.python_version_tag }}
+        name: ${{ matrix.artifact }}
         path: mooncake-wheel/dist
 
     - name: Verify wheel file exists
@@ -459,166 +341,187 @@ jobs:
         fi
       shell: bash
 
-    - name: Free up disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /opt/ghc
-        sudo rm -rf /opt/hostedtoolcache/CodeQL
-        sudo rm -rf /usr/local/lib/android
-        df -h
-
     - name: Install CUDA Toolkit
       uses: Jimver/cuda-toolkit@v0.2.24
       with:
         cuda: '12.8.1'
         linux-local-args: '["--toolkit"]'
         method: 'network'
+        sub-packages: '["nvcc"]'
+
+    - name: Configure CUDA stub and PG JIT headers
+      run: |
+        if [ "${{ matrix.ubuntu-version }}" = "ubuntu-22.04" ] && \
+           [ "${{ matrix.python-version }}" = "3.12" ]; then
+          # PyTorch's ATen/cuda/CUDAContext.h includes cuBLAS/cuSPARSE/cuSOLVER/cuRAND
+          # headers from /usr/local/cuda/include when JIT-compiling mooncake-pg.
+          sudo apt-get install -y --no-install-recommends \
+            libcublas-dev-12-8 \
+            libcusparse-dev-12-8 \
+            libcusolver-dev-12-8 \
+            libcurand-dev-12-8
+        fi
+
+        cuda_stub=""
+        for candidate in /usr/local/cuda/lib64/stubs/libcuda.so \
+                         /usr/local/cuda/targets/*/lib/stubs/libcuda.so; do
+          if [ -f "$candidate" ]; then
+            cuda_stub="$candidate"
+            break
+          fi
+        done
+        if [ -z "$cuda_stub" ]; then
+          echo "::error::CUDA driver stub libcuda.so not found"
+          exit 1
+        fi
+        stub_dir="$(dirname "$cuda_stub")"
+        if [ ! -e "$stub_dir/libcuda.so.1" ]; then
+          sudo ln -s "$(basename "$cuda_stub")" "$stub_dir/libcuda.so.1"
+        fi
+        echo "LD_LIBRARY_PATH=$stub_dir:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+        echo "LIBRARY_PATH=$stub_dir:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+      shell: bash
 
     - name: Run installation test script
+      timeout-minutes: 30
+      env:
+        TORCH_PIP_EXTRA_ARGS: ${{ matrix.torch-pip-extra-args }}
       run: |
         bash scripts/test_installation.sh
       shell: bash
 
-    - name: Start metadata server
-      run: |
-        source test_env/bin/activate
-        mooncake_http_metadata_server --port 8080 &
+    - name: Test installed Conductor wheel API
+      # Recheck the repaired artifact on both consumer distributions, without
+      # build-tree imports or loader overrides masking missing dependencies.
+      timeout-minutes: 30
+      run: python scripts/smoke_conductor_wheel.py mooncake-wheel/dist/*.whl --test-api
       shell: bash
 
-    - name: Run tests with ssd
+    - name: Run in-process master e2e tests (no mooncake_master)
+      timeout-minutes: 30
       run: |
-        # Reserve port 50052 (mooncake_client RPC port) so the kernel never
-        # auto-allocates it as ephemeral source port for other outbound
-        # connections in the test suite. Without this, a random Python test
-        # connection can pick src_port=50052, leave a TIME_WAIT on
-        # <eth0_ip>:50052 for 60s, and block mooncake_client's bind to
-        # 0.0.0.0:50052 even with SO_REUSEADDR (Linux only relaxes
-        # TIME_WAIT+bind conflict for same-IP or loopback).
-        sudo sysctl -w net.ipv4.ip_local_reserved_ports=50052
         source test_env/bin/activate
-        MC_STORE_MEMCPY=false TEST_SSD_OFFLOAD_IN_EVICT=true ./scripts/run_tests.sh
-        rm -rf /tmp/mooncake_test_ssd
+        bash scripts/run_standalone_store_e2e.sh
         deactivate
       shell: bash
 
-    - name: Start Mooncake Master
-      run: |
-        source test_env/bin/activate
-        mkdir -p /tmp/mooncake_storage
-        mooncake_master \
-          --eviction_high_watermark_ratio=0.95 \
-          --cluster_id=ci_test_cluster \
-          --port 50051 &
-        sleep 3
-      shell: bash
-
-    - name: Run Python Tensor API Performance Test (CI check)
+    - name: Run tensor snapshot regressions
+      timeout-minutes: 30
       env:
-        MOONCAKE_MASTER: "127.0.0.1:50051"
-        MOONCAKE_TE_META_DATA_SERVER: "http://127.0.0.1:8080/metadata"
-        MOONCAKE_PROTOCOL: "tcp"
+        MASTER_SERVER: "127.0.0.1:50061"
+        MC_METADATA_SERVER: "P2PHANDSHAKE"
         LOCAL_HOSTNAME: "127.0.0.1"
+        DEFAULT_KV_LEASE_TTL: "500"
       run: |
         source test_env/bin/activate
-        python scripts/test_tensor_api.py -n 1
+        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
+        mooncake_master --port 50061 --default_kv_lease_ttl=500 \
+          >"$RUNNER_TEMP/tensor-snapshot-master.log" 2>&1 &
+        master_pid=$!
+        trap 'kill "$master_pid" 2>/dev/null || true; wait "$master_pid" 2>/dev/null || true' EXIT
+        python - <<'PY'
+        import socket
+        import time
+        for attempt in range(100):
+            try:
+                with socket.create_connection(("127.0.0.1", 50061), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("Tensor snapshot test master did not start")
+        PY
+        python mooncake-wheel/tests/test_tensor_read_snapshot.py -v
+        python mooncake-wheel/tests/test_cuda_fabric_compat.py -v
       shell: bash
 
-    - name: Run Python Async API Test (CI check)
-      env:
-        MOONCAKE_MASTER: "127.0.0.1:50051"
-        MOONCAKE_TE_META_DATA_SERVER: "http://127.0.0.1:8080/metadata"
-        MOONCAKE_PROTOCOL: "tcp"
-        LOCAL_HOSTNAME: "127.0.0.1"
+    - name: Run session and HCA write metadata regressions
+      timeout-minutes: 30
       run: |
         source test_env/bin/activate
-        python scripts/test_async_store.py
+        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
+        python -m pip install pyzmq msgpack
+        export MOONCAKE_TEST_MASTER_BINARY="$(command -v mooncake_master)"
+        for affinity in 0 1; do
+          MC_STORE_HCA_AFFINITY="$affinity" \
+            python -m pytest -q mooncake-wheel/tests/test_session_kv_events.py
+        done
       shell: bash
 
-    - name: Test Mooncake Copy/Move API
-      env:
-        MOONCAKE_MASTER: "127.0.0.1:50051"
-        MOONCAKE_TE_META_DATA_SERVER: "http://127.0.0.1:8080/metadata"
-        MOONCAKE_PROTOCOL: "tcp"
-        LOCAL_HOSTNAME: "127.0.0.1"
-      run: |
-        source test_env/bin/activate
-        python scripts/test_copy_move_api.py
-      shell: bash
-
-    - name: Run Python Drain HTTP E2E Test (CI check)
-      env:
-        MOONCAKE_MASTER: "127.0.0.1:50051"
-        MOONCAKE_TE_META_DATA_SERVER: "http://127.0.0.1:8080/metadata"
-        MOONCAKE_PROTOCOL: "tcp"
-        LOCAL_HOSTNAME: "127.0.0.1"
-      run: |
-        source test_env/bin/activate
-        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib
-        python scripts/test_drain_http_api.py --timeout-sec 90
-      shell: bash
-
-    - name: Run RPC Communicator Bandwidth Test
-      run: |
-        source test_env/bin/activate
-        python mooncake-transfer-engine/tests/rpc_communicator_test.py server --url 127.0.0.1:9004 --data-size 1 &
-        SERVER_PID=$!
-        sleep 5
-        timeout 10 python mooncake-transfer-engine/tests/rpc_communicator_test.py client --url 127.0.0.1:9004 --threads 2 --data-size 1 || true
-        kill $SERVER_PID 2>/dev/null || true
-        wait $SERVER_PID 2>/dev/null || true
-
-    - name: Test Mooncake PyTorch Backend (CPU Only)
+    - name: Run all PG CPU tests with installed PyTorch
+      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
+      timeout-minutes: 45
       env:
         MC_FORCE_TCP: "true"
+        # The runner has CUDA headers/nvcc but no usable GPU for arch detection.
+        TORCH_CUDA_ARCH_LIST: "8.0"
       run: |
         source test_env/bin/activate
-        python mooncake-pg/tests/test_pg_collectives.py
+        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
+        python -m unittest discover -s mooncake-pg/tests -k CPU -v
       shell: bash
 
-    - name: Test Safetensor Functions
+    - name: Run Store API and RPC smoke tests
+      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
+      timeout-minutes: 30
+      env:
+        MOONCAKE_MASTER: "127.0.0.1:50051"
+        MOONCAKE_TE_META_DATA_SERVER: "http://127.0.0.1:8080/metadata"
+        MOONCAKE_PROTOCOL: "tcp"
+        LOCAL_HOSTNAME: "127.0.0.1"
       run: |
         source test_env/bin/activate
-        pip install safetensors
-        python -m unittest mooncake-wheel.tests.test_safetensor_functions
+        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
+        python -m pip install safetensors
+
+        reserved_ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+        sudo sysctl -w \
+          "net.ipv4.ip_local_reserved_ports=${reserved_ports:+$reserved_ports,}50052"
+
+        ./scripts/ci/run_store_api_smoke.sh
+        ./scripts/ci/run_rpc_smoke.sh
       shell: bash
 
-  build-flags:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
+    - name: Run SSD offload and promotion end-to-end tests
+      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
+      timeout-minutes: 30
+      run: |
+        source test_env/bin/activate
+        ./scripts/ci/run_ssd_offload_smoke.sh
+      shell: bash
+
+  unit-tests:
+    name: CTest unit tests (Python 3.12)
+    needs: [fast-checks]
+    if: *run-ci-for-source-changes
     runs-on: ubuntu-22.04
-    strategy:
-      matrix:
-        python-version: ['3.10', '3.12']
+    timeout-minutes: 120
     env:
       CI: "true"
-      BUILD_WITH_EP: "1"
-      TORCH_CUDA_ARCH_LIST: "8.0;9.0"
       SCCACHE_GHA_ENABLED: "true"
-      PIP_NO_CACHE_DIR: "1"
-
     steps:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
 
-    - name: Set up Python ${{ matrix.python-version }}
+    - name: Set up Python 3.12
       uses: actions/setup-python@v5
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: '3.12'
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Mooncake Store Rust Cargo artifacts
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: mooncake-store/rust
+
+    - name: Install and start etcd
+      uses: ./.github/actions/setup-etcd
 
     - name: Free up disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /opt/ghc
-        sudo rm -rf /opt/hostedtoolcache/CodeQL
-        sudo rm -rf /usr/local/lib/android
-        df -h
+      uses: ./.github/actions/free-disk-space
 
     - name: Install CUDA Toolkit
       uses: Jimver/cuda-toolkit@v0.2.24
@@ -626,117 +529,65 @@ jobs:
         cuda: '12.8.1'
         linux-local-args: '["--toolkit"]'
         method: 'network'
-        sub-packages: '["nvcc", "nvrtc-dev"]'
-        non-cuda-sub-packages: '["libcusparse-dev", "libcublas-dev", "libcusolver-dev"]'
+        sub-packages: '["nvcc"]'
 
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-    - name: Install dependencies
+    - name: Install build utilities and dependencies
       run: |
-        sudo apt update -y
-        sudo apt install -y ninja-build
+        sudo apt-get update
+        sudo apt-get install -y ninja-build lld
         sudo bash -x dependencies.sh -y
-        df -h
+        echo "/usr/local/go/bin" >> "$GITHUB_PATH"
       shell: bash
 
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
+    - name: Set up compiler cache
+      uses: ./.github/actions/setup-sccache
 
-    - name: Build transfer engine only
+    # Every default wheel carries the EFA transport (USE_EFA=ON), but the EFA
+    # unit tests only build with USE_EFA=ON and BUILD_UNIT_TESTS=ON, which no
+    # wheel build sets. Fetch the oldest libfabric API the transport accepts
+    # (dlopen'ed at runtime) so EFA tests compile and non-hardware ones run here.
+    - name: Fetch libfabric headers
+      env:
+        LIBFABRIC_HEADERS_VERSION: "1.18.3"
       run: |
-        cd mooncake-transfer-engine
-        mkdir build
-        cd build
-        export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        cmake -G Ninja .. -DUSE_ETCD=OFF -DUSE_CXL=ON -DUSE_REDIS=ON -DUSE_HTTP=ON -DWITH_METRICS=ON -DBUILD_UNIT_TESTS=ON -DBUILD_EXAMPLES=ON -DENABLE_SCCACHE=ON -DUSE_CUDA=OFF -DUSE_MNNVL=OFF -DUSE_UB=OFF -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs" -DENABLE_DEBUG_SYMBOLS=OFF
-        cmake --build .
-        sudo cmake --install .
-        df -h
+        dest="$RUNNER_TEMP/libfabric-headers"
+        mkdir -p "$dest"
+        curl --retry 3 --retry-delay 2 -fsSL \
+          "https://github.com/ofiwg/libfabric/archive/refs/tags/v${LIBFABRIC_HEADERS_VERSION}.tar.gz" |
+          tar xz -C "$dest" --strip-components=1 "libfabric-${LIBFABRIC_HEADERS_VERSION}/include/rdma"
+        test -f "$dest/include/rdma/fabric.h"
       shell: bash
 
-    - name: Configure project with all settings are ON
+    - name: Configure project with unit tests
       run: |
-        mkdir build
-        cd build
-        cmake -G Ninja .. -DUSE_ETCD=ON -DUSE_CXL=ON -DUSE_REDIS=ON -DUSE_HTTP=ON -DWITH_STORE=ON -DWITH_P2P_STORE=ON -DWITH_METRICS=ON -DBUILD_UNIT_TESTS=ON -DBUILD_EXAMPLES=ON -DENABLE_SCCACHE=ON -DUSE_CUDA=ON -DUSE_MNNVL=OFF -DUSE_UB=OFF -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs" -DENABLE_DEBUG_SYMBOLS=OFF
-      shell: bash
-      # TODO: lack USE_NVMEOF,USE_MNNVL
-
-    - name: Build project with all settings are ON
-      run: |
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        cd build
-        cmake --build .
-        sudo cmake --install .
-        df -h
-      shell: bash
-
-    - name: Configure project with unit tests and examples
-      run: |
-        cd build
-        cmake -G Ninja .. -DBUILD_UNIT_TESTS=ON -DBUILD_EXAMPLES=ON -DWITH_STORE_RUST=ON -DENABLE_SCCACHE=ON -DENABLE_DEBUG_SYMBOLS=OFF
-      shell: bash
-
-    - name: Build project with unit tests and examples
-      run: |
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        cd build
-        cmake --build .
-        sudo cmake --install .
+        cmake -S . -B build -G Ninja \
+          -DUSE_HTTP=ON \
+          -DUSE_CXL=ON \
+          -DUSE_UB=ON \
+          -DUSE_ETCD=ON \
+          -DUSE_REDIS=ON \
+          -DUSE_CUDA=ON \
+          -DUSE_MNNVL=ON \
+          -DUSE_EFA=ON \
+          -DLIBFABRIC_INCLUDE_DIR="$RUNNER_TEMP/libfabric-headers/include" \
+          -DWITH_P2P_STORE=ON \
+          -DWITH_CONDUCTOR=ON \
+          -DSTORE_USE_ETCD=ON \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_UNIT_TESTS=ON \
+          -DBUILD_EXAMPLES=OFF \
+          -DENABLE_DEBUG_SYMBOLS=OFF \
+          -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/scripts/ci/cmake_lld.cmake" \
+          -DENABLE_SCCACHE=ON
       shell: bash
 
-    - name: Check Mooncake Store Rust bindings, examples, and tests
-      run: |
-        # libcuda.so.1 (SONAME of the CUDA stub) must be findable at runtime.
-        # The toolkit stubs dir only ships libcuda.so; create the versioned symlink.
-        if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && \
-           [ ! -e /usr/local/cuda/lib64/stubs/libcuda.so.1 ]; then
-          sudo ln -s libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
-        fi
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        cd mooncake-store/rust
-        export MOONCAKE_BUILD_DIR=$GITHUB_WORKSPACE/build
-        cargo test --lib
-        MOONCAKE_STORE_LIB_DIR=$GITHUB_WORKSPACE/build/mooncake-store/src \
-        MOONCAKE_STORE_INCLUDE_DIR=$GITHUB_WORKSPACE/mooncake-store/include \
-          cargo test --examples --tests --no-run
-      shell: bash
+    - name: Configure CUDA driver runtime
+      uses: ./.github/actions/setup-cuda-runtime
 
-    - name: Configure project
+    - name: Build project and unit tests
       run: |
-        cd build
-        rm -r */tests
-        cmake -G Ninja .. -DBUILD_UNIT_TESTS=OFF -DBUILD_EXAMPLES=OFF -DUSE_HTTP=ON -DENABLE_SCCACHE=ON -DUSE_CXL=ON -DWITH_EP=ON -DEP_TORCH_VERSIONS="2.11.0;2.12.0;2.12.1" -DENABLE_DEBUG_SYMBOLS=OFF
-      shell: bash
-
-    - name: Build project
-      run: |
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        cd build
-        cmake --build .
-        sudo cmake --install .
-      shell: bash
-
-    - name: Build nvlink_allocator.so
-      run: |
-        mkdir -p build/mooncake-transfer-engine/nvlink-allocator
-        cd mooncake-transfer-engine/nvlink-allocator
-        export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/
+        cmake --build build --parallel 2
+        sudo -E cmake --install build
       shell: bash
 
     - name: Run sccache stat for check
@@ -744,255 +595,130 @@ jobs:
       shell: bash
       run: ${SCCACHE_PATH} --show-stats
 
-    - name: Generate Python version tag
-      id: generate_tag_flags
+    - name: Run Mooncake Store Rust unit tests
+      timeout-minutes: 30
+      env:
+        MOONCAKE_BUILD_DIR: ${{ github.workspace }}/build
+        MOONCAKE_STORE_LIB_DIR: ${{ github.workspace }}/build/mooncake-store/src
+        MOONCAKE_STORE_INCLUDE_DIR: ${{ github.workspace }}/mooncake-store/include
       run: |
-        echo "python_version_tag=$(echo ${{ matrix.python-version }} | tr -d '.')" >> $GITHUB_OUTPUT
+        export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build/mooncake-asio:$GITHUB_WORKSPACE/build/mooncake-store/src:$GITHUB_WORKSPACE/build/mooncake-store/src/cachelib_memory_allocator:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base:$GITHUB_WORKSPACE/build/mooncake-common/etcd:/usr/local/lib:${LD_LIBRARY_PATH:-}"
+        cargo test --manifest-path mooncake-store/rust/Cargo.toml --lib
       shell: bash
 
-    # In CI, build_wheel.sh removes build/ to free disk (CI=true); set FREE_BUILD_DIR=1 locally to enable.
-    - name: Build Python wheel
-      run: |
-        PYTHON_VERSION=${{ matrix.python-version }} OUTPUT_DIR=dist-py${{ steps.generate_tag_flags.outputs.python_version_tag }} ./scripts/build_wheel.sh
-      shell: bash
+    - name: Start Metadata Server
+      uses: ./.github/actions/setup-metadata-server
 
-    - name: Upload Python wheel artifact
-      uses: actions/upload-artifact@v4
+    - name: Run all CTest unit tests
+      id: ctest
+      timeout-minutes: 60
+      uses: ./.github/actions/run-ctest
       with:
-        name: mooncake-wheel-ubuntu-py${{ steps.generate_tag_flags.outputs.python_version_tag }}
-        path: mooncake-wheel/dist-py${{ steps.generate_tag_flags.outputs.python_version_tag }}/*.whl
+        junit-report: build/test-results/ctest.xml
+        label-exclude: '^nvlink_gpu$'
+        # Exclude the three EFA tests that require real EFA hardware; the five
+        # hardware-free EFA tests still execute here and all EFA targets compile.
+        exclude-regex: '^efa_(transport|c_api|gpu_loopback)_test$'
+        # Safety-net per-test timeout (15m) for untimed tests; tests with
+        # explicit TIMEOUT properties keep their own limits.
+        timeout: '900'
 
-  build-docker:
-    name: Build Docker Image
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v4
+    - name: Preserve CTest diagnostics
+      if: ${{ always() && steps.ctest.outcome == 'failure' }}
+      uses: ./.github/actions/ctest-diagnostics
       with:
-        persist-credentials: false
-
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v2
-
-    - name: Build Docker image
-      run: |
-        docker build -f docker/mooncake.Dockerfile \
-          --build-arg PYTHON_VERSION=3.10 \
-          --build-arg EP_TORCH_VERSIONS="2.12.1" \
-          -t mooncake:from-source .
-
-  spell-check:
-    name: Spell Check with Typos
-    if: >-
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    runs-on: ubuntu-22.04
-    steps:
-    - name: Checkout Actions Repository
-      uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Spell Check Repo
-      uses: crate-ci/typos@v1.30.2
-
-  clang-format:
-    name: Check code format
-    if: >-
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    runs-on: ubuntu-22.04
-    steps:
-    - name: Checkout Actions Repository
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0  # Need full history for branch comparison
-        persist-credentials: false
-
-    - name: Install clang-format 20
-      run: |
-        wget https://apt.llvm.org/llvm.sh
-        chmod +x llvm.sh
-        sudo ./llvm.sh 20
-        sudo apt-get install -y clang-format-20
-
-    - name: Check code format
-      run: |
-        # Check script exists and is executable
-        if [[ ! -x ./scripts/code_format.sh ]]; then
-          echo "Error: code_format.sh not found or not executable"
-          exit 1
-        fi
-
-        # Determine base ref for comparison
-        if [ "${{ github.event_name }}" == "pull_request" ]; then
-          # For PRs: compare against the target branch
-          BASE_REF="origin/${{ github.base_ref }}"
-        else
-          # For push events: use github.event.before to handle multi-commit pushes
-          BEFORE_SHA="${{ github.event.before }}"
-          if [ "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]; then
-            # New branch push, compare against default branch
-            BASE_REF="origin/${{ github.event.repository.default_branch }}"
-          else
-            # Normal push (single or multiple commits)
-            BASE_REF="${BEFORE_SHA}"
-          fi
-        fi
-        echo "Comparing against: ${BASE_REF}"
-        ./scripts/code_format.sh --check --base "${BASE_REF}"
-      shell: bash
-
+        summary-title: PR CTest failure
+        artifact-name: ctest-diagnostics-pr
+        junit-report: build/test-results/ctest.xml
+        failed-tests-log: build/Testing/Temporary/LastTestsFailed.log
+        last-test-log: build/Testing/Temporary/LastTest.log
 
   docs-check:
     name: Check Sphinx docs build
-    if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event.action == 'opened' ||
-      contains(github.event.pull_request.labels.*.name, 'run-ci')
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.docs == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
       with:
-        fetch-depth: 2
         persist-credentials: false
 
-    - uses: dorny/paths-filter@v3
-      id: filter
-      with:
-        filters: |
-          docs:
-            - 'docs/**'
-            - 'docs/requirements-docs.txt'
-
     - name: Set up Python
-      if: steps.filter.outputs.docs == 'true'
       uses: actions/setup-python@v5
       with:
         python-version: '3.12'
 
     - name: Install documentation dependencies
-      if: steps.filter.outputs.docs == 'true'
       run: |
         python -m pip install --upgrade pip
         pip install -r docs/requirements-docs.txt
 
     - name: Build docs with strict mode
-      if: steps.filter.outputs.docs == 'true'
-      run: |
-        cd docs
-        make html SPHINXOPTS=-W
-      shell: bash
-
-
-  check-paths:
-    if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
-      github.event.action == 'opened' ||
-      contains(github.event.pull_request.labels.*.name, 'run-ci')
-    runs-on: ubuntu-latest
-    outputs:
-      should-run-downstream: ${{ steps.dispatch-override.outputs.src || steps.filter.outputs.src }}
-      should-run-tent: ${{ steps.dispatch-override.outputs.tent || steps.filter.outputs.tent }}
-    steps:
-      # workflow_dispatch has no PR/push diff context — skip paths-filter and default to true
-      - name: Default to true for workflow_dispatch
-        id: dispatch-override
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          echo "src=true" >> $GITHUB_OUTPUT
-          echo "tent=true" >> $GITHUB_OUTPUT
-      - uses: actions/checkout@v4
-        if: github.event_name != 'workflow_dispatch'
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: dorny/paths-filter@v3
-        if: github.event_name != 'workflow_dispatch'
-        id: filter
-        with:
-          filters: |
-            src:
-              - 'mooncake-*/**'
-              - 'extern/**'
-              - 'CMakeLists.txt'
-              - 'dependencies.sh'
-              - 'scripts/**'
-              - '.github/workflows/**'
-            tent:
-              - 'mooncake-transfer-engine/**'
-              - 'mooncake-common/**'
-              - 'CMakeLists.txt'
-              - 'dependencies.sh'
-              - '.github/workflows/ci.yml'
+      working-directory: docs
+      run: make html SPHINXOPTS=-W
 
   build-wheel-cu13:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    uses: ./.github/workflows/ci_cu13.yml
+    needs: [fast-checks]
+    if: *run-ci-for-source-changes
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      variant: cuda13
+      python-versions: '["3.12"]'
+      artifact-prefix: mooncake-wheel-cu130
+      version-override: 0.0.0.dev0
+      # This artifact feeds the T-One e2e pipeline (integration-test.yml picks
+      # the py312/cu130 wheel), which exercises the TENT runtime. Default
+      # engine behavior stays classic; TENT activates via MC_USE_TENT=1 set
+      # by tone_tests/scripts/common.sh.
+      use-tent: true
+
+  # arm64 default wheels use a different transport set (USE_MNNVL) than
+  # x86_64 (USE_INTRA_NVLINK), so build one here instead of only at release.
+  build-wheel-cu13-arm64:
+    needs: [fast-checks]
+    if: *run-ci-for-source-changes
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      variant: cuda13
+      architecture: arm64
+      python-versions: '["3.12"]'
+      artifact-prefix: mooncake-wheel-cu130-arm64
+      version-override: 0.0.0.dev0
+
+  build-wheel-rocm:
+    needs: [fast-checks]
+    if: *run-ci-for-source-changes
+    uses: ./.github/workflows/ci_rocm.yml
+    with:
+      # PR CI validates ROCm C++/HIP compilation, wheel repair, and smoke
+      # import once on Python 3.12; e2e-ci.yml and nightly.yml build 3.10 & 3.12.
+      python_versions: '["3.12"]'
     secrets: inherit
 
-  build-wheel-efa:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-downstream == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
-    uses: ./.github/workflows/ci_efa.yml
-    secrets: inherit
-
-  ascend-test:
-    needs: [build, check-paths]
-    if: needs.check-paths.outputs.should-run-downstream == 'true'
-    uses: ./.github/workflows/ci_ascend.yml
-    secrets: inherit
-
-  integration-test:
-    needs: [build, check-paths]
-    if: needs.check-paths.outputs.should-run-downstream == 'true'
-    uses: ./.github/workflows/integration-test.yml
-    secrets: inherit
+  build-wheel-xpu:
+    needs: [fast-checks]
+    if: *run-ci-for-source-changes
+    uses: ./.github/workflows/ci_xpu.yml
 
   tent-ci:
-    needs: [spell-check, clang-format, check-paths]
-    if: >-
-      (needs.check-paths.outputs.should-run-tent == 'true' ||
-       github.event_name == 'workflow_dispatch') &&
-      (github.event_name == 'push' ||
-       github.event_name == 'workflow_dispatch' ||
-       github.event.action == 'opened' ||
-       contains(github.event.pull_request.labels.*.name, 'run-ci'))
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.tent == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 120
     strategy:
       fail-fast: false
+      # Balance runner fan-out and wall-clock time across three legs instead of
+      # six: cuda-on checks CUDA compilation, cpu-core runs build-flags +
+      # cuda-off + memfabric-mock, and cpu-variants runs cuda-off-metrics-on +
+      # ub-mock.
       matrix:
         include:
           - name: cuda-on
-            cmake_flags: '-DUSE_CUDA=ON -DCMAKE_EXE_LINKER_FLAGS=-L/usr/local/cuda/lib64/stubs'
             need_cuda: true
-          - name: cuda-off
-            cmake_flags: '-DUSE_CUDA=OFF'
+          - name: cpu-core
+            need_cuda: false
+          - name: cpu-variants
             need_cuda: false
     name: tent-ci (${{ matrix.name }})
     env:
@@ -1006,12 +732,7 @@ jobs:
 
     - name: Free up disk space
       if: matrix.need_cuda
-      run: |
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /opt/ghc
-        sudo rm -rf /opt/hostedtoolcache/CodeQL
-        sudo rm -rf /usr/local/lib/android
-        df -h
+      uses: ./.github/actions/free-disk-space
 
     - name: Install CUDA Toolkit
       if: matrix.need_cuda
@@ -1022,52 +743,271 @@ jobs:
         method: 'network'
         sub-packages: '["nvcc", "nvrtc-dev"]'
 
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+    - name: Set up compiler cache
+      uses: ./.github/actions/setup-sccache
 
     - name: Install dependencies
       run: |
         sudo apt update -y
-        sudo apt install -y ninja-build
+        sudo apt install -y ninja-build lld
         sudo bash -x dependencies.sh -y
         df -h
       shell: bash
 
-    - name: Configure project with TENT
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Transfer Engine Rust Cargo artifacts
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: mooncake-transfer-engine/rust
+        prefix-key: v0-rust-te-${{ matrix.name }}
+
+    - name: Configure project with TENT (cuda-on)
+      if: matrix.need_cuda
       run: |
         mkdir build-tent
         cd build-tent
-        cmake -G Ninja .. -DUSE_TENT=ON -DUSE_HTTP=ON -DENABLE_SCCACHE=ON -DBUILD_UNIT_TESTS=ON -DBUILD_EXAMPLES=ON -DENABLE_DEBUG_SYMBOLS=OFF ${{ matrix.cmake_flags }}
+        cmake -G Ninja .. \
+          -DUSE_TENT=ON \
+          -DUSE_HTTP=ON \
+          -DENABLE_SCCACHE=ON \
+          -DBUILD_UNIT_TESTS=ON \
+          -DBUILD_EXAMPLES=ON \
+          -DBUILD_BENCHMARK=OFF \
+          -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/scripts/ci/cmake_lld.cmake" \
+          -DENABLE_DEBUG_SYMBOLS=OFF \
+          -DUSE_CUDA=ON \
+          -DCMAKE_EXE_LINKER_FLAGS=-L/usr/local/cuda/lib64/stubs \
+          -DWITH_STORE=OFF \
+          -DWITH_STORE_RUST=OFF
       shell: bash
 
-    - name: Build project with TENT
+    - name: Build project with TENT (cuda-on)
+      if: matrix.need_cuda
       run: |
-        if [ "${{ matrix.need_cuda }}" = "true" ]; then
-          export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-          export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        fi
+        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-}
+        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH:-}
         cd build-tent
         cmake --build .
         sudo cmake --install .
       shell: bash
 
-    # Only run tests on the cuda-off leg. GitHub runners have no real GPU;
-    # with USE_CUDA=ON tent's cuda_probe hits the CUDA stub library at
-    # runtime and drives some dispatch paths past the fake objects the
-    # unit tests rely on, causing false failures. cuda-on still validates
-    # that every #ifdef USE_CUDA branch compiles.
-    - name: Test (TENT)
-      if: '!matrix.need_cuda'
+    # Check the Transfer Engine Rust crate against the freshly built C++
+    # libraries on cuda-on (the CPU legs run the full smoke script per profile).
+    - name: Check Transfer Engine Rust bindings, examples, and tests
+      if: matrix.need_cuda
+      timeout-minutes: 30
       run: |
-        cd build-tent
-        ctest --test-dir mooncake-transfer-engine/tent/tests -j --output-on-failure
+        if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && \
+           [ ! -e /usr/local/cuda/lib64/stubs/libcuda.so.1 ]; then
+          sudo ln -s libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+        fi
+        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
+        cd mooncake-transfer-engine/rust
+        export MOONCAKE_BUILD_DIR=$GITHUB_WORKSPACE/build-tent
+        export MOONCAKE_TE_LIB_DIR=$GITHUB_WORKSPACE/build-tent/mooncake-transfer-engine/src
+        export MOONCAKE_TE_INCLUDE_DIR=$GITHUB_WORKSPACE/mooncake-transfer-engine/include
+        cargo test --lib
+        cargo test --examples --tests --no-run
+      shell: bash
+
+    - name: Install Python test dependencies
+      if: '!matrix.need_cuda'
+      run: python3 -m pip install --disable-pip-version-check aiohttp
+      shell: bash
+
+    - name: Build standalone Transfer Engine flags check (build-flags)
+      if: matrix.name == 'cpu-core'
+      run: ./scripts/ci/run_tent_cpu_profile.sh build-flags
+      shell: bash
+
+    - name: Build & test TENT (cuda-off)
+      id: ctest_cuda_off
+      if: matrix.name == 'cpu-core'
+      run: ./scripts/ci/run_tent_cpu_profile.sh cuda-off
+      shell: bash
+
+    - name: Preserve TENT CTest diagnostics (cuda-off)
+      if: ${{ always() && matrix.name == 'cpu-core' && steps.ctest_cuda_off.outcome == 'failure' }}
+      uses: ./.github/actions/ctest-diagnostics
+      with:
+        summary-title: TENT CTest failure (cuda-off)
+        artifact-name: ctest-diagnostics-tent-cuda-off
+        junit-report: build-tent-cuda-off/test-results/ctest.xml
+        failed-tests-log: build-tent-cuda-off/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTestsFailed.log
+        last-test-log: build-tent-cuda-off/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTest.log
+
+    - name: Build & test TENT (memfabric-mock)
+      id: ctest_memfabric
+      if: matrix.name == 'cpu-core'
+      run: ./scripts/ci/run_tent_cpu_profile.sh memfabric-mock
+      shell: bash
+
+    - name: Preserve TENT CTest diagnostics (memfabric-mock)
+      if: ${{ always() && matrix.name == 'cpu-core' && steps.ctest_memfabric.outcome == 'failure' }}
+      uses: ./.github/actions/ctest-diagnostics
+      with:
+        summary-title: TENT CTest failure (memfabric-mock)
+        artifact-name: ctest-diagnostics-tent-memfabric-mock
+        junit-report: build-tent-memfabric-mock/test-results/ctest.xml
+        failed-tests-log: build-tent-memfabric-mock/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTestsFailed.log
+        last-test-log: build-tent-memfabric-mock/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTest.log
+
+    - name: Build & test TENT (cuda-off-metrics-on)
+      id: ctest_metrics
+      if: matrix.name == 'cpu-variants'
+      run: ./scripts/ci/run_tent_cpu_profile.sh cuda-off-metrics-on
+      shell: bash
+
+    - name: Preserve TENT CTest diagnostics (cuda-off-metrics-on)
+      if: ${{ always() && matrix.name == 'cpu-variants' && steps.ctest_metrics.outcome == 'failure' }}
+      uses: ./.github/actions/ctest-diagnostics
+      with:
+        summary-title: TENT CTest failure (cuda-off-metrics-on)
+        artifact-name: ctest-diagnostics-tent-cuda-off-metrics-on
+        junit-report: build-tent-cuda-off-metrics-on/test-results/ctest.xml
+        failed-tests-log: build-tent-cuda-off-metrics-on/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTestsFailed.log
+        last-test-log: build-tent-cuda-off-metrics-on/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTest.log
+
+    - name: Build & test TENT (ub-mock)
+      id: ctest_ub
+      if: matrix.name == 'cpu-variants'
+      run: ./scripts/ci/run_tent_cpu_profile.sh ub-mock
+      shell: bash
+
+    - name: Preserve TENT CTest diagnostics (ub-mock)
+      if: ${{ always() && matrix.name == 'cpu-variants' && steps.ctest_ub.outcome == 'failure' }}
+      uses: ./.github/actions/ctest-diagnostics
+      with:
+        summary-title: TENT CTest failure (ub-mock)
+        artifact-name: ctest-diagnostics-tent-ub-mock
+        junit-report: build-tent-ub-mock/test-results/ctest.xml
+        failed-tests-log: build-tent-ub-mock/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTestsFailed.log
+        last-test-log: build-tent-ub-mock/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTest.log
+
+    - name: Run sccache stat for check
+      if: ${{ env.SCCACHE_PATH != '' }}
+      shell: bash
+      run: ${SCCACHE_PATH} --show-stats
+
+  store-rs-ci:
+    name: Store-RS Classic TE smoke
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.store_rs == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CI: "true"
+      SCCACHE_GHA_ENABLED: "true"
+      MOONCAKE_ROOT_DIR: ${{ github.workspace }}
+      MOONCAKE_STORE_RS_DIR: ${{ github.workspace }}/mooncake-store-rs
+      MOONCAKE_BUILD_DIR: ${{ github.workspace }}/build/store-rs-ci
+      MOONCAKE_PYTHON_PREFIX: ${{ github.workspace }}/build/store-rs-python-prefix
+      MOONCAKE_CLASSIC_SHIM_LIB_PATH: ${{ github.workspace }}/build/store-rs-ci/mooncake-store-rs/native-shims/libmooncake_classic_shim.so
+      MOONCAKE_TENT_SHIM_LIB_PATH: ${{ github.workspace }}/build/store-rs-ci/mooncake-store-rs/native-shims/libmooncake_tent_shim.so
+      MOONCAKE_PYTHON_BIN: python3
+      MC_STORE_RS_CHECK_CPP_FACADE: "false"
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Show Rust toolchain versions
+      run: |
+        rustc --version --verbose
+        cargo --version
+        cargo clippy --version
+        rustfmt --version
+
+    - name: Check Store-RS Rust formatting
+      run: cargo fmt --all --manifest-path mooncake-store-rs/Cargo.toml -- --check
+
+    - name: Cache Store-RS Cargo artifacts
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          mooncake-store-rs -> ../build/store-rs-ci/mooncake-store-rs/cargo-cli
+          mooncake-store-rs -> ../build/store-rs-ci/mooncake-store-rs/cargo-python
+          mooncake-store-rs -> ../build/store-rs-ci/mooncake-store-rs/cargo-tests
+
+    - name: Set up compiler cache
+      uses: ./.github/actions/setup-sccache
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ninja-build lld redis-server redis-tools
+        sudo bash -x dependencies.sh -y
+        python -m pip install --disable-pip-version-check numpy pybind11
+      shell: bash
+
+    - name: Configure Store-RS
+      run: |
+        # Store-RS's current CMake integration requires both native shims, even
+        # though this PR gate exercises only the Classic TE data path.
+        cmake -S "$MOONCAKE_ROOT_DIR" -B "$MOONCAKE_BUILD_DIR" -G Ninja \
+          -DSKBUILD=ON \
+          -DPython3_EXECUTABLE="$(command -v python3)" \
+          -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+          -DWITH_STORE=OFF \
+          -DWITH_STORE_RUST=OFF \
+          -DWITH_STORE_RS=ON \
+          -DWITH_TE=ON \
+          -DUSE_TENT=ON \
+          -DUSE_REDIS=ON \
+          -DUSE_CUDA=OFF \
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_BENCHMARK=OFF \
+          -DBUILD_UNIT_TESTS=OFF \
+          -DBUILD_SHARED_LIBS=ON \
+          -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/scripts/ci/cmake_lld.cmake" \
+          -DENABLE_SCCACHE=ON \
+          -DCMAKE_BUILD_TYPE=Release
+      shell: bash
+
+    - name: Build Store-RS and native shims
+      run: |
+        cmake --build "$MOONCAKE_BUILD_DIR" \
+          --target _fast_copy engine build_store_rs \
+          --parallel "$(nproc)"
+      shell: bash
+
+    - name: Lint Store-RS Rust crates
+      run: |
+        PYO3_PYTHON="$(command -v python3)"
+        CARGO_TARGET_DIR="$MOONCAKE_BUILD_DIR/mooncake-store-rs/cargo-tests"
+        export PYO3_PYTHON CARGO_TARGET_DIR
+        source "$MOONCAKE_STORE_RS_DIR/scripts/lib/common.sh"
+        mc_scripts_setup_upstream_runtime_env none
+        cargo clippy \
+          --manifest-path "$MOONCAKE_STORE_RS_DIR/Cargo.toml" \
+          --workspace --lib --bins --release -- -D warnings
+      shell: bash
+
+    - name: Install Store-RS Python component
+      run: |
+        cmake --install "$MOONCAKE_BUILD_DIR" --component python \
+          --prefix "$MOONCAKE_PYTHON_PREFIX"
+        mkdir -p "$MOONCAKE_PYTHON_PREFIX/mooncake"
+        cp -a "$MOONCAKE_ROOT_DIR/python/mooncake/." \
+          "$MOONCAKE_PYTHON_PREFIX/mooncake/"
+      shell: bash
+
+    - name: Run Store-RS Classic TE smoke
+      timeout-minutes: 30
+      run: ./scripts/ci/run_store_rs_smoke.sh
       shell: bash
 
     - name: Run sccache stat for check
@@ -1077,35 +1017,65 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    if: always()
+    # A cancelled branch push run reports no result rather than a failed gate.
+    # Everywhere else the gate must fail: a skipped gate would satisfy the
+    # required check for a PR head whose run was cancelled.
+    if: ${{ (github.event_name != 'push' && always()) || !cancelled() }}
     needs:
-      - spell-check
-      - clang-format
+      - fast-checks
       - docs-check
-      - build
-      - build-musa
-      - build-arm64
-      - build-flags
-      - build-docker
+      - build-wheel
+      - unit-tests
       - test-wheel-ubuntu
       - build-wheel-cu13
-      - build-wheel-efa
+      - build-wheel-cu13-arm64
+      - build-wheel-rocm
+      - build-wheel-xpu
       - tent-ci
-      - ascend-test
-      - integration-test
+      - store-rs-ci
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Check required job results
-        run: |
-          failing=$(echo "$NEEDS_JSON" | jq -r '
-            to_entries[] |
-            select(.value.result != "success" and .value.result != "skipped") |
-            "\(.key): \(.value.result)"')
-          if [ -n "$failing" ]; then
-            echo "::error::The following jobs failed or were cancelled:"
-            echo "$failing"
-            exit 1
-          fi
-          echo "All checks passed or were acceptably skipped."
+      # Each path-gated group must succeed when selected and be skipped otherwise.
+      # A failed selector must never turn skipped builds into a successful gate.
+      - name: Check unconditional jobs
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          PASSED: ${{ needs.fast-checks.result == 'success' }}
+        run: |
+          echo "$NEEDS_JSON"
+          test "$PASSED" = true
+
+      - name: Check source jobs
+        env:
+          EXPECTED: ${{ needs.fast-checks.outputs.src == 'true' && 'success' || 'skipped' }}
+          RESULTS: >-
+            ${{ needs.build-wheel.result }}
+            ${{ needs.unit-tests.result }}
+            ${{ needs.test-wheel-ubuntu.result }}
+            ${{ needs.build-wheel-cu13.result }}
+            ${{ needs.build-wheel-cu13-arm64.result }}
+            ${{ needs.build-wheel-rocm.result }}
+            ${{ needs.build-wheel-xpu.result }}
+        run: |
+          for result in $RESULTS; do
+            test "$result" = "$EXPECTED" || exit 1
+          done
+
+      - name: Check TENT jobs
+        env:
+          EXPECTED: ${{ needs.fast-checks.outputs.tent == 'true' && 'success' || 'skipped' }}
+          RESULT: ${{ needs.tent-ci.result }}
+        run: test "$RESULT" = "$EXPECTED"
+
+      - name: Check Store-RS job
+        env:
+          EXPECTED: ${{ needs.fast-checks.outputs.store_rs == 'true' && 'success' || 'skipped' }}
+          RESULT: ${{ needs.store-rs-ci.result }}
+        run: test "$RESULT" = "$EXPECTED"
+
+      - name: Check documentation job
+        env:
+          EXPECTED: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
+          RESULT: ${{ needs.docs-check.result }}
+        run: test "$RESULT" = "$EXPECTED"

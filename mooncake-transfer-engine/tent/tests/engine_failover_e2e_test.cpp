@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
+// ---------------------------------------------------------------------------
 // End-to-end failover test: drives the real TransferEngineImpl through
 // submitTransfer() / getTransferStatus() / resubmitTransferTask() by swapping
 // two FakeTransports into the engine's transport_list_ and wrapping the
@@ -23,34 +24,89 @@
 //       (simulates WC error / QP error / peer drop mid-transfer).
 //       -> engine must failover to the secondary and succeed.
 //
-// Submit-stage failures are NOT tested here. Today submitTransferTasks
-// failures are marked UNSPEC and surface as FAILED without a failover
-// attempt -- see the "Known gaps" section of docs/source/design/tent/
-// failover.md for why. Tests for that path belong in a future change
-// that makes submit-stage recovery safe (see known gaps).
+//   S*: Primary fails synchronously inside submitTransferTasks() (simulates
+//       e.g. NVLink IPC relocation failure). The engine must fail the task
+//       over to the secondary transport instead of terminal-failing it with
+//       type=UNSPEC. Derived (merged) alias tasks follow their owner.
+// ---------------------------------------------------------------------------
 
 #include <gtest/gtest.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "tent/common/config.h"
+#include "tent/common/config_lifecycle.h"
 #include "tent/common/types.h"
+#include "tent/runtime/control_plane.h"
 #include "tent/runtime/segment.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
 #include "tent/transport/fault_proxy/fault_proxy_transport.h"
 
 namespace mooncake {
+
+class TransferEngineImplTestPeer {
+   public:
+    static tent::Status setCachedPeerBufferToMlu(
+        tent::TransferEngineImpl& engine, tent::SegmentID peer,
+        uint64_t address, size_t length) {
+        tent::SegmentDescRef pin;
+        return engine.metadata_->segmentManager().withCachedSegment(
+            peer, pin, [&](tent::SegmentDesc* desc) {
+                auto* buffer = desc->findBuffer(address, length);
+                if (!buffer)
+                    return tent::Status::InvalidArgument("missing buffer");
+                buffer->location = "mlu:0";
+                auto& topology =
+                    std::get<tent::MemorySegmentDesc>(desc->detail).topology;
+                topology.mem_list_.push_back(
+                    {"mlu:0", "", tent::Topology::MEM_MLU, 0, {}});
+                return tent::Status::OK();
+            });
+    }
+
+    static tent::Status submitRequiringPostSubmitCancellation(
+        tent::TransferEngineImpl& engine, tent::BatchID batch_id,
+        const std::vector<tent::Request>& requests) {
+        return engine.submitTransferRequiringPostSubmitCancellation(batch_id,
+                                                                    requests);
+    }
+    // Exercise strict runtime logic with fakes, independently of CUDA startup.
+    static void setMnnvlOptions(tent::TransferEngineImpl& engine, bool strict,
+                                bool egm = true) {
+        engine.mnnvl_config_.require_fabric = strict;
+        engine.mnnvl_config_.egm_enabled = egm;
+    }
+    static std::shared_ptr<tent::ControlService> metadata(
+        tent::TransferEngineImpl& engine) {
+        return engine.metadata_;
+    }
+    static tent::Status clearFabricTag(tent::TransferEngineImpl& engine) {
+        return engine.metadata_->segmentManager().updateLocal(
+            [](tent::SegmentDesc& segment) {
+                for (auto& buffer :
+                     std::get<tent::MemorySegmentDesc>(segment.detail).buffers)
+                    buffer.mnnvl_handle.clear();
+                return tent::Status::OK();
+            });
+    }
+};
+
 namespace tent {
 namespace {
 
@@ -78,16 +134,24 @@ class FakeTransport : public Transport {
 
     explicit FakeTransport(TransportType self_type,
                            StatusFactory status_factory = {},
-                           PollStatusFactory poll_status_factory = {})
+                           PollStatusFactory poll_status_factory = {},
+                           bool force_submit_fail = false,
+                           bool cancellation_supported = true)
         : self_type_(self_type),
           status_factory_(std::move(status_factory)),
-          poll_status_factory_(std::move(poll_status_factory)) {
+          poll_status_factory_(std::move(poll_status_factory)),
+          force_submit_fail_(force_submit_fail),
+          cancellation_supported_(cancellation_supported) {
         caps.dram_to_dram = true;  // so checkAvailability returns true
+        caps.dram_to_file = self_type == GDS || self_type == IOURING;
     }
 
     std::atomic<int> install_calls{0};
     std::atomic<int> submit_calls{0};
+    // Number of individual requests handed to submitTransferTasks().
+    std::atomic<int> submitted_request_count{0};
     std::atomic<int> status_calls{0};
+    std::atomic<int> cancel_calls{0};
     std::atomic<int> add_mem_calls{0};
 
     Status install(std::string& /*local_segment_name*/,
@@ -112,6 +176,11 @@ class FakeTransport : public Transport {
     Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request>& request_list) override {
         ++submit_calls;
+        submitted_request_count += (int)request_list.size();
+        if (force_submit_fail_) {
+            return Status::InternalError(
+                "FakeTransport forced synchronous submit failure" LOC_MARK);
+        }
         auto* fb = static_cast<FakeSubBatch*>(batch);
         for (const auto& req : request_list) {
             if (status_factory_) {
@@ -135,12 +204,28 @@ class FakeTransport : public Transport {
             return Status::InvalidArgument("bad task_id" LOC_MARK);
         }
         ++fb->poll_counts[task_id];
-        if (poll_status_factory_) {
+        if (fb->statuses[task_id].s == TransferStatusEnum::CANCELED) {
+            status = fb->statuses[task_id];
+        } else if (poll_status_factory_) {
             status = poll_status_factory_(fb->requests[task_id],
                                           fb->poll_counts[task_id]);
         } else {
             status = fb->statuses[task_id];
         }
+        return Status::OK();
+    }
+
+    bool supportsCancellation() const override {
+        return cancellation_supported_;
+    }
+
+    Status cancelTransferTask(SubBatchRef batch, int task_id) override {
+        auto* fb = static_cast<FakeSubBatch*>(batch);
+        if (task_id < 0 || task_id >= (int)fb->statuses.size()) {
+            return Status::InvalidArgument("bad task_id" LOC_MARK);
+        }
+        ++cancel_calls;
+        fb->statuses[task_id] = {TransferStatusEnum::CANCELED, 0};
         return Status::OK();
     }
 
@@ -189,6 +274,136 @@ class FakeTransport : public Transport {
     TransportType self_type_;
     StatusFactory status_factory_;
     PollStatusFactory poll_status_factory_;
+    bool force_submit_fail_;
+    bool cancellation_supported_;
+};
+
+class FakeMnnvlTransport : public FakeTransport {
+   public:
+    explicit FakeMnnvlTransport(bool submit_failure = false,
+                                bool poll_failure = false)
+        : FakeTransport(MNNVL,
+                        poll_failure ? StatusFactory([](const Request&) {
+                            return TransferStatus{FAILED, 0};
+                        })
+                                     : StatusFactory{},
+                        PollStatusFactory{}, submit_failure) {}
+    bool omit_export{false};
+    bool fail_registration{false};
+    int removed{0};
+    int allocations{0};
+    Status addMemoryBuffer(BufferDesc& desc,
+                           const MemoryOptions& options) override {
+        if (options.perm == kLocalReadWrite) return Status::OK();
+        auto status = FakeTransport::addMemoryBuffer(desc, options);
+        if (!omit_export) desc.mnnvl_handle = "fake-fabric-export";
+        return fail_registration
+                   ? Status::InternalError("injected export failure")
+                   : status;
+    }
+    Status removeMemoryBuffer(BufferDesc&) override {
+        ++removed;
+        return Status::OK();
+    }
+    Status allocateLocalMemory(void** addr, size_t size,
+                               MemoryOptions& options) override {
+        ++allocations;
+        return FakeTransport::allocateLocalMemory(addr, size, options);
+    }
+};
+
+class HpTcpRecoveryTransport : public FakeTransport {
+   public:
+    explicit HpTcpRecoveryTransport(bool permanent_failure = false)
+        : FakeTransport(HP_TCP), permanent_failure_(permanent_failure) {}
+
+    std::atomic<int> retry_calls{0};
+
+    Status addMemoryBuffer(BufferDesc& desc,
+                           const MemoryOptions& /*options*/) override {
+        if (std::find(desc.transports.begin(), desc.transports.end(), HP_TCP) ==
+            desc.transports.end()) {
+            // HP TCP is first so an unhinted request exercises the HP TCP
+            // failure classification before the fallback transport.
+            desc.transports.insert(desc.transports.begin(), HP_TCP);
+        }
+        return Status::OK();
+    }
+
+    Status addMemoryBuffer(std::vector<BufferDesc>& desc_list,
+                           const MemoryOptions& options) override {
+        for (auto& desc : desc_list) {
+            CHECK_STATUS(addMemoryBuffer(desc, options));
+        }
+        return Status::OK();
+    }
+
+    Status getTransferStatus(SubBatchRef batch, int task_id,
+                             TransferStatus& status) override {
+        ++status_calls;
+        auto* hp_batch = static_cast<FakeSubBatch*>(batch);
+        if (task_id < 0 ||
+            task_id >= static_cast<int>(hp_batch->statuses.size())) {
+            return Status::InvalidArgument("bad HP TCP task_id" LOC_MARK);
+        }
+
+        if (permanent_failure_) {
+            status = {FAILED, 0};
+            return Status::InvalidArgument(
+                "HP TCP WRITE outcome is unknown" LOC_MARK);
+        }
+        if (retry_calls.load(std::memory_order_acquire) != 0) {
+            status = {COMPLETED, hp_batch->requests[task_id].length};
+            return Status::OK();
+        }
+
+        status = {FAILED, 0};
+        return Status::NeedsRefreshCache(
+            "remote HP TCP metadata is stale" LOC_MARK);
+    }
+
+    Status retryTransferTask(SubBatchRef batch, int task_id,
+                             const Request& request) override {
+        auto* hp_batch = static_cast<FakeSubBatch*>(batch);
+        if (task_id < 0 ||
+            task_id >= static_cast<int>(hp_batch->statuses.size())) {
+            return Status::InvalidArgument("bad HP TCP retry task_id" LOC_MARK);
+        }
+        if (request.source != hp_batch->requests[task_id].source ||
+            request.target_id != hp_batch->requests[task_id].target_id ||
+            request.target_offset !=
+                hp_batch->requests[task_id].target_offset ||
+            request.length != hp_batch->requests[task_id].length) {
+            return Status::InvalidArgument(
+                "HP TCP retry changed the logical request" LOC_MARK);
+        }
+        ++retry_calls;
+        return Status::OK();
+    }
+
+    const char* getName() const override { return "<fake-hp-tcp>"; }
+
+   private:
+    bool permanent_failure_;
+};
+
+class HpTcpStatusErrorOnceTransport : public FakeTransport {
+   public:
+    HpTcpStatusErrorOnceTransport() : FakeTransport(HP_TCP) {}
+
+    Status getTransferStatus(SubBatchRef batch, int task_id,
+                             TransferStatus& status) override {
+        if (poll_count_.fetch_add(1, std::memory_order_relaxed) == 0) {
+            // Deliberately leave status untouched: Transport does not promise
+            // a valid output when it returns an error.
+            return Status::InternalError(
+                "injected HP TCP status poll failure" LOC_MARK);
+        }
+        return FakeTransport::getTransferStatus(batch, task_id, status);
+    }
+
+   private:
+    std::atomic<int> poll_count_{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -244,6 +459,50 @@ TransferStatus pollUntilDone(
     return ts;
 }
 
+struct HpTcpRecoveryBatch {
+    std::shared_ptr<HpTcpRecoveryTransport> hp_tcp;
+    std::shared_ptr<FakeTransport> fallback_tcp;
+    std::vector<uint8_t> buffer;
+    BatchID batch_id{0};
+};
+
+void submitHpTcpRecoveryBatch(TransferEngineImpl& engine,
+                              HpTcpRecoveryBatch& batch,
+                              bool permanent_failure = false) {
+    batch.hp_tcp = std::make_shared<HpTcpRecoveryTransport>(permanent_failure);
+    batch.fallback_tcp = std::make_shared<FakeTransport>(TCP);
+
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(batch.hp_tcp->install(segment_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(
+        batch.fallback_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(HP_TCP, batch.hp_tcp);
+    engine.swapTransportForTest(TCP, batch.fallback_tcp);
+
+    batch.buffer.assign(4096, 0xA5);
+    ASSERT_TRUE(
+        engine.registerLocalMemory(batch.buffer.data(), batch.buffer.size())
+            .ok());
+    batch.batch_id = engine.allocateBatch(1);
+    ASSERT_NE(batch.batch_id, static_cast<BatchID>(0));
+
+    Request request;
+    request.opcode = Request::WRITE;
+    request.source = batch.buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(batch.buffer.data());
+    request.length = batch.buffer.size();
+    ASSERT_TRUE(engine.submitTransfer(batch.batch_id, {request}).ok());
+}
+
+void releaseHpTcpRecoveryBatch(TransferEngineImpl& engine,
+                               HpTcpRecoveryBatch& batch) {
+    EXPECT_TRUE(engine.freeBatch(batch.batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(batch.buffer.data(), batch.buffer.size())
+            .ok());
+}
+
 struct CorruptedRdmaBatch {
     std::shared_ptr<FakeTransport> fake_rdma;
     std::shared_ptr<FakeTransport> fake_tcp;
@@ -289,6 +548,165 @@ void submitCorruptedRdmaBatch(TransferEngineImpl& engine,
 // P0: Completion reports FAILED (simulates WC error / QP error / peer drop
 // mid-transfer). Engine must failover.
 // ---------------------------------------------------------------------------
+
+TEST(EngineFailoverE2E, HpTcpStaleMetadataRetriesSameTransportOnce) {
+    auto config = makeMinimalP2PConfig();
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    HpTcpRecoveryBatch batch;
+    submitHpTcpRecoveryBatch(engine, batch);
+
+    const TransferStatus final_status =
+        pollUntilDone(engine, batch.batch_id, 0);
+    EXPECT_EQ(final_status.s, COMPLETED);
+    EXPECT_EQ(batch.hp_tcp->submit_calls.load(), 1);
+    EXPECT_EQ(batch.hp_tcp->retry_calls.load(), 1);
+    EXPECT_EQ(batch.fallback_tcp->submit_calls.load(), 0);
+
+    releaseHpTcpRecoveryBatch(engine, batch);
+}
+
+TEST(EngineFailoverE2E,
+     PostSubmitCancellationRequirementRejectsUnsupportedTransport) {
+    auto config = makeMinimalP2PConfig();
+    config->set("enable_runtime_queue", true);
+    config->set("runtime_queue/max_outstanding_owners", 16UL);
+    config->set("runtime_queue/max_outstanding_bytes", 1UL << 20);
+    config->set("runtime_queue/max_dispatch_owners", 16UL);
+    config->set("runtime_queue/max_dispatch_bytes", 1UL << 20);
+    config->set("runtime_queue/staging_owner_reserve", 0UL);
+    config->set("runtime_queue/staging_byte_reserve", 0UL);
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    auto transport = std::make_shared<FakeTransport>(
+        TCP, FakeTransport::StatusFactory{}, FakeTransport::PollStatusFactory{},
+        false, false);
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(transport->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, transport);
+
+    std::vector<uint8_t> buffer(4096, 0xA5);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    const auto batch_id = engine.allocateBatch(1);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+
+    Request request;
+    request.opcode = Request::WRITE;
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    request.length = buffer.size();
+
+    const auto status =
+        TransferEngineImplTestPeer::submitRequiringPostSubmitCancellation(
+            engine, batch_id, {request});
+    EXPECT_TRUE(status.IsNotImplemented()) << status.ToString();
+    EXPECT_EQ(transport->submit_calls.load(), 0);
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(EngineFailoverE2E, PostSubmitCancellationRequirementPinsValidatedRoute) {
+    auto config = makeMinimalP2PConfig();
+    config->set("enable_runtime_queue", true);
+    config->set("runtime_queue/max_outstanding_owners", 16UL);
+    config->set("runtime_queue/max_outstanding_bytes", 1UL << 20);
+    config->set("runtime_queue/max_dispatch_owners", 1UL);
+    config->set("runtime_queue/max_dispatch_bytes", 1UL << 20);
+    config->set("runtime_queue/staging_owner_reserve", 0UL);
+    config->set("runtime_queue/staging_byte_reserve", 0UL);
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    auto transport = std::make_shared<FakeTransport>(TCP);
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(transport->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, transport);
+
+    std::vector<uint8_t> buffer(4096, 0xA5);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    const auto batch_id = engine.allocateBatch(1);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+
+    Request request;
+    request.opcode = Request::WRITE;
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    request.length = buffer.size();
+
+    ASSERT_TRUE(
+        TransferEngineImplTestPeer::submitRequiringPostSubmitCancellation(
+            engine, batch_id, {request})
+            .ok());
+    EXPECT_EQ(transport->submit_calls.load(), 1);
+    TransferStatus status;
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 0, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(EngineFailoverE2E, HpTcpPermanentFailureDoesNotFailOver) {
+    auto config = makeMinimalP2PConfig();
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    HpTcpRecoveryBatch batch;
+    submitHpTcpRecoveryBatch(engine, batch, /*permanent_failure=*/true);
+
+    const TransferStatus final_status =
+        pollUntilDone(engine, batch.batch_id, 0);
+    EXPECT_EQ(final_status.s, FAILED);
+    EXPECT_EQ(batch.hp_tcp->submit_calls.load(), 1);
+    EXPECT_EQ(batch.hp_tcp->retry_calls.load(), 0);
+    EXPECT_EQ(batch.fallback_tcp->submit_calls.load(), 0);
+
+    releaseHpTcpRecoveryBatch(engine, batch);
+}
+
+TEST(EngineFailoverE2E, HpTcpPollErrorDoesNotInspectStaleStatusOutput) {
+    auto config = makeMinimalP2PConfig();
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    auto hp_tcp = std::make_shared<HpTcpStatusErrorOnceTransport>();
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(hp_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(HP_TCP, hp_tcp);
+
+    std::vector<uint8_t> buffer(4096, 0x5A);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    const BatchID batch_id = engine.allocateBatch(1);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+
+    Request request{};
+    request.opcode = Request::WRITE;
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    request.length = buffer.size();
+    request.transport_hint = HP_TCP;
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {request}).ok());
+
+    TransferStatus status{FAILED, 123};
+    const Status first = engine.getTransferStatus(batch_id, 0, status);
+    EXPECT_TRUE(first.IsInternalError()) << first.ToString();
+    EXPECT_EQ(status.s, PENDING);
+    EXPECT_EQ(status.transferred_bytes, 0U);
+
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 0, status).ok());
+    EXPECT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, request.length);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
 
 TEST(EngineFailoverE2E, StatusCorruptionTriggersFailoverToSecondary) {
     auto cfg = makeMinimalP2PConfig();
@@ -358,6 +776,57 @@ TEST(EngineFailoverE2E, AutoFailoverOnPollDisabledLeavesTaskFailed) {
         engine.unregisterLocalMemory(batch.buf.data(), batch.buf.size()).ok());
 }
 
+class PinnedFailoverPolicyTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(PinnedFailoverPolicyTest, PolicyIsPinnedAtSubmit) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("max_failover_attempts", 1);
+    cfg->set("enable_auto_failover_on_poll", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    CorruptedRdmaBatch old_generation;
+    submitCorruptedRdmaBatch(engine, old_generation, 0xB1);
+
+    auto next_cfg = makeMinimalP2PConfig();
+    // Change each field independently so one cannot mask the other.
+    next_cfg->set("max_failover_attempts", GetParam() ? 1 : 0);
+    next_cfg->set("enable_auto_failover_on_poll", !GetParam());
+    ASSERT_TRUE(engine
+                    .publishRuntimeConfigForTest(
+                        buildTentConfigBundle(*next_cfg, 1).runtime)
+                    .ok());
+    // Reject a null publication without replacing the active policy.
+    EXPECT_TRUE(
+        engine.publishRuntimeConfigForTest(nullptr).IsInvalidArgument());
+
+    auto old_status = pollUntilDone(engine, old_generation.batch_id, 0);
+    EXPECT_EQ(old_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(old_generation.fake_tcp->submit_calls.load(), 1);
+
+    CorruptedRdmaBatch new_generation;
+    submitCorruptedRdmaBatch(engine, new_generation, 0xB2);
+    TransferStatus new_status{};
+    ASSERT_TRUE(
+        engine.getTransferStatus(new_generation.batch_id, 0, new_status).ok());
+    EXPECT_EQ(new_status.s, TransferStatusEnum::FAILED);
+    EXPECT_EQ(new_generation.fake_tcp->submit_calls.load(), 0);
+
+    EXPECT_TRUE(engine.freeBatch(old_generation.batch_id).ok());
+    EXPECT_TRUE(engine
+                    .unregisterLocalMemory(old_generation.buf.data(),
+                                           old_generation.buf.size())
+                    .ok());
+    EXPECT_TRUE(engine.freeBatch(new_generation.batch_id).ok());
+    EXPECT_TRUE(engine
+                    .unregisterLocalMemory(new_generation.buf.data(),
+                                           new_generation.buf.size())
+                    .ok());
+}
+
+INSTANTIATE_TEST_SUITE_P(EngineFailoverE2E, PinnedFailoverPolicyTest,
+                         ::testing::Bool());
+
 TEST(EngineFailoverE2E, AutoFailoverOnPollDisabledAppliesToVectorStatus) {
     auto cfg = makeMinimalP2PConfig();
     cfg->set("enable_auto_failover_on_poll", false);
@@ -402,9 +871,9 @@ TEST(EngineFailoverE2E, AutoFailoverOnPollDisabledAppliesToOverallStatus) {
 // ---------------------------------------------------------------------------
 // P0c: Explicit progressBatch() drives one progress step and always allows
 // failover/resubmit, regardless of enable_auto_failover_on_poll. Internal
-// sync paths (waitTransferCompletion, transferSync) and the proxy event loop
-// are wired through it so observation-only callers stay decoupled from
-// progress-driving callers.
+// sync paths (waitTransferCompletion, submitAndWaitTransfer) and the proxy
+// event loop are wired through it so observation-only callers stay decoupled
+// from progress-driving callers.
 // ---------------------------------------------------------------------------
 
 TEST(EngineFailoverE2E, ProgressBatchRetriesWhenPollAutoFailoverDisabled) {
@@ -546,6 +1015,87 @@ TEST(EngineFailoverE2E, ProgressBatchKeepsOverallPendingWithMixedOutcomes) {
     EXPECT_TRUE(engine.unregisterLocalMemory(pending_buf.data(), kBufLen).ok());
 }
 
+// A terminal TIMEOUT plus a COMPLETED sibling must report TIMEOUT overall,
+// not a generic FAILED. The old aggregation collapsed every non-success
+// terminal status into FAILED.
+TEST(EngineFailoverE2E, OverallStatusUsesWorstFailureNotGenericFailed) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("enable_auto_failover_on_poll", false);
+    cfg->set("max_failover_attempts", 0);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> timeout_buf(kBufLen, 0xB1);
+    std::vector<uint8_t> completed_buf(kBufLen, 0xB2);
+    const uint64_t timeout_addr =
+        reinterpret_cast<uint64_t>(timeout_buf.data());
+
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, [timeout_addr](const Request& req) {
+            if (reinterpret_cast<uint64_t>(req.source) == timeout_addr) {
+                return TransferStatus{TransferStatusEnum::TIMEOUT, 0};
+            }
+            return TransferStatus{TransferStatusEnum::COMPLETED, req.length};
+        });
+    auto fake_tcp = std::make_shared<FakeTransport>(TCP);
+
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_rdma->install(seg_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(fake_tcp->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, fake_rdma);
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    ASSERT_TRUE(engine.registerLocalMemory(timeout_buf.data(), kBufLen).ok());
+    ASSERT_TRUE(engine.registerLocalMemory(completed_buf.data(), kBufLen).ok());
+
+    BatchID batch_id = engine.allocateBatch(2);
+    ASSERT_NE(batch_id, (BatchID)0);
+
+    Request timeout_req;
+    timeout_req.opcode = Request::WRITE;
+    timeout_req.source = timeout_buf.data();
+    timeout_req.target_id = LOCAL_SEGMENT_ID;
+    timeout_req.target_offset = timeout_addr;
+    timeout_req.length = kBufLen;
+
+    Request completed_req;
+    completed_req.opcode = Request::WRITE;
+    completed_req.source = completed_buf.data();
+    completed_req.target_id = LOCAL_SEGMENT_ID;
+    completed_req.target_offset =
+        reinterpret_cast<uint64_t>(completed_buf.data());
+    completed_req.length = kBufLen;
+
+    ASSERT_TRUE(
+        engine.submitTransfer(batch_id, {timeout_req, completed_req}).ok());
+
+    TransferStatus overall_status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, overall_status).ok());
+    EXPECT_EQ(overall_status.s, TransferStatusEnum::TIMEOUT);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(timeout_buf.data(), kBufLen).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(completed_buf.data(), kBufLen).ok());
+}
+
+TEST(TransferStatusSeverityTest, KnownRanksMatchFormerMap) {
+    EXPECT_EQ(transferStatusSeverity(INITIAL), 0);
+    EXPECT_EQ(transferStatusSeverity(PENDING), 0);
+    EXPECT_EQ(transferStatusSeverity(COMPLETED), 0);
+    EXPECT_EQ(transferStatusSeverity(INVALID), 1);
+    EXPECT_EQ(transferStatusSeverity(CANCELED), 2);
+    EXPECT_EQ(transferStatusSeverity(TIMEOUT), 3);
+    EXPECT_EQ(transferStatusSeverity(FAILED), 4);
+}
+
+TEST(TransferStatusSeverityTest, UnknownValueRanksWithFailedAndDoesNotThrow) {
+    auto unknown = static_cast<TransferStatusEnum>(99);
+    EXPECT_EQ(transferStatusSeverity(unknown), transferStatusSeverity(FAILED));
+    EXPECT_GT(transferStatusSeverity(unknown), transferStatusSeverity(TIMEOUT));
+}
+
 TEST(EngineFailoverE2E,
      WaitTransferCompletionUsesProgressBatchWhenPollDisabled) {
     auto cfg = makeMinimalP2PConfig();
@@ -563,7 +1113,8 @@ TEST(EngineFailoverE2E,
         engine.unregisterLocalMemory(batch.buf.data(), batch.buf.size()).ok());
 }
 
-TEST(EngineFailoverE2E, TransferSyncUsesProgressBatchWhenPollDisabled) {
+TEST(EngineFailoverE2E,
+     SubmitAndWaitTransferUsesProgressBatchWhenPollDisabled) {
     auto cfg = makeMinimalP2PConfig();
     cfg->set("enable_auto_failover_on_poll", false);
     TransferEngineImpl engine(cfg);
@@ -594,11 +1145,43 @@ TEST(EngineFailoverE2E, TransferSyncUsesProgressBatchWhenPollDisabled) {
     req.target_offset = reinterpret_cast<uint64_t>(buf.data());
     req.length = kBufLen;
 
-    EXPECT_TRUE(engine.transferSync({req}).ok());
+    EXPECT_TRUE(engine.submitAndWaitTransfer({req}).ok());
     EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
     EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
 
     EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+// submitAndWaitTransfer() allocates a batch before submitting, so every error
+// path out of it has to release that batch. submitTransfer() rejecting an
+// unregistered buffer is the reachable one; the poll-failure path leaves
+// through the same guard.
+TEST(EngineFailoverE2E, SubmitAndWaitTransferFreesBatchWhenSubmitFails) {
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake_rdma = std::make_shared<FakeTransport>(RDMA);
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_rdma->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, fake_rdma);
+
+    const size_t alive_before = engine.aliveBatchCountForTest();
+
+    // Never registered, so submitTransfer() fails before anything is posted.
+    std::vector<uint8_t> unregistered(4096, 0xD3);
+    Request req;
+    req.opcode = Request::WRITE;
+    req.source = unregistered.data();
+    req.target_id = LOCAL_SEGMENT_ID;
+    req.target_offset = reinterpret_cast<uint64_t>(unregistered.data());
+    req.length = unregistered.size();
+
+    EXPECT_FALSE(engine.submitAndWaitTransfer({req}).ok());
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 0);
+    EXPECT_EQ(engine.aliveBatchCountForTest(), alive_before)
+        << "the batch allocated by submitAndWaitTransfer outlived the failed "
+           "submit";
 }
 
 TEST(EngineFailoverE2E, ProgressBatchAdvancesExactlyOneStepPerCall) {
@@ -1035,6 +1618,1295 @@ TEST(EngineFailoverE2E, PerTaskFailoverCountsAreIndependent) {
     EXPECT_TRUE(engine.unregisterLocalMemory(buf0.data(), kBufLen).ok());
     EXPECT_TRUE(engine.unregisterLocalMemory(buf1.data(), kBufLen).ok());
 }
+
+// ---------------------------------------------------------------------------
+// S*: Submit-stage failover. The primary transport fails synchronously inside
+// submitTransferTasks() (e.g. NVLink IPC relocation error). The engine must
+// walk the remaining candidates instead of terminal-failing with type=UNSPEC.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void installFailingPrimaryWithSecondary(
+    TransferEngineImpl& engine, std::shared_ptr<FakeTransport>& primary,
+    std::shared_ptr<FakeTransport>& secondary) {
+    primary =
+        std::make_shared<FakeTransport>(RDMA, FakeTransport::StatusFactory{},
+                                        FakeTransport::PollStatusFactory{},
+                                        /*force_submit_fail=*/true);
+    secondary = std::make_shared<FakeTransport>(TCP);
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(primary->install(seg_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(secondary->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, primary);
+    engine.swapTransportForTest(TCP, secondary);
+}
+
+}  // namespace
+
+TEST(EngineFailoverE2E, SubmitStageFailureFailsOverToSecondary) {
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma;
+    std::shared_ptr<FakeTransport> fake_tcp;
+    installFailingPrimaryWithSecondary(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> buf(kBufLen, 0x7e);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    BatchID batch_id = engine.allocateBatch(8);
+    ASSERT_NE(batch_id, (BatchID)0);
+
+    Request req;
+    req.opcode = Request::WRITE;
+    req.source = buf.data();
+    req.target_id = LOCAL_SEGMENT_ID;
+    req.target_offset = reinterpret_cast<uint64_t>(buf.data());
+    req.length = kBufLen;
+
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {req}).ok());
+
+    auto final_status = pollUntilDone(engine, batch_id, 0);
+    EXPECT_EQ(final_status.s, TransferStatusEnum::COMPLETED);
+
+    // One failed synchronous submit on RDMA, one successful submit on TCP.
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+TEST(EngineFailoverE2E, GdsFileWriteOnlyFailsOverBeforeDispatch) {
+    auto config = makeMinimalP2PConfig();
+    TransferEngineImpl engine(config);
+    ASSERT_TRUE(engine.available());
+
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+        std::tmpfile(), &std::fclose);
+    ASSERT_TRUE(file);
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_EQ(ftruncate(fileno(file.get()), buffer.size()), 0);
+    SegmentID segment;
+    ASSERT_TRUE(
+        engine
+            .openSegment(segment, "file:///proc/self/fd/" +
+                                      std::to_string(fileno(file.get())))
+            .ok());
+
+    for (bool reject_before_submit : {false, true}) {
+        auto gds = std::make_shared<FakeTransport>(
+            GDS, [](const Request&) { return TransferStatus{FAILED, 0}; },
+            FakeTransport::PollStatusFactory{}, reject_before_submit);
+        auto fallback = std::make_shared<FakeTransport>(IOURING);
+        engine.swapTransportForTest(GDS, gds);
+        engine.swapTransportForTest(IOURING, fallback);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        const auto batch = engine.allocateBatch(1);
+        ASSERT_NE(batch, (BatchID)0);
+        Request request{};
+        request.opcode = Request::WRITE;
+        request.source = buffer.data();
+        request.target_id = segment;
+        request.length = buffer.size();
+        ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+        EXPECT_EQ(pollUntilDone(engine, batch, 0).s,
+                  reject_before_submit ? COMPLETED : FAILED);
+        EXPECT_EQ(gds->submit_calls.load(), 1);
+        EXPECT_EQ(fallback->submit_calls.load(), reject_before_submit ? 1 : 0);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    }
+    EXPECT_TRUE(engine.closeSegment(segment).ok());
+}
+
+// Delay physical completion while a second Store caller requests a batch.
+class GdsWindowTransport : public FakeTransport {
+   public:
+    GdsWindowTransport()
+        : FakeTransport(GDS, {}, [this](const Request& req, int) {
+              return release.load() ? TransferStatus{COMPLETED, req.length}
+                                    : TransferStatus{PENDING, 0};
+          }) {
+        caps.max_batch_entries = 2;
+    }
+
+    Status allocateSubBatch(SubBatchRef& batch, size_t size) override {
+        EXPECT_EQ(live_batches.fetch_add(1), 0);
+        return FakeTransport::allocateSubBatch(batch, size);
+    }
+
+    Status freeSubBatch(SubBatchRef& batch) override {
+        EXPECT_EQ(live_batches.fetch_sub(1), 1);
+        return FakeTransport::freeSubBatch(batch);
+    }
+
+    std::atomic<int> live_batches{0};
+    std::atomic<bool> release{false};
+};
+
+TEST(EngineFailoverE2E, GdsReadsAndWritesShareOneBatchUntilReclaimed) {
+    for (bool queued : {false, true}) {
+        auto config = makeMinimalP2PConfig();
+        config->set("enable_runtime_queue", queued);
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        auto gds = std::make_shared<GdsWindowTransport>();
+        engine.swapTransportForTest(GDS, gds);
+
+        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(
+            std::tmpfile(), &std::fclose);
+        ASSERT_TRUE(file);
+        alignas(4096) char buffer[4096]{};
+        ASSERT_EQ(ftruncate(fileno(file.get()), sizeof(buffer)), 0);
+        SegmentID segment;
+        ASSERT_TRUE(
+            engine
+                .openSegment(segment, "file:///proc/self/fd/" +
+                                          std::to_string(fileno(file.get())))
+                .ok());
+        ASSERT_TRUE(engine.registerLocalMemory(buffer, sizeof(buffer)).ok());
+        Request request{};
+        request.source = buffer;
+        request.target_id = segment;
+        request.length = sizeof(buffer);
+        request.transport_hint = GDS;
+
+        std::promise<void> reader_entered;
+        auto writer = std::async(std::launch::async, [&] {
+            auto write = request;
+            write.opcode = Request::WRITE;
+            return engine.transferGdsBatch({write});
+        });
+        auto reader = std::async(std::launch::async, [&] {
+            auto read = request;
+            read.opcode = Request::READ;
+            reader_entered.set_value();
+            return engine.transferGdsBatch({read});
+        });
+        reader_entered.get_future().wait();
+        EXPECT_EQ(writer.wait_for(std::chrono::milliseconds(30)),
+                  std::future_status::timeout);
+        gds->release.store(true);
+        EXPECT_TRUE(writer.get().ok());
+        EXPECT_TRUE(reader.get().ok());
+        EXPECT_EQ(gds->submit_calls.load(), 2);
+        EXPECT_EQ(gds->live_batches.load(), 0);
+        EXPECT_TRUE(engine.unregisterLocalMemory(buffer, sizeof(buffer)).ok());
+        EXPECT_TRUE(engine.closeSegment(segment).ok());
+    }
+}
+
+TEST(EngineFailoverE2E, SubmitStageFailureExhaustsBudget) {
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma;
+    std::shared_ptr<FakeTransport> fake_tcp;
+    installFailingPrimaryWithSecondary(engine, fake_rdma, fake_tcp);
+    // The secondary fails synchronously too: every transport rejects the
+    // submit, so the task must end terminally FAILED.
+    auto failing_tcp = std::make_shared<FakeTransport>(
+        TCP, FakeTransport::StatusFactory{}, FakeTransport::PollStatusFactory{},
+        /*force_submit_fail=*/true);
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(failing_tcp->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(TCP, failing_tcp);
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> buf(kBufLen, 0x5c);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    BatchID batch_id = engine.allocateBatch(8);
+    ASSERT_NE(batch_id, (BatchID)0);
+
+    Request req;
+    req.opcode = Request::WRITE;
+    req.source = buf.data();
+    req.target_id = LOCAL_SEGMENT_ID;
+    req.target_offset = reinterpret_cast<uint64_t>(buf.data());
+    req.length = kBufLen;
+
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {req}).ok());
+
+    auto final_status = pollUntilDone(engine, batch_id, 0);
+    EXPECT_EQ(final_status.s, TransferStatusEnum::FAILED);
+
+    // Initial submit on RDMA plus exactly one failover attempt on TCP.
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(failing_tcp->submit_calls.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+TEST(EngineFailoverE2E, SubmitStageFailoverWithDerivedTasks) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma;
+    std::shared_ptr<FakeTransport> fake_tcp;
+    installFailingPrimaryWithSecondary(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kHalf = 2048;
+    constexpr size_t kBufLen = kHalf * 2;
+    std::vector<uint8_t> buf(kBufLen, 0x3a);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    BatchID batch_id = engine.allocateBatch(8);
+    ASSERT_NE(batch_id, (BatchID)0);
+
+    // Two adjacent requests with adjacent targets merge into one owner task
+    // plus one derived alias.
+    Request first;
+    first.opcode = Request::WRITE;
+    first.source = buf.data();
+    first.target_id = LOCAL_SEGMENT_ID;
+    first.target_offset = reinterpret_cast<uint64_t>(buf.data());
+    first.length = kHalf;
+
+    Request second = first;
+    second.source = buf.data() + kHalf;
+    second.target_offset = reinterpret_cast<uint64_t>(buf.data()) + kHalf;
+
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {first, second}).ok());
+
+    auto status0 = pollUntilDone(engine, batch_id, 0);
+    auto status1 = pollUntilDone(engine, batch_id, 1);
+    EXPECT_EQ(status0.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status1.s, TransferStatusEnum::COMPLETED);
+
+    // The merged transfer is re-posted exactly ONCE on the fallback: the
+    // derived alias must not cause a duplicate physical submission. Both the
+    // failed RDMA submit and the recovered TCP submit see the single merged
+    // (4096-byte) request.
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(fake_rdma->submitted_request_count.load(), 1);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submitted_request_count.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+TEST(EngineFailoverE2E, MergedStagingRequestsShareOneSubmission) {
+    for (bool queued : {false, true}) {
+        for (bool fail : {false, true}) {
+            for (auto opcode : {Request::READ, Request::WRITE}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "queued=" << queued << " fail=" << fail
+                             << " opcode=" << opcode);
+                auto cfg = makeMinimalP2PConfig();
+                cfg->set("merge_requests", true);
+                cfg->set("enable_runtime_queue", queued);
+                cfg->set("max_failover_attempts", 0);
+                cfg->set("use_legacy_transport_selection", false);
+
+                constexpr size_t kLengths[] = {512, 1024, 1536, 1024};
+                constexpr size_t kLength = 4096;
+                std::vector<uint8_t> local(kLength), remote(kLength);
+                std::atomic<bool> complete{false};
+                std::atomic<size_t> submitted_bytes{0};
+                TransferEngineImpl target(cfg), initiator(cfg);
+                ASSERT_TRUE(target.available());
+                ASSERT_TRUE(initiator.available());
+                auto network = std::make_shared<FakeTransport>(
+                    TCP,
+                    [&](const Request& request) {
+                        submitted_bytes += request.length;
+                        return TransferStatus{PENDING, 0};
+                    },
+                    [&](const Request& request, int) {
+                        if (!complete.load()) return TransferStatus{PENDING, 0};
+                        return fail ? TransferStatus{FAILED, 0}
+                                    : TransferStatus{COMPLETED, request.length};
+                    });
+                initiator.swapTransportForTest(TCP, network);
+                target.swapTransportForTest(
+                    TCP, std::make_shared<FakeTransport>(TCP));
+                ASSERT_TRUE(
+                    initiator.registerLocalMemory(local.data(), kLength).ok());
+                ASSERT_TRUE(
+                    target.registerLocalMemory(remote.data(), kLength).ok());
+                SegmentID peer;
+                ASSERT_TRUE(
+                    initiator.openSegment(peer, target.getSegmentName()).ok());
+                // Advertise a device buffer only in the initiator's cache.
+                // The peer uses host memory and the existing fake transport,
+                // exercising staging without a device SDK or hardware.
+                ASSERT_TRUE(
+                    TransferEngineImplTestPeer::setCachedPeerBufferToMlu(
+                        initiator, peer,
+                        reinterpret_cast<uint64_t>(remote.data()), kLength)
+                        .ok());
+
+                std::vector<Request> requests;
+                size_t offset = 0;
+                for (size_t length : kLengths) {
+                    Request request;
+                    request.opcode = opcode;
+                    request.source = local.data() + offset;
+                    request.target_id = peer;
+                    request.target_offset =
+                        reinterpret_cast<uint64_t>(remote.data()) + offset;
+                    request.length = length;
+                    requests.push_back(request);
+                    offset += length;
+                }
+                const auto batch = initiator.allocateBatch(requests.size());
+                ASSERT_NE(batch, static_cast<BatchID>(0));
+                ASSERT_TRUE(initiator.submitTransfer(batch, requests).ok());
+                TransferStatus status{};
+                EXPECT_TRUE(initiator.getTransferStatus(batch, 3, status).ok());
+                EXPECT_EQ(status.s, PENDING);
+                EXPECT_EQ(status.transferred_bytes, 0u);
+                complete.store(true);
+
+                // Poll aliases before their owner and preserve each request's
+                // original length, even though the physical request is merged.
+                for (size_t task_id : {3U, 2U, 1U, 0U}) {
+                    status = pollUntilDone(initiator, batch, task_id);
+                    EXPECT_EQ(status.s, fail ? FAILED : COMPLETED);
+                    EXPECT_EQ(status.transferred_bytes,
+                              fail ? 0u : kLengths[task_id]);
+                }
+                EXPECT_TRUE(initiator.getTransferStatus(batch, status).ok());
+                EXPECT_EQ(status.s, fail ? FAILED : COMPLETED);
+                EXPECT_EQ(status.transferred_bytes, fail ? 0u : kLength);
+                EXPECT_EQ(network->submitted_request_count.load(), 1);
+                EXPECT_EQ(submitted_bytes.load(), kLength);
+
+                EXPECT_TRUE(initiator.freeBatch(batch).ok());
+                EXPECT_TRUE(initiator.closeSegment(peer).ok());
+                EXPECT_TRUE(initiator.unregisterLocalMemory(local.data()).ok());
+                EXPECT_TRUE(target.unregisterLocalMemory(remote.data()).ok());
+            }
+        }
+    }
+}
+
+TEST(EngineFailoverE2E, PollStageFailoverWithDerivedTasksRunsOnce) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, FakeTransport::StatusFactory{}, [](const Request&, int) {
+            return TransferStatus{TransferStatusEnum::FAILED, 0};
+        });
+    auto fake_tcp = std::make_shared<FakeTransport>(TCP);
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_rdma->install(segment_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(fake_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, fake_rdma);
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    constexpr size_t kHalf = 2048;
+    std::vector<uint8_t> buffer(kHalf * 2, 0x4b);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    BatchID batch_id = engine.allocateBatch(2);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+    Request first;
+    first.opcode = Request::WRITE;
+    first.source = buffer.data();
+    first.target_id = LOCAL_SEGMENT_ID;
+    first.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    first.length = kHalf;
+    Request second = first;
+    second.source = buffer.data() + kHalf;
+    second.target_offset += kHalf;
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {first, second}).ok());
+
+    auto derived_status = pollUntilDone(engine, batch_id, 1);
+    auto owner_status = pollUntilDone(engine, batch_id, 0);
+    EXPECT_EQ(derived_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(owner_status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submitted_request_count.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+class PollStageRejectedFallbackTest
+    : public ::testing::TestWithParam<std::tuple<bool, int, int>> {};
+
+TEST_P(PollStageRejectedFallbackTest, ContinuesWithinRemainingBudget) {
+    const auto [queued, poll_mode, max_attempts] = GetParam();
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    cfg->set("max_failover_attempts", max_attempts);
+    cfg->set("enable_runtime_queue", queued);
+    cfg->set("runtime_queue/max_outstanding_owners", 16UL);
+    cfg->set("runtime_queue/max_outstanding_bytes", 1UL << 20);
+    cfg->set("runtime_queue/max_dispatch_owners", 16UL);
+    cfg->set("runtime_queue/max_dispatch_bytes", 1UL << 20);
+    cfg->set("runtime_queue/staging_owner_reserve", 0UL);
+    cfg->set("runtime_queue/staging_byte_reserve", 0UL);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    // Buffer registration advertises these in RDMA -> SHM -> TCP order.
+    auto primary = std::make_shared<FakeTransport>(
+        RDMA, FakeTransport::StatusFactory{},
+        [](const Request&, int) { return TransferStatus{FAILED, 0}; });
+    auto rejected = std::make_shared<FakeTransport>(
+        SHM, FakeTransport::StatusFactory{}, FakeTransport::PollStatusFactory{},
+        /*force_submit_fail=*/true);
+    auto healthy = std::make_shared<FakeTransport>(TCP);
+    engine.swapTransportForTest(RDMA, primary);
+    engine.swapTransportForTest(SHM, rejected);
+    engine.swapTransportForTest(TCP, healthy);
+
+    constexpr size_t kHalf = 2048;
+    std::vector<uint8_t> buffer(kHalf * 2, 0x6c);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    const auto batch_id = engine.allocateBatch(2);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+    Request first{Request::WRITE, buffer.data(), LOCAL_SEGMENT_ID,
+                  reinterpret_cast<uint64_t>(buffer.data()), kHalf};
+    Request second = first;
+    second.source = buffer.data() + kHalf;
+    second.target_offset += kHalf;
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {first, second}).ok());
+
+    TransferStatus status{PENDING, 0};
+    for (int step = 0; step < 3 && status.s == PENDING; ++step) {
+        Status result;
+        if (poll_mode == 0) {
+            // Poll the derived task first to exercise physical-owner routing.
+            result = engine.getTransferStatus(batch_id, 1, status);
+        } else if (poll_mode == 1) {
+            result = engine.getTransferStatus(batch_id, status);
+        } else {
+            result = engine.progressBatch(batch_id, status);
+        }
+        EXPECT_TRUE(result.ok()) << result.ToString();
+        if (!result.ok()) break;
+    }
+    const auto expected = max_attempts == 2 ? COMPLETED : FAILED;
+    EXPECT_EQ(status.s, expected);
+
+    // A rejected submit creates no sub-batch slot. Repeated public polls
+    // must return the final outcome without touching that nonexistent slot.
+    for (size_t task_id : {0U, 1U}) {
+        const auto result = engine.getTransferStatus(batch_id, task_id, status);
+        EXPECT_TRUE(result.ok()) << result.ToString();
+        EXPECT_EQ(status.s, expected);
+        if (expected == COMPLETED) EXPECT_EQ(status.transferred_bytes, kHalf);
+    }
+    EXPECT_EQ(primary->submitted_request_count.load(), 1);
+    EXPECT_EQ(rejected->submit_calls.load(), 1);
+    EXPECT_EQ(rejected->submitted_request_count.load(), 1);
+    EXPECT_EQ(rejected->status_calls.load(), 0);
+    EXPECT_EQ(healthy->submit_calls.load(), max_attempts == 2 ? 1 : 0);
+    EXPECT_EQ(healthy->submitted_request_count.load(),
+              max_attempts == 2 ? 1 : 0);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+INSTANTIATE_TEST_SUITE_P(EngineFailoverE2E, PollStageRejectedFallbackTest,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Values(0, 1, 2),
+                                            ::testing::Values(1, 2)));
+
+TEST(EngineFailoverE2E, PollFailureSkipsUnlinkedShmAndTransfersOverHpTcp) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("max_failover_attempts", 2);
+    cfg->set("transports/shm/enable", true);
+    cfg->set("transports/hp_tcp/enable", true);
+    cfg->set("transports/hp_tcp/bind_address", "127.0.0.1");
+    cfg->set("transports/hp_tcp/advertise_address", "127.0.0.1");
+    cfg->set("transports/hp_tcp/port", 0);
+    cfg->set("transports/hp_tcp/worker_count", 1);
+    cfg->set("transports/hp_tcp/connect_timeout_ms", 1000);
+    cfg->set("transports/hp_tcp/progress_timeout_ms", 1000);
+
+    constexpr size_t kLength = 4096;
+    std::vector<uint8_t> local(kLength);
+    TransferEngineImpl target(cfg);
+    TransferEngineImpl initiator(cfg);
+    ASSERT_TRUE(target.available());
+    ASSERT_TRUE(initiator.available());
+    auto primary = std::make_shared<FakeTransport>(
+        RDMA, FakeTransport::StatusFactory{},
+        [](const Request&, int) { return TransferStatus{FAILED, 0}; });
+    initiator.swapTransportForTest(RDMA, primary);
+    target.swapTransportForTest(RDMA, std::make_shared<FakeTransport>(RDMA));
+
+    MemoryOptions options;
+    options.type = SHM;
+    void* remote = nullptr;
+    ASSERT_TRUE(target.allocateLocalMemory(&remote, kLength, options).ok());
+    ASSERT_FALSE(options.shm_path.empty());
+    // Register all three routes, keeping the real SHM allocation metadata.
+    options.type = UNSPEC;
+    ASSERT_TRUE(target.registerLocalMemory({remote}, {kLength}, options).ok());
+    ASSERT_TRUE(initiator.registerLocalMemory(local.data(), local.size()).ok());
+    SegmentID peer;
+    ASSERT_TRUE(initiator.openSegment(peer, target.getSegmentName()).ok());
+
+    // Unlinking preserves the target mapping but prevents a new SHM consumer
+    // from opening it. The real SHM transport must reject before copying;
+    // recovery then needs the real HP TCP loopback data path.
+    ASSERT_EQ(shm_unlink(options.shm_path.c_str()), 0);
+    for (const auto opcode : {Request::READ, Request::WRITE}) {
+        for (size_t i = 0; i < kLength; ++i) {
+            local[i] = static_cast<uint8_t>(i * 7);
+            static_cast<uint8_t*>(remote)[i] = static_cast<uint8_t>(i * 13 + 3);
+        }
+        const auto batch_id = initiator.allocateBatch(1);
+        ASSERT_NE(batch_id, static_cast<BatchID>(0));
+        Request request{opcode, local.data(), peer,
+                        reinterpret_cast<uint64_t>(remote), kLength};
+        ASSERT_TRUE(initiator.submitTransfer(batch_id, {request}).ok());
+        const auto status = pollUntilDone(initiator, batch_id, 0);
+        EXPECT_EQ(status.s, COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, kLength);
+        EXPECT_EQ(std::memcmp(local.data(), remote, kLength), 0);
+        EXPECT_TRUE(initiator.freeBatch(batch_id).ok());
+    }
+    EXPECT_EQ(primary->submit_calls.load(), 2);
+    EXPECT_TRUE(initiator.closeSegment(peer).ok());
+    EXPECT_TRUE(initiator.unregisterLocalMemory(local.data()).ok());
+    EXPECT_TRUE(target.unregisterLocalMemory(remote).ok());
+    EXPECT_TRUE(target.freeLocalMemory(remote).ok());
+}
+
+TEST(EngineFailoverE2E, DerivedCancellationFollowsPollStageFailoverOwner) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("merge_requests", true);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    auto fake_rdma = std::make_shared<FakeTransport>(
+        RDMA, FakeTransport::StatusFactory{}, [](const Request&, int) {
+            return TransferStatus{TransferStatusEnum::FAILED, 0};
+        });
+    auto fake_tcp = std::make_shared<FakeTransport>(
+        TCP, FakeTransport::StatusFactory{}, [](const Request&, int) {
+            return TransferStatus{TransferStatusEnum::PENDING, 0};
+        });
+    std::string segment_name = engine.getSegmentName();
+    ASSERT_TRUE(fake_rdma->install(segment_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(fake_tcp->install(segment_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, fake_rdma);
+    engine.swapTransportForTest(TCP, fake_tcp);
+
+    constexpr size_t kHalf = 2048;
+    std::vector<uint8_t> buffer(kHalf * 4, 0x5c);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+
+    BatchID batch_id = engine.allocateBatch(3);
+    ASSERT_NE(batch_id, static_cast<BatchID>(0));
+    Request first;
+    first.opcode = Request::WRITE;
+    first.source = buffer.data();
+    first.target_id = LOCAL_SEGMENT_ID;
+    first.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    first.length = kHalf;
+    Request second = first;
+    second.source = buffer.data() + kHalf;
+    second.target_offset += kHalf;
+    Request unrelated = first;
+    unrelated.source = buffer.data() + 3 * kHalf;
+    unrelated.target_offset += 3 * kHalf;
+    ASSERT_TRUE(
+        engine.submitTransfer(batch_id, {first, second, unrelated}).ok());
+
+    TransferStatus derived{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 1, derived).ok());
+    EXPECT_EQ(derived.s, TransferStatusEnum::PENDING);
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+
+    TransferStatus unrelated_status{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 2, unrelated_status).ok());
+    EXPECT_EQ(unrelated_status.s, TransferStatusEnum::PENDING);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 2);
+
+    ASSERT_TRUE(engine.cancelTransfer(batch_id, 1).ok());
+    EXPECT_EQ(fake_rdma->cancel_calls.load(), 0);
+    EXPECT_EQ(fake_tcp->cancel_calls.load(), 1);
+
+    TransferStatus owner{};
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 0, owner).ok());
+    EXPECT_EQ(owner.s, TransferStatusEnum::CANCELED);
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 1, derived).ok());
+    EXPECT_EQ(derived.s, TransferStatusEnum::CANCELED);
+    ASSERT_TRUE(engine.getTransferStatus(batch_id, 2, unrelated_status).ok());
+    EXPECT_EQ(unrelated_status.s, TransferStatusEnum::PENDING);
+
+    ASSERT_TRUE(engine.cancelTransfer(batch_id, 2).ok());
+    EXPECT_EQ(fake_tcp->cancel_calls.load(), 2);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(EngineFailoverE2E, QueuedPathSubmitStageFailover) {
+    auto cfg = makeMinimalP2PConfig();
+    cfg->set("enable_runtime_queue", true);
+    cfg->set("runtime_queue/max_outstanding_owners", 16UL);
+    cfg->set("runtime_queue/max_outstanding_bytes", 1UL << 20);
+    cfg->set("runtime_queue/max_dispatch_owners", 16UL);
+    cfg->set("runtime_queue/max_dispatch_bytes", 1UL << 20);
+    cfg->set("runtime_queue/staging_owner_reserve", 0UL);
+    cfg->set("runtime_queue/staging_byte_reserve", 0UL);
+    cfg->set("runtime_queue/progress_fallback_interval_us", 50000UL);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    std::shared_ptr<FakeTransport> fake_rdma;
+    std::shared_ptr<FakeTransport> fake_tcp;
+    installFailingPrimaryWithSecondary(engine, fake_rdma, fake_tcp);
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> buf(kBufLen, 0x99);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), kBufLen).ok());
+
+    BatchID batch_id = engine.allocateBatch(8);
+    ASSERT_NE(batch_id, (BatchID)0);
+
+    Request req;
+    req.opcode = Request::WRITE;
+    req.source = buf.data();
+    req.target_id = LOCAL_SEGMENT_ID;
+    req.target_offset = reinterpret_cast<uint64_t>(buf.data());
+    req.length = kBufLen;
+
+    ASSERT_TRUE(engine.submitTransfer(batch_id, {req}).ok());
+
+    auto final_status = pollUntilDone(engine, batch_id, 0);
+    EXPECT_EQ(final_status.s, TransferStatusEnum::COMPLETED);
+
+    // The queued dispatch path submitted once on RDMA (failed synchronously)
+    // and recovered on TCP.
+    EXPECT_EQ(fake_rdma->submit_calls.load(), 1);
+    EXPECT_EQ(fake_tcp->submit_calls.load(), 1);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), kBufLen).ok());
+}
+
+namespace {
+
+// Regression transport for the all-or-nothing submission contract (see
+// Transport::submitTransferTasks): on its first submit call it accepts the
+// first accept_count requests into its sub-batch, then hits an internal
+// error and rolls the appends back before returning the error — what a
+// contract-compliant transport must do when a partial submission fails
+// mid-batch. The engine must recover via submit-stage failover, every
+// request must execute exactly once, and the original attempt must settle
+// cleanly.
+class PartialAcceptThenFailTransport : public FakeTransport {
+   public:
+    PartialAcceptThenFailTransport(TransportType self_type, size_t accept_count)
+        : FakeTransport(self_type), accept_count_(accept_count) {}
+
+    std::atomic<int> rollback_count{0};
+    FakeSubBatch* last_sub_batch = nullptr;
+
+    Status submitTransferTasks(
+        SubBatchRef batch, const std::vector<Request>& request_list) override {
+        ++submit_calls;
+        if (failed_once_) {
+            return FakeTransport::submitTransferTasks(batch, request_list);
+        }
+        failed_once_ = true;
+        auto* fb = static_cast<FakeSubBatch*>(batch);
+        last_sub_batch = fb;
+        const size_t accepted = accept_count_ < request_list.size()
+                                    ? accept_count_
+                                    : request_list.size();
+        // Partially accept a prefix of the batch...
+        for (size_t i = 0; i < accepted; ++i) {
+            fb->requests.push_back(request_list[i]);
+            fb->statuses.push_back(
+                {TransferStatusEnum::COMPLETED, request_list[i].length});
+            fb->poll_counts.push_back(0);
+            fb->task_count++;
+        }
+        // ... then hit an error and roll the prefix back so the failed
+        // submission leaves the sub-batch unchanged.
+        for (size_t i = 0; i < accepted; ++i) {
+            fb->requests.pop_back();
+            fb->statuses.pop_back();
+            fb->poll_counts.pop_back();
+        }
+        fb->task_count -= (int)accepted;
+        rollback_count += (int)accepted;
+        return Status::InternalError("partial submission rolled back" LOC_MARK);
+    }
+
+   private:
+    size_t accept_count_;
+    bool failed_once_ = false;
+};
+
+}  // namespace
+
+TEST(EngineFailoverE2E, SubmitStagePartialAcceptanceExecutesExactlyOnce) {
+    auto cfg = makeMinimalP2PConfig();
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+
+    constexpr size_t kNumRequests = 4;
+    constexpr size_t kAcceptPrefix = 2;
+    auto primary =
+        std::make_shared<PartialAcceptThenFailTransport>(RDMA, kAcceptPrefix);
+    auto secondary = std::make_shared<FakeTransport>(TCP);
+    std::string seg_name = engine.getSegmentName();
+    ASSERT_TRUE(primary->install(seg_name, nullptr, nullptr).ok());
+    ASSERT_TRUE(secondary->install(seg_name, nullptr, nullptr).ok());
+    engine.swapTransportForTest(RDMA, primary);
+    engine.swapTransportForTest(TCP, secondary);
+
+    constexpr size_t kBufLen = 4096;
+    std::vector<uint8_t> buf(kBufLen * kNumRequests, 0x6b);
+    ASSERT_TRUE(engine.registerLocalMemory(buf.data(), buf.size()).ok());
+
+    BatchID batch_id = engine.allocateBatch(8);
+    ASSERT_NE(batch_id, (BatchID)0);
+
+    std::vector<Request> requests;
+    requests.reserve(kNumRequests);
+    for (size_t i = 0; i < kNumRequests; ++i) {
+        Request req;
+        req.opcode = Request::WRITE;
+        req.source = buf.data() + i * kBufLen;
+        req.target_id = LOCAL_SEGMENT_ID;
+        req.target_offset =
+            reinterpret_cast<uint64_t>(buf.data() + i * kBufLen);
+        req.length = kBufLen;
+        requests.push_back(req);
+    }
+
+    ASSERT_TRUE(engine.submitTransfer(batch_id, requests).ok());
+
+    for (size_t i = 0; i < kNumRequests; ++i) {
+        auto status = pollUntilDone(engine, batch_id, i);
+        EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    }
+
+    // The failed RDMA submission rolled its accepted prefix back: the
+    // original attempt settled cleanly with no lingering tasks in the
+    // sub-batch.
+    EXPECT_EQ(primary->submit_calls.load(), 1);
+    EXPECT_EQ(primary->rollback_count.load(), (int)kAcceptPrefix);
+    ASSERT_NE(primary->last_sub_batch, nullptr);
+    EXPECT_EQ(primary->last_sub_batch->task_count, 0);
+    EXPECT_TRUE(primary->last_sub_batch->requests.empty());
+
+    // Every request executed exactly once, on the fallback transport.
+    EXPECT_EQ(secondary->submitted_request_count.load(), (int)kNumRequests);
+
+    EXPECT_TRUE(engine.freeBatch(batch_id).ok());
+    EXPECT_TRUE(engine.unregisterLocalMemory(buf.data(), buf.size()).ok());
+}
+
+TEST(MnnvlRuntimeTest, StrictPreventsSubmitAndPollDowngrade) {
+    for (bool legacy : {false, true}) {
+        for (bool strict : {false, true}) {
+            for (bool submit_failure : {false, true}) {
+                auto config = makeMinimalP2PConfig();
+                config->set("use_legacy_transport_selection", legacy);
+                TransferEngineImpl engine(config);
+                ASSERT_TRUE(engine.available());
+                TransferEngineImplTestPeer::setMnnvlOptions(engine, strict);
+                auto fabric = std::make_shared<FakeMnnvlTransport>(
+                    submit_failure, !submit_failure);
+                auto tcp = std::make_shared<FakeTransport>(TCP);
+                engine.swapTransportForTest(MNNVL, fabric);
+                engine.swapTransportForTest(TCP, tcp);
+                std::vector<uint8_t> buffer(4096);
+                ASSERT_TRUE(
+                    engine.registerLocalMemory(buffer.data(), buffer.size())
+                        .ok());
+                Request request;
+                request.source = buffer.data();
+                request.target_id = LOCAL_SEGMENT_ID;
+                request.target_offset =
+                    reinterpret_cast<uint64_t>(buffer.data());
+                request.length = buffer.size();
+                request.transport_hint = MNNVL;
+                auto batch = engine.allocateBatch(1);
+                const auto submit = engine.submitTransfer(batch, {request});
+                if (!submit_failure || !strict) EXPECT_TRUE(submit.ok());
+                EXPECT_EQ(pollUntilDone(engine, batch, 0).s,
+                          strict ? FAILED : COMPLETED);
+                EXPECT_EQ(fabric->submit_calls.load(), 1);
+                EXPECT_EQ(tcp->submit_calls.load(), strict ? 0 : 1);
+                EXPECT_TRUE(engine.freeBatch(batch).ok());
+                EXPECT_TRUE(
+                    engine.unregisterLocalMemory(buffer.data(), buffer.size())
+                        .ok());
+            }
+        }
+    }
+}
+
+TEST(MnnvlRuntimeTest, RequiredRegistrationRejectsFailureAndFalseSuccess) {
+    for (bool false_success : {false, true}) {
+        TransferEngineImpl engine(makeMinimalP2PConfig());
+        ASSERT_TRUE(engine.available());
+        TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+        auto fabric = std::make_shared<FakeMnnvlTransport>();
+        fabric->omit_export = false_success;
+        fabric->fail_registration = !false_success;
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        engine.swapTransportForTest(MNNVL, fabric);
+        engine.swapTransportForTest(TCP, tcp);
+        std::vector<uint8_t> first(4096), second(4096);
+        MemoryOptions options;
+        EXPECT_FALSE(engine
+                         .registerLocalMemory({first.data(), second.data()},
+                                              {first.size(), second.size()},
+                                              options)
+                         .ok());
+        EXPECT_EQ(fabric->removed, 2);
+        EXPECT_EQ(tcp->add_mem_calls.load(), 0);
+        SegmentInfo info;
+        ASSERT_TRUE(engine.getSegmentInfo(LOCAL_SEGMENT_ID, info).ok());
+        EXPECT_TRUE(info.buffers.empty());
+    }
+}
+
+TEST(MnnvlRuntimeTest, LocalOnlyDuplicateCannotMasqueradeAsExported) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+    engine.swapTransportForTest(MNNVL, std::make_shared<FakeMnnvlTransport>());
+    engine.swapTransportForTest(TCP, std::make_shared<FakeTransport>(TCP));
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_TRUE(
+        engine
+            .registerLocalMemory(buffer.data(), buffer.size(), kLocalReadWrite)
+            .ok());
+    EXPECT_FALSE(
+        engine
+            .registerLocalMemory(buffer.data(), buffer.size(), kGlobalReadWrite)
+            .ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    SegmentInfo info;
+    ASSERT_TRUE(engine.getSegmentInfo(LOCAL_SEGMENT_ID, info).ok());
+    EXPECT_TRUE(
+        info.buffers.empty());  // Failed duplicate rolled its refcount back.
+}
+
+TEST(MnnvlRuntimeTest, StrictAllocationSelectsMnnvlAndRejectsExplicitRdma) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::setMnnvlOptions(engine, true, false);
+    auto fabric = std::make_shared<FakeMnnvlTransport>();
+    engine.swapTransportForTest(MNNVL, fabric);
+    engine.swapTransportForTest(RDMA, std::make_shared<FakeTransport>(RDMA));
+    MemoryOptions options;
+    options.location = "cuda:0";
+    void* address = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&address, 4096, options).ok());
+    EXPECT_EQ(options.type, MNNVL);
+    EXPECT_EQ(fabric->allocations, 1);
+    EXPECT_TRUE(engine.freeLocalMemory(address).ok());
+    options.type = RDMA;
+    EXPECT_TRUE(engine.allocateLocalMemory(&address, 4096, options)
+                    .IsInvalidArgument());
+}
+
+// Strict MNNVL routing fails closed inside transport selection, not at submit
+// time: commitPreparedSubmit() still accepts the submission, appends a task
+// with type UNSPEC and logs the unroutable request. getTransferStatus() then
+// reports that task FAILED with no bytes, and handleTaskStatus() suppresses
+// failover for UNSPEC tasks, so no transport ever sees the request. Callers
+// pass the task id that this submission appends to the batch.
+void expectStrictRejection(TransferEngineImpl& engine, BatchID batch,
+                           const Request& request, size_t task_id) {
+    ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+    const auto status = pollUntilDone(engine, batch, task_id);
+    EXPECT_EQ(status.s, FAILED);
+    EXPECT_EQ(status.transferred_bytes, 0U);
+}
+
+TEST(MnnvlRuntimeTest, StrictRouteRejectsConflictAndMissingExport) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    TransferEngineImpl peer(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    ASSERT_TRUE(peer.available());
+    TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+    auto fabric = std::make_shared<FakeMnnvlTransport>();
+    auto tcp = std::make_shared<FakeTransport>(TCP);
+    engine.swapTransportForTest(MNNVL, fabric);
+    engine.swapTransportForTest(TCP, tcp);
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    Request request{};
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    request.length = buffer.size();
+    auto batch = engine.allocateBatch(3);
+    ASSERT_NE(batch, (BatchID)0);
+    ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+    request.transport_hint = TCP;
+    expectStrictRejection(engine, batch, request, 1);
+    request.transport_hint = UNSPEC;
+    peer.swapTransportForTest(MNNVL, std::make_shared<FakeMnnvlTransport>());
+    ASSERT_TRUE(peer.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    ASSERT_TRUE(TransferEngineImplTestPeer::clearFabricTag(peer).ok());
+    ASSERT_TRUE(
+        engine.openSegment(request.target_id, peer.getSegmentName()).ok());
+    ASSERT_NE(request.target_id, LOCAL_SEGMENT_ID);
+    expectStrictRejection(engine, batch, request, 2);
+    EXPECT_TRUE(engine.closeSegment(request.target_id).ok());
+    EXPECT_TRUE(peer.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
+    EXPECT_EQ(fabric->submit_calls.load(), 1);
+    EXPECT_EQ(tcp->submit_calls.load(), 0);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(MnnvlRuntimeTest, StrictLocalOnlyTargetsUseDefaultPolicyWithoutExport) {
+    for (bool legacy : {false, true}) {
+        for (bool register_tcp : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "legacy=" << legacy
+                         << " register_tcp=" << register_tcp);
+            auto config = makeMinimalP2PConfig();
+            config->set("use_legacy_transport_selection", legacy);
+            TransferEngineImpl engine(config);
+            ASSERT_TRUE(engine.available());
+            // Fake host buffers exercise strict routing through EGM; actual
+            // CUDA byte-copy coverage lives in mnnvl_transport_test.cpp.
+            TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+            auto fabric = std::make_shared<FakeMnnvlTransport>();
+            auto tcp = std::make_shared<FakeTransport>(TCP);
+            engine.swapTransportForTest(MNNVL, fabric);
+            engine.swapTransportForTest(TCP, tcp);
+            std::vector<uint8_t> source(4096), target(4096);
+            MemoryOptions options;
+            options.type = register_tcp ? UNSPEC : MNNVL;
+            options.perm = kLocalReadWrite;
+            ASSERT_TRUE(engine
+                            .registerLocalMemory({source.data(), target.data()},
+                                                 {source.size(), target.size()},
+                                                 options)
+                            .ok());
+            auto expect_unexported = [&] {
+                auto local = TransferEngineImplTestPeer::metadata(engine)
+                                 ->segmentManager()
+                                 .getLocal();
+                for (auto* address : {source.data(), target.data()}) {
+                    auto* buffer = local->findBuffer(
+                        reinterpret_cast<uint64_t>(address), source.size());
+                    ASSERT_NE(buffer, nullptr);
+                    EXPECT_EQ(buffer->permission, kLocalReadWrite);
+                    EXPECT_TRUE(buffer->mnnvl_handle.empty());
+                    const std::vector<TransportType> expected =
+                        register_tcp ? std::vector<TransportType>{TCP}
+                                     : std::vector<TransportType>{};
+                    EXPECT_EQ(buffer->transports, expected);
+                }
+            };
+            expect_unexported();
+            Request request{};
+            request.source = source.data();
+            request.target_id = LOCAL_SEGMENT_ID;
+            request.target_offset = reinterpret_cast<uint64_t>(target.data());
+            request.length = target.size();
+            auto batch = engine.allocateBatch(8);
+            ASSERT_NE(batch, (BatchID)0);
+            request.transport_hint = TCP;
+            expectStrictRejection(engine, batch, request, 0);
+            request.transport_hint = UNSPEC;
+            request.policy_name = "unknown_policy";
+            expectStrictRejection(engine, batch, request, 1);
+            request.policy_name.reset();
+            for (auto hint : {UNSPEC, MNNVL}) {
+                for (auto opcode : {Request::READ, Request::WRITE}) {
+                    request.transport_hint = hint;
+                    request.opcode = opcode;
+                    ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+                }
+            }
+            for (size_t i = 2; i < 6; ++i) {
+                const auto status = pollUntilDone(engine, batch, i);
+                EXPECT_EQ(status.s, COMPLETED);
+                EXPECT_EQ(status.transferred_bytes, request.length);
+            }
+            request.target_offset = 1;
+            expectStrictRejection(engine, batch, request, 6);
+            EXPECT_EQ(fabric->submit_calls.load(), 4);
+            EXPECT_EQ(tcp->submit_calls.load(), 0);
+            expect_unexported();
+            EXPECT_TRUE(engine.freeBatch(batch).ok());
+            EXPECT_TRUE(
+                engine
+                    .unregisterLocalMemory({source.data(), target.data()},
+                                           {source.size(), target.size()})
+                    .ok());
+        }
+    }
+}
+
+TEST(MnnvlRuntimeTest, StrictLocalOnlyPeerTargetsStillRequireExport) {
+    for (bool legacy : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "legacy=" << legacy);
+        auto config = makeMinimalP2PConfig();
+        config->set("use_legacy_transport_selection", legacy);
+        TransferEngineImpl engine(config);
+        TransferEngineImpl peer(makeMinimalP2PConfig());
+        ASSERT_TRUE(engine.available());
+        ASSERT_TRUE(peer.available());
+        TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+        auto fabric = std::make_shared<FakeMnnvlTransport>();
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        engine.swapTransportForTest(MNNVL, fabric);
+        engine.swapTransportForTest(TCP, tcp);
+        peer.swapTransportForTest(MNNVL,
+                                  std::make_shared<FakeMnnvlTransport>());
+        std::vector<uint8_t> source(4096), target(4096);
+        MemoryOptions options;
+        options.type = MNNVL;
+        options.perm = kLocalReadWrite;
+        ASSERT_TRUE(
+            engine
+                .registerLocalMemory({source.data()}, {source.size()}, options)
+                .ok());
+        ASSERT_TRUE(
+            peer.registerLocalMemory({target.data()}, {target.size()}, options)
+                .ok());
+        Request request{};
+        request.source = source.data();
+        request.target_offset = reinterpret_cast<uint64_t>(target.data());
+        request.length = target.size();
+        ASSERT_TRUE(
+            engine.openSegment(request.target_id, peer.getSegmentName()).ok());
+        ASSERT_NE(request.target_id, LOCAL_SEGMENT_ID);
+        auto batch = engine.allocateBatch(4);
+        ASSERT_NE(batch, (BatchID)0);
+        size_t task_id = 0;
+        for (auto hint : {UNSPEC, MNNVL}) {
+            for (auto opcode : {Request::READ, Request::WRITE}) {
+                request.transport_hint = hint;
+                request.opcode = opcode;
+                expectStrictRejection(engine, batch, request, task_id++);
+            }
+        }
+        EXPECT_EQ(fabric->submit_calls.load(), 0);
+        EXPECT_EQ(tcp->submit_calls.load(), 0);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(engine.closeSegment(request.target_id).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(source.data(), source.size()).ok());
+        EXPECT_TRUE(
+            peer.unregisterLocalMemory(target.data(), target.size()).ok());
+    }
+}
+
+TEST(MnnvlRuntimeTest, StrictLocalOnlyTargetsHonorPolicyWithoutExport) {
+    for (bool legacy : {false, true}) {
+        auto config = makeMinimalP2PConfig();
+        config->set("use_legacy_transport_selection", legacy);
+        config->set("policy", json::array({{{"name", "tcp_only"},
+                                            {"segment_type", "memory"},
+                                            {"transports", {"tcp"}}},
+                                           {{"name", "fabric_only"},
+                                            {"segment_type", "memory"},
+                                            {"transports", {"mnnvl"}}}}));
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+        auto fabric = std::make_shared<FakeMnnvlTransport>();
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        engine.swapTransportForTest(MNNVL, fabric);
+        engine.swapTransportForTest(TCP, tcp);
+        std::vector<uint8_t> source(4096), target(4096);
+        MemoryOptions options;
+        options.type = MNNVL;
+        options.perm = kLocalReadWrite;
+        ASSERT_TRUE(engine
+                        .registerLocalMemory({source.data(), target.data()},
+                                             {source.size(), target.size()},
+                                             options)
+                        .ok());
+        Request request{};
+        request.source = source.data();
+        request.target_id = LOCAL_SEGMENT_ID;
+        request.target_offset = reinterpret_cast<uint64_t>(target.data());
+        request.length = target.size();
+        auto batch = engine.allocateBatch(7);
+        ASSERT_NE(batch, (BatchID)0);
+        request.opcode = Request::WRITE;
+        expectStrictRejection(engine, batch, request, 0);
+        request.policy_name = "tcp_only";
+        expectStrictRejection(engine, batch, request, 1);
+        request.policy_name = "fabric_only";
+        for (auto hint : {UNSPEC, MNNVL}) {
+            for (auto opcode : {Request::READ, Request::WRITE}) {
+                request.transport_hint = hint;
+                request.opcode = opcode;
+                ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+            }
+        }
+        for (size_t i = 2; i < 6; ++i)
+            EXPECT_EQ(pollUntilDone(engine, batch, i).s, COMPLETED);
+        // An address that can never be registered keeps the out-of-range
+        // rejection independent of how the heap places the two buffers.
+        request.target_offset = 1;
+        expectStrictRejection(engine, batch, request, 6);
+        EXPECT_EQ(fabric->submit_calls.load(), 4);
+        EXPECT_EQ(tcp->submit_calls.load(), 0);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(engine
+                        .unregisterLocalMemory({source.data(), target.data()},
+                                               {source.size(), target.size()})
+                        .ok());
+    }
+}
+
+TEST(MnnvlRuntimeTest, StrictHonorsPolicyExclusionInBothSelectors) {
+    for (bool legacy : {false, true}) {
+        auto config = makeMinimalP2PConfig();
+        config->set("use_legacy_transport_selection", legacy);
+        config->set("policy", json::array({{{"name", "tcp_only"},
+                                            {"segment_type", "memory"},
+                                            {"transports", {"tcp"}}},
+                                           {{"name", "fabric_only"},
+                                            {"segment_type", "memory"},
+                                            {"transports", {"mnnvl"}}}}));
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+        auto fabric = std::make_shared<FakeMnnvlTransport>();
+        auto tcp = std::make_shared<FakeTransport>(TCP);
+        engine.swapTransportForTest(MNNVL, fabric);
+        engine.swapTransportForTest(TCP, tcp);
+        std::vector<uint8_t> buffer(4096);
+        ASSERT_TRUE(
+            engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+        Request request{};
+        request.source = buffer.data();
+        request.target_id = LOCAL_SEGMENT_ID;
+        request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+        request.length = buffer.size();
+        request.transport_hint = MNNVL;
+        auto batch = engine.allocateBatch(3);
+        ASSERT_NE(batch, (BatchID)0);
+        expectStrictRejection(engine, batch, request, 0);
+        request.policy_name = "tcp_only";
+        expectStrictRejection(engine, batch, request, 1);
+        request.policy_name = "fabric_only";
+        ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+        EXPECT_EQ(pollUntilDone(engine, batch, 2).s, COMPLETED);
+        EXPECT_EQ(fabric->submit_calls.load(), 1);
+        EXPECT_EQ(tcp->submit_calls.load(), 0);
+        EXPECT_TRUE(engine.freeBatch(batch).ok());
+        EXPECT_TRUE(
+            engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+    }
+}
+
+TEST(MnnvlRuntimeTest, StrictRejectsWriteToReadOnlyExport) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::setMnnvlOptions(engine, true);
+    auto fabric = std::make_shared<FakeMnnvlTransport>();
+    engine.swapTransportForTest(MNNVL, fabric);
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_TRUE(
+        engine
+            .registerLocalMemory(buffer.data(), buffer.size(), kGlobalReadOnly)
+            .ok());
+    Request request{};
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    request.length = buffer.size();
+    request.opcode = Request::WRITE;
+    auto batch = engine.allocateBatch(2);
+    ASSERT_NE(batch, (BatchID)0);
+    expectStrictRejection(engine, batch, request, 0);
+    request.opcode = Request::READ;
+    ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+    EXPECT_EQ(pollUntilDone(engine, batch, 1).s, COMPLETED);
+    EXPECT_EQ(fabric->submit_calls.load(), 1);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(MnnvlRuntimeTest, StrictWithoutEgmPreservesOrdinaryHostRoutes) {
+    TransferEngineImpl engine(makeMinimalP2PConfig());
+    ASSERT_TRUE(engine.available());
+    TransferEngineImplTestPeer::setMnnvlOptions(engine, true, false);
+    auto tcp = std::make_shared<FakeTransport>(TCP);
+    engine.swapTransportForTest(TCP, tcp);
+    std::vector<uint8_t> buffer(4096);
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    Request request{};
+    request.source = buffer.data();
+    request.target_id = LOCAL_SEGMENT_ID;
+    request.target_offset = reinterpret_cast<uint64_t>(buffer.data());
+    request.length = buffer.size();
+    request.transport_hint = TCP;
+    auto batch = engine.allocateBatch(1);
+    ASSERT_TRUE(engine.submitTransfer(batch, {request}).ok());
+    EXPECT_EQ(pollUntilDone(engine, batch, 0).s, COMPLETED);
+    EXPECT_EQ(tcp->submit_calls.load(), 1);
+    EXPECT_TRUE(engine.freeBatch(batch).ok());
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(MnnvlRuntimeTest, GpuWaitRejectsStartupAndRuntimeQueueEnablement) {
+    auto config = makeMinimalP2PConfig();
+    config->set("transports/mnnvl/sync_mode", "gpu_wait");
+    {
+        TransferEngineImpl engine(config);
+        ASSERT_TRUE(engine.available());
+        Config update;
+        update.set("enable_runtime_queue", true);
+        auto snapshot = buildTentConfigBundle(update, 1).runtime;
+        ASSERT_NE(snapshot->config, nullptr);
+        // enable_runtime_queue is bootstrap-only, so a runtime generation
+        // cannot carry it: deferred dispatch stays disabled for the whole life
+        // of a gpu_wait engine, and publishing the update is a no-op for it.
+        EXPECT_FALSE(snapshot->config->contains("enable_runtime_queue"));
+        EXPECT_TRUE(engine.publishRuntimeConfigForTest(snapshot).ok());
+    }
+    config->set("enable_runtime_queue", true);
+    TransferEngineImpl invalid(config);
+    EXPECT_FALSE(invalid.available());
+}
+
+#ifndef USE_CUDA
+TEST(MnnvlRuntimeTest, StrictInitializationRequiresCuda) {
+    auto config = makeMinimalP2PConfig();
+    config->set("transports/mnnvl/enable", true);
+    config->set("transports/mnnvl/require_fabric", true);
+    TransferEngineImpl engine(config);
+    EXPECT_FALSE(engine.available());
+}
+#endif
 
 }  // namespace
 }  // namespace tent

@@ -8,9 +8,12 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <ylt/easylog.hpp>
+
+#include "ascii_string.h"
 
 namespace mooncake {
 class DefaultConfig {
@@ -122,6 +125,10 @@ class DefaultConfig {
     void GetString(const std::string& key, std::string* val,
                    const std::string& default_value = "") const;
 
+    [[nodiscard]] bool Contains(const std::string& key) const {
+        return data_.find(key) != data_.end();
+    }
+
     void SetPath(const std::string& path) { path_ = path; }
 
    private:
@@ -150,15 +157,21 @@ class DefaultConfig {
 
 // usage: export MC_YLT_LOG_LEVEL=info or export MC_YLT_LOG_LEVEL=debug etc.
 inline void init_ylt_log_level() {
+    // This process-startup helper owns the default YLT console logger. Its
+    // default async appender queues records but has no consumer until init_log.
+    // Initialize once so later level changes do not replace a live appender.
+    static std::once_flag logger_initialized;
+    std::call_once(logger_initialized, [] {
+        easylog::init_log(easylog::Severity::WARN, "", true, true);
+    });
+
     const char* env_level = std::getenv("MC_YLT_LOG_LEVEL");
     if (!env_level || !*env_level) {
         // default is WARN
         easylog::set_min_severity(easylog::Severity::WARN);
         return;
     }
-    std::string level_str(env_level);
-    std::transform(level_str.begin(), level_str.end(), level_str.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
+    const std::string level_str = AsciiToLower(env_level);
     easylog::Severity severity;
     if (level_str == "trace") {
         severity = easylog::Severity::TRACE;

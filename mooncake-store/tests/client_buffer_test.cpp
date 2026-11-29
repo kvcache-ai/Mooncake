@@ -1,16 +1,183 @@
 // client_buffer_test.cpp
 #include "client_buffer.h"
+#include "nof/nof_runtime.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
+#include <new>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "common/client_buffer_allocation.h"
+#include "rpc_types.h"
+
 namespace mooncake {
+
+namespace {
+struct DiskDescriptorBeforeGds {
+    std::string file_path;
+    uint64_t object_size;
+};
+YLT_REFL(DiskDescriptorBeforeGds, file_path, object_size);
+
+struct ReplicaDescriptorBeforeGds {
+    ReplicaID id;
+    std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptorBeforeGds,
+                 LocalDiskDescriptor, DistributedFSDescriptor>
+        descriptor;
+    ReplicaStatus status;
+};
+YLT_REFL(ReplicaDescriptorBeforeGds, id, descriptor, status);
+
+struct GdsDescriptorBeforeFencing {
+    UUID owner;
+    std::string storage;
+    uint64_t generation, offset, size, allocated;
+};
+YLT_REFL(GdsDescriptorBeforeFencing, owner, storage, generation, offset, size,
+         allocated);
+
+struct DiskDescriptorBeforeFencing {
+    std::string file_path;
+    uint64_t object_size;
+    struct_pack::compatible<GdsDescriptorBeforeFencing, 5> gds;
+};
+YLT_REFL(DiskDescriptorBeforeFencing, file_path, object_size, gds);
+
+struct ReplicaDescriptorBeforeFencing {
+    ReplicaID id;
+    std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptorBeforeFencing,
+                 LocalDiskDescriptor, DistributedFSDescriptor>
+        descriptor;
+    ReplicaStatus status;
+};
+YLT_REFL(ReplicaDescriptorBeforeFencing, id, descriptor, status);
+}  // namespace
+
+TEST(GdsDescriptorWireTest, FencedBatchesRoundTripAndLegacyStartsHaveNoToken) {
+    GdsDescriptor d{generate_uuid(), "store", 3, 4096, 4096, 4096};
+    const auto epoch = generate_uuid();
+    d.write_token = GdsWriteToken{epoch, 1};
+    auto other = d;
+    other.write_token = GdsWriteToken{epoch, 2};
+    const std::vector<GdsDescriptor> batch{d, other};
+    auto decoded = struct_pack::deserialize<std::vector<GdsDescriptor>>(
+        struct_pack::serialize(batch));
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(batch, *decoded);
+
+    GdsDescriptorBeforeFencing legacy{
+        d.owner_client_id, "store", 3, 4096, 4096, 4096};
+    auto current =
+        struct_pack::deserialize<GdsDescriptor>(struct_pack::serialize(legacy));
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->value_offset, d.value_offset);
+    EXPECT_FALSE(current->write_token.has_value());
+}
+
+TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
+    GdsDescriptor d{
+        generate_uuid(), "store", (uint64_t{1} << 32) + 1, 4096, 4096, 4096};
+    Replica::Descriptor tokenless;
+    tokenless.set_gds_descriptor(d);
+    tokenless.status = ReplicaStatus::COMPLETE;
+    d.storage_generation = std::numeric_limits<uint64_t>::max();
+    d.write_token = GdsWriteToken{generate_uuid(), 21, 19};
+    Replica::Descriptor fenced = tokenless;
+    fenced.set_gds_descriptor(d);
+    auto direct = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(fenced));
+    ASSERT_TRUE(direct);
+    ASSERT_TRUE(direct->is_gds_replica());
+    EXPECT_EQ(direct->get_gds_descriptor(), d);
+
+    Replica::Descriptor plain = tokenless;
+    plain.descriptor_variant = DiskDescriptor{"/disk/key", 42};
+    auto high_bit = d;
+    high_bit.storage_generation = uint64_t{1} << 63;
+    high_bit.write_token->allocation_id = 22;
+    auto high_bit_replica = fenced;
+    high_bit_replica.set_gds_descriptor(high_bit);
+    GetReplicaListResponse query({plain, fenced, tokenless, high_bit_replica},
+                                 88, 17);
+    query.resolved_tenant_id = "tenant";
+    using BatchResponse =
+        std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>;
+    BatchResponse batch{tl::unexpected(ErrorCode::OBJECT_NOT_FOUND), query};
+    auto decoded =
+        struct_pack::deserialize<BatchResponse>(struct_pack::serialize(batch));
+    ASSERT_TRUE(decoded);
+    ASSERT_EQ(decoded->size(), 2u);
+    ASSERT_FALSE(decoded->at(0));
+    EXPECT_EQ(decoded->at(0).error(), ErrorCode::OBJECT_NOT_FOUND);
+    ASSERT_TRUE(decoded->at(1));
+    const auto& result = *decoded->at(1);
+    ASSERT_EQ(4u, result.replicas.size());
+    EXPECT_TRUE(result.replicas[0].is_disk_replica());
+    ASSERT_TRUE(result.replicas[1].is_gds_replica());
+    EXPECT_EQ(result.replicas[1].get_gds_descriptor(), d);
+    ASSERT_TRUE(result.replicas[2].is_gds_replica());
+    EXPECT_EQ(result.replicas[2].get_gds_descriptor(),
+              tokenless.get_gds_descriptor());
+    ASSERT_TRUE(result.replicas[3].is_gds_replica());
+    EXPECT_EQ(result.replicas[3].get_gds_descriptor(), high_bit);
+    EXPECT_EQ(result.lease_ttl_ms, 88u);
+    EXPECT_EQ(result.object_checksum, 17u);
+
+    // The old GDS reader still sees the six original fields. Its serialized
+    // replica can be read back without inventing a token for that allocation.
+    auto legacy = struct_pack::deserialize<ReplicaDescriptorBeforeFencing>(
+        struct_pack::serialize(fenced));
+    ASSERT_TRUE(legacy);
+    const auto* disk =
+        std::get_if<DiskDescriptorBeforeFencing>(&legacy->descriptor);
+    ASSERT_NE(disk, nullptr);
+    ASSERT_TRUE(disk->gds);
+    EXPECT_EQ(disk->gds->generation, d.storage_generation);
+    EXPECT_EQ(disk->gds->offset, d.value_offset);
+    auto restored = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*legacy));
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->is_gds_replica());
+    auto expected_legacy = d;
+    expected_legacy.write_token.reset();
+    EXPECT_EQ(restored->get_gds_descriptor(), expected_legacy);
+}
+
+TEST(GdsDescriptorWireTest, LegacyReadersNeverReceiveTheBackingFile) {
+    GdsDescriptor gds{generate_uuid(), "local-storage", 7, 4096, 4096, 4096};
+    Replica::Descriptor replica;
+    replica.status = ReplicaStatus::COMPLETE;
+    replica.set_gds_descriptor(gds);
+    auto legacy = struct_pack::deserialize<ReplicaDescriptorBeforeGds>(
+        struct_pack::serialize(replica));
+    ASSERT_TRUE(legacy);
+    const auto* disk =
+        std::get_if<DiskDescriptorBeforeGds>(&legacy->descriptor);
+    ASSERT_NE(nullptr, disk);
+    EXPECT_TRUE(disk->file_path.empty());
+    EXPECT_EQ(0u, disk->object_size);
+
+    legacy->descriptor = DiskDescriptorBeforeGds{"/disk/key", 42};
+    auto current = struct_pack::deserialize<Replica::Descriptor>(
+        struct_pack::serialize(*legacy));
+    ASSERT_TRUE(current);
+    ASSERT_TRUE(current->is_disk_replica());
+    EXPECT_FALSE(current->is_gds_replica());
+    EXPECT_EQ(current->get_disk_descriptor().file_path, "/disk/key");
+}
 
 // Test fixture for ClientBufferAllocator tests
 class ClientBufferTest : public ::testing::Test {
@@ -57,6 +224,175 @@ TEST_F(ClientBufferTest, ZeroSizeAllocator) {
 
     auto handle_opt = allocator->allocate(1024);
     EXPECT_FALSE(handle_opt.has_value());
+}
+
+#if defined(USE_NOF)
+TEST_F(ClientBufferTest, SpdkDmaAllocatorDestroysWithSpdkFree) {
+    constexpr size_t buffer_size = 4096;
+    constexpr size_t alloc_size = 64;
+
+    auto runtime = CreateNofRuntime();
+    if (!runtime.initiator) {
+        GTEST_SKIP() << "NoF unavailable";
+    }
+
+    std::shared_ptr<ClientBufferAllocator> allocator;
+    try {
+        allocator = ClientBufferAllocator::create(buffer_size, "tcp",
+                                                  /*use_hugepage=*/false,
+                                                  runtime.dma_allocator);
+    } catch (const std::bad_alloc&) {
+        GTEST_SKIP()
+            << "SPDK DMA allocation is unavailable in this environment";
+    }
+
+    ASSERT_NE(allocator, nullptr);
+    VerifyAlignment(allocator->getBase());
+
+    {
+        auto handle_opt = allocator->allocate(alloc_size);
+        ASSERT_TRUE(handle_opt.has_value());
+        BufferHandle handle = std::move(handle_opt.value());
+        VerifyBufferHandle(handle, alloc_size);
+    }
+
+    allocator.reset();
+}
+#endif
+
+#ifndef USE_VRAM_SEGMENT
+// VmFlags of the VMA containing addr in /proc/self/smaps, or "" if unmapped.
+std::string VmaFlags(const void* addr) {
+    std::ifstream smaps("/proc/self/smaps");
+    const auto target = reinterpret_cast<uintptr_t>(addr);
+    bool in_vma = false;
+    for (std::string line; std::getline(smaps, line);) {
+        unsigned long start = 0, end = 0;
+        if (std::sscanf(line.c_str(), "%lx-%lx ", &start, &end) == 2) {
+            in_vma = start <= target && target < end;
+        } else if (in_vma && line.rfind("VmFlags:", 0) == 0) {
+            return line + " ";
+        }
+    }
+    return "";
+}
+
+// Sets MC_STORE_MADV_HUGEPAGE for one test and restores the previous value.
+class ScopedMadvHugepageEnv {
+   public:
+    explicit ScopedMadvHugepageEnv(const char* value) {
+        const char* old = std::getenv(kName);
+        if (old) old_ = old;
+        had_old_ = old != nullptr;
+        if (value) {
+            setenv(kName, value, 1);
+        } else {
+            unsetenv(kName);
+        }
+    }
+    ~ScopedMadvHugepageEnv() {
+        if (had_old_) {
+            setenv(kName, old_.c_str(), 1);
+        } else {
+            unsetenv(kName);
+        }
+    }
+
+   private:
+    static constexpr const char* kName = "MC_STORE_MADV_HUGEPAGE";
+    std::string old_;
+    bool had_old_ = false;
+};
+
+// With MC_STORE_MADV_HUGEPAGE=1, an owned RDMA client buffer is a slab-aligned
+// THP-advised mapping like the base-page RDMA global segment, and the whole
+// mapping is unmapped on destruction.
+TEST_F(ClientBufferTest, RdmaOwnedBufferRequestsThp) {
+    if (access("/sys/kernel/mm/transparent_hugepage/enabled", F_OK) != 0) {
+        GTEST_SKIP() << "THP is not available";
+    }
+    if (get_hugepage_size_from_env() != 0) {
+        GTEST_SKIP() << "MC_STORE_USE_HUGEPAGE selects HugeTLB instead";
+    }
+    ScopedMadvHugepageEnv env("1");
+    const size_t size = 3 * SZ_2MB + 64;
+    auto allocator = ClientBufferAllocator::create(size, "rdma");
+    ASSERT_NE(allocator, nullptr);
+    auto* base = static_cast<unsigned char*>(allocator->getBase());
+    ASSERT_NE(base, nullptr);
+    EXPECT_EQ(allocator->size(), size);
+    EXPECT_EQ(
+        reinterpret_cast<uintptr_t>(base) % facebook::cachelib::Slab::kSize,
+        0u);
+    EXPECT_NE(VmaFlags(base).find(" hg "), std::string::npos);
+    // The 2MB-rounded tail belongs to the same advised mapping.
+    unsigned char* map_end = base + align_up(size, SZ_2MB);
+    EXPECT_NE(VmaFlags(map_end - 1).find(" hg "), std::string::npos);
+
+    std::memset(base, 0x5a, size);
+    {
+        auto handle = allocator->allocate(SZ_2MB);
+        ASSERT_TRUE(handle.has_value());
+        EXPECT_GE(handle->ptr(), static_cast<void*>(base));
+        EXPECT_LE(static_cast<unsigned char*>(handle->ptr()) + SZ_2MB,
+                  base + size);
+    }
+
+    allocator.reset();
+    EXPECT_EQ(VmaFlags(base), "");
+    EXPECT_EQ(VmaFlags(map_end - 1), "");
+}
+
+// Without the opt-in (unset, off, or an invalid value), an owned RDMA client
+// buffer keeps the generic allocation path.
+TEST_F(ClientBufferTest, RdmaOwnedBufferIsNotThpAdvisedByDefault) {
+    const char* tunables = std::getenv("GLIBC_TUNABLES");
+    if (tunables && std::strstr(tunables, "hugetlb")) {
+        GTEST_SKIP() << "glibc may advise malloc'd mappings itself";
+    }
+    if (get_hugepage_size_from_env() != 0) {
+        GTEST_SKIP() << "MC_STORE_USE_HUGEPAGE selects HugeTLB instead";
+    }
+    for (const char* value :
+         {static_cast<const char*>(nullptr), "0", "off", "not-a-bool"}) {
+        ScopedMadvHugepageEnv env(value);
+        const size_t size = 3 * SZ_2MB + 64;
+        auto allocator = ClientBufferAllocator::create(size, "rdma");
+        ASSERT_NE(allocator, nullptr);
+        ASSERT_NE(allocator->getBase(), nullptr);
+        EXPECT_EQ(VmaFlags(allocator->getBase()).find(" hg "),
+                  std::string::npos)
+            << "MC_STORE_MADV_HUGEPAGE=" << (value ? value : "<unset>");
+    }
+}
+
+// Other protocols keep the generic allocation path even with the opt-in.
+TEST_F(ClientBufferTest, TcpOwnedBufferIsNotThpAdvised) {
+    const char* tunables = std::getenv("GLIBC_TUNABLES");
+    if (tunables && std::strstr(tunables, "hugetlb")) {
+        GTEST_SKIP() << "glibc may advise malloc'd mappings itself";
+    }
+    ScopedMadvHugepageEnv env("1");
+    const size_t size = 3 * SZ_2MB + 64;
+    auto allocator = ClientBufferAllocator::create(size, "tcp");
+    ASSERT_NE(allocator, nullptr);
+    ASSERT_NE(allocator->getBase(), nullptr);
+    EXPECT_EQ(VmaFlags(allocator->getBase()).find(" hg "), std::string::npos);
+}
+#endif
+
+// A caller-owned RDMA buffer is neither advised nor unmapped.
+TEST_F(ClientBufferTest, RdmaExternalBufferRetainsCallerOwnership) {
+    std::vector<unsigned char> storage(3 * SZ_2MB + 64, 0x5a);
+    {
+        auto allocator = ClientBufferAllocator::create(storage.data(),
+                                                       storage.size(), "rdma");
+        ASSERT_NE(allocator, nullptr);
+        EXPECT_EQ(allocator->getBase(), storage.data());
+    }
+    std::memset(storage.data(), 0xa5, storage.size());
+    EXPECT_EQ(storage.front(), 0xa5);
+    EXPECT_EQ(storage.back(), 0xa5);
 }
 
 // Test multiple allocations
@@ -323,7 +659,7 @@ TEST_F(ClientBufferTest, CalculateTotalSizeGdsReplica) {
     GdsDescriptor gds_desc;
     gds_desc.value_size = 8192;
 
-    replica.descriptor_variant = gds_desc;
+    replica.set_gds_descriptor(gds_desc);
     replica.status = ReplicaStatus::COMPLETE;
 
     EXPECT_EQ(calculate_total_size(replica), 8192);
@@ -429,7 +765,7 @@ TEST_F(ClientBufferTest, AllocateSlicesGdsReplica) {
     Replica::Descriptor replica;
     GdsDescriptor gds_desc;
     gds_desc.value_size = kValueSize;
-    replica.descriptor_variant = gds_desc;
+    replica.set_gds_descriptor(gds_desc);
     replica.status = ReplicaStatus::COMPLETE;
 
     std::vector<Slice> slices;

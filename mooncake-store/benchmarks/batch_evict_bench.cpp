@@ -1,4 +1,5 @@
 #include "master_service.h"
+#include "master_service/master_service_test_peer.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,7 +17,16 @@
 #include "glog/logging.h"
 #include "types.h"
 
+DEFINE_uint64(
+    num_objects, 0,
+    "Run a single custom scale with this object count (0 = default scales)");
+DEFINE_double(evict_ratio_target, 0.50, "BatchEvict target eviction ratio");
+DEFINE_double(evict_ratio_lowerbound, 0.25,
+              "BatchEvict lower-bound eviction ratio");
+
 namespace mooncake::benchmarks {
+
+using mooncake::test::MasterServiceTestPeer;
 
 class BatchEvictBench {
    public:
@@ -25,6 +35,9 @@ class BatchEvictBench {
         const char* large_mode = std::getenv("MOONCAKE_EVICT_BENCH_LARGE");
         if (large_mode != nullptr && std::string(large_mode) == "1") {
             scales.push_back(1000000);
+        }
+        if (FLAGS_num_objects > 0) {
+            scales = {static_cast<size_t>(FLAGS_num_objects)};
         }
 
         std::cout << "num_objects,total_us,objects_before,objects_after,"
@@ -38,7 +51,7 @@ class BatchEvictBench {
         return true;
     }
 
-    static bool RunSingleWaiterSnapshotMutexProbe() {
+    static bool RunSingleWaiterMasterStateMutexProbe() {
         if (std::getenv("MOONCAKE_EVICT_BENCH_LOCK_PROBE") == nullptr) {
             return true;
         }
@@ -81,12 +94,9 @@ class BatchEvictBench {
     }
 
    private:
-    static constexpr const char* kTenantId = "default";
     static constexpr const char* kSegmentName = "batch_evict_bench_segment";
     static constexpr size_t kSegmentBase = 0x300000000;
     static constexpr uint64_t kObjectSize = 1024;
-    static constexpr double kEvictRatioTarget = 0.50;
-    static constexpr double kEvictRatioLowerbound = 0.25;
 
     struct MetadataStats {
         size_t object_count{0};
@@ -162,39 +172,47 @@ class BatchEvictBench {
         const auto base_expiration = now - std::chrono::hours(1);
         size_t ordinal = 0;
 
-        for (size_t shard_idx = 0; shard_idx < MasterService::kNumShards;
-             ++shard_idx) {
-            MasterService::MetadataShardAccessorRW shard(&service, shard_idx);
-            for (auto& [tenant_id, tenant_state] : shard->tenants) {
-                if (tenant_id != kTenantId) {
-                    continue;
-                }
-                for (auto& [key, metadata] : tenant_state.metadata) {
-                    {
-                        SpinLocker locker(&metadata.lock);
-                        metadata.lease_timeout =
-                            base_expiration +
-                            std::chrono::nanoseconds(ordinal++);
-                    }
+        // Each object is changed under its key's write lock, so whatever the
+        // service files by lease sees the new deadline once it is let go.
+        std::vector<std::string> keys;
+        const metadata::Namespace* ns =
+            MasterServiceTestPeer::Namespaces(service).Lookup(
+                TenantId::Default());
+        if (ns != nullptr) {
+            for (auto object : ns->objects.ReadCursor()) {
+                keys.push_back(object.key());
+            }
+        }
+        for (const auto& key : keys) {
+            auto hold = MasterServiceTestPeer::WriteObject(
+                service, MasterServiceTestPeer::ObjectIdentity{
+                             TenantId::Default(), key});
+            if (!hold) {
+                continue;
+            }
+            auto& metadata = hold->metadata();
+            {
+                SpinLocker locker(&metadata.lock);
+                metadata.lease_->SetDeadline(
+                    base_expiration + std::chrono::nanoseconds(ordinal++));
+            }
 
-                    ++stats.object_count;
-                    if (!metadata.IsLeaseExpired(now)) {
-                        ++stats.unexpired_leases;
+            ++stats.object_count;
+            if (!metadata.IsLeaseExpired(now)) {
+                ++stats.unexpired_leases;
+            }
+            for (const auto& replica : metadata.GetAllReplicas()) {
+                if (replica.is_memory_replica()) {
+                    if (replica.is_completed()) {
+                        ++stats.completed_memory_replicas;
+                    } else {
+                        ++stats.incomplete_replicas;
                     }
-                    for (const auto& replica : metadata.GetAllReplicas()) {
-                        if (replica.is_memory_replica()) {
-                            if (replica.is_completed()) {
-                                ++stats.completed_memory_replicas;
-                            } else {
-                                ++stats.incomplete_replicas;
-                            }
-                            if (replica.get_refcnt() != 0) {
-                                ++stats.busy_memory_replicas;
-                            }
-                        } else {
-                            ++stats.non_memory_replicas;
-                        }
+                    if (replica.get_refcnt() != 0) {
+                        ++stats.busy_memory_replicas;
                     }
+                } else {
+                    ++stats.non_memory_replicas;
                 }
             }
         }
@@ -223,8 +241,8 @@ class BatchEvictBench {
 
         for (size_t i = 0; i < num_objects; ++i) {
             const std::string key = MakeKey(i);
-            auto put_start = service.PutStart(client_id, key, kTenantId,
-                                              kObjectSize, config);
+            auto put_start = service.PutStart(
+                client_id, key, TenantId::Default(), kObjectSize, config);
             if (!put_start.has_value()) {
                 LOG(ERROR) << "PutStart failed for i=" << i
                            << ", error=" << toString(put_start.error());
@@ -236,8 +254,8 @@ class BatchEvictBench {
                 return false;
             }
 
-            auto put_end =
-                service.PutEnd(client_id, key, kTenantId, ReplicaType::MEMORY);
+            auto put_end = service.PutEnd(client_id, key, TenantId::Default(),
+                                          ReplicaType::MEMORY);
             if (!put_end.has_value()) {
                 LOG(ERROR) << "PutEnd failed for i=" << i
                            << ", error=" << toString(put_end.error());
@@ -264,7 +282,8 @@ class BatchEvictBench {
         const auto wait_start = std::chrono::steady_clock::now();
         uint64_t wait_us = 0;
         {
-            std::unique_lock<std::shared_mutex> lock(service.snapshot_mutex_);
+            std::unique_lock<std::shared_mutex> lock(
+                MasterServiceTestPeer::MasterStateMutex(service));
             const auto wait_end = std::chrono::steady_clock::now();
             wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
                           wait_end - wait_start)
@@ -302,7 +321,7 @@ class BatchEvictBench {
                                        size_t evicted_count,
                                        uint64_t freed_bytes) {
         const size_t lowerbound = static_cast<size_t>(
-            std::ceil(objects_before * kEvictRatioLowerbound));
+            std::ceil(objects_before * FLAGS_evict_ratio_lowerbound));
         if (evicted_count < lowerbound) {
             LOG(ERROR) << "evicted_count below lowerbound: evicted="
                        << evicted_count << ", lowerbound=" << lowerbound;
@@ -338,7 +357,8 @@ class BatchEvictBench {
         }
 
         const auto evict_start = std::chrono::steady_clock::now();
-        service.BatchEvict(kEvictRatioTarget, kEvictRatioLowerbound);
+        MasterServiceTestPeer(service).RunBatchEvictForTesting(
+            FLAGS_evict_ratio_target, FLAGS_evict_ratio_lowerbound);
         const auto total_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - evict_start)
@@ -393,7 +413,8 @@ class BatchEvictBench {
         });
 
         const auto evict_start = std::chrono::steady_clock::now();
-        service.BatchEvict(kEvictRatioTarget, kEvictRatioLowerbound);
+        MasterServiceTestPeer(service).RunBatchEvictForTesting(
+            FLAGS_evict_ratio_target, FLAGS_evict_ratio_lowerbound);
         const auto batch_evict_total_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - evict_start)
@@ -428,9 +449,25 @@ int main(int argc, char** argv) {
     FLAGS_logtostderr = true;
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
+    if (!(FLAGS_evict_ratio_lowerbound > 0.0 &&
+          FLAGS_evict_ratio_lowerbound <= FLAGS_evict_ratio_target &&
+          FLAGS_evict_ratio_target <= 1.0)) {
+        LOG(ERROR) << "Invalid eviction ratios: require 0 < lowerbound <= "
+                      "target <= 1, got target="
+                   << FLAGS_evict_ratio_target
+                   << ", lowerbound=" << FLAGS_evict_ratio_lowerbound;
+        google::ShutdownGoogleLogging();
+        return 1;
+    }
+
+    LOG(INFO) << "BatchEvict benchmark config: num_objects="
+              << FLAGS_num_objects
+              << ", target_ratio=" << FLAGS_evict_ratio_target
+              << ", lowerbound_ratio=" << FLAGS_evict_ratio_lowerbound;
+
     using mooncake::benchmarks::BatchEvictBench;
     const bool ok = BatchEvictBench::RunRealBatchEvictScales() &&
-                    BatchEvictBench::RunSingleWaiterSnapshotMutexProbe();
+                    BatchEvictBench::RunSingleWaiterMasterStateMutexProbe();
 
     google::ShutdownGoogleLogging();
     return ok ? 0 : 1;

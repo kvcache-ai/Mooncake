@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <charconv>
 #include <map>
 #include <memory>
 #include <optional>
@@ -11,15 +13,23 @@
 #include <utility>
 #include <vector>
 
+#include "tenant_id.h"
+
 #include "Slab.h"
 #include "ylt/struct_json/json_reader.h"
 #include "ylt/struct_json/json_writer.h"
 #include "ylt/struct_pack.hpp"
 
-#ifdef STORE_USE_ETCD
-#include "libetcd_wrapper.h"
-#endif
 namespace mooncake {
+
+enum class ProbeLeaseMode : uint8_t { None = 0, LastHitOnly = 1 };
+
+// Candidates are consecutive groups of candidate_size keys in caller order.
+// None preserves the lease-free existence probe and ignores candidate_size.
+struct GrantLeasePolicy {
+    ProbeLeaseMode lease_mode{ProbeLeaseMode::None};
+    uint64_t candidate_size{1};
+};
 
 // Constants
 static constexpr uint64_t WRONG_VERSION = 0;
@@ -83,16 +93,30 @@ inline bool IsValidClusterIdComponent(const std::string& cluster_id) {
     return true;
 }
 static constexpr uint64_t DEFAULT_DEFAULT_KV_LEASE_TTL =
-    5000;  // in milliseconds
+    10000;  // in milliseconds
 static constexpr uint64_t DEFAULT_KV_SOFT_PIN_TTL_MS =
     30 * 60 * 1000;  // 30 minutes
+static constexpr uint64_t DEFAULT_MAX_KV_SOFT_PIN_TTL_MS =
+    7 * 24 * 60 * 60 * 1000;  // 7 days
 static constexpr bool DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS = true;
 static constexpr double DEFAULT_EVICTION_RATIO = 0.05;
-static constexpr double DEFAULT_EVICTION_HIGH_WATERMARK_RATIO = 0.95;
+static constexpr double DEFAULT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
+// Per-tenant eviction watermark, as a fraction of a tenant's own effective
+// quota. Mirrors the pool-wide default above so that a tenant gets the same
+// evict-to-make-room contract the pool has; 0.0 disables the pass and restores
+// the pre-existing behaviour, where only the pool-wide watermark can trigger
+// background eviction. Inert unless enable_multi_tenants is set.
+static constexpr double DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
+// Threads that walk the eviction index in one memory eviction pass. 0 picks
+// one per 16M filed keys each pass, clamped to [1, 64]; an explicit count in
+// that range overrides the automatic choice.
+static constexpr uint32_t DEFAULT_EVICTION_WORKER_THREADS = 0;
+static constexpr uint32_t MAX_EVICTION_WORKER_THREADS = 64;
 static constexpr double DEFAULT_NOF_EVICTION_RATIO = 0.05;
-static constexpr double DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO = 0.95;
+static constexpr double DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 static constexpr int64_t DEFAULT_MASTER_VIEW_LEASE_TTL_SEC = 5;  // in seconds
 static constexpr int64_t DEFAULT_CLIENT_LIVE_TTL_SEC = 10;       // in seconds
+static constexpr int64_t DEFAULT_CLIENT_SUSPICION_TTL_SEC = 20;  // in seconds
 static constexpr int64_t DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC = 10;
 static constexpr uint32_t DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS = 1000;
 static constexpr uint32_t DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD = 3;
@@ -116,6 +140,9 @@ constexpr const char* PUT_NO_SPACE_HELPER_STR =  // A helpful string
     " due to insufficient space. Consider lowering "
     "eviction_high_watermark_ratio or mounting more segments.";
 static constexpr uint64_t DEFAULT_PUT_START_DISCARD_TIMEOUT = 30;  // 30 seconds
+// How long RestoreFromStandbySnapshot waits for conflict-repair records to
+// become durable. 0 waits on the writer's durability future with no cap.
+static constexpr uint64_t DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS = 10000;
 static constexpr uint64_t DEFAULT_PUT_START_RELEASE_TIMEOUT =
     600;  // 10 minutes
 
@@ -149,6 +176,17 @@ enum class ObjectDataType : uint8_t {
     GENERAL = 9,
     // 10-255 reserved for future types
 };
+
+static_assert(static_cast<uint8_t>(ObjectDataType::UNKNOWN) == 0);
+static_assert(static_cast<uint8_t>(ObjectDataType::KVCACHE) == 1);
+static_assert(static_cast<uint8_t>(ObjectDataType::TENSOR) == 2);
+static_assert(static_cast<uint8_t>(ObjectDataType::WEIGHT) == 3);
+static_assert(static_cast<uint8_t>(ObjectDataType::SAMPLE) == 4);
+static_assert(static_cast<uint8_t>(ObjectDataType::ACTIVATION) == 5);
+static_assert(static_cast<uint8_t>(ObjectDataType::GRADIENT) == 6);
+static_assert(static_cast<uint8_t>(ObjectDataType::OPTIMIZER_STATE) == 7);
+static_assert(static_cast<uint8_t>(ObjectDataType::METADATA) == 8);
+static_assert(static_cast<uint8_t>(ObjectDataType::GENERAL) == 9);
 
 inline std::ostream& operator<<(std::ostream& os,
                                 const ObjectDataType& type) noexcept {
@@ -186,16 +224,11 @@ using BufHandleList = std::vector<std::shared_ptr<AllocatedBuffer>>;
 using ReplicaList = std::unordered_map<uint32_t, Replica>;
 using BufferResources =
     std::map<SegmentId, std::vector<std::shared_ptr<BufferAllocatorBase>>>;
-// Mapping between c++ and go types
-#ifdef STORE_USE_ETCD
-using EtcdRevisionId = GoInt64;
-using ViewVersionId = EtcdRevisionId;
-using EtcdLeaseId = GoInt64;
-#else
+// Keep store-facing IDs independent from the generated Go C ABI header.
+// EtcdHelper performs the conversion to GoInt64 at the wrapper boundary.
 using EtcdRevisionId = int64_t;
-using ViewVersionId = int64_t;
+using ViewVersionId = EtcdRevisionId;
 using EtcdLeaseId = int64_t;
-#endif
 
 using UUID = std::pair<uint64_t, uint64_t>;
 
@@ -215,68 +248,38 @@ constexpr const char* CONFIG_KEY_PROTOCOL = "protocol";
 constexpr const char* CONFIG_KEY_RDMA_DEVICES = "rdma_devices";
 constexpr const char* CONFIG_KEY_MASTER_SERVER_ADDR = "master_server_addr";
 constexpr const char* CONFIG_KEY_IPC_SOCKET_PATH = "ipc_socket_path";
+constexpr const char* CONFIG_KEY_ENABLE_EGM_STORE_POOL =
+    "enable_egm_store_pool";
+constexpr const char* CONFIG_KEY_EGM_NUMA_NODES = "egm_numa_nodes";
 constexpr const char* CONFIG_KEY_TENANT_ID = "tenant_id";
+constexpr const char* CONFIG_KEY_ENABLE_CLIENT_HTTP_SERVER =
+    "enable_client_http_server";
+constexpr const char* CONFIG_KEY_CLIENT_HTTP_PORT = "client_http_port";
+// Master switch for best-effort SSD prefetch (SSD->DRAM promotion triggered
+// by exist probes). Off by default; when off, the exist/get paths behave
+// exactly as before.
+constexpr const char* CONFIG_KEY_ENABLE_SSD_PREFETCH = "enable_ssd_prefetch";
+// Backoff window (seconds) for best-effort SSD prefetch after DRAM is
+// saturated: while active, prefetch is skipped so eviction/offload can
+// reclaim memory instead of competing with promotion. 0 disables the backoff.
+constexpr const char* CONFIG_KEY_SSD_PREFETCH_COOLDOWN_SEC =
+    "ssd_prefetch_cooldown_sec";
+// De-duplication / rate-limit TTL (seconds): the same key is prefetched at
+// most once per this period, suppressing duplicate triggers from concurrent
+// probes. 0 disables dedup.
+constexpr const char* CONFIG_KEY_SSD_PREFETCH_DEDUP_TTL_SEC =
+    "ssd_prefetch_dedup_ttl_sec";
+constexpr const char* CONFIG_KEY_ENABLE_EMBEDDED_MASTER =
+    "enable_embedded_master";
 
 // Store client configuration defaults
 static constexpr size_t DEFAULT_GLOBAL_SEGMENT_SIZE = 1024 * 1024 * 16;  // 16MB
 static constexpr size_t DEFAULT_LOCAL_BUFFER_SIZE = 1024 * 1024 * 16;    // 16MB
 constexpr const char* DEFAULT_PROTOCOL = "tcp";
 constexpr const char* DEFAULT_MASTER_SERVER_ADDR = "127.0.0.1:50051";
-
-// Original: returns a new string (copies when tenant_id is non-empty).
-// Kept for backward compatibility with callers that need an owned string.
-inline std::string NormalizeTenantId(const std::string& tenant_id) {
-    return tenant_id.empty() ? "default" : tenant_id;
-}
-
-inline bool IsValidTenantId(const std::string& tenant_id) {
-    if (tenant_id.empty() || tenant_id.front() == '_') {
-        return false;
-    }
-    for (unsigned char c : tenant_id) {
-        if (c < 0x20 || c == 0x7f) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Zero-copy variant: returns a const reference that is valid as long as
-// the input `tenant_id` is alive. When the input is empty, returns a
-// reference to a static "default" string. Use this in hot-path callers
-// (getMetadataShardIndex, getTenantQuotaShardIndex, MakeObjectIdentity, …)
-// to eliminate the string copy that NormalizeTenantId() would otherwise
-// perform on every invocation.
-//
-// WARNING: The returned reference must not outlive the input tenant_id.
-// Passing a temporary string (e.g., NormalizeTenantIdRef(get_temp_str()))
-// creates a dangling reference when the temporary is destroyed at the
-// semicolon. Callers that need an owned string should use NormalizeTenantId().
-inline const std::string& NormalizeTenantIdRef(const std::string& tenant_id) {
-    static const std::string kDefaultTenant = "default";
-    return tenant_id.empty() ? kDefaultTenant : tenant_id;
-}
-
-inline std::string MakeTenantScopedStorageKey(const std::string& tenant_id,
-                                              const std::string& key) {
-    const auto& normalized_tenant = NormalizeTenantIdRef(tenant_id);
-    std::string scoped_key;
-    scoped_key.reserve(normalized_tenant.size() + key.size() + 1);
-    scoped_key.append(normalized_tenant);
-    scoped_key.push_back('\0');
-    scoped_key.append(key);
-    return scoped_key;
-}
-
-inline std::pair<std::string, std::string> ParseTenantScopedStorageKey(
-    const std::string& storage_key) {
-    const auto separator = storage_key.find('\0');
-    if (separator == std::string::npos) {
-        return {"default", storage_key};
-    }
-    return {NormalizeTenantId(storage_key.substr(0, separator)),
-            storage_key.substr(separator + 1)};
-}
+static constexpr int DEFAULT_CLIENT_HTTP_PORT = 9300;
+static constexpr size_t DEFAULT_SSD_PREFETCH_COOLDOWN_SEC = 5;
+static constexpr size_t DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC = 30;
 
 struct OffloadTaskItem {
     std::string tenant_id;
@@ -338,6 +341,14 @@ enum class ErrorCode : int32_t {
     // Buffer allocation errors (Range: -20 to -99)
     BUFFER_OVERFLOW = -10,  ///< Insufficient buffer space.
 
+    // Memory registration errors
+    NOF_REGISTRATION_STUCK =
+        -11,  ///< NoF DMA registration failed after partially changing backend
+              ///< state; cleanup could not be confirmed. The range stays
+              ///< quarantined (never munmap without a successful unregister).
+    NOT_REGISTERED = -12,  ///< The address is not registered with the transfer
+                           ///< engine.
+
     // Segment selection errors (Range: -100 to -199)
     SHARD_INDEX_OUT_OF_RANGE = -100,  ///< Shard index is out of bounds.
     SEGMENT_NOT_FOUND = -101,         ///< No available segments found.
@@ -382,9 +393,14 @@ enum class ErrorCode : int32_t {
     REPLICA_NOT_IN_LOCAL_MEMORY =
         -713,  ///< Replica does not reside in current node memory.
     OBJECT_REPLICA_BUSY = -714,  ///< Object replicas have non-zero refcnt.
+    PROMOTION_ALREADY_EXISTS =
+        -715,  ///< A MEMORY replica or an in-flight promotion already exists
+               ///< for the key; not an error for best-effort prefetch.
 
     // Transfer errors (Range: -800 to -899)
     TRANSFER_FAIL = -800,  ///< Transfer operation failed.
+    /// Store checksum verification failed.
+    CHECKSUM_MISMATCH = -801,
 
     // RPC errors (Range: -900 to -999)
     RPC_FAIL = -900,     ///< RPC operation failed.
@@ -399,10 +415,15 @@ enum class ErrorCode : int32_t {
         -1004,  ///< OpLog entry not found (backend-agnostic).
     K8S_LEASE_OPERATION_ERROR = -1005,  ///< K8s Lease operation failed.
     K8S_LEASE_NOT_FOUND = -1006,        ///< K8s Lease not found.
+    INCOMPLETE_OPLOG_CATCH_UP =
+        -1007,  ///< Promotion catch-up could not prove all durable OpLog
+                ///< entries were applied, or unresolved skipped/missing
+                ///< gaps remain after final catch-up + second gap resolution.
     UNAVAILABLE_IN_CURRENT_STATUS =
         -1010,  ///< Request cannot be done in current status.
     UNAVAILABLE_IN_CURRENT_MODE =
-        -1011,  ///< Request cannot be done in current mode.
+        -1011,              ///< Request cannot be done in current mode.
+    NOT_SUPPORTED = -1012,  ///< Operation is not supported in current mode.
 
     // FILE errors (Range: -1100 to -1199)
     FILE_NOT_FOUND = -1100,       ///< File not found.
@@ -417,6 +438,7 @@ enum class ErrorCode : int32_t {
     BUCKET_ALREADY_EXISTS = -1201,     ///< Bucket already exists.
     KEYS_EXCEED_BUCKET_LIMIT = -1202,  ///< Keys exceed bucket limit.
     KEYS_ULTRA_LIMIT = -1203,          ///< Keys ultra limit.
+    NO_AVAILABLE_DISK = -1204,  ///< No configured disk can hold the bucket.
     UNABLE_OFFLOAD = -1300,     ///< The offload functionality is not enabled
     UNABLE_OFFLOADING = -1301,  ///< Unable offloading.
 
@@ -429,6 +451,7 @@ enum class ErrorCode : int32_t {
     TASK_PENDING_LIMIT_EXCEEDED =
         -1401,              ///< Total pending tasks exceed the limit.
     JOB_NOT_FOUND = -1402,  ///< Job not found.
+    TASK_CANCELED = -1403,  ///< Task canceled before committing.
 
     // DFS errors (Range: -1600 to -1699)
     DFS_NETWORK_TIMEOUT = -1600,      ///< DFS network timeout.
@@ -452,17 +475,6 @@ inline std::ostream& operator<<(std::ostream& os,
     return os << toString(errorCode);
 }
 
-struct SerializationError {
-    ErrorCode code;
-    std::string message;
-
-    SerializationError(ErrorCode c, const std::string& msg)
-        : code(c), message(msg) {}
-
-    // Construct from ErrorCode
-    explicit SerializationError(ErrorCode c) : code(c), message(toString(c)) {}
-};
-
 /**
  * @brief Represents a contiguous memory region
  */
@@ -474,6 +486,75 @@ struct Slice {
 const static uint64_t kMinSliceSize = facebook::cachelib::Slab::kMinAllocSize;
 const static uint64_t kMaxSliceSize =
     facebook::cachelib::Slab::kSize - 16;  // should be lower than limit
+
+// The entire allocation range belongs to this NUMA node. hca_names contains
+// only RDMA devices local to that node, as discovered on the storage host.
+struct SegmentLocality {
+    int32_t numa_node{-1};
+    std::vector<std::string> hca_names;
+
+    bool operator==(const SegmentLocality&) const = default;
+};
+YLT_REFL(SegmentLocality, numa_node, hca_names);
+
+// Match HCA names on the receiver; unknown locality precedes a known mismatch.
+inline int HcaAffinityTier(const SegmentLocality* locality,
+                           const std::vector<std::string>& hcas) {
+    if (hcas.empty()) return 0;
+    if (!locality || locality->numa_node < 0 || locality->hca_names.empty())
+        return 1;
+    return std::all_of(hcas.begin(), hcas.end(),
+                       [&](const auto& hca) {
+                           return std::find(locality->hca_names.begin(),
+                                            locality->hca_names.end(),
+                                            hca) != locality->hca_names.end();
+                       })
+               ? 0
+               : 2;
+}
+
+inline int HcaAffinityTier(const std::optional<SegmentLocality>& locality,
+                           const std::vector<std::string>& hcas) {
+    return HcaAffinityTier(locality ? &*locality : nullptr, hcas);
+}
+// Placement identity is never a routable TE address. The fabric domain is
+// explicitly provisioned by the operator, not inferred from rack membership.
+struct PhysicalPlacement {
+    std::string fabric_domain;
+    std::string rack;
+    std::string tray;
+    int physical_gpu{-1};
+    int numa_node{-1};
+
+    bool Valid() const {
+        return !fabric_domain.empty() && !rack.empty() && !tray.empty() &&
+               physical_gpu >= 0 && numa_node >= -1;
+    }
+    bool operator==(const PhysicalPlacement&) const = default;
+
+    // Compatibility with the fork's <rack>.<host>[:port]#g<physical_gpu>.
+    // A domain must still be supplied separately by the caller.
+    static std::optional<PhysicalPlacement> FromSelfId(std::string_view id) {
+        const auto dot = id.find('.');
+        const auto gpu = id.rfind("#g");
+        if (dot == std::string_view::npos || dot == 0 ||
+            gpu == std::string_view::npos || gpu <= dot + 1)
+            return std::nullopt;
+        PhysicalPlacement result;
+        result.rack = id.substr(0, dot);
+        result.tray = id.substr(dot + 1, gpu - dot - 1);
+        const auto colon = result.tray.find(':');
+        if (colon != std::string::npos) result.tray.resize(colon);
+        const auto number = id.substr(gpu + 2);
+        auto [end, ec] = std::from_chars(
+            number.data(), number.data() + number.size(), result.physical_gpu);
+        if (ec != std::errc{} || end != number.data() + number.size() ||
+            result.physical_gpu < 0 || result.tray.empty())
+            return std::nullopt;
+        return result;
+    }
+};
+YLT_REFL(PhysicalPlacement, fabric_domain, rack, tray, physical_gpu, numa_node);
 
 /**
  * @brief Represents a contiguous memory region
@@ -487,9 +568,22 @@ struct Segment {
     std::string te_endpoint{};
     std::string protocol;
     std::string host_id{};
+    struct_pack::compatible<SegmentLocality, 1> locality;
+    struct_pack::compatible<PhysicalPlacement, 2> physical_placement;
     Segment() = default;
+    bool operator==(const Segment& other) const {
+        return id == other.id && name == other.name && base == other.base &&
+               size == other.size && te_endpoint == other.te_endpoint &&
+               protocol == other.protocol && host_id == other.host_id &&
+               bool(locality) == bool(other.locality) &&
+               (!locality || *locality == *other.locality) &&
+               bool(physical_placement) == bool(other.physical_placement) &&
+               (!physical_placement ||
+                *physical_placement == *other.physical_placement);
+    }
 };
-YLT_REFL(Segment, id, name, base, size, te_endpoint, protocol, host_id);
+YLT_REFL(Segment, id, name, base, size, te_endpoint, protocol, host_id,
+         locality, physical_placement);
 
 /**
  * @brief Allocation strategy type for segment allocation

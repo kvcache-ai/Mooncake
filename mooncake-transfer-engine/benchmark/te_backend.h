@@ -18,17 +18,12 @@
 #include "bench_runner.h"
 #include "utils.h"
 
+#include <optional>
 #include <string>
 #include <vector>
-#include <thread>
-#include <mutex>
-#include <condition_variable>
 #include <functional>
-#include <fcntl.h>
-#include <gflags/gflags.h>
 #include <glog/logging.h>
-#include <signal.h>
-#include <sys/time.h>
+#include <atomic>
 
 #include "transfer_engine.h"
 
@@ -48,49 +43,67 @@ class TEBenchRunner : public BenchRunner {
 
     int startInitiator(int num_threads);
 
-    int stopInitiator();
-
-    int runInitiatorTasks(const std::function<int(int /* thread_id */)>& func);
-
     std::string getSegmentName() const { return engine_->getLocalIpAndPort(); }
 
-    uint64_t getLocalBufferBase(int thread_id, uint64_t block_size,
-                                uint64_t batch_size) const {
+    std::optional<uint64_t> getLocalBufferBase(int thread_id,
+                                               uint64_t stride) const {
         const size_t num_buffers = pinned_buffer_list_.size();
-        return (uint64_t)pinned_buffer_list_[thread_id % num_buffers] +
-               block_size * batch_size * (thread_id / num_buffers);
+        return slotAddress(
+            (uint64_t)pinned_buffer_list_[thread_id % num_buffers],
+            XferBenchConfig::total_buffer_size, stride,
+            thread_id / num_buffers);
     }
 
-    uint64_t getTargetBufferBase(int thread_id, uint64_t block_size,
-                                 uint64_t batch_size) const {
-        return info_->buffers[thread_id % info_->buffers.size()].addr +
-               block_size * batch_size * (thread_id / info_->buffers.size());
+    std::optional<uint64_t> getTargetBufferBase(int thread_id,
+                                                uint64_t window) const {
+        const int local_thread_id = localTargetThreadId(thread_id);
+        const auto& info = target_infos_[getTargetIndex(thread_id)];
+        const auto& buffer =
+            info->buffers[local_thread_id % info->buffers.size()];
+        return targetSlotAddress(buffer.addr, buffer.length, window,
+                                 local_thread_id / info->buffers.size());
     }
 
-    double runSingleTransfer(uint64_t local_addr, uint64_t target_addr,
-                             uint64_t block_size, uint64_t batch_size,
-                             OpCode opcode);
+    double runSingleTransfer(uint64_t local_addr, uint64_t target_id,
+                             uint64_t target_addr, uint64_t block_size,
+                             uint64_t batch_size, OpCode opcode,
+                             uint64_t deadline_ns, IntentType intent_type);
 
    private:
     int allocateBuffers();
 
     int freeBuffers();
 
-    int runner(int thread_id);
+    // Polls batch_id until it is terminal. A stop does not end the wait
+    // early: the transports may still be writing into the local buffers.
+    // Returns with status PENDING only if the batch did not finish within the
+    // drain timeout after the stop; the batch is then counted in
+    // abandoned_batches_.
+    mooncake::Status waitForBatch(BatchID batch_id,
+                                  mooncake::TransferStatus& status,
+                                  uint64_t& polls);
 
    private:
+    enum class DramBacking {
+        kNone,
+        kNuma,
+        kSharedMemory,
+        kMmap,
+        kIsolatedMmap,
+    };
+
     std::unique_ptr<mooncake::TransferEngine> engine_;
     std::vector<void*> pinned_buffer_list_;
-    SegmentID handle_;
-    std::shared_ptr<TransferMetadata::SegmentDesc> info_;
-
-    std::vector<std::function<int(int)>> current_task_;
-    std::vector<std::thread> threads_;
-    std::mutex mtx_;
-    std::condition_variable cv_task_;
-    std::condition_variable cv_done_;
-    int pending_ = 0;
+    DramBacking dram_backing_ = DramBacking::kNone;
+    // Isolated anonymous mmap: leading PROT_NONE size and full mapping length
+    // saved at allocation so munmap does not recompute (and overflow).
+    size_t mmap_guard_ = 0;
+    size_t mmap_span_ = 0;
+    std::vector<std::shared_ptr<TransferMetadata::SegmentDesc>> target_infos_;
     bool init_ok_ = true;
+    // Batches that may still be in flight (see waitForBatch); while non-zero
+    // freeBuffers() leaves the local buffers allocated.
+    std::atomic<uint64_t> abandoned_batches_{0};
 };
 
 }  // namespace tent

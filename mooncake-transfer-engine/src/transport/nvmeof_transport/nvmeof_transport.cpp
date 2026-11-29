@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <tuple>
 
@@ -38,6 +39,9 @@ NVMeoFTransport::NVMeoFTransport() {
     CUFILE_CHECK(cuFileDriverOpen());
     desc_pool_ = std::make_shared<CUFileDescPool>();
 }
+
+NVMeoFTransport::NVMeoFTransport(std::shared_ptr<CUFileDescPool> desc_pool)
+    : desc_pool_(std::move(desc_pool)) {}
 
 NVMeoFTransport::~NVMeoFTransport() {}
 
@@ -76,38 +80,139 @@ NVMeoFTransport::BatchID NVMeoFTransport::allocateBatchID(size_t batch_size) {
 
 Status NVMeoFTransport::getTransferStatus(BatchID batch_id, size_t task_id,
                                           TransferStatus &status) {
+    if (batch_id == 0) {
+        return Status::InvalidArgument("NVMeoFTransport: Invalid batch ID");
+    }
     auto &batch_desc = *((BatchDesc *)(batch_id));
+    if (task_id >= batch_desc.task_list.size()) {
+        return Status::InvalidArgument("NVMeoFTransport: Task ID out of range");
+    }
+    if (batch_desc.context == nullptr) {
+        return Status::InvalidArgument(
+            "NVMeoFTransport: Batch was not allocated by this transport");
+    }
     auto &task = batch_desc.task_list[task_id];
     auto &nvmeof_desc = *((NVMeoFBatchDesc *)(batch_desc.context));
-    // LOG(DEBUG) << "get t n " << nr;
-    // 1. get task -> id map
-    TransferStatus transfer_status = {.s = Transport::PENDING,
-                                      .transferred_bytes = 0};
+    if (task_id >= nvmeof_desc.task_to_slices.size()) {
+        return Status::InvalidArgument(
+            "NVMeoFTransport: Task has no submitted slices");
+    }
+
+    if (task.is_finished && task_id < nvmeof_desc.transfer_status.size()) {
+        status = nvmeof_desc.transfer_status[task_id];
+        return Status::OK();
+    }
+
     auto [slice_id, slice_num] = nvmeof_desc.task_to_slices[task_id];
-    for (size_t i = slice_id; i < slice_id + slice_num; ++i) {
-        // LOG(INFO) << "task " << task_id << " i " << i << " upper bound " <<
-        // slice_num;
-        auto event = desc_pool_->getTransferStatus(nvmeof_desc.desc_idx_, i);
-        transfer_status.s = from_cufile_transfer_status(event.status);
-        // TODO(FIXME): what to do if multi slices have different status?
-        if (transfer_status.s == COMPLETED) {
-            transfer_status.transferred_bytes += event.ret;
-        } else {
-            break;
+    thread_local std::vector<TransferStatus> slice_statuses;
+    collectSliceStatuses(nvmeof_desc.desc_idx_, slice_id, slice_num,
+                         slice_statuses);
+
+    bool is_finished = false;
+    status = aggregateTransferStatus(slice_statuses, is_finished);
+    if (!is_finished && isTerminalFailure(status.s)) {
+        desc_pool_->cancelBatch(nvmeof_desc.desc_idx_);
+        collectSliceStatuses(nvmeof_desc.desc_idx_, slice_id, slice_num,
+                             slice_statuses);
+        status = aggregateTransferStatus(slice_statuses, is_finished);
+        if (!is_finished && isTerminalFailure(status.s)) {
+            desc_pool_->markUnreusable(nvmeof_desc.desc_idx_);
+            is_finished = true;
         }
     }
-    if (transfer_status.s == COMPLETED) {
+    if (is_finished) {
+        if (task_id < nvmeof_desc.transfer_status.size()) {
+            nvmeof_desc.transfer_status[task_id] = status;
+        }
         task.is_finished = true;
     }
-    status = transfer_status;
     return Status::OK();
 }
 
-// Dummy implement for solving build issues, WIP
 Status NVMeoFTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
-    /* TBD */
-    return Status::OK();
+    // MultiTransport owns these generic BatchDesc objects, so this transport
+    // cannot attach or reclaim the NVMe-specific descriptor required by
+    // cuFile. No asynchronous work was started; make the tasks releasable.
+    for (auto *task : task_list) {
+        if (task != nullptr) task->is_finished = true;
+    }
+    return Status::NotImplemented(
+        "NVMeoFTransport does not support MultiTransport batches");
+}
+
+Transport::TransferStatus NVMeoFTransport::aggregateTransferStatus(
+    const std::vector<TransferStatus> &slice_statuses, bool &is_finished) {
+    TransferStatus result = {.s = COMPLETED, .transferred_bytes = 0};
+    is_finished = true;
+    bool has_pending = false;
+
+    // Terminal failures use a fixed precedence so the result does not depend
+    // on the order in which cuFile reports completions.
+    int failure_priority = 0;
+    for (const auto &slice_status : slice_statuses) {
+        switch (slice_status.s) {
+            case COMPLETED:
+                result.transferred_bytes += slice_status.transferred_bytes;
+                break;
+            case WAITING:
+                is_finished = false;
+                break;
+            case PENDING:
+                has_pending = true;
+                is_finished = false;
+                break;
+            case INVALID:
+                if (failure_priority < 1) {
+                    result.s = INVALID;
+                    failure_priority = 1;
+                }
+                break;
+            case CANCELED:
+                if (failure_priority < 2) {
+                    result.s = CANCELED;
+                    failure_priority = 2;
+                }
+                break;
+            case TIMEOUT:
+                if (failure_priority < 3) {
+                    result.s = TIMEOUT;
+                    failure_priority = 3;
+                }
+                break;
+            case FAILED:
+                result.s = FAILED;
+                failure_priority = 4;
+                break;
+        }
+    }
+
+    if (slice_statuses.empty()) {
+        result.s = INVALID;
+    } else if (!is_finished && failure_priority == 0) {
+        result.s = has_pending ? PENDING : WAITING;
+    }
+    return result;
+}
+
+void NVMeoFTransport::collectSliceStatuses(
+    int desc_idx, size_t slice_id, size_t slice_num,
+    std::vector<TransferStatus> &slice_statuses) {
+    slice_statuses.clear();
+    slice_statuses.reserve(slice_num);
+    desc_pool_->updateBatchStatus(desc_idx);
+    for (size_t i = slice_id; i < slice_id + slice_num; ++i) {
+        auto event = desc_pool_->getCachedTransferStatus(desc_idx, i);
+        auto slice_status = from_cufile_transfer_status(event.status);
+        slice_statuses.push_back(TransferStatus{
+            .s = slice_status,
+            .transferred_bytes = slice_status == COMPLETED ? event.ret : 0});
+    }
+}
+
+bool NVMeoFTransport::isTerminalFailure(TransferStatusEnum status) {
+    return status == INVALID || status == CANCELED || status == TIMEOUT ||
+           status == FAILED;
 }
 
 Status NVMeoFTransport::submitTransfer(
@@ -124,26 +229,80 @@ Status NVMeoFTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
+    // Validate the entire submission before changing the batch or preparing
+    // any I/O. Otherwise a request past the segment end is silently clipped
+    // to its overlapping buffers and can be reported as COMPLETED.
+    std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
+        segment_desc_map;
+    std::unordered_map<SegmentID, uint64_t> segment_sizes;
+    const auto existing_slices = desc_pool_->getSliceNum(nvmeof_desc.desc_idx_);
+    const auto slice_capacity = desc_pool_->getSliceCapacity();
+    if (existing_slices < 0 ||
+        static_cast<size_t>(existing_slices) > slice_capacity) {
+        return Status::InvalidArgument(
+            "NVMeoFTransport: Invalid descriptor capacity");
+    }
+    size_t remaining_slices =
+        slice_capacity - static_cast<size_t>(existing_slices);
+    for (const auto &request : entries) {
+        const auto target_id = request.target_id;
+        if (!segment_desc_map.count(target_id)) {
+            auto desc = metadata_->getSegmentDescByID(target_id);
+            if (!desc || desc->protocol != "nvmeof") {
+                return Status::InvalidArgument(
+                    "NVMeoFTransport: Missing or non-NVMe-oF segment");
+            }
+            uint64_t segment_size = 0;
+            for (const auto &buffer : desc->nvmeof_buffers) {
+                if (buffer.length >
+                    std::numeric_limits<uint64_t>::max() - segment_size) {
+                    return Status::InvalidArgument(
+                        "NVMeoFTransport: Segment length overflow");
+                }
+                segment_size += buffer.length;
+            }
+            segment_sizes[target_id] = segment_size;
+            segment_desc_map[target_id] = std::move(desc);
+        }
+
+        const auto segment_size = segment_sizes.at(target_id);
+        if (request.length == 0 || request.target_offset > segment_size ||
+            request.length > segment_size - request.target_offset) {
+            return Status::InvalidArgument(
+                "NVMeoFTransport: Request must be nonempty and within segment");
+        }
+        uint64_t buffer_start = 0;
+        const uint64_t request_end = request.target_offset + request.length;
+        for (const auto &buffer :
+             segment_desc_map.at(target_id)->nvmeof_buffers) {
+            const uint64_t buffer_end = buffer_start + buffer.length;
+            if (buffer.length != 0 && request.target_offset < buffer_end &&
+                buffer_start < request_end) {
+                if (remaining_slices == 0) {
+                    return Status::InvalidArgument(
+                        "NVMeoFTransport: Exceed descriptor slice capacity");
+                }
+                --remaining_slices;
+                const auto path =
+                    buffer.local_path_map.find(local_server_name_);
+                if (path == buffer.local_path_map.end() ||
+                    path->second.empty()) {
+                    return Status::InvalidArgument(
+                        "NVMeoFTransport: Missing or empty local buffer path");
+                }
+            }
+            buffer_start = buffer_end;
+        }
+    }
+
     size_t task_id = batch_desc.task_list.size();
     size_t slice_id = desc_pool_->getSliceNum(nvmeof_desc.desc_idx_);
     batch_desc.task_list.resize(task_id + entries.size());
-    std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
-        segment_desc_map;
-    // segment_desc_map[LOCAL_SEGMENT_ID] =
-    // getSegmentDescByID(LOCAL_SEGMENT_ID);
-    for (auto &request : entries) {
+    for (const auto &request : entries) {
         TransferTask &task = batch_desc.task_list[task_id];
         auto target_id = request.target_id;
-
-        if (!segment_desc_map.count(target_id)) {
-            segment_desc_map[target_id] =
-                metadata_->getSegmentDescByID(target_id);
-            assert(segment_desc_map[target_id] != nullptr);
-        }
-
+        // Reuse the descriptors checked above rather than fetching them again.
         auto &desc = segment_desc_map.at(target_id);
-        // LOG(INFO) << "desc " << desc->name << " " << desc->protocol;
-        assert(desc->protocol == "nvmeof");
         // TODO: solving iterator invalidation due to vector resize
         // Handle File Offset
         uint32_t buffer_id = 0;
@@ -151,19 +310,20 @@ Status NVMeoFTransport::submitTransfer(
         uint64_t segment_end = request.target_offset + request.length;
         uint64_t current_offset = 0;
         for (auto &buffer_desc : desc->nvmeof_buffers) {
-            bool is_overlap = overlap(
-                (void *)segment_start, request.length, (void *)current_offset,
-                buffer_desc
-                    .length);  // this buffer intersects with user's target
+            // These are file offsets, not addresses. All additions are safe
+            // after validating the request and the cumulative buffer lengths.
+            const uint64_t buffer_end = current_offset + buffer_desc.length;
+            bool is_overlap = buffer_desc.length != 0 &&
+                              segment_start < buffer_end &&
+                              current_offset < segment_end;
             if (is_overlap) {
                 // 1. get_slice_start
                 uint64_t slice_start = std::max(segment_start, current_offset);
                 // 2. slice_end
-                uint64_t slice_end =
-                    std::min(segment_end, current_offset + buffer_desc.length);
+                uint64_t slice_end = std::min(segment_end, buffer_end);
                 // 3. init slice and put into TransferTask
                 const char *file_path =
-                    buffer_desc.local_path_map[local_server_name_].c_str();
+                    buffer_desc.local_path_map.at(local_server_name_).c_str();
                 void *source_addr =
                     (char *)request.source + slice_start - segment_start;
                 uint64_t file_offset = slice_start - current_offset;
