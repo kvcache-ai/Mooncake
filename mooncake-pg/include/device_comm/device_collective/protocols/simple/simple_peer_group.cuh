@@ -29,7 +29,8 @@ struct SimplePeerGroupStorage {
 };
 
 // This is the P2P specialization of Simple's payload/ready/consumed contract.
-// It shares progress with Ring, but batches the CTA barriers across peers.
+// It shares progress with other Simple algorithms and batches CTA barriers
+// across peers.
 // All methods except the pointer accessors must be called by the whole CTA.
 class SimplePeerGroup {
    public:
@@ -51,14 +52,15 @@ class SimplePeerGroup {
           timeout_ticks_(timeout_ticks) {}
 
     __device__ __forceinline__ void bind(
-        const SimpleBindings& state, const SimpleWorkspace& workspace,
-        RemotePeerList peers, uint32_t channel, uint32_t channels,
+        const SimpleState& state, const SimpleWorkspace& workspace,
+        const DeviceGroupView& view, uint32_t channel, uint32_t channel_count,
         cooperative_groups::thread_block block) const {
-        PG_ASSERT(participants_ == peers.size() + 1 && self_ < participants_);
-        PG_ASSERT(channel < channels &&
-                  channels <= kMaxDeviceCollectiveChannels);
+        PG_ASSERT(participants_ == view.participant_count &&
+                  self_ < participants_);
+        PG_ASSERT(channel < channel_count &&
+                  channel_count <= kMaxDeviceCollectiveChannels);
         PG_ASSERT(chunk_bytes_ != 0 && chunk_bytes_ * kSimplePipelineDepth *
-                                               participants_ * channels <=
+                                               participants_ * channel_count <=
                                            workspace.bytes);
         if (block.thread_rank() == 0)
             storage_.failed_rank = kInvalidInGroupRank;
@@ -68,7 +70,7 @@ class SimplePeerGroup {
         for (uint32_t i = block.thread_rank(); i < participants_;
              i += block.size()) {
             if (i == self_) continue;
-            const auto& peer = peers.atIndex(i < self_ ? i : i - 1);
+            const auto& peer = view.participants[i];
             const auto remote = [&](uint64_t offset) {
                 return static_cast<uint64_t*>(
                     state.transfer_handle->remotePtr(peer.global_rank, offset));
@@ -88,17 +90,16 @@ class SimplePeerGroup {
                 device::mc_ld_acquire_u64(&c.persistent->recv_cursor);
             c.ready_sequence =
                 device::mc_ld_acquire_u64(&c.persistent->buffer_ready_sequence);
-            const uint64_t signal_offset =
-                state.peer_bindings[c.rank].signal_offset;
+            const uint64_t signal_offset = state.signal_offsets[i];
             c.remote_ready = remote(layout.recvBufferReadyOffset(
-                signal_offset, channel, state.self_rank));
+                signal_offset, channel, view.self().in_group_rank));
             c.local_ready =
                 layout.recvBufferReadyPtr(state.signals, channel, c.rank);
             for (uint32_t slot = 0; slot < kSimplePipelineDepth; ++slot) {
                 c.remote_payload_ready[slot] = remote(layout.payloadReadyOffset(
-                    signal_offset, channel, state.self_rank, slot));
+                    signal_offset, channel, view.self().in_group_rank, slot));
                 c.remote_consumed[slot] = remote(layout.payloadConsumedOffset(
-                    signal_offset, channel, state.self_rank, slot));
+                    signal_offset, channel, view.self().in_group_rank, slot));
                 c.local_payload_ready[slot] = layout.payloadReadyPtr(
                     state.signals, channel, c.rank, slot);
                 c.local_consumed[slot] = layout.payloadConsumedPtr(
@@ -108,16 +109,16 @@ class SimplePeerGroup {
         block.sync();
     }
 
-    [[nodiscard]] __device__ __forceinline__ CollectiveStepResult
+    [[nodiscard]] __device__ __forceinline__ CollectiveResult
     begin(cooperative_groups::thread_block block) const {
         device::mc_fence_barrier_fence();
         for (uint32_t i = block.thread_rank(); i < participants_;
              i += block.size()) {
             if (i == self_) continue;
             auto& c = storage_.peers[i];
-            // Ring may have used different send and receive peers. Retain its
-            // ready counter history; payload/ACK generations below are known
-            // locally and can be published without reading the remote counter.
+            // Other Simple algorithms may use different send and receive
+            // peers. Retain the ready counter history; payload and ACK
+            // generations can be published without reading the remote counter.
             device::mc_st_release_u64(
                 c.remote_ready, device::mc_ld_acquire_u64(c.remote_ready) + 1);
         }
@@ -135,7 +136,7 @@ class SimplePeerGroup {
         return {storage_.failed_rank};
     }
 
-    [[nodiscard]] __device__ __forceinline__ CollectiveStepResult
+    [[nodiscard]] __device__ __forceinline__ CollectiveResult
     wait(uint32_t operations, cooperative_groups::thread_block block) const {
         for (uint32_t i = block.thread_rank(); i < participants_;
              i += block.size()) {
@@ -211,10 +212,9 @@ class SimplePeerGroup {
         block.sync();
     }
 
-    [[nodiscard]] __device__ __forceinline__ CollectiveStepResult
+    [[nodiscard]] __device__ __forceinline__ CollectiveResult
     finish(cooperative_groups::thread_block block) const {
-        const auto result = wait(SendConsumed, block);
-        if (!result.succeeded()) return result;
+        PG_COLL_TRY(wait(SendConsumed, block));
         for (uint32_t i = block.thread_rank(); i < participants_;
              i += block.size()) {
             if (i == self_) continue;
@@ -228,36 +228,6 @@ class SimplePeerGroup {
         }
         block.sync();
         return {};
-    }
-
-    // The startup CTA uses the same parallel control threads for View sync.
-    [[nodiscard]] __device__ __forceinline__ static CollectiveStepResult
-    synchronizeView(uint64_t epoch, uint64_t timeout_ticks,
-                    const uint64_t* local_signals, RemotePeerList peers,
-                    const DeviceTransferHandle& transfer,
-                    InGroupRank& failed_rank,
-                    cooperative_groups::thread_block block) {
-        if (block.thread_rank() == 0) failed_rank = kInvalidInGroupRank;
-        device::mc_fence_barrier_fence();
-        for (uint32_t i = block.thread_rank(); i < peers.size();
-             i += block.size()) {
-            const auto& peer = peers.atIndex(i);
-            auto* signal = static_cast<uint64_t*>(transfer.remotePtr(
-                peer.global_rank, peer.view_epoch_signal_offset));
-            PG_ASSERT(signal);
-            device::mc_st_release_u64(signal, epoch);
-        }
-        block.sync();
-        for (uint32_t i = block.thread_rank(); i < peers.size();
-             i += block.size()) {
-            const auto& peer = peers.atIndex(i);
-            if (!waitSignal(local_signals + peer.in_group_rank, epoch,
-                            timeout_ticks))
-                atomicCAS(&failed_rank, kInvalidInGroupRank,
-                          peer.in_group_rank);
-        }
-        block.sync();
-        return {failed_rank};
     }
 
    private:

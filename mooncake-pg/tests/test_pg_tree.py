@@ -207,7 +207,7 @@ def eager_matrix_worker(context, full_matrix):
                     raise AssertionError(f"Tree failed: {dtype}/{name}/{count}")
                 assert_tensor_value(tensor, expected, f"{dtype}/{name}/{count}")
                 checked += 1
-    # Enough tiles to cycle both slots repeatedly, with caller stream changes.
+    # Enough chunks to cycle both slots repeatedly, with caller stream changes.
     for repetition, count in enumerate([1, 31, 33, 8388609, 7, 1048579, 3]):
         stream = torch.cuda.Stream(device=device)
         with torch.cuda.stream(stream):
@@ -249,10 +249,11 @@ def rejected_joiner_worker(context, start_join, rejected):
         if not start_join.wait(timeout=45):
             raise TimeoutError("existing graph was not ready")
         with temporary_env({"MOONCAKE_PG_PREFERRED_GPU_COLLECTIVE_BACKEND": "legacy"}):
+            context.init_group(world_size=3, max_group_size=3, is_extension=True)
             try:
-                context.init_group(world_size=3, max_group_size=3, is_extension=True)
+                pg.join_group(context.get_backend())
             except RuntimeError as error:
-                if "explicit tree requires" not in str(error):
+                if "new GPU collective backend" not in str(error):
                     raise
                 context.record_result({"rejected": True})
                 rejected.set()

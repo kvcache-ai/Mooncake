@@ -1,4 +1,4 @@
-#include "device_comm/device_collective/algorithms/tree/tree_types.cuh"
+#include "device_comm/device_collective/algorithms/tree/tree_algorithm.cuh"
 
 #include <new>
 #include <type_traits>
@@ -11,43 +11,39 @@
 namespace mooncake {
 namespace {
 
-constexpr int kBlockThreads = 512;
+inline constexpr int kTreeBlockThreads = 512;
 
 template <typename T, ReduceOp Op>
-[[nodiscard]] __device__ __forceinline__ CollectiveStepResult
-runTreeChannel(const AllReduceRequest& request, TreeAllReduceDeviceState* state,
+[[nodiscard]] __device__ __forceinline__ CollectiveResult
+runTreeChannel(const AllReduceRequest& request, TreeDeviceState* state,
                uint32_t channel, cooperative_groups::thread_block block) {
-    const auto plan = state->plan;
+    const auto& plan = state->plan;
+    const auto& view = *state->collective.group_view;
     if (request.count == 0) return {};
-    const auto channels =
-        chooseTreeChannelCount(request.count, sizeof(T), plan.workspace.bytes,
-                               kMaxDeviceCollectiveChannels);
-    PG_ASSERT(channels != 0 && plan.tree_count == 1);
-    if (channel >= channels) return {};
-    const auto binding =
-        TreeChannelBinding::make(request.count, channel, channels);
+    const uint32_t channel_count = TreeChannelPartition::chooseChannelCount(
+        request.count, sizeof(T), plan.workspace.bytes,
+        kMaxDeviceCollectiveChannels);
+    PG_ASSERT(channel_count != 0 && plan.tree_count == 1);
+    if (channel >= channel_count) return {};
+    const auto partition =
+        TreeChannelPartition::make(request.count, channel, channel_count);
     const auto* input = static_cast<const T*>(request.send_buffer);
     auto* output = static_cast<T*>(request.recv_buffer);
-    if (plan.participant_count == 1) {
-        if (input != output)
-            copyValuesTo(input + binding.element_offset, binding.element_count,
-                         block, output + binding.element_offset);
-        return {};
-    }
-    const auto buffers = TreeBufferLayout::make(plan.workspace.bytes, channels);
-    const auto tile_elements = buffers.chunk_bytes / sizeof(T);
-    const auto& topology = plan.topologies[binding.tree_id];
-    using Primitive = SimplePrimitives<T, Op>;
+    const auto buffers =
+        TreeBufferLayout::make(plan.workspace.bytes, channel_count);
+    const auto chunk_elements = buffers.chunk_bytes / sizeof(T);
+    const auto& topology = plan.topologies[partition.tree_id];
+    using Primitive = SimplePrimitives<T>;
     static_assert(std::is_trivially_destructible_v<Primitive>);
     // Exactly one object/cursor snapshot per (channel, neighbor), used in both
     // phases. Logical role indices preserve absent child slots.
     alignas(Primitive) unsigned char storage[kTreeReceiveRoleCount]
                                             [sizeof(Primitive)];
     Primitive* connections[kTreeReceiveRoleCount] = {};
-    const CollectivePeer peers[kTreeReceiveRoleCount] = {
+    const int32_t peers[kTreeReceiveRoleCount] = {
         topology.children[0], topology.children[1], topology.parent};
     for (uint32_t role = 0; role < kTreeReceiveRoleCount; ++role) {
-        if (peers[role].global_rank == kInvalidGlobalRank) continue;
+        if (peers[role] == kInvalidTreeActiveIndex) continue;
         const auto local_role = static_cast<TreeReceiveRole>(role);
         const auto remote_role =
             role == static_cast<uint32_t>(TreeReceiveRole::Parent)
@@ -56,7 +52,7 @@ runTreeChannel(const AllReduceRequest& request, TreeAllReduceDeviceState* state,
         const auto local = buffers.connection(channel, local_role);
         const auto remote = buffers.connection(channel, remote_role);
         connections[role] = ::new (static_cast<void*>(storage[role])) Primitive(
-            Primitive::bindConnection(*state->simple, plan.workspace,
+            Primitive::bindConnection(*state->simple, plan.workspace, view,
                                       peers[role], peers[role], channel,
                                       {{buffers.chunk_bytes},
                                        local.offset,
@@ -68,89 +64,73 @@ runTreeChannel(const AllReduceRequest& request, TreeAllReduceDeviceState* state,
         if (connection) connection->publishRecvBufferReady(block);
     for (auto* connection : connections) {
         if (!connection) continue;
-        const auto result = connection->waitSendBufferReady(block);
-        if (!result.succeeded()) return result;
+        PG_COLL_TRY(connection->waitSendBufferReady(block));
     }
 
     auto* parent = connections[static_cast<uint32_t>(TreeReceiveRole::Parent)];
-    const auto tile_count = binding.tileCount(tile_elements);
+    const auto chunk_count = partition.chunkCount(chunk_elements);
     // Complete the upward stream before starting the downward stream. With
     // bounded two-slot connections this avoids a cross-phase wait cycle.
-    for (uint64_t index = 0; index < tile_count; ++index) {
-        const auto tile = binding.tile(index, tile_elements);
-        const T* partial = input + tile.element_offset;
-        auto* destination = output + tile.element_offset;
+    for (uint64_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
+        const auto chunk = partition.chunk(chunk_index, chunk_elements);
+        const T* partial = input + chunk.offset;
+        auto* destination = output + chunk.offset;
         for (uint32_t child = 0; child < kTreeChildCount; ++child) {
             if (!connections[child]) continue;
-            const auto result = connections[child]->recvReduceCopy(
-                {partial, destination, tile.element_count}, block);
-            if (!result.succeeded()) return result;
+            PG_COLL_TRY(connections[child]->template recvReduceCopy<Op>(
+                {partial, destination, chunk.count}, block));
             partial = destination;
         }
         if (parent) {
-            const auto result =
-                parent->send({partial, nullptr, tile.element_count}, block);
-            if (!result.succeeded()) return result;
+            PG_COLL_TRY(parent->send({partial, nullptr, chunk.count}, block));
         } else if (partial != destination) {
-            copyValuesTo(partial, tile.element_count, block, destination);
+            copyValuesTo(partial, chunk.count, block, destination);
         }
     }
-    for (uint64_t index = 0; index < tile_count; ++index) {
-        const auto tile = binding.tile(index, tile_elements);
-        auto* destination = output + tile.element_offset;
+    for (uint64_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
+        const auto chunk = partition.chunk(chunk_index, chunk_elements);
+        auto* destination = output + chunk.offset;
         if (parent) {
-            const auto result = parent->recvCopy(
-                {nullptr, destination, tile.element_count}, block);
-            if (!result.succeeded()) return result;
+            PG_COLL_TRY(
+                parent->recvCopy({nullptr, destination, chunk.count}, block));
         }
         for (uint32_t child = 0; child < kTreeChildCount; ++child) {
             if (!connections[child]) continue;
-            const auto result = connections[child]->send(
-                {destination, nullptr, tile.element_count}, block);
-            if (!result.succeeded()) return result;
+            PG_COLL_TRY(connections[child]->send(
+                {destination, nullptr, chunk.count}, block));
         }
     }
     for (auto* connection : connections) {
         if (!connection) continue;
-        const auto result = connection->finish(block);
-        if (!result.succeeded()) return result;
+        PG_COLL_TRY(connection->finish(block));
     }
     return {};
 }
 
 template <typename T, ReduceOp Op>
-__global__ __launch_bounds__(kBlockThreads, 1) void treeAllReduceKernel(
-    AllReduceRequest request, TreeAllReduceDeviceState* state) {
-    const auto block = cooperative_groups::this_thread_block();
-    const uint32_t channel = blockIdx.x;
+__global__ __launch_bounds__(kTreeBlockThreads, 1) void treeAllReduceKernel(
+    AllReduceRequest request, TreeDeviceState* state) {
     PG_ASSERT(state && state->simple);
-    auto result = beginCollectiveInvocation<CollectiveExecution::MultiCTA>(
-        &state->plan, state->collective, block, [&] {
-            return detail::synchronizeCollectiveViewEpoch(
-                state->plan.view_epoch, state->collective.timeout_ticks,
-                state->collective.view_epoch_signals, state->plan.remotePeers(),
-                state->collective.transfer_handle->lane(channel), block);
+    runCollectiveInvocation<CollectiveExecution::MultiCTA>(
+        request, &state->plan, state->collective,
+        [&](cooperative_groups::thread_block block) {
+            return runTreeChannel<T, Op>(request, state, blockIdx.x, block);
         });
-    if (result.succeeded())
-        result = runTreeChannel<T, Op>(request, state, channel, block);
-    finishCollectiveInvocation<CollectiveExecution::MultiCTA>(
-        state->collective, state->plan.remotePeers(), block, result.failed_rank,
-        request.failed_ranks_hint);
 }
 
 template <typename T, ReduceOp Op>
-cudaError_t launchKernel(const AllReduceRequest& request,
-                         TreeAllReduceDeviceState* state, cudaStream_t stream) {
+PGResult<void> launchKernel(const AllReduceRequest& request,
+                            TreeDeviceState* state, cudaStream_t stream) {
     treeAllReduceKernel<T, Op>
-        <<<kMaxDeviceCollectiveChannels, kBlockThreads, 0, stream>>>(request,
-                                                                     state);
-    return cudaGetLastError();
+        <<<kMaxDeviceCollectiveChannels, kTreeBlockThreads, 0, stream>>>(
+            request, state);
+    PG_TRY_CUDA(cudaGetLastError());
+    return {};
 }
 
 template <typename T>
-cudaError_t launchForType(const AllReduceRequest& request,
-                          TreeAllReduceDeviceState* state,
-                          cudaStream_t stream) {
+PGResult<void> launchForType(const AllReduceRequest& request,
+                             TreeDeviceState* state, cudaStream_t stream) {
     switch (request.op) {
         case ReduceOp::Sum:
             return launchKernel<T, ReduceOp::Sum>(request, state, stream);
@@ -161,15 +141,21 @@ cudaError_t launchForType(const AllReduceRequest& request,
         case ReduceOp::Max:
             return launchKernel<T, ReduceOp::Max>(request, state, stream);
         default:
-            return cudaErrorInvalidValue;
+            return makePGError(
+                PGErrorCode::NotSupported,
+                "Tree AllReduce reduction operation is not supported");
     }
 }
 
 }  // namespace
 
-cudaError_t launchTreeAllReduceKernel(const AllReduceRequest& request,
-                                      TreeAllReduceDeviceState* state,
-                                      cudaStream_t stream) {
+PGResult<void> launchTreeAllReduceKernel(const AllReduceRequest& request,
+                                         TreeDeviceState* state,
+                                         cudaStream_t stream) {
+    if (!isDeviceReductionCombinationSupported(request.datatype, request.op))
+        return makePGError(PGErrorCode::NotSupported,
+                           "Tree AllReduce datatype/reduction combination "
+                           "is not supported");
     switch (request.datatype) {
         case DataType::Float16:
             return launchForType<__half>(request, state, stream);
@@ -192,7 +178,8 @@ cudaError_t launchTreeAllReduceKernel(const AllReduceRequest& request,
         case DataType::Bool:
             return launchForType<bool>(request, state, stream);
         default:
-            return cudaErrorInvalidValue;
+            return makePGError(PGErrorCode::NotSupported,
+                               "Tree AllReduce datatype is not supported");
     }
 }
 

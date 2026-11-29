@@ -18,9 +18,6 @@ ctest --test-dir /tmp/mooncake-pg-host-tests --output-on-failure
 The tests cover all group sizes up to the PG capacity, sparse active rank
 mapping, logical child slots, disjoint receive/staging subviews, channel and
 tile coverage, alignment, and capacity boundaries.
-A normal CUDA build additionally provides `pg_tree_runtime_host_test` for
-Coordinator admission, policy regressions and complete recovery update budgets.
-It needs the CUDA build dependencies but does not allocate GPU resources.
 
 ## Tree CUDA Tests
 
