@@ -167,6 +167,23 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 | `MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS` | `10` | Interval between passes that reclaim buckets of objects the master removed; `0` disables reclaim. See {ref}`Reclaim of removed objects <ssd-offload-reclaim>` |
 | `MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS` | `120` | Target time for the passes to check every stored key against the master once. A lap takes longer when passes hit their time limit. |
 
+LRU is the default both for environment-based configuration and for a directly
+constructed `BucketBackendConfig`. Set the policy to `fifo` to retain creation-order
+eviction, or `none` to disable policy-based eviction. LRU adds a relaxed atomic
+access-timestamp update per bucket read by `BatchLoad`, plus eviction-index
+maintenance. Access timestamps are not persisted: recovered buckets start at zero
+and tie-break by bucket ID until reads update them, so ordering after a restart
+initially resembles FIFO.
+
+Eviction reclaims buckets without compacting or moving live payloads. However,
+evicted data may be offloaded again, so the write volume under LRU depends on the
+workload; a higher hit rate alone does not establish lower SSD wear. Compare the
+increase in `mooncake_ssd_write_bytes_total` per completed request alongside hit
+rate using the same replay and settings, changing only the eviction policy.
+Per-drive host-write counters can reveal uneven writes and help assess each
+SSD's endurance budget; this client counter does not measure physical NAND
+writes or device-internal garbage collection.
+
 For `packed` direct bucket writes, each writing thread retains a 4096-byte-aligned buffer
 that grows to fit its largest bucket and is released when the thread exits.
 Only the end of the data file is zero-padded to a 4096-byte boundary; key order,
