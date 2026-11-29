@@ -22,11 +22,6 @@ inline constexpr GlobalRank kInvalidGlobalRank = -1;
 inline constexpr InGroupRank kInvalidInGroupRank = -1;
 inline constexpr uint64_t kInvalidViewEpoch = UINT64_MAX;
 inline constexpr uint32_t kMaxNumRanks = 64;
-// Fixed collective launch and Simple wire layout, shared by admission and
-// kernels.
-inline constexpr uint32_t kMaxDeviceCollectiveChannels = 32;
-inline constexpr uint32_t kSimplePipelineDepth = 2;
-inline constexpr uint64_t kSimplePayloadAlignment = 16;
 
 enum class OpType : uint8_t {
     Unknown = 0,
@@ -66,7 +61,11 @@ enum class DataType : uint8_t {
 
 // Returns zero for an invalid enum value. Public API validation is responsible
 // for rejecting such values before using the result in size arithmetic.
-inline constexpr std::size_t elementSize(DataType datatype) noexcept {
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+    inline constexpr std::size_t
+    elementSize(DataType datatype) noexcept {
     switch (datatype) {
         case DataType::Int8:
         case DataType::Uint8:

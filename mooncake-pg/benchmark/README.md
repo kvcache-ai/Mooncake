@@ -16,7 +16,7 @@ python mooncake-pg/benchmark/pgbench.py \
   --collective all_reduce --backend mooncake --device cuda -g 8 -b 8 -e 128M -f 2
 ```
 
-### Explicit Tree + Simple
+### GPU collective algorithm policy
 
 The Coordinator reads `MOONCAKE_PG_COLLECTIVE_ALGORITHM` at startup. Set it on
 all launched benchmark workers so the Coordinator receives the selection:
@@ -29,14 +29,29 @@ python mooncake-pg/benchmark/pgbench.py \
   --collective all_reduce --backend mooncake --device cuda -g 4 -b 8 -e 128M -f 2
 ```
 
-`tree` requires the group to select the new backend and every active GPU rank
-to advertise compatible Tree/Simple endpoints. Initialization or activation is
-rejected when that requirement fails. CPU groups are unaffected. `auto`, `ring`
-and `oneshot` keep their existing selection and fallback behavior; auto does
-not select Tree. Changing the environment of an existing Coordinator does not
-change its selection.
+With the new backend, an unset, empty, or `auto` value defaults to Ring for
+AllReduce and AllGather. For AllReduce inputs up to 512 KiB, auto selects
+OneShot when every active rank supports it and every ordered pair has a
+reachable, directly addressable route with native atomics.
 
-Tree uses a single NCCL-style binary tree and the shared Simple resources. Its
+A bare `ring`, `oneshot`, `tree`, or `twoshot` sets the AllReduce algorithm
+for all sizes. To select by operation and size, use `op:algo@size`, for example
+`allreduce:twoshot@4MiB,ring;allgather:oneshot@512KiB`. Operations are
+`allreduce` and `allgather`. Tree and TwoShot support AllReduce only. Bounds are
+inclusive and accept bytes or the suffixes `KiB`, `MiB`, and `GiB`. The
+smallest matching bound takes priority. Omit `@size` to cover all remaining
+sizes for an operation. Unspecified sizes above the largest explicit bound and
+other operations retain the automatic policy.
+
+`MOONCAKE_PG_COLLECTIVE_ALGORITHM` applies only to groups that select the new
+GPU backend; legacy GPU groups log a warning and ignore it, and CPU groups are
+unaffected. Every active rank must support each algorithm in the effective
+policy. OneShot and TwoShot also require reachable, directly addressable routes
+with native atomics in both directions. The selected backend and algorithms are
+locked when a group becomes ready; later joiners must satisfy them to activate.
+Changing the environment of an existing Coordinator does not change its policy.
+
+Tree uses a single NCCL-style binary tree and the shared Simple protocol. Its
 CUDA Graph keeps a fixed kernel and reads the latest plan on compatible
 membership changes within the communicator capacity. Captured input addresses,
 count, dtype/op and algorithm remain fixed; changing them requires recapture.
