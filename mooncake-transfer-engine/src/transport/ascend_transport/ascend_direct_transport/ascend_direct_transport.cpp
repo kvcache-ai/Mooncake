@@ -37,16 +37,16 @@ namespace {
 
 constexpr uintptr_t kHccsDeviceMemAlignment = 2 * 1024 * 1024;
 
-int32_t ResolveCurrentEngineId(bool agent_mode) {
-    if (!agent_mode) {
-        return 0;
-    }
-    int32_t current_device_id = 0;
-    if (aclrtGetDevice(&current_device_id) != ACL_ERROR_NONE) {
-        LOG(ERROR) << "aclrtGetDevice failed, errmsg: " << aclGetRecentErrMsg();
+// Avoid aclrtGetDevice on a thread with no context. Registration routing can
+// still select an engine for such background submitters.
+int32_t CurrentEngineIfBound() {
+    aclrtContext context = nullptr;
+    if (aclrtGetCurrentContext(&context) != ACL_ERROR_NONE ||
+        context == nullptr) {
         return -1;
     }
-    return current_device_id;
+    int32_t device = -1;
+    return aclrtGetDevice(&device) == ACL_ERROR_NONE ? device : -1;
 }
 
 int ResolveAscendMemType(const std::string& location, void* addr,
@@ -280,6 +280,37 @@ int AscendDirectTransport::allocateLocalSegmentID() {
     return 0;
 }
 
+int32_t AscendDirectTransport::resolveLocalEngine(
+    const TransferRequest& request) const {
+    // A non-agent transport has one engine, regardless of its ACL device id.
+    if (!agent_mode_) return 0;
+    const int32_t engine = local_memory_routing_.Resolve(
+        reinterpret_cast<uintptr_t>(request.source), request.length,
+        CurrentEngineIfBound);
+    return engine >= 0 &&
+                   static_cast<size_t>(engine) < local_engine_contexts_.size()
+               ? engine
+               : -1;
+}
+
+void AscendDirectTransport::recordLocalMemoryRouting(const BufferDesc& buffer,
+                                                     bool all_engines,
+                                                     bool use_buffer_pool) {
+    if (!agent_mode_) return;
+    std::vector<int32_t> engines;
+    // The pool stages host data inside the selected engine, so unlike direct
+    // registration its caller buffer can be submitted through any local engine.
+    if (all_engines || use_buffer_pool) {
+        for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
+            engines.push_back(static_cast<int32_t>(i));
+        }
+    } else {
+        engines.push_back(buffer.device_id);
+    }
+    local_memory_routing_.Add(buffer.addr, buffer.length, std::move(engines),
+                              buffer.device_id);
+}
+
 Status AscendDirectTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     auto& batch_desc = *((BatchDesc*)(batch_id));
@@ -292,9 +323,15 @@ Status AscendDirectTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
-    const int32_t current_engine_id = ResolveCurrentEngineId(agent_mode_);
-    if (current_engine_id < 0) {
-        return Status::Context("aclrtGetDevice failed");
+    // Preflight every local range before publishing any task in this batch.
+    std::vector<int32_t> engine_ids;
+    engine_ids.reserve(entries.size());
+    for (const auto& request : entries) {
+        const int32_t engine = resolveLocalEngine(request);
+        if (engine < 0) {
+            return Status::Context("Cannot resolve Ascend local memory engine");
+        }
+        engine_ids.push_back(engine);
     }
 
     auto cur_task_size = batch_desc.task_list.size();
@@ -302,12 +339,13 @@ Status AscendDirectTransport::submitTransfer(
     std::vector<Slice*> slice_list;
     slice_list.reserve(entries.size());
 
+    size_t request_index = 0;
     for (auto& request : entries) {
         TransferTask& task = batch_desc.task_list[cur_task_size];
         ++cur_task_size;
         task.total_bytes = request.length;
         Slice* slice = getSliceCache().allocate();
-        InitializeSlice(request, current_engine_id, &task, slice);
+        InitializeSlice(request, engine_ids[request_index++], &task, slice);
         task.slice_list.push_back(slice);
         __sync_fetch_and_add(&task.slice_count, 1);
         slice_list.push_back(slice);
@@ -320,7 +358,7 @@ Status AscendDirectTransport::submitTransfer(
 
 Status AscendDirectTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
-    const int32_t current_engine_id = ResolveCurrentEngineId(agent_mode_);
+    bool routing_failed = false;
     std::vector<Slice*> slice_list;
     slice_list.reserve(task_list.size());
 
@@ -331,17 +369,19 @@ Status AscendDirectTransport::submitTransferTask(
         auto& request = *task.request;
         task.total_bytes = request.length;
         Slice* slice = getSliceCache().allocate();
-        InitializeSlice(request, current_engine_id, &task, slice);
+        const int32_t engine = resolveLocalEngine(request);
+        routing_failed |= engine < 0;
+        InitializeSlice(request, engine, &task, slice);
         task.slice_list.push_back(slice);
         __sync_fetch_and_add(&task.slice_count, 1);
         slice_list.push_back(slice);
     }
 
-    if (current_engine_id < 0) {
+    if (routing_failed) {
         // MultiTransport already published these tasks. Attach every slice
         // before completing any, so rejected tasks cannot look successful.
         for (auto* slice : slice_list) slice->markFailed();
-        return Status::Context("aclrtGetDevice failed");
+        return Status::Context("Cannot resolve Ascend local memory engine");
     }
 
     if (dispatcher_) {
@@ -391,6 +431,10 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
                                                const std::string& location,
                                                bool remote_accessible,
                                                bool update_metadata) {
+    if (!AscendLocalMemoryRouting::ValidRange(reinterpret_cast<uintptr_t>(addr),
+                                              length)) {
+        return ERR_INVALID_ARGUMENT;
+    }
     aclrtContext saved_ctx = nullptr;
     if (aclrtGetCurrentContext(&saved_ctx) != ACL_ERROR_NONE) {
         LOG(ERROR) << "aclrtGetCurrentContext failed, errmsg: "
@@ -450,8 +494,10 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
                           "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0";
             return ERR_INVALID_ARGUMENT;
         }
+        const int32_t registration_engine = buffer_desc.device_id;
         // Register once per engine, keeping every handle under this address.
         // Publish the existing BufferDesc format once all engines are ready.
+        local_memory_routing_.Disable(reinterpret_cast<uintptr_t>(addr));
         int ret = transfer_executor_->registerMem(addr, length, mem_type, false,
                                                   remote_accessible, true);
         if (ret != 0) return ret;
@@ -460,6 +506,12 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
             metadata_->addLocalMemoryBuffer(buffer_desc, false);
         }
         ret = update_metadata ? metadata_->updateLocalSegmentDesc() : 0;
+        if (ret == 0) {
+            // buffer_desc.device_id was changed while publishing each alias;
+            // preserve the original registration device as the default route.
+            buffer_desc.device_id = registration_engine;
+            recordLocalMemoryRouting(buffer_desc, true, false);
+        }
         if (ret != 0) {
             for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
                 metadata_->removeLocalMemoryBuffer(
@@ -474,6 +526,7 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
         return ret;
     }
 
+    local_memory_routing_.Disable(reinterpret_cast<uintptr_t>(addr));
     const int register_ret = transfer_executor_->registerMem(
         addr, length, mem_type, transfer_executor_->getUseBufferPool(),
         remote_accessible);
@@ -484,6 +537,9 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
     const int ret =
         metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
     if (ret == 0) {
+        recordLocalMemoryRouting(buffer_desc, false,
+                                 mem_type == adxl::MEM_HOST &&
+                                     transfer_executor_->getUseBufferPool());
         return 0;
     }
 
@@ -533,10 +589,14 @@ int AscendDirectTransport::unregisterLocalMemory(void* addr,
         }
     });
 
+    // Keep a disabled record on partial failure; retained handles are only
+    // for cleanup and must not be selected for another transfer.
+    local_memory_routing_.Disable(reinterpret_cast<uintptr_t>(addr));
     int ret = transfer_executor_->deregisterMem(addr);
     if (ret != 0) {
         return ret;
     }
+    local_memory_routing_.Remove(reinterpret_cast<uintptr_t>(addr));
     if (single_segment_) {
         // Multi-engine registrations share an address. Remove every record
         // before publishing, after all handles have been deregistered.

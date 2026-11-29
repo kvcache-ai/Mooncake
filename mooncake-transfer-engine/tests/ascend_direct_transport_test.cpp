@@ -644,6 +644,7 @@ static int g_next_handle = 1;
 static int g_connect_count = 0;
 static int g_disconnect_count = 0;
 static int g_transfer_count = 0;
+static std::vector<int> g_transfer_devices;
 static int g_transfer_async_count = 0;
 static int g_register_mem_count = 0;
 static int g_deregister_mem_count = 0;
@@ -691,6 +692,7 @@ void reset() {
     g_connect_count = 0;
     g_disconnect_count = 0;
     g_transfer_count = 0;
+    g_transfer_devices.clear();
     g_transfer_async_count = 0;
     g_register_mem_count = 0;
     g_deregister_mem_count = 0;
@@ -967,6 +969,7 @@ Status AdxlEngine::TransferSync(const AscendString& remote_engine,
 
     std::unique_lock<std::mutex> lock(g_mutex);
     g_transfer_count++;
+    g_transfer_devices.push_back(g_device_id);
     adxl::Status result;
     if (!g_transfer_results.empty()) {
         result = g_transfer_results.front();
@@ -997,6 +1000,7 @@ Status AdxlEngine::TransferAsync(const AscendString& remote_engine,
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_transfer_async_count++;
+        g_transfer_devices.push_back(g_device_id);
         if (!g_transfer_async_results.empty()) {
             result = g_transfer_async_results.front();
             g_transfer_async_results.pop_front();
@@ -1179,6 +1183,16 @@ class AscendDirectTransportTest : public ::testing::Test {
             return nullptr;
         }
         return transport;
+    }
+
+    std::unique_ptr<AscendDirectTransport> createRoutingTransport(
+        bool use_async = false) {
+        globalConfig().ascend_agent_mode = true;
+        ContextManager::getInstance().finalize();
+        mock_acl::set_device_count(4);
+        if (!ContextManager::getInstance().initialize()) return nullptr;
+        setenv("ASCEND_BUFFER_POOL", "0:0", 1);
+        return createTransport(use_async);
     }
 
     struct RemoteSegmentSetup {
@@ -1667,7 +1681,8 @@ TEST_F(AscendDirectTransportTest, DummyReal_RemoteTransfer_Async_Success) {
     globalConfig().ascend_agent_mode = false;
 }
 
-TEST_F(AscendDirectTransportTest, DummyReal_SubmitTransfer_UsesDeviceId) {
+TEST_F(AscendDirectTransportTest,
+       DummyReal_SubmitTransfer_UsesRegisteredEngine) {
     globalConfig().ascend_agent_mode = true;
     unsetenv("HCCL_INTRA_ROCE_ENABLE");
     auto transport = createTransport();
@@ -1681,14 +1696,210 @@ TEST_F(AscendDirectTransportTest, DummyReal_SubmitTransfer_UsesDeviceId) {
               0);
     initTestData(kTransferBufSize);
 
+    g_get_device_result = 1;
     auto result = runLocalCopy(transport.get(), test_buffer_src_,
                                test_buffer_dst_, kTransferBufSize);
+    g_get_device_result = ACL_ERROR_NONE;
     ASSERT_TRUE(result.finished);
-    EXPECT_GE(mock_acl::get_get_device_call_count(), 1)
-        << "submitTransfer in dummy-real mode must call aclrtGetDevice to get "
-           "current device_id for slice dispatch";
+    EXPECT_FALSE(result.failed)
+        << "Registered local memory must route without aclrtGetDevice";
 
     globalConfig().ascend_agent_mode = false;
+}
+
+// The local buffer in READ is the destination; in WRITE it is the source.
+// Both submission APIs must route it independently of the submitter's context.
+TEST_F(AscendDirectTransportTest, RegisteredHostBatchFromFreshWorker) {
+    for (bool roce : {false, true}) {
+        if (roce)
+            setenv("HCCL_INTRA_ROCE_ENABLE", "1", 1);
+        else
+            unsetenv("HCCL_INTRA_ROCE_ENABLE");
+        for (bool async : {false, true}) {
+            for (bool task_entry : {false, true}) {
+                auto transport = createRoutingTransport(async);
+                ASSERT_NE(transport, nullptr);
+                ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+                ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_,
+                                                         kRegisterMemSize,
+                                                         "cpu:0", true, true),
+                          0);
+                ASSERT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
+                ASSERT_EQ(transport->registerLocalMemory(test_buffer_dst_,
+                                                         kRegisterMemSize,
+                                                         "cpu:0", true, true),
+                          0);
+                addRemoteSegment(transport->meta(),
+                                 {1, "remote_server", "192.168.1.200", 40000});
+                std::vector<Transport::TransferRequest> requests(2);
+                for (auto& request : requests) {
+                    request.target_id = 1;
+                    request.target_offset = 0x10000;
+                    request.length = kTransferBufSize;
+                }
+                requests[0].source = test_buffer_src_;
+                requests[0].opcode = Transport::TransferRequest::WRITE;
+                requests[1].source = test_buffer_dst_;
+                requests[1].opcode = Transport::TransferRequest::READ;
+                const auto batch_id = transport->allocateBatchID(2);
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    g_transfer_devices.clear();
+                }
+                std::thread worker([&] {
+                    g_context = nullptr;
+                    g_get_device_result =
+                        1;  // would fail the old submission path
+                    if (task_entry) {
+                        auto& batch = Transport::toBatchDesc(batch_id);
+                        batch.task_list.resize(2);
+                        std::vector<Transport::TransferTask*> tasks;
+                        for (size_t i = 0; i < requests.size(); ++i) {
+                            batch.task_list[i].request = &requests[i];
+                            tasks.push_back(&batch.task_list[i]);
+                        }
+                        ASSERT_TRUE(transport->submitTransferTask(tasks).ok());
+                    } else {
+                        ASSERT_TRUE(
+                            transport->submitTransfer(batch_id, requests).ok());
+                    }
+                    const auto result = waitForTransfer(
+                        transport.get(), batch_id, requests.size());
+                    EXPECT_TRUE(result.finished);
+                    EXPECT_FALSE(result.failed);
+                });
+                worker.join();
+                {
+                    std::lock_guard<std::mutex> lock(g_mutex);
+                    auto devices = g_transfer_devices;
+                    std::sort(devices.begin(), devices.end());
+                    EXPECT_EQ(devices, (std::vector<int>{1, 3}));
+                }
+                EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
+            }
+        }
+    }
+}
+
+TEST_F(AscendDirectTransportTest, RegisteredHostOverridesWrongWorkerContext) {
+    auto transport = createRoutingTransport();
+    ASSERT_NE(transport, nullptr);
+    ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    addRemoteSegment(transport->meta(),
+                     {1, "remote_server", "192.168.1.200", 40000});
+    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+    const auto result = runRemoteTransfer(transport.get(), test_buffer_src_, 1,
+                                          0x10000, kTransferBufSize);
+    EXPECT_TRUE(result.finished);
+    EXPECT_FALSE(result.failed);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ASSERT_FALSE(g_transfer_devices.empty());
+    EXPECT_EQ(g_transfer_devices.back(), 3);
+    EXPECT_EQ(g_context, ContextForDevice(0));
+}
+
+TEST_F(AscendDirectTransportTest,
+       RegisteredHostAllEnginesUsesRegistrationDefault) {
+    globalConfig().ascend_standalone_single_segment = true;
+    auto transport = createRoutingTransport();
+    ASSERT_NE(transport, nullptr);
+    ASSERT_EQ(aclrtSetDevice(2), ACL_ERROR_NONE);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    EXPECT_EQ(adxl_mock::get_register_mem_count(), 4);
+    addRemoteSegment(transport->meta(),
+                     {1, "remote_server", "192.168.1.200", 40000});
+    std::thread worker([&] {
+        g_context = nullptr;
+        g_get_device_result = 1;
+        const auto result = runRemoteTransfer(transport.get(), test_buffer_src_,
+                                              1, 0x10000, kTransferBufSize);
+        EXPECT_TRUE(result.finished);
+        EXPECT_FALSE(result.failed);
+    });
+    worker.join();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ASSERT_FALSE(g_transfer_devices.empty());
+    EXPECT_EQ(g_transfer_devices.back(), 2);
+}
+
+TEST_F(AscendDirectTransportTest, RegisteredHostBufferPoolNeedsNoDirectHandle) {
+    setenv("MC_ASCEND_BUFFER_POOL", "4:8", 1);
+    auto transport = createRoutingTransport();
+    ASSERT_NE(transport, nullptr);
+    ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    EXPECT_EQ(adxl_mock::get_register_mem_count(), 0);
+    addRemoteSegment(transport->meta(),
+                     {1, "remote_server", "192.168.1.200", 40000});
+    std::thread worker([&] {
+        g_context = nullptr;
+        g_get_device_result = 1;
+        const auto result = runRemoteTransfer(transport.get(), test_buffer_src_,
+                                              1, 0x10000, kTransferBufSize);
+        EXPECT_TRUE(result.finished);
+        EXPECT_FALSE(result.failed);
+    });
+    worker.join();
+    std::lock_guard<std::mutex> lock(g_mutex);
+    ASSERT_FALSE(g_transfer_devices.empty());
+    EXPECT_EQ(g_transfer_devices.back(), 3);
+}
+
+TEST_F(AscendDirectTransportTest, UnroutableBatchDoesNotPublishTasks) {
+    auto transport = createRoutingTransport();
+    ASSERT_NE(transport, nullptr);
+    const auto batch_id = transport->allocateBatchID(1);
+    Transport::TransferRequest request{};
+    request.source = test_buffer_src_;
+    request.length = kTransferBufSize;
+    std::thread worker([&] {
+        g_context = nullptr;
+        g_get_device_result = 1;
+        EXPECT_FALSE(transport->submitTransfer(batch_id, {request}).ok());
+    });
+    worker.join();
+    EXPECT_TRUE(Transport::toBatchDesc(batch_id).task_list.empty());
+    EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
+}
+
+TEST_F(AscendDirectTransportTest, UnroutablePublishedBatchFailsEveryTask) {
+    auto transport = createRoutingTransport();
+    ASSERT_NE(transport, nullptr);
+    ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
+    const auto batch_id = transport->allocateBatchID(2);
+    auto& batch = Transport::toBatchDesc(batch_id);
+    batch.task_list.resize(2);
+    std::array<Transport::TransferRequest, 2> requests{};
+    std::vector<Transport::TransferTask*> tasks;
+    for (size_t i = 0; i < requests.size(); ++i) {
+        requests[i].source = test_buffer_src_;
+        requests[i].length = i == 0 ? kTransferBufSize : kRegisterMemSize + 1;
+        batch.task_list[i].request = &requests[i];
+        tasks.push_back(&batch.task_list[i]);
+    }
+    std::thread worker([&] {
+        g_context = nullptr;
+        g_get_device_result = 1;
+        EXPECT_FALSE(transport->submitTransferTask(tasks).ok());
+    });
+    worker.join();
+    for (size_t i = 0; i < requests.size(); ++i) {
+        Transport::TransferStatus status;
+        ASSERT_TRUE(transport->getTransferStatus(batch_id, i, status).ok());
+        EXPECT_EQ(status.s, Transport::FAILED);
+    }
+    EXPECT_EQ(adxl_mock::get_transfer_count(), 0);
+    EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
 }
 
 TEST_F(AscendDirectTransportTest, DummyReal_Memory_RegisterAndUnregister) {
@@ -2808,6 +3019,11 @@ TEST_F(AscendDirectParallelLocalCopyTest,
     // A copy on another engine creates that engine's streams as well; the
     // engines that are still unused keep none.
     ASSERT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
+    // Source registration now selects the local engine, not caller TLS.
+    ASSERT_EQ(transport->unregisterLocalMemory(test_buffer_src_, true), 0);
+    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
+                                             "cpu:0", true, true),
+              0);
     auto second = runHostToDeviceSlices(transport.get(), true, second_dst);
     ASSERT_TRUE(second.finished);
     EXPECT_FALSE(second.failed);
