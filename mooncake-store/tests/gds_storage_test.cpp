@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -36,16 +37,17 @@ class GdsStorageTest : public ::testing::Test {
         explicit FileManager(TransferEngine& engine)
             : GdsStorageManager(engine, UUID{1, 2}) {}
         ~FileManager() { segment_handle_ = static_cast<SegmentHandle>(-1); }
+        static SegmentHandle OpenSegment(TransferEngine&, const std::string&) {
+            return 1;
+        }
+        static SegmentHandle FailOpenSegment(TransferEngine&,
+                                             const std::string&) {
+            return static_cast<SegmentHandle>(-1);
+        }
         auto Open(const std::string& path, uint64_t (*generation)(),
                   bool segment_available = true) {
-            return InitFile(
-                path, kPage, kPage, generation,
-                segment_available
-                ? +[](TransferEngine&,
-                      const std::string&) -> SegmentHandle { return 1; }
-                : +[](TransferEngine&, const std::string&) -> SegmentHandle {
-                      return static_cast<SegmentHandle>(-1);
-                  });
+            return InitFile(path, kPage, kPage, generation,
+                            segment_available ? OpenSegment : FailOpenSegment);
         }
     };
 

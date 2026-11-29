@@ -36,6 +36,13 @@ TEST(RandomTest, FreshNonzeroValuePropagatesEntropyFailure) {
         throw std::runtime_error("entropy unavailable");
     };
     EXPECT_THROW(freshRandomNonzeroUint64(unavailable), std::runtime_error);
+    struct UnreadableEntropy : FixedEntropy {
+        uint64_t operator()() const {
+            throw std::runtime_error("entropy read failed");
+        }
+    };
+    EXPECT_THROW(freshRandomNonzeroUint64([] { return UnreadableEntropy{}; }),
+                 std::runtime_error);
 }
 
 TEST(RandomTest, ReusesEngineWithinThread) {
