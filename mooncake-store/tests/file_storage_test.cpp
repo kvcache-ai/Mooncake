@@ -1073,10 +1073,10 @@ class FileStorageTest : public ::testing::Test {
         config.total_size_limit = 64 * 1024 * 1024;
         config.use_uring = true;
 
-        testing::internal::CaptureStderr();
+        ::testing::internal::CaptureStderr();
         FileStorage storage(config, nullptr, "localhost:9003", nullptr,
                             [] { return false; });
-        const auto log = testing::internal::GetCapturedStderr();
+        const auto log = ::testing::internal::GetCapturedStderr();
         EXPECT_NE(log.find("unavailable; using POSIX file I/O"),
                   std::string::npos);
         EXPECT_TRUE(config.use_uring);
