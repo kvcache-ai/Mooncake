@@ -183,6 +183,75 @@ TEST_F(MasterServiceTest,
     EXPECT_TRUE(remaining->replicas[0].is_memory_replica());
 }
 
+TEST_F(MasterServiceTest,
+       GdsLateRegistrationAndUnregistrationPreserveActiveGeneration) {
+    MasterService service;
+    const auto owner = generate_uuid();
+    const auto& tenant = TenantId::Default();
+    const std::string storage = "same-file";
+    const std::string key = "same-key";
+    constexpr uint64_t generation_a = 7;
+    constexpr uint64_t generation_b = (uint64_t{1} << 32) | generation_a;
+    ReplicateConfig config;
+    config.replica_num = 1;
+    GdsDescriptor a{owner, storage, generation_a, 0, 4096, 4096};
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, storage, generation_a));
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {key}, {a}, config, tenant)
+            .at(0));
+    ASSERT_TRUE(service.PutEnd(owner, key, tenant, ReplicaType::GDS));
+    ASSERT_TRUE(service.GetReplicaList(key, tenant));
+    ASSERT_TRUE(service.UnregisterGdsStorage(owner, storage, generation_a));
+    auto removed = service.GetReplicaList(key, tenant);
+    ASSERT_FALSE(removed);
+    EXPECT_EQ(removed.error(), ErrorCode::OBJECT_NOT_FOUND);
+
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, storage, generation_b));
+    auto epoch = service.GetGdsWriteEpoch(owner, storage, generation_b);
+    ASSERT_TRUE(epoch);
+    auto b = a;
+    b.storage_generation = generation_b;
+    b.write_token = GdsWriteToken{*epoch, 1};
+    ASSERT_TRUE(
+        service.BatchCreateGdsOnlyObjects(owner, {key}, {b}, config, tenant)
+            .at(0));
+    ASSERT_TRUE(service
+                    .BatchFinalizeGdsWrites(owner,
+                                            {ObjectMeta{key, std::nullopt}},
+                                            {b}, ReplicaType::GDS, true, tenant)
+                    .at(0));
+    auto published = service.GetReplicaList(key, tenant);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(published->replicas.size(), 1u);
+    const auto replica_id = published->replicas.front().id;
+    auto expect_b_readable = [&] {
+        auto read = service.GetReplicaList(key, tenant);
+        ASSERT_TRUE(read);
+        ASSERT_EQ(read->replicas.size(), 1u);
+        const auto& surviving = read->replicas.front();
+        ASSERT_TRUE(surviving.is_gds_replica());
+        EXPECT_EQ(surviving.id, replica_id);
+        EXPECT_EQ(surviving.get_gds_descriptor(), b);
+        auto current_epoch =
+            service.GetGdsWriteEpoch(owner, storage, generation_b);
+        ASSERT_TRUE(current_epoch);
+        EXPECT_EQ(*current_epoch, *epoch);
+    };
+
+    auto late_register =
+        service.RegisterGdsStorage(owner, storage, generation_a);
+    ASSERT_FALSE(late_register);
+    EXPECT_EQ(late_register.error(), ErrorCode::INVALID_PARAMS);
+    expect_b_readable();
+    auto late_unregister =
+        service.UnregisterGdsStorage(owner, storage, generation_a);
+    ASSERT_FALSE(late_unregister);
+    EXPECT_EQ(late_unregister.error(), ErrorCode::INVALID_PARAMS);
+    expect_b_readable();
+    ASSERT_TRUE(service.RegisterGdsStorage(owner, storage, generation_b));
+    expect_b_readable();
+}
+
 TEST_F(MasterServiceTest, GdsFencedReclaimRejectsLateWritesToReusedExtent) {
     MasterService service;
     const auto owner = generate_uuid();

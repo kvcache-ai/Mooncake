@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <string>
 #include <thread>
@@ -87,10 +88,12 @@ TEST(GdsDescriptorWireTest, FencedBatchesRoundTripAndLegacyStartsHaveNoToken) {
 }
 
 TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
-    GdsDescriptor d{generate_uuid(), "store", 3, 4096, 4096, 4096};
+    GdsDescriptor d{
+        generate_uuid(), "store", (uint64_t{1} << 32) + 1, 4096, 4096, 4096};
     Replica::Descriptor tokenless;
     tokenless.set_gds_descriptor(d);
     tokenless.status = ReplicaStatus::COMPLETE;
+    d.storage_generation = std::numeric_limits<uint64_t>::max();
     d.write_token = GdsWriteToken{generate_uuid(), 21, 19};
     Replica::Descriptor fenced = tokenless;
     fenced.set_gds_descriptor(d);
@@ -102,7 +105,13 @@ TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
 
     Replica::Descriptor plain = tokenless;
     plain.descriptor_variant = DiskDescriptor{"/disk/key", 42};
-    GetReplicaListResponse query({plain, fenced, tokenless, fenced}, 88, 17);
+    auto high_bit = d;
+    high_bit.storage_generation = uint64_t{1} << 63;
+    high_bit.write_token->allocation_id = 22;
+    auto high_bit_replica = fenced;
+    high_bit_replica.set_gds_descriptor(high_bit);
+    GetReplicaListResponse query({plain, fenced, tokenless, high_bit_replica},
+                                 88, 17);
     query.resolved_tenant_id = "tenant";
     using BatchResponse =
         std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>;
@@ -120,8 +129,10 @@ TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
     ASSERT_TRUE(result.replicas[1].is_gds_replica());
     EXPECT_EQ(result.replicas[1].get_gds_descriptor(), d);
     ASSERT_TRUE(result.replicas[2].is_gds_replica());
-    EXPECT_FALSE(result.replicas[2].get_gds_descriptor().write_token);
-    EXPECT_EQ(result.replicas[3].get_gds_descriptor(), d);
+    EXPECT_EQ(result.replicas[2].get_gds_descriptor(),
+              tokenless.get_gds_descriptor());
+    ASSERT_TRUE(result.replicas[3].is_gds_replica());
+    EXPECT_EQ(result.replicas[3].get_gds_descriptor(), high_bit);
     EXPECT_EQ(result.lease_ttl_ms, 88u);
     EXPECT_EQ(result.object_checksum, 17u);
 
@@ -140,7 +151,9 @@ TEST(GdsDescriptorWireTest, ReplicaQueriesPreserveFencesAndTokenlessEntries) {
         struct_pack::serialize(*legacy));
     ASSERT_TRUE(restored);
     ASSERT_TRUE(restored->is_gds_replica());
-    EXPECT_EQ(restored->get_gds_descriptor(), tokenless.get_gds_descriptor());
+    auto expected_legacy = d;
+    expected_legacy.write_token.reset();
+    EXPECT_EQ(restored->get_gds_descriptor(), expected_legacy);
 }
 
 TEST(GdsDescriptorWireTest, LegacyReadersNeverReceiveTheBackingFile) {
