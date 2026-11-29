@@ -503,7 +503,23 @@ int TcpTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
             return desc.shm_name.empty();
 #endif
         };
-    return metadata_->removeLocalMemoryBuffer(addr, own_desc, update_metadata);
+    std::lock_guard lock(unregister_mutex_);
+    const int rc = metadata_->removeLocalMemoryBuffer(addr, own_desc, false);
+    if (!update_metadata ||
+        (rc != 0 && (rc != ERR_ADDRESS_NOT_REGISTERED ||
+                     !pending_unregister_publications_.contains(addr)))) {
+        return rc;
+    }
+
+    // The local descriptor is removed before publication. A miss during a
+    // retry does not confirm that peers can no longer discover the buffer.
+    const int publish_rc = metadata_->updateLocalSegmentDesc();
+    if (publish_rc == 0) {
+        pending_unregister_publications_.erase(addr);
+    } else {
+        pending_unregister_publications_.insert(addr);
+    }
+    return publish_rc;
 }
 
 int TcpTransport::registerLocalMemoryBatch(

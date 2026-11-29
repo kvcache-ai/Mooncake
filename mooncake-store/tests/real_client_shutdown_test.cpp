@@ -8,15 +8,64 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 
 #include "file_storage.h"
 #include "real_client.h"
 #include "test_server_helpers.h"
+#include "transfer_metadata_plugin.h"
 
 namespace mooncake {
 #ifdef MOONCAKE_TEST_WRAP_UNREGISTER
 namespace {
 std::atomic<void*> failed_unregister_address{nullptr};
+constexpr char kStagingMetadataUri[] = "http://staging-test.invalid/metadata";
+
+class StagingMetadataStore final : public MetadataStoragePlugin {
+   public:
+    bool get(const std::string& key, Json::Value& value) override {
+        std::lock_guard lock(mutex_);
+        auto it = values_.find(key);
+        if (it == values_.end()) return false;
+        value = it->second;
+        return true;
+    }
+    bool set(const std::string& key, const Json::Value& value) override {
+        std::lock_guard lock(mutex_);
+        if (fail_segment_publish && key.find("/ram/") != std::string::npos) {
+            ++failed_publishes;
+            return false;
+        }
+        values_[key] = value;
+        return true;
+    }
+    bool remove(const std::string& key) override {
+        std::lock_guard lock(mutex_);
+        values_.erase(key);
+        return true;
+    }
+    std::atomic<bool> fail_segment_publish{false};
+    std::atomic<int> failed_publishes{0};
+
+   private:
+    std::mutex mutex_;
+    std::unordered_map<std::string, Json::Value> values_;
+};
+std::shared_ptr<StagingMetadataStore> staging_metadata_store;
+}  // namespace
+extern "C" std::shared_ptr<MetadataStoragePlugin>
+RealMetadataPlugin(const std::string&) asm(
+    "__real__ZN8mooncake21MetadataStoragePlugin6CreateERKNSt7__cxx1112basic_"
+    "stringIcSt11char_traitsIcESaIcEEE");
+extern "C" std::shared_ptr<MetadataStoragePlugin>
+WrapMetadataPlugin(const std::string&) asm(
+    "__wrap__ZN8mooncake21MetadataStoragePlugin6CreateERKNSt7__cxx1112basic_"
+    "stringIcSt11char_traitsIcESaIcEEE");
+extern "C" std::shared_ptr<MetadataStoragePlugin> WrapMetadataPlugin(
+    const std::string& uri) {
+    if (uri == kStagingMetadataUri) return staging_metadata_store;
+    return RealMetadataPlugin(uri);
 }
 extern "C" tl::expected<void, ErrorCode>
 __real__ZN8mooncake6Client21unregisterLocalMemoryEPvb(Client*, void*, bool);
@@ -130,8 +179,7 @@ TEST_F(RealClientShutdownTest, ConcurrentCloseWaitsForStorageRescan) {
 }
 
 #ifdef MOONCAKE_TEST_WRAP_UNREGISTER
-TEST_F(RealClientShutdownTest,
-       FailedStagingUnregisterRetainsOwnersAndRetries) {
+TEST_F(RealClientShutdownTest, FailedStagingUnregisterRetainsOwnersAndRetries) {
     ASSERT_TRUE(FileStorageShutdownTestPeer::Register(*client->file_storage_));
     auto allocator =
         FileStorageShutdownTestPeer::Allocator(*client->file_storage_);
@@ -250,5 +298,62 @@ TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {
     master.Stop();
     std::filesystem::remove_all(path);
 }
+
+#ifdef MOONCAKE_TEST_WRAP_UNREGISTER
+TEST(FileStorageShutdownTest, RetriesFailedStagingMetadataPublication) {
+    staging_metadata_store = std::make_shared<StagingMetadataStore>();
+    auto published = staging_metadata_store;
+    testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    auto engine = std::make_shared<TransferEngine>(false);
+    const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(engine->init(kStagingMetadataUri, endpoint, "127.0.0.1", 0), 0);
+    ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
+    auto created =
+        Client::Create(endpoint, kStagingMetadataUri, "tcp", std::nullopt,
+                       master.master_address(), engine);
+    ASSERT_TRUE(created);
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.local_buffer_size = 1024 * 1024;
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_staging_publish_" + std::to_string(getFreeTcpPort()));
+    config.storage_filepath = path.string();
+    std::filesystem::create_directories(path);
+    {
+        FileStorage storage(config, *created, endpoint);
+        void* addr = FileStorageShutdownTestPeer::Staging(storage);
+        ASSERT_TRUE(FileStorageShutdownTestPeer::Register(storage));
+        auto contains = [addr](const auto& desc) {
+            return desc &&
+                   std::any_of(desc->buffers.begin(), desc->buffers.end(),
+                               [addr](const auto& buffer) {
+                                   return buffer.addr ==
+                                          reinterpret_cast<uintptr_t>(addr);
+                               });
+        };
+        const auto metadata = engine->getMetadata();
+        auto remote_contains = [&] {
+            return contains(metadata->getSegmentDesc(endpoint));
+        };
+        ASSERT_TRUE(remote_contains());
+        published->fail_segment_publish = true;
+        EXPECT_FALSE(storage.Shutdown());
+        EXPECT_FALSE(contains(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)));
+        EXPECT_TRUE(remote_contains());
+        EXPECT_FALSE(storage.Shutdown());
+        EXPECT_GE(published->failed_publishes.load(), 2);
+        EXPECT_TRUE(remote_contains());
+        published->fail_segment_publish = false;
+        EXPECT_TRUE(storage.Shutdown());
+        EXPECT_FALSE(remote_contains());
+        const int registered = engine->registerLocalMemory(
+            addr, config.local_buffer_size, "cpu:0", true, true);
+        EXPECT_EQ(registered, 0);
+        if (registered == 0) EXPECT_EQ(engine->unregisterLocalMemory(addr), 0);
+    }
+    std::filesystem::remove_all(path);
+}
+#endif
 }  // namespace
 }  // namespace mooncake

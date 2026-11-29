@@ -1558,7 +1558,6 @@ class RealClient : public PyClient {
     // must hold dummy_client_mutex_. Failures stay quarantined; returns OK
     // only when nothing remains quarantined.
     ErrorCode RetryQuarantinedShmsLocked();
-
 };
 
 }  // namespace mooncake

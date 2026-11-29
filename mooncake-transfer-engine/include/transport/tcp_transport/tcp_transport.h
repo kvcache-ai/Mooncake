@@ -32,6 +32,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -216,6 +217,8 @@ class TcpTransport : public Transport {
     std::unique_ptr<TcpIoPool> io_pool_;
     size_t num_io_threads_ = 1;
     bool enable_connection_pool_ = true;
+    std::mutex unregister_mutex_;
+    std::unordered_set<void *> pending_unregister_publications_;
 
     // Client-side bounded work queues and fixed connection lanes.
     struct ConnectionKey {
