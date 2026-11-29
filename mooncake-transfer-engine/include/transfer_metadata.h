@@ -59,7 +59,7 @@ class TransferMetadata {
    public:
     struct DeviceDesc {
         std::string name;
-        uint32_t lid;
+        uint32_t lid{0};
         std::string gid;
         std::string eid;  // for ub
 
@@ -85,7 +85,7 @@ class TransferMetadata {
         std::vector<mr_key_t> lkey;  // for rdma/efa
         std::vector<mr_key_t> rkey;  // for rdma/efa
         std::string shm_name;  // nvlink/hip IPC blob, or POSIX shm object name
-        uint64_t offset;       // for cxl
+        uint64_t offset{0};    // for cxl
         std::vector<std::string> tseg;      // for ub/urma
         std::vector<uint32_t> l_seg_index;  // for ub/urma
 
