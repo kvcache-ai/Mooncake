@@ -2460,6 +2460,31 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
     return first_error;
 }
 
+int RealClient::mountBufferSegment(void *buffer, size_t size,
+                                   const std::string &protocol,
+                                   const std::string &location,
+                                   std::vector<std::string> &out_segment_ids) {
+    if (!client_) {
+        LOG(ERROR) << "Client not initialized";
+        return -1;
+    }
+    auto result =
+        client_->MountSegmentAndGetId(buffer, size, protocol, location);
+    if (!result.has_value()) {
+        LOG(ERROR) << "MountSegmentAndGetId failed for buffer " << buffer
+                   << " size " << size << ": " << toString(result.error());
+        return static_cast<int>(result.error());
+    }
+    std::string segment_id = UuidToString(result.value());
+    {
+        // No mmap_base: unmountSegment() then leaves the memory to its owner.
+        std::lock_guard<std::mutex> lock(mounted_segment_records_mutex_);
+        mounted_segment_records_[segment_id] = {nullptr, size, ""};
+    }
+    out_segment_ids = {std::move(segment_id)};
+    return 0;
+}
+
 int RealClient::allocateAndMountSegment(
     size_t size, const std::string &protocol, const std::string &location,
     std::vector<std::string> &out_segment_ids, size_t *out_allocated_size) {
