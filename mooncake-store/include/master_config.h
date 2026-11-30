@@ -8,7 +8,9 @@
 #include <glog/logging.h>
 
 #include "config/metrics_bootstrap_config.h"
+#include "config/offload_config.h"
 #include "config_helper.h"
+#include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
 
 namespace mooncake {
@@ -138,6 +140,8 @@ struct MasterConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
 
     std::string cluster_id;
@@ -283,6 +287,8 @@ class MasterServiceSupervisorConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
     std::string local_hostname = "0.0.0.0:50051";
     std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -430,6 +436,8 @@ class MasterServiceSupervisorConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec;
         local_hostname = rpc_address + ":" + std::to_string(rpc_port);
         cluster_id = config.cluster_id;
@@ -547,6 +555,15 @@ class MasterServiceSupervisorConfig {
         if (!rpc_thread_num.IsSet()) {
             throw std::runtime_error("rpc_thread_num is not set");
         }
+        OffloadConfig{
+            .enable_offload =
+                enable_offload.IsSet() ? bool(enable_offload) : false,
+            .offload_on_evict = offload_on_evict,
+            .offload_force_evict = offload_force_evict,
+            .offloading_queue_limit = offloading_queue_limit,
+            .offload_cap_ratio = offload_cap_ratio,
+        }
+            .Validate();
     }
 };
 
@@ -618,6 +635,8 @@ class WrappedMasterServiceConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
     std::string root_fs_dir = DEFAULT_ROOT_FS_DIR;
     int64_t global_file_segment_size = DEFAULT_GLOBAL_FILE_SEGMENT_SIZE;
@@ -723,6 +742,8 @@ class WrappedMasterServiceConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -856,6 +877,8 @@ class WrappedMasterServiceConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -929,6 +952,8 @@ class MasterServiceConfigBuilder {
     uint64_t oplog_prune_max_batches_per_second_ = 50;
     int oplog_poll_interval_ms_ = 1000;
     uint32_t oplog_batch_max_entries_ = 1024;
+    uint32_t oplog_standby_max_batches_per_poll_ =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint64_t restore_repair_durable_timeout_ms_ =
         DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id_ = DEFAULT_CLUSTER_ID;
@@ -1137,6 +1162,12 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_oplog_standby_max_batches_per_poll(
+        uint32_t batches) {
+        oplog_standby_max_batches_per_poll_ = batches;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_restore_repair_durable_timeout_ms(
         uint64_t timeout_ms) {
         restore_repair_durable_timeout_ms_ = timeout_ms;
@@ -1305,11 +1336,7 @@ class MasterServiceConfig {
     uint32_t nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha = false;
-    bool enable_offload = false;
-    bool offload_on_evict = false;
-    bool offload_force_evict = false;
-    size_t offloading_queue_limit = 50000;
-    double offload_cap_ratio = 0.5;
+    OffloadConfig offload_config;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1343,6 +1370,8 @@ class MasterServiceConfig {
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint64_t restore_repair_durable_timeout_ms =
         DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -1401,11 +1430,11 @@ class MasterServiceConfig {
         nof_heartbeat_failures_threshold =
             config.nof_heartbeat_failures_threshold;
         enable_ha = config.enable_ha;
-        enable_offload = config.enable_offload;
-        offload_on_evict = config.offload_on_evict;
-        offload_force_evict = config.offload_force_evict;
-        offloading_queue_limit = config.offloading_queue_limit;
-        offload_cap_ratio = config.offload_cap_ratio;
+        offload_config.enable_offload = config.enable_offload;
+        offload_config.offload_on_evict = config.offload_on_evict;
+        offload_config.offload_force_evict = config.offload_force_evict;
+        offload_config.offloading_queue_limit = config.offloading_queue_limit;
+        offload_config.offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1444,6 +1473,8 @@ class MasterServiceConfig {
             config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -1478,6 +1509,8 @@ class MasterServiceConfig {
         enable_cxl = config.enable_cxl;
     }
 
+    void Validate() const { offload_config.Validate(); }
+
     // Static factory method to create a builder
     static MasterServiceConfigBuilder builder();
 };
@@ -1511,7 +1544,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_heartbeat_probe_timeout_ms = nof_heartbeat_probe_timeout_ms_;
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;
     config.enable_ha = enable_ha_;
-    config.enable_offload = enable_offload_;
+    config.offload_config.enable_offload = enable_offload_;
     config.ha_backend_type = ha_backend_type_;
     config.ha_backend_connstring = ha_backend_connstring_;
     config.ha_redis_expected_replicas_per_shard =
@@ -1527,6 +1560,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
         oplog_prune_max_batches_per_second_;
     config.oplog_poll_interval_ms = oplog_poll_interval_ms_;
     config.oplog_batch_max_entries = oplog_batch_max_entries_;
+    config.oplog_standby_max_batches_per_poll =
+        oplog_standby_max_batches_per_poll_;
     config.restore_repair_durable_timeout_ms =
         restore_repair_durable_timeout_ms_;
     config.cluster_id = cluster_id_;

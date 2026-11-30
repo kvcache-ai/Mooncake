@@ -3,6 +3,7 @@
 
 #include <atomic>  // For std::atomic
 #include <chrono>  // For std::chrono
+#include <cmath>
 #include <csignal>
 #include <cstdlib>  // For std::getenv
 #include <fstream>  // For std::ifstream
@@ -17,12 +18,14 @@
 
 #include "allocator_status.h"
 #include "config/metrics_bootstrap_config_loader.h"
+#include "config/offload_config.h"
 #include "config/rpc_protocol_config.h"
 #include "default_config.h"
 #include "duration_utils.h"
 #include "etcd_helper.h"
 #include "ha/ha_types.h"
 #include "ha/leadership/master_service_supervisor.h"
+#include "ha/oplog/oplog_batch_config.h"
 #include "ha/snapshot/batch_oplog/config.h"
 
 #include "http_metadata_server.h"
@@ -276,17 +279,17 @@ DEFINE_validator(offloading_queue_limit, [](const char* flagname,
                                             uint64_t value) {
     // Zero would cause PushOffloadingQueue to always return
     // KEYS_ULTRA_LIMIT, disabling offload entirely. The upper
-    // bound (1e8) keeps `offloading_queue_limit_ *
-    // offload_cap_ratio_` well within signed long range to
-    // avoid overflow when computing offload_cap in
-    // BatchEvict / EvictNamespaceMemory.
+    // bound keeps `offloading_queue_limit * offload_cap_ratio`
+    // well within signed long range to avoid overflow when
+    // computing offload_cap in BatchEvict / EvictNamespaceMemory.
     if (value == 0) {
         LOG(FATAL) << "offloading_queue_limit must be greater than 0";
         return false;
     }
-    if (value > 100'000'000ULL) {
+    if (value > mooncake::OffloadConfig::kMaxOffloadingQueueLimit) {
         LOG(FATAL) << "offloading_queue_limit must be <= "
-                      "100000000 to avoid overflow";
+                   << mooncake::OffloadConfig::kMaxOffloadingQueueLimit
+                   << " to avoid overflow";
         return false;
     }
     return true;
@@ -296,7 +299,7 @@ DEFINE_double(offload_cap_ratio, 0.5,
               "Controls how many objects can be queued for offload in a single "
               "eviction cycle before falling back to force-evict");
 DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
-    if (value < 0.0 || value > 1.0) {
+    if (std::isnan(value) || value < 0.0 || value > 1.0) {
         LOG(FATAL) << "offload_cap_ratio must be between 0.0 and 1.0";
         return false;
     }
@@ -436,6 +439,10 @@ DEFINE_int32(oplog_poll_interval_ms, 1000,
 DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum number of committed/reserved entries in the open "
               "batch-record OpLog waiting batch.");
+DEFINE_uint32(oplog_standby_max_batches_per_poll,
+              mooncake::kDefaultOpLogStandbyMaxBatchesPerPoll,
+              "Maximum number of durable batch records fetched per standby "
+              "poll.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
 
@@ -764,6 +771,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
+    default_config.GetUInt32("oplog_standby_max_batches_per_poll",
+                             &master_config.oplog_standby_max_batches_per_poll,
+                             FLAGS_oplog_standby_max_batches_per_poll);
     default_config.GetUInt32("batch_oplog_retry_timeout_sec",
                              &master_config.batch_oplog_retry_timeout_sec,
                              FLAGS_batch_oplog_retry_timeout_sec);
@@ -1305,6 +1315,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
     }
+    if ((google::GetCommandLineFlagInfo("oplog_standby_max_batches_per_poll",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_standby_max_batches_per_poll =
+            FLAGS_oplog_standby_max_batches_per_poll;
+    }
     if ((google::GetCommandLineFlagInfo("batch_oplog_retry_timeout_sec",
                                         &info) &&
          !info.is_default) ||
@@ -1614,6 +1631,10 @@ int main(int argc, char* argv[]) {
     }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;
+        return 1;
+    }
+    if (master_config.oplog_standby_max_batches_per_poll == 0) {
+        LOG(FATAL) << "oplog_standby_max_batches_per_poll must be positive";
         return 1;
     }
     if (!master_config.enable_ha && (!ha_backend_connstring.empty() ||

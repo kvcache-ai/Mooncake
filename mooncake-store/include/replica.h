@@ -140,9 +140,6 @@ struct ReplicateConfig {
         per_key_preferred_hca_names;
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
-    // Per-key KV cache kind, aligned with the request's keys. Absent means
-    // every key is UNSPECIFIED, which keeps the legacy eviction behavior.
-    struct_pack::compatible<std::vector<KVCacheKind>, 5> kv_cache_kinds;
 
     bool HasPerKeyHints() const {
         return group_ids || session_ids || residency_affinity_ids ||
@@ -219,6 +216,18 @@ struct ReplicateConfig {
         }
         return ForKeySubset(shard_indices);
     }
+
+    // Versioned RPC additions: physical identity is separate from host_id and
+    // from the returned replica's routable transport endpoint. Version 4 is
+    // reserved for upstream residency affinity; placement starts at version 5.
+    struct_pack::compatible<std::string, 5> requester_self_id;
+    struct_pack::compatible<std::string, 5> fabric_domain;
+    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
+    // Per-key KV cache kind, aligned with the request's keys. Absent means
+    // every key is UNSPECIFIED, which keeps the legacy eviction behavior.
+    // Version 5 is physical placement on main, so the kind is the next
+    // extension and stays behind those fields on the wire.
+    struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -317,6 +326,12 @@ struct ReplicateConfig {
         }
         if (!config.host_id.empty()) {
             os << ", host_id: " << config.host_id;
+        }
+        if (config.requester_self_id) {
+            os << ", requester_self_id: " << *config.requester_self_id;
+        }
+        if (config.fabric_domain) {
+            os << ", fabric_domain: " << *config.fabric_domain;
         }
         if (config.group_ids.has_value()) {
             os << ", group_ids: [";

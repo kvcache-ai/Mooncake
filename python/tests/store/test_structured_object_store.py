@@ -2654,6 +2654,22 @@ def test_dataproto_matrix_row_only_uses_one_ranged_call() -> None:
     assert store.get_into_ranges_calls == before_calls + 1
 
 
+def test_batched_ranges_handle_empty_chunks_and_preserve_fragment_cap() -> None:
+    store, transfer = make_transfer(buffer_pool=FakeBufferPool())
+    parts = [b"", b"ab", b"", b"cde", b""]
+    chunks = []
+    for index, data in enumerate(parts):
+        key = f"part-{index}"
+        store.objects[key] = data
+        chunks.append({"key": key, "bytes": len(data)})
+    requests = [({"chunks": chunks}, [(2, 0, 3), (1, 3, 2), (2, 5, 1)])]
+
+    assert transfer._transport.read_payload_ranges_batch(requests, 3) is None
+    assert store.get_into_ranges_calls == 0
+    assert transfer._transport.read_payload_ranges_batch(requests, 4) == [b"cdebcc"]
+    assert store.get_into_ranges_calls == 1
+
+
 def test_dataproto_matrix_range_cap_falls_back(monkeypatch) -> None:
     store, transfer = make_transfer(buffer_pool=FakeBufferPool())
     matrix = np.arange(48, dtype=np.int16).reshape(6, 8)
@@ -5311,3 +5327,95 @@ def test_kv_kind_survives_structured_physical_key_expansion(group_ids):
         config.kv_cache_kinds = kinds
         with pytest.raises(ValueError, match="kv_cache_kinds"):
             sos._config_for_grouped_keys(config, 2)
+
+
+def test_dataproto_indexed_copy_fallback_preserves_bytes_and_reuses_chunk() -> None:
+    store, transfer = make_transfer(PlainStore())
+    values = np.arange(49, 58, dtype=np.uint8)
+    ref = transfer.put_dataproto(
+        SimpleDataProto(batch={"field": values}), chunk_bytes=4
+    )
+    chunks = ref.stage_refs["default"].manifest["buffers"]["batch.field"]["chunks"]
+    chunk_index_by_key = {chunk["key"]: idx for idx, chunk in enumerate(chunks)}
+
+    rows = [0, 2, 2, 5, 0]
+    destination = np.empty_like(values[rows])
+    store.events.clear()
+
+    result = transfer.get_dataproto(ref, rows=rows, destinations={"field": destination})
+
+    assert result["batch"]["field"] is destination
+    assert np.array_equal(destination, values[rows])
+    payload_chunk_gets = [
+        chunk_index_by_key[key]
+        for op, key in store.events
+        if op == "get" and key in chunk_index_by_key
+    ]
+    assert payload_chunk_gets == [0, 1, 0]
+
+    # Empty selection performs zero payload chunk fetches.
+    empty_dst = np.empty((0,), dtype=np.uint8)
+    store.events.clear()
+    empty_result = transfer.get_dataproto(
+        ref, rows=[], destinations={"field": empty_dst}
+    )
+    assert empty_result["batch"]["field"] is empty_dst
+    assert empty_dst.shape == (0,)
+    assert not [
+        key for op, key in store.events if op == "get" and key in chunk_index_by_key
+    ]
+
+
+def test_dataproto_indexed_copy_fallback_handles_binary_int16_bytearray_and_short_read() -> (
+    None
+):
+    store, transfer = make_transfer(PlainStore())
+    binary = np.array([-32768, -1, 0x01FF, 0x7F00, 12345, -256], dtype=np.int16)
+    ref = transfer.put_dataproto(
+        SimpleDataProto(batch={"field": binary}), chunk_bytes=4
+    )
+    payload_spec = ref.stage_refs["default"].manifest["buffers"]["batch.field"]
+    chunks = payload_spec["chunks"]
+    chunk_index_by_key = {chunk["key"]: idx for idx, chunk in enumerate(chunks)}
+
+    rows = [5, 0, 0, 3, 2, 2, 5]
+    expected = binary[rows]
+
+    # Explicit NumPy destination with non-ASCII binary bytes, reverse & duplicate rows.
+    destination = np.empty_like(expected)
+    store.events.clear()
+    transfer.get_dataproto(ref, rows=rows, destinations={"field": destination})
+    assert np.array_equal(destination, expected)
+    payload_chunk_gets = [
+        chunk_index_by_key[key]
+        for op, key in store.events
+        if op == "get" and key in chunk_index_by_key
+    ]
+    assert payload_chunk_gets == [2, 0, 1, 2]
+
+    # Implicit allocation path matches as well.
+    inferred = transfer.get_dataproto(ref, rows=rows)
+    assert np.array_equal(inferred["batch"]["field"], expected)
+
+    # Direct bytearray destination path preserves exact bytes, reuses consecutive chunks,
+    # and releases exported memoryviews cleanly so the bytearray remains resizable.
+    raw_dst = bytearray(expected.nbytes)
+    ranges = [(row * 2, idx * 2, 2) for idx, row in enumerate(rows)]
+    store.events.clear()
+    transfer._bundle_store.read_payload_ranges_into_bytearray(
+        payload_spec, raw_dst, ranges
+    )
+    assert bytes(raw_dst) == expected.tobytes()
+    assert [
+        chunk_index_by_key[key]
+        for op, key in store.events
+        if op == "get" and key in chunk_index_by_key
+    ] == [2, 0, 1, 2]
+    raw_dst.append(0)
+    assert len(raw_dst) == expected.nbytes + 1
+
+    # Truncated chunk still raises RuntimeError instead of silently writing short data.
+    truncated_key = chunks[0]["key"]
+    store.objects[truncated_key] = store.objects[truncated_key][:-1]
+    with pytest.raises(RuntimeError, match="expected 4 bytes, got 3"):
+        transfer.get_dataproto(ref, rows=[0, 0])

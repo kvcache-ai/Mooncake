@@ -204,6 +204,34 @@ struct LegacyReplicateConfigWithoutKind {
     std::optional<std::vector<std::string>> group_ids;
 };
 
+// Main's ReplicateConfig after physical placement (compatible version 5) and
+// before kv_cache_kinds. The kind field must stay a later extension so these
+// bytes still decode.
+struct PlacementReplicateConfig {
+    size_t replica_num{1};
+    size_t nof_replica_num{0};
+    size_t dfs_replica_num{0};
+    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
+    std::optional<uint64_t> soft_pin_ttl_ms;
+    bool with_hard_pin{false};
+    std::vector<std::string> preferred_segments;
+    std::string preferred_segment;
+    std::vector<std::string> preferred_nof_segments;
+    bool prefer_alloc_in_same_node{false};
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    std::string host_id;
+    std::optional<std::vector<std::string>> group_ids;
+    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
+    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
+    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
+        per_key_preferred_hca_names;
+    struct_pack::compatible<std::vector<std::string>, 4>
+        residency_affinity_ids;
+    struct_pack::compatible<std::string, 5> requester_self_id;
+    struct_pack::compatible<std::string, 5> fabric_domain;
+    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
+};
+
 TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
     LegacyReplicateConfigWithoutKind legacy;
     legacy.data_type = ObjectDataType::KVCACHE;
@@ -229,6 +257,46 @@ TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
     ASSERT_TRUE(old_reader);
     EXPECT_EQ(old_reader->data_type, ObjectDataType::KVCACHE);
     EXPECT_EQ(old_reader->preferred_segments, legacy.preferred_segments);
+
+    EXPECT_EQ(struct_pack::get_type_code<ReplicateConfig>(),
+              struct_pack::get_type_code<PlacementReplicateConfig>());
+    PlacementReplicateConfig placement;
+    placement.data_type = ObjectDataType::KVCACHE;
+    placement.session_ids = std::vector<std::string>{"session"};
+    placement.requester_self_id = "rack1.host1#g3";
+    placement.fabric_domain = "fabric1";
+    placement.requester_placement =
+        PhysicalPlacement{"fabric1", "rack1", "host1", 3, 2};
+    auto from_placement = struct_pack::deserialize<ReplicateConfig>(
+        struct_pack::serialize(placement));
+    ASSERT_TRUE(from_placement);
+    EXPECT_FALSE(from_placement->kv_cache_kinds);
+    EXPECT_EQ(from_placement->KVCacheKindForKey(0), KVCacheKind::UNSPECIFIED);
+    ASSERT_TRUE(from_placement->session_ids);
+    EXPECT_EQ(from_placement->session_ids->front(), "session");
+    ASSERT_TRUE(from_placement->requester_self_id);
+    EXPECT_EQ(*from_placement->requester_self_id, "rack1.host1#g3");
+    ASSERT_TRUE(from_placement->requester_placement);
+    EXPECT_EQ(*from_placement->requester_placement,
+              *placement.requester_placement);
+
+    from_placement->kv_cache_kinds =
+        std::vector<KVCacheKind>{KVCacheKind::MAMBA};
+    const auto placement_bytes = struct_pack::serialize(*from_placement);
+    auto placement_reader =
+        struct_pack::deserialize<PlacementReplicateConfig>(placement_bytes);
+    ASSERT_TRUE(placement_reader);
+    EXPECT_EQ(placement_reader->session_ids, placement.session_ids);
+    EXPECT_EQ(placement_reader->requester_self_id,
+              placement.requester_self_id);
+    EXPECT_EQ(placement_reader->fabric_domain, placement.fabric_domain);
+    EXPECT_EQ(placement_reader->requester_placement,
+              placement.requester_placement);
+    auto restored =
+        struct_pack::deserialize<ReplicateConfig>(placement_bytes);
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(restored->kv_cache_kinds);
+    EXPECT_EQ(restored->kv_cache_kinds->front(), KVCacheKind::MAMBA);
 
     MetadataPayload payload;
     payload.data_type = ObjectDataType::KVCACHE;
