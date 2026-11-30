@@ -1473,7 +1473,7 @@ struct EngineHandle {
     void init(const std::string& metadata_server,
               const std::string& server_name, size_t pool_size,
               const std::string& remote_segment_name = {}) {
-        // Exercise the pooled-connection path (default off): connection
+        // Exercise the pooled-connection path (default on): connection
         // reuse vs. discard-on-unclean-exchange is part of the contract
         // under test. Avoid mutating environ when already set to "1" (e.g.
         // under ScopedEnvVar before engine threads start) to stay TSan-clean.
