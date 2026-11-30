@@ -225,7 +225,9 @@ class RegisteredDenseTargets:
         return None, total
 
     def end(self, *, terminal=True, retain_registration=False):
-        if not self.active or not terminal or self.poisoned:
+        if not self.active:
+            raise RuntimeError("Dense generation is inactive")
+        if not terminal or self.poisoned:
             self.poisoned = True
             raise RuntimeError("Dense generation completion is unresolved")
         self.transport._check_active()

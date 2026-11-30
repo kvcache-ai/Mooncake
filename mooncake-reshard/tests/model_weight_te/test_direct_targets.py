@@ -72,6 +72,52 @@ def test_copy_strided_offset_alias_and_reuse(strides):
     transport.close()
 
 
+@pytest.mark.parametrize("retain_registration", [False, True])
+@pytest.mark.parametrize("terminal", [False, True])
+def test_repeated_end_does_not_poison_completed_generation(
+    retain_registration, terminal
+):
+    engine = CopyEngine()
+    transport = RegisteredTransferEngine(engine, endpoint="local")
+    targets = RegisteredDenseTargets(transport)
+    owner = ctypes.create_string_buffer(16)
+    view = binding(owner)
+    targets.begin([view])
+    targets.end(retain_registration=retain_registration)
+    with pytest.raises(RuntimeError):
+        targets.end(terminal=terminal)
+    assert not targets.poisoned
+    targets.begin([view])
+    targets.end()
+    transport.close()
+
+
+def test_end_before_begin_does_not_poison_targets():
+    transport = RegisteredTransferEngine(CopyEngine(), endpoint="local")
+    targets = RegisteredDenseTargets(transport)
+    with pytest.raises(RuntimeError):
+        targets.end()
+    assert not targets.poisoned
+    owner = ctypes.create_string_buffer(16)
+    targets.begin([binding(owner)])
+    targets.end()
+    transport.close()
+
+
+def test_nonterminal_end_keeps_active_generation_poisoned():
+    transport = RegisteredTransferEngine(CopyEngine(), endpoint="local")
+    targets = RegisteredDenseTargets(transport)
+    owner = ctypes.create_string_buffer(16)
+    targets.begin([binding(owner)])
+    with pytest.raises(RuntimeError):
+        targets.end(terminal=False)
+    assert targets.poisoned
+    assert transport.drain_pending() == ()
+    with pytest.raises(RuntimeError):
+        targets.begin([binding(owner)])
+    transport.close()
+
+
 def test_preflight_all_fragments_before_first_batch():
     engine = CopyEngine()
     transport = RegisteredTransferEngine(engine, endpoint="local")

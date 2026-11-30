@@ -29,6 +29,7 @@ and the existing terminal-aware executor.
 
 Call `end(terminal=True, retain_registration=True)` only after application and
 postload fences complete. Reuse requires a fresh `begin(bindings)` snapshot.
+Calling `end` while inactive raises without poisoning a completed generation.
 `release()` drops cached registrations before framework sleep or replacement.
 Any failure after transfer submission poisons the generation. Unknown or
 interrupted completion retains owners through the executor's pending manager;
