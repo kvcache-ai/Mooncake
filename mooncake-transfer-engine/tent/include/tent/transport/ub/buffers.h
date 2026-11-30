@@ -35,6 +35,22 @@ struct UbBufferChunkMetadata {
     std::vector<UbBufferSegmentMetadata> segments;
 };
 
+struct HugePageMapping {
+    uint64_t base{0};
+    uint64_t end{0};
+    uint64_t page_size{0};
+};
+
+struct PlannedChunk {
+    uint64_t base{0};
+    uint64_t length{0};
+};
+
+Status planBufferChunks(uint64_t base, uint64_t length,
+                        uint64_t max_segment_size,
+                        const std::vector<HugePageMapping>& huge_mappings,
+                        std::vector<PlannedChunk>& chunks);
+
 struct UbBufferMetadata {
     static constexpr uint32_t kSchemaVersion = 1;
     static constexpr uint32_t kChunkedSchemaVersion = 2;

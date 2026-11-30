@@ -698,14 +698,6 @@ Status UbTransport::submitTransferTasks(
     if (!ub_batch) {
         return Status::InvalidArgument("Invalid UB sub-batch" LOC_MARK);
     }
-    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
-    if (!impl_->installed.load(std::memory_order_acquire) || !impl_->workers) {
-        return Status::InvalidArgument(
-            "UB transport is not installed" LOC_MARK);
-    }
-    if (request_list.size() > ub_batch->max_size - ub_batch->task_list.size()) {
-        return Status::TooManyRequests("Exceed UB batch capacity" LOC_MARK);
-    }
     for (const auto& request : request_list) {
         const auto local_address = reinterpret_cast<uintptr_t>(request.source);
         if (!request.source || request.length == 0 ||
@@ -718,12 +710,104 @@ Status UbTransport::submitTransferTasks(
         }
     }
 
+    std::shared_ptr<ControlService> control;
+    {
+        std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+        if (!impl_->installed.load(std::memory_order_acquire) ||
+            !impl_->workers || !impl_->buffers || !impl_->metadata) {
+            return Status::InvalidArgument(
+                "UB transport is not installed" LOC_MARK);
+        }
+        if (request_list.size() >
+            ub_batch->max_size - ub_batch->task_list.size()) {
+            return Status::TooManyRequests("Exceed UB batch capacity" LOC_MARK);
+        }
+        for (const auto& request : request_list) {
+            const size_t slice_count =
+                request.length / impl_->params.slice_size +
+                (request.length % impl_->params.slice_size != 0 ? 1 : 0);
+            if (slice_count > impl_->params.max_slices_per_task) {
+                return Status::InvalidArgument(
+                    "UB request exceeds "
+                    "transports/ub/max_slices_per_task" LOC_MARK);
+            }
+        }
+        control = impl_->metadata;
+    }
+
+    // Resolve remote chunk layouts outside lifecycle_mutex so a cache miss or
+    // refresh RPC cannot stall registration, teardown, or other submits.
+    // Group by target_id and deduplicate decoded buffers within each peer.
+    // Requests whose remote buffer cannot be resolved here still build regular
+    // slices and let UbWorkers handle per-task refresh/failure without failing
+    // unrelated sibling requests in the same batch.
+    std::vector<std::shared_ptr<const ub::UbBufferMetadata>> remote_metadata(
+        request_list.size());
+    std::unordered_map<SegmentID, std::vector<size_t>> by_target;
+    for (size_t i = 0; i < request_list.size(); ++i) {
+        by_target[request_list[i].target_id].push_back(i);
+    }
+    for (const auto& [target_id, indices] : by_target) {
+        bool refreshed = false;
+        (void)control->segmentManager().withCachedSegment(
+            target_id, [&](SegmentDesc* segment) -> Status {
+                if (!segment || segment->type != SegmentType::Memory) {
+                    return Status::InvalidMetadataType(
+                        "UB target is not a memory segment" LOC_MARK);
+                }
+                std::unordered_map<uint64_t,
+                                   std::shared_ptr<const ub::UbBufferMetadata>>
+                    decoded_by_addr;
+                bool any_missing = false;
+                for (size_t idx : indices) {
+                    const auto& request = request_list[idx];
+                    const auto* buffer = segment->findBuffer(
+                        request.target_offset, request.length);
+                    if (!buffer) {
+                        any_missing = true;
+                        continue;
+                    }
+                    auto cached = decoded_by_addr.find(buffer->addr);
+                    if (cached != decoded_by_addr.end()) {
+                        remote_metadata[idx] = cached->second;
+                        continue;
+                    }
+                    auto decoded = std::make_shared<ub::UbBufferMetadata>();
+                    auto status = ub::decodeBufferMetadata(*buffer, *decoded);
+                    if (status.ok()) {
+                        decoded_by_addr.emplace(buffer->addr, decoded);
+                        remote_metadata[idx] = std::move(decoded);
+                    } else if (status.IsNeedsRefreshCache()) {
+                        any_missing = true;
+                    }
+                }
+                if (any_missing && !refreshed) {
+                    refreshed = true;
+                    for (size_t idx : indices) remote_metadata[idx].reset();
+                    return Status::NeedsRefreshCache(
+                        "UB target range is not registered" LOC_MARK);
+                }
+                return Status::OK();
+            });
+    }
+
+    std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
+    if (!impl_->installed.load(std::memory_order_acquire) || !impl_->workers ||
+        !impl_->buffers) {
+        return Status::InvalidArgument(
+            "UB transport is not installed" LOC_MARK);
+    }
+    if (request_list.size() > ub_batch->max_size - ub_batch->task_list.size()) {
+        return Status::TooManyRequests("Exceed UB batch capacity" LOC_MARK);
+    }
+
     const auto notify_progress = ub_batch->notify_progress;
     const auto progress_batch_id = ub_batch->progress_batch_id;
     auto progress_armed = std::make_shared<std::atomic<bool>>(false);
     std::vector<ub::UbTask::Ptr> new_tasks;
     new_tasks.reserve(request_list.size());
-    for (const auto& request : request_list) {
+    for (size_t i = 0; i < request_list.size(); ++i) {
+        const auto& request = request_list[i];
         const size_t slice_count =
             request.length / impl_->params.slice_size +
             (request.length % impl_->params.slice_size != 0 ? 1 : 0);
@@ -734,29 +818,15 @@ Status UbTransport::submitTransferTasks(
         }
         const auto local_address = reinterpret_cast<uint64_t>(request.source);
         std::vector<uint64_t> local_ends;
-        CHECK_STATUS(impl_->buffers->localChunkEnds(
-            local_address, request.length, local_ends));
-        ub::UbBufferMetadata remote;
-        CHECK_STATUS(impl_->metadata->segmentManager().withCachedSegment(
-            request.target_id, [&](SegmentDesc* segment) -> Status {
-                if (!segment || segment->type != SegmentType::Memory) {
-                    return Status::InvalidMetadataType(
-                        "UB target is not a memory segment" LOC_MARK);
-                }
-                const auto* buffer =
-                    segment->findBuffer(request.target_offset, request.length);
-                if (!buffer) {
-                    return Status::NeedsRefreshCache(
-                        "UB target range is not registered" LOC_MARK);
-                }
-                return ub::decodeBufferMetadata(*buffer, remote);
-            }));
+        const bool has_local_chunks =
+            impl_->buffers
+                ->localChunkEnds(local_address, request.length, local_ends)
+                .ok() &&
+            !local_ends.empty();
         auto local_end = local_ends.begin();
-        const auto* remote_chunk = remote.findChunk(request.target_offset, 1);
-        if (!remote_chunk) {
-            return Status::InvalidArgument(
-                "UB request has no target chunk" LOC_MARK);
-        }
+        const auto& remote = remote_metadata[i];
+        const ub::UbBufferChunkMetadata* remote_chunk =
+            remote ? remote->findChunk(request.target_offset, 1) : nullptr;
 
         auto task = ub::UbTask::create(
             request, [notify_progress, progress_batch_id,
@@ -774,26 +844,37 @@ Status UbTransport::submitTransferTasks(
                     "UB request exceeds transports/ub/max_slices_per_task "
                     "after chunk splitting" LOC_MARK);
             }
-            const uint64_t remote_end =
-                remote.base + remote_chunk->offset + remote_chunk->length;
-            const size_t length = std::min<uint64_t>(
-                {impl_->params.slice_size, request.length - offset,
-                 *local_end - (local_address + offset),
-                 remote_end - (request.target_offset + offset)});
+            uint64_t length = std::min<uint64_t>(impl_->params.slice_size,
+                                                 request.length - offset);
+            if (has_local_chunks) {
+                length = std::min<uint64_t>(
+                    length, *local_end - (local_address + offset));
+            }
+            uint64_t remote_end = 0;
+            if (remote_chunk) {
+                remote_end =
+                    remote->base + remote_chunk->offset + remote_chunk->length;
+                length = std::min<uint64_t>(
+                    length, remote_end - (request.target_offset + offset));
+            }
             ub::UbSliceSpec spec;
             spec.local_address = static_cast<char*>(request.source) + offset;
             spec.remote_address = request.target_offset + offset;
-            spec.length = length;
+            spec.length = static_cast<size_t>(length);
             spec.request_offset = offset;
             spec.max_retries = impl_->params.max_retries;
             if (!task->addSlice(spec)) {
                 return Status::InternalError(
                     "Unable to construct UB slice" LOC_MARK);
             }
-            offset += length;
+            offset += static_cast<size_t>(length);
             if (offset == request.length) break;
-            if (local_address + offset == *local_end) ++local_end;
-            if (request.target_offset + offset == remote_end) ++remote_chunk;
+            if (has_local_chunks && local_address + offset == *local_end) {
+                ++local_end;
+            }
+            if (remote_chunk && request.target_offset + offset == remote_end) {
+                ++remote_chunk;
+            }
         }
         (void)task->seal();
         new_tasks.push_back(std::move(task));

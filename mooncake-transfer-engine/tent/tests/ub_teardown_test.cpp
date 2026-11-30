@@ -353,6 +353,58 @@ TEST(UbBufferMetadata, SingleChunkStaysV1AndV2RequiresExactCoverage) {
     EXPECT_FALSE(decodeBufferMetadata(short_tail.dump(), decoded).ok());
 }
 
+TEST(UbBufferChunkPlanning, AlignsHugeTlbSeamsAndHandlesMixedMappings) {
+    constexpr uint64_t k2MiB = 2ULL << 20;
+    constexpr uint64_t k4KiB = 4096;
+    std::vector<PlannedChunk> chunks;
+
+    // Single chunk below cap.
+    ASSERT_TRUE(planBufferChunks(0x10000, 4096, 4096, {}, chunks).ok());
+    ASSERT_EQ(chunks.size(), 1u);
+    EXPECT_EQ(chunks[0].base, 0x10000u);
+    EXPECT_EQ(chunks[0].length, 4096u);
+
+    // Aligned 2 MiB HugeTLB mapping rounds seams down without widening.
+    const std::vector<HugePageMapping> aligned_huge{{k2MiB, 3 * k2MiB, k2MiB}};
+    ASSERT_TRUE(
+        planBufferChunks(k2MiB, 2 * k2MiB, k2MiB + k4KiB, aligned_huge, chunks)
+            .ok());
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].base, k2MiB);
+    EXPECT_EQ(chunks[0].length, k2MiB);
+    EXPECT_EQ(chunks[1].base, 2 * k2MiB);
+    EXPECT_EQ(chunks[1].length, k2MiB);
+
+    // Cap smaller than the HugeTLB page size cannot form a valid seam.
+    EXPECT_TRUE(
+        planBufferChunks(k2MiB, 2 * k2MiB, k2MiB / 2, aligned_huge, chunks)
+            .IsInvalidArgument());
+
+    // Mixed normal pages followed by a 2 MiB HugeTLB mapping: a seam landing
+    // inside the huge VMA snaps back to the huge VMA boundary.
+    const uint64_t normal_base = k2MiB - 64 * k4KiB;
+    ASSERT_TRUE(planBufferChunks(normal_base, 64 * k4KiB + 2 * k2MiB,
+                                 k2MiB + k4KiB, aligned_huge, chunks)
+                    .ok());
+    ASSERT_EQ(chunks.size(), 3u);
+    EXPECT_EQ(chunks[0].base, normal_base);
+    EXPECT_EQ(chunks[0].length, 64 * k4KiB);
+    EXPECT_EQ(chunks[1].base, k2MiB);
+    EXPECT_EQ(chunks[1].length, k2MiB);
+    EXPECT_EQ(chunks[2].base, 2 * k2MiB);
+    EXPECT_EQ(chunks[2].length, k2MiB);
+
+    // Unaligned start inside a HugeTLB mapping still aligns internal seams.
+    ASSERT_TRUE(planBufferChunks(k2MiB + k4KiB, 2 * k2MiB - k4KiB, k2MiB,
+                                 aligned_huge, chunks)
+                    .ok());
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].base, k2MiB + k4KiB);
+    EXPECT_EQ(chunks[0].length, k2MiB - k4KiB);
+    EXPECT_EQ(chunks[1].base, 2 * k2MiB);
+    EXPECT_EQ(chunks[1].length, k2MiB);
+}
+
 TEST(UbTeardown, HugeTlbSeamsRoundDownWithoutWideningRegistration) {
     constexpr size_t kPageSize = 2u << 20;
     constexpr size_t kLength = 2 * kPageSize;
@@ -395,6 +447,14 @@ TEST(UbTeardown, RemoveBufferRetainsOwnershipAndMetadataForRetry) {
     ASSERT_EQ(adapter->live_local_segments, 3);
     EXPECT_EQ(desc.addr, 0x10000u);
     EXPECT_EQ(desc.length, 4096u);
+
+    std::vector<uint64_t> chunk_ends{0xdeadbeefULL};
+    ASSERT_TRUE(
+        manager.localChunkEnds(desc.addr, desc.length, chunk_ends).ok());
+    ASSERT_EQ(chunk_ends.size(), 3u);
+    EXPECT_EQ(chunk_ends[0], 0x10000u + 1536u);
+    EXPECT_EQ(chunk_ends[1], 0x10000u + 3072u);
+    EXPECT_EQ(chunk_ends[2], 0x10000u + 4096u);
 
     adapter->unregister_failures = 1;
     EXPECT_FALSE(manager.removeBuffer(desc).ok());
@@ -499,6 +559,10 @@ TEST(UbTeardown, NewGenerationProceedsWhileStaleImportCleanupRetries) {
                                   old_tail)
                     .ok());
     EXPECT_NE(old_generation.segment, old_tail.segment);
+    EXPECT_EQ(old_generation.buffer_base, metadata.base);
+    EXPECT_EQ(old_generation.buffer_length, 2048u);
+    EXPECT_EQ(old_tail.buffer_base, metadata.base + 2048u);
+    EXPECT_EQ(old_tail.buffer_length, 2048u);
     EXPECT_EQ(manager.importedSegmentCount(), 2u);
     old_tail.segment.reset();
 

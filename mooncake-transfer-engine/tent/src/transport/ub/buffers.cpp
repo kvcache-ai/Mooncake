@@ -42,15 +42,9 @@ uint64_t generationSeed() {
 
 // Like Classic UB, inspect kernel page size only when a split is needed.
 // Check each seam's mapping, not just the mapping at the buffer base.
-struct HugeMapping {
-    uint64_t base;
-    uint64_t end;
-    uint64_t page_size;
-};
-
-std::vector<HugeMapping> hugeMappings(uint64_t base, uint64_t end) {
+std::vector<HugePageMapping> hugeMappings(uint64_t base, uint64_t end) {
     const auto base_page_size = sysconf(_SC_PAGESIZE);
-    std::vector<HugeMapping> mappings;
+    std::vector<HugePageMapping> mappings;
     std::ifstream smaps("/proc/self/smaps");
     std::string line;
     unsigned long long start = 0, finish = 0, kb = 0;
@@ -152,6 +146,39 @@ Status decodeSegments(const json& items,
 }
 
 }  // namespace
+
+Status planBufferChunks(uint64_t base, uint64_t length,
+                        uint64_t max_segment_size,
+                        const std::vector<HugePageMapping>& huge_mappings,
+                        std::vector<PlannedChunk>& chunks) {
+    chunks.clear();
+    uint64_t end = 0;
+    if (length == 0 || max_segment_size == 0 ||
+        !checkedEnd(base, length, end)) {
+        return Status::InvalidArgument(
+            "Invalid UB buffer chunk planning range" LOC_MARK);
+    }
+    auto mapping = huge_mappings.begin();
+    for (uint64_t cursor = base; cursor < end;) {
+        uint64_t seam = cursor + std::min(max_segment_size, end - cursor);
+        if (seam < end) {
+            while (mapping != huge_mappings.end() && mapping->end <= seam)
+                ++mapping;
+            if (mapping != huge_mappings.end() && mapping->base < seam &&
+                mapping->page_size > 0) {
+                seam -= (seam - mapping->base) % mapping->page_size;
+                if (seam <= cursor) {
+                    return Status::InvalidArgument(
+                        "MC_MAX_SEG_SIZE cannot form a HugeTLB-aligned UB "
+                        "chunk" LOC_MARK);
+                }
+            }
+        }
+        chunks.push_back({cursor, seam - cursor});
+        cursor = seam;
+    }
+    return Status::OK();
+}
 
 const UbBufferChunkMetadata* UbBufferMetadata::findChunk(uint64_t address,
                                                          size_t size) const {
@@ -369,25 +396,15 @@ Status UbBufferManager::addBufferInternal(BufferDesc& desc,
 
     const auto huge_mappings = range.length > max_segment_size_
                                    ? hugeMappings(range.base, end)
-                                   : std::vector<HugeMapping>{};
-    auto mapping = huge_mappings.begin();
-    for (uint64_t base = range.base; base < end;) {
-        uint64_t seam = base + std::min(max_segment_size_, end - base);
-        if (seam < end) {
-            while (mapping != huge_mappings.end() && mapping->end <= seam)
-                ++mapping;
-            if (mapping != huge_mappings.end() && mapping->base < seam) {
-                seam -= (seam - mapping->base) % mapping->page_size;
-                if (seam <= base) {
-                    return Status::InvalidArgument(
-                        "MC_MAX_SEG_SIZE cannot form a HugeTLB-aligned UB "
-                        "chunk" LOC_MARK);
-                }
-            }
-        }
-        record.chunks.push_back({{base, seam - base}, {}});
-        metadata.chunks.push_back({base - range.base, seam - base, {}});
-        base = seam;
+                                   : std::vector<HugePageMapping>{};
+    std::vector<PlannedChunk> planned;
+    CHECK_STATUS(planBufferChunks(range.base, range.length, max_segment_size_,
+                                  huge_mappings, planned));
+    record.chunks.reserve(planned.size());
+    metadata.chunks.reserve(planned.size());
+    for (const auto& chunk : planned) {
+        record.chunks.push_back({{chunk.base, chunk.length}, {}});
+        metadata.chunks.push_back({chunk.base - range.base, chunk.length, {}});
     }
 
     auto rollback = [&](Status status) {
@@ -619,6 +636,7 @@ const UbBufferManager::LocalRecord* UbBufferManager::findLocalRecord(
 
 Status UbBufferManager::localChunkEnds(uint64_t address, size_t length,
                                        std::vector<uint64_t>& ends) const {
+    ends.clear();
     std::shared_lock<std::shared_mutex> lock(local_mutex_);
     const auto* record = findLocalRecord(address, length);
     if (!record) {
@@ -770,9 +788,12 @@ Status UbBufferManager::importRemote(SegmentID remote_segment_id,
             }
         }
     }
-    result =
-        ImportedSegmentRef{context,       imported,        metadata.generation,
-                           metadata.base, metadata.length, remote_topology_id};
+    result = ImportedSegmentRef{context,
+                                imported,
+                                metadata.generation,
+                                metadata.base + chunk->offset,
+                                chunk->length,
+                                remote_topology_id};
     return Status::OK();
 }
 
