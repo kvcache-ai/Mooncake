@@ -39,6 +39,7 @@
 
 #include "config.h"
 #include "cuda_alike.h"
+#include "rdma_common/link_topology.h"
 #include "hip_device_guard.h"
 #if defined(USE_HIP_DMABUF)
 #include <sys/utsname.h>
@@ -467,6 +468,20 @@ int RdmaContext::construct(size_t num_cq_list, size_t num_comp_channels,
                   << ": dct_num=" << dctNum() << ", dc_key=0x" << std::hex
                   << dcKey() << std::dec
                   << ", dci_per_worker=" << config.rdma_dc_num_dci;
+    }
+
+    // Member ports and one member's line rate. A bond reports its slaves here;
+    // a plain port or a virtual function reports one member and whatever rate
+    // sysfs publishes, possibly none.
+    {
+        const mooncake::rdma::LinkTopology topology =
+            mooncake::rdma::readLinkTopology(device_name_);
+        link_members_ = topology.members;
+        link_member_gbitps_ = topology.member_gbitps;
+        LOG(INFO) << "RDMA link shape: " << device_name_
+                  << " members=" << link_members_
+                  << " member_gbitps=" << link_member_gbitps_
+                  << (topology.bonded ? " (bonded)" : "");
     }
 
     return 0;
@@ -1701,6 +1716,7 @@ int RdmaContext::openRdmaDevice(const std::string &device_name, uint8_t port,
             ibv_free_device_list(devices);
             return ERR_CONTEXT;
         }
+        max_qp_total_ = static_cast<int>(device_attr.max_qp);
 
 #if defined(USE_MACA) || defined(USE_CUDA) || defined(USE_SUPA)
         // Verify DMA-BUF support against the GPU device(s) that the local
