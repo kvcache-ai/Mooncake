@@ -55,7 +55,6 @@
 #ifdef USE_CUDA
 #include "tent/platform/cuda.h"
 #include "tent/platform/cuda_utils.h"
-#include "tent/transport/mnnvl/mnnvl_transport.h"
 #endif
 
 namespace mooncake {
@@ -289,17 +288,7 @@ void TransferEngineImpl::initialize(bool config_loaded,
         LOG(ERROR) << "Cannot construct Transfer Engine with a null config";
         return;
     }
-    // resolve prepares the document/env merge and restores the caller's
-    // explicit leaves. The strict Store policy is applied after that so an
-    // MC_TENT_CONF overlay cannot turn EGM back off.
     auto status = resolver.prepare(*conf_);
-    if (status.ok() && conf_->get("transports/mnnvl/store_egm", false)) {
-        if (conf_->get("transports/force_tcp", false))
-            status = Status::InvalidArgument(
-                "Store EGM conflicts with forced TCP" LOC_MARK);
-        else
-            ConfigHelper::forceMnnvlEgm(*conf_);
-    }
     if (status.ok()) status = construct(resolver);
     if (!status.ok()) {
         LOG(ERROR) << "Failed to construct Transfer Engine instance: "
@@ -446,12 +435,6 @@ Status TransferEngineImpl::setupLocalSegment() {
 
 Status TransferEngineImpl::construct(ConfigResolver& resolver) {
     const auto& keys = TentConfigKeys::all();
-    if (conf_->get("transports/mnnvl/store_egm", false)) {
-        if (conf_->get("transports/force_tcp", false))
-            return Status::InvalidArgument(
-                "Store EGM conflicts with forced TCP" LOC_MARK);
-        ConfigHelper::forceMnnvlEgm(*conf_);
-    }
     const auto bundle = buildTentConfigBundle(*conf_, resolver);
     batch_submit_config_ =
         resolveBatchSubmitConfig(*bundle.bootstrap, resolver);
@@ -623,15 +606,9 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
                                                        metadata_, topology_,
                                                        conf_, bundle, resolver);
             if (!status.ok()) {
-                // Explicitly required transports must fail construction
-                // on install failure rather than an optional-transport
-                // skip.
-                const bool mnnvl_required =
-                    (mnnvl_config_.require_fabric ||
-                     conf_->get("transports/mnnvl/store_egm", false)) &&
-                    transport_index == static_cast<size_t>(MNNVL);
                 const bool required =
-                    mnnvl_required ||
+                    (mnnvl_config_.require_fabric &&
+                     transport_index == static_cast<size_t>(MNNVL)) ||
                     (hp_tcp_transport_config_.enabled &&
                      transport_index ==
                          static_cast<size_t>(TransportType::HP_TCP)) ||
@@ -639,7 +616,8 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
                      transport_index ==
                          static_cast<size_t>(TransportType::FABRIC));
                 if (required) {
-                    if (mnnvl_required) {
+                    if (mnnvl_config_.require_fabric &&
+                        transport_index == static_cast<size_t>(MNNVL)) {
                         TentMetrics::instance().recordMnnvlEvent(
                             TentMetrics::MnnvlEvent::StrictFailure);
                     }
@@ -672,13 +650,6 @@ Status TransferEngineImpl::construct(ConfigResolver& resolver) {
     }
     resolver.record(keys.force_tcp, transport_selector_->isForceTcp());
     resolver.record(keys.force_fabric, transport_selector_->isForceFabric());
-
-    if (conf_->get("transports/mnnvl/store_egm", false) &&
-        (!transport_list_[MNNVL] ||
-         !transport_list_[MNNVL]->capabilities().dram_to_dram ||
-         !transport_list_[MNNVL]->capabilities().gpu_to_dram))
-        return Status::InvalidArgument(
-            "Required MNNVL EGM capability missing" LOC_MARK);
 
     // A staging worker overlaps the chunks of one request only, and a TPU
     // KV-cache batch holds a small request per layer and shard. TPU engines
@@ -1075,6 +1046,13 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
             return Status::InvalidArgument(
                 "Not supported type in memory options" LOC_MARK);
     }
+    if (options.require_remote_export &&
+        (options.type != MNNVL || !transport_list_[MNNVL])) {
+        // The flag is a requirement, not a preference: auto-selection must
+        // not hand out an RDMA/TCP range that can never be exported.
+        return Status::InvalidArgument(
+            "require_remote_export requires the MNNVL transport" LOC_MARK);
+    }
     if (mnnvl_config_.require_fabric &&
         (location_type == "cuda" ||
          (mnnvl_config_.egm_enabled && host_location)) &&
@@ -1120,73 +1098,43 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     return Status::OK();
 }
 
-bool TransferEngineImpl::isStrictMnnvlEgm() const {
-#ifdef USE_CUDA
-    auto transport =
-        dynamic_cast<MnnvlTransport*>(transport_list_[MNNVL].get());
-    if (!available_ || !conf_->get("transports/mnnvl/store_egm", false) ||
-        conf_->get("transports/force_tcp", false) || !transport ||
-        !transport->strictFabricEgm() || enable_progress_worker_ ||
-        runtime_queue_config_.enabled)
-        return false;
-    auto snapshot = std::atomic_load_explicit(&runtime_config_snapshot_,
-                                              std::memory_order_acquire);
-    if (!snapshot || snapshot->max_failover_attempts != 0 ||
-        snapshot->enable_auto_failover_on_poll)
-        return false;
-    for (size_t i = 0; i < kSupportedTransportTypes; ++i) {
-        if (i == MNNVL || i == IOURING || i == GDS) continue;
-        if (transport_list_[i]) return false;
-    }
-    return true;
-#else
-    return false;
-#endif
-}
-
-Status TransferEngineImpl::getEgmNumaNodes(std::vector<int>& nodes,
-                                           bool nearest) {
-    nodes.clear();
-#ifdef USE_CUDA
-    if (isStrictMnnvlEgm())
-        return static_cast<MnnvlTransport*>(transport_list_[MNNVL].get())
-            ->getEgmNumaNodes(nodes, nearest);
-#endif
-    return Status::InvalidArgument("Strict MNNVL EGM unavailable" LOC_MARK);
-}
-
-Status TransferEngineImpl::getEgmGranularity(int node, size_t& granularity) {
-    granularity = 0;
-#ifdef USE_CUDA
-    if (isStrictMnnvlEgm())
-        return static_cast<MnnvlTransport*>(transport_list_[MNNVL].get())
-            ->getEgmGranularity(node, granularity);
-#endif
-    return Status::InvalidArgument("Strict MNNVL EGM unavailable" LOC_MARK);
-}
-
-bool TransferEngineImpl::isMnnvlExported(void* addr, size_t size) const {
-    const uint64_t base = reinterpret_cast<uint64_t>(addr);
-    if (!isStrictMnnvlEgm() || !base || !size || size > UINT64_MAX - base)
-        return false;
+bool TransferEngineImpl::requiresStagedCleanup(uint64_t base,
+                                               size_t size) const {
+    auto covers = [&](const BufferDesc& desc) {
+        return desc.addr <= base && base - desc.addr < desc.length &&
+               (!size || size <= desc.length - (base - desc.addr));
+    };
+    if (pending_mnnvl_metadata_.count(base)) return true;
+    for (const auto& pending : pending_mnnvl_unregister_)
+        if (covers(pending.second)) return true;
     auto segment = metadata_->segmentManager().getLocal();
-    const auto& buffers = std::get<MemorySegmentDesc>(segment->detail).buffers;
-    for (const auto& buffer : buffers) {
-        if (buffer.addr <= base && base - buffer.addr <= buffer.length &&
-            size <= buffer.length - (base - buffer.addr) &&
-            buffer.permission != kLocalReadWrite &&
-            LocationParser(buffer.location).type() == "cpu" &&
-            !buffer.mnnvl_handle.empty() &&
-            std::find(buffer.transports.begin(), buffer.transports.end(),
-                      MNNVL) != buffer.transports.end())
-            return true;
-    }
+    if (!segment) return false;
+    for (const auto& buffer :
+         std::get<MemorySegmentDesc>(segment->detail).buffers)
+        if (buffer.require_remote_export && covers(buffer)) return true;
     return false;
 }
 
 Status TransferEngineImpl::quiesce() {
     // Serialize against polling/deferred free; caller stops new submissions.
     std::lock_guard<std::recursive_mutex> lock(progress_mutex_);
+    if (runtime_queue_config_.enabled) {
+        // An admitted-but-undispatched owner has not touched a transport yet,
+        // so the drain below cannot cover it, and dispatching it afterwards
+        // could target memory the caller is about to release. Abort those
+        // owners; ones already in the dispatch window are on a transport and
+        // are covered by the drain.
+        std::vector<QueueOwnerId> waiting;
+        for (const auto& entry : queued_owners_)
+            if (!entry.second.in_dispatch_window)
+                waiting.push_back(entry.first);
+        for (const auto owner_id : waiting) {
+            auto status = cancelQueuedOwner(owner_id);
+            if (!status.ok())
+                LOG(WARNING) << "quiesce: queued owner " << owner_id
+                             << " could not be canceled: " << status.ToString();
+        }
+    }
     Status first = Status::OK();
     for (const auto& transport : transport_list_) {
         if (!transport) continue;
@@ -1197,11 +1145,29 @@ Status TransferEngineImpl::quiesce() {
 }
 
 Status TransferEngineImpl::freeLocalMemory(void* addr) {
-    std::unique_lock<std::recursive_mutex> strict_lock(strict_memory_mutex_,
-                                                       std::defer_lock);
-    const bool strict = conf_->get("transports/mnnvl/store_egm", false);
-    if (strict) {
-        strict_lock.lock();
+    // Staged cleanup follows the range, not the engine: either the allocation
+    // asked for a remote export or a registration of the same range did. The
+    // lookup runs first so the contract travels with the memory it frees.
+    size_t size = 0;
+    bool exported_allocation = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& entry : allocated_memory_) {
+            if (entry.addr != addr) continue;
+            size = entry.size;
+            exported_allocation = entry.options.require_remote_export;
+            break;
+        }
+    }
+    const uint64_t base = reinterpret_cast<uint64_t>(addr);
+    std::unique_lock<std::recursive_mutex> strict_lock(strict_memory_mutex_);
+    const bool strict =
+        exported_allocation || requiresStagedCleanup(base, size);
+    if (!strict) {
+        // Release before the ordinary free so engines that never export do not
+        // serialize their frees on the staged-cleanup lock.
+        strict_lock.unlock();
+    } else {
         CHECK_STATUS(quiesce());
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1359,12 +1325,19 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
 Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                                                std::vector<size_t> size_list,
                                                MemoryOptions& options) {
-    std::unique_lock<std::recursive_mutex> strict_lock(strict_memory_mutex_,
-                                                       std::defer_lock);
-    if (conf_->get("transports/mnnvl/store_egm", false)) strict_lock.lock();
+    // A plain registration still clears a retry marker left by an earlier
+    // export, so it has to serialize with the staged paths. One engine can
+    // now serve exported and ordinary ranges at the same time, which the
+    // engine-wide profile made impossible.
+    std::lock_guard<std::recursive_mutex> strict_lock(strict_memory_mutex_);
     if (addr_list.size() != size_list.size()) {
         return Status::InvalidArgument(
             "Mismatched addresses and sizes in registerLocalMemory" LOC_MARK);
+    }
+    if (options.require_remote_export && options.perm == kLocalReadWrite) {
+        return Status::InvalidArgument(
+            "require_remote_export conflicts with a local-only "
+            "permission" LOC_MARK);
     }
     auto transports = getSupportedTransports(options.type);
     if (transports.empty()) {
@@ -1456,14 +1429,16 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         }
         if (options.internal) desc.internal = options.internal;
         desc.permission = options.perm;
+        desc.require_remote_export = options.require_remote_export;
         desc_list.push_back(std::move(desc));
     }
 
     auto needs_export = [&](const BufferDesc& desc) {
-        return mnnvl_config_.require_fabric &&
-               options.perm != kLocalReadWrite &&
-               (LocationParser(desc.location).type() == "cuda" ||
-                mnnvl_config_.egm_enabled);
+        if (options.perm == kLocalReadWrite) return false;
+        return options.require_remote_export ||
+               (mnnvl_config_.require_fabric &&
+                (LocationParser(desc.location).type() == "cuda" ||
+                 mnnvl_config_.egm_enabled));
     };
     auto valid_export = [](const BufferDesc& desc) {
         return desc.permission != kLocalReadWrite &&
@@ -1545,7 +1520,7 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                             transport_list_[type]->removeMemoryBuffer(desc);
                         if (!cleanup.ok()) {
                             LOG(WARNING) << cleanup.ToString();
-                            if (conf_->get("transports/mnnvl/store_egm", false))
+                            if (desc.require_remote_export)
                                 pending_mnnvl_unregister_[desc.addr] = desc;
                         }
                     }
@@ -1625,10 +1600,14 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
 // WARNING: before exiting TE, make sure that all local memory are
 // unregistered, otherwise the CUDA may halt!
 Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
-    if (conf_->get("transports/mnnvl/store_egm", false)) {
-        std::lock_guard<std::recursive_mutex> lock(strict_memory_mutex_);
+    // A range registered with require_remote_export keeps the staged contract:
+    // drain the transports before removal and retry a failed publication
+    // through the pending markers instead of losing the range. Only that path
+    // holds the lock; an ordinary removal stays independent of it.
+    const uint64_t requested_base = reinterpret_cast<uint64_t>(addr);
+    std::unique_lock<std::recursive_mutex> lock(strict_memory_mutex_);
+    if (requiresStagedCleanup(requested_base, size)) {
         CHECK_STATUS(quiesce());
-        const uint64_t requested_base = reinterpret_cast<uint64_t>(addr);
         if (pending_mnnvl_metadata_.count(requested_base)) {
             // The local removal already happened; only its publication is
             // retried here. Removing again would drop a second reference to a
@@ -1683,6 +1662,9 @@ Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
         pending_mnnvl_metadata_.erase(requested_base);
         return Status::OK();
     }
+    // Ordinary removal: no staged range, so release the lock before the
+    // tracker removal and the metadata round-trip.
+    lock.unlock();
     bool removed = false;
     auto status = local_segment_tracker_->remove(
         (uint64_t)addr, size, [&](BufferDesc& desc) -> Status {
@@ -1700,7 +1682,17 @@ Status TransferEngineImpl::unregisterLocalMemory(
         return Status::InvalidArgument(
             "Mismatched addresses and sizes in unregisterLocalMemory" LOC_MARK);
     }
-    if (conf_->get("transports/mnnvl/store_egm", false)) {
+    // Any exported range routes the whole batch through the per-range path so
+    // its staged cleanup and retry markers stay consistent.
+    bool staged = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(strict_memory_mutex_);
+        for (size_t i = 0; i < addr_list.size() && !staged; ++i)
+            staged =
+                requiresStagedCleanup(reinterpret_cast<uint64_t>(addr_list[i]),
+                                      size_list.empty() ? 0 : size_list[i]);
+    }
+    if (staged) {
         for (size_t i = 0; i < addr_list.size(); ++i)
             CHECK_STATUS(unregisterLocalMemory(
                 addr_list[i], size_list.empty() ? 0 : size_list[i]));

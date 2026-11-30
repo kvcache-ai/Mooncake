@@ -377,25 +377,16 @@ TEST(EgmStorePoolConfigTest, AliasRejectsNonFabricBackend) {
 TEST(EgmStoreLifecycleTest,
      RejectsUnavailableExternalEngineWithoutReinitializing) {
     // Satisfy the placement gate first so rejection below is attributable
-    // to the non-strict external engine, not missing identity env vars.
+    // to the non-TENT external engine, not missing identity env vars.
     EgmEnvGuard domain("MOONCAKE_FABRIC_DOMAIN", "test-fabric");
     EgmEnvGuard rack("MC_RACK", "rack1");
     EgmEnvGuard tray("MC_TRAY", "host1");
     EgmEnvGuard gpu("MC_PHYSICAL_GPU", "3");
     auto engine = std::make_shared<TransferEngine>();
-    EXPECT_FALSE(engine->isStrictMnnvlEgm());
     EXPECT_FALSE(Client::Create("egm-test", "P2PHANDSHAKE", "mnnvl", {},
                                 "127.0.0.1:1", engine));
-    EXPECT_FALSE(engine->isStrictMnnvlEgm());
-    void* base = reinterpret_cast<void*>(1);
-    std::vector<int> nodes{1};
-    size_t granularity = 1;
-    EXPECT_NE(engine->allocateLocalMemory(&base, 64, "cpu:0"), 0);
-    EXPECT_EQ(base, nullptr);
-    EXPECT_NE(engine->getEgmNumaNodes(nodes), 0);
-    EXPECT_TRUE(nodes.empty());
-    EXPECT_NE(engine->getEgmGranularity(0, granularity), 0);
-    EXPECT_EQ(granularity, 0);
+    // Rejection must not reinitialize the supplied engine as TENT.
+    EXPECT_FALSE(engine->isUsingTent());
 }
 
 TEST(EgmStoreLifecycleTest, RejectsMasterPersistenceBeforeCreatingStorage) {

@@ -253,6 +253,11 @@ struct MemoryOptions {
     // Participants choose a common layout and map each published region at
     // its owner's address. Zero lets the backend choose the local VA.
     uint64_t global_address = 0;
+    // The range must stay remotely addressable: allocation/registration
+    // fails unless the transport publishes a fabric export instead of
+    // silently degrading to a local-only buffer. Only MNNVL can export;
+    // a local-only permission contradicts this option. Off by default.
+    bool require_remote_export = false;
 };
 
 const std::string kLocalFileSegmentPrefix = "file://";

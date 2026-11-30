@@ -525,9 +525,6 @@ struct ConfigHelper {
     static std::optional<int> tryParseInt(const std::string& str);
     static std::optional<uint16_t> tryParsePort(const std::string& str);
 
-    // Strict Store policy: Fabric EGM is the only memory transport.
-    static void forceMnnvlEgm(Config& config);
-
     // These helpers log a warning and return the supplied default on failure.
     static bool parseBool(const std::string& str, bool default_value = false);
     static int parseInt(const std::string& str, int default_value = 0);

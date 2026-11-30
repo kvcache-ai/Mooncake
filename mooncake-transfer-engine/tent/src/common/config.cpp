@@ -423,6 +423,20 @@ void restoreCallerSettings(Config& config, const Config& caller,
         resolver.select(keys.rpc_server_port, "caller_config");
     }
 
+    // The MNNVL set is a protocol selection, so an MC_TENT_CONF reload must
+    // not silently drop it. Keep raw values intact for parseMnnvlConfig().
+    const auto mnnvl_enable = resolver.raw(caller, keys.transportEnable(MNNVL));
+    if (!mnnvl_enable.is_null()) {
+        config.set(keys.transportEnable(MNNVL).path, mnnvl_enable);
+        resolver.select(keys.transportEnable(MNNVL), "caller_config");
+    }
+    auto restoreRaw = [&](const char* path) {
+        const auto raw = caller.get<json>(path, nullptr);
+        if (!raw.is_null()) config.set(path, raw);
+    };
+    restoreRaw("transports/mnnvl/egm");
+    restoreRaw("transports/nvlink/handle_type");
+
     auto restore = [&](const char* path, bool fallback) {
         if (caller.contains(path)) config.set(path, caller.get(path, fallback));
     };
@@ -647,31 +661,6 @@ void ConfigResolver::recordResult(const std::string& path,
     }
     add(reportKey(path), field.source, resolved, effective, reason,
         std::move(history), std::move(devices));
-}
-
-void ConfigHelper::forceMnnvlEgm(Config& config) {
-    // Store policy: store_egm is the Store EGM transport contract.
-    // transports/mnnvl/require_fabric stays an independent TENT policy: it
-    // also makes every MNNVL registration strict (exportable EGM with a
-    // FABRIC handle) and disables MNNVL failover, which an engine that still
-    // registers plain host buffers would fail. Store verifies its own exports
-    // after registration and treats store_egm install failures as fatal.
-    config.set("transports/mnnvl/store_egm", true);
-    config.set("transports/mnnvl/enable", true);
-    config.set("transports/mnnvl/egm", true);
-    config.set("transports/mnnvl/egm_strict", true);
-    config.set("transports/nvlink/handle_type", "fabric");
-    config.set("transports/nvlink/host_register", true);
-    for (const char* name : {"tcp", "hp_tcp", "rdma", "shm", "nvlink", "ub",
-                             "fabric", "ascend_direct", "sunrise_link", "tpu",
-                             "mlu", "xpu", "mpcomm", "hylink", "memfabric"}) {
-        config.set(std::string("transports/") + name + "/enable", false);
-    }
-    config.set("max_failover_attempts", 0);
-    config.set("enable_auto_failover_on_poll", false);
-    // A stream drain cannot fence requests still waiting in an admission queue.
-    config.set("enable_runtime_queue", false);
-    config.set("enable_progress_worker", false);
 }
 
 Status ConfigHelper::loadFromEnv(Config& config) {
