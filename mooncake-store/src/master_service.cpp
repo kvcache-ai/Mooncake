@@ -2836,6 +2836,9 @@ void MasterService::WeightReconciliationThreadFunc() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
+        // This shared tick budget bounds all revisions together, independently
+        // of the per-revision member/byte caps. Explicit reconciliation rounds
+        // use the configured per-revision caps without this background bound.
         weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
     }
     LOG(INFO) << "Weight reconciliation thread stopped";

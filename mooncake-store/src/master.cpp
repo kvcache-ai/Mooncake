@@ -169,7 +169,8 @@ DEFINE_string(max_kv_soft_pin_ttl, kDefaultMaxKvSoftPinTtlFlagValue,
               "suffixes");
 DEFINE_uint64(weight_migration_max_members_per_round,
               mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND,
-              "Maximum managed weight members migrated per revision round");
+              "Maximum managed weight members migrated per revision round; "
+              "background rounds also share a 32-member tick budget");
 DEFINE_uint64(weight_migration_max_bytes_per_round,
               mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND,
               "Maximum managed weight logical bytes migrated per revision "
@@ -1622,6 +1623,12 @@ int main(int argc, char* argv[]) {
         InitClientLivenessConf(loaded_default_config, master_config);
     } catch (const std::invalid_argument& error) {
         LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
+        return 1;
+    }
+    if (master_config.weight_migration_max_members_per_round == 0 ||
+        master_config.weight_migration_max_bytes_per_round == 0) {
+        LOG(ERROR) << "weight_migration_max_members_per_round and "
+                   << "weight_migration_max_bytes_per_round must be positive";
         return 1;
     }
     ResolveRpcAddressFromInterfaceOrDie(master_config);
