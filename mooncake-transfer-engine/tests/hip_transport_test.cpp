@@ -526,6 +526,40 @@ TEST(HipIpcTest, TwoProcessCopies) {
     EXPECT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
 }
 
+namespace {
+
+// One kIpcLen copy between `buf` and `target` in `segment`. Returns the final
+// status, FAILED when the submission itself is rejected.
+TransferStatusEnum copyOnce(TransferEngine& engine, TransferRequest::OpCode op,
+                            void* buf, SegmentHandle segment, void* target) {
+    TransferRequest r;
+    r.opcode = op;
+    r.length = kIpcLen;
+    r.source = buf;
+    r.target_id = segment;
+    r.target_offset = reinterpret_cast<uint64_t>(target);
+    auto batch_id = engine.allocateBatchID(1);
+    TransferStatus status;
+    status.s = TransferStatusEnum::FAILED;
+    if (engine.submitTransfer(batch_id, {r}).ok()) {
+        do {
+            EXPECT_TRUE(engine.getTransferStatus(batch_id, 0, status).ok());
+        } while (status.s == TransferStatusEnum::WAITING);
+    }
+    EXPECT_TRUE(engine.freeBatchID(batch_id).ok());
+    return status.s;
+}
+
+bool allBytes(void* ptr, uint8_t value) {
+    std::vector<uint8_t> host(kIpcLen);
+    EXPECT_EQ(cudaMemcpy(host.data(), ptr, kIpcLen, cudaMemcpyDefault),
+              cudaSuccess);
+    return std::all_of(host.begin(), host.end(),
+                       [value](uint8_t b) { return b == value; });
+}
+
+}  // namespace
+
 // Two engines in one process: the target's IPC handle was exported by this
 // process, which HIP cannot reopen, so the copy must use the buffer directly.
 // Once its owner unregisters it, the target must no longer be reachable.
@@ -558,43 +592,125 @@ TEST(HipIpcTest, SameProcessCopies) {
     auto segment = engine.openSegment(owner.getLocalIpAndPort());
     ASSERT_GE(segment, 0);
 
-    auto copy = [&](TransferRequest::OpCode op, void* buf) {
-        TransferRequest r;
-        r.opcode = op;
-        r.length = kIpcLen;
-        r.source = buf;
-        r.target_id = segment;
-        r.target_offset = reinterpret_cast<uint64_t>(target);
-        auto batch_id = engine.allocateBatchID(1);
-        TransferStatus status;
-        status.s = TransferStatusEnum::FAILED;
-        if (engine.submitTransfer(batch_id, {r}).ok()) {
-            do {
-                EXPECT_TRUE(engine.getTransferStatus(batch_id, 0, status).ok());
-            } while (status.s == TransferStatusEnum::WAITING);
-        }
-        EXPECT_TRUE(engine.freeBatchID(batch_id).ok());
-        return status.s;
-    };
-    auto all = [](void* ptr, uint8_t value) {
-        std::vector<uint8_t> host(kIpcLen);
-        EXPECT_EQ(cudaMemcpy(host.data(), ptr, kIpcLen, cudaMemcpyDefault),
-                  cudaSuccess);
-        return std::all_of(host.begin(), host.end(),
-                           [value](uint8_t b) { return b == value; });
-    };
-    EXPECT_EQ(copy(TransferRequest::READ, back), TransferStatusEnum::COMPLETED);
-    EXPECT_TRUE(all(back, 0x5A));
-    EXPECT_EQ(copy(TransferRequest::WRITE, local),
+    EXPECT_EQ(copyOnce(engine, TransferRequest::READ, back, segment, target),
               TransferStatusEnum::COMPLETED);
-    EXPECT_TRUE(all(target, 0x3C));
+    EXPECT_TRUE(allBytes(back, 0x5A));
+    EXPECT_EQ(copyOnce(engine, TransferRequest::WRITE, local, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(target, 0x3C));
 
     ASSERT_EQ(owner.unregisterLocalMemory(target), 0);
     ASSERT_EQ(cudaMemset(back, 0, kIpcLen), cudaSuccess);
-    EXPECT_NE(copy(TransferRequest::READ, back), TransferStatusEnum::COMPLETED);
+    EXPECT_NE(copyOnce(engine, TransferRequest::READ, back, segment, target),
+              TransferStatusEnum::COMPLETED);
 
     for (void* ptr : {local, back}) engine.unregisterLocalMemory(ptr);
     for (void* ptr : {target, local, back}) (void)cudaFree(ptr);
+}
+
+// The owning engine is destroyed without unregistering its target. Its export
+// must go with it, so a copy fails instead of reaching the buffer it left
+// behind.
+TEST(HipIpcTest, SameProcessOwnerDestroyedWithoutUnregister) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET")) GTEST_SKIP();
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < 1) GTEST_SKIP() << "Needs a GPU.";
+
+    auto owner = std::make_unique<TransferEngine>(false);
+    TransferEngine engine(false);
+    ASSERT_EQ(owner->init(P2PHANDSHAKE, "127.0.0.1:17824", "127.0.0.1", 17824),
+              0);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:17825", "127.0.0.1", 17825),
+              0);
+    ASSERT_NE(owner->installTransport("hip", nullptr), nullptr);
+    ASSERT_NE(engine.installTransport("hip", nullptr), nullptr);
+
+    void* target = allocOnDevice(kIpcLen, 0);
+    void* back = allocOnDevice(kIpcLen, 0);
+    ASSERT_EQ(cudaMemset(target, 0x5A, kIpcLen), cudaSuccess);
+    ASSERT_EQ(cudaMemset(back, 0, kIpcLen), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(owner->registerLocalMemory(target, kIpcLen, GPU_PREFIX + "0"), 0);
+    ASSERT_EQ(engine.registerLocalMemory(back, kIpcLen, GPU_PREFIX + "0"), 0);
+    auto segment = engine.openSegment(owner->getLocalIpAndPort());
+    ASSERT_GE(segment, 0);
+
+    EXPECT_EQ(copyOnce(engine, TransferRequest::READ, back, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0x5A));
+
+    owner.reset();
+    ASSERT_EQ(cudaMemset(back, 0, kIpcLen), cudaSuccess);
+    EXPECT_NE(copyOnce(engine, TransferRequest::READ, back, segment, target),
+              TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0));
+
+    engine.unregisterLocalMemory(back);
+    for (void* ptr : {target, back}) (void)cudaFree(ptr);
+}
+
+// Two engines export buffers from one hipMalloc allocation. The second
+// registers with another current device, so its IPC handle differs from the
+// first's. Both targets must stay reachable, and unregistering one must not
+// drop the other.
+TEST(HipIpcTest, SameProcessOwnersShareAllocation) {
+    if (getenv("MC_HIP_TEST_IPC_TARGET")) GTEST_SKIP();
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    if (device_count < 2) GTEST_SKIP() << "Needs two GPUs.";
+
+    TransferEngine owner_a(false), owner_b(false), engine(false);
+    ASSERT_EQ(owner_a.init(P2PHANDSHAKE, "127.0.0.1:17826", "127.0.0.1", 17826),
+              0);
+    ASSERT_EQ(owner_b.init(P2PHANDSHAKE, "127.0.0.1:17827", "127.0.0.1", 17827),
+              0);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:17828", "127.0.0.1", 17828),
+              0);
+    for (auto* e : {&owner_a, &owner_b, &engine}) {
+        ASSERT_NE(e->installTransport("hip", nullptr), nullptr);
+    }
+
+    void* block = allocOnDevice(2 * kIpcLen, 0);
+    void* target_a = block;
+    void* target_b = static_cast<char*>(block) + kIpcLen;
+    void* back = allocOnDevice(kIpcLen, 0);
+    ASSERT_EQ(cudaMemset(target_a, 0x5A, kIpcLen), cudaSuccess);
+    ASSERT_EQ(cudaMemset(target_b, 0x6B, kIpcLen), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_EQ(owner_a.registerLocalMemory(target_a, kIpcLen, GPU_PREFIX + "0"),
+              0);
+    ASSERT_EQ(cudaSetDevice(1), cudaSuccess);
+    ASSERT_EQ(owner_b.registerLocalMemory(target_b, kIpcLen, GPU_PREFIX + "0"),
+              0);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    ASSERT_EQ(engine.registerLocalMemory(back, kIpcLen, GPU_PREFIX + "0"), 0);
+    auto segment_a = engine.openSegment(owner_a.getLocalIpAndPort());
+    auto segment_b = engine.openSegment(owner_b.getLocalIpAndPort());
+    ASSERT_GE(segment_a, 0);
+    ASSERT_GE(segment_b, 0);
+
+    EXPECT_EQ(
+        copyOnce(engine, TransferRequest::READ, back, segment_a, target_a),
+        TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0x5A));
+    EXPECT_EQ(
+        copyOnce(engine, TransferRequest::READ, back, segment_b, target_b),
+        TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0x6B));
+
+    ASSERT_EQ(owner_b.unregisterLocalMemory(target_b), 0);
+    EXPECT_NE(
+        copyOnce(engine, TransferRequest::READ, back, segment_b, target_b),
+        TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(
+        copyOnce(engine, TransferRequest::READ, back, segment_a, target_a),
+        TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(allBytes(back, 0x5A));
+
+    owner_a.unregisterLocalMemory(target_a);
+    engine.unregisterLocalMemory(back);
+    for (void* ptr : {block, back}) (void)cudaFree(ptr);
 }
 
 int main(int argc, char** argv) {
