@@ -294,9 +294,3 @@ if(BUILD_SHARED_LIBS)
   install(TARGETS mooncake_store_p2p DESTINATION lib)
 endif()
 install(TARGETS mooncake_p2p_master mooncake_p2p_client DESTINATION bin)
-
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE-APACHE"
-        DESTINATION share/licenses/mooncake-store-p2p)
-install(FILES "${MOONCAKE_STORE_P2P_INCLUDE_DIR}/offset_allocator/LICENSE"
-        DESTINATION share/licenses/mooncake-store-p2p
-        RENAME LICENSE-OffsetAllocator)
