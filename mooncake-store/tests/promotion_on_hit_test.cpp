@@ -77,10 +77,6 @@ class PromotionOnHitTest : public ::testing::Test {
             .RunPromotionCandidateRetryForTesting();
     }
 
-    static void ClearCandidatesForReloadForTesting(MasterService* service) {
-        MasterServiceTestPeer(*service).ClearCandidatesForReload();
-    }
-
     static uint64_t GetPromotionCandidateCountForTesting(
         MasterService* service) {
         return MasterServiceTestPeer::PromotionCandidateCount(*service).load(
@@ -94,8 +90,10 @@ class PromotionOnHitTest : public ::testing::Test {
 
     static void MarkClientOfflineForTesting(MasterService* service,
                                             const UUID& client_id) {
-        auto record =
-            MasterServiceTestPeer(*service).FindClientRecord(client_id);
+        // Isolate replica visibility from asynchronous resource offboarding.
+        MasterServiceTestPeer::ClientSessions(*service).Stop();
+        auto record = ClientSessionRegistryTestPeer::Find(
+            MasterServiceTestPeer::ClientSessions(*service), client_id);
         ASSERT_TRUE(record);
         const auto now = ClientLivenessRecord::Clock::now();
         ASSERT_EQ(record->Evaluate(now, std::chrono::seconds::zero(),
@@ -273,7 +271,7 @@ class PromotionOnHitTest : public ::testing::Test {
 // Sanity: with promotion disabled, no path mutates promotion_objects.
 TEST_F(PromotionOnHitTest, DefaultOffNoPromotion) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = false;  // explicitly off
     config.default_kv_lease_ttl = 2000;
     auto service = std::make_unique<MasterService>(config);
@@ -301,7 +299,7 @@ TEST_F(PromotionOnHitTest, DefaultOffNoPromotion) {
 // should fire (the trigger gate any_local_disk is false).
 TEST_F(PromotionOnHitTest, NoLocalDiskNoPromotion) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;  // promote on first touch
     config.default_kv_lease_ttl = 2000;
@@ -329,7 +327,7 @@ TEST_F(PromotionOnHitTest, NoLocalDiskNoPromotion) {
 // promote (any_memory=true → trigger gate fails).
 TEST_F(PromotionOnHitTest, MemoryReplicaPresentNoPromotion) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;  // first-touch
     config.default_kv_lease_ttl = 2000;
@@ -359,7 +357,7 @@ TEST_F(PromotionOnHitTest, MemoryReplicaPresentNoPromotion) {
 
 TEST_F(PromotionOnHitTest, BatchGetReplicaListPromotesLocalDiskOnlyObject) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_max_per_heartbeat = 2;
@@ -413,7 +411,7 @@ TEST_F(PromotionOnHitTest, BatchGetReplicaListPromotesLocalDiskOnlyObject) {
 TEST_F(PromotionOnHitTest,
        BatchGetReplicaListForAdminDoesNotPromoteLocalDiskOnlyObject) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_max_per_heartbeat = 2;
@@ -456,7 +454,7 @@ TEST_F(PromotionOnHitTest,
 TEST_F(PromotionOnHitTest,
        BatchGetReplicaListForAdminDoesNotUpdateCacheHitMetrics) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 2000;
     auto service = std::make_unique<MasterService>(config);
 
@@ -495,7 +493,7 @@ TEST_F(PromotionOnHitTest,
 // LocalDisk mailbox is consulted.
 TEST_F(PromotionOnHitTest, HeartbeatReturnsErrorForUnknownClient) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     auto service = std::make_unique<MasterService>(config);
 
@@ -508,7 +506,7 @@ TEST_F(PromotionOnHitTest, HeartbeatReturnsErrorForUnknownClient) {
 // An unknown Client is rejected before object metadata is consulted.
 TEST_F(PromotionOnHitTest, AllocStartUnknownKey) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     auto service = std::make_unique<MasterService>(config);
 
@@ -520,7 +518,7 @@ TEST_F(PromotionOnHitTest, AllocStartUnknownKey) {
 
 TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
@@ -588,7 +586,7 @@ TEST_F(PromotionOnHitTest, InvalidPrimaryEndCannotCompletePromotionReplica) {
 
 TEST_F(PromotionOnHitTest, PrimaryWriteBlocksPromotionAdmission) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
@@ -618,7 +616,7 @@ TEST_F(PromotionOnHitTest, PrimaryWriteBlocksPromotionAdmission) {
 
 TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
@@ -694,7 +692,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
 // An unknown Client is rejected before promotion metadata is consulted.
 TEST_F(PromotionOnHitTest, NotifyUnknownKey) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     auto service = std::make_unique<MasterService>(config);
 
@@ -712,7 +710,7 @@ TEST_F(PromotionOnHitTest, NotifyUnknownKey) {
 // double-queue.
 TEST_F(PromotionOnHitTest, RacingReadersDedup) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;  // first-touch fires the gate
     config.default_kv_lease_ttl = 2000;
@@ -760,7 +758,7 @@ TEST_F(PromotionOnHitTest, RacingReadersDedup) {
 //       the same key for retry.
 TEST_F(PromotionOnHitTest, StalePromotionReaper) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -782,7 +780,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReaper) {
     const int64_t expired_pre = mm.get_promotion_expired();
 
     // Trigger #1: enqueue, then drain the per-segment queue. Drain leaves
-    // the per-shard PromotionTask intact (the heartbeat is best-effort GC,
+    // the key's PromotionTask intact (the heartbeat is best-effort GC,
     // not the authoritative state).
     {
         auto r = service->GetReplicaList("k_cold", TenantId::Default());
@@ -834,7 +832,7 @@ TEST_F(PromotionOnHitTest, StalePromotionReaper) {
 // missing entry.
 TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 100;  // short lease: Remove won't block
@@ -882,7 +880,7 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     std::this_thread::sleep_for(std::chrono::seconds(3));
 
     // Re-injecting the key and re-triggering must work end-to-end, proving
-    // the per-shard PromotionTask was reaped (not stuck).
+    // the key's PromotionTask was reaped (not stuck).
     ASSERT_TRUE(InjectLocalDiskReplica(*service, ctx.client_id, "k_cold", 1024,
                                        ctx.segment_name));
     {
@@ -904,7 +902,7 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
 // host boundary cleanly.
 TEST_F(PromotionOnHitTest, MultiSegmentAllocPicksAvailableSegment) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -959,7 +957,7 @@ TEST_F(PromotionOnHitTest, MultiSegmentAllocPicksAvailableSegment) {
 // PromotionAllocStart respects them for clients biasing toward locality.
 TEST_F(PromotionOnHitTest, MultiSegmentAllocRespectsPreferred) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     auto service = std::make_unique<MasterService>(config);
@@ -996,41 +994,23 @@ TEST_F(PromotionOnHitTest, MultiSegmentAllocRespectsPreferred) {
 
 // promotion_queue_limit caps total in-flight tasks cluster-wide
 // (gate: promotion_in_flight_ >= limit). With limit=1 the very first
-// queued task saturates the cap, so a second LOCAL_DISK-only read —
-// even on a key in the same shard — must be silently dropped by the
-// cap gate (reads still succeed; just no new task is enqueued).
-// QueueLimitRejectsCrossShard covers the same-cap-across-different-
-// shards case.
+// queued task saturates the cap, so a second LOCAL_DISK-only read on
+// another key must be silently dropped by the cap gate (reads still
+// succeed; just no new task is enqueued).
 TEST_F(PromotionOnHitTest, QueueLimitRejectsBeyondCap) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
-    config.promotion_queue_limit = 1;  // any 1 task saturates a shard
+    config.promotion_queue_limit = 1;  // any 1 task saturates the cap
     config.default_kv_lease_ttl = 2000;
     auto service = std::make_unique<MasterService>(config);
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto seg = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
 
-    // Find two keys that hash to the same shard. MasterService::
-    // getShardIndex is private but the formula is deterministic
-    // (std::hash<std::string>{}(key) % kNumShards), so we can mirror
-    // it here. kNumShards=1024 (master_service.h:889).
-    constexpr size_t kNumShardsLocal = 1024;
-    auto shard_of = [](const std::string& k) {
-        return std::hash<std::string>{}(k) % kNumShardsLocal;
-    };
     const std::string k1 = "qlim_first";
-    std::string k2;
-    for (int i = 0; i < 100000 && k2.empty(); ++i) {
-        std::string candidate = "qlim_collide_" + std::to_string(i);
-        if (shard_of(candidate) == shard_of(k1)) {
-            k2 = candidate;
-        }
-    }
-    ASSERT_FALSE(k2.empty())
-        << "could not find a same-shard collision for " << k1;
+    const std::string k2 = "qlim_second";
 
     ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, k1, 1024,
                                        seg.segment_name));
@@ -1040,11 +1020,11 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsBeyondCap) {
     auto& mm = MasterMetricManager::instance();
     const int64_t cap_rej_pre = mm.get_promotion_rejected_cap();
 
-    // First read on k1 enqueues a task in shard S.
+    // First read on k1 enqueues a task.
     auto r1 = service->GetReplicaList(k1, TenantId::Default());
     ASSERT_TRUE(r1.has_value());
 
-    // Second read on k2 (same shard S, different key, so no dedup) must
+    // Second read on k2 (a different key, so no dedup) must
     // be dropped by the cap gate: the cluster-wide in-flight counter is
     // already 1, which meets promotion_queue_limit_ = 1.
     auto r2 = service->GetReplicaList(k2, TenantId::Default());
@@ -1075,7 +1055,7 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsBeyondCap) {
 // silently discarded leftovers.
 TEST_F(PromotionOnHitTest, HeartbeatBoundedBatchPreservesLeftovers) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -1153,7 +1133,7 @@ TEST_F(PromotionOnHitTest, HeartbeatBoundedBatchPreservesLeftovers) {
 // NotifyPromotionSuccess on a reaped task must also fail cleanly.
 TEST_F(PromotionOnHitTest, ReaperPopsStagedMemoryReplicaOnExpiry) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.enable_multi_tenants = true;
     config.tenant_quota_connector_type = "file";
     config.tenant_quota_connector_uri =
@@ -1186,9 +1166,10 @@ TEST_F(PromotionOnHitTest, ReaperPopsStagedMemoryReplicaOnExpiry) {
     auto alloc = service->PromotionAllocStart(ctx.client_id, "k_cold",
                                               TenantId::Default(), 1024, {});
     ASSERT_TRUE(alloc.has_value());
-    ASSERT_EQ(
-        service->GetTenantQuotaSnapshot(TenantId::Default())->charged_bytes,
-        1024);
+    ASSERT_EQ(service->tenant_quota_policy()
+                  ->GetSnapshot(TenantId::Default())
+                  ->charged_bytes,
+              1024);
 
     // After AllocStart, the DRAM allocator must have committed bytes for
     // the staged PROCESSING MEMORY replica.
@@ -1220,8 +1201,10 @@ TEST_F(PromotionOnHitTest, ReaperPopsStagedMemoryReplicaOnExpiry) {
         << "be freed back to the DRAM allocator. If this fires, the "
         << "reaper is not popping the staged replica and the buffer "
         << "leaks until the object itself is removed or evicted.";
-    EXPECT_EQ(
-        service->GetTenantQuotaSnapshot(TenantId::Default())->charged_bytes, 0);
+    EXPECT_EQ(service->tenant_quota_policy()
+                  ->GetSnapshot(TenantId::Default())
+                  ->charged_bytes,
+              0);
 
     // NotifyPromotionSuccess for a reaped task must not commit anything
     // and must return REPLICA_IS_NOT_READY (the task entry is gone, so
@@ -1231,69 +1214,6 @@ TEST_F(PromotionOnHitTest, ReaperPopsStagedMemoryReplicaOnExpiry) {
                                                   TenantId::Default());
     ASSERT_FALSE(notify.has_value());
     EXPECT_EQ(notify.error(), ErrorCode::REPLICA_IS_NOT_READY);
-
-    service->RemoveAll();
-}
-
-// The cap gate must be cluster-wide, not per-shard. Promotion targets
-// skewed hot keys, which by definition cluster into a small number of
-// shards; a `shard->size() * kNumShards >= limit` heuristic fires
-// roughly kNumShards-times too eagerly on that workload. With a global
-// atomic counter, a task in shard A counts toward the cap that gates a
-// task in shard B.
-TEST_F(PromotionOnHitTest, QueueLimitRejectsCrossShard) {
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.promotion_on_hit = true;
-    config.promotion_admission_threshold = 1;
-    config.promotion_queue_limit = 1;  // 1 in-flight task globally
-    config.default_kv_lease_ttl = 2000;
-    auto service = std::make_unique<MasterService>(config);
-
-    constexpr size_t seg_size = 1024 * 1024 * 16;
-    auto seg = PrepareSegment(*service, "seg_a", kDefaultSegmentBase, seg_size);
-
-    // Find two keys hashing to *different* shards. With the old per-shard
-    // heuristic this would let both through (each shard's count is 0
-    // independently). With the global counter, only the first goes in.
-    constexpr size_t kNumShardsLocal = 1024;
-    auto shard_of = [](const std::string& k) {
-        return std::hash<std::string>{}(k) % kNumShardsLocal;
-    };
-    const std::string k1 = "xshard_first";
-    std::string k2;
-    for (int i = 0; i < 100000 && k2.empty(); ++i) {
-        std::string candidate = "xshard_other_" + std::to_string(i);
-        if (shard_of(candidate) != shard_of(k1)) {
-            k2 = candidate;
-        }
-    }
-    ASSERT_FALSE(k2.empty()) << "couldn't find a different-shard key";
-    ASSERT_NE(shard_of(k1), shard_of(k2));
-
-    ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, k1, 1024,
-                                       seg.segment_name));
-    ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, k2, 1024,
-                                       seg.segment_name));
-
-    auto r1 = service->GetReplicaList(k1, TenantId::Default());
-    ASSERT_TRUE(r1.has_value());
-
-    // k2 lives in a different shard, but the global cap is already met
-    // by k1's task — k2 must be rejected.
-    auto r2 = service->GetReplicaList(k2, TenantId::Default());
-    ASSERT_TRUE(r2.has_value()) << "read itself still succeeds";
-
-    auto heartbeat = service->PromotionObjectHeartbeat(seg.client_id);
-    ASSERT_TRUE(heartbeat.has_value());
-    EXPECT_EQ(heartbeat->size(), 1u)
-        << "with global cap=1 and one task already in shard " << shard_of(k1)
-        << ", a key hashing to shard " << shard_of(k2)
-        << " must be rejected by the global gate. A per-shard heuristic "
-        << "would admit it here since the destination shard's local "
-        << "count is 0.";
-    EXPECT_EQ(CountPromotionTask(*heartbeat, k1), 1u);
-    EXPECT_EQ(CountPromotionTask(*heartbeat, k2), 0u);
 
     service->RemoveAll();
 }
@@ -1336,7 +1256,7 @@ TEST_F(PromotionOnHitTest, QueueLimitRejectsCrossShard) {
 // replicas from the response.
 TEST_F(PromotionOnHitTest, AllocStartResetsTaskDeadline) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 8000;
@@ -1419,7 +1339,7 @@ TEST_F(PromotionOnHitTest, AllocStartResetsTaskDeadline) {
 // NotifyPromotionSuccess in the suite.
 TEST_F(PromotionOnHitTest, NotifySuccessDecrementsCounter) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;  // 1 in-flight task globally
@@ -1478,7 +1398,7 @@ TEST_F(PromotionOnHitTest, NotifySuccessDecrementsCounter) {
 TEST_F(PromotionOnHitTest, TenantQuotaChargesAtAllocStartAndSettlesLifecycle) {
     const TenantId tenant_id("tenant-a");
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.enable_multi_tenants = true;
     config.tenant_quota_connector_type = "file";
     config.tenant_quota_connector_uri =
@@ -1499,28 +1419,38 @@ TEST_F(PromotionOnHitTest, TenantQuotaChargesAtAllocStartAndSettlesLifecycle) {
     ASSERT_TRUE(service->GetReplicaList("success", tenant_id));
     ASSERT_TRUE(service->PromotionAllocStart(seg.client_id, "success",
                                              tenant_id, 1024, {}));
-    ASSERT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes, 1024);
+    ASSERT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        1024);
     ASSERT_TRUE(
         service->NotifyPromotionSuccess(seg.client_id, "success", tenant_id));
-    EXPECT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes, 1024);
+    EXPECT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        1024);
 
     ASSERT_TRUE(service->GetReplicaList("failure", tenant_id));
     ASSERT_TRUE(service->PromotionAllocStart(seg.client_id, "failure",
                                              tenant_id, 1024, {}));
-    ASSERT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes, 2048);
+    ASSERT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        2048);
     ASSERT_TRUE(
         service->NotifyPromotionFailure(seg.client_id, "failure", tenant_id));
-    EXPECT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes, 1024);
+    EXPECT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        1024);
 
     ASSERT_TRUE(service->Remove("success", tenant_id, /*force=*/true));
-    EXPECT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes, 0);
+    EXPECT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        0);
     service->RemoveAll();
 }
 
 TEST_F(PromotionOnHitTest, UpsertStartRejectsActivePromotionTask) {
     const TenantId tenant_id("tenant-a");
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.enable_multi_tenants = true;
     config.tenant_quota_connector_type = "file";
     config.tenant_quota_connector_uri =
@@ -1541,8 +1471,9 @@ TEST_F(PromotionOnHitTest, UpsertStartRejectsActivePromotionTask) {
     ASSERT_TRUE(service->GetReplicaList("key", tenant_id));
     ASSERT_TRUE(service->PromotionAllocStart(seg.client_id, "key", tenant_id,
                                              object_size, {}));
-    ASSERT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes,
-              object_size);
+    ASSERT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        object_size);
 
     ReplicateConfig replicate_config;
     replicate_config.replica_num = 1;
@@ -1553,8 +1484,9 @@ TEST_F(PromotionOnHitTest, UpsertStartRejectsActivePromotionTask) {
 
     ASSERT_TRUE(
         service->NotifyPromotionSuccess(seg.client_id, "key", tenant_id));
-    EXPECT_EQ(service->GetTenantQuotaSnapshot(tenant_id)->charged_bytes,
-              object_size);
+    EXPECT_EQ(
+        service->tenant_quota_policy()->GetSnapshot(tenant_id)->charged_bytes,
+        object_size);
     service->RemoveAll();
 }
 
@@ -1568,7 +1500,7 @@ TEST_F(PromotionOnHitTest, UpsertStartRejectsActivePromotionTask) {
 // leaks until the object is removed or evicted.
 TEST_F(PromotionOnHitTest, AllocStartRejectsReapedTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -1631,7 +1563,7 @@ TEST_F(PromotionOnHitTest, AllocStartRejectsReapedTask) {
 // data to readers.
 TEST_F(PromotionOnHitTest, NotifyRejectsNonHolder) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -1710,7 +1642,7 @@ TEST_F(PromotionOnHitTest, NotifyRejectsNonHolder) {
 // would produce.
 TEST_F(PromotionOnHitTest, NotifyFailureReleasesStateImmediately) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;  // cap=1 makes the slot observable
@@ -1824,7 +1756,7 @@ TEST_F(PromotionOnHitTest, NotifyFailureReleasesStateImmediately) {
 // way: candidate consumed, key re-queued for the holder.
 TEST_F(PromotionOnHitTest, NotifyFailureRecordsCandidateAndRetries) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 5000;
@@ -1884,7 +1816,7 @@ TEST_F(PromotionOnHitTest, NotifyFailureRecordsCandidateAndRetries) {
 // re-admits with a fresh count.
 TEST_F(PromotionOnHitTest, NotifyFailureGivesUpAfterMaxExecutionFailures) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 5000;
@@ -1977,7 +1909,7 @@ TEST_F(PromotionOnHitTest, NotifyFailureGivesUpAfterMaxExecutionFailures) {
 // Notify-Success path.
 TEST_F(PromotionOnHitTest, NotifyFailureRejectsNonHolder) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 5000;
@@ -2029,7 +1961,7 @@ TEST_F(PromotionOnHitTest, NotifyFailureRejectsNonHolder) {
 // — they'd just sit pinned until reaper TTL.
 TEST_F(PromotionOnHitTest, AllocStartRejectsNonHolder) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 5000;
@@ -2086,7 +2018,7 @@ TEST_F(PromotionOnHitTest, AllocStartRejectsNonHolder) {
 // wasted DRAM pinned until reaper TTL).
 TEST_F(PromotionOnHitTest, AllocStartRejectsSizeMismatch) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 5000;
@@ -2152,7 +2084,7 @@ TEST_F(PromotionOnHitTest, AllocStartRejectsSizeMismatch) {
 // client.
 TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;  // cap=1 makes the slot observable
@@ -2181,7 +2113,7 @@ TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
     }
 
     // Sanity: with queue_limit=1 the cap is saturated. A second
-    // different-shard admission must be rejected right now.
+    // admission on another key must be rejected right now.
     auto second_holder = PrepareSegment(
         *service, "seg_b", kDefaultSegmentBase + seg_size, seg_size);
     // MountSegment and MountLocalDiskSegment establish Active liveness; no
@@ -2252,7 +2184,7 @@ TEST_F(PromotionOnHitTest, ClientExpiryClearsPromotionTask) {
 // embedded users). Verify the clamp lifts 0 → 1.
 TEST_F(PromotionOnHitTest, AdmissionThresholdZeroClampsToOne) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 0;  // would bypass the gate
     auto service = std::make_unique<MasterService>(config);
@@ -2268,7 +2200,7 @@ TEST_F(PromotionOnHitTest, AdmissionThresholdZeroClampsToOne) {
 // clamps high too.
 TEST_F(PromotionOnHitTest, AdmissionThresholdAboveMaxClampsToMax) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1000;  // > 255
     auto service = std::make_unique<MasterService>(config);
@@ -2285,7 +2217,7 @@ TEST_F(PromotionOnHitTest, AdmissionThresholdAboveMaxClampsToMax) {
 // succeeds if the slot was freed.
 TEST_F(PromotionOnHitTest, RemoveErasesPromotionTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;  // makes the slot observable
@@ -2340,11 +2272,10 @@ TEST_F(PromotionOnHitTest, RemoveErasesPromotionTask) {
 
 // RemoveByRegex on a key with an in-flight PromotionTask must drop the
 // task entry, same as Remove. Mirror of RemoveErasesPromotionTask, but
-// exercises the regex path which iterates shards directly without an
-// accessor object.
+// exercises the regex path, which walks the namespaces.
 TEST_F(PromotionOnHitTest, RemoveByRegexErasesPromotionTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;
@@ -2373,8 +2304,7 @@ TEST_F(PromotionOnHitTest, RemoveByRegexErasesPromotionTask) {
         << "RemoveByRegex should succeed; error=" << removed.error();
     EXPECT_EQ(removed.value(), 1) << "exactly one key (regex_k1) should match";
 
-    // Slot must be free — admit on other_k2 (different shard or same,
-    // doesn't matter because counter is global).
+    // Slot must be free — admit on other_k2 (the counter is global).
     {
         auto r = service->GetReplicaList("other_k2", TenantId::Default());
         ASSERT_TRUE(r.has_value());
@@ -2392,11 +2322,10 @@ TEST_F(PromotionOnHitTest, RemoveByRegexErasesPromotionTask) {
 // RemoveAll on a key with an in-flight PromotionTask must drop the
 // task entry alongside the metadata. Same shape as
 // RemoveErasesPromotionTask but exercises the bulk-erase loop in
-// MasterService::RemoveAll, which iterates every shard and erases
-// metadata entries directly.
+// MasterService::RemoveAll, which walks every namespace.
 TEST_F(PromotionOnHitTest, RemoveAllErasesPromotionTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;
@@ -2449,7 +2378,7 @@ TEST_F(PromotionOnHitTest, RemoveAllErasesPromotionTask) {
 // PromotionTask must drop the task entry while its holder remains Active.
 TEST_F(PromotionOnHitTest, BatchRemoveErasesPromotionTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;
@@ -2505,7 +2434,7 @@ TEST_F(PromotionOnHitTest, BatchRemoveErasesPromotionTask) {
 // drop the task entry after its holder becomes Offline.
 TEST_F(PromotionOnHitTest, BatchRemoveStaleHandleErasesPromotionTask) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_queue_limit = 1;
@@ -2572,7 +2501,7 @@ TEST_F(PromotionOnHitTest, BatchRemoveStaleHandleErasesPromotionTask) {
 // in_flight back to 0.
 TEST_F(PromotionOnHitTest, MetricsFunnelTracksSuccessfulPromotion) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -2617,7 +2546,7 @@ TEST_F(PromotionOnHitTest, MetricsFunnelTracksSuccessfulPromotion) {
 // own counter when its branch fires.
 TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     // Threshold > 1 so the first Get is rejected on frequency.
     config.promotion_admission_threshold = 2;
@@ -2668,7 +2597,7 @@ TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
     // usage trips it. threshold = 1 makes the first Get clear the
     // frequency gate and reach the watermark check.
     MasterServiceConfig wm_config;
-    wm_config.enable_offload = true;
+    wm_config.offload_config.enable_offload = true;
     wm_config.promotion_on_hit = true;
     wm_config.promotion_admission_threshold = 1;
     wm_config.promotion_queue_limit = 50;
@@ -2693,7 +2622,7 @@ TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
 
 TEST_F(PromotionOnHitTest, WatermarkUsesAllocatorStateAfterMetricsReset) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.eviction_high_watermark_ratio = 0.5;
@@ -2737,7 +2666,7 @@ TEST_F(PromotionOnHitTest, WatermarkUsesAllocatorStateAfterMetricsReset) {
 
 TEST_F(PromotionOnHitTest, AdmissionFrequencyIsTenantScoped) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.enable_multi_tenants = true;
     config.tenant_quota_connector_type = "file";
     config.promotion_on_hit = true;
@@ -2792,7 +2721,7 @@ TEST_F(PromotionOnHitTest, AdmissionFrequencyIsTenantScoped) {
 // verify the master returns up to 3 tasks per heartbeat.
 TEST_F(PromotionOnHitTest, MaxPerHeartbeatKnobControlsBatchSize) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_max_per_heartbeat = 3;  // raise from default 1
@@ -2836,7 +2765,7 @@ TEST_F(PromotionOnHitTest, MaxPerHeartbeatKnobControlsBatchSize) {
 // delivery.
 TEST_F(PromotionOnHitTest, MaxPerHeartbeatZeroClampsToOne) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.promotion_max_per_heartbeat = 0;  // pathological
@@ -2868,7 +2797,7 @@ TEST_F(PromotionOnHitTest, MaxPerHeartbeatZeroClampsToOne) {
 // holds. Exercises the EraseMetadataEntry path.
 TEST_F(PromotionOnHitTest, MetricsRemoveMidPromotionCountsAsCancelled) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -2907,7 +2836,7 @@ TEST_F(PromotionOnHitTest, MetricsRemoveMidPromotionCountsAsCancelled) {
 // can later see and process it.
 TEST_F(PromotionOnHitTest, RetryCandidate_WatermarkRejectionRecordsCandidate) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -2954,7 +2883,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_WatermarkRejectionRecordsCandidate) {
 // active slot is released and the retry scanner reaches it.
 TEST_F(PromotionOnHitTest, RetryCandidate_CapRejectedThenQueuedOnRetry) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -3025,7 +2954,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_CapRejectedThenQueuedOnRetry) {
 TEST_F(PromotionOnHitTest,
        RetryCandidate_NoCandidatesOrTransientRejectionQueuesNothing) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -3059,7 +2988,7 @@ TEST_F(PromotionOnHitTest,
 // Candidate is cleaned up after kPromotionCandidateMaxRetries scans.
 TEST_F(PromotionOnHitTest, RetryCandidate_ExhaustedAfterMaxRetries) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -3107,7 +3036,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ExhaustedAfterMaxRetries) {
 // cleans up the candidate without promoting.
 TEST_F(PromotionOnHitTest, RetryCandidate_ObjectRemovedMidRetry) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -3150,7 +3079,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ObjectRemovedMidRetry) {
 // Records multiple candidates and verifies per-key tracking is correct.
 TEST_F(PromotionOnHitTest, RetryCandidate_MultipleKeysTracked) {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.promotion_on_hit = true;
     config.promotion_admission_threshold = 1;
     config.default_kv_lease_ttl = 2000;
@@ -3181,43 +3110,6 @@ TEST_F(PromotionOnHitTest, RetryCandidate_MultipleKeysTracked) {
     EXPECT_EQ(
         CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
         static_cast<size_t>(kKeys));
-
-    service->RemoveAll();
-}
-
-// ClearCandidatesForReload resets all candidate state and the global count.
-TEST_F(PromotionOnHitTest, RetryCandidate_ClearOnReload) {
-    MasterServiceConfig config;
-    config.enable_offload = true;
-    config.promotion_on_hit = true;
-    config.promotion_admission_threshold = 1;
-    config.default_kv_lease_ttl = 2000;
-    config.eviction_high_watermark_ratio = 0.0;
-    auto service = std::make_unique<MasterService>(config);
-
-    constexpr size_t seg_size = 1024 * 1024 * 16;
-    auto seg =
-        PrepareSegment(*service, "reload_seg", kDefaultSegmentBase, seg_size);
-    ASSERT_TRUE(InjectLocalDiskReplica(*service, seg.client_id, "k_reload",
-                                       1024, seg.segment_name));
-
-    // Record a candidate.
-    {
-        auto r = service->GetReplicaList("k_reload", TenantId::Default());
-        ASSERT_TRUE(r.has_value());
-    }
-    ASSERT_EQ(
-        CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
-        1u);
-
-    // Simulate metadata reload.
-    ClearCandidatesForReloadForTesting(service.get());
-
-    EXPECT_EQ(
-        CountPromotionCandidatesForTesting(service.get(), TenantId::Default()),
-        0u);
-    EXPECT_EQ(GetPromotionCandidateCountForTesting(service.get()), 0u);
-    EXPECT_EQ(GetPromotionInFlightForTesting(service.get()), 0u);
 
     service->RemoveAll();
 }

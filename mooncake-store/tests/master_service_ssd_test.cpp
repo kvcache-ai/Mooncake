@@ -42,7 +42,7 @@ class MasterServiceSSDTest : public ::testing::Test {
 
 std::unique_ptr<MasterService> CreateSsdAwareOffloadService() {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
     config.allocation_strategy_type =
         AllocationStrategyType::SSD_FREE_RATIO_FIRST;
@@ -354,7 +354,7 @@ TEST_F(MasterServiceSSDTest,
         [&](AllocationStrategyType strategy, bool with_ssd, size_t base_start,
             const std::string& tag) -> std::unique_ptr<MasterService> {
         MasterServiceConfig config;
-        config.enable_offload = with_ssd;
+        config.offload_config.enable_offload = with_ssd;
         config.default_kv_lease_ttl = 10000;
         config.allocation_strategy_type = strategy;
         auto svc = std::make_unique<MasterService>(config);
@@ -484,7 +484,7 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     DeregisterHalf(*service, leaving);
 
     // The interleaving under test: another store mounts and registers a
-    // replica before the sweep reaches its shard. Whether the client monitor
+    // replica before the sweep reaches its key. Whether the client monitor
     // has admitted `late` to the alive set yet does not matter to an
     // owner-targeted sweep -- while a liveness-complement sweep taken before
     // this mount would classify the replica stale and erase it, and with it

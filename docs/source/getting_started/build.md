@@ -29,6 +29,27 @@ make -j
 sudo make install
 ```
 
+(build-with-hpe-slingshot-cxi)=
+### Build with HPE Slingshot (CXI)
+
+In addition to the common dependencies above, install the site's CXI drivers,
+libcxi, and libfabric with the CXI provider. Check the provider before building:
+
+```bash
+fi_info -p cxi
+cmake -S . -B build-cxi -DUSE_CXI=ON -DUSE_EFA=OFF -DUSE_TENT=OFF
+cmake --build build-cxi -j
+sudo cmake --install build-cxi
+```
+
+If libfabric is outside the default search paths, pass
+`-DLIBFABRIC_INCLUDE_DIR=/path/to/libfabric/include` and
+`-DLIBFABRIC_LIBRARY=/path/to/libfabric/lib/libfabric.so` (or `lib64`), and make
+that library directory available to the runtime linker. For GPU buffers, add
+`-DUSE_CUDA=ON` or `-DUSE_HIP=ON` and use the matching libfabric memory support.
+See {ref}`HPE Slingshot (CXI) <hpe-slingshot-cxi>` for protocol
+selection, device discovery, and current limitations.
+
 ### Build with VRAM Segment
 
 To enable VRAM Segment, install CUDA toolkit and build Mooncake with
@@ -57,6 +78,125 @@ make -j
 sudo make install
 ```
 
+(build-with-mlu-store)=
+### Build with MLU Store Support
+
+Install the Cambricon Neuware SDK. If it is installed outside
+`/usr/local/neuware`, set `NEUWARE_HOME` to its root directory.
+
+Follow the Default Build steps above, adding
+`-DWITH_STORE=ON -DUSE_MLU=ON -DUSE_CUDA=OFF` to the `cmake ..` command.
+
+For the Python Tensor API, install `torch_mlu` along with the `torch` and
+Neuware SDK versions supported by that release.
+
+Both Classic TE and TENT can use this Store backend. To use TENT, also add
+`-DUSE_TENT=ON` when building and set `MC_USE_TENT=1` before starting the client.
+
+(mlu-tensor-offload-and-reload)=
+#### MLU Tensor Offload and Reload
+
+Store uses CNRT for MLU pointer detection, device selection, synchronous copies,
+and pinned host buffers.
+
+Start `mooncake_master` and create a `store` client as shown in
+{ref}`Start a Store Client <start-a-store-client>`. The following example
+offloads a Tensor to Store and reloads it into a new MLU allocation:
+
+```python
+from uuid import uuid4
+
+import torch
+import torch_mlu
+
+key = f"mlu-example-{uuid4().hex}"
+source = torch.arange(4096, dtype=torch.float32).to("mlu")
+torch.mlu.synchronize()  # Finish the producer before Store reads the pointer.
+result = store.put_tensor(key, source)
+if result != 0:
+    raise RuntimeError(f"put_tensor failed: {result}")
+try:
+    del source
+    destination = torch.empty(4096, dtype=torch.float32, device="mlu")
+    size = destination.numel() * destination.element_size()
+    result = store.register_buffer(destination.data_ptr(), size)
+    if result != 0:
+        raise RuntimeError(f"register_buffer failed: {result}")
+    try:
+        # This API also accepts contiguous MLU tensors.
+        result = store.get_tensor_into_cuda(key, destination)
+        if result != size:
+            raise RuntimeError(f"get_tensor_into_cuda returned {result}, expected {size}")
+        if not torch.equal(destination.cpu(), torch.arange(4096, dtype=torch.float32)):
+            raise RuntimeError("Reloaded Tensor does not match the original data")
+    finally:
+        result = store.unregister_buffer(destination.data_ptr())
+        if result != 0:
+            raise RuntimeError(f"unregister_buffer failed: {result}")
+finally:
+    result = store.remove(key, force=True)
+    if result != 0:
+        raise RuntimeError(f"remove failed: {result}")
+```
+
+Keep registered Tensor owners alive until transfers finish and buffers are
+unregistered. For a producer on a nondefault stream, synchronize its event or
+stream before calling Store. Tensor writes currently gather metadata and payload
+into host staging; registered-pointer writes use the Transfer Engine path.
+
+With `mooncake_master` running, run the real-device regression suite from the
+repository root:
+
+```bash
+MC_STORE_TEST_REQUIRE_MLU=1 MASTER_SERVER=127.0.0.1:50051 \
+  PROTOCOL=tcp python3 -m unittest discover -s mooncake-wheel/tests \
+  -p test_mlu_tensor.py
+```
+
+(build-with-intel-xpu)=
+### Build with Intel XPU
+
+Intel XPU support requires TENT and a native oneAPI SYCL build with the Intel
+DPC++ compiler (`icpx`), not GCC. A Mooncake EP-only build on XPU
+(`-DWITH_EP=ON -DWITH_STORE=OFF`) does not need TENT; see the EP build notes in
+[Mooncake EP & Mooncake PG](../api-reference/python/ep-backend.md). Install the
+common dependencies above and the Intel GPU driver, Level Zero runtime, and
+oneAPI compiler separately.
+From the repository root, use a fresh build directory:
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+cmake -S . -B build-xpu \
+  -DCMAKE_C_COMPILER=icx \
+  -DCMAKE_CXX_COMPILER=icpx \
+  -DUSE_TENT=ON \
+  -DUSE_XPU=ON \
+  -DUSE_CUDA=OFF \
+  -DWITH_STORE_RUST=OFF
+cmake --build build-xpu --parallel "$(nproc)"
+```
+
+For Python bindings, install from the repository root with the same compiler
+and backend settings. This performs a separate native build:
+
+```bash
+python -m pip install . \
+  -Ccmake.define.CMAKE_C_COMPILER=icx \
+  -Ccmake.define.CMAKE_CXX_COMPILER=icpx \
+  -Ccmake.define.USE_TENT=ON \
+  -Ccmake.define.USE_XPU=ON \
+  -Ccmake.define.USE_CUDA=OFF
+```
+
+Keep the matching SYCL/Level Zero runtime available when running Mooncake,
+and use XPU-enabled PyTorch for tensor APIs. The prebuilt wheels do not include
+XPU support. Select TENT at runtime with `MC_USE_TENT=1`. For direct dma-buf
+RDMA requirements, the host-staging fallback, and same-node IPC permissions,
+see the Intel XPU part of the GPU-Direct RDMA note under Hardware Backend Setup
+below;
+see {ref}`Intel XPU Transport <intel-xpu-transport>` for runtime settings and
+current limitations.
+
 ### Build with NVMe-oF SSD Pool
 
 To enable the NVMe-oF SSD pool, install the SPDK dependencies and build
@@ -74,6 +214,12 @@ sudo make install
 
 `-DUSE_NOF=ON` builds the NoF registration APIs and deployment tools. Use
 `-DUSE_NOF=OFF` or omit the option when the NVMe-oF SSD pool is not needed.
+
+Registering client buffers for NoF over RDMA requires SPDK 22.05 or newer
+(`spdk_mem_register`). The build probes for it automatically and continues
+with older SPDK versions, but then logs a CMake warning, and pure-NoF writes
+over RDMA from unregistered user buffers fail at runtime with
+"No translation" errors.
 
 (build-with-store-rs)=
 ### Build with Store-RS
@@ -170,6 +316,19 @@ Adjust the parallel job count for the available memory. The example uses four
 jobs because optimized C++ and Python binding translation units can each need
 several gigabytes of memory on RISC-V.
 
+### Build a Python Wheel with the Stable ABI
+
+For each target platform, a single wheel containing the Transfer Engine and
+Store supports GIL-enabled CPython 3.12 and newer. Build the wheel with
+CPython 3.12 and CMake 3.26 or newer. Run this command from the repository root:
+
+```bash
+uv build --wheel -Cwheel.py-api=cp312 -Ccmake.define.WITH_CONDUCTOR=OFF
+```
+
+The resulting wheel has the `cp312-abi3` tag. If you need the EP, Conductor, or
+TENT Python extensions, build a regular wheel for each target CPython version.
+
 ### Hardware Backend Setup
 
 Run `sudo bash dependencies.sh` before using any of these backend-specific build
@@ -221,18 +380,16 @@ device-code model, which is not cross-version compatible.
 ```{admonition} GPU-Direct RDMA
 :class: note
 Mooncake can use the DMA-BUF path for GPU-Direct RDMA, which does **not**
-require the `nvidia-peermem` kernel module. Set `WITH_NVIDIA_PEERMEM=0` before
-starting Mooncake to use DMA-BUF. Set `WITH_NVIDIA_PEERMEM=1` to use the legacy
-`ibv_reg_mr` path, which requires `nvidia-peermem`. See Section 3.7 of
-https://docs.nvidia.com/cuda/gpudirect-rdma/ for `nvidia-peermem` installation
-instructions.
-
-When `WITH_NVIDIA_PEERMEM` is **unset**, Mooncake uses the legacy `ibv_reg_mr`
-path. On hosts without `nvidia-peermem` (for example the NVIDIA open kernel
-modules with the inbox RDMA stack and no MLNX_OFED), GPU memory registration
-then fails with `Failed to register memory 0x...: Bad address [14]`; set
-`WITH_NVIDIA_PEERMEM=0` there. DMA-BUF needs the NVIDIA open kernel modules and
-Linux 5.12 or later.
+require the `nvidia-peermem` kernel module. When `WITH_NVIDIA_PEERMEM` is
+**unset**, Mooncake uses the legacy `ibv_reg_mr` path if a peer-memory module
+(`nvidia-peermem`, or `nv_peer_mem` from MLNX_OFED) is loaded and DMA-BUF
+otherwise (for example the NVIDIA open kernel modules with the inbox RDMA stack
+and no MLNX_OFED, where `ibv_reg_mr` on GPU memory would fail with
+`Failed to register memory 0x...: Bad address [14]`). Set
+`WITH_NVIDIA_PEERMEM=0` to force DMA-BUF, or `WITH_NVIDIA_PEERMEM=1` to force
+`ibv_reg_mr`. DMA-BUF needs the NVIDIA open kernel modules and Linux 5.12 or
+later; see Section 3.7 of https://docs.nvidia.com/cuda/gpudirect-rdma/ for
+`nvidia-peermem` installation instructions.
 
 Intel XPU builds (`-DUSE_XPU=ON`) use DMA-BUF for direct RDMA: when a USM
 device allocation is registered, TENT asks the Level Zero runtime to export it
@@ -264,6 +421,18 @@ Extra backing bytes cannot safely be distinguished from a shared pool, even
 when they match a rounded page size, so padded foreign allocations also stage.
 `NEOReadDebugKeys=1 EnableDeviceUsmAllocationPool=0` disables pooling, but does
 not bypass this conservative size check.
+
+On the same node, registered XPU memory is also shared between processes with
+Level Zero IPC handles, so VRAM-to-VRAM transfers between two local engines
+(for example prefill and decode workers) are local XPU copies rather than
+network transfers. Importing a handle uses `pidfd_getfd(2)` on the exporting
+process and therefore needs ptrace permission over it. The Level Zero runtime
+marks every process that opens a device with `PR_SET_PTRACER_ANY`, so the same
+user in the same pid namespace with Yama `ptrace_scope` 0 or 1 (the default on
+most distributions) is enough; `ptrace_scope` 2 needs `CAP_SYS_PTRACE` (in
+Kubernetes, `securityContext.capabilities.add: [SYS_PTRACE]`) and 3 forbids it.
+Without that permission, or with `transports/xpu/disable_ipc: true` in the
+TENT configuration, those transfers use the RDMA or TCP transport instead.
 ```
 
 ## Use Mooncake in Docker Containers
@@ -343,7 +512,8 @@ The following options can be passed to `cmake ..`.
 | `-DUSE_COREX=ON/OFF` | `OFF` | Enable Iluvatar CoreX GPU support. Uses a CUDA-compatible runtime. |
 | `-DUSE_SUPA=ON/OFF` | `OFF` | Enable Biren GPU support via the SUPA SDK. Uses a CUDA-compatible runtime. Set `BIREN_HOME` to the SDK root. |
 | `-DUSE_MLU=ON/OFF` | `OFF` | Enable Cambricon MLU memory support via Neuware, including memory detection, topology discovery, and RDMA registration. |
-| `-DUSE_XPU=ON/OFF` | `OFF` | Enable Intel XPU memory support in TENT via SYCL/Level Zero: memory detection, host staging, and dma-buf GPUDirect RDMA registration. Requires `-DUSE_TENT=ON` and the `icpx` compiler. |
+| `-DUSE_XPU=ON/OFF` | `OFF` | Enable Intel XPU memory support in TENT via SYCL/Level Zero: memory detection, host staging, intra-node PCIe P2P copies between XPUs, and dma-buf GPUDirect RDMA registration. Requires `-DUSE_TENT=ON` and the `icpx` compiler. |
+| `-DUSE_XPU_GDS=ON/OFF` | `OFF` | Enable the TENT GDS transport for Intel XPU memory through a cuFile-compatible library (for example Intel xFile) that provides `cufile.h` and `libcufile.so`. Requires `-DUSE_XPU=ON`; cannot be combined with `-DUSE_CUDA=ON`. Pass `-DCUFILE_INCLUDE=<dir>` and `-DCUFILE_LIB=<path>` when they are outside the default search paths. Enable at runtime with `transports/gds/enable`. Only XPU-to-file transfers use GDS; DRAM-to-file transfers use io_uring. |
 | `-DUSE_RISCV=ON/OFF` | `OFF` | Enable RISC-V build compatibility settings, including disabling full IPO/LTO for Python extensions. |
 | `-DUSE_SHCA=ON/OFF` | `OFF` | Enable ScaleFabric SHCA InfiniBand support for Transfer Engine/TENT RDMA paths only. Mooncake-EP IBGDA is not supported. `MC_RPC_PROTOCOL=rdma` is not supported on SHCA builds; Store/RPC should use TCP. |
 | `-DUSE_ASCEND_DIRECT=ON/OFF` | `OFF` | Enable Ascend Direct transport and HCCS support via the ADXL engine. Recommended for Ascend builds. |
@@ -378,6 +548,7 @@ The following options can be passed to `cmake ..`.
 | Option | Default | Description |
 | --- | --- | --- |
 | `-DUSE_EFA=ON/OFF` | `OFF` | Enable AWS Elastic Fabric Adapter transport via libfabric. See [EFA Transport](../design/transfer-engine/transport/efa_transport.md). |
+| `-DUSE_CXI=ON/OFF` | Disabled unless set | Enable HPE Slingshot Cassini transport via libfabric's CXI provider. See {ref}`Build with HPE Slingshot <build-with-hpe-slingshot-cxi>`. |
 | `-DUSE_NOF=ON/OFF` | `OFF` | Build Mooncake Store with NVMe-oF SSD pool support. Use `sudo bash dependencies.sh --with-spdk` before enabling it. |
 | `-DUSE_REDIS=ON/OFF` | `OFF` | Enable Redis-based metadata service for Transfer Engine. Requires hiredis. |
 | `-DUSE_HTTP=ON/OFF` | `ON` | Enable HTTP-based metadata service. |

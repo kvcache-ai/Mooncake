@@ -2,11 +2,18 @@
 
 #include <optional>
 
+#include <ylt/util/tl/expected.hpp>
+
 #include "types.h"
 #include "replica.h"
 #include "task_manager.h"
+#include "weight_management.h"
 
 namespace mooncake {
+
+template <typename T>
+using WeightRpcResult =
+    tl::expected<tl::expected<T, WeightManagementError>, ErrorCode>;
 
 struct ObjectMeta {
     std::string key;
@@ -189,6 +196,8 @@ enum class JobStatus {
     SUCCEEDED,
     FAILED,
     CANCELED,
+    CANCELING,
+    TIMED_OUT,
 };
 
 inline std::ostream& operator<<(std::ostream& os, const JobStatus& status) {
@@ -210,6 +219,12 @@ inline std::ostream& operator<<(std::ostream& os, const JobStatus& status) {
             break;
         case JobStatus::CANCELED:
             os << "CANCELED";
+            break;
+        case JobStatus::CANCELING:
+            os << "CANCELING";
+            break;
+        case JobStatus::TIMED_OUT:
+            os << "TIMED_OUT";
             break;
         default:
             os << "UNKNOWN_JOB_STATUS";
@@ -243,6 +258,20 @@ YLT_REFL(QueryJobResponse, id, type, status, created_at_ms_epoch,
          last_updated_at_ms_epoch, segments, succeeded_units, failed_units,
          blocked_units, active_units, migrated_bytes, message);
 
+struct DrainJobListRequest {
+    std::optional<JobStatus> status;
+    std::optional<std::string> segment;
+    std::string page_token;
+    uint32_t limit = 100;
+};
+YLT_REFL(DrainJobListRequest, status, segment, page_token, limit);
+
+struct ListDrainJobsResponse {
+    std::vector<QueryJobResponse> jobs;
+    std::string next_page_token;
+};
+YLT_REFL(ListDrainJobsResponse, jobs, next_page_token);
+
 /**
  * @brief Response structure for QueryTask operation
  */
@@ -274,6 +303,12 @@ struct QueryTaskResponse {
 YLT_REFL(QueryTaskResponse, id, type, status, created_at_ms_epoch,
          last_updated_at_ms_epoch, assigned_client, message);
 
+struct ListTasksResponse {
+    std::vector<QueryTaskResponse> tasks;
+    std::string next_page_token;
+};
+YLT_REFL(ListTasksResponse, tasks, next_page_token);
+
 /**
  * @brief Task execution structure
  */
@@ -283,6 +318,7 @@ struct TaskAssignment {
     std::string payload;
     int64_t created_at_ms_epoch;
     uint32_t max_retry_attempts;
+    struct_pack::compatible<bool, 1> retry_capacity_on_master;
 
     TaskAssignment() = default;
     TaskAssignment(const Task& task)
@@ -293,10 +329,14 @@ struct TaskAssignment {
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   task.created_at.time_since_epoch())
                   .count())),
-          max_retry_attempts(task.max_retry_attempts) {}
+          max_retry_attempts(task.max_retry_attempts) {
+        if (task.retained_by_drain) {
+            retry_capacity_on_master = true;
+        }
+    }
 };
 YLT_REFL(TaskAssignment, id, type, payload, created_at_ms_epoch,
-         max_retry_attempts);
+         max_retry_attempts, retry_capacity_on_master);
 
 /**
  * @brief Task update structure
@@ -305,10 +345,11 @@ struct TaskCompleteRequest {
     UUID id;
     TaskStatus status;
     std::string message;
+    struct_pack::compatible<bool, 1> target_allocation_failed;
 
     TaskCompleteRequest() = default;
 };
-YLT_REFL(TaskCompleteRequest, id, status, message);
+YLT_REFL(TaskCompleteRequest, id, status, message, target_allocation_failed);
 
 struct BatchGetOffloadObjectResponse {
     uint64_t batch_id;

@@ -112,6 +112,10 @@ impl MetadataBackend for ObservedMetadataBackend {
         self.inner.route_namespace()
     }
 
+    fn bound_tenant(&self) -> Option<&str> {
+        self.inner.bound_tenant()
+    }
+
     fn backend_kind(&self) -> &'static str {
         self.backend
     }
@@ -224,6 +228,10 @@ impl MetadataBackend for ObservedMetadataBackend {
 
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>> {
         self.observe("get_object_route", || self.inner.get_object_route(key))
+    }
+
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        self.observe("get_object_routes", || self.inner.get_object_routes(keys))
     }
 
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
@@ -356,6 +364,10 @@ impl MetadataBackend for ObservedMetadataBackend {
         self.observe("get_tenant_policies", || {
             self.inner.get_tenant_policies(scopes)
         })
+    }
+
+    fn list_tenants(&self) -> Result<Vec<String>> {
+        self.observe("list_tenants", || self.inner.list_tenants())
     }
 
     fn list_tenant_policies(&self, tenant: Option<&str>) -> Result<Vec<TenantPolicy>> {

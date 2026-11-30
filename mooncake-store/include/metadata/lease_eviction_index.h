@@ -1,32 +1,35 @@
 #pragma once
 
-// LeaseEvictionIndex: an EvictionIndex that ranks a key by when its object's
-// lease runs out, so eviction visits the objects whose lease ran out first.
+// LeaseEvictionIndex: a sharded time-bucket EvictionIndex that ranks keys by
+// when their object's lease runs out, so eviction visits the oldest expired
+// buckets first without scanning the entire keyspace.
 //
 // A key is filed while it holds an object that is not hard pinned and has a
 // completed memory replica. Only writes move a key: a read that extends a
 // lease leaves it where it was, so a key is never filed later than its lease
 // runs out, only earlier, and the index does not observe reads. A cursor tells
-// such a key apart by its real deadline, and releasing its write lock files it
-// there, which is the whole of the index's upkeep for reads.
+// such a key apart by its real deadline under the key's write lock, and
+// releasing that lock refiles it at its real bucket.
 //
-// Keys are filed in buckets of kBucketWidth by deadline; a key's rank is its
-// bucket. A walk at `now` stops after the bucket `now` falls in, which also
-// holds keys whose lease has not run out yet: eviction judges each key's real
-// lease anyway, and leaving the bucket out would hold back a lease that ran out
-// a moment ago.
+// Sharding strategy (kShards cacheline-aligned shards):
+// - Standalone keys need no key-hash routing because the chosen shard is saved
+//   in `SlotEvictionState::shard` for later updates and removal. Writer threads
+//   stick to one shard for a batch of insertions and hop without blocking on
+//   contention (`LockAnyShardForStandalone`), keeping single-threaded order
+//   deterministic while eliminating cross-thread mutex contention.
+// - Grouped keys must share one Group entry under a single shard lock, so they
+//   route deterministically by Fibonacci-hashing their shared `Lease*` pointer
+//   (`LockShardForGroup`).
+// - Subsequent rank updates and removals go straight to `LockRecordedShard`.
+// - A scan schedules due (rank, shard) buckets in ascending rank order, taking
+//   only the oldest age band needed for small targets and widening on demand.
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
-#include <map>
 #include <memory>
-#include <mutex>
-#include <optional>
-#include <utility>
-#include <vector>
 
 #include "metadata/eviction_index.h"
 #include "metadata/object_route.h"
@@ -39,129 +42,50 @@ class LeaseEvictionIndex final : public EvictionIndex {
    public:
     static constexpr Clock::duration kBucketWidth =
         std::chrono::milliseconds(100);
+    static constexpr size_t kShardBits = 9;
+    static constexpr size_t kShards = size_t{1} << kShardBits;
+    static_assert(std::has_single_bit(kShards));
 
-    LeaseEvictionIndex() : EvictionIndex(/*observes_reads=*/false) {}
+    LeaseEvictionIndex();
+    ~LeaseEvictionIndex() override;
 
     // Whether eviction may ever take memory from `metadata`.
-    [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata) {
-        return !metadata.IsHardPinned() &&
-               metadata.HasReplica([](const Replica& replica) {
-                   return replica.is_memory_replica() && replica.is_completed();
-               });
-    }
+    [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata);
 
-    void OnRead(const route::ReadGuard&) override {}
-
-    void OnWrite(const route::WriteGuard& guard) override {
-        route::SlotOwnerState& owner = guard.owner_state();
-        const bool file = guard.has_object() && Qualifies(guard.metadata());
-        const Rank rank = file ? RankOf(guard.metadata()) : 0;
-        if (file == owner.eviction_filed &&
-            (!file || rank == owner.eviction_rank)) {
-            return;
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (owner.eviction_filed) {
-            Unfile(guard.slot(), owner.eviction_rank);
-        }
-        if (file) {
-            buckets_[rank].push_back(guard.slot());
-            ++size_;
-        }
-        owner.eviction_filed = file;
-        owner.eviction_rank = rank;
-    }
+    void OnRead(const route::ReadGuard& guard) override;
+    void OnWrite(const route::WriteGuard& guard) override;
 
     [[nodiscard]] std::unique_ptr<Cursor> Scan(
-        Clock::time_point now) const override {
-        return std::make_unique<LeaseCursor>(*this, BucketOf(now));
-    }
+        Clock::time_point now) const override;
+
+    using EvictionIndex::ScanRanges;
+    [[nodiscard]] std::unique_ptr<RangeCursor> ScanRanges(
+        Clock::time_point now,
+        const TargetForTotal& target_for_total) const override;
 
    private:
-    using SlotList = route::KeySlot::EvictionList;
+    struct Shard;
+    struct LockedShard;
+    class ShardedCursor;
 
-    // Reads the index one bucket at a time, so it never holds the index lock
-    // for longer than one bucket takes to copy.
-    class LeaseCursor final : public Cursor {
-       public:
-        LeaseCursor(const LeaseEvictionIndex& index, Rank last)
-            : index_(index),
-              last_(last),
-              total_(index.size_.load(std::memory_order_relaxed)) {}
+    // Symmetric shard-locking entry points for the three write cases:
+    // - fresh standalone key: any uncontended shard (sticky thread-local hint);
+    // - fresh grouped key: fixed shard hashed from its shared `group_lease`;
+    // - already-filed key: the shard previously saved in `state.shard`.
+    [[nodiscard]] LockedShard LockAnyShardForStandalone() const;
+    [[nodiscard]] LockedShard LockShardForGroup(const Lease* group_lease) const;
+    [[nodiscard]] LockedShard LockRecordedShard(
+        const route::SlotEvictionState& state) const;
 
-        std::optional<Entry> Next() override {
-            if (pos_ == buffer_.size()) {
-                buffer_.clear();
-                pos_ = 0;
-                next_ = index_.ReadBucket(next_, last_, buffer_);
-            }
-            if (pos_ == buffer_.size()) {
-                return std::nullopt;
-            }
-            return std::move(buffer_[pos_++]);
-        }
+    static uint16_t ShardForGroupLease(const Lease* group_lease);
+    static Rank RankOf(const ObjectMetadata& metadata);
+    static Rank BucketOf(Clock::time_point deadline);
 
-        bool StillAt(const route::WriteGuard& guard,
-                     const Entry& entry) const override {
-            return guard.has_object() && RankOf(guard.metadata()) <= entry.rank;
-        }
+    static std::atomic<uint64_t> next_index_id_;
 
-        size_t Total() const override { return total_; }
-
-       private:
-        const LeaseEvictionIndex& index_;
-        // The last bucket the walk reads.
-        const Rank last_;
-        const size_t total_;
-        // The first bucket the walk has not read yet.
-        Rank next_ = std::numeric_limits<Rank>::min();
-        std::vector<Entry> buffer_;
-        size_t pos_ = 0;
-    };
-
-    static Rank RankOf(const ObjectMetadata& metadata) {
-        return BucketOf(metadata.EvictionDeadline());
-    }
-
-    static Rank BucketOf(Clock::time_point deadline) {
-        const auto since_epoch = deadline.time_since_epoch();
-        Rank bucket = since_epoch / kBucketWidth;
-        // Round toward the earlier bucket for a deadline before the epoch.
-        if (since_epoch < Clock::duration::zero() &&
-            since_epoch % kBucketWidth != Clock::duration::zero()) {
-            --bucket;
-        }
-        return bucket;
-    }
-
-    // Copies the keys of the first non-empty bucket in [from, last] into
-    // `out` and returns the bucket after it; returns `last + 1` when there is
-    // none.
-    Rank ReadBucket(Rank from, Rank last, std::vector<Entry>& out) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = buckets_.lower_bound(from);
-        if (it == buckets_.end() || it->first > last) {
-            return last + 1;
-        }
-        for (const route::KeySlot& slot : it->second) {
-            out.push_back({slot.key(), it->first});
-        }
-        return it->first + 1;
-    }
-
-    void Unfile(route::KeySlot& slot, Rank rank) {
-        const auto it = buckets_.find(rank);
-        it->second.erase(it->second.iterator_to(slot));
-        if (it->second.empty()) {
-            buckets_.erase(it);
-        }
-        --size_;
-    }
-
-    mutable std::mutex mutex_;
-    // A node map, so a bucket's list stays put while others come and go.
-    std::map<Rank, SlotList> buckets_;
-    std::atomic<size_t> size_{0};
+    const uint64_t id_;
+    mutable std::atomic<uint16_t> next_writer_shard_{0};
+    const std::unique_ptr<Shard[]> shards_;
 };
 
 }  // namespace metadata

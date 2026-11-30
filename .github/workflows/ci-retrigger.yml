@@ -1,0 +1,285 @@
+name: Retrigger CI on approval
+
+# Reruns gated PR workflows (`ci.yml`, `ci-macos.yml`) when a maintainer
+# approves a PR:
+# 1. On `CI Approval Signal` completion: reruns any already-finished unapproved
+#    gate failure for that PR SHA.
+# 2. On `Build & Test (Linux)` / `Build (macOS)` completion: reconciles any
+#    fast-only run that was still in progress when the maintainer approved,
+#    without polling or holding a runner slot.
+#
+# Runs from the default branch with `actions: write` so fork PRs can rerun
+# Actions without using `pull_request_target` and without checking out PR code.
+# To run heavy CI before approval, add the `run-ci` label and manually re-run
+# the existing Actions run (or push a new commit).
+on:
+  workflow_run:
+    workflows:
+      - "CI Approval Signal"
+      - "Build & Test (Linux)"
+      - "Build (macOS)"
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+# Serialize real approval and CI completion reconciliations for the same SHA,
+# while isolating ignored runs into unique groups so skipped events never evict
+# a pending reconciliation from the concurrency queue.
+concurrency:
+  group: >-
+    ${{
+      ((github.event.workflow_run.name == 'CI Approval Signal' &&
+        github.event.workflow_run.event == 'pull_request_review' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        startsWith(github.event.workflow_run.display_title, 'ci-approval:')) ||
+       ((github.event.workflow_run.name == 'Build & Test (Linux)' ||
+         github.event.workflow_run.name == 'Build (macOS)') &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'failure')) &&
+      format('ci-retrigger-{0}', github.event.workflow_run.head_sha) ||
+      format('ci-retrigger-ignored-{0}', github.run_id)
+    }}
+  cancel-in-progress: false
+
+jobs:
+  retrigger:
+    if: >-
+      (github.event.workflow_run.name == 'CI Approval Signal' &&
+       github.event.workflow_run.event == 'pull_request_review' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.display_title, 'ci-approval:')) ||
+      ((github.event.workflow_run.name == 'Build & Test (Linux)' ||
+        github.event.workflow_run.name == 'Build (macOS)') &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify approval and rerun gated CI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          WORKFLOW_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          pr_number=""
+          head_sha=""
+          base_ref=""
+          pr_author=""
+
+          if [ "$TRIGGER_WORKFLOW" = "CI Approval Signal" ]; then
+            if [[ ! "$DISPLAY_TITLE" =~ ^ci-approval:([0-9]+):([0-9a-f]{40})$ ]]; then
+              echo "::error::Unexpected approval signal title: ${DISPLAY_TITLE}"
+              exit 1
+            fi
+            pr_number="${BASH_REMATCH[1]}"
+            head_sha="${BASH_REMATCH[2]}"
+
+            # Independently re-verify PR state against the API so a modified
+            # fork workflow cannot spoof an approval.
+            pr_meta=$(
+              gh api "repos/${REPO}/pulls/${pr_number}" \
+                --jq '(.state // ""), (.base.ref // ""), (.head.sha // ""), (.user.login // "")'
+            )
+            mapfile -t pr <<< "$pr_meta"
+            if [ "${pr[0]:-}" != "open" ] || [ "${pr[2]:-}" != "$head_sha" ] ||
+               [[ "${pr[1]:-}" != "main" && "${pr[1]:-}" != release/* ]]; then
+              echo "Skipping PR #${pr_number} (state=${pr[0]:-}, base=${pr[1]:-}, head=${pr[2]:-})."
+              exit 0
+            fi
+            base_ref="${pr[1]:-}"
+            pr_author="${pr[3]:-}"
+          else
+            if [[ ! "$WORKFLOW_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Invalid workflow head SHA: ${WORKFLOW_HEAD_SHA}; skipping."
+              exit 0
+            fi
+            head_sha="$WORKFLOW_HEAD_SHA"
+
+            if [[ "$WORKFLOW_PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              pr_meta=$(
+                gh api "repos/${REPO}/pulls/${WORKFLOW_PR_NUMBER}" \
+                  --jq '(.state // ""), (.base.ref // ""), (.head.sha // ""), (.user.login // "")'
+              )
+              mapfile -t pr <<< "$pr_meta"
+              if [ "${pr[0]:-}" != "open" ] || [ "${pr[2]:-}" != "$head_sha" ] ||
+                 [[ "${pr[1]:-}" != "main" && "${pr[1]:-}" != release/* ]]; then
+                echo "Skipping PR #${WORKFLOW_PR_NUMBER} (state=${pr[0]:-}, base=${pr[1]:-}, head=${pr[2]:-})."
+                exit 0
+              fi
+              pr_number="$WORKFLOW_PR_NUMBER"
+              base_ref="${pr[1]:-}"
+              pr_author="${pr[3]:-}"
+            else
+              # Fork PR workflow_run payloads omit pull_requests[]; resolve by
+              # head owner + branch and match exact open head SHA.
+              if [ -z "$WORKFLOW_HEAD_OWNER" ] || [ -z "$WORKFLOW_HEAD_BRANCH" ]; then
+                echo "Missing fork head metadata for ${head_sha}; skipping."
+                exit 0
+              fi
+              pr_meta=$(
+                gh api -X GET "repos/${REPO}/pulls" \
+                  -f state=open \
+                  -f "head=${WORKFLOW_HEAD_OWNER}:${WORKFLOW_HEAD_BRANCH}" \
+                  -f per_page=20 | jq -r --arg head_sha "$head_sha" '
+                    map(select(
+                      (.state // "") == "open"
+                      and (.head.sha // "") == $head_sha
+                      and ((.base.ref // "") == "main" or ((.base.ref // "") | startswith("release/")))
+                    ))
+                    | first // {}
+                    | (.number // "" | tostring), (.base.ref // ""), (.user.login // "")
+                  '
+              )
+              mapfile -t pr <<< "$pr_meta"
+              pr_number="${pr[0]:-}"
+              base_ref="${pr[1]:-}"
+              pr_author="${pr[2]:-}"
+              if [ -z "$pr_number" ]; then
+                echo "No open target PR matches ${WORKFLOW_HEAD_OWNER}:${WORKFLOW_HEAD_BRANCH} at ${head_sha}; skipping."
+                exit 0
+              fi
+            fi
+          fi
+
+          approver=$(
+            gh api --paginate "repos/${REPO}/pulls/${pr_number}/reviews" | jq -s -r \
+              --arg author "$pr_author" '
+                add // []
+                | map(select(
+                    (.user.type // "") == "User"
+                    and ((.user.login // "") | endswith("[bot]") | not)
+                    and (.user.login // "") != $author
+                    and ((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+                    and ((.state // "") | IN("APPROVED", "CHANGES_REQUESTED", "DISMISSED"))
+                  ))
+                | group_by(.user.login)
+                | map(max_by(.id))
+                | map(select(.state == "APPROVED"))
+                | .[0].user.login // ""
+              '
+          )
+          if [ -z "$approver" ]; then
+            echo "PR #${pr_number} has no active maintainer approval; not rerunning."
+            exit 0
+          fi
+          echo "Verified approval by @${approver} for PR #${pr_number} (${base_ref} <- ${head_sha})."
+
+          is_unapproved_gate_failure() {
+            local wf="$1" run_id="$2" jobs_json
+            jobs_json=$(
+              gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100"
+            ) || return 2
+
+            if [ "$wf" = "ci.yml" ]; then
+              printf '%s\n' "$jobs_json" | jq -s -e '
+                [.[].jobs[]] as $jobs
+                | ($jobs | map(select(.name == "Fast lint, format, contract, and path checks")) | first) as $fast
+                | ($jobs | map(select(.name == "CI Gate")) | first) as $gate
+                | ($jobs | map(select(.name == "Check Sphinx docs build")) | first) as $docs
+                | ($jobs | map(select(
+                    ((.name // "") | IN(
+                      "Fast lint, format, contract, and path checks",
+                      "Check Sphinx docs build",
+                      "CI Gate"
+                    ) | not)
+                  ))) as $heavy
+                | ($fast != null and ($fast.conclusion // "") == "success")
+                  and ($gate != null and ($gate.conclusion // "") == "failure")
+                  and ($docs == null or (($docs.conclusion // "") | IN("success", "skipped")))
+                  and (($heavy | length) > 0)
+                  and ($heavy | all((.conclusion // "") == "skipped"))
+              ' >/dev/null
+            else
+              printf '%s\n' "$jobs_json" | jq -s -e '
+                [.[].jobs[]] as $jobs
+                | ($jobs | map(select(.name == "Check CI approval")) | first) as $ap
+                | ($jobs | map(select(.name != "Check CI approval"))) as $heavy
+                | ($ap != null and ($ap.conclusion // "") == "failure")
+                  and ($heavy | all((.conclusion // "") == "skipped"))
+              ' >/dev/null
+            fi
+          }
+
+          reconcile_workflow() {
+            local wf="$1" run_meta run_id="" status="" conclusion="" run_attempt="1" cur_meta
+            local -a run=() cur=()
+
+            run_meta=$(
+              gh api "repos/${REPO}/actions/workflows/${wf}/runs?head_sha=${head_sha}&event=pull_request&per_page=20" \
+                --jq '(.workflow_runs[0] // {}) | (.id // "" | tostring), (.status // ""), (.conclusion // ""), ((.run_attempt // 1) | tostring)'
+            ) || return 1
+            mapfile -t run <<< "$run_meta"
+            run_id="${run[0]:-}"
+            status="${run[1]:-}"
+            conclusion="${run[2]:-}"
+            run_attempt="${run[3]:-1}"
+
+            if [ -z "$run_id" ]; then
+              echo "[${wf}] No pull_request run found for ${head_sha}; skipping."
+              return 0
+            fi
+
+            if [ "$status" = "action_required" ]; then
+              echo "::notice::[${wf}] Run ${run_id} is awaiting first-time contributor approval in Actions."
+              return 0
+            fi
+            if [ "$status" != "completed" ]; then
+              echo "[${wf}] Run ${run_id} is ${status}; completion reconciliation will rerun it if it finishes without heavy CI."
+              return 0
+            fi
+            if [ "$conclusion" = "success" ]; then
+              echo "[${wf}] Run ${run_id} already succeeded; skipping."
+              return 0
+            fi
+
+            if [ "$conclusion" = "cancelled" ]; then
+              if [ "$TRIGGER_WORKFLOW" != "CI Approval Signal" ]; then
+                echo "[${wf}] Run ${run_id} was cancelled; skipping completion reconciliation."
+                return 0
+              fi
+            else
+              if [ "$TRIGGER_WORKFLOW" != "CI Approval Signal" ] && [ "$run_attempt" -ge 3 ]; then
+                echo "::warning::[${wf}] Run ${run_id} already attempted ${run_attempt} times; refusing further auto-reruns."
+                return 0
+              fi
+              local gate_rc=0
+              is_unapproved_gate_failure "$wf" "$run_id" || gate_rc=$?
+              if [ "$gate_rc" -eq 2 ]; then
+                return 1
+              elif [ "$gate_rc" -ne 0 ]; then
+                echo "[${wf}] Run ${run_id} did not fail solely on the approval gate (conclusion=${conclusion}); not rerunning."
+                return 0
+              fi
+            fi
+
+            # Re-verify PR head SHA right before rerunning so a stale rerun
+            # cannot cancel CI on a newer push.
+            cur_meta=$(
+              gh api "repos/${REPO}/pulls/${pr_number}" \
+                --jq '(.state // ""), (.head.sha // "")'
+            ) || return 1
+            mapfile -t cur <<< "$cur_meta"
+            if [ "${cur[0]:-}" != "open" ] || [ "${cur[1]:-}" != "$head_sha" ]; then
+              echo "PR #${pr_number} moved or closed (state=${cur[0]:-}, head=${cur[1]:-}); skipping rerun."
+              return 0
+            fi
+
+            echo "[${wf}] Rerunning run ${run_id} (attempt=${run_attempt}, previous conclusion=${conclusion})..."
+            gh run rerun "$run_id" --repo "$REPO"
+          }
+
+          failed=0
+          reconcile_workflow "ci.yml" || failed=1
+          reconcile_workflow "ci-macos.yml" || failed=1
+          exit "$failed"
