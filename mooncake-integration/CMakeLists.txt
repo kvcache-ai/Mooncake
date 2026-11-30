@@ -220,7 +220,10 @@ if(WITH_STORE)
                                PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     # nanobind has no pybind11-style embed target; build a static helper and
     # initialize the interpreter with the CPython C API in the test.
-    nanobind_build_library(store_key_py_nanobind)
+    # STATIC avoids a runtime dependency on libstore_key_py_nanobind.so (CTest
+    # otherwise fails to start the binary when that shared library is not on
+    # the loader path).
+    nanobind_build_library(store_key_py_nanobind STATIC)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind
                                                      Python3::Python)
     add_test(NAME store_key_py_test COMMAND store_key_py_test)
