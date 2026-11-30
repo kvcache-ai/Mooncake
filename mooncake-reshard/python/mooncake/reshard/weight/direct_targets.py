@@ -90,6 +90,8 @@ class RegisteredDenseTargets:
                 raise ValueError("Targets require owned runtime bindings")
             if len(binding.local_shape) != 2:
                 raise ValueError("Canonical target views must be rank two")
+            if binding.strides_bytes[-1] != binding.itemsize:
+                raise ValueError("Target innermost dimension must have unit stride")
             if binding.placement_fragment_id in snapshots:
                 raise ValueError("Duplicate canonical target identity")
             # RuntimeBindingFragment is immutable and validates its snapshot at
@@ -156,6 +158,7 @@ class RegisteredDenseTargets:
         itemsize,
         validate_target=None,
     ):
+        """Return ``(None, nbytes)``: direct writes need no returned staging arena."""
         from ..transfer_engine import TransferBatchRange
 
         self.transport._check_active()

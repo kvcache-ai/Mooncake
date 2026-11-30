@@ -14,12 +14,21 @@ the shared pending-registration cleanup path.
 
 Call `RegisteredDenseTargets(transport).begin(bindings)` before reading a
 generation. Each binding identifies one canonical view and retains its actual
-allocation owner; aliases share one registration. Frameworks normalize vectors
-to their canonical two-dimensional geometry. `read_dense(endpoint,
+allocation owner; aliases share one registration. The innermost byte stride must
+equal `itemsize`; row padding and allocation offsets are supported. Transposed
+or column-strided targets must be normalized by the adapter before `begin`.
+Frameworks normalize vectors to their canonical two-dimensional geometry.
+`read_dense(endpoint,
 source_address, capacity, fragments, itemsize, validate_target=callback)` checks
 all spans before submitting any transfer. The optional callback revalidates each
 used framework view once per call, under the framework's allocation mutation
 fence. It must raise if storage, dtype, shape, or strides changed.
+
+The result is `(None, nbytes)`, matching staged readers' `(arena, nbytes)` shape:
+direct writes need no returned staging arena. Validation and submission use two
+passes to reject an invalid later fragment before any transfer, without caching
+the complete expanded span list. `staging_allocated_bytes=0` describes this
+direct path by construction, not framework allocation or hardware telemetry.
 
 Lowering retains no per-row runtime fragments and submits at most 8192 physical
 segments per batch. Source offsets describe the packed chunk, while target

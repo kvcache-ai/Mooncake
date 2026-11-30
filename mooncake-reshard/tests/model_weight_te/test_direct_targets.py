@@ -45,7 +45,7 @@ def fragment(*, name="view", rows=2, columns=3, width=3, source=0):
     )
 
 
-@pytest.mark.parametrize("strides", [(5, 1), (1, 3), (3, 1)])
+@pytest.mark.parametrize("strides", [(5, 1), (3, 1)])
 def test_copy_strided_offset_alias_and_reuse(strides):
     engine = CopyEngine()
     transport = RegisteredTransferEngine(engine, endpoint="local")
@@ -115,6 +115,22 @@ def test_nonterminal_end_keeps_active_generation_poisoned():
     assert transport.drain_pending() == ()
     with pytest.raises(RuntimeError):
         targets.begin([binding(owner)])
+    transport.close()
+
+
+@pytest.mark.parametrize("strides", [(1, 3), (6, 2)])
+def test_nonunit_inner_stride_is_rejected_before_registration(strides):
+    engine = CopyEngine()
+    transport = RegisteredTransferEngine(engine, endpoint="local")
+    targets = RegisteredDenseTargets(transport)
+    owner = ctypes.create_string_buffer(16)
+    with pytest.raises(ValueError, match="innermost"):
+        targets.begin([binding(owner), binding(owner, name="strided", strides=strides)])
+    assert engine.registrations == []
+    assert engine.calls == []
+    assert not targets.active and not targets.poisoned
+    targets.begin([binding(owner)])
+    targets.end()
     transport.close()
 
 
