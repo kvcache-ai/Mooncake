@@ -25,6 +25,13 @@
 
 namespace py = nanobind;
 
+// nanobind initializes its internals only when an NB_MODULE is imported.
+// An embedded interpreter that never imports one segfaults on nb::bytes /
+// cast / isinstance. Register a no-op module and import it after
+// Py_Initialize so those APIs are safe — same pattern the real _store
+// module gets for free when Python loads it.
+NB_MODULE(store_key_py_test_nb, m) { (void)m; }
+
 namespace {
 
 // hashlib.sha256(b"image").digest(). Byte 2 is 0xd6, which is not UTF-8.
@@ -50,12 +57,36 @@ std::string BytesPayload(const py::handle& obj) {
     return std::string(data, static_cast<size_t>(size));
 }
 
+bool InitNanobindForEmbed() {
+    // Must run before Py_Initialize*.
+    if (PyImport_AppendInittab("store_key_py_test_nb",
+                               PyInit_store_key_py_test_nb) == -1) {
+        std::cerr << "PyImport_AppendInittab failed\n";
+        return false;
+    }
+    Py_InitializeEx(/*initsigs=*/0);
+    if (!Py_IsInitialized()) {
+        std::cerr << "failed to initialize Python\n";
+        return false;
+    }
+    PyObject* mod = PyImport_ImportModule("store_key_py_test_nb");
+    if (mod == nullptr) {
+        PyErr_Print();
+        std::cerr << "failed to import store_key_py_test_nb (nanobind init)\n";
+        return false;
+    }
+    Py_DECREF(mod);
+    return true;
+}
+
 }  // namespace
 
 int main() {
-    Py_InitializeEx(0);
-    if (!Py_IsInitialized()) {
-        std::cerr << "failed to initialize Python\n";
+    // Unbuffered so a later crash still leaves breadcrumbs in CTest logs.
+    std::cout.setf(std::ios::unitbuf);
+    std::cerr.setf(std::ios::unitbuf);
+
+    if (!InitNanobindForEmbed()) {
         return 1;
     }
 
@@ -111,17 +142,14 @@ int main() {
             "bytes key lookup failed");
 
         // Returning std::map<std::string, ...> still UTF-8-encodes keys. With
-        // nanobind that failure may surface as python_error
-        // (UnicodeDecodeError) or cast_error/std::bad_cast depending on version
-        // — both mean reject.
+        // nanobind that failure may surface as python_error or cast_error —
+        // both mean reject.
         bool map_caster_rejects_binary = false;
         try {
             py::object mapped =
                 py::cast(std::map<std::string, int>{{binary, 1}});
             (void)mapped;
         } catch (const py::python_error& error) {
-            // what() is often just the message ("codec can't decode...")
-            // without the "UnicodeDecodeError" type name.
             map_caster_rejects_binary = true;
             std::cout << "map caster -> " << error.what() << '\n';
         } catch (const std::exception& error) {

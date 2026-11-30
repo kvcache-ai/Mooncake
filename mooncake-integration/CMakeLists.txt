@@ -224,6 +224,8 @@ if(WITH_STORE)
     # name (a STATIC keyword is ignored) to choose static vs shared. Static
     # avoids a runtime dependency on libstore_key_py_nanobind.so (CTest
     # otherwise fails to link/start when that .so is missing or dropped by lld).
+    # The test also registers an empty NB_MODULE and imports it after
+    # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
     nanobind_build_library(store_key_py_nanobind-static)
     target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
                                                      Python3::Python)
