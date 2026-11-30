@@ -763,14 +763,26 @@ ssd_offload::BoundedExecutor* FileStorage::GetOrCreateStreamingReadsLocked() {
 #if defined(__linux__) && defined(USE_URING)
 std::shared_ptr<ssd_offload::UringReadExecutor>
 FileStorage::GetOrCreateStreamingUringReadsLocked() {
-    std::lock_guard init_lock(streaming_init_mutex_);
-    if (!streaming_uring_init_attempted_) {
-        streaming_uring_init_attempted_ = true;
-        const auto& stream = config_.streaming_read;
-        streaming_uring_reads_ = ssd_offload::UringReadExecutor::Create(
-            stream.read_workers, stream.max_outstanding);
+    std::shared_ptr<ssd_offload::UringReadExecutor> retired;
+    std::shared_ptr<ssd_offload::UringReadExecutor> active;
+    {
+        std::lock_guard init_lock(streaming_init_mutex_);
+        if (!streaming_uring_init_attempted_) {
+            streaming_uring_init_attempted_ = true;
+            const auto& stream = config_.streaming_read;
+            streaming_uring_reads_ = ssd_offload::UringReadExecutor::Create(
+                stream.read_workers, stream.max_outstanding);
+        } else if (streaming_uring_reads_ &&
+                   !streaming_uring_reads_->healthy()) {
+            // Drop an unhealthy executor promptly outside streaming_init_mutex_
+            // so exited workers and ring/eventfd fds do not linger until
+            // Shutdown().
+            retired = std::move(streaming_uring_reads_);
+        }
+        active = streaming_uring_reads_;
     }
-    return streaming_uring_reads_;
+    retired.reset();
+    return active;
 }
 #endif
 
