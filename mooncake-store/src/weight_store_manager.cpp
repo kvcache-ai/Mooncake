@@ -1089,7 +1089,7 @@ WeightStoreManager::DeleteWeightRevision(
         return tl::make_unexpected(deleting.error());
     }
 
-    size_t remaining_budget = 64;
+    size_t remaining_budget = weight_migration_max_members_per_round_;
     auto removed = RemoveWeightMembers(*deleting, &remaining_budget);
     if (!removed) {
         return tl::make_unexpected(removed.error());

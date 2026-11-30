@@ -276,6 +276,85 @@ TEST_F(WeightManagerReconciliationTest,
               operation->message);
 }
 
+TEST_F(WeightManagerReconciliationTest, DeleteUsesConfiguredMemberBudget) {
+    const auto view = manager_.GetWeightRevision({.identity = identity_});
+    ASSERT_TRUE(view);
+    const auto deleting = manager_.DeleteWeightRevision({
+        .identity = identity_,
+        .expected_metadata_generation = view->metadata.metadata_generation,
+    });
+    ASSERT_TRUE(deleting);
+    EXPECT_EQ(WeightAvailabilityState::DELETING, deleting->availability);
+    EXPECT_EQ(1, backend_.removals.size());
+    ASSERT_EQ(2, backend_.members.size());
+    EXPECT_EQ(ObjectDataType::METADATA, backend_.members.back().data_type);
+}
+
+TEST_F(WeightManagerReconciliationTest, DeleteBudgetCanExceedDefault) {
+    PendingWeightOffloadBackend backend;
+    WeightStoreManager manager(backend, 65, 1024);
+    std::vector<WeightAffinityMappingEntry> layout;
+    std::vector<std::string> payload_keys;
+    for (int i = 0; i < 66; ++i) {
+        const auto key = "payload-" + std::to_string(i);
+        layout.push_back({key, 1024, "a"});
+        payload_keys.push_back(key);
+    }
+    const auto importing = manager.BeginWeightImport({
+        .identity = identity_,
+        .expected_payload_count = 66,
+        .expected_logical_bytes = 66 * 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+    });
+    ASSERT_TRUE(importing) << static_cast<int>(importing.error());
+    for (const auto& entry : layout) {
+        backend.members.push_back({.key = entry.key,
+                                   .residency_affinity_id = entry.affinity_id,
+                                   .size = entry.size,
+                                   .data_type = ObjectDataType::WEIGHT,
+                                   .readable = true,
+                                   .has_memory = true});
+    }
+    backend.members.push_back({.key = MakeWeightManifestKey(identity_),
+                               .size = 128,
+                               .data_type = ObjectDataType::METADATA,
+                               .readable = true,
+                               .has_memory = true});
+    const auto ready = manager.CommitWeightImport({
+        .identity = identity_,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest = {.manifest_key = MakeWeightManifestKey(identity_),
+                     .manifest_sha256 = std::string(64, 'a'),
+                     .payload_group_id = importing->manifest.payload_group_id,
+                     .payload_keys_sha256 =
+                         ComputeWeightPayloadKeysSha256(payload_keys),
+                     .payload_count = 66,
+                     .logical_bytes = 66 * 1024},
+    });
+    ASSERT_TRUE(ready) << static_cast<int>(ready.error());
+    const auto deleting = manager.DeleteWeightRevision({
+        .identity = identity_,
+        .expected_metadata_generation = ready->metadata_generation,
+    });
+    ASSERT_TRUE(deleting) << static_cast<int>(deleting.error());
+    EXPECT_EQ(WeightAvailabilityState::DELETING, deleting->availability);
+    EXPECT_EQ(65, backend.removals.size());
+    ASSERT_EQ(2, backend.members.size());
+    EXPECT_EQ(ObjectDataType::METADATA, backend.members.back().data_type);
+    const auto deleted =
+        manager.ReconcileWeightRevision({.identity = identity_});
+    ASSERT_TRUE(deleted) << static_cast<int>(deleted.error());
+    EXPECT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
+    ASSERT_EQ(67, backend.removals.size());
+    EXPECT_EQ(MakeWeightManifestKey(identity_), backend.removals.back());
+}
+
 class WeightReconciliationTest : public MasterServiceTest {
    protected:
     static WeightRevisionIdentity Identity(std::string revision) {
