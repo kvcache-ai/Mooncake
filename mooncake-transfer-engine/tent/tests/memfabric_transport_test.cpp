@@ -2649,5 +2649,11 @@ TEST_P(MemFabricHbmFailureTest,
 INSTANTIATE_TEST_SUITE_P(Outcomes, MemFabricHbmFailureTest,
                          ::testing::Values(0, 1, 2));
 
+TEST_F(MemFabricTransportTest, HostUrmaProtocolIsAccepted) {
+    ASSERT_TRUE(Install("host_urma").ok());
+    EXPECT_EQ(Protocol(), "host_urma");
+    EXPECT_TRUE(state_->create_nic.empty());
+}
+
 }  // namespace tent
 }  // namespace mooncake
