@@ -88,11 +88,8 @@ set(MOONCAKE_STORE_P2P_CLIENT_SOURCES
     ha/metadata_recovery_worker.cpp
 )
 
-# TODO(UPG-T0043, replace-in=UPG1.2): Verify Redis ON/OFF sources,
+# TODO(v6 S1-04): Verify Redis ON/OFF sources,
 # headers and linkage for the independent native target and its consumers.
-# Source: management 3 UPG1-F02-B05 (F02-T005/A01),
-# 8e6f32a1957b0ccfe082f4add18d55260a08fc08:.github/workflows/ci.yml.
-# Registered in UPG0.3; receiver=UPG1.2 (Management 4).
 if(STORE_USE_REDIS)
     list(APPEND MOONCAKE_STORE_P2P_SHARED_SOURCES
         ha/redis_util.cpp

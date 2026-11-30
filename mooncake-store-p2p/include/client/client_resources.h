@@ -56,7 +56,8 @@ class ClientResources {
 
     ErrorCode InitLocalBufferAllocator(size_t pool_size,
                                        const std::string& protocol,
-                                       bool use_hugepage = false);
+                                       bool use_hugepage = false,
+                                       bool remote_accessible = false);
 
     // Only the owned pool is released here. Caller-registered buffers and SHM
     // retain their existing owners and explicit registration lifecycle.
@@ -77,7 +78,6 @@ class ClientResources {
     std::shared_ptr<ClientBufferAllocator> local_buffer_allocator_;
     std::string local_ip_;
     uint16_t te_port_ = 0;
-    bool use_tent_ = false;
 };
 
 }  // namespace mooncake

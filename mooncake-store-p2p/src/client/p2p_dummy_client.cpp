@@ -160,10 +160,8 @@ ErrorCode DummyClient::connect(const std::string& server_address) {
     auto pool = client_accessor_.GetClientPool();
     // The client pool does not have native connection check method, so we need
     // to use custom ServiceReady API.
-    // TODO(UPG-T0085, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-    // Source: Management 3 UPG1.1,
-    // 0d67311c4:mooncake-store/src/dummy_client.cpp:164. Move the ready RPC
-    // with the server and preserve typed readiness errors.
+    // TODO(v6 S1-07): Verify typed readiness failures and rejection of an
+    // incompatible deployment mode.
     auto result =
         invoke_rpc<&RealClient::service_ready_internal, DeploymentMode>();
     if (!result.has_value()) {
@@ -311,10 +309,7 @@ int DummyClient::setup(DummyClientConfig& config) {
     return 0;
 }
 
-// TODO(UPG-T0084, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:315. Preserve heartbeat join
-// and SHM unmap order when switching deployment providers.
+// TODO(v6 S1-07): Verify that shutdown joins the heartbeat before unmapping.
 int DummyClient::tearDownAll() {
     // Stop and join the heartbeat before unmapping so it cannot re-register
     // SHM.
@@ -505,11 +500,7 @@ std::shared_ptr<BufferHandle> DummyClient::get_buffer(
 
 std::tuple<uint64_t, size_t> DummyClient::get_buffer_info(
     const std::string& key, const std::optional<ReadConfig>& config) {
-    // TODO(F02-T010, replace-in=UPG1-F07-S11): receiver=UPG1-F07-S11 must
-    // resolve this SHM borrowing lifetime during S11 analysis/implementation,
-    // before S11 review and acceptance; verify release/reuse/close or an
-    // explicitly approved unsupported path. Source: F02-B05 audit, Codex,
-    // 2026-11-12. No lifetime fix is implied by this tracking comment.
+    // TODO(v6 S2-03): Keep the allocation alive until Dummy releases it.
     // Real returns only an address and size and releases the allocation before
     // the RPC reply is consumed. It cannot tell when Dummy finishes reading,
     // so another allocation can overwrite the data.
@@ -523,20 +514,16 @@ std::tuple<uint64_t, size_t> DummyClient::get_buffer_info(
     return result.value();
 }
 
+// TODO(v6 S3-22): Evaluate owning buffer handles for Dummy batch reads.
 std::vector<std::shared_ptr<BufferHandle>> DummyClient::batch_get_buffer(
     const std::vector<std::string>& keys,
     const std::optional<ReadConfig>& config) {
-    // TODO: implement this function
     return std::vector<std::shared_ptr<BufferHandle>>();
 }
 
-// TODO(UPG-T0087, replace-in=UPG3.3): receiver=UPG3.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:544. Connect get_into through
-// typed RPC, the SHM provider, and the P2P binding.
+// TODO(v6 S3-17): Evaluate whole-object reads into a Dummy SHM buffer.
 int64_t DummyClient::get_into(const std::string& key, void* buffer, size_t size,
                               const std::optional<ReadConfig>& config) {
-    // TODO: implement this function
     return -1;
 }
 
@@ -570,13 +557,9 @@ std::vector<int> DummyClient::batch_put_from(
     return results;
 }
 
-// TODO(UPG-T0087, replace-in=UPG3.3): receiver=UPG3.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:580. Connect put_from through
-// typed RPC, the SHM provider, and the P2P binding.
+// TODO(v6 S3-18): Evaluate single-key writes from a Dummy SHM buffer.
 int DummyClient::put_from(const std::string& key, void* buffer, size_t size,
                           const std::optional<WriteConfig>& config) {
-    // TODO: implement this function
     return -1;
 }
 
@@ -604,41 +587,29 @@ std::vector<int64_t> DummyClient::batch_get_into(
     return results;
 }
 
-// TODO(UPG-T0087, replace-in=UPG3.3): receiver=UPG3.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:610. Connect data and metadata
-// buffers through typed RPC and the P2P binding.
+// TODO(v6 S3-19): Evaluate Dummy writes from separate data and metadata buffers.
 int DummyClient::put_from_with_metadata(
     const std::string& key, void* buffer, void* metadata_buffer, size_t size,
     size_t metadata_size, const std::optional<WriteConfig>& config) {
-    // TODO: implement this function
     return -1;
 }
 
-// TODO(UPG-T0087, replace-in=UPG3.3): receiver=UPG3.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:617. Connect the multi-buffer
-// put batch through typed RPC and the P2P binding.
+// TODO(v6 S3-20): Evaluate Dummy batch writes from multiple SHM buffers.
 std::vector<int> DummyClient::batch_put_from_multi_buffers(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     const std::optional<WriteConfig>& config) {
-    // TODO: implement this function
     std::vector<int> vec(keys.size(), -1);
     return vec;
 }
 
-// TODO(UPG-T0087, replace-in=UPG3.3): receiver=UPG3.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:627. Connect the multi-buffer
-// get batch through typed RPC and the P2P binding.
+// TODO(v6 S3-21): Evaluate Dummy batch reads into multiple SHM buffers.
 std::vector<int> DummyClient::batch_get_into_multi_buffers(
     const std::vector<std::string>& keys,
     const std::vector<std::vector<void*>>& all_buffer_ptrs,
     const std::vector<std::vector<size_t>>& all_sizes,
     bool aggregate_same_segment_task, const std::optional<ReadConfig>& config) {
-    // TODO: implement this function
     std::vector<int> vec(keys.size(), -1);
     return vec;
 }
@@ -672,10 +643,8 @@ std::vector<ObjectDescriptor> DummyClient::get_replica_desc(
     return replica_list;
 }
 
-// TODO(UPG-T0085, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:684. Keep re-registration tied
-// to the registered SHM snapshot and local flag.
+// TODO(v6 S1-07): Verify that SHM re-registration uses the registered snapshot
+// and preserves the local-buffer flag after Real restarts.
 bool DummyClient::reregister_all_shms() {
     bool all_registered = true;
     for (const auto& shm_ptr : shm_helper_->get_registered_snapshot()) {
@@ -689,10 +658,8 @@ bool DummyClient::reregister_all_shms() {
     return all_registered;
 }
 
-// TODO(UPG-T0085, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/dummy_client.cpp:697. Preserve typed heartbeat
-// failures and segment-count recovery with the new provider.
+// TODO(v6 S1-07): Verify heartbeat errors and recovery when Real reports
+// fewer SHM mappings than Dummy expects.
 void DummyClient::ping_thread_main() {
     const int max_ping_fail_count = 3;
     const int success_ping_interval_ms = 1000;

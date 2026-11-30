@@ -44,10 +44,8 @@ static bool parseJsonString(const std::string& json_str, Json::Value& value,
 }
 
 // Compare sync/async RPC overhead on failure paths; TE is uninitialized.
-// TODO(F02-T007, replace-in=UPG3): receiver=UPG3; review this benchmark in
-// UPG3.1 and add real native successful paths before UPG3.3 measurement.
-// Require byte/content checks and error counts under the fixed UPG3 protocol.
-// Source: F02-B05 audit, Codex, 2026-11-12; replaces legacy P2P-011.
+// TODO(v6 S1-07): Verify native Put/Get including batches, matching bytes,
+// and error counts before using this fixture for throughput measurements.
 class PeerClientPerfTest : public ::testing::Test {
    protected:
     void SetUp() override {

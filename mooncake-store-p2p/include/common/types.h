@@ -14,7 +14,7 @@
 
 #include <boost/functional/hash.hpp>
 
-#include "Slab.h"
+#include "cachelib_memory_allocator/Slab.h"
 #include <ylt/reflection/user_reflect_macro.hpp>
 
 namespace mooncake {

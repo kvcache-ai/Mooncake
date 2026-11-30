@@ -155,17 +155,11 @@ ErrorCode ClientResources::InitTransferEngine(
         return ErrorCode::OK;
     }
 
-    // TODO(UPG-T0084, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-    // Source: Management 3 UPG1.1 and RD-C01,
-    // d4a19a6ccb321782f8581376e1847e90d8a021a7:mooncake-store/src/client_resources.cpp:160.
-    // Owner: UPG2.3 shared deployment. Read TENT mode from the provider and
-    // publish an owned engine only after init and transport setup succeed.
-    // Verify both modes and preserve native failure diagnostics on both sides.
-    use_tent_ = (std::getenv("MC_USE_TENT") != nullptr) ||
-                (std::getenv("MC_USE_TEV1") != nullptr);
-
+    // TODO(v6 S2-01): Review when to publish the engine and how to clean up
+    // failed attempts when moving initialization into P2PClientService.
+    auto engine = std::make_shared<TransferEngine>();
     bool auto_discover = false;
-    if (!use_tent_) {
+    if (!engine->isUsingTent()) {
         if (protocol != "tcp" && protocol != "rdma" && protocol != "ascend" &&
             protocol != "cxl") {
             LOG(ERROR) << "unsupported_protocol protocol=" << protocol;
@@ -254,12 +248,14 @@ ErrorCode ClientResources::InitTransferEngine(
                                           std::to_string(te_port_));
             }
         }
+        transfer_engine_ =
+            engine ? std::move(engine) : std::make_shared<TransferEngine>();
         err = InnerInitTransferEngine(auto_discover, protocol, device_names,
                                       metadata_connstring, local_server_name);
         if (err == ErrorCode::OK) {
             // TENT mode: Skip manual transport installation - TENT handles this
             // internally
-            if (use_tent_) {
+            if (transfer_engine_->isUsingTent()) {
                 LOG(INFO) << "Using TENT mode - transport configuration "
                              "handled internally";
                 if (device_names.has_value()) {
@@ -293,11 +289,11 @@ ErrorCode ClientResources::InnerInitTransferEngine(
     bool auto_discover, const std::string& protocol,
     const std::optional<std::string>& device_names,
     const std::string& metadata_connstring, const std::string& local_hostname) {
-    transfer_engine_ = std::make_shared<TransferEngine>();
-    if (!use_tent_) {
+    const bool use_tent = transfer_engine_->isUsingTent();
+    if (!use_tent) {
         transfer_engine_->setAutoDiscover(auto_discover);
     }
-    if (auto_discover) {
+    if (!use_tent && auto_discover) {
         LOG(INFO) << "Transfer engine auto discovery is enabled for protocol: "
                   << protocol;
         auto filters = get_auto_discover_filters();
@@ -310,7 +306,7 @@ ErrorCode ClientResources::InnerInitTransferEngine(
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    if (use_tent_) {
+    if (use_tent) {
         return ErrorCode::OK;
     }
 
@@ -441,9 +437,9 @@ tl::expected<void, ErrorCode> ClientResources::unregisterLocalMemory(
     return {};
 }
 
-ErrorCode ClientResources::InitLocalBufferAllocator(size_t pool_size,
-                                                    const std::string& protocol,
-                                                    bool use_hugepage) {
+ErrorCode ClientResources::InitLocalBufferAllocator(
+    size_t pool_size, const std::string& protocol, bool use_hugepage,
+    bool remote_accessible) {
     if (pool_size == 0) {
         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
         return ErrorCode::OK;
@@ -457,9 +453,9 @@ ErrorCode ClientResources::InitLocalBufferAllocator(size_t pool_size,
         return ErrorCode::INTERNAL_ERROR;
     }
     if (local_buffer_allocator_) {
-        auto result = RegisterLocalMemory(local_buffer_allocator_->getBase(),
-                                          local_buffer_allocator_->size(), "*",
-                                          false, true);
+        auto result = RegisterLocalMemory(
+            local_buffer_allocator_->getBase(), local_buffer_allocator_->size(),
+            "*", remote_accessible, /*update_metadata=*/true);
         if (!result) {
             LOG(ERROR) << "Failed to register buffer allocator memory: "
                        << toString(result.error());

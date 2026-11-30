@@ -66,8 +66,9 @@ ClientTestWrapper::CreateClientWrapper(
         return std::nullopt;
     }
 
-    auto register_result = client->RegisterLocalMemory(
-        allocator->getBase(), local_buffer_size, "cpu:0", false, false);
+    auto register_result = client->RegisterTransferBuffer(
+        allocator->getBase(), local_buffer_size, "cpu:0",
+        /*update_metadata=*/false);
     ErrorCode error_code =
         register_result.has_value() ? ErrorCode::OK : register_result.error();
     if (error_code != ErrorCode::OK) {

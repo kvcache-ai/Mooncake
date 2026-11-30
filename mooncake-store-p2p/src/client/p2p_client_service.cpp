@@ -388,8 +388,15 @@ void P2PClientService::initTeEndpoint() {
 
 ErrorCode P2PClientService::InitLocalBufferAllocator(
     size_t pool_size, const std::string& protocol, bool use_hugepage) {
-    return resources_.InitLocalBufferAllocator(pool_size, protocol,
-                                               use_hugepage);
+    return resources_.InitLocalBufferAllocator(
+        pool_size, protocol, use_hugepage, TransferBuffersNeedRemoteAccess());
+}
+
+bool P2PClientService::TransferBuffersNeedRemoteAccess() const {
+    // REVERSE uses the request buffer on the peer. Local TE copies also use
+    // it as a target on the local segment, which can require an RDMA rkey.
+    return transfer_direction_mode_ == TransferDirectionMode::REVERSE ||
+           local_transfer_mode_ == LocalTransferMode::TE;
 }
 
 tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
@@ -397,6 +404,14 @@ tl::expected<void, ErrorCode> P2PClientService::RegisterLocalMemory(
     bool remote_accessible, bool update_metadata) {
     return resources_.RegisterLocalMemory(addr, length, location,
                                           remote_accessible, update_metadata);
+}
+
+tl::expected<void, ErrorCode> P2PClientService::RegisterTransferBuffer(
+    void* addr, size_t length, const std::string& location,
+    bool update_metadata) {
+    return RegisterLocalMemory(addr, length, location,
+                               TransferBuffersNeedRemoteAccess(),
+                               update_metadata);
 }
 
 tl::expected<void, ErrorCode> P2PClientService::unregisterLocalMemory(
@@ -593,6 +608,7 @@ ErrorCode P2PClientService::InitStorage(const P2PClientConfig& config) {
     dm_config.tier_config = config.tiered_backend_config;
     dm_config.v1_lock_shard_count = config.lock_shard_count;
 
+    local_transfer_mode_ = config.local_transfer_mode;
     dm_config.local_transfer.mode = config.local_transfer_mode;
     dm_config.local_transfer.te_endpoint = get_te_endpoint();
     dm_config.local_transfer.te_async_poll_worker_num =

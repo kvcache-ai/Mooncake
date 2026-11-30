@@ -180,10 +180,8 @@ std::shared_ptr<RealClient> RealClient::create() {
     return sp;
 }
 
-// TODO(UPG-T0085, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/real_client.cpp:187. Move the ready RPC with
-// Dummy and preserve the readiness and shutdown results.
+// TODO(v6 S1-07): Verify the deployment mode, startup error, and shutdown
+// error returned to Dummy.
 tl::expected<DeploymentMode, ErrorCode> RealClient::service_ready_internal() {
     const auto state = state_.load(std::memory_order_acquire);
     if (state != State::READY) {
@@ -307,10 +305,8 @@ int RealClient::initAll(const std::string& protocol_,
         initAll_internal(protocol_, device_name, mount_segment_size));
 }
 
-// TODO(UPG-T0084, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/real_client.cpp:310. Preserve RPC drain, UDS
-// shutdown, and provider-safe SHM cleanup in that order.
+// TODO(v6 S2-02): Preserve RPC drain and worker shutdown before releasing
+// the mappings when replacing the UDS acceptor.
 tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     if (state_.load(std::memory_order_acquire) == State::CLOSED) {
@@ -811,8 +807,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
         new_allocator = std::move(*allocator);
     }
 
-    auto registration = client_service_->RegisterLocalMemory(
-        shm_buffer, shm_size, kWildcardLocation, false, true);
+    auto registration = client_service_->RegisterTransferBuffer(
+        shm_buffer, shm_size, kWildcardLocation);
     if (!registration) {
         LOG(ERROR) << "Failed to register SHM: " << registration.error();
         if (munmap(shm_buffer, shm_size) != 0) {
@@ -858,10 +854,8 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal(
     return {};
 }
 
-// TODO(UPG-T0084, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/real_client.cpp:861. Keep SHM cleanup safe while
-// RPC handlers still own the mapped context.
+// TODO(v6 S2-04): Keep mappings alive while RPC handlers hold them and retain
+// them for retry if transfer-engine unregistration fails.
 tl::expected<void, ErrorCode> RealClient::unmap_shm_internal(
     const UUID& client_id) {
     const auto state = state_.load(std::memory_order_acquire);
@@ -1066,8 +1060,8 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    auto result = client_service_->RegisterLocalMemory(
-        buffer, size, kWildcardLocation, false, true);
+    auto result = client_service_->RegisterTransferBuffer(
+        buffer, size, kWildcardLocation);
     if (!result) {
         LOG(ERROR) << "register_buffer_internal failed"
                    << ", error=" << result.error();
@@ -1550,10 +1544,7 @@ std::vector<int> RealClient::batch_get_into_multi_buffers(
     return results;
 }
 
-// TODO(UPG-T0085, replace-in=UPG2.3): receiver=UPG2.3 (Management 4).
-// Source: Management 3 UPG1.1,
-// 0d67311c4:mooncake-store/src/real_client.cpp:1545. Preserve the typed
-// shutdown error and per-client SHM count when moving ping.
+// TODO(v6 S1-07): Verify the typed shutdown error and per-client SHM count.
 tl::expected<DummyHeartbeatResponse, ErrorCode> RealClient::ping(
     const UUID& client_id) {
     const auto state = state_.load(std::memory_order_acquire);

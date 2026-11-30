@@ -83,6 +83,10 @@ class P2PClientService final {
         void* addr, size_t length, const std::string& location,
         bool remote_accessible = true, bool update_metadata = true);
 
+    tl::expected<void, ErrorCode> RegisterTransferBuffer(
+        void* addr, size_t length, const std::string& location,
+        bool update_metadata = true);
+
     tl::expected<void, ErrorCode> unregisterLocalMemory(
         void* addr, bool update_metadata = true);
 
@@ -620,6 +624,7 @@ class P2PClientService final {
     ErrorCode InitLocalBufferAllocator(size_t pool_size,
                                        const std::string& protocol,
                                        bool use_hugepage = false);
+    bool TransferBuffersNeedRemoteAccess() const;
     void initTeEndpoint();
     const std::string& get_te_endpoint() const { return te_endpoint_; }
 
@@ -714,6 +719,7 @@ class P2PClientService final {
     // Cross-node transfer direction from P2PClientConfig at Init().
     TransferDirectionMode transfer_direction_mode_ =
         TransferDirectionMode::REVERSE;
+    LocalTransferMode local_transfer_mode_ = LocalTransferMode::TE;
 };
 
 }  // namespace mooncake
