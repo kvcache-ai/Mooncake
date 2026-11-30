@@ -342,8 +342,13 @@ TEST_F(MasterServiceTest, SessionTagOpLogAndStandbyRestore) {
     auto restored_meta = decoded->ToStandbyMetadata();
     // Disk descriptor avoids coupling this test to an original allocator
     // address.
+    const auto generation = restored_meta.object_generation.value_or("");
+    ASSERT_FALSE(generation.empty());
     Replica disk(generate_uuid(), 1024, "local://session",
                  ReplicaStatus::COMPLETE);
+    disk.update_local_disk_descriptor(1024, "local://session",
+                                      MakeOffloadStorageKey("key", generation),
+                                      generation);
     restored_meta.replicas = {disk.get_descriptor()};
     MasterService restored;
     ASSERT_TRUE(restored.RestoreFromStandbySnapshot(

@@ -1,3 +1,4 @@
+#include <async_simple/coro/SyncAwait.h>
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -5159,10 +5160,12 @@ TEST_F(RealClientTest,
     }
     ASSERT_TRUE(memory_cleared);
 
-    // A reader configured for tenant-a still sees the replica (the master
-    // resolves its query to "default"), but its storage read is scoped with
-    // its own tenant and misses. Its verify must NOT evict the healthy
-    // default replica.
+    // A reader configured for tenant-a sees the replica because the master
+    // resolves its query to "default" when tenancy is off. With
+    // resolved_tenant_id propagated to offload reads, the reader hits the
+    // healthy default-scoped file directly. A legacy verify request that ships
+    // only the reader's configured tenant ("tenant-a") without
+    // resolved_tenant_id must also leave the healthy default replica intact.
     auto reader = RealClient::create();
     ASSERT_EQ(
         reader->setup_real("localhost:17814", "P2PHANDSHAKE", 16 * 1024 * 1024,
@@ -5170,7 +5173,25 @@ TEST_F(RealClientTest,
                            nullptr, "", false, "", "tenant-a"),
         0);
 
-    EXPECT_EQ(reader->get_buffer(key), nullptr);
+    auto buf = reader->get_buffer(key);
+    ASSERT_NE(buf, nullptr);
+    ASSERT_EQ(buf->size(), source.size());
+    EXPECT_EQ(std::memcmp(buf->ptr(), source.data(), source.size()), 0);
+
+    uint64_t disk_replica_id = 0;
+    for (const auto& replica : py_client_->get_replica_desc(key)) {
+        if (replica.is_local_disk_replica()) disk_replica_id = replica.id;
+    }
+    ASSERT_NE(disk_replica_id, 0u);
+
+    VerifyDiskReplicaRequest legacy_verify{"tenant-a", {key}};
+    legacy_verify.replica_ids = std::vector<uint64_t>{disk_replica_id};
+    auto verify_resp = async_simple::coro::syncAwait(
+        py_client_->verify_disk_replica(legacy_verify));
+    ASSERT_TRUE(verify_resp.has_value());
+    ASSERT_EQ(verify_resp->states.size(), 1u);
+    EXPECT_NE(verify_resp->states[0], 0u);
+
     bool disk_replica_survives = false;
     for (const auto& replica : py_client_->get_replica_desc(key)) {
         if (replica.is_local_disk_replica()) disk_replica_survives = true;

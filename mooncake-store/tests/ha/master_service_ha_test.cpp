@@ -9439,7 +9439,7 @@ TEST_F(MasterServiceHATest,
                       .set_oplog_batch_max_entries(1)
                       .set_eviction_ratio(0.0)
                       .build();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     ASSERT_EQ(
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend),
@@ -9500,7 +9500,7 @@ TEST_F(MasterServiceHATest,
                       .set_oplog_batch_max_entries(1)
                       .set_eviction_ratio(0.0)
                       .build();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     auto* writer = InstallRejectingWriter(service, backend);
     auto first = PrepareSimpleSegment(service, "on_evict_reject_first");
@@ -9907,7 +9907,7 @@ TEST_F(MasterServiceHATest,
                           .set_oplog_batch_max_entries(1)
                           .set_eviction_ratio(0.0)
                           .build();
-        config.offload_on_evict = true;
+        config.offload_config.offload_on_evict = true;
         MasterService service(config);
         auto* writer = InstallRejectingWriter(service, backend);
         OpLogBatchStorage storage(cluster_id, *backend);
@@ -10028,7 +10028,7 @@ TEST_F(MasterServiceHATest, LocalDiskUnmountRetriesAfterPartialAdmission) {
                       .set_oplog_batch_max_entries(1)
                       .set_eviction_ratio(0.0)
                       .build();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     auto* writer = InstallRejectOnceWriter(service, backend);
     auto owner = PrepareSimpleSegment(service, "unmount_partial_owner");
@@ -10106,7 +10106,7 @@ TEST_F(MasterServiceHATest,
                       .set_oplog_batch_max_entries(1)
                       .set_eviction_ratio(0.0)
                       .build();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     ASSERT_EQ(
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend),
@@ -10224,7 +10224,7 @@ TEST_F(MasterServiceHATest, LegacyMemorySnapshotMintsFenceBeforeNewOffload) {
                       .set_default_kv_lease_ttl(0)
                       .set_eviction_ratio(0.0)
                       .build();
-    config.offload_on_evict = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     const std::string endpoint = "legacy_fence_source",
                       key = "legacy_fence_key";
@@ -10547,7 +10547,7 @@ TEST_F(MasterServiceHATest,
                           .set_tenant_quota_connector_uri(WriteTenantPolicyFile(
                               {{kDefaultTenant.value(), 4 * 1024 * 1024}}))
                           .build();
-        config.offload_on_evict = true;
+        config.offload_config.offload_on_evict = true;
         auto backend = std::make_shared<FakeBatchHaKvBackend>();
         MasterService service(config);
         if (ha)

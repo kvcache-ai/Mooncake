@@ -520,7 +520,7 @@ TEST_F(MasterServiceTenantQuotaTest,
 TEST_F(MasterServiceTenantQuotaTest,
        MultiTenantModeAllowsRegisteredOffloadSuccess) {
     auto config = MakeConfig({{TenantId("tenant-a"), 1000}});
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
     MasterService service(config);
     UUID client_id = MountSegment(service);
