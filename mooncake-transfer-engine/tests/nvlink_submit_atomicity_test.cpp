@@ -31,6 +31,9 @@
 #include "transfer_metadata.h"
 #include "transport/nvlink_transport/nvlink_transport.h"
 
+// Set by a test to make the caller-sync cudaEventSynchronize fail.
+static cudaError_t g_event_sync_result = cudaSuccess;
+
 extern "C" {
 
 cudaError_t __wrap_cudaGetDevice(int* device) {
@@ -49,7 +52,9 @@ cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t) {
     return cudaSuccess;
 }
 
-cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
+cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) {
+    return g_event_sync_result;
+}
 
 cudaError_t __wrap_cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
 
@@ -155,6 +160,8 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         batches_ = std::make_unique<MultiTransport>(metadata_, server_name_);
     }
 
+    void TearDown() override { g_event_sync_result = cudaSuccess; }
+
     static TransferRequest localRequest(uint64_t target_offset = 0x200000) {
         TransferRequest request;
         request.opcode = TransferRequest::WRITE;
@@ -200,9 +207,29 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         for (size_t i = 0; i < requests.size(); ++i) {
             batch.task_list[i].batch_id = batch_id;
             batch.task_list[i].request = &requests[i];
+            // As MultiTransport::submitTransfer does, so status polling goes
+            // through NvlinkTransport::getTransferStatus.
+            batch.task_list[i].transport_ = transport_.get();
             tasks.push_back(&batch.task_list[i]);
         }
         return tasks;
+    }
+
+    // Each task must read FAILED through MultiTransport, not as an empty task
+    // that looks COMPLETED with zero bytes, and the batch must free.
+    void expectEveryTaskFailed(Transport::BatchID batch_id,
+                               const std::vector<TransferTask*>& tasks) {
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            SCOPED_TRACE("task " + std::to_string(i));
+            ASSERT_EQ(tasks[i]->slice_list.size(), 1u);
+            EXPECT_EQ(tasks[i]->failed_slice_count, 1u);
+            TransferStatus task_status;
+            ASSERT_TRUE(
+                batches_->getTransferStatus(batch_id, i, task_status).ok());
+            EXPECT_EQ(task_status.s, TransferStatusEnum::FAILED);
+            EXPECT_EQ(task_status.transferred_bytes, 0u);
+        }
+        EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
     }
 
     void expectOneSlicePerTask(Transport::BatchID batch_id,
@@ -265,16 +292,49 @@ TEST_F(NvlinkSubmitAtomicityTest,
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(policy_->open_calls, 2);
     EXPECT_TRUE(policy_->copied_dsts.empty());
-    // The tasks already exist, so each must read as FAILED rather than as an
-    // empty task that looks COMPLETED with zero bytes.
-    for (size_t i = 0; i < tasks.size(); ++i) {
+    expectEveryTaskFailed(batch_id, tasks);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       SubmitTransferTaskFailsWholeTaskGroupWhenCallerSyncFails) {
+    auto requests = resolvableRequests();
+    auto batch_id = batches_->allocateBatchID(requests.size());
+    auto tasks = prepareTasks(batch_id, requests);
+    g_event_sync_result = cudaErrorUnknown;
+
+    EXPECT_FALSE(transport_->submitTransferTask(tasks).ok());
+    EXPECT_EQ(policy_->open_calls, 0);
+    EXPECT_TRUE(policy_->copied_dsts.empty());
+    expectEveryTaskFailed(batch_id, tasks);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       SubmitTransferRejectionKeepsEarlierTasksAndCapacity) {
+    const std::vector<TransferRequest> first = {localRequest()};
+    const auto rejected = std::vector<TransferRequest>{
+        localRequest(), remoteRequest(kFailingAddress)};
+    auto batch_id = batches_->allocateBatchID(first.size() + rejected.size());
+    ASSERT_TRUE(transport_->submitTransfer(batch_id, first).ok());
+
+    EXPECT_FALSE(transport_->submitTransfer(batch_id, rejected).ok());
+
+    // The earlier task is untouched and the rejected pair's room is still
+    // free: a retry of the same size fits, and every task completes.
+    auto& batch = Transport::toBatchDesc(batch_id);
+    ASSERT_EQ(batch.task_list.size(), 1u);
+    ASSERT_EQ(batch.task_list[0].slice_list.size(), 1u);
+    EXPECT_EQ(batch.task_list[0].slice_list[0]->local.dest_addr,
+              reinterpret_cast<void*>(0x200000));
+    const std::vector<TransferRequest> retry = {localRequest(0x300000),
+                                                localRequest(0x400000)};
+    ASSERT_TRUE(transport_->submitTransfer(batch_id, retry).ok());
+    ASSERT_EQ(batch.task_list.size(), 3u);
+    for (size_t i = 0; i < batch.task_list.size(); ++i) {
         SCOPED_TRACE("task " + std::to_string(i));
-        ASSERT_EQ(tasks[i]->slice_list.size(), 1u);
-        EXPECT_EQ(tasks[i]->failed_slice_count, 1u);
         TransferStatus task_status;
-        ASSERT_TRUE(batches_->getTransferStatus(batch_id, i, task_status).ok());
-        EXPECT_EQ(task_status.s, TransferStatusEnum::FAILED);
-        EXPECT_EQ(task_status.transferred_bytes, 0u);
+        ASSERT_TRUE(
+            transport_->getTransferStatus(batch_id, i, task_status).ok());
+        EXPECT_EQ(task_status.s, TransferStatusEnum::COMPLETED);
     }
     EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
 }

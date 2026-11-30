@@ -932,28 +932,13 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
 
 Status NvlinkTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
-    // Synchronize with caller's GPU work via cudaEventSynchronize.
-    cudaEvent_t sync_event = getCallerSyncEvent();
-    cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
-    if (sync_err != cudaSuccess) {
-        LOG(ERROR) << "NvlinkTransport: cudaEventRecord failed: "
-                   << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventRecord failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
-    }
-    sync_err = cudaEventSynchronize(sync_event);
-    if (sync_err != cudaSuccess) {
-        LOG(ERROR) << "NvlinkTransport: cudaEventSynchronize failed: "
-                   << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventSynchronize failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
-    }
-
-    // MultiTransport already published these tasks to the caller. On a
-    // rejected group, give each one a failed slice so polling reports FAILED,
-    // not an empty task that reads as COMPLETED with zero bytes.
+    // MultiTransport already published these tasks to the caller. If the
+    // group is rejected (caller sync or relocation failure), give each one a
+    // failed slice so polling reports FAILED, not an empty task that reads as
+    // COMPLETED with zero bytes.
     auto fail_rejected_tasks = [&task_list]() {
         for (auto *task : task_list) {
+            assert(task);
             Slice *slice = getSliceCache().allocate();
             slice->source_addr = nullptr;
             slice->length = 0;
@@ -964,6 +949,25 @@ Status NvlinkTransport::submitTransferTask(
             slice->markFailed();
         }
     };
+
+    // Synchronize with caller's GPU work via cudaEventSynchronize.
+    cudaEvent_t sync_event = getCallerSyncEvent();
+    cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
+    if (sync_err != cudaSuccess) {
+        LOG(ERROR) << "NvlinkTransport: cudaEventRecord failed: "
+                   << cudaGetErrorString(sync_err);
+        fail_rejected_tasks();
+        return Status::Context("cudaEventRecord failed: " +
+                               std::string(cudaGetErrorString(sync_err)));
+    }
+    sync_err = cudaEventSynchronize(sync_event);
+    if (sync_err != cudaSuccess) {
+        LOG(ERROR) << "NvlinkTransport: cudaEventSynchronize failed: "
+                   << cudaGetErrorString(sync_err);
+        fail_rejected_tasks();
+        return Status::Context("cudaEventSynchronize failed: " +
+                               std::string(cudaGetErrorString(sync_err)));
+    }
 
     // Keep submission atomic on relocation failures, as in submitTransfer():
     // no task may keep a pending slice when another request cannot be mapped.
