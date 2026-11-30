@@ -519,6 +519,7 @@ class TransferEngineImpl {
 
     Status prepareSubmit(Batch* batch, const std::vector<Request>& request_list,
                          PreparedSubmit& prepared,
+                         const std::unordered_set<SegmentID>& unreachable,
                          bool require_post_submit_cancellation = false);
 
     Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
@@ -682,6 +683,7 @@ class TransferEngineImpl {
         std::vector<size_t> public_task_ids;
         size_t byte_charge{0};
         bool in_dispatch_window{false};
+        bool unreachable{false};
     };
 
    private:
