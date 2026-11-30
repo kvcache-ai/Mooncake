@@ -132,11 +132,39 @@ TEST_F(MasterServiceTest, DeathProbeClassifiesEndpointOutcomes) {
     EXPECT_EQ(peer.ProbeClientEndpointsForTesting({"192.0.2.1:8341"}, 300),
               MasterService::ClientDeathProbeOutcome::kTimeout);
 
-    // Unparsable endpoints are skipped; nothing is refused, so the outcome
-    // is a timeout rather than a reachable or refused verdict.
+    // Endpoints without an explicit port name no connectable listener, so
+    // they are skipped. With nothing actually probed the outcome is
+    // inconclusive: retirement stays on the suspicion-TTL path.
     EXPECT_EQ(peer.ProbeClientEndpointsForTesting(
                   {"", "localhost", "127.0.0.1"}, 300),
-              MasterService::ClientDeathProbeOutcome::kTimeout);
+              MasterService::ClientDeathProbeOutcome::kInconclusive);
+
+    // Bracketed IPv6 literals must have their brackets stripped before
+    // getaddrinfo(); otherwise a healthy/reachable verdict turns into a
+    // timeout and a live client is eventually retired by mistake.
+    const int v6_fd = ::socket(AF_INET6, SOCK_STREAM, 0);
+    if (v6_fd >= 0) {
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_loopback;
+        addr.sin6_port = 0;
+        if (::bind(v6_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+            0) {
+            socklen_t len = sizeof(addr);
+            if (::getsockname(v6_fd, reinterpret_cast<sockaddr*>(&addr),
+                              &len) == 0) {
+                const uint32_t v6_port = ntohs(addr.sin6_port);
+                ::close(v6_fd);
+                EXPECT_EQ(peer.ProbeClientEndpointsForTesting(
+                              {"[::1]:" + std::to_string(v6_port)}, 300),
+                          MasterService::ClientDeathProbeOutcome::kRefused);
+            } else {
+                ::close(v6_fd);
+            }
+        } else {
+            ::close(v6_fd);
+        }
+    }
 }
 
 TEST_F(MasterServiceTest, DeathProbeRetiresDeadClientAndFreesSegmentName) {
@@ -185,7 +213,7 @@ TEST_F(MasterServiceTest, DeathProbeKeepsReachableSuspectedClient) {
     EXPECT_TRUE(service.QuerySegmentStatusById(segment.id).has_value());
 }
 
-TEST_F(MasterServiceTest, DeathProbeRetiresSegmentlessSuspectedClient) {
+TEST_F(MasterServiceTest, DeathProbeLeavesSegmentlessSuspectedClientToTtl) {
     MasterService service(DeathProbeConfig(/*active_ttl_sec=*/1,
                                            /*suspicion_ttl_sec=*/3600,
                                            /*interval_ms=*/50));
@@ -201,14 +229,17 @@ TEST_F(MasterServiceTest, DeathProbeRetiresSegmentlessSuspectedClient) {
                            std::chrono::seconds::zero(), std::chrono::hours(1)),
         ClientLivenessTransition::BECAME_SUSPECTED);
 
-    // One round suffices: with no segment left to protect, a suspected client
-    // is retired immediately instead of being probed.
-    MasterServiceTestPeer(service).RunClientDeathProbeRoundForTesting();
-    WaitUntil(
-        [&] {
-            return FindClientLivenessForTest(service, client_id) == nullptr;
-        },
-        std::chrono::seconds(5));
+    // A segmentless client may still hold leases or be a pure reader, and a
+    // LOCAL_DISK-only holder has no memory segment either. With nothing to
+    // probe, the probe has no evidence of death: it must not force-retire and
+    // has to leave retirement to the suspicion TTL.
+    MasterServiceTestPeer peer(service);
+    peer.RunClientDeathProbeRoundForTesting();
+    std::this_thread::sleep_for(300ms);
+    const auto still_alive = FindClientLivenessForTest(service, client_id);
+    ASSERT_NE(still_alive, nullptr);
+    EXPECT_EQ(still_alive->state(), ClientLivenessState::SUSPECTED);
+    EXPECT_TRUE(peer.ClientDeathProbeTrackedForTesting(client_id));
 }
 
 // Moves an ACTIVE record straight to SUSPECTED so a single synchronous probe

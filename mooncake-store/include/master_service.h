@@ -119,13 +119,14 @@ class MasterService {
 
     // Outcome of one death-probe pass over a suspected client's segment
     // endpoints: kReachable answers, kRefused proves the owner process is
-    // gone, kTimeout is inconclusive (presumed dead only after the failure
-    // threshold) and kNoSegments means the client holds nothing to protect.
+    // gone, kTimeout is a probe that timed out (presumed dead only after the
+    // failure threshold) and kInconclusive means no probeable endpoint was
+    // available, so retirement must be left to the suspicion TTL.
     enum class ClientDeathProbeOutcome {
         kReachable,
         kRefused,
         kTimeout,
-        kNoSegments,
+        kInconclusive,
     };
 
     MasterService();
@@ -1943,8 +1944,11 @@ class MasterService {
     std::mutex client_death_probe_mutex_;
     std::unordered_map<UUID, ClientDeathProbeState, boost::hash<UUID>>
         client_death_probes_ GUARDED_BY(client_death_probe_mutex_);
+    std::mutex client_death_probe_wait_mutex_;
+    std::condition_variable client_death_probe_cv_;
     std::thread client_death_probe_thread_;
     std::atomic<bool> client_death_probe_running_{false};
+    std::atomic<bool> client_death_probe_stopping_{false};
     static constexpr uint64_t kClientDeathProbeSleepMs = 200;
     const bool client_death_probe_enable_;
     const std::chrono::milliseconds client_death_probe_interval_ms_;

@@ -513,12 +513,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
       client_death_probe_enable_(config.client_death_probe_enable),
-      client_death_probe_interval_ms_(
-          std::chrono::milliseconds(config.client_death_probe_interval_ms)),
-      client_death_probe_timeout_ms_(
-          std::chrono::milliseconds(config.client_death_probe_timeout_ms)),
+      client_death_probe_interval_ms_(std::chrono::milliseconds(
+          std::max<int64_t>(1, config.client_death_probe_interval_ms))),
+      client_death_probe_timeout_ms_(std::chrono::milliseconds(
+          std::max<uint32_t>(1, config.client_death_probe_timeout_ms))),
       client_death_probe_failures_threshold_(
-          config.client_death_probe_failures_threshold),
+          std::max<uint32_t>(1, config.client_death_probe_failures_threshold)),
       nof_heartbeat_interval_sec_(
           std::chrono::seconds(config.nof_heartbeat_interval_sec)),
       nof_heartbeat_probe_timeout_ms_(
@@ -996,7 +996,9 @@ MasterService::~MasterService() {
     // cleanup would never run. Clearing the flag does not end a round that is
     // already in flight, so join the thread first; only a joined probe thread
     // is guaranteed not to publish after the session plane stops.
+    client_death_probe_stopping_ = true;
     client_death_probe_running_ = false;
+    client_death_probe_cv_.notify_all();
     if (client_death_probe_thread_.joinable()) {
         client_death_probe_thread_.join();
     }
@@ -10119,16 +10121,15 @@ ProbeTcpOutcome ProbeTcpEndpointOnce(const std::string& host,
     struct addrinfo* res = nullptr;
     if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 ||
         res == nullptr) {
-        LOG(INFO) << "death_probe_resolve_fail host=" << host
-                  << " port=" << port;
+        VLOG(1) << "death_probe_resolve_fail host=" << host << " port=" << port;
         return ProbeTcpOutcome::kUnreachable;
     }
     for (auto* ai = res; ai != nullptr; ai = ai->ai_next) {
         const int fd =
             ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) {
-            LOG(INFO) << "death_probe_socket_fail host=" << host
-                      << " port=" << port << " errno=" << errno;
+            VLOG(1) << "death_probe_socket_fail host=" << host
+                    << " port=" << port << " errno=" << errno;
             continue;
         }
         const int fl = ::fcntl(fd, F_GETFL, 0);
@@ -10137,17 +10138,17 @@ ProbeTcpOutcome ProbeTcpEndpointOnce(const std::string& host,
         }
         int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) {
-            LOG(INFO) << "death_probe_connect_sync host=" << host
-                      << " port=" << port << " result=reachable";
+            VLOG(1) << "death_probe_connect_sync host=" << host
+                    << " port=" << port << " result=reachable";
             ::close(fd);
             freeaddrinfo(res);
             return ProbeTcpOutcome::kReachable;
         }
         if (errno != EINPROGRESS) {
             const bool refused = (errno == ECONNREFUSED);
-            LOG(INFO) << "death_probe_connect_sync host=" << host
-                      << " port=" << port << " errno=" << errno
-                      << " result=" << (refused ? "refused" : "unreachable");
+            VLOG(1) << "death_probe_connect_sync host=" << host
+                    << " port=" << port << " errno=" << errno
+                    << " result=" << (refused ? "refused" : "unreachable");
             ::close(fd);
             freeaddrinfo(res);
             return refused ? ProbeTcpOutcome::kRefused
@@ -10163,9 +10164,9 @@ ProbeTcpOutcome ProbeTcpEndpointOnce(const std::string& host,
         getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len);
         ::close(fd);
         freeaddrinfo(res);
-        LOG(INFO) << "death_probe_connect host=" << host << " port=" << port
-                  << " poll_rc=" << rc << " so_error=" << so_error
-                  << " revents=" << pfd.revents;
+        VLOG(1) << "death_probe_connect host=" << host << " port=" << port
+                << " poll_rc=" << rc << " so_error=" << so_error
+                << " revents=" << pfd.revents;
         if (rc > 0 && so_error == 0) {
             return ProbeTcpOutcome::kReachable;
         }
@@ -10173,7 +10174,7 @@ ProbeTcpOutcome ProbeTcpEndpointOnce(const std::string& host,
                                         : ProbeTcpOutcome::kUnreachable;
     }
     freeaddrinfo(res);
-    LOG(INFO) << "death_probe_no_addr host=" << host << " port=" << port;
+    VLOG(1) << "death_probe_no_addr host=" << host << " port=" << port;
     return ProbeTcpOutcome::kUnreachable;
 }
 }  // namespace
@@ -10181,21 +10182,36 @@ ProbeTcpOutcome ProbeTcpEndpointOnce(const std::string& host,
 MasterService::ClientDeathProbeOutcome MasterService::ProbeClientEndpoints(
     const std::vector<std::string>& endpoints, uint32_t timeout_ms) {
     bool any_refused = false;
-    LOG(INFO) << "death_probe_try count=" << endpoints.size();
+    size_t probed = 0;
+    VLOG(1) << "death_probe_try count=" << endpoints.size();
     for (const auto& endpoint : endpoints) {
-        // Endpoints are "host:port" strings.
-        const auto colon = endpoint.rfind(':');
-        if (colon == std::string::npos || colon == 0 ||
-            colon + 1 >= endpoint.size()) {
+        if (client_death_probe_stopping_) {
+            return ClientDeathProbeOutcome::kInconclusive;
+        }
+        // Only endpoints with an explicit port name a connectable transport
+        // listener. parseHostNameWithPort() also strips the brackets around
+        // IPv6 literals so getaddrinfo() receives a bare address.
+        if (!hasExplicitPort(endpoint)) {
+            VLOG(1) << "death_probe_skip_endpoint endpoint=" << endpoint;
             continue;
         }
-        const auto outcome = ProbeTcpEndpointOnce(endpoint.substr(0, colon),
-                                                  endpoint.substr(colon + 1),
+        const auto [host, port] = parseHostNameWithPort(endpoint);
+        if (host.empty() || port == 0) {
+            VLOG(1) << "death_probe_skip_endpoint endpoint=" << endpoint;
+            continue;
+        }
+        ++probed;
+        const auto outcome = ProbeTcpEndpointOnce(host, std::to_string(port),
                                                   static_cast<int>(timeout_ms));
         if (outcome == ProbeTcpOutcome::kReachable) {
             return ClientDeathProbeOutcome::kReachable;
         }
         any_refused = any_refused || outcome == ProbeTcpOutcome::kRefused;
+    }
+    if (probed == 0) {
+        // Nothing was actually probed, so there is no evidence either way.
+        // Leave retirement to the normal suspicion-TTL path.
+        return ClientDeathProbeOutcome::kInconclusive;
     }
     return any_refused ? ClientDeathProbeOutcome::kRefused
                        : ClientDeathProbeOutcome::kTimeout;
@@ -10223,8 +10239,10 @@ void MasterService::ClientDeathProbeThreadFunc() {
         if (AdmitsBusinessWorkers()) {
             ClientDeathProbeRound();
         }
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kClientDeathProbeSleepMs));
+        std::unique_lock<std::mutex> lock(client_death_probe_wait_mutex_);
+        client_death_probe_cv_.wait_for(
+            lock, std::chrono::milliseconds(kClientDeathProbeSleepMs),
+            [this] { return !client_death_probe_running_.load(); });
     }
 }
 
@@ -10253,33 +10271,43 @@ void MasterService::ClientDeathProbeRound() {
     }
 
     for (const auto& entry : suspected) {
+        if (client_death_probe_stopping_) {
+            break;
+        }
         const UUID& client_id = entry.first;
         std::vector<std::string> endpoints;
+        bool need_endpoints = false;
         bool due = false;
         {
             std::lock_guard<std::mutex> lock(client_death_probe_mutex_);
             auto& probe = client_death_probes_[client_id];
             if (!probe.endpoints_ready) {
-                probe.endpoints = GetClientSegmentEndpoints(client_id);
-                probe.endpoints_ready = true;
+                need_endpoints = true;
+            } else {
+                due = (probe.next_probe_at <= now);
+                endpoints = probe.endpoints;
             }
-            due = (probe.next_probe_at <= now);
-            endpoints = probe.endpoints;
+        }
+        if (need_endpoints) {
+            // Resolve the client's segments outside client_death_probe_mutex_
+            // so the probe lock never nests inside the master state lock.
+            endpoints = GetClientSegmentEndpoints(client_id);
+            std::lock_guard<std::mutex> lock(client_death_probe_mutex_);
+            auto it = client_death_probes_.find(client_id);
+            if (it == client_death_probes_.end()) {
+                continue;
+            }
+            it->second.endpoints = endpoints;
+            it->second.endpoints_ready = true;
+            due = (it->second.next_probe_at <= now);
         }
         if (!due) {
             continue;
         }
 
-        // A suspected client that no longer holds any segment has nothing
-        // left for the master to clean up (typically the client unmounted
-        // its own segments during a graceful exit); retire it immediately
-        // instead of probing an empty endpoint list.
-        const auto outcome =
-            endpoints.empty()
-                ? ClientDeathProbeOutcome::kNoSegments
-                : ProbeClientEndpoints(
-                      endpoints, static_cast<uint32_t>(
-                                     client_death_probe_timeout_ms_.count()));
+        const auto outcome = ProbeClientEndpoints(
+            endpoints,
+            static_cast<uint32_t>(client_death_probe_timeout_ms_.count()));
         bool force_offline = false;
         {
             std::lock_guard<std::mutex> lock(client_death_probe_mutex_);
@@ -10288,13 +10316,15 @@ void MasterService::ClientDeathProbeRound() {
                 continue;
             }
             auto& probe = it->second;
-            if (outcome == ClientDeathProbeOutcome::kReachable) {
+            if (outcome == ClientDeathProbeOutcome::kReachable ||
+                outcome == ClientDeathProbeOutcome::kInconclusive) {
+                // A live endpoint (or no probeable endpoint at all) is not
+                // evidence of death; keep the session and let the suspicion
+                // TTL handle retirement.
                 probe.consecutive_failures = 0;
                 probe.next_probe_at = now + client_death_probe_interval_ms_;
-            } else if (outcome == ClientDeathProbeOutcome::kRefused ||
-                       outcome == ClientDeathProbeOutcome::kNoSegments) {
-                // A refused connection proves the owner process is gone;
-                // no registered segment means nothing to protect.
+            } else if (outcome == ClientDeathProbeOutcome::kRefused) {
+                // A refused connection proves the owner process is gone.
                 client_death_probes_.erase(it);
                 force_offline = true;
             } else {
@@ -10310,12 +10340,9 @@ void MasterService::ClientDeathProbeRound() {
         }
 
         if (force_offline) {
-            const char* reason =
-                outcome == ClientDeathProbeOutcome::kNoSegments
-                    ? "no_segments_registered"
-                    : (outcome == ClientDeathProbeOutcome::kRefused
-                           ? "endpoint_refused"
-                           : "probe_timeouts_exhausted");
+            const char* reason = outcome == ClientDeathProbeOutcome::kRefused
+                                     ? "endpoint_refused"
+                                     : "probe_timeouts_exhausted";
             LOG(WARNING) << "client_id=" << client_id
                          << ", action=client_death_probe_force_offline"
                          << ", reason=" << reason;
