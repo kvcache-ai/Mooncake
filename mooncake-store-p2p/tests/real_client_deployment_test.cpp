@@ -22,17 +22,12 @@
 #include <vector>
 
 #include "config.h"
-#include "shm_helper.h"
+#include "client/client_resources.h"
+#include "client/shm_helper.h"
 #include "real_client_test_helper.h"
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
-#include "p2p/client/p2p_client_config_builder.h"
-#include "p2p/client/p2p_dummy_client.h"
-#include "p2p/test_p2p_server_helpers.h"
-#else
-#include "centralized_client_config_builder.h"
-#include "dummy_client.h"
-#include "test_server_helpers.h"
-#endif
+#include "client/p2p_client_config_builder.h"
+#include "client/p2p_dummy_client.h"
+#include "test_p2p_server_helpers.h"
 
 namespace mooncake::testing {
 namespace {
@@ -129,22 +124,14 @@ void EraseShmContext(RealClient& rc, const UUID& id) {
 // The rest of the endpoint delegates to the existing in-process Master.
 class PausedReadMaster {
    public:
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
     using Service = P2PMasterRpcService;
     using ReadRequest = const P2PBatchGetReadRouteRequest&;
     using ReadResponse = P2PBatchGetReadRouteResponse;
-#else
-    using Service = WrappedMasterService;
-    using ReadRequest = const std::vector<std::string>&;
-    using ReadResponse =
-        std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>;
-#endif
 
     explicit PausedReadMaster(Service& service)
         : service_(service),
           reached_(entered_.get_future()),
           released_(release_.get_future().share()) {
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         server_.register_handler<
             &Service::ServiceReady, &Service::HeartbeatServiceReady,
             &Service::RegisterClient, &Service::UnregisterClient,
@@ -155,18 +142,6 @@ class PausedReadMaster {
             &Service::ExistKey, &Service::BatchExistKey>(&service_);
         server_.register_handler<&PausedReadMaster::Read>(
             this, coro_rpc::func_id<&Service::BatchGetReadRoute>());
-#else
-        server_.register_handler<
-            &Service::ServiceReady, &Service::GetStorageConfig,
-            &Service::GetFsdir, &Service::Ping, &Service::MountSegment,
-            &Service::ReMountSegment, &Service::UnmountSegment,
-            &Service::PutStart, &Service::PutEnd, &Service::PutRevoke,
-            &Service::BatchPutStart, &Service::BatchPutEnd,
-            &Service::BatchPutRevoke, &Service::ExistKey,
-            &Service::BatchExistKey>(&service_);
-        server_.register_handler<&PausedReadMaster::Read>(
-            this, coro_rpc::func_id<&Service::BatchGetReplicaList>());
-#endif
     }
 
     ~PausedReadMaster() {
@@ -187,21 +162,13 @@ class PausedReadMaster {
     }
 
     ReadResponse Read(ReadRequest request) {
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         const auto& keys = request.keys;
-#else
-        const auto& keys = request;
-#endif
         if (std::find(keys.begin(), keys.end(), "paused_read") != keys.end()) {
             // A timeout/retry may produce another call for the same key.
             std::call_once(enter_once_, [this] { entered_.set_value(); });
             released_.wait();
         }
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         return service_.BatchGetReadRoute(request);
-#else
-        return service_.BatchGetReplicaList(request);
-#endif
     }
 
    private:
@@ -559,17 +526,12 @@ class RealClientDeploymentTest : public ::testing::Test {
     static void TearDownTestSuite() { google::ShutdownGoogleLogging(); }
 
     void SetUp() override {
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         ASSERT_TRUE(master_.Start());
-#else
-        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
-#endif
     }
 
     void TearDown() override { master_.Stop(); }
 
     auto DeploymentConfig() {
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         auto config =
             P2PClientConfigBuilder::build_p2p_real_client(
                 "127.0.0.1", "P2PHANDSHAKE", "tcp", std::nullopt,
@@ -582,27 +544,15 @@ class RealClientDeploymentTest : public ::testing::Test {
         config.async_sender_thread_count = 0;
         config.te_async_poll_worker_num = 2;
         return config;
-#else
-        return CentralizedClientConfigBuilder::build_centralized_real_client(
-                   "127.0.0.1:0", "P2PHANDSHAKE", "tcp", std::nullopt,
-                   master_.master_address(), 16 * 1024 * 1024, 4 * 1024 * 1024)
-            .value();
-#endif
     }
 
     WriteConfig LocalWriteConfig() {
         WriteConfig config;
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         config.remote_weight = 0.0;
-#endif
         return config;
     }
 
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
     InProcP2PMaster master_;
-#else
-    InProcMaster master_;
-#endif
 };
 
 // Availability stays healthy while only this Dummy's mapping count changes.
@@ -696,49 +646,6 @@ TEST_F(RealClientDeploymentTest, PingConcurrentWithMapMutation) {
     SUCCEED();
 }
 
-#if !defined(MOONCAKE_STORE_CLIENT_P2P)
-TEST(RealClientSetupTest, InvalidBusinessConfigRejectsSetup) {
-    const std::pair<uint64_t, uint64_t> invalid_sizes[] = {
-        {1023, 0}, {0, 1023}, {0, (1ULL << 40) + 1}};
-    for (const auto& [global_size, local_size] : invalid_sizes) {
-        auto config =
-            CentralizedClientConfigBuilder::build_centralized_real_client(
-                {{"local_hostname", "127.0.0.1"},
-                 {"metadata_server", "P2PHANDSHAKE"},
-                 {"global_segment_size", std::to_string(global_size)},
-                 {"local_buffer_size", std::to_string(local_size)}});
-        ASSERT_TRUE(config);
-        auto client = RealClient::create();
-        EXPECT_EQ(client->setup(*config), toInt(ErrorCode::INVALID_PARAMS));
-        EXPECT_EQ(RealClientTestHelper::NativeClient(*client), nullptr);
-    }
-    auto config = CentralizedClientConfigBuilder::build_centralized_real_client(
-        "127.0.0.1", "");
-    ASSERT_TRUE(config);
-    auto client = RealClient::create();
-    EXPECT_EQ(client->setup(*config), toInt(ErrorCode::INVALID_PARAMS));
-    EXPECT_EQ(RealClientTestHelper::NativeClient(*client), nullptr);
-}
-
-TEST_F(RealClientDeploymentTest, MasterLossChangesHealthWithoutLosingMappings) {
-    ClientOwner owner;
-    ASSERT_EQ(owner.client->setup(DeploymentConfig()), 0);
-    const UUID id{19, 20};
-    AddShmContext(*owner.client, id, 1);
-    master_.Stop();
-    auto native = RealClientTestHelper::NativeClient(*owner.client);
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (native->GetServiceStatus() != DummyClientStatus::DISCONNECTION &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    auto ping = owner.client->ping(id);
-    ASSERT_TRUE(ping);
-    EXPECT_EQ(ping->status, DummyClientStatus::DISCONNECTION);
-    EXPECT_EQ(ping->mapped_shm_count, 1u);
-}
-#endif
 
 TEST_F(RealClientDeploymentTest,
        InvalidShmRegistrationClosesFdAndLeavesNoContext) {
@@ -799,11 +706,7 @@ TEST_F(RealClientDeploymentTest, UnmapWaitsForContext) {
 }
 
 TEST_F(RealClientDeploymentTest, DeploymentModeIsIndependentOfReadiness) {
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
     constexpr auto expected_mode = DeploymentMode::P2P;
-#else
-    constexpr auto expected_mode = DeploymentMode::CENTRALIZATION;
-#endif
     ClientOwner owner;
     EXPECT_EQ(owner.client->deployment_mode(), expected_mode);
     EXPECT_FALSE(owner.client->is_initialized());
@@ -1250,10 +1153,6 @@ TEST_F(RealClientDeploymentTest, CloseWaitsForRegisteredShmPublication) {
         config.transfer_engine = transport.GetTransferEngine();
         config.local_hostname = transport.GetLocalEndpoint();
     }
-#if !defined(MOONCAKE_STORE_CLIENT_P2P)
-    // The supplied engine already owns its metadata connection.
-    config.metadata_connstring.clear();
-#endif
     const auto id = generate_uuid();
     config.ipc_socket_path = "ipc_publish_" + std::to_string(getpid()) + "_" +
                              std::to_string(id.first);

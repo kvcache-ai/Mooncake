@@ -2,8 +2,8 @@ if(NOT TARGET transfer_engine)
     message(FATAL_ERROR "WITH_STORE_P2P=ON requires WITH_TE=ON")
 endif()
 
-set(MOONCAKE_STORE_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-store")
-set(MOONCAKE_STORE_INCLUDE_ROOT "${MOONCAKE_STORE_SOURCE_ROOT}/include")
+set(MOONCAKE_STORE_P2P_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+set(MOONCAKE_STORE_P2P_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
 # Match the RPC protocol version of the legacy P2P build.
 set(MOONCAKE_STORE_VERSION 2.0.0)
 
@@ -35,18 +35,19 @@ if(NOT GIT_SHORT_HASH)
 endif()
 set(MOONCAKE_DISPLAY_VERSION "${MOONCAKE_DISPLAY_VERSION_BASE} (git: ${GIT_SHORT_HASH})")
 
+configure_file(include/common/version.h.in include/version.h @ONLY)
+
 if(STORE_USE_ETCD)
-    set(ETCD_WRAPPER_INCLUDE ${CMAKE_CURRENT_BINARY_DIR}/../mooncake-common/etcd/)
-    set(ETCD_WRAPPER_LIB ${CMAKE_CURRENT_BINARY_DIR}/../mooncake-common/etcd/libetcd_wrapper.so)
+    set(ETCD_WRAPPER_INCLUDE "${CMAKE_BINARY_DIR}/mooncake-common/etcd")
+    # The Go library has no ELF SONAME. Link by name for a relocatable install.
+    add_library(mooncake_store_p2p_etcd_wrapper SHARED IMPORTED)
+    set_target_properties(
+        mooncake_store_p2p_etcd_wrapper
+        PROPERTIES IMPORTED_LOCATION "${ETCD_WRAPPER_INCLUDE}/libetcd_wrapper.so"
+                   IMPORTED_NO_SONAME TRUE)
+    set(ETCD_WRAPPER_LIB mooncake_store_p2p_etcd_wrapper)
 endif()
 
-# Reuse the allocator target when the existing Store has already registered it.
-if(NOT TARGET cachelib_memory_allocator)
-    add_subdirectory("${MOONCAKE_STORE_SOURCE_ROOT}/src/cachelib_memory_allocator"
-                     cachelib_memory_allocator)
-endif()
-
-configure_file("${MOONCAKE_STORE_INCLUDE_ROOT}/version.h.in" include/version.h @ONLY)
 add_subdirectory(src)
 
 add_custom_target(build_store_p2p)

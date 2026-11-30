@@ -6,8 +6,10 @@ add_library(
   cachelib_memory_allocator_p2p STATIC
   AllocationClass.cpp MemoryAllocator.cpp MemoryPool.cpp MemoryPoolManager.cpp
   Slab.cpp SlabAllocator.cpp)
+set_target_properties(cachelib_memory_allocator_p2p
+                      PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set(P2P_CACHELIB_INCLUDE_DIR
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../include/cachelib_memory_allocator")
+    "${MOONCAKE_STORE_P2P_INCLUDE_DIR}/cachelib_memory_allocator")
 target_include_directories(
   cachelib_memory_allocator_p2p
   PUBLIC "${P2P_CACHELIB_INCLUDE_DIR}"

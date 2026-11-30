@@ -7,8 +7,8 @@
 #include <unordered_map>
 
 #include "client_wrapper.h"
-#include "types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 #include "e2e_utils.h"
 
 // Command line flags

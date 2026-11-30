@@ -17,7 +17,7 @@
 #include "client/client_resources.h"
 #include "client/p2p_client_config_builder.h"
 #include "client/peer_client.h"
-#include "../real_client_test_helper.h"
+#include "real_client_test_helper.h"
 #include "test_p2p_server_helpers.h"
 
 namespace mooncake {

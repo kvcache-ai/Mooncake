@@ -17,7 +17,7 @@ namespace mooncake::testing {
 // via its "redis_ha" label (ctest -LE redis_ha).
 //
 // 77 is the conventional skip exit code (ctest / autotools convention) and
-// must match SKIP_RETURN_CODE in tests/p2p/CMakeLists.txt.
+// must match SKIP_RETURN_CODE in tests/CMakeLists.txt.
 constexpr int kAsanSkipExitCode = 77;
 
 }  // namespace mooncake::testing

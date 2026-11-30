@@ -63,7 +63,7 @@ PROJECT_ROOT = os.path.dirname(
 )
 MASTER_BIN = os.path.join(PROJECT_ROOT, "build/mooncake-store-p2p/src/mooncake_p2p_master")
 TEST_BIN = os.path.join(
-    PROJECT_ROOT, "build/mooncake-store-p2p/tests/p2p/stress_workload_test_p2p"
+    PROJECT_ROOT, "build/mooncake-store-p2p/tests/stress_workload_test_p2p"
 )
 RPC_PORT = 50051
 METRICS_PORT = 9003

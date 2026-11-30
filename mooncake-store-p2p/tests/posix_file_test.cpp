@@ -3,7 +3,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/uio.h>
-#include "file_interface.h"
+#include "common/file_interface.h"
 
 namespace mooncake {
 

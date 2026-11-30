@@ -1,10 +1,6 @@
 #pragma once
 
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
-#include "p2p/client/p2p_real_client.h"
-#else
-#include "real_client.h"
-#endif
+#include "client/p2p_real_client.h"
 
 namespace mooncake {
 

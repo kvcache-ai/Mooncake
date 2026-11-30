@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "common.h"
-#include "client_resources.h"
+#include "client/client_resources.h"
 
 namespace mooncake {
 namespace testing {

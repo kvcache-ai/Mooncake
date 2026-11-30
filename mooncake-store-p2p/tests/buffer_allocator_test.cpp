@@ -10,7 +10,7 @@
 #include <chrono>
 
 #include "allocator.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

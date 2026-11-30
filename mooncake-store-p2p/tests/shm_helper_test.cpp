@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#include "shm_helper.h"
+#include "client/shm_helper.h"
 
 namespace mooncake {
 

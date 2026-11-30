@@ -173,7 +173,3 @@ class PosixFile : public StorageFile {
 };
 
 }  // namespace mooncake
-
-#ifdef USE_3FS
-#include <hf3fs/hf3fs.h>
-#endif
