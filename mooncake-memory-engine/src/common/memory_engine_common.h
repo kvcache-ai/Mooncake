@@ -26,7 +26,8 @@ using Clock = std::chrono::steady_clock;
 using Milliseconds = std::chrono::milliseconds;
 
 inline constexpr uint64_t GIB = 1ULL << 30;
-inline constexpr size_t JOIN_LINK_BYTES = 2UL << 20;
+// Preserve 512 MiB alignment for the business slices allocated after the link slice.
+inline constexpr size_t JOIN_LINK_BYTES = static_cast<size_t>(GIB);
 inline constexpr auto JOIN_TIMEOUT = Milliseconds(120000);
 inline constexpr auto RPC_TIMEOUT = Milliseconds(5000);
 inline constexpr auto RETRY_INTERVAL = Milliseconds(20);
