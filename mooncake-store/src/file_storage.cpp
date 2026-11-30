@@ -628,10 +628,10 @@ FileStorage::LoadBatchShared(
     const int required_waiters =
         cold_read_waiters_required_for_test_.load(std::memory_order_acquire);
     if (required_waiters > 0) {
-        const auto deadline =
+        const auto waiter_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (flight.WaiterCount() < required_waiters) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (std::chrono::steady_clock::now() >= waiter_deadline) {
                 LOG(ERROR) << "Cold-read leader timed out waiting for "
                            << required_waiters << " coalesced waiters";
                 auto failure = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -794,14 +794,26 @@ ssd_offload::BoundedExecutor* FileStorage::GetOrCreateStreamingWritesLocked() {
 #if defined(__linux__) && defined(USE_URING)
 std::shared_ptr<ssd_offload::UringReadExecutor>
 FileStorage::GetOrCreateStreamingUringReadsLocked() {
-    std::lock_guard init_lock(streaming_init_mutex_);
-    if (!streaming_uring_init_attempted_) {
-        streaming_uring_init_attempted_ = true;
-        const auto& stream = config_.streaming_read;
-        streaming_uring_reads_ = ssd_offload::UringReadExecutor::Create(
-            stream.read_workers, stream.max_outstanding);
+    std::shared_ptr<ssd_offload::UringReadExecutor> retired;
+    std::shared_ptr<ssd_offload::UringReadExecutor> active;
+    {
+        std::lock_guard init_lock(streaming_init_mutex_);
+        if (!streaming_uring_init_attempted_) {
+            streaming_uring_init_attempted_ = true;
+            const auto& stream = config_.streaming_read;
+            streaming_uring_reads_ = ssd_offload::UringReadExecutor::Create(
+                stream.read_workers, stream.max_outstanding);
+        } else if (streaming_uring_reads_ &&
+                   !streaming_uring_reads_->healthy()) {
+            // Drop an unhealthy executor promptly outside streaming_init_mutex_
+            // so exited workers and ring/eventfd fds do not linger until
+            // Shutdown().
+            retired = std::move(streaming_uring_reads_);
+        }
+        active = streaming_uring_reads_;
     }
-    return streaming_uring_reads_;
+    retired.reset();
+    return active;
 }
 #endif
 

@@ -17,6 +17,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 import _store as store
 
@@ -118,10 +119,26 @@ class FixedL2DirectPythonTest(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
+        env_overrides = {
+            "MOONCAKE_OFFLOAD_SSD_PUSH": "true",
+            "MOONCAKE_OFFLOAD_STREAM_USE_URING": os.environ.get(
+                "MOONCAKE_TEST_SSD_USE_URING", "true"
+            ),
+            "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES": "524288",
+            "MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES": "65536",
+            "MOONCAKE_OFFLOAD_STREAM_SLOTS": "2",
+            "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS": "1",
+            "MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT": "500",
+            "MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS": "1",
+        }
         with (
             tempfile.TemporaryDirectory(prefix="mooncake_fixed_l2_python_") as folder,
             open(Path(folder) / "master.log", "w") as log,
+            mock.patch.dict(os.environ, env_overrides),
         ):
+            # Owner-push requires classic TCP v2; isolate from ambient test env.
+            os.environ.pop("MC_USE_TENT", None)
+            os.environ.pop("MC_TCP_PROTO", None)
             master = subprocess.Popen(
                 [
                     binary,
@@ -154,20 +171,6 @@ class FixedL2DirectPythonTest(unittest.TestCase):
                         return False
 
                 wait_for(ready)
-                os.environ.update(
-                    {
-                        "MOONCAKE_OFFLOAD_SSD_PUSH": "true",
-                        "MOONCAKE_OFFLOAD_STREAM_USE_URING": os.environ.get(
-                            "MOONCAKE_TEST_SSD_USE_URING", "true"
-                        ),
-                        "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES": "524288",
-                        "MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES": "65536",
-                        "MOONCAKE_OFFLOAD_STREAM_SLOTS": "2",
-                        "MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS": "1",
-                        "MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT": "500",
-                        "MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS": "1",
-                    }
-                )
                 address = f"127.0.0.1:{port}"
                 with socket.socket() as p1, socket.socket() as p2:
                     p1.bind(("127.0.0.1", 0))

@@ -183,20 +183,20 @@ and subsequent local streaming batches fall back to the portable `pread` driver
 Both drivers drain accepted work before releasing source leases or staging
 slots.
 
-## Owner-push streaming reads (development)
+## Owner-push streaming reads
 
-`MOONCAKE_OFFLOAD_SSD_PUSH=true` enables the owner-push streaming read engine
+`MOONCAKE_OFFLOAD_SSD_PUSH=true` enables the owner-push streaming read path
 for RFC #5768. In this path, a requester registers destination regions in
 `DestinationRegistry` and sends a `kReadInto` request with inline resolved
-views; the owner runs `SsdDirectReadOwner` backed by
-`FileStorage::ReadOwnerStreaming` (with `PrepareSsdTcpWriteTarget` over
-acknowledged TCP v2) and returns a drained `SsdReadResultV1`.
+views over the authenticated control RPC; the owner runs `SsdDirectReadOwner`
+backed by `FileStorage::ReadOwnerStreaming` (with `PrepareSsdTcpWriteTarget`
+over acknowledged TCP v2) and returns a drained `SsdReadResultV1`.
 
 The owner-read controller provides request validation, bounded admission,
 terminal-result caching, and destination-registration lifetime tracking.
-Integration supplies the trusted peer bindings, a control-call adapter, an SSD
-reader, and a transport write target. The adapter must authenticate both
-directions before interpreting a reply as evidence of drain.
+`SsdDirectRuntime` wires the TCP control listener, bidirectional HMAC-SHA256
+peer authentication (`SsdPeerDirectory`), epoch retirement, and `RealClient` /
+Python `_store` APIs.
 
 `SsdFixedL2Requester::ReadWithRecovery` makes bounded recovery attempts (and
 stops promptly if the requester closes). A result without a terminal snapshot
@@ -212,9 +212,8 @@ out of order. The terminal cache evicts by completion time. Running attempts
 retain their resource credits, while an admitted operation abandoned before
 start returns its credits with a rejected result.
 
-This component is exercised through injected transport and storage adapters.
-The network listener, authenticated bootstrap, epoch retirement, and the
-public managed-buffer API are integration work tracked by RFC #5768.
+See [SSD Owner-Push Restore (TCP)](ssd-push.md) for the full control protocol,
+configuration variables, peer-directory wiring, and Python API details.
 
 ## Storage Backends
 
