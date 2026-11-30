@@ -37,7 +37,9 @@ use crate::mesh::selection::{
     ranked_authorities, ranked_merged_authorities, ranked_top_authorities,
     retained_authority_candidates, select_authorities_for_requests, RouteAuthoritySelection,
 };
-use crate::metrics::{record_cas_outcome, record_delete_marker_event};
+use crate::metrics::{
+    record_cas_outcome, record_contains_filtered_presence, record_delete_marker_event,
+};
 use crate::shim::{
     RouteAuthorityClient, RouteAuthorityPresence, RouteAuthorityRecord, RouteAuthorityService,
     RouteMembershipProvider,
@@ -1491,8 +1493,12 @@ impl EmbeddedWrhRouteDirectory {
             if let Some(resolved) =
                 self.validate_contains_object_routes_presence(keys, &validation_ranked, true)?
             {
+                record_contains_filtered_presence("direct");
                 return Ok(resolved);
             }
+            record_contains_filtered_presence("unconfirmed");
+        } else {
+            record_contains_filtered_presence("capability_missing");
         }
 
         let start_rank = observer_start_rank(observer, self.route_topk);
@@ -1689,8 +1695,11 @@ impl EmbeddedWrhRouteDirectory {
                 }
             }
         }
-        if has_unsupported && (filtered || unobserved_index.is_some()) {
-            // Unconfirmed filtered presence or mixed failures require the complete fallback.
+        if filtered && (has_unsupported || unobserved_index.is_some()) {
+            return Ok(None);
+        }
+        if has_unsupported && unobserved_index.is_some() {
+            // Mixed compatibility and observation failures require the complete fallback.
             return Ok(None);
         }
         if let Some(index) = unobserved_index {
@@ -4365,8 +4374,8 @@ mod owner_page_contract_tests {
             .expect_err("a live route must not hide an unavailable authority");
         assert!(matches!(error, StoreError::Transport(_)));
         assert!(full_queries.lock().is_empty());
-        assert!(probe_queries.lock().is_empty());
-        assert_eq!(presence_queries.lock().len(), 2);
+        assert_eq!(probe_queries.lock().len(), 1);
+        assert_eq!(presence_queries.lock().len(), 4);
     }
 
     #[test]
@@ -4427,8 +4436,8 @@ mod owner_page_contract_tests {
                 .expect_err("invalid presence observations must fail closed");
             assert!(matches!(error, StoreError::Transport(_)));
             assert!(full_queries.lock().is_empty());
-            assert!(probe_queries.lock().is_empty());
-            assert_eq!(presence_queries.lock().len(), 2);
+            assert_eq!(probe_queries.lock().len(), 1);
+            assert_eq!(presence_queries.lock().len(), 4);
         }
     }
 

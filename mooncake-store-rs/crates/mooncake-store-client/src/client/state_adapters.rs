@@ -151,6 +151,10 @@ impl mooncake_store_route::RouteAuthorityService for LocalAuthorityAdapter {
         }
     }
 
+    fn supports_filtered_route_presence(&self) -> bool {
+        true
+    }
+
     fn batch_get_filtered_route_presence(
         &self,
         namespace: &str,

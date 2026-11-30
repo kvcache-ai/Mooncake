@@ -183,6 +183,10 @@ pub trait RouteAuthorityService: Send + Sync {
             .collect()
     }
 
+    fn supports_filtered_route_presence(&self) -> bool {
+        false
+    }
+
     fn batch_get_filtered_route_presence(
         &self,
         _namespace: &str,

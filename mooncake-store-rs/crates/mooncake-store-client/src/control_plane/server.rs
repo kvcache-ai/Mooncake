@@ -656,7 +656,9 @@ impl pb::control_plane_service_server::ControlPlaneService for GrpcControlPlaneS
     ) -> std::result::Result<Response<pb::BatchContainsRoutesReply>, Status> {
         let request = request.into_inner();
         let include_presence = request.include_presence && !self.legacy_contains;
-        let require_filtered_presence = include_presence && request.require_filtered_presence;
+        let require_filtered_presence = include_presence
+            && request.require_filtered_presence
+            && self.authority.supports_filtered_route_presence();
         let keys = request
             .keys
             .into_iter()

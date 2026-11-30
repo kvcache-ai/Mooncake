@@ -35,6 +35,8 @@ pub(crate) const MEMBERSHIP_REFRESH_TOTAL: &str = "mooncake_store_membership_ref
 pub(crate) const MEMBERSHIP_REFRESH_DURATION: &str =
     "mooncake_store_membership_refresh_duration_seconds";
 pub(crate) const ROUTE_CAS_TOTAL: &str = "mooncake_store_route_cas_total";
+pub(crate) const CONTAINS_FILTERED_PRESENCE_TOTAL: &str =
+    "mooncake_store_contains_filtered_presence_total";
 pub(crate) const DELETE_MARKER_ENTRIES: &str = "mooncake_store_delete_marker_entries";
 pub(crate) const DELETE_MARKER_BYTES: &str = "mooncake_store_delete_marker_bytes";
 pub(crate) const DELETE_MARKER_BUDGET_BYTES: &str = "mooncake_store_delete_marker_budget_bytes";
@@ -111,6 +113,7 @@ pub struct MetricsSnapshot {
     pub membership_refresh: Vec<CounterSample<ResultKey>>,
     pub membership_refresh_duration: Vec<HistogramSample<ResultKey>>,
     pub route_cas: Vec<CounterSample<ResultKey>>,
+    pub contains_filtered_presence: Vec<CounterSample<ResultKey>>,
     pub delete_marker_entries: u64,
     pub delete_marker_bytes: u64,
     pub delete_marker_budget_bytes: u64,
@@ -559,6 +562,7 @@ struct MetricsRegistry {
     membership_refresh: CounterFamily<ResultKey>,
     membership_refresh_duration: HistogramFamily<ResultKey>,
     route_cas: CounterFamily<ResultKey>,
+    contains_filtered_presence: CounterFamily<ResultKey>,
     delete_marker_entries: u64,
     delete_marker_bytes: u64,
     delete_marker_budget_bytes: u64,
@@ -645,6 +649,7 @@ impl Default for MetricsRegistry {
             membership_refresh: CounterFamily::default(),
             membership_refresh_duration: HistogramFamily::default(),
             route_cas: CounterFamily::default(),
+            contains_filtered_presence: CounterFamily::default(),
             delete_marker_entries: 0,
             delete_marker_bytes: 0,
             delete_marker_budget_bytes: 0,
@@ -842,6 +847,7 @@ impl MetricsRegistry {
             membership_refresh: self.membership_refresh.snapshot(),
             membership_refresh_duration: self.membership_refresh_duration.snapshot(),
             route_cas: self.route_cas.snapshot(),
+            contains_filtered_presence: self.contains_filtered_presence.snapshot(),
             delete_marker_entries: self.delete_marker_entries,
             delete_marker_bytes: self.delete_marker_bytes,
             delete_marker_budget_bytes: self.delete_marker_budget_bytes,
@@ -1184,6 +1190,13 @@ pub(crate) fn record_route_cas(result: &'static str) {
     global_metrics_registry()
         .lock()
         .route_cas
+        .add(ResultKey { result }, 1);
+}
+
+pub(crate) fn record_contains_filtered_presence(result: &'static str) {
+    global_metrics_registry()
+        .lock()
+        .contains_filtered_presence
         .add(ResultKey { result }, 1);
 }
 

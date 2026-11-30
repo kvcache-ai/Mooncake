@@ -247,6 +247,10 @@ impl RouteMetricsSink for ClientRouteMetricsSink {
         registry::record_route_cas(outcome);
     }
 
+    fn record_contains_filtered_presence(&self, outcome: &'static str) {
+        registry::record_contains_filtered_presence(outcome);
+    }
+
     fn record_delete_marker_state(&self, entries: u64, bytes: u64, budget_bytes: u64) {
         registry::record_delete_marker_state(entries, bytes, budget_bytes);
     }

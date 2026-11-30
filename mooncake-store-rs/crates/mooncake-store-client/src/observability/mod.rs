@@ -1275,6 +1275,23 @@ mod tests {
     }
 
     #[test]
+    fn filtered_presence_metrics_cover_all_outcomes() {
+        let _guard = metrics_test_lock().lock();
+        reset_metrics();
+        for outcome in ["direct", "unconfirmed", "capability_missing"] {
+            registry::record_contains_filtered_presence(outcome);
+        }
+
+        let metrics = render_prometheus_metrics();
+        assert!(metrics.contains("# TYPE mooncake_store_contains_filtered_presence_total counter"));
+        for outcome in ["direct", "unconfirmed", "capability_missing"] {
+            assert!(metrics.contains(&format!(
+                "mooncake_store_contains_filtered_presence_total{{tenant=\"default\",result=\"{outcome}\"}} 1"
+            )));
+        }
+    }
+
+    #[test]
     fn prometheus_metrics_include_process_tenant_label() {
         let _guard = metrics_test_lock().lock();
         let registry = registry::new_metrics_registry();

@@ -2512,6 +2512,45 @@ fn legacy_contains_stream_reply_is_unsupported_for_presence() {
 }
 
 #[test]
+fn filtered_presence_ack_requires_service_support() {
+    let authority = Arc::new(TestAuthority::default());
+    authority.insert(sample_route("unconfirmed-filtered", 6, &sample_owner()));
+    let service = GrpcControlPlaneService::new(
+        authority,
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+    );
+    let runtime = RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime should start");
+
+    let reply = runtime
+        .block_on(
+            service.batch_contains_routes(Request::new(pb::BatchContainsRoutesRequest {
+                namespace: "ns-a".to_string(),
+                authority: "authority".to_string(),
+                keys: vec!["unconfirmed-filtered".to_string()],
+                include_presence: true,
+                require_filtered_presence: true,
+            })),
+        )
+        .expect("default service should retain unfiltered presence")
+        .into_inner();
+    assert_eq!(reply.replies.len(), 1);
+    let reply = &reply.replies[0];
+    assert!(reply.error.is_none());
+    assert_eq!(
+        reply
+            .presence
+            .as_ref()
+            .and_then(|presence| presence.live_version),
+        Some(6)
+    );
+    assert!(!reply.filtered_presence);
+}
+
+#[test]
 fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
     use mooncake_store_core::MetadataBackend;
     use mooncake_store_route::{
