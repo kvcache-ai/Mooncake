@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <type_traits>
+#include <transport/device/device_ops.cuh>
 
 #ifdef __MUSA__
 #include <musa_bf16.h>
@@ -20,7 +21,9 @@ __global__ void enqueueTaskKernel(int opType, size_t dataSize,
                                   uint64_t submitSequence,
                                   int32_t* failedRanksHint,
                                   bool resetFailedRanksHint, void* meta,
-                                  Task* tasks, size_t taskId) {
+                                  bool* activeRanks, int32_t* activeRanksMirror,
+                                  size_t activeRanksCount, Task* tasks,
+                                  size_t taskId) {
     // Copy task into slot
     tasks[taskId].opType = opType;
     tasks[taskId].dataSize = dataSize;
@@ -35,10 +38,30 @@ __global__ void enqueueTaskKernel(int opType, size_t dataSize,
     __threadfence_system();
     tasks[taskId].active = true;
 
-    // Spin-wait until CPU proxy sets DONE
+    // Spin-wait until the host worker thread releases the slot
     while (tasks[taskId].active) {
         __threadfence_system();
     }
+
+    const uint64_t mirrorUpdateGeneration = device::mc_ld_acquire_u64(
+        &tasks[taskId].activeRanksMirrorRequestGeneration);
+    const uint64_t appliedMirrorUpdateGeneration = device::mc_ld_acquire_u64(
+        &tasks[taskId].activeRanksMirrorAppliedGeneration);
+    if (activeRanksMirror &&
+        mirrorUpdateGeneration != appliedMirrorUpdateGeneration) {
+        for (size_t rank = 0; rank < activeRanksCount; ++rank) {
+            activeRanksMirror[rank] = activeRanks[rank] ? 1 : 0;
+        }
+        device::mc_st_release_u64(
+            &tasks[taskId].activeRanksMirrorAppliedGeneration,
+            mirrorUpdateGeneration);
+    }
+}
+
+__global__ void readDoneKernel(uint32_t* halfReads) {
+    // The word is in host memory, where the host worker and the peers read it.
+    *halfReads = *halfReads + 1;
+    __threadfence_system();
 }
 
 template <typename scalar_t>
@@ -137,11 +160,18 @@ namespace mooncake {
 void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
                              int bufferOffset, uint64_t submitSequence,
                              int32_t* failedRanksHint,
-                             bool resetFailedRanksHint, void* meta, Task* tasks,
+                             bool resetFailedRanksHint, void* meta,
+                             bool* activeRanks, int32_t* activeRanksMirror,
+                             size_t activeRanksCount, Task* tasks,
                              size_t taskId, cudaStream_t stream) {
     enqueueTaskKernel<<<1, 1, 0, stream>>>(
         opType, dataSize, broadcastRoot, bufferOffset, submitSequence,
-        failedRanksHint, resetFailedRanksHint, meta, tasks, taskId);
+        failedRanksHint, resetFailedRanksHint, meta, activeRanks,
+        activeRanksMirror, activeRanksCount, tasks, taskId);
+}
+
+void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream) {
+    readDoneKernel<<<1, 1, 0, stream>>>(halfReads);
 }
 
 #define DEF_LAUNCH_REDUCE(scalar_t, suffix)                                   \
@@ -207,6 +237,9 @@ void preloadReduceKernels() {
             reinterpret_cast<const void*>(reduceKernel<bool>));
     preload("reduceKernel<BFloat16>",
             reinterpret_cast<const void*>(reduceKernel<__nv_bfloat16>));
+    // Its first launch follows a spinning enqueue kernel. A lazy load there
+    // can wait for that kernel, and so for every peer to issue the collective.
+    preload("readDoneKernel", reinterpret_cast<const void*>(readDoneKernel));
 #endif
 }
 

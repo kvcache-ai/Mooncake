@@ -13,6 +13,19 @@ std::mutex EtcdHelper::etcd_mutex_;
 bool EtcdHelper::etcd_connected_ = false;
 
 #ifdef STORE_USE_ETCD
+ErrorCode EtcdHelper::SetMaxSendMessageBytes(int32_t max_bytes) {
+    std::lock_guard<std::mutex> lock(etcd_mutex_);
+    char* err_msg = nullptr;
+    const int ret = SetStoreEtcdMaxSendMessageBytes(max_bytes, &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "Failed to configure etcd store send limit: "
+                   << (err_msg == nullptr ? "" : err_msg);
+        free(err_msg);
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
     const std::string& etcd_endpoints) {
     std::lock_guard<std::mutex> lock(etcd_mutex_);
@@ -116,6 +129,68 @@ ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
     }
 }
 
+ErrorCode EtcdHelper::AcquireMaintenanceSession(
+    std::string_view key, int64_t lease_ttl, int64_t& session_handle,
+    EtcdLeaseId& lease_id, EtcdRevisionId& create_revision) {
+    char* err_msg = nullptr;
+    GoInt64 go_session_handle = 0;
+    GoInt64 go_lease_id = 0;
+    GoInt64 go_create_revision = 0;
+    int ret = EtcdStoreAcquireMaintenanceSessionWrapper(
+        const_cast<char*>(key.data()), static_cast<int>(key.size()),
+        static_cast<GoInt64>(lease_ttl), &go_session_handle, &go_lease_id,
+        &go_create_revision, &err_msg);
+    if (ret == -2) {
+        if (err_msg != nullptr) {
+            free(err_msg);
+        }
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
+    if (ret != 0) {
+        LOG(ERROR) << "Failed to acquire maintenance session: "
+                   << (err_msg == nullptr ? "" : err_msg);
+        if (err_msg != nullptr) {
+            free(err_msg);
+        }
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    session_handle = static_cast<int64_t>(go_session_handle);
+    lease_id = static_cast<EtcdLeaseId>(go_lease_id);
+    create_revision = static_cast<EtcdRevisionId>(go_create_revision);
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdHelper::CloseMaintenanceSession(int64_t session_handle) {
+    char* err_msg = nullptr;
+    int ret = EtcdStoreCloseMaintenanceSessionWrapper(
+        static_cast<GoInt64>(session_handle), &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "Failed to close maintenance session: "
+                   << (err_msg == nullptr ? "" : err_msg);
+        if (err_msg != nullptr) {
+            free(err_msg);
+        }
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    return ErrorCode::OK;
+}
+
+tl::expected<bool, ErrorCode> EtcdHelper::MaintenanceSessionAlive(
+    int64_t session_handle) {
+    char* err_msg = nullptr;
+    int ret = EtcdStoreMaintenanceSessionAliveWrapper(
+        static_cast<GoInt64>(session_handle), &err_msg);
+    if (ret < 0) {
+        LOG(ERROR) << "Failed to check maintenance session: "
+                   << (err_msg == nullptr ? "" : err_msg);
+        if (err_msg != nullptr) {
+            free(err_msg);
+        }
+        return tl::make_unexpected(ErrorCode::ETCD_OPERATION_ERROR);
+    }
+    return ret == 1;
+}
+
 ErrorCode EtcdHelper::BatchCreate(const std::vector<std::string>& keys,
                                   const std::vector<std::string>& values) {
     if (keys.size() != values.size()) {
@@ -163,11 +238,13 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     std::vector<int> compare_kinds;
     std::vector<char*> compare_values;
     std::vector<int> compare_value_sizes;
+    std::vector<GoInt64> compare_revisions;
     compare_keys.reserve(compares.size());
     compare_key_sizes.reserve(compares.size());
     compare_kinds.reserve(compares.size());
     compare_values.reserve(compares.size());
     compare_value_sizes.reserve(compares.size());
+    compare_revisions.reserve(compares.size());
     for (const auto& compare : compares) {
         compare_keys.push_back(const_cast<char*>(compare.key.data()));
         compare_key_sizes.push_back(static_cast<int>(compare.key.size()));
@@ -176,29 +253,35 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
             const_cast<char*>(compare.expected_value.data()));
         compare_value_sizes.push_back(
             static_cast<int>(compare.expected_value.size()));
+        compare_revisions.push_back(
+            static_cast<GoInt64>(compare.expected_revision));
     }
 
     std::vector<char*> put_keys;
     std::vector<int> put_key_sizes;
     std::vector<char*> put_values;
     std::vector<int> put_value_sizes;
+    std::vector<int> put_preserve_leases;
     put_keys.reserve(puts.size());
     put_key_sizes.reserve(puts.size());
     put_values.reserve(puts.size());
     put_value_sizes.reserve(puts.size());
+    put_preserve_leases.reserve(puts.size());
     for (const auto& put : puts) {
         put_keys.push_back(const_cast<char*>(put.key.data()));
         put_key_sizes.push_back(static_cast<int>(put.key.size()));
         put_values.push_back(const_cast<char*>(put.value.data()));
         put_value_sizes.push_back(static_cast<int>(put.value.size()));
+        put_preserve_leases.push_back(put.preserve_lease ? 1 : 0);
     }
 
     char* err_msg = nullptr;
     int ret = EtcdStoreTxnCompareAndPutWrapper(
         compare_keys.data(), compare_key_sizes.data(), compare_kinds.data(),
         compare_values.data(), compare_value_sizes.data(),
-        static_cast<int>(compares.size()), put_keys.data(),
-        put_key_sizes.data(), put_values.data(), put_value_sizes.data(),
+        compare_revisions.data(), static_cast<int>(compares.size()),
+        put_keys.data(), put_key_sizes.data(), put_values.data(),
+        put_value_sizes.data(), put_preserve_leases.data(),
         static_cast<int>(puts.size()), &err_msg);
     if (ret == -2) {
         if (err_msg != nullptr) {
@@ -343,12 +426,10 @@ ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
-                                     const size_t start_key_size,
-                                     const char* end_key,
-                                     const size_t end_key_size, size_t limit,
-                                     std::string& json,
-                                     EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
     char* err_msg = nullptr;
     char* json_ptr = nullptr;
     int json_size = 0;
@@ -356,8 +437,9 @@ ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
     // Go wrapper takes int limit.
     int ret = EtcdStoreGetRangeAsJsonWrapper(
         const_cast<char*>(start_key), (int)start_key_size,
-        const_cast<char*>(end_key), (int)end_key_size, (int)limit, &json_ptr,
-        &json_size, &go_revision_id, &err_msg);
+        const_cast<char*>(end_key), (int)end_key_size, (int)limit,
+        static_cast<int>(serializable), &json_ptr, &json_size, &go_revision_id,
+        &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "start_key=" << std::string(start_key, start_key_size)
                    << ", end_key=" << std::string(end_key, end_key_size)
@@ -490,11 +572,41 @@ ErrorCode EtcdHelper::WaitWatchWithPrefixStopped(const char* prefix,
     return ErrorCode::OK;
 }
 #else
+ErrorCode EtcdHelper::SetMaxSendMessageBytes(int32_t max_bytes) {
+    (void)max_bytes;
+    return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+}
+
 ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
     const std::string& etcd_endpoints) {
     (void)etcd_endpoints;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::AcquireMaintenanceSession(
+    std::string_view key, int64_t lease_ttl, int64_t& session_handle,
+    EtcdLeaseId& lease_id, EtcdRevisionId& create_revision) {
+    (void)key;
+    (void)lease_ttl;
+    (void)session_handle;
+    (void)lease_id;
+    (void)create_revision;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::CloseMaintenanceSession(int64_t session_handle) {
+    (void)session_handle;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+tl::expected<bool, ErrorCode> EtcdHelper::MaintenanceSessionAlive(
+    int64_t session_handle) {
+    (void)session_handle;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return tl::make_unexpected(ErrorCode::ETCD_OPERATION_ERROR);
 }
 
 ErrorCode EtcdHelper::ResetEtcdStoreClient(const std::string& etcd_endpoints) {
@@ -610,17 +722,16 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
-                                     const size_t start_key_size,
-                                     const char* end_key,
-                                     const size_t end_key_size, size_t limit,
-                                     std::string& json,
-                                     EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
     (void)start_key;
     (void)start_key_size;
     (void)end_key;
     (void)end_key_size;
     (void)limit;
+    (void)serializable;
     (void)json;
     (void)revision_id;
     LOG(FATAL) << "Etcd is not enabled in compilation";

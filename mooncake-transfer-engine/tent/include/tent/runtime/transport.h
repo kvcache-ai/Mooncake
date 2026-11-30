@@ -50,6 +50,8 @@ class Transport {
         SubBatch() : device_mask(~0ULL) {}
         virtual ~SubBatch() {}
         virtual size_t size() const = 0;
+        // Opt in when completion cannot emit a second progress wake.
+        virtual bool needsProgressPolling() const { return false; }
         void notifyProgress() {
             if (notify_progress) notify_progress(progress_batch_id);
         }
@@ -79,6 +81,11 @@ class Transport {
 
     virtual Status uninstall() { return Status::OK(); }
 
+    // Called before registered ranges and sub-batches are reclaimed.  Most
+    // transports have no background work; transports with async I/O use this
+    // barrier to settle work while their buffer registry is still alive.
+    virtual Status quiesce() { return Status::OK(); }
+
     virtual const Capabilities capabilities() const { return caps; }
 
     virtual Status allocateSubBatch(SubBatchRef& batch, size_t max_size) {
@@ -90,6 +97,15 @@ class Transport {
         return Status::NotImplemented("freeSubBatch not implemented" LOC_MARK);
     }
 
+    // Submission contract (all-or-nothing): on an error return, no request
+    // from request_list may have been dispatched and the sub-batch must be
+    // left exactly as it was before the call (no tasks appended, no work
+    // queued). A transport that starts accepting requests and then hits an
+    // error must roll back its partial state before returning. This lets the
+    // engine fail the whole submission over to another transport without
+    // double-executing an accepted prefix or losing track of the original
+    // sub-batch. Transports that validate requests incrementally must
+    // validate every request before dispatching any of them.
     virtual Status submitTransferTasks(
         SubBatchRef batch, const std::vector<Request>& request_list) {
         return Status::NotImplemented(
@@ -102,11 +118,21 @@ class Transport {
             "getTransferStatus not implemented" LOC_MARK);
     }
 
+    virtual Status retryTransferTask(SubBatchRef batch, int task_id,
+                                     const Request& request) {
+        return Status::NotImplemented(
+            "retryTransferTask not implemented" LOC_MARK);
+    }
+
     // Cancellation is best effort: implementations must prevent work that has
     // not reached the device from being submitted, but work already posted to
     // a device may still complete. Callers must continue polling until the
     // task reaches a terminal state.
     virtual bool supportsCancellation() const { return false; }
+
+    // True when submitTransferTasks() orders each copy after
+    // Request::producer_event on the device.
+    virtual bool supportsProducerEvent() const { return false; }
 
     virtual Status cancelTransferTask(SubBatchRef batch, int task_id) {
         return Status::NotImplemented(
@@ -120,6 +146,18 @@ class Transport {
 
     virtual Status freeLocalMemory(void* addr, size_t size) {
         return Platform::getLoader().free(addr, size);
+    }
+
+    virtual bool supportsGlobalAddressing() const { return false; }
+
+    virtual Status mapRemoteMemory(SegmentID, void*, size_t) {
+        return Status::NotImplemented(
+            "Global address mapping is unavailable" LOC_MARK);
+    }
+
+    virtual Status unmapRemoteMemory(SegmentID, void*) {
+        return Status::NotImplemented(
+            "Global address mapping is unavailable" LOC_MARK);
     }
 
     // Pre-registration warm-up that pins pages before NUMA probing.
@@ -146,6 +184,10 @@ class Transport {
             "removeMemoryBuffer not implemented" LOC_MARK);
     }
 
+    // Some transports keep private local-only registrations that must not be
+    // advertised through BufferDesc::transports.
+    virtual bool tracksLocalBuffer(const BufferDesc&) const { return false; }
+
     virtual bool supportNotification() const { return false; }
 
     virtual Status sendNotification(SegmentID target_id,
@@ -166,6 +208,10 @@ class Transport {
     virtual Status getNicLoadStats(std::vector<NicLoadStats>&) const {
         return Status::OK();
     }
+
+    // Worker submission must preserve caller-thread context and execution
+    // dependencies. Ordinary failure/timeout and cleanup semantics still apply.
+    virtual bool supportsParallelBatchSubmit() const { return false; }
 
    protected:
     Capabilities caps;

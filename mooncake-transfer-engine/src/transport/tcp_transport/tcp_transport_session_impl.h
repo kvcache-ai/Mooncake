@@ -50,17 +50,62 @@ struct SessionHeader {
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
+    defined(USE_COREX) || defined(USE_SUPA)
 // Returns the CUDA device ordinal if addr is device memory, or -1 otherwise.
 // Callers must call cudaSetDevice before any cudaMemcpy to avoid implicit
 // GPU 0 context creation.
 static int getCudaDeviceId(void* addr) {
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+    recordStagingDeviceQueryForTest();
+#endif
     cudaPointerAttributes attributes;
     auto status = cudaPointerGetAttributes(&attributes, addr);
     if (status != cudaSuccess) return -1;
     if (attributes.type == cudaMemoryTypeDevice) return attributes.device;
     return -1;
 }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+static int getAscendDeviceId(void* addr) {
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+    recordStagingDeviceQueryForTest();
+#endif
+    aclrtPtrAttributes attributes{};
+    if (aclrtPointerGetAttributes(addr, &attributes) != ACL_SUCCESS ||
+        attributes.location.type != ACL_MEM_LOCATION_TYPE_DEVICE)
+        return -1;
+    // ACL returns a user device ID, as accepted by aclrtSetDevice.
+    return static_cast<int>(attributes.location.id);
+}
+
+static aclError copyTcpAscendMemory(void* dst, const void* src, size_t size,
+                                    int device, aclrtMemcpyKind kind) {
+    auto status = aclrtSetDevice(device);
+    if (status != ACL_SUCCESS) return status;
+    return aclrtMemcpy(dst, size, src, size, kind);
+}
+#endif
+
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
+class TcpStagingBuffer {
+   public:
+    char* ensure(size_t size) {
+        if (buffer_.size() < size) {
+            buffer_.resize(size);
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+            recordStagingBufferAllocationForTest();
+#endif
+        }
+        return buffer_.data();
+    }
+
+   private:
+    std::vector<char> buffer_;
+};
+#endif
 
 #ifdef USE_MACA
 static cudaError_t copyTcpCudaMemory(void* dst, const void* src, size_t size) {
@@ -77,7 +122,6 @@ static cudaError_t copyTcpCudaMemory(void* dst, const void* src, size_t size) {
     cudaError_t destroy_status = cudaStreamDestroy(stream);
     return status == cudaSuccess ? destroy_status : status;
 }
-#endif
 #endif
 
 // Forward declaration
@@ -137,6 +181,19 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     char* local_buffer_;
     bool v2_ = false;
     uint64_t status_frame_;
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA)
+    int cuda_device_ = -1;
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+    int ascend_device_ = -1;
+#endif
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
+    TcpStagingBuffer staging_buffer_;
+#endif
 
     void start() {
         total_transferred_bytes_ = 0;
@@ -191,6 +248,14 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                     if (v2_) sendStatus(kStatusAddrRejected, nullptr);
                     return;
                 }
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA)
+                cuda_device_ = getCudaDeviceId(local_buffer_);
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+                ascend_device_ = getAscendDeviceId(local_buffer_);
+#endif
                 if (opcode == (uint8_t)TransferRequest::WRITE) {
                     readBody();
                 } else if (v2_) {
@@ -216,15 +281,13 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         }
 
         char* dram_buffer = addr + total_transferred_bytes_;
-        int cuda_device = -1;
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-        cuda_device = getCudaDeviceId(addr);
-        if (cuda_device >= 0) {
-            dram_buffer = new char[buffer_size];
-            cudaSetDevice(cuda_device);
+    defined(USE_COREX) || defined(USE_SUPA)
+        if (cuda_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+            cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
             cudaError_t cuda_status = copyTcpCudaMemory(
                 dram_buffer, addr + total_transferred_bytes_, buffer_size);
@@ -237,23 +300,28 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                 LOG(ERROR) << "ServerSession::writeBody failed to copy from "
                               "CUDA memory. "
                            << "Error: " << cudaGetErrorString(cuda_status);
-                delete[] dram_buffer;
                 return;  // Connection will be closed
+            }
+        }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+            auto status = copyTcpAscendMemory(
+                dram_buffer, addr + total_transferred_bytes_, buffer_size,
+                ascend_device_, ACL_MEMCPY_DEVICE_TO_HOST);
+            if (status != ACL_SUCCESS) {
+                LOG(ERROR) << "TCP Ascend D2H copy failed: " << status;
+                return;
             }
         }
 #endif
 
         asio::async_write(
             *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, cuda_device, self](
-                const asio::error_code& ec, std::size_t transferred_bytes) {
-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
-    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-                if (cuda_device >= 0) {
-                    delete[] dram_buffer;
-                }
-#endif
+            [this, addr, dram_buffer, self](const asio::error_code& ec,
+                                            std::size_t transferred_bytes) {
                 if (ec) {
                     LOG(ERROR)
                         << "ServerSession::writeBody failed. "
@@ -289,21 +357,24 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         }
 
         char* dram_buffer = addr + total_transferred_bytes_;
-        int cuda_device = -1;
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-        cuda_device = getCudaDeviceId(addr);
-        if (cuda_device >= 0) {
-            dram_buffer = new char[buffer_size];
+    defined(USE_COREX) || defined(USE_SUPA)
+        if (cuda_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
         }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0)
+            dram_buffer = staging_buffer_.ensure(buffer_size);
 #endif
 
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, cuda_device, self](
-                const asio::error_code& ec, std::size_t transferred_bytes) {
+            [this, addr, dram_buffer, self](const asio::error_code& ec,
+                                            std::size_t transferred_bytes) {
                 if (ec) {
                     // If client closed connection (EOF), this is normal - don't
                     // log
@@ -316,15 +387,14 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                             << ". Error: " << ec.message()
                             << " (value: " << ec.value() << ")";
                     }
-                    if (cuda_device >= 0) delete[] dram_buffer;
                     return;  // Connection will be closed
                 }
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-                if (cuda_device >= 0) {
-                    cudaSetDevice(cuda_device);
+    defined(USE_COREX) || defined(USE_SUPA)
+                if (cuda_device_ >= 0) {
+                    cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
                     cudaError_t cuda_status =
                         copyTcpCudaMemory(addr + total_transferred_bytes_,
@@ -339,10 +409,20 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                             << "ServerSession::readBody failed to copy to CUDA "
                                "memory. "
                             << "Error: " << cudaGetErrorString(cuda_status);
-                        delete[] dram_buffer;
                         return;  // Connection will be closed
                     }
-                    delete[] dram_buffer;
+                }
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+                if (ascend_device_ >= 0) {
+                    auto status = copyTcpAscendMemory(
+                        addr + total_transferred_bytes_, dram_buffer,
+                        transferred_bytes, ascend_device_,
+                        ACL_MEMCPY_HOST_TO_DEVICE);
+                    if (status != ACL_SUCCESS) {
+                        LOG(ERROR) << "TCP Ascend H2D copy failed: " << status;
+                        return;
+                    }
                 }
 #endif
                 total_transferred_bytes_ += transferred_bytes;
@@ -368,6 +448,19 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     char* local_buffer_;
     bool v2_;
     uint64_t status_frame_;
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA)
+    int cuda_device_ = -1;
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+    int ascend_device_ = -1;
+#endif
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA) || defined(MOONCAKE_TCP_ASCEND)
+    TcpStagingBuffer staging_buffer_;
+#endif
     // v2 WRITE runs the body stream and the ack read concurrently (one
     // async op per direction; handlers serialize on the io thread). The
     // concurrent read lets a rejection — or a v1 server's bogus payload —
@@ -422,6 +515,14 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     void initiate(void* buffer, uint64_t dest_addr, size_t size,
                   TransferRequest::OpCode opcode) {
         local_buffer_ = (char*)buffer;
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA)
+        cuda_device_ = getCudaDeviceId(local_buffer_);
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+        ascend_device_ = getAscendDeviceId(local_buffer_);
+#endif
         header_.addr = htole64(dest_addr);
         header_.size = htole64(size);
         header_.opcode = (uint8_t)opcode | (v2_ ? kOpcodeV2Flag : 0);
@@ -472,8 +573,10 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     void cancelStatusDeadline() {
         status_deadline_disarmed_ = true;
         if (status_timer_) {
-            asio::error_code ec;
-            status_timer_->cancel(ec);
+            try {
+                status_timer_->cancel();
+            } catch (const std::exception&) {
+            }
         }
     }
 
@@ -549,8 +652,10 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         ++progress_epoch_;
         if (progress_epoch_ == 0) ++progress_epoch_;
         if (progress_timer_) {
-            asio::error_code ec;
-            progress_timer_->cancel(ec);
+            try {
+                progress_timer_->cancel();
+            } catch (const std::exception&) {
+            }
         }
     }
 
@@ -734,21 +839,24 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
 
         char* dram_buffer = addr + total_transferred_bytes_;
-        int cuda_device = -1;
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-        cuda_device = getCudaDeviceId(addr);
-        if (cuda_device >= 0) {
-            dram_buffer = new char[buffer_size];
+    defined(USE_COREX) || defined(USE_SUPA)
+        if (cuda_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
         }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0)
+            dram_buffer = staging_buffer_.ensure(buffer_size);
 #endif
 
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, cuda_device, self](
-                const asio::error_code& ec, std::size_t transferred_bytes) {
+            [this, addr, dram_buffer, self](const asio::error_code& ec,
+                                            std::size_t transferred_bytes) {
                 if (ec) {
                     LOG(ERROR)
                         << "ClientSession::readBody failed. "
@@ -756,11 +864,6 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                         << " using buffer " << static_cast<void*>(dram_buffer)
                         << ". Error: " << ec.message()
                         << " (value: " << ec.value() << ")";
-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
-    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-                    if (cuda_device >= 0) delete[] dram_buffer;
-#endif
                     finalize(TransferStatusEnum::FAILED, false);
                     return;
                 }
@@ -775,20 +878,15 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 #endif
                 }
                 if (!progress_accepted) {
-#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
-    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-                    if (cuda_device >= 0) delete[] dram_buffer;
-#endif
                     finalize(TransferStatusEnum::FAILED, false);
                     return;
                 }
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-                if (cuda_device >= 0) {
-                    cudaSetDevice(cuda_device);
+    defined(USE_COREX) || defined(USE_SUPA)
+                if (cuda_device_ >= 0) {
+                    cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
                     cudaError_t cuda_status =
                         copyTcpCudaMemory(addr + total_transferred_bytes_,
@@ -803,11 +901,22 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                             << "ClientSession::readBody failed to copy to CUDA "
                                "memory. "
                             << "Error: " << cudaGetErrorString(cuda_status);
-                        delete[] dram_buffer;
                         finalize(TransferStatusEnum::FAILED, false);
                         return;
                     }
-                    delete[] dram_buffer;
+                }
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+                if (ascend_device_ >= 0) {
+                    auto status = copyTcpAscendMemory(
+                        addr + total_transferred_bytes_, dram_buffer,
+                        transferred_bytes, ascend_device_,
+                        ACL_MEMCPY_HOST_TO_DEVICE);
+                    if (status != ACL_SUCCESS) {
+                        LOG(ERROR) << "TCP Ascend H2D copy failed: " << status;
+                        finalize(TransferStatusEnum::FAILED, false);
+                        return;
+                    }
                 }
 #endif
                 total_transferred_bytes_ += transferred_bytes;
@@ -849,15 +958,13 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         }
 
         char* dram_buffer = addr + total_transferred_bytes_;
-        int cuda_device = -1;
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
-    defined(USE_COREX)
-        cuda_device = getCudaDeviceId(addr);
-        if (cuda_device >= 0) {
-            dram_buffer = new char[buffer_size];
-            cudaSetDevice(cuda_device);
+    defined(USE_COREX) || defined(USE_SUPA)
+        if (cuda_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+            cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
             cudaError_t cuda_status = copyTcpCudaMemory(
                 dram_buffer, addr + total_transferred_bytes_, buffer_size);
@@ -870,7 +977,20 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                 LOG(ERROR) << "ClientSession::writeBody failed to copy from "
                               "CUDA memory. "
                            << "Error: " << cudaGetErrorString(cuda_status);
-                delete[] dram_buffer;
+                abortWrite();
+                return;
+            }
+        }
+#endif
+
+#ifdef MOONCAKE_TCP_ASCEND
+        if (ascend_device_ >= 0) {
+            dram_buffer = staging_buffer_.ensure(buffer_size);
+            auto status = copyTcpAscendMemory(
+                dram_buffer, addr + total_transferred_bytes_, buffer_size,
+                ascend_device_, ACL_MEMCPY_DEVICE_TO_HOST);
+            if (status != ACL_SUCCESS) {
+                LOG(ERROR) << "TCP Ascend D2H copy failed: " << status;
                 abortWrite();
                 return;
             }
@@ -880,12 +1000,9 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         write_body_in_flight_ = true;
         asio::async_write(
             *socket_, asio::buffer(dram_buffer, buffer_size),
-            [this, addr, dram_buffer, cuda_device, self](
-                const asio::error_code& ec, std::size_t transferred_bytes) {
+            [this, addr, dram_buffer, self](const asio::error_code& ec,
+                                            std::size_t transferred_bytes) {
                 write_body_in_flight_ = false;
-                if (cuda_device >= 0) {
-                    delete[] dram_buffer;
-                }
                 if (ec) {
                     LOG(ERROR)
                         << "ClientSession::writeBody failed. "
@@ -915,8 +1032,11 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 };
 
 struct TcpContext {
-    TcpContext(short port, ValidateAddrFn validate_addr)
-        : acceptor(io_context), validate_addr_(std::move(validate_addr)) {
+    TcpContext(TcpIoPool& pool, short port, ValidateAddrFn validate_addr)
+        : pool_(pool),
+          io_context(pool.context(0)),
+          acceptor(io_context),
+          validate_addr_(std::move(validate_addr)) {
         std::error_code ec;
         asio::ip::tcp::endpoint endpoint(asio::ip::tcp::v6(), port);
 
@@ -944,21 +1064,30 @@ struct TcpContext {
     }
 
     void doAccept() {
-        acceptor.async_accept([this](asio::error_code ec, tcpsocket socket) {
-            if (!ec) {
-                asio::error_code nodelay_ec;
-                socket.set_option(asio::ip::tcp::no_delay(true), nodelay_ec);
-                auto socket_ptr =
-                    std::make_shared<tcpsocket>(std::move(socket));
-                auto session =
-                    std::make_shared<ServerSession>(socket_ptr, validate_addr_);
-                session->start();
-            }
-            doAccept();
-        });
+        // Round-robin each accepted connection onto a shard so ServerSession
+        // I/O spreads across io threads. The accept handler runs on shard 0
+        // (the acceptor's context); the accepted socket lives on the target
+        // shard, so start its session there.
+        acceptor.async_accept(
+            pool_.context(pool_.nextShardIndex()),
+            [this](asio::error_code ec, tcpsocket socket) {
+                if (!ec) {
+                    asio::error_code nodelay_ec;
+                    socket.set_option(asio::ip::tcp::no_delay(true),
+                                      nodelay_ec);
+                    auto socket_ptr =
+                        std::make_shared<tcpsocket>(std::move(socket));
+                    auto session = std::make_shared<ServerSession>(
+                        socket_ptr, validate_addr_);
+                    asio::post(socket_ptr->get_executor(),
+                               [session] { session->start(); });
+                }
+                doAccept();
+            });
     }
 
-    asio::io_context io_context;
+    TcpIoPool& pool_;
+    asio::io_context& io_context;
     asio::ip::tcp::acceptor acceptor;
     ValidateAddrFn validate_addr_;
 };

@@ -1,7 +1,10 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <ylt/util/tl/expected.hpp>
+
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "types.h"
@@ -15,6 +18,9 @@ namespace mooncake {
  */
 class EtcdHelper {
    public:
+    // Configure before the first store connection; resets reuse this limit.
+    static ErrorCode SetMaxSendMessageBytes(int32_t max_bytes);
+
     /*
      * @brief Connect to the etcd store client. There is a global etcd client in
      * libetcd. It is used for all the etcd operations for mooncake-store. This
@@ -28,8 +34,9 @@ class EtcdHelper {
 
     /*
      * @brief Reset the global store etcd client and reconnect to the given
-     *        endpoints. This cancels active store watches/keepalives in the Go
-     *        wrapper and creates a fresh clientv3.Client.
+     *        endpoints. This cancels active store watches and maintenance
+     *        sessions. Each lease keep-alive uses an independent client and
+     *        continues.
      * @param etcd_endpoints: The endpoints of the etcd store client.
      * @return: Error code.
      */
@@ -61,6 +68,15 @@ class EtcdHelper {
                                      EtcdLeaseId lease_id,
                                      EtcdRevisionId& revision_id);
 
+    static ErrorCode AcquireMaintenanceSession(std::string_view key,
+                                               int64_t lease_ttl,
+                                               int64_t& session_handle,
+                                               EtcdLeaseId& lease_id,
+                                               EtcdRevisionId& create_revision);
+    static ErrorCode CloseMaintenanceSession(int64_t session_handle);
+    static tl::expected<bool, ErrorCode> MaintenanceSessionAlive(
+        int64_t session_handle);
+
     /*
      * @brief Batch create key-value pairs in a single transaction.
      *        Fails if any key already exists.
@@ -74,17 +90,22 @@ class EtcdHelper {
     enum class TxnCompareKind {
         kValueEquals = 0,
         kKeyNotExists = 1,
+        // Compare the key's creation revision to expected_revision.
+        kCreateRevisionEquals = 2,
     };
 
     struct TxnCompare {
         std::string key;
         TxnCompareKind kind{TxnCompareKind::kValueEquals};
         std::string expected_value;
+        // Used only by kCreateRevisionEquals.
+        EtcdRevisionId expected_revision{0};
     };
 
     struct TxnPut {
         std::string key;
         std::string value;
+        bool preserve_lease{false};
     };
 
     /*
@@ -179,16 +200,15 @@ class EtcdHelper {
      * @param end_key: End key (exclusive).
      * @param end_key_size: Size in bytes.
      * @param limit: Maximum number of kvs to return (0 means no limit).
+     * @param serializable: Serve the read locally without a Raft quorum read.
      * @param json: Output JSON string, format: [{"key":"...","value":"..."}]
      * @param revision_id: Output etcd revision of this read
      * (resp.Header.Revision).
      */
-    static ErrorCode GetRangeAsJson(const char* start_key,
-                                    const size_t start_key_size,
-                                    const char* end_key,
-                                    const size_t end_key_size, size_t limit,
-                                    std::string& json,
-                                    EtcdRevisionId& revision_id);
+    static ErrorCode GetRangeAsJson(
+        const char* start_key, const size_t start_key_size, const char* end_key,
+        const size_t end_key_size, size_t limit, std::string& json,
+        EtcdRevisionId& revision_id, bool serializable = false);
 
     /*
      * @brief Get the first key with a given prefix (sorted by key).

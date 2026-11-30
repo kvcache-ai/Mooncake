@@ -65,6 +65,7 @@ struct ScopedCurl {
 }  // namespace
 
 Status HttpMetaStore::get(const std::string &key, std::string &value) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (!connected_) {
         return Status::MetadataError("HTTP connection not available" LOC_MARK);
     }
@@ -106,6 +107,7 @@ Status HttpMetaStore::get(const std::string &key, std::string &value) {
 }
 
 Status HttpMetaStore::set(const std::string &key, const std::string &value) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (!connected_) {
         return Status::MetadataError("HTTP connection not available" LOC_MARK);
     }
@@ -131,6 +133,14 @@ Status HttpMetaStore::set(const std::string &key, const std::string &value) {
     // set content-type to application/json
     struct curl_slist *headers = NULL;
     headers = curl_slist_append(headers, "Content-Type: application/json");
+    // The value is already buffered; do not wait for 100 Continue.
+    auto *without_expect = curl_slist_append(headers, "Expect:");
+    if (!without_expect) {
+        curl_slist_free_all(headers);
+        return Status::InternalError(
+            "HTTP cannot allocate request headers" LOC_MARK);
+    }
+    headers = without_expect;
     curl_easy_setopt(client.h, CURLOPT_HTTPHEADER, headers);
     CURLcode res = curl_easy_perform(client.h);
     curl_slist_free_all(headers);  // free headers
@@ -153,6 +163,7 @@ Status HttpMetaStore::set(const std::string &key, const std::string &value) {
 }
 
 Status HttpMetaStore::remove(const std::string &key) {
+    std::lock_guard<std::mutex> lock(client_mutex_);
     if (!connected_) {
         return Status::MetadataError("HTTP connection not available" LOC_MARK);
     }

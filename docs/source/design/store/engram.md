@@ -1,144 +1,233 @@
 # EngramStore Backend
 
-Mooncake provides EngramStore as the storage backend for Engram embedding tables.
+EngramStore reads immutable tables of opaque byte rows. Models own hashing,
+quantization, scales, projections and distributed communication.
 
-The scope is intentionally narrow:
+Local CPU/CUDA tables and node-sharded `deepep_rdma` tables share the same
+byte-row lookup contract. The remote backend requires CUDA/NCCL GIN-capable
+owners; CPU-only remote owners are not supported.
 
-- the caller defines the physical table layout
-- the caller uploads one table per head
-- the caller provides precomputed row ids with shape `[B, L, H]`
-- Mooncake returns the selected rows as `[B, L, H, D]`
+## Table API
 
-Mooncake does not implement tokenizer compression, N-gram hashing, query logic,
-or any other model-side Engram algorithm.
+The original local table interface remains available. Import
+`EngramStore` from `mooncake.engram`, or from `mooncake.store` with the C++ Store
+backend.
 
-## Current Backend Boundary
+```python
+import numpy as np
+from mooncake.engram import EngramStore
 
-The current implementation is intentionally conservative. It keeps EngramStore
-on top of the existing Store interfaces and does not depend on:
-
-- transfer scatter read
-- grouped transfer task
-- `get_into_range`
-- `batch_query`
-- local direct mapping
-- query cache
-- remote gather control-plane changes
-
-Those optimizations are deferred to follow-up PRs so that the EngramStore backend can
-land first as a small, reviewable unit.
-
-## Configuration
-
-`EngramStoreConfig` contains the physical layout for one EngramStore layer:
-
-- `table_vocab_sizes`: per-head table sizes `[N_0, N_1, ..., N_{H-1}]`
-- `embedding_dim`: row width `D`
-
-For `layer_id`, Mooncake generates one store key per head:
-
-```text
-engram:l{layer_id}:h{head_idx}
+specs = {"layer1/head0": {"num_rows": 17, "row_bytes": 264}}
+store = EngramStore(tables=specs, namespace="model-revision/layout-v1",
+                    local_dir="/dev/shm/engram")
+rows = np.zeros((17, 264), dtype=np.uint8)
+store.populate("layer1/head0", rows)
+ids = np.array([[0], [16]], dtype=np.int64)
+output = np.empty((2, 1, 264), dtype=np.uint8)
+store.lookup(["layer1/head0"], ids, output)
+store.close()
 ```
 
-Each key stores a `float32` table with shape `[N_h, D]`.
+- `EngramStore(*, tables, namespace, local_dir=None, store_client=None, persistent=True)`:
+  use `local_dir` for local storage. `store_client` is reserved for a future
+  remote backend and currently raises `NotImplementedError`. Each table has a
+  nonnegative `num_rows` and positive `row_bytes`. The namespace identifies immutable
+  weights and their physical layout, including any rank-specific sharding.
+- `populate(table_id, rows)`: copies contiguous CPU `uint8 [N,R]`
+  data. Local publication is create-only, locked across processes and atomic.
+  The input can be released after return. Existing tables are never overwritten.
+- `lookup(table_ids, row_ids, output, *, stream=None, offsets=None)`: reads IDs
+  `[T,K]` into caller-owned `uint8 [T,K,R]` output. The K table names may repeat,
+  and all selected rows have width R. CPU IDs are NumPy arrays or CPU tensors
+  of int32/int64; CUDA IDs and output are CUDA tensors on the current device.
+- `get_table_spec(table_id)`: returns a copy of the two-field layout.
+- `close()`: waits for outstanding local CUDA work and releases mappings.
+  Idempotent; also available through the context-manager protocol.
+- `remove(table_id)`: explicitly removes a published table. Close all readers
+  first, then remove through a separate instance that has not mapped the table.
 
-## Public Interface
+`offsets` contains one nonnegative int64 offset per selected table. A valid ID
+is converted to a physical row by subtracting that offset. ID -1 is handled
+first and leaves the corresponding output bytes untouched. Every other ID must
+lie in the selected table's range. CPU bounds errors are raised before writes;
+CUDA bounds errors are reported asynchronously as device errors, and output is
+invalid. Do not use invalid IDs to request zero padding: initialize output and
+use -1 instead.
 
-Python:
+Row bytes must be contiguous. Nonoverlapping positive outer strides support
+both token-major and head-major output; strided ID matrices are also accepted.
+IDs and output must not overlap. Empty token batches are supported.
 
-- `EngramStore(layer_id, config, store=None)`
-- `populate(embedding_buffers)`
-- `lookup(row_ids)`
-- `remove_from_store(force=False)`
-- `get_table_vocab_sizes()`
-- `get_store_keys()`
-- `get_num_heads()`
-- `get_embedding_dim()`
+## Wheel installation
 
-The Python `store` argument accepts the existing `MooncakeDistributedStore`
-wrapper, or `None` for metadata-only construction.
+Both the PEP 517 build and `scripts/build_wheel.sh` include `mooncake.engram`,
+the private remote packages, JIT C++ source and its license. Install the NumPy
+extra with `pip install 'mooncake-transfer-engine[engram]'`. CUDA-enabled Store
+builds also include `_engram_cuda`; CPU builds support the local CPU interface.
+The `deepep_rdma` backend additionally needs PyTorch and the compatible
+DeepEP/NCCL runtime described below; these are not bundled into the wheel.
 
-C++:
+## Local CUDA execution
 
-- constructor `EngramStore(int layer_id, const EngramStoreConfig&, std::shared_ptr<PyClient>)`
-- `populate(...)`
-- `lookup_rows(...)`
-- `lookup_rows_contiguous(...)`
-- `remove_from_store(...)`
-- metadata getters matching the Python surface
+Build with `USE_CUDA=ON` (for wheel builds, pass
+`-Ccmake.define.USE_CUDA=ON` to pip). The private CUDA extension has no PyTorch
+build dependency. Local tables are memory mapped and registered as portable
+CUDA host memory. The device gather kernel reads requested rows directly from
+host memory and writes output on the supplied stream.
 
-## Data Contract
-
-Populate expects one NumPy `float32` array per head:
-
-```text
-embedding_buffers[h].shape == [N_h, D]
+```bash
+pip install '.[engram]' -Ccmake.define.USE_CUDA=ON
 ```
 
-Lookup accepts either:
+```python
+import torch
 
-- nested Python lists with logical shape `[B, L, H]`, or
-- a contiguous NumPy `int64` array with shape `[B, L, H]`
-
-Lookup returns:
-
-```text
-output.shape == [B, L, H, D]
+ids = torch.tensor([[0], [16]], dtype=torch.int64, device="cuda")
+output = torch.empty((2, 1, 264), dtype=torch.uint8, device="cuda")
+store = EngramStore(tables=specs, namespace="model-revision/layout-v1",
+                    local_dir="/dev/shm/engram")
+stream = torch.cuda.current_stream()
+store.lookup(["layer1/head0"], ids, output, stream=stream.cuda_stream)
+# Subsequent work on this stream sees complete rows.
+stream.synchronize()
+store.close()
 ```
 
-## Populate Flow
+The CPU overload is synchronous. Supplying a CUDA stream enqueues the complete
+lookup and returns `None`; consumers use ordinary stream ordering or CUDA
+events. Keep IDs, output, and the Store alive until completion. Warm up each
+(table names, offsets, device) combination before capturing a CUDA graph, and
+destroy all graphs referring to a Store before closing it. Replays read current
+IDs from the captured tensor addresses.
 
-Populate follows the existing Store write path:
+With the default `persistent=True`, local files survive close and can be reopened using the same namespace and
+layout. Reopening checks the stored layout and file length. Host RAM must fit
+all registered table pages, even when the directory is on disk. This initial
+implementation pins entire selected tables and does not implement a page cache.
 
-1. validate that exactly one table is provided for each head
-2. validate that every table matches `[N_h, D]`
-3. verify that the target head-table keys do not already exist
-4. register each embedding table buffer
-5. upload all head tables with `batch_put_from(...)`
-6. unregister the staging buffers
+For worker-private tables, pass `persistent=False` with `local_dir`. Population
+creates an anonymous file mapping on that filesystem; it has no named file to
+leave behind after a worker is killed. These tables are isolated per Store
+instance, cannot be reopened by namespace, and are released by `close()` or
+process exit. `remove()` is not needed or supported in this mode.
 
-`populate(...)` is defined as a create-only operation for one EngramStore layer. To
-reuse a `layer_id`, first remove the old tables with `remove_from_store(...)`.
+## Configured backends and remote initialization
 
-If upload fails after some head tables have already been written, or if publish
-finishes but post-write buffer cleanup fails, the backend best-effort removes
-the keys written by the failed populate attempt before returning an error.
+`EngramStoreConfig` lives in `mooncake.engram`. It is one flat, immutable
+configuration, validated for its selected `backend`. Existing local constructor
+calls remain supported; do not mix `config` with explicit legacy local options.
 
-## Lookup Flow
+Under `mooncake-store/src/engram`, `local/` contains the native local CUDA
+implementation. `remote/` contains shared placement and metadata rendezvous;
+`remote/deepep_rdma/` owns DeepEP slot layout, CPU allocation, communication,
+JIT compilation and lookup kernels. Future communication backends can add
+sibling directories without changing the shared coordination code.
 
-Each lookup follows the same simplified backend flow:
+```python
+from mooncake.engram import EngramStore, EngramStoreConfig
 
-1. validate the `row_ids` shape and bounds
-2. build per-head byte ranges for the requested rows
-3. issue one `get_into_ranges(...)` call to materialize those rows into the output buffer
+config = EngramStoreConfig(
+    backend="deepep_rdma", assignment="auto", group_size=2,
+    node_id=runtime_node_id, model_key=checkpoint_identity,
+    caller_id=local_caller_id, num_callers=local_caller_count,
+    max_lookup_rows=maximum_submitted_ids,
+)
+store = EngramStore(tables=all_head_specs, namespace=layer_namespace, config=config)
+# Construction registers the node and waits for a complete group. Load only
+# this node's heads, using store.shard_id and store.group_size.
+store.populate_and_sync(local_tables, table_owners=head_owners)
+store.lookup(head_names, ids, output, offsets=head_offsets, stream=stream)
+```
 
-For NumPy `row_ids`, the binding uses a contiguous fast path and builds ranges
-directly from the input tensor without first converting the entire input into a
-nested C++ container.
+Use `assignment="manual"`, `group_id` and `shard_id` for explicit placement.
+Auto admission needs no total cluster size: compatible nodes form successive
+fixed-size groups. Nodes on the same host share a final CPU allocation across
+callers; each caller has its own communication rail and lookup workspace.
 
-## Validation
+`MOONCAKE_MASTER`, or `master_server_address` in the existing Mooncake config,
+selects the Master RPC endpoint. Engram registration, bootstrap records and
+readiness all use Master RPC; no HTTP metadata endpoint or user session ID is
+needed. This requires a Master and Python extension built with this change.
+Lookup itself does not query Master. NIC selection reuses NCCL configuration,
+including `NCCL_IB_HCA` when set; Engram does not override it. Set any NIC filter
+before launching the runtime. The Config accepts an optional `timeout` override
+(default: 300 seconds).
 
-The backend enforces these invariants:
+The runtime supplies stable node/model identities, dense local caller numbers,
+matching caller counts, and lookup capacity. Capacity counts every submitted ID
+in `[T,K]`, including masked IDs. These five fields are required for the remote
+backend; local tables do not use them:
 
-- `table_vocab_sizes` is non-empty and every entry is positive
-- `embedding_dim` is positive
-- `populate(...)` receives exactly one table per head
-- every populated table matches `[N_h, D]`
-- `lookup(...)` receives a non-empty `[B, L, H]` input
-- every row id satisfies `0 <= row_ids[..., h] < N_h`
+| Runtime field | Purpose | Why the runtime supplies it |
+| --- | --- | --- |
+| `node_id` | Stable identity of one storage node. | All GPU callers on that node share placement; restarted nodes can retain their shard. It is not a routable address. |
+| `model_key` | Isolates placement pools by checkpoint identity. | Nodes serving different checkpoints must not join the same storage group. It need not be a weight-content hash. |
+| `caller_id` | Dense caller index in `[0,num_callers)`. | The same index on each node forms one communication rail, with its own lookup workspace. It is independent of physical GPU and storage shard IDs. |
+| `num_callers` | Number of GPU callers on each storage node. | Peers validate matching counts, and local callers wait until all have imported the shared CPU allocation. |
+| `max_lookup_rows` | Maximum submitted IDs per lookup, `T * K`. | Communication buffers and queues are sized before lookup/CUDA Graph capture. Count masked IDs and graph padding as well as useful IDs. |
 
-## Validation Status
+For four storage nodes with four GPU callers each, `group_size=4`,
+`num_callers=4`, and each node has callers `0,1,2,3`. No field needs to be
+entered in an inference runtime's user JSON if the runtime derives it, as
+SGLang does. A single-caller deployment uses `caller_id=0, num_callers=1`;
+these values must not be reused as defaults for a multi-caller deployment.
 
-This backend is covered by:
+Tables must have equal byte-row widths.
+Placement is independent of computational TP/DP/CP ownership. Initialize before
+CUDA Graph capture, and order overlapping uses of one Store workspace.
 
-- correctness tests in `scripts/test_engram_store.py`
-- benchmark coverage in `scripts/bench_engram_store_27b.py`
+Node leases distinguish active owners from replacement processes. A restart
+retains placement, increments the group's bootstrap generation, and discards
+old initialization records. All owners must rebuild their Stores/communicators
+before lookup resumes. This is not transparent single-node recovery. Placement
+is in-memory Master state; surviving a Master restart is outside this backend.
+The compatibility `populate_shard_and_sync` entry point retains the previous
+explicit HTTP-rendezvous path; configured stores use `populate_and_sync`.
 
-`scripts/test_engram_store.py` can run against an existing Mooncake deployment through
-`MOONCAKE_CONFIG_PATH` / `MOONCAKE_MASTER`, or it can start a local
-`mooncake_master` instance automatically for a self-contained TCP test run.
+`backend="local"` uses `local_dir` and `persistent`; remote allocations are
+process-lifetime CPU memory and do not use these file settings. Other backend
+names, including the planned MNNVL and UB paths, fail until implemented.
 
-By default, the benchmark exercises `engram_store.populate(...)` directly. Its
-fallback populate paths are gated behind `ENGRAM_ALLOW_POPULATE_FALLBACK=1` so
-they do not silently mask regressions in the current implementation.
+## Model coverage
+
+The same interface represents N-gram/hash embeddings and direct token-indexed
+per-layer embeddings. Models keep hashing, quantization interpretation, scales,
+projections, request history and distributed communication in their own code.
+
+| Model family | Stored rows | Model-side interpretation |
+| --- | --- | --- |
+| DeepSeek V4.1 | FP8 weights and E8M0 scales packed per row | Block dequantization and TP/DP/CP communication |
+| Qwen4-Exp / Qwen3.8-Flash-Next | N-gram / PLE rows | Table scale, short convolution and request history |
+| LongCat Ngram | Over-embedding rows | Hashing, projection and token history |
+| Gemma3n / Gemma4 | Per-layer input embedding rows | Direct token indexing, scaling, projection and gating |
+
+The table/row contract keeps model-side interpretation separate from storage.
+The local implementation supports CPU and CUDA lookup. The SGLang remote
+adapter currently targets Qwen4-Exp and its Qwen3.8 checkpoint family.
+
+## Verification
+
+Run `pytest -q scripts/test_engram_tables.py` for local table contracts and CUDA
+graph replay. Local regression checks cover Config validation, coordinator
+admission, manual conflicts, restart placement, expired owners and generation
+fencing.
+`scripts/bench_engram_store_27b.py` benchmarks the same API against local storage.
+
+The SGLang integration was tested end to end with real weights for all five
+checkpoints in the four families above. Under matched controlled configurations,
+all 30 request outputs matched the native implementation exactly, including
+output token logprobs. CUDA graph decode was exercised on every checkpoint.
+Gemma3n and Qwen used deterministic inference; DeepSeek, Qwen and LongCat used
+fixed KV capacity and serialized requests. These are functional correctness
+checks for local storage, not a performance benchmark or remote validation.
+See [the companion SGLang PR](https://github.com/sgl-project/sglang/pull/44521)
+for the complete test configuration.
+
+The configured `deepep_rdma` path was also tested with Qwen3.8-Flash-Next-FP8
+on two nodes, each running TP4/EP4 with PP1 and one model replica. Auto and manual
+assignment matched local storage exactly for 40 remote requests / 1,280 generated
+tokens, including output logprobs, with prefill and decode CUDA graphs enabled.
+Eight-caller storage tests checked byte correctness, shared CPU allocations,
+graph replay, whole-group restart and SIGKILL recovery with retained placement.
+Real Master RPC tests additionally checked expired owners in partial groups.
+These checks validate functionality under the tested configurations.

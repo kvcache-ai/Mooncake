@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,13 +29,16 @@
 #include <vector>
 
 #include "tent/common/config.h"
+#include "tent/common/config_lifecycle.h"
 #include "tent/common/status.h"
 #include "tent/common/types.h"
 #include "tent/runtime/admission_queue.h"
 #include "tent/runtime/transport.h"
 #include "tent/runtime/transport_selector.h"
+#include "tent/runtime/hp_tcp_transport_config.h"
 
 namespace mooncake {
+class TransferEngineImplTestPeer;
 namespace tent {
 
 class Batch;
@@ -60,15 +64,26 @@ std::chrono::microseconds nextPollDelay(uint64_t poll_count);
 // One backoff step: yields while nextPollDelay is zero, sleeps after that.
 void waitBeforeNextPoll(uint64_t poll_count);
 
+struct LogicalTransferRuntimePolicy {
+    uint64_t config_generation{0};
+    int max_failover_attempts{kDefaultMaxFailoverAttempts};
+    bool enable_auto_failover_on_poll{kDefaultAutoFailoverOnPoll};
+};
+
 struct TaskInfo {
     TransportType type{UNSPEC};
     int sub_task_id{-1};
-    bool derived{false};          // merged by other tasks
-    int xport_priority{0};        // transport priority (for fallback)
-    int failover_count{0};        // number of failover attempts
+    bool derived{false};  // merged by other tasks
+    size_t physical_owner_task_id{std::numeric_limits<size_t>::max()};
+    int xport_priority{0};                // transport priority (for fallback)
+    int failover_count{0};                // number of failover attempts
+    int metadata_refresh_retry_count{0};  // same-transport stale-cache retries
+    bool suppress_failover{false};        // permanent transport result
+    LogicalTransferRuntimePolicy runtime_policy;
     uint64_t device_mask{~0ULL};  // Device mask for quota allocation
     std::string qp_pool;          // Named QP pool (RFC #2568 step 3), "" = none
     Request request;
+    size_t public_length{0};  // Original API request; request may be merged.
     bool staging{false};
     bool cancel_requested{false};
     TransferStatusEnum status{TransferStatusEnum::PENDING};
@@ -84,6 +99,22 @@ struct TaskInfo {
     std::chrono::steady_clock::time_point attempt_post_time{};
     TransportType attempt_type{UNSPEC};
     bool attempt_active{false};
+#if TENT_METRICS_ENABLED
+    // Pairing tokens for lossless accounting. A token is set only when the
+    // corresponding start was recorded, and is consumed before the terminal
+    // observation so runtime enable/disable transitions cannot create an
+    // unmatched start or finish.
+    bool logical_observability_active{false};
+    bool attempt_observability_active{false};
+#endif
+    // Failure attribution for tent_task_failures_total (first failure wins):
+    // -1 = none, 0 = submit-stage, 1 = poll-stage. Set where the failure
+    // originates and never overwritten, so a poll-observed failure stays
+    // "poll" even when a later failover resubmit is synchronously rejected.
+    // Invariant for integrators: mark submit failures before any recovery
+    // attempt, so a task that recovers and later fails at poll still
+    // attributes its root cause to submit.
+    int8_t failure_stage{-1};
 
     TaskInfo() = default;
 
@@ -91,11 +122,16 @@ struct TaskInfo {
         : type(other.type),
           sub_task_id(other.sub_task_id),
           derived(other.derived),
+          physical_owner_task_id(other.physical_owner_task_id),
           xport_priority(other.xport_priority),
           failover_count(other.failover_count),
+          metadata_refresh_retry_count(other.metadata_refresh_retry_count),
+          suppress_failover(other.suppress_failover),
+          runtime_policy(other.runtime_policy),
           device_mask(other.device_mask),
           qp_pool(other.qp_pool),
           request(other.request),
+          public_length(other.public_length),
           staging(other.staging),
           cancel_requested(other.cancel_requested),
           status(other.status),
@@ -105,17 +141,28 @@ struct TaskInfo {
           post_time(other.post_time),
           attempt_post_time(other.attempt_post_time),
           attempt_type(other.attempt_type),
-          attempt_active(other.attempt_active) {}
+          attempt_active(other.attempt_active),
+#if TENT_METRICS_ENABLED
+          logical_observability_active(other.logical_observability_active),
+          attempt_observability_active(other.attempt_observability_active),
+#endif
+          failure_stage(other.failure_stage) {
+    }
 
     TaskInfo(TaskInfo&& other) noexcept
         : type(other.type),
           sub_task_id(other.sub_task_id),
           derived(other.derived),
+          physical_owner_task_id(other.physical_owner_task_id),
           xport_priority(other.xport_priority),
           failover_count(other.failover_count),
+          metadata_refresh_retry_count(other.metadata_refresh_retry_count),
+          suppress_failover(other.suppress_failover),
+          runtime_policy(other.runtime_policy),
           device_mask(other.device_mask),
           qp_pool(std::move(other.qp_pool)),
           request(std::move(other.request)),
+          public_length(other.public_length),
           staging(other.staging),
           cancel_requested(other.cancel_requested),
           status(other.status),
@@ -125,18 +172,29 @@ struct TaskInfo {
           post_time(other.post_time),
           attempt_post_time(other.attempt_post_time),
           attempt_type(other.attempt_type),
-          attempt_active(other.attempt_active) {}
+          attempt_active(other.attempt_active),
+#if TENT_METRICS_ENABLED
+          logical_observability_active(other.logical_observability_active),
+          attempt_observability_active(other.attempt_observability_active),
+#endif
+          failure_stage(other.failure_stage) {
+    }
 
     TaskInfo& operator=(const TaskInfo& other) {
         if (this != &other) {
             type = other.type;
             sub_task_id = other.sub_task_id;
             derived = other.derived;
+            physical_owner_task_id = other.physical_owner_task_id;
             xport_priority = other.xport_priority;
             failover_count = other.failover_count;
+            metadata_refresh_retry_count = other.metadata_refresh_retry_count;
+            suppress_failover = other.suppress_failover;
+            runtime_policy = other.runtime_policy;
             device_mask = other.device_mask;
             qp_pool = other.qp_pool;
             request = other.request;
+            public_length = other.public_length;
             staging = other.staging;
             cancel_requested = other.cancel_requested;
             status = other.status;
@@ -149,6 +207,11 @@ struct TaskInfo {
             attempt_post_time = other.attempt_post_time;
             attempt_type = other.attempt_type;
             attempt_active = other.attempt_active;
+#if TENT_METRICS_ENABLED
+            logical_observability_active = other.logical_observability_active;
+            attempt_observability_active = other.attempt_observability_active;
+#endif
+            failure_stage = other.failure_stage;
         }
         return *this;
     }
@@ -158,11 +221,16 @@ struct TaskInfo {
             type = other.type;
             sub_task_id = other.sub_task_id;
             derived = other.derived;
+            physical_owner_task_id = other.physical_owner_task_id;
             xport_priority = other.xport_priority;
             failover_count = other.failover_count;
+            metadata_refresh_retry_count = other.metadata_refresh_retry_count;
+            suppress_failover = other.suppress_failover;
+            runtime_policy = other.runtime_policy;
             device_mask = other.device_mask;
             qp_pool = std::move(other.qp_pool);
             request = std::move(other.request);
+            public_length = other.public_length;
             staging = other.staging;
             cancel_requested = other.cancel_requested;
             status = other.status;
@@ -175,6 +243,11 @@ struct TaskInfo {
             attempt_post_time = other.attempt_post_time;
             attempt_type = other.attempt_type;
             attempt_active = other.attempt_active;
+#if TENT_METRICS_ENABLED
+            logical_observability_active = other.logical_observability_active;
+            attempt_observability_active = other.attempt_observability_active;
+#endif
+            failure_stage = other.failure_stage;
         }
         return *this;
     }
@@ -182,11 +255,14 @@ struct TaskInfo {
 
 class TransferEngineImpl {
     friend class ProxyManager;
+    friend class TransferEngine;
+    friend class ::mooncake::TransferEngineImplTestPeer;
 
    public:
     TransferEngineImpl();
 
-    TransferEngineImpl(std::shared_ptr<Config> config);
+    TransferEngineImpl(std::shared_ptr<Config> config,
+                       bool config_loaded = true);
 
     ~TransferEngineImpl();
 
@@ -227,6 +303,11 @@ class TransferEngineImpl {
 
     Status freeLocalMemory(void* addr);
 
+    Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                           TransportType type);
+
+    Status unmapRemoteMemory(SegmentID peer, void* gva, TransportType type);
+
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
 
@@ -262,8 +343,18 @@ class TransferEngineImpl {
 
     Status cancelTransfer(BatchID batch_id, size_t task_id);
 
+    // Tries every loaded notification transport in slot order. A transport
+    // whose channel is unavailable (endpoint down, no notify QP) is skipped
+    // for the next one, and when all are, the notification goes over the
+    // control-plane RPC the peer answers bootstrap on. Any other error is
+    // returned as is. notification/rpc_fallback=false restores the
+    // first-transport-only behavior.
     Status sendNotification(SegmentID target_id, const Notification& notifi);
 
+    // Drains every loaded notification transport plus the in-process queue,
+    // so a notification lands with the caller no matter which path carried
+    // it. Order is kept within one path only: in a poll, notifications that
+    // took the RPC fallback come after the ones the notify QP carried.
     Status receiveNotification(std::vector<Notification>& notifi_list);
 
     Status probePeerAliveByID(SegmentID target_id);
@@ -282,7 +373,11 @@ class TransferEngineImpl {
 
     Status waitTransferCompletion(BatchID batch_id);
 
-    Status transferSync(const std::vector<Request>& request_list);
+    Status waitTransfer(BatchID batch_id,
+                        std::vector<TransferStatus>* status_list = nullptr,
+                        uint64_t timeout_ms = 0);
+
+    Status submitAndWaitTransfer(const std::vector<Request>& request_list);
 
     uint64_t lockStageBuffer(const std::string& location);
 
@@ -300,11 +395,31 @@ class TransferEngineImpl {
         }
     }
 
+    Status publishRuntimeConfigForTest(
+        std::shared_ptr<const RuntimeConfigSnapshot> snapshot) {
+        if (!snapshot) {
+            return Status::InvalidArgument(
+                "Runtime config snapshot must not be null" LOC_MARK);
+        }
+        // No gpu_wait guard is needed here: enable_runtime_queue is
+        // bootstrap-only (see classifyConfigPath), so a runtime generation can
+        // never carry it and deferred dispatch cannot be turned on after
+        // construct() validated the sync mode against it.
+        std::atomic_store_explicit(&runtime_config_snapshot_,
+                                   std::move(snapshot),
+                                   std::memory_order_release);
+        return Status::OK();
+    }
+
     // Test-only hook: how many batches are still alive. Lets a test assert
     // that a failed transfer released its batch rather than leaking it.
     size_t aliveBatchCountForTest() {
-        std::lock_guard<std::recursive_mutex> lk(progress_mutex_);
-        return alive_batches_.size();
+        size_t count = 0;
+        for (auto& shard : batch_shards_) {
+            std::lock_guard<std::recursive_mutex> lk(shard.mtx);
+            count += shard.alive_batches.size();
+        }
+        return count;
     }
 
     // Test-only hook: how many undrained staging batches the ProxyManager
@@ -319,7 +434,10 @@ class TransferEngineImpl {
     // Wake the optional event-driven progress worker for `batch_id`. No-op if
     // enable_progress_worker is false. Transport completion paths use this as
     // an idempotent "maybe ready" signal.
-    void notifyBatchMaybeReady(BatchID batch_id);
+    void notifyBatchMaybeReady(BatchID batch_id,
+                               bool poll_until_terminal = false);
+
+    bool supportsParallelBatchSubmit(SegmentID peer) const;
 
    private:
     friend class ProgressWorker;
@@ -335,10 +453,34 @@ class TransferEngineImpl {
     SelectionResult getTransportType(const Request& request,
                                      int transport_index = 0);
 
+    // One selection pass behind getTransportType(). `allow_device_direct` lets
+    // dma-buf-registered XPU or MLU buffers route directly over RDMA (see
+    // deviceDirectRdmaReady); when false device buffers are host-staged for the
+    // network transports. `allow_local_ipc` additionally offers XPU or MLU,
+    // unstaged, for a same-host peer buffer that may be IPC-mapped. The
+    // mapping is made only if that transport is selected, and the
+    // pass is redone without IPC if that fails. `device_direct`, if given,
+    // reports whether this pass planned the network transports unstaged, so
+    // the caller can retry staged when it yields no transport.
+    SelectionResult planTransport(const Request& request, int transport_index,
+                                  bool allow_device_direct,
+                                  bool allow_local_ipc, bool* device_direct);
+
     std::vector<TransportType> getSupportedTransports(
         TransportType request_type);
 
+    Status deregisterRemovedBuffer(BufferDesc& desc);
+
     Status resubmitTransferTask(Batch* batch, size_t task_id);
+
+    // Submit-stage failover: recover a task whose synchronous
+    // submitTransferTasks() failed by walking the remaining candidate
+    // transports (bounded by the task's pinned limit), mirroring the poll-time
+    // failover in updateTaskStatusAfterPoll. Returns true when the task is
+    // PENDING again on a fallback transport; otherwise the task is
+    // terminally FAILED with task.type left at the last attempted transport
+    // so failure metrics attribute to a real transport instead of UNSPEC.
+    bool attemptSubmitStageFailover(Batch* batch, size_t task_id);
 
     Status retainBatch(BatchID batch_id, Batch*& batch);
 
@@ -358,10 +500,13 @@ class TransferEngineImpl {
 
     struct PreparedSubmit;
 
+    Status submitTransferRequiringPostSubmitCancellation(
+        BatchID batch_id, const std::vector<Request>& request_list);
+
     Status submitTransfer(BatchID batch_id,
                           const std::vector<Request>& request_list,
-                          const Notification* notifi,
-                          QueueOwnerKind owner_kind);
+                          const Notification* notifi, QueueOwnerKind owner_kind,
+                          bool require_post_submit_cancellation = false);
 
     Status submitStagingTransfer(BatchID batch_id,
                                  const std::vector<Request>& request_list);
@@ -373,9 +518,11 @@ class TransferEngineImpl {
                            QueueOwnerKind owner_kind) const;
 
     Status prepareSubmit(Batch* batch, const std::vector<Request>& request_list,
-                         PreparedSubmit& prepared);
+                         PreparedSubmit& prepared,
+                         bool require_post_submit_cancellation = false);
 
-    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared);
+    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
+                                QueueOwnerKind owner_kind);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
@@ -396,7 +543,27 @@ class TransferEngineImpl {
     Status finishQueuedOwner(QueueOwnerId owner_id,
                              TransferStatusEnum terminal_status);
 
+    // An owner the queue dropped at pick time: terminal on the queue side
+    // already, so only the impl's record and the batch's task statuses are
+    // left to settle. It never entered the dispatch window.
+    Status finishDroppedOwner(QueueOwnerId owner_id);
+
+    // Every queue owner of `batch`, dispatched or not, is finished with
+    // `terminal_status` so the dispatch window and the queue's byte accounting
+    // give back what the batch held. For a batch that is leaving the normal
+    // lifecycle (deferred staging teardown, quarantine): nothing will poll it
+    // to a terminal state any more.
+    Status detachQueuedOwnersOfBatch(Batch* batch,
+                                     TransferStatusEnum terminal_status);
+
     Status cancelQueuedOwner(QueueOwnerId owner_id);
+
+    // Cancels the batch's owners that are still waiting in the admission queue
+    // and does not refill the dispatch window per owner: a refill in the middle
+    // of this loop could start another owner of the same batch. Owners that are
+    // already in the dispatch window are left for the caller to cancel in
+    // flight.
+    Status cancelQueuedOwners(BatchID batch_id);
 
     Status retireQueueForBatch(Batch* batch);
 
@@ -408,7 +575,7 @@ class TransferEngineImpl {
                                    bool allow_failover);
 
     Status getBatchStatus(BatchID batch_id, TransferStatus& overall_status,
-                          bool allow_failover);
+                          bool force_failover);
 
     SelectionResult resolveTransport(const Request& req, int transport_index,
                                      bool invalidate_on_fail = true);
@@ -416,10 +583,49 @@ class TransferEngineImpl {
     // Verify that req.transport_hint is usable for this request
     Status validateTransportHint(const Request& req, size_t request_index);
 
+    // False when req carries a producer_event that the route (a concrete
+    // transport, or a staged route) would not order the copy after.
+    bool producerEventHonored(const Request& req, TransportType type,
+                              bool staging) const;
+
     Status loadTransports();
 
-    void findStagingPolicy(const Request& req,
-                           std::vector<std::string>& policy);
+    // Control-plane delivery used by sendNotification() once every loaded
+    // notification transport has reported its channel unavailable. Same
+    // wire path as TcpTransport::sendNotification().
+    Status sendNotificationViaRpc(SegmentID target_id,
+                                  const Notification& notifi);
+
+    void findStagingPolicy(const Request& req, std::vector<std::string>& policy,
+                           bool allow_device_direct = true);
+
+    // True when a request touching XPU or MLU memory can go over RDMA without
+    // host staging: the RDMA transport advertises the device capability the
+    // memory-type pair needs, and every buffer involved was registered on RDMA
+    // (a device buffer only carries RDMA when its dma-buf registration
+    // succeeded). `remote_entry` is the remote buffer the request targets.
+    bool deviceDirectRdmaReady(const Request& req,
+                               const BufferDesc* remote_entry,
+                               MemoryType local_mtype, MemoryType remote_mtype);
+
+    // True when the XPU buffer `remote_entry` of segment `desc` is on this
+    // host and publishes a Level Zero IPC handle XpuTransport may map, so
+    // XPU can be offered for the request. Does not import; always false
+    // without USE_XPU.
+    bool xpuIpcCandidate(const Request& req, const SegmentDesc* desc,
+                         const BufferDesc* remote_entry);
+
+    // True when the XPU buffer `remote_entry` of same-host segment `desc` is
+    // mapped into this process by XpuTransport (Level Zero IPC), so the
+    // request can run as a local PCIe P2P copy instead of RDMA or staging.
+    // Imports on first use; always false without USE_XPU.
+    bool xpuIpcReady(const Request& req, const SegmentDesc* desc,
+                     const BufferDesc* remote_entry);
+
+    bool mluIpcCandidate(const Request& req, const SegmentDesc* desc,
+                         const BufferDesc* remote_entry);
+    bool mluIpcReady(const Request& req, const SegmentDesc* desc,
+                     const BufferDesc* remote_entry);
 
     Status maybeFireSubmitHooks(Batch* batch, bool check = true);
 
@@ -430,6 +636,8 @@ class TransferEngineImpl {
     void recordTaskCompletionMetrics(TaskInfo& task,
                                      TransferStatusEnum prev_status,
                                      TransferStatusEnum new_status);
+
+    void startLogicalRequestObservability(TaskInfo& task);
 
     void startTransportAttempt(TaskInfo& task, TransportType type,
                                std::chrono::steady_clock::time_point post_time);
@@ -443,11 +651,6 @@ class TransferEngineImpl {
         size_t size;
         Transport* transport;
         MemoryOptions options;
-    };
-
-    struct BatchSet {
-        std::unordered_set<Batch*> active;
-        std::vector<Batch*> freelist;
     };
 
     // Staging resources that ProxyManager could not drain before its shutdown
@@ -483,6 +686,8 @@ class TransferEngineImpl {
 
    private:
     std::shared_ptr<Config> conf_;
+    HpTcpTransportConfig hp_tcp_transport_config_;
+    MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;
     std::shared_ptr<Topology> topology_;
     std::unique_ptr<TransportSelector> transport_selector_;
@@ -492,10 +697,13 @@ class TransferEngineImpl {
         transport_list_;
     std::unique_ptr<SegmentTracker> local_segment_tracker_;
 
-    BatchSet batch_set_;
-
     std::vector<AllocatedMemory> allocated_memory_;
     std::mutex mutex_;
+
+    // Self-targeted notifications (target == LOCAL_SEGMENT_ID) are delivered
+    // in-process rather than through a transport; see sendNotification().
+    std::mutex local_notifi_mutex_;
+    std::vector<Notification> local_notifi_list_;
 
     std::string hostname_;
     uint16_t port_;
@@ -504,8 +712,8 @@ class TransferEngineImpl {
 
     std::unique_ptr<ProxyManager> staging_proxy_;
     bool merge_requests_;
-    int max_failover_attempts_{3};
-    bool enable_auto_failover_on_poll_{true};
+    std::shared_ptr<const RuntimeConfigSnapshot> runtime_config_snapshot_;
+    bool notify_rpc_fallback_{true};
     bool enable_progress_worker_{false};
     RuntimeQueueConfig runtime_queue_config_;
     std::unique_ptr<LocalTransferAdmissionQueue> runtime_queue_;
@@ -514,16 +722,75 @@ class TransferEngineImpl {
     size_t dispatch_inflight_bytes_{0};
     uint64_t next_batch_token_{1};
 
-    // Guards alive_batches_ and serializes pollTaskStatus /
-    // updateTaskStatusAfterPoll / lazyFreeBatch against the optional
-    // ProgressWorker thread. Recursive because freeBatch -> lazyFreeBatch ->
-    // getTransferStatus can re-enter on the same thread. See issue #2116.
+    // Serializes engine-global progress: runtime queue, lazyFreeBatch
+    // freelist, and ProgressWorker. Recursive because freeBatch ->
+    // lazyFreeBatch -> getTransferStatus can re-enter. See issue #2116.
     std::recursive_mutex progress_mutex_;
-    std::unordered_set<BatchID> alive_batches_;
     // Guarded by progress_mutex_. Emptied (abandoned on purpose) at the end of
     // deconstruct(), after the transports have been destroyed.
     DeferredStageTeardown deferred_stage_teardown_;
     std::unique_ptr<ProgressWorker> progress_worker_;
+
+    // Per-batch hot paths (submit / poll / free / retain) lock only the shard
+    // for that BatchID instead of progress_mutex_, so N threads polling N
+    // independent batches do not serialize.
+    //
+    // Exception: enable_runtime_queue=true keeps those paths on
+    // progress_mutex_ because queued_owners_ / dispatch window are
+    // engine-global. The runtime queue is off by default.
+    //
+    // The batch registry (alive / active membership) lives INSIDE the same
+    // shard: membership changes and lookups are O(1) set ops taken while
+    // already holding the shard lock, so no separate global registry lock
+    // sits on the poll/alloc/free hot path.
+    //
+    // Lock order (never reversed):
+    //   progress_mutex_ -> shard
+    // With the runtime queue enabled, hot paths hold progress_mutex_ and
+    // take the shard only for membership ops:
+    //   progress_mutex_ -> shard (membership only)
+    static constexpr size_t kBatchLockShards = 64;
+    struct BatchShard {
+        std::recursive_mutex mtx;
+        std::unordered_set<Batch*> active_batches;
+        std::unordered_set<BatchID> alive_batches;
+    };
+    BatchShard& batchShard(BatchID batch_id) {
+        // Batches come from a slab in sizeof(Batch) steps, so the low address
+        // bits take only a few values. Mix all bits (MurmurHash3 fmix64) so
+        // batches spread over every shard.
+        uint64_t key = batch_id;
+        key ^= key >> 33;
+        key *= 0xff51afd7ed558ccdULL;
+        key ^= key >> 33;
+        key *= 0xc4ceb9fe1a85ec53ULL;
+        key ^= key >> 33;
+        return batch_shards_[key % kBatchLockShards];
+    }
+    std::recursive_mutex& batchShardMutex(BatchID batch_id) {
+        return batchShard(batch_id).mtx;
+    }
+    std::recursive_mutex& progressLockFor(BatchID batch_id) {
+        if (runtime_queue_config_.enabled) return progress_mutex_;
+        return batchShardMutex(batch_id);
+    }
+    // Caller must hold progressLockFor(batch_id). In default mode that is
+    // the shard itself, so the membership check is a lock-free read under
+    // an already-held lock. In queue mode the caller holds progress_mutex_
+    // and we take the shard briefly (progress -> shard order is allowed).
+    bool isBatchAlive(BatchID batch_id) {
+        BatchShard& shard = batchShard(batch_id);
+        if (runtime_queue_config_.enabled) {
+            std::lock_guard<std::recursive_mutex> lk(shard.mtx);
+            return shard.alive_batches.count(batch_id) != 0;
+        }
+        return shard.alive_batches.count(batch_id) != 0;
+    }
+    std::array<BatchShard, kBatchLockShards> batch_shards_;
+    // Deferred-free queue, guarded by progress_mutex_. Only used when the
+    // fast path cannot free inline (tasks still in flight, runtime refs,
+    // or runtime queue enabled).
+    std::vector<Batch*> batch_freelist_;
 };
 }  // namespace tent
 }  // namespace mooncake

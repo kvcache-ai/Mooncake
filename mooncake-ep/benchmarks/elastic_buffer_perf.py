@@ -11,6 +11,10 @@ Typical single-node usage:
     MOONCAKE_EP_NUM_LOCAL_RANKS=8 \
     torchrun --standalone --nproc_per_node=8 \
       mooncake-ep/benchmarks/elastic_buffer_perf.py --route alltoall
+
+On Intel GPUs the same command runs over torch.xpu, the xccl backend and Level
+Zero IPC, with RDMA to remote ranks (pass --transport ipc or leave it at
+auto).
 """
 
 from __future__ import annotations
@@ -25,6 +29,10 @@ import torch.distributed as dist
 import torch.testing as testing
 
 from mooncake.mooncake_elastic_buffer import ElasticBuffer
+
+# Intel GPUs run the same benchmark through torch.xpu and the xccl backend.
+DEVICE = "xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cuda"
+ACCELERATOR = getattr(torch, DEVICE)
 
 
 @dataclass(frozen=True)
@@ -44,6 +52,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-sms", type=int, default=24)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument(
+        "--transport",
+        choices=("auto", "ibgda", "nccl", "ipc"),
+        default=os.getenv("MOONCAKE_EP_TRANSPORT", "auto"),
+        help="Device transport; auto prefers NCCL and falls back to IPC + IBGDA. "
+        "XPU supports only auto/ipc.",
+    )
     parser.add_argument(
         "--route",
         choices=("alltoall", "local", "cross"),
@@ -73,11 +88,11 @@ def parse_args() -> argparse.Namespace:
 
 def init_distributed(seed: int) -> tuple[int, int]:
     if not dist.is_initialized():
-        dist.init_process_group("nccl")
+        dist.init_process_group("xccl" if DEVICE == "xpu" else "nccl")
     rank = dist.get_rank()
-    local_rank = int(os.environ.get("LOCAL_RANK", rank % torch.cuda.device_count()))
-    torch.cuda.set_device(local_rank)
-    torch.set_default_device("cuda")
+    local_rank = int(os.environ.get("LOCAL_RANK", rank % ACCELERATOR.device_count()))
+    ACCELERATOR.set_device(local_rank)
+    torch.set_default_device(DEVICE)
     torch.set_default_dtype(torch.bfloat16)
     torch.manual_seed(seed + rank)
     return rank, dist.get_world_size()
@@ -96,7 +111,9 @@ def make_route_plan(
     local_experts = num_experts // world_size
     if local_experts <= 0:
         raise ValueError("num_experts must be at least world_size")
-    expert_offsets = torch.arange(num_topk, device="cuda", dtype=torch.long) % local_experts
+    expert_offsets = (
+        torch.arange(num_topk, device=DEVICE, dtype=torch.long) % local_experts
+    )
 
     if route == "cross" and buffer.num_scaleout_ranks > 1:
         dst_scaleout = (buffer.scaleout_rank_idx + 1) % buffer.num_scaleout_ranks
@@ -116,7 +133,9 @@ def make_route_plan(
             1,
         )
 
-    dst_ranks = (rank + torch.arange(num_topk, device="cuda", dtype=torch.long)) % world_size
+    dst_ranks = (
+        rank + torch.arange(num_topk, device=DEVICE, dtype=torch.long)
+    ) % world_size
     choices = dst_ranks * local_experts + expert_offsets
     unique_dst_ranks = int(torch.unique(dst_ranks).numel())
     return RoutePlan(
@@ -127,7 +146,7 @@ def make_route_plan(
 
 
 def make_input(rank: int, iteration: int, num_tokens: int, hidden: int) -> torch.Tensor:
-    base = torch.arange(num_tokens * hidden, device="cuda", dtype=torch.float32)
+    base = torch.arange(num_tokens * hidden, device=DEVICE, dtype=torch.float32)
     base = base.view(num_tokens, hidden)
     return (base + rank * 1_000_000 + iteration * 17).to(torch.bfloat16).contiguous()
 
@@ -162,6 +181,7 @@ def main() -> None:
     if num_experts % world_size != 0:
         raise ValueError("num_experts must be divisible by world_size")
 
+    transport_kwargs = {} if args.transport == "auto" else {"transport": args.transport}
     buffer = ElasticBuffer(
         dist.group.WORLD,
         num_max_tokens_per_rank=max_tokens,
@@ -172,6 +192,7 @@ def main() -> None:
         allow_hybrid_mode=True,
         allow_multiple_reduction=True,
         num_gpu_timeout_secs=10,
+        **transport_kwargs,
     )
     route_plan = make_route_plan(
         rank=rank,
@@ -182,13 +203,15 @@ def main() -> None:
         num_experts=num_experts,
         route=args.route,
     )
-    weights = torch.ones((args.num_tokens, args.num_topk), device="cuda", dtype=torch.float32)
+    weights = torch.ones(
+        (args.num_tokens, args.num_topk), device=DEVICE, dtype=torch.float32
+    )
 
     def run_one(iteration: int, cached_handle):
         x = make_input(rank, iteration, args.num_tokens, args.hidden)
-        dispatch_start = torch.cuda.Event(enable_timing=True)
-        dispatch_end = torch.cuda.Event(enable_timing=True)
-        combine_end = torch.cuda.Event(enable_timing=True)
+        dispatch_start = ACCELERATOR.Event(enable_timing=True)
+        dispatch_end = ACCELERATOR.Event(enable_timing=True)
+        combine_end = ACCELERATOR.Event(enable_timing=True)
 
         use_cached = args.reuse_handle and cached_handle is not None
         dispatch_start.record()
@@ -208,7 +231,9 @@ def main() -> None:
 
         actual_recv_tokens = route_plan.expected_recv_tokens
         if args.sync_actual_count:
-            actual_recv_tokens = int(handle.psum_num_recv_tokens_per_scaleup_rank[-1].item())
+            actual_recv_tokens = int(
+                handle.psum_num_recv_tokens_per_scaleup_rank[-1].item()
+            )
             if actual_recv_tokens != route_plan.expected_recv_tokens:
                 raise AssertionError(
                     f"rank={rank}: got {actual_recv_tokens} received tokens, "
@@ -227,11 +252,15 @@ def main() -> None:
             async_with_compute_stream=False,
         )
         combine_end.record()
-        torch.cuda.synchronize()
+        ACCELERATOR.synchronize()
 
         if args.check_correctness:
-            expected = (x.float() * route_plan.expected_combine_factor).to(torch.bfloat16)
-            check_output(rank=rank, route=args.route, combined=combined, expected=expected)
+            expected = (x.float() * route_plan.expected_combine_factor).to(
+                torch.bfloat16
+            )
+            check_output(
+                rank=rank, route=args.route, combined=combined, expected=expected
+            )
 
         return (
             handle,
@@ -245,7 +274,7 @@ def main() -> None:
         cached_handle, _dispatch_ms, _combine_ms, _actual = run_one(i, cached_handle)
 
     dist.barrier()
-    torch.cuda.synchronize()
+    ACCELERATOR.synchronize()
     dispatch_ms = []
     combine_ms = []
     recv_tokens = []
@@ -255,36 +284,49 @@ def main() -> None:
         dispatch_ms.append(d_ms)
         combine_ms.append(c_ms)
         recv_tokens.append(actual)
-    torch.cuda.synchronize()
+    ACCELERATOR.synchronize()
     dist.barrier()
     wall_seconds = time.time() - wall_start
 
-    stats = torch.tensor(
-        [
-            sum(dispatch_ms) / len(dispatch_ms),
-            sum(combine_ms) / len(combine_ms),
-            min(dispatch_ms),
-            max(dispatch_ms),
-            min(combine_ms),
-            max(combine_ms),
-            sum(recv_tokens) / len(recv_tokens),
-            wall_seconds,
-        ],
-        device="cuda",
+    samples = (
+        torch.tensor(
+            [dispatch_ms, combine_ms, recv_tokens],
+            device=DEVICE,
+            dtype=torch.float64,
+        )
+        .transpose(0, 1)
+        .contiguous()
+    )
+    gathered = [torch.empty_like(samples) for _ in range(world_size)]
+    dist.all_gather(gathered, samples)
+
+    max_wall_seconds = torch.tensor(
+        wall_seconds,
+        device=DEVICE,
         dtype=torch.float64,
     )
-    gathered = [torch.empty_like(stats) for _ in range(world_size)]
-    dist.all_gather(gathered, stats)
+    dist.all_reduce(max_wall_seconds, op=dist.ReduceOp.MAX)
 
     if rank == 0:
         table = torch.stack(gathered).cpu()
-        payload_bytes = table[:, 6].mean().item() * args.hidden * 2
-        dispatch_avg_ms = table[:, 0].mean().item()
-        combine_avg_ms = table[:, 1].mean().item()
+        dispatch_samples = table[:, :, 0]
+        combine_samples = table[:, :, 1]
+        e2e_samples = dispatch_samples + combine_samples
+        payload_bytes = table[:, :, 2].mean().item() * args.hidden * 2
+        dispatch_avg_ms = dispatch_samples.mean().item()
+        combine_avg_ms = combine_samples.mean().item()
+        e2e_avg_ms = e2e_samples.mean().item()
+        dispatch_critical_samples = dispatch_samples.max(dim=0).values
+        combine_critical_samples = combine_samples.max(dim=0).values
+        dispatch_critical_ms = dispatch_critical_samples.mean().item()
+        combine_critical_ms = combine_critical_samples.mean().item()
+        e2e_critical_ms = e2e_samples.max(dim=0).values.mean().item()
+        wall_ms_per_iter = max_wall_seconds.item() * 1000 / args.iters
         print(
             "MOONCAKE_ELASTIC_PERF_OK",
             f"world={world_size}",
             f"route={args.route}",
+            f"transport={buffer.transport}",
             f"reuse_handle={int(args.reuse_handle)}",
             f"tokens={args.num_tokens}",
             f"hidden={args.hidden}",
@@ -293,13 +335,23 @@ def main() -> None:
             f"scaleup={buffer.num_scaleup_ranks}",
             f"dispatch_avg_ms={dispatch_avg_ms:.3f}",
             f"combine_avg_ms={combine_avg_ms:.3f}",
-            f"recv_tokens_avg={table[:, 6].mean().item():.1f}",
+            f"e2e_avg_ms={e2e_avg_ms:.3f}",
+            f"dispatch_critical_ms={dispatch_critical_ms:.3f}",
+            f"combine_critical_ms={combine_critical_ms:.3f}",
+            f"e2e_critical_ms={e2e_critical_ms:.3f}",
+            f"wall_ms_per_iter={wall_ms_per_iter:.3f}",
+            f"recv_tokens_avg={table[:, :, 2].mean().item():.1f}",
             f"effective_payload_MB_per_rank={payload_bytes / 1e6:.1f}",
             f"dispatch_effective_GBps={payload_bytes / dispatch_avg_ms / 1e6:.2f}",
             f"combine_effective_GBps={payload_bytes / combine_avg_ms / 1e6:.2f}",
+            "dispatch_critical_effective_GBps="
+            f"{payload_bytes / dispatch_critical_ms / 1e6:.2f}",
+            "combine_critical_effective_GBps="
+            f"{payload_bytes / combine_critical_ms / 1e6:.2f}",
             flush=True,
         )
 
+    buffer.destroy()
     dist.destroy_process_group()
 
 
