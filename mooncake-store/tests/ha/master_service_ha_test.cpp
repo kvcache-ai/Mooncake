@@ -8162,6 +8162,95 @@ TEST_F(MasterServiceHATest, AbandonedWeightImportSweepPreservesReplay) {
     CheckConcurrentWeightReplay(true);
 }
 
+TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
+    const std::string cluster_id = "weight_policy_retry_replay";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    const WeightRevisionIdentity identity{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "policy-replay",
+        .revision = "step-100",
+        .weight_generation = 7,
+    };
+    const uint64_t previous_time = std::numeric_limits<uint64_t>::max() - 1;
+    const WeightMetadataSnapshot baseline{
+        .metadata = {WeightRevisionMetadata{
+            .identity = identity,
+            .manifest = {.manifest_key = MakeWeightManifestKey(identity),
+                         .manifest_sha256 = std::string(64, 'a'),
+                         .payload_group_id = MakeWeightPayloadGroupId(identity),
+                         .payload_keys_sha256 = std::string(64, 'b'),
+                         .payload_count = 1,
+                         .logical_bytes = 1024},
+            .policy = {.preferred_residency = WeightResidencyState::HOT,
+                       .migration_mode = WeightMigrationMode::MANUAL},
+            .availability = WeightAvailabilityState::READY,
+            .residency = WeightResidencyState::HOT,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
+            .metadata_generation = 2,
+            .created_at_ms = 100,
+            .updated_at_ms = previous_time,
+        }},
+    };
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    const UpdateWeightPolicyRequest request{
+        .identity = identity,
+        .expected_metadata_generation = 2,
+        .policy = {.preferred_residency = WeightResidencyState::COLD,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    const auto pinned = service.UpdateWeightPolicy(request);
+    ASSERT_TRUE(pinned);
+    ASSERT_TRUE(pinned->operation_id.has_value());
+    EXPECT_EQ(previous_time, pinned->updated_at_ms);
+    const auto pending = ExportWeightMetadata(service);
+    const auto retry = service.UpdateWeightPolicy(request);
+    EXPECT_TRUE(retry.has_value());
+    if (retry) {
+        EXPECT_EQ(*pinned, *retry);
+    }
+    EXPECT_EQ(pending, ExportWeightMetadata(service));
+    service.StopBatchOpLogWriter();
+
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    EXPECT_EQ(1u, replayed.applied_entries);
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+    const auto snapshot = standby.SnapshotWeightMetadata();
+    EXPECT_EQ(pending, snapshot);
+    MasterService restored;
+    ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
+        {}, replayed.durable_prefix.last_seq, {}, snapshot));
+    const auto recovered = restored.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(*pinned, recovered->metadata);
+    const auto operation =
+        restored.QueryWeightOperation({.operation_id = *pinned->operation_id});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ(previous_time, operation->started_at_ms);
+    EXPECT_EQ(previous_time, operation->updated_at_ms);
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+    EXPECT_EQ(pinned->metadata_generation,
+              operation->fenced_metadata_generation);
+}
+
 TEST_F(MasterServiceHATest,
        WeightOperationReplayRestoresActiveAndCompletedState) {
     const std::string cluster_id = "weight_operation_replay_restore";
