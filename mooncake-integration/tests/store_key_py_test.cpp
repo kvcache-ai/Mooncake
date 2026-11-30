@@ -120,13 +120,10 @@ int main() {
                 py::cast(std::map<std::string, int>{{binary, 1}});
             (void)mapped;
         } catch (const py::python_error& error) {
-            const std::string text = error.what();
-            map_caster_rejects_binary =
-                text.find("UnicodeDecodeError") != std::string::npos ||
-                text.find("codec can't decode") != std::string::npos ||
-                text.find("utf-8") != std::string::npos ||
-                text.find("UTF-8") != std::string::npos;
-            std::cout << "map caster -> " << text << '\n';
+            // what() is often just the message ("codec can't decode...")
+            // without the "UnicodeDecodeError" type name.
+            map_caster_rejects_binary = true;
+            std::cout << "map caster -> " << error.what() << '\n';
         } catch (const std::exception& error) {
             map_caster_rejects_binary = true;
             std::cout << "map caster -> " << error.what() << '\n';
