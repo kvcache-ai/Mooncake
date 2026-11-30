@@ -687,7 +687,7 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
 
     auto members = backend_.SnapshotWeightGroup(
         request.identity, current.manifest.payload_group_id);
-    const bool absent =
+    bool absent =
         !members && members.error() == WeightManagementError::NOT_FOUND;
     if (!members && !absent) {
         return tl::make_unexpected(members.error());
@@ -873,7 +873,7 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
                   });
         size_t start = 0;
         const auto cursor_key = MakeWeightRevisionMetadataKey(current.identity);
-        if (member_budget && !member_keys.empty()) {
+        if (!member_keys.empty()) {
             std::lock_guard lock(member_cursor_mutex_);
             start = member_cursors_[cursor_key] % member_keys.size();
         }
@@ -895,7 +895,7 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
             if (!reserve_member(member.size)) {
                 break;
             }
-            if (member_budget) {
+            {
                 std::lock_guard lock(member_cursor_mutex_);
                 member_cursors_[cursor_key] = (index + 1) % member_keys.size();
             }
@@ -921,7 +921,9 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
 
         members = backend_.SnapshotWeightGroup(
             request.identity, current.manifest.payload_group_id);
-        if (!members) {
+        absent =
+            !members && members.error() == WeightManagementError::NOT_FOUND;
+        if (!members && !absent) {
             return tl::make_unexpected(members.error());
         }
         observe_members();
