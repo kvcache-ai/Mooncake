@@ -1,4 +1,4 @@
-#include "p2p/ha/ha_status.h"
+#include "ha/ha_status.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,7 +7,7 @@
 #include <glog/logging.h>
 #include <ylt/struct_json/json_writer.h>
 
-#include "p2p/ha/ha_metric_manager.h"
+#include "ha/ha_metric_manager.h"
 
 namespace mooncake {
 

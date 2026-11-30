@@ -1,6 +1,6 @@
 #ifdef STORE_USE_REDIS
 
-#include "p2p/ha/redis_election_helper.h"
+#include "ha/redis_election_helper.h"
 
 #include <glog/logging.h>
 
@@ -15,8 +15,8 @@
 #include <sstream>
 #include <utility>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
 
 namespace mooncake {
 

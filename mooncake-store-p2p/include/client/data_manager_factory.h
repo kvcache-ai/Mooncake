@@ -13,8 +13,8 @@
 #include <json/value.h>
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/client/data_manager.h"
-#include "p2p/client/data_manager_types.h"
+#include "client/data_manager.h"
+#include "client/data_manager_types.h"
 #include "transfer_engine.h"
 #include "common_types.h"
 

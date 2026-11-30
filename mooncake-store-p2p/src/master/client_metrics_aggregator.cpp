@@ -1,11 +1,11 @@
-#include "p2p/master/client_metrics_aggregator.h"
+#include "master/client_metrics_aggregator.h"
 
 #include <glog/logging.h>
 
 #include <iomanip>
 #include <sstream>
 
-#include "p2p/util/metric_util.h"
+#include "util/metric_util.h"
 #include "utils.h"
 
 namespace mooncake {

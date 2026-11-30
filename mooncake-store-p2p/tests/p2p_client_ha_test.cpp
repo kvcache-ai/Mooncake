@@ -1,11 +1,11 @@
 #include <gtest/gtest.h>
 
 #define private public
-#include "p2p/client/p2p_client_service.h"
+#include "client/p2p_client_service.h"
 #undef private
 
 #ifdef STORE_USE_REDIS
-#include "p2p/ha/redis_election_helper.h"
+#include "ha/redis_election_helper.h"
 #endif
 
 namespace mooncake {

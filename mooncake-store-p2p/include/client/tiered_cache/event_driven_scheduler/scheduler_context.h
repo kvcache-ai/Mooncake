@@ -5,7 +5,7 @@
 #include <optional>
 #include <string_view>
 
-#include "p2p/common/p2p_types.h"  // UUID
+#include "common/p2p_types.h"  // UUID
 
 namespace mooncake {
 

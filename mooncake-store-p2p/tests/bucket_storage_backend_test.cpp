@@ -1,4 +1,4 @@
-#include "p2p/client/tiered_cache/tiers/bucket_storage_backend.h"
+#include "client/tiered_cache/tiers/bucket_storage_backend.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>

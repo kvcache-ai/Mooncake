@@ -3,16 +3,16 @@
 #include <vector>
 #include <limits>
 
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/tiers/dram_tier.h"
+#include "client/p2p_client_metric.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/tiers/dram_tier.h"
 #ifdef USE_ASCEND_CACHE_TIER
-#include "p2p/client/tiered_cache/tiers/ascend_tier.h"
+#include "client/tiered_cache/tiers/ascend_tier.h"
 #endif
-#include "p2p/client/tiered_cache/tiers/storage_tier.h"
-#include "p2p/client/tiered_cache/scheduler/client_scheduler.h"
-#include "p2p/client/tiered_cache/scheduler/scheduler_factory.h"
+#include "client/tiered_cache/tiers/storage_tier.h"
+#include "client/tiered_cache/scheduler/client_scheduler.h"
+#include "client/tiered_cache/scheduler/scheduler_factory.h"
 #include "utils.h"
 
 namespace mooncake {

@@ -1,4 +1,4 @@
-#include "p2p/master/p2p_master_service.h"
+#include "master/p2p_master_service.h"
 
 #include <algorithm>
 #include <iterator>
@@ -11,12 +11,12 @@
 
 #include <glog/logging.h>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/oplog/oplog_store_factory.h"
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/master/p2p_client_meta.h"
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "ha/oplog/oplog_store_factory.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "master/p2p_client_meta.h"
+#include "master/p2p_master_metric_manager.h"
 
 namespace mooncake {
 

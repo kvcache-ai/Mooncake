@@ -1,6 +1,6 @@
 // Isolated allocator overrides exercise rollback without changing the allocator
 // used by other V2 tests.
-#include "p2p/client/data_manager/v2/block_index.h"
+#include "client/data_manager/v2/block_index.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -16,8 +16,8 @@
 #include <string>
 #include <string_view>
 
-#include "p2p/client/data_manager/v2/block_pool.h"
-#include "p2p/client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/block_pool.h"
+#include "client/data_manager/v2/block_registry.h"
 #include "common_types.h"
 
 namespace {

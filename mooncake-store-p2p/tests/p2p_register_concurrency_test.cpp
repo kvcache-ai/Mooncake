@@ -20,8 +20,8 @@
 // Read private heartbeat thread / Service state for state assertions.
 #define private public
 #define protected public
-#include "p2p/client/p2p_client_config_builder.h"
-#include "p2p/client/p2p_client_service.h"
+#include "client/p2p_client_config_builder.h"
+#include "client/p2p_client_service.h"
 #undef protected
 #undef private
 

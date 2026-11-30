@@ -12,11 +12,11 @@
 #include <json/value.h>
 
 #include "thread_pool.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/bounded_dedup_queue.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/tier_roles.h"
-#include "p2p/client/tiered_cache/scheduler/client_scheduler_interface.h"
-#include "p2p/common/p2p_types.h"
+#include "client/tiered_cache/event_driven_scheduler/bounded_dedup_queue.h"
+#include "client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
+#include "client/tiered_cache/event_driven_scheduler/tier_roles.h"
+#include "client/tiered_cache/scheduler/client_scheduler_interface.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

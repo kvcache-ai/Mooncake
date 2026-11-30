@@ -23,11 +23,11 @@
 #include <string>
 #include <vector>
 
-#include "p2p/client/data_manager_factory.h"
-#include "p2p/client/data_manager/v2/block_index.h"
-#include "p2p/client/data_manager/v2/data_manager_v2.h"
-#include "p2p/client/data_manager/v2/v2_common.h"
-#include "p2p/common/p2p_types.h"
+#include "client/data_manager_factory.h"
+#include "client/data_manager/v2/block_index.h"
+#include "client/data_manager/v2/data_manager_v2.h"
+#include "client/data_manager/v2/v2_common.h"
+#include "common/p2p_types.h"
 
 namespace mooncake::v2 {
 namespace {

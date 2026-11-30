@@ -11,9 +11,9 @@
 
 #include <ylt/struct_pack.hpp>
 
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/util/metric_util.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
+#include "client/p2p_client_metric.h"
+#include "util/metric_util.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
 
 namespace mooncake::test {
 

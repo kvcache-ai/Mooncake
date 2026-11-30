@@ -1,6 +1,6 @@
 #ifdef STORE_USE_REDIS
 
-#include "p2p/ha/oplog/redis_oplog_trim_worker.h"
+#include "ha/oplog/redis_oplog_trim_worker.h"
 
 #include <glog/logging.h>
 #include <hiredis/hiredis.h>
@@ -11,10 +11,10 @@
 #include <sstream>
 #include <utility>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/oplog/oplog_store.h"
-#include "p2p/ha/redis_util.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "ha/oplog/oplog_store.h"
+#include "ha/redis_util.h"
 
 namespace mooncake {
 namespace {

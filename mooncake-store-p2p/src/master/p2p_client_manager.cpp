@@ -1,10 +1,10 @@
-#include "p2p/master/p2p_client_manager.h"
+#include "master/p2p_client_manager.h"
 
 #include <algorithm>
 #include <chrono>
 #include <glog/logging.h>
 #include <random>
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "master/p2p_master_metric_manager.h"
 
 namespace mooncake {
 

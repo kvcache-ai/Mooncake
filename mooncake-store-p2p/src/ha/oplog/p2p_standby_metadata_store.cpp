@@ -1,4 +1,4 @@
-#include "p2p/ha/oplog/p2p_standby_metadata_store.h"
+#include "ha/oplog/p2p_standby_metadata_store.h"
 
 #include <algorithm>
 #include <utility>

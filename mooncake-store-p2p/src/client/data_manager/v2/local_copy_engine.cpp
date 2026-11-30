@@ -1,11 +1,11 @@
-#include "p2p/client/data_manager/v2/local_copy_engine.h"
+#include "client/data_manager/v2/local_copy_engine.h"
 
 #include <algorithm>
 #include <utility>
 
 #include <glog/logging.h>
 
-#include "p2p/client/data_manager/v2/transfer_coordinator.h"
+#include "client/data_manager/v2/transfer_coordinator.h"
 
 namespace mooncake::v2 {
 namespace {

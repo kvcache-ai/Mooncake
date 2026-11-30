@@ -1,5 +1,5 @@
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/util/metric_util.h"
+#include "client/p2p_client_metric.h"
+#include "util/metric_util.h"
 
 #include <glog/logging.h>
 
@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
 #include "utils.h"
 
 namespace mooncake {

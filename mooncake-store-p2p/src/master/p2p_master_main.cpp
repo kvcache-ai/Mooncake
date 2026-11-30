@@ -1,11 +1,11 @@
 #include "version.h"
 #include <glog/logging.h>
 
-#include "p2p/common/p2p_master_config.h"
-#include "p2p/ha/oplog/redis_oplog_limits.h"
-#include "p2p/ha/oplog/oplog_store_factory.h"
-#include "p2p/master/p2p_master.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_master_config.h"
+#include "ha/oplog/redis_oplog_limits.h"
+#include "ha/oplog/oplog_store_factory.h"
+#include "master/p2p_master.h"
+#include "common/p2p_types.h"
 
 #include <gflags/gflags.h>
 
@@ -16,7 +16,7 @@
 
 #include "common/network.h"
 #include "default_config.h"
-#include "p2p/ha/oplog/p2p_standby_snapshot_service.h"
+#include "ha/oplog/p2p_standby_snapshot_service.h"
 
 DEFINE_string(config_path, "", "P2P master config file path");
 DEFINE_bool(enable_metric_reporting, true,

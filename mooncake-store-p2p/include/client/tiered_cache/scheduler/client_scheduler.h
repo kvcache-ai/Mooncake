@@ -13,10 +13,10 @@
 #include <string_view>
 #include <boost/functional/hash.hpp>
 #include "mutex.h"
-#include "p2p/client/tiered_cache/scheduler/client_scheduler_interface.h"
-#include "p2p/client/tiered_cache/scheduler/scheduler_policy.h"
-#include "p2p/client/tiered_cache/scheduler/stats_collector.h"
-#include "p2p/common/p2p_types.h"
+#include "client/tiered_cache/scheduler/client_scheduler_interface.h"
+#include "client/tiered_cache/scheduler/scheduler_policy.h"
+#include "client/tiered_cache/scheduler/stats_collector.h"
+#include "common/p2p_types.h"
 #include "utils.h"
 
 #include <json/value.h>

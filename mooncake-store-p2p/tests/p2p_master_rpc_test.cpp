@@ -19,19 +19,19 @@
 #include <vector>
 
 #include "common/network.h"
-#include "p2p/master/p2p_master_client.h"
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "master/p2p_master_client.h"
+#include "master/p2p_master_metric_manager.h"
 #include "ha/oplog/mock_oplog_store.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/p2p_status_http_server.h"
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/master/p2p_rpc_service.h"
+#include "ha/ha_status.h"
+#include "ha/p2p_status_http_server.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "master/p2p_rpc_service.h"
 #include "utils.h"
 
 // Standard-library and YLT dependencies are included before exposing only the
 // master's private runner, following the existing master test convention.
 #define private public
-#include "p2p/master/p2p_master.h"
+#include "master/p2p_master.h"
 #undef private
 
 namespace mooncake::testing {

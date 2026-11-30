@@ -1,6 +1,6 @@
 #pragma once
 
-#include "p2p/client/tiered_cache/scheduler/scheduler_policy.h"
+#include "client/tiered_cache/scheduler/scheduler_policy.h"
 
 namespace mooncake {
 

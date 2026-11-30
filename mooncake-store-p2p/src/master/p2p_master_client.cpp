@@ -1,6 +1,6 @@
-#include "p2p/master/p2p_master_client.h"
+#include "master/p2p_master_client.h"
 
-#include "p2p/master/p2p_rpc_service.h"
+#include "master/p2p_rpc_service.h"
 #include "common/scoped_vlog_timer.h"
 #include "version.h"
 

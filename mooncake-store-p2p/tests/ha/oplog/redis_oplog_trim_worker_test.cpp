@@ -1,6 +1,6 @@
 #ifdef STORE_USE_REDIS
 
-#include "p2p/ha/oplog/redis_oplog_trim_worker.h"
+#include "ha/oplog/redis_oplog_trim_worker.h"
 
 #include <gtest/gtest.h>
 

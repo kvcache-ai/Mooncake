@@ -1,12 +1,12 @@
-#include "p2p/ha/p2p_status_http_server.h"
+#include "ha/p2p_status_http_server.h"
 
 #include <utility>
 
 #include <glog/logging.h>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "master/p2p_master_metric_manager.h"
 #include "version.h"
 
 namespace mooncake {

@@ -1,9 +1,9 @@
-#include "p2p/ha/oplog/polling_oplog_change_notifier.h"
+#include "ha/oplog/polling_oplog_change_notifier.h"
 
 #include <glog/logging.h>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
 
 namespace mooncake {
 

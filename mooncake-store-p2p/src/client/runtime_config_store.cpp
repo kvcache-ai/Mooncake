@@ -1,4 +1,4 @@
-#include "p2p/client/runtime_config_store.h"
+#include "client/runtime_config_store.h"
 
 #include <glog/logging.h>
 

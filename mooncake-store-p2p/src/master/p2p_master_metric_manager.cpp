@@ -1,4 +1,4 @@
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "master/p2p_master_metric_manager.h"
 
 #include <glog/logging.h>
 #include <iomanip>  // For std::fixed, std::setprecision

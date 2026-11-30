@@ -17,14 +17,14 @@
 
 #define private public
 #define protected public
-#include "p2p/client/data_manager/v1/data_manager_v1.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
+#include "client/data_manager/v1/data_manager_v1.h"
+#include "client/tiered_cache/tiered_backend.h"
 #include "topology.h"
 #include "transfer_engine.h"
 #include "types.h"
 #include "common/client_buffer_allocation.h"
 #include "utils.h"
-#include "p2p/client/task_handle.h"
+#include "client/task_handle.h"
 #include <async_simple/coro/FutureAwaiter.h>
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>

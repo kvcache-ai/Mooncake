@@ -10,9 +10,9 @@
 #include <thread>
 #include <vector>
 
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"  // TempDRAMBuffer
+#include "client/p2p_client_metric.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"  // TempDRAMBuffer
 
 namespace mooncake {
 namespace {

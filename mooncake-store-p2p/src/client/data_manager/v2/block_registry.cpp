@@ -1,4 +1,4 @@
-#include "p2p/client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/block_registry.h"
 
 #include <algorithm>
 #include <limits>

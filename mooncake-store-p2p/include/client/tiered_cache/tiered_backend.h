@@ -12,11 +12,11 @@
 #include <functional>
 #include <json/value.h>
 
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/data_copier.h"
-#include "p2p/client/tiered_cache/scheduler/stats_collector.h"
-#include "p2p/common/p2p_types.h"
+#include "client/data_manager_types.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/data_copier.h"
+#include "client/tiered_cache/scheduler/stats_collector.h"
+#include "common/p2p_types.h"
 #include "utils.h"
 
 namespace mooncake {

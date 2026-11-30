@@ -11,8 +11,8 @@
 
 #include <boost/functional/hash.hpp>
 
-#include "p2p/client/async_metadata_notifier.h"
-#include "p2p/client/data_manager.h"
+#include "client/async_metadata_notifier.h"
+#include "client/data_manager.h"
 
 namespace mooncake {
 

@@ -21,27 +21,27 @@
 #include <async_simple/Try.h>
 #include <async_simple/coro/Lazy.h>
 
-#include "p2p/client/async_metadata_notifier.h"
+#include "client/async_metadata_notifier.h"
 #include "client_buffer.h"
-#include "p2p/client/client_resources.h"
-#include "p2p/common/p2p_rpc_types.h"
-#include "p2p/client/p2p_client_config_builder.h"
+#include "client/client_resources.h"
+#include "common/p2p_rpc_types.h"
+#include "client/p2p_client_config_builder.h"
 #include "mutex.h"
-#include "p2p/common/inflight_tracker.h"
-#include "p2p/client/runtime_config_store.h"
+#include "common/inflight_tracker.h"
+#include "client/runtime_config_store.h"
 #include "transfer_engine.h"
 #include <ylt/coro_http/coro_http_server.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
-#include "p2p/client/data_manager.h"
-#include "p2p/client/data_manager_factory.h"
-#include "p2p/client/client_rpc_service.h"
-#include "p2p/ha/metadata_recovery_worker.h"
-#include "p2p/ha/p2p_master_view.h"
-#include "p2p/client/peer_client.h"
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/master/p2p_master_client.h"
-#include "p2p/client/route_cache.h"
-#include "p2p/client/task_handle.h"
+#include "client/data_manager.h"
+#include "client/data_manager_factory.h"
+#include "client/client_rpc_service.h"
+#include "ha/metadata_recovery_worker.h"
+#include "ha/p2p_master_view.h"
+#include "client/peer_client.h"
+#include "client/p2p_client_metric.h"
+#include "master/p2p_master_client.h"
+#include "client/route_cache.h"
+#include "client/task_handle.h"
 
 namespace mooncake {
 

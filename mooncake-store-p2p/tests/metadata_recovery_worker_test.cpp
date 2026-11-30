@@ -18,14 +18,14 @@
 
 #define private public
 #define protected public
-#include "p2p/ha/metadata_recovery_worker.h"
-#include "p2p/client/data_manager/v1/data_manager_v1.h"
+#include "ha/metadata_recovery_worker.h"
+#include "client/data_manager/v1/data_manager_v1.h"
 #undef protected
 #undef private
 
-#include "p2p/client/async_metadata_notifier.h"
-#include "p2p/master/p2p_master_client.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
+#include "client/async_metadata_notifier.h"
+#include "master/p2p_master_client.h"
+#include "client/tiered_cache/tiered_backend.h"
 #include "test_p2p_server_helpers.h"
 #include "types.h"
 

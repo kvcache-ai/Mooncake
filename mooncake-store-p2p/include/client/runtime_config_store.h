@@ -6,8 +6,8 @@
 #include <shared_mutex>
 #include <string>
 
-#include "p2p/common/p2p_rpc_types.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_rpc_types.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

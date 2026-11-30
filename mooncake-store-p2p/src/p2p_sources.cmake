@@ -106,7 +106,7 @@ if(USE_ASCEND_CACHE_TIER)
     list(APPEND MOONCAKE_STORE_P2P_CLIENT_SOURCES client/tiered_cache/tiers/ascend_tier.cpp)
 endif()
 
-set(STORE_P2P_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/../../include")
+set(STORE_P2P_INCLUDE "${CMAKE_CURRENT_LIST_DIR}/../include")
 # Resolve P2P paths before attaching sources to the object targets.
 foreach(role SHARED MASTER CLIENT)
     list(TRANSFORM MOONCAKE_STORE_P2P_${role}_SOURCES

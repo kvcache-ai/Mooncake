@@ -8,7 +8,7 @@
 #include <functional>
 
 #include "allocator.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
 #include "transfer_engine.h"
 
 namespace mooncake {

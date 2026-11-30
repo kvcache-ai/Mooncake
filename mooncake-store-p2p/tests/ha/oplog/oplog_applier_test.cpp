@@ -1,4 +1,4 @@
-#include "p2p/ha/oplog/p2p_oplog_applier.h"
+#include "ha/oplog/p2p_oplog_applier.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -13,9 +13,9 @@
 #include <xxhash.h>
 
 #include "mock_oplog_store.h"
-#include "p2p/ha/oplog/oplog_manager.h"
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
+#include "ha/oplog/oplog_manager.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
 #include "types.h"
 
 using mooncake::test::MockOpLogStore;

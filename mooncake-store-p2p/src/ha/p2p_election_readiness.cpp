@@ -1,10 +1,10 @@
-#include "p2p/ha/p2p_election_readiness.h"
+#include "ha/p2p_election_readiness.h"
 
 #include <chrono>
 
 #include <glog/logging.h>
 
-#include "p2p/ha/ha_status.h"
+#include "ha/ha_status.h"
 
 namespace mooncake {
 namespace {

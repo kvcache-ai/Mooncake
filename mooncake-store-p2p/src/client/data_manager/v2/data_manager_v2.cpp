@@ -1,4 +1,4 @@
-#include "p2p/client/data_manager/v2/data_manager_v2.h"
+#include "client/data_manager/v2/data_manager_v2.h"
 
 #include <algorithm>
 #include <cctype>
@@ -17,7 +17,7 @@
 
 #include <glog/logging.h>
 
-#include "p2p/client/p2p_client_metric.h"
+#include "client/p2p_client_metric.h"
 #include "utils.h"
 
 namespace mooncake::v2 {

@@ -1,5 +1,5 @@
-#include "p2p/ha/oplog/oplog_manager.h"
-#include "p2p/common/p2p_types.h"
+#include "ha/oplog/oplog_manager.h"
+#include "common/p2p_types.h"
 #include "mock_oplog_store.h"
 
 #include <glog/logging.h>

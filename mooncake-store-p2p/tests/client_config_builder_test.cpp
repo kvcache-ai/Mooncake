@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include "p2p/client/p2p_client_config_builder.h"
+#include "client/p2p_client_config_builder.h"
 
 namespace mooncake {
 namespace {

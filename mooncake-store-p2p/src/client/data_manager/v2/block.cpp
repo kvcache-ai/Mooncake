@@ -1,10 +1,10 @@
-#include "p2p/client/data_manager/v2/block.h"
+#include "client/data_manager/v2/block.h"
 
 #include <utility>
 
 #include <glog/logging.h>
 
-#include "p2p/client/data_manager/v2/block_pool.h"
+#include "client/data_manager/v2/block_pool.h"
 
 namespace mooncake::v2 {
 

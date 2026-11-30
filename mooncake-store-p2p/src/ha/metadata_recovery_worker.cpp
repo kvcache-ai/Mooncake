@@ -1,4 +1,4 @@
-#include "p2p/ha/metadata_recovery_worker.h"
+#include "ha/metadata_recovery_worker.h"
 
 #include <glog/logging.h>
 

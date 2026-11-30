@@ -13,8 +13,8 @@
 
 #include <json/json.h>
 
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/tiers/bucket_storage_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/tiers/bucket_storage_backend.h"
 
 namespace mooncake {
 

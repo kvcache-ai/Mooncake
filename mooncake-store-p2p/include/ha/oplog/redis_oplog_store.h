@@ -17,11 +17,11 @@
 
 #include <hiredis/hiredis.h>
 
-#include "p2p/ha/oplog/oplog_store.h"
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/ha/oplog/redis_oplog_limits.h"
+#include "ha/oplog/oplog_store.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "ha/oplog/redis_oplog_limits.h"
 #include "mutex.h"
-#include "p2p/ha/redis_util.h"
+#include "ha/redis_util.h"
 
 namespace mooncake {
 

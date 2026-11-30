@@ -18,11 +18,11 @@
 #include <string>
 #include <vector>
 
-#include "p2p/client/data_manager/v2/block_pool.h"
-#include "p2p/client/data_manager/v2/event_center.h"
-#include "p2p/client/data_manager/v2/local_copy_engine.h"
-#include "p2p/client/data_manager/v2/tiler_manager.h"
-#include "p2p/common/p2p_types.h"
+#include "client/data_manager/v2/block_pool.h"
+#include "client/data_manager/v2/event_center.h"
+#include "client/data_manager/v2/local_copy_engine.h"
+#include "client/data_manager/v2/tiler_manager.h"
+#include "common/p2p_types.h"
 
 namespace mooncake::v2 {
 namespace {

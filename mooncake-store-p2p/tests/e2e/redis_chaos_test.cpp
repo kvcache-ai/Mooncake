@@ -26,14 +26,14 @@
 #include <vector>
 
 #include "e2e_utils.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/ha/oplog/p2p_standby_snapshot_service.h"
-#include "p2p/ha/oplog/redis_oplog_store.h"
-#include "p2p/master/p2p_master_client.h"
+#include "ha/ha_status.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "ha/oplog/p2p_standby_snapshot_service.h"
+#include "ha/oplog/redis_oplog_store.h"
+#include "master/p2p_master_client.h"
 #include "process_handler.h"
-#include "p2p/ha/p2p_master_view.h"
-#include "../p2p/redis_test_utils.h"
+#include "ha/p2p_master_view.h"
+#include "../redis_test_utils.h"
 #include "types.h"
 
 #include <hiredis/hiredis.h>

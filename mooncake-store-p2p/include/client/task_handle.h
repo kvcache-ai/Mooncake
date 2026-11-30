@@ -13,7 +13,7 @@
 #include <ylt/coro_io/coro_io.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

@@ -31,11 +31,11 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "client_buffer.h"
-#include "p2p/client/client_rpc_types.h"
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/task_handle.h"
+#include "client/client_rpc_types.h"
+#include "client/data_manager_types.h"
+#include "client/task_handle.h"
 #include "transfer_engine.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

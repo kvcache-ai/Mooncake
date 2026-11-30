@@ -20,19 +20,19 @@
 #include <hiredis/hiredis.h>
 #include <xxhash.h>
 
-#include "p2p/ha/oplog/oplog_manager.h"
-#include "p2p/ha/oplog/oplog_store_factory.h"
-#include "p2p/ha/oplog/redis_oplog_store.h"
-#include "p2p/ha/oplog/oplog_replicator.h"
-#include "p2p/ha/oplog/p2p_oplog_applier.h"
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/ha/oplog/p2p_hot_standby_service.h"
-#include "p2p/ha/oplog/p2p_standby_metadata_store.h"
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/oplog/p2p_standby_snapshot_service.h"
-#include "p2p/master/p2p_master_service.h"
-#include "p2p/ha/redis_util.h"
+#include "ha/oplog/oplog_manager.h"
+#include "ha/oplog/oplog_store_factory.h"
+#include "ha/oplog/redis_oplog_store.h"
+#include "ha/oplog/oplog_replicator.h"
+#include "ha/oplog/p2p_oplog_applier.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "ha/oplog/p2p_hot_standby_service.h"
+#include "ha/oplog/p2p_standby_metadata_store.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "ha/oplog/p2p_standby_snapshot_service.h"
+#include "master/p2p_master_service.h"
+#include "ha/redis_util.h"
 #include "../../redis_test_utils.h"
 
 namespace mooncake {

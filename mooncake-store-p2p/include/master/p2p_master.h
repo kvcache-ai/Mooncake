@@ -7,7 +7,7 @@
 #include <string>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "p2p/common/p2p_master_config.h"
+#include "common/p2p_master_config.h"
 
 namespace mooncake {
 

@@ -14,7 +14,7 @@
 // Time is injected. The reclaim deadline moves because ManualClock was
 // advanced, never because a thread waited.
 
-#include "p2p/client/data_manager/v2/evict_engine.h"
+#include "client/data_manager/v2/evict_engine.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -33,18 +33,18 @@
 #include <utility>
 #include <vector>
 
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/data_manager/v2/block.h"
-#include "p2p/client/data_manager/v2/block_pool.h"
-#include "p2p/client/data_manager/v2/block_registry.h"
-#include "p2p/client/data_manager/v2/event_center.h"
-#include "p2p/client/data_manager/v2/frequency_tracker.h"
-#include "p2p/client/data_manager/v2/local_copy_engine.h"
-#include "p2p/client/data_manager/v2/migration_engine.h"
-#include "p2p/client/data_manager/v2/block_index.h"
-#include "p2p/client/data_manager/v2/tiler_manager.h"
-#include "p2p/client/data_manager/v2/v2_common.h"
-#include "p2p/common/p2p_types.h"
+#include "client/data_manager_types.h"
+#include "client/data_manager/v2/block.h"
+#include "client/data_manager/v2/block_pool.h"
+#include "client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/event_center.h"
+#include "client/data_manager/v2/frequency_tracker.h"
+#include "client/data_manager/v2/local_copy_engine.h"
+#include "client/data_manager/v2/migration_engine.h"
+#include "client/data_manager/v2/block_index.h"
+#include "client/data_manager/v2/tiler_manager.h"
+#include "client/data_manager/v2/v2_common.h"
+#include "common/p2p_types.h"
 
 namespace mooncake::v2 {
 namespace {

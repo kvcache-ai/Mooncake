@@ -12,8 +12,8 @@
 #include <thread>
 
 #include <hiredis/hiredis.h>
-#include "p2p/ha/redis_util.h"
-#include "p2p/common/p2p_types.h"
+#include "ha/redis_util.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

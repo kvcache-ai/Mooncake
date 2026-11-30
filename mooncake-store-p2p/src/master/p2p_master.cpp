@@ -1,4 +1,4 @@
-#include "p2p/master/p2p_master.h"
+#include "master/p2p_master.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,17 +20,17 @@
 #include <glog/logging.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/p2p_election_readiness.h"
-#include "p2p/ha/p2p_status_http_server.h"
-#include "p2p/ha/oplog/p2p_hot_standby_service.h"
-#include "p2p/ha/p2p_master_view.h"
-#include "p2p/master/p2p_rpc_service.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "ha/p2p_election_readiness.h"
+#include "ha/p2p_status_http_server.h"
+#include "ha/oplog/p2p_hot_standby_service.h"
+#include "ha/p2p_master_view.h"
+#include "master/p2p_rpc_service.h"
 #include "utils.h"
 #ifdef STORE_USE_REDIS
-#include "p2p/ha/oplog/redis_oplog_store.h"
-#include "p2p/ha/oplog/redis_oplog_trim_worker.h"
+#include "ha/oplog/redis_oplog_store.h"
+#include "ha/oplog/redis_oplog_trim_worker.h"
 #endif
 
 #include "common.h"

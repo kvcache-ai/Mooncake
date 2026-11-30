@@ -9,8 +9,8 @@
 #include <unistd.h>    // For ftruncate, close, shm_unlink
 #include <cstdlib>
 
-#include "p2p/client/p2p_real_client.h"
-#include "p2p/client/p2p_dummy_client.h"
+#include "client/p2p_real_client.h"
+#include "client/p2p_dummy_client.h"
 #include "common/client_buffer_allocation.h"
 #include "utils.h"
 #include "common/result.h"

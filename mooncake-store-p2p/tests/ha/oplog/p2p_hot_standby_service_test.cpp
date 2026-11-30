@@ -1,4 +1,4 @@
-#include "p2p/ha/oplog/p2p_hot_standby_service.h"
+#include "ha/oplog/p2p_hot_standby_service.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -22,13 +22,13 @@
 #include <xxhash.h>
 #include <ylt/util/utils.hpp>
 
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/oplog/localfs_oplog_store.h"
-#include "p2p/ha/oplog/polling_oplog_change_notifier.h"
+#include "ha/ha_status.h"
+#include "ha/oplog/localfs_oplog_store.h"
+#include "ha/oplog/polling_oplog_change_notifier.h"
 #include "mock_oplog_store.h"
-#include "p2p/master/p2p_master_service.h"
-#include "p2p/master/p2p_rpc_service.h"
-#include "p2p/common/p2p_rpc_types.h"
+#include "master/p2p_master_service.h"
+#include "master/p2p_rpc_service.h"
+#include "common/p2p_rpc_types.h"
 
 namespace mooncake::test {
 

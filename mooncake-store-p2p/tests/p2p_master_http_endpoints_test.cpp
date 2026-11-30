@@ -37,11 +37,11 @@
 
 #include <ylt/coro_http/coro_http_client.hpp>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/p2p_status_http_server.h"
-#include "p2p/master/p2p_master.h"
-#include "p2p/master/p2p_rpc_service.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "ha/p2p_status_http_server.h"
+#include "master/p2p_master.h"
+#include "master/p2p_rpc_service.h"
 #include "types.h"
 #include "utils.h"
 

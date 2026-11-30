@@ -41,9 +41,9 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/data_manager/v2/block_registry.h"
-#include "p2p/client/data_manager/v2/v2_common.h"
+#include "client/data_manager_types.h"
+#include "client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/v2_common.h"
 #include "common_types.h"
 #include "utils.h"
 

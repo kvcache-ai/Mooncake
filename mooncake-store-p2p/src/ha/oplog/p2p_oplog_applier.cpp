@@ -1,15 +1,15 @@
-#include "p2p/ha/oplog/p2p_oplog_applier.h"
+#include "ha/oplog/p2p_oplog_applier.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <chrono>
 
-#include "p2p/ha/oplog/oplog_manager.h"
-#include "p2p/ha/oplog/oplog_store.h"
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/common/p2p_types.h"
+#include "ha/oplog/oplog_manager.h"
+#include "ha/oplog/oplog_store.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

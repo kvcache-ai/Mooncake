@@ -10,11 +10,11 @@
 #include <thread>
 #include <vector>
 
-#include "p2p/client/client_rpc_service.h"
-#include "p2p/client/client_rpc_types.h"
-#include "p2p/client/data_manager.h"
-#include "p2p/client/data_manager/v1/data_manager_v1.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
+#include "client/client_rpc_service.h"
+#include "client/client_rpc_types.h"
+#include "client/data_manager.h"
+#include "client/data_manager/v1/data_manager_v1.h"
+#include "client/tiered_cache/tiered_backend.h"
 #include "transfer_engine.h"
 #include "types.h"
 

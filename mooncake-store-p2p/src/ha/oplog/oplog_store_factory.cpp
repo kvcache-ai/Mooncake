@@ -1,10 +1,10 @@
-#include "p2p/ha/oplog/oplog_store_factory.h"
+#include "ha/oplog/oplog_store_factory.h"
 
 #include <glog/logging.h>
 
-#include "p2p/ha/oplog/localfs_oplog_store.h"
+#include "ha/oplog/localfs_oplog_store.h"
 #ifdef STORE_USE_REDIS
-#include "p2p/ha/oplog/redis_oplog_store.h"
+#include "ha/oplog/redis_oplog_store.h"
 #endif
 
 namespace mooncake {

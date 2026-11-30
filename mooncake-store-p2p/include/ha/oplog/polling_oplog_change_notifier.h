@@ -6,8 +6,8 @@
 #include <mutex>
 #include <thread>
 
-#include "p2p/ha/oplog/oplog_change_notifier.h"
-#include "p2p/ha/oplog/oplog_store.h"
+#include "ha/oplog/oplog_change_notifier.h"
+#include "ha/oplog/oplog_store.h"
 
 namespace mooncake {
 

@@ -1,4 +1,4 @@
-#include "p2p/client/data_manager_factory.h"
+#include "client/data_manager_factory.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,9 +7,9 @@
 
 #include <glog/logging.h>
 
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/data_manager/v1/data_manager_v1.h"
-#include "p2p/client/data_manager/v2/data_manager_v2.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/data_manager/v1/data_manager_v1.h"
+#include "client/data_manager/v2/data_manager_v2.h"
 
 namespace mooncake {
 

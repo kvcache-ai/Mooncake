@@ -1,4 +1,4 @@
-#include "p2p/client/data_manager_types.h"
+#include "client/data_manager_types.h"
 
 namespace mooncake {
 

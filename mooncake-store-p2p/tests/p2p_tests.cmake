@@ -91,7 +91,7 @@ add_p2p_store_test(p2p_register_concurrency_test p2p_register_concurrency_test.c
 add_p2p_store_test_with_custom_main(peer_client_test peer_client_test.cpp)
 # Cross-process tests: TIMEOUT guards against CI hangs, SKIP_RETURN_CODE 77
 # makes ASAN builds report "Skipped" instead of a false "Passed" (77 must
-# match kAsanSkipExitCode in tests/p2p/test_exit_codes.h).
+# match kAsanSkipExitCode in tests/test_exit_codes.h).
 set_tests_properties(p2p_client_integration_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
 set_tests_properties(peer_client_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
     LABELS "p2p;client;unit")

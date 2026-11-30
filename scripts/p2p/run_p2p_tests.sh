@@ -1,6 +1,6 @@
 #!/bin/bash
 # Script to run the P2P wheel's basic integration tests.
-# Usage: ./scripts/run_p2p_tests.sh
+# Usage: ./scripts/p2p/run_p2p_tests.sh
 
 set -e  # Exit immediately if a command exits with a non-zero status
 set -o pipefail
@@ -138,14 +138,14 @@ wait_ready "$MASTER_PID" 50051
 
 # Cross-process I/O must run before other Real clients join this master.
 echo "Running P2P cross-process I/O tests..."
-timeout --verbose --kill-after=5s 600s python test_p2p_cross_process_io.py \
+timeout --verbose --kill-after=5s 600s python p2p/test_p2p_cross_process_io.py \
     >"$LOG_DIR/p2p-cross-process-io.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"
 TEST_PID=""
 
 echo "Running P2P distributed object store tests..."
-timeout --verbose --kill-after=5s 300s python test_p2p_distributed_object_store.py \
+timeout --verbose --kill-after=5s 300s python p2p/test_p2p_distributed_object_store.py \
     >"$LOG_DIR/p2p-distributed-object-store.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"

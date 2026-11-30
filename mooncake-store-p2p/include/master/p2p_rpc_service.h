@@ -19,11 +19,11 @@
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/common/p2p_master_config.h"
-#include "p2p/common/p2p_rpc_types.h"
-#include "p2p/master/p2p_master_metric_manager.h"
-#include "p2p/master/p2p_master_service.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_master_config.h"
+#include "common/p2p_rpc_types.h"
+#include "master/p2p_master_metric_manager.h"
+#include "master/p2p_master_service.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

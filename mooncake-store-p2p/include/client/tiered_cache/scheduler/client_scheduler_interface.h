@@ -4,9 +4,9 @@
 #include <optional>
 #include <string_view>
 
-#include "p2p/client/tiered_cache/event_driven_scheduler/scheduler_context.h"
-#include "p2p/client/tiered_cache/scheduler/stats_collector.h"  // AccessStats
-#include "p2p/common/p2p_types.h"                               // UUID
+#include "client/tiered_cache/event_driven_scheduler/scheduler_context.h"
+#include "client/tiered_cache/scheduler/stats_collector.h"  // AccessStats
+#include "common/p2p_types.h"                               // UUID
 
 namespace mooncake {
 

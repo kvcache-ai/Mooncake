@@ -34,7 +34,7 @@
 #include <ylt/coro_io/io_context_pool.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/client/client_rpc_types.h"
+#include "client/client_rpc_types.h"
 #include "transfer_engine.h"
 #include "common_types.h"
 

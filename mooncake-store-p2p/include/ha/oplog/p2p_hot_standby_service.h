@@ -17,13 +17,13 @@
 
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "p2p/ha/oplog/oplog_replicator.h"
-#include "p2p/ha/oplog/oplog_store_factory.h"
-#include "p2p/ha/oplog/p2p_oplog_applier.h"
-#include "p2p/ha/oplog/p2p_standby_metadata_store.h"
-#include "p2p/ha/oplog/p2p_standby_snapshot_service.h"
-#include "p2p/ha/standby_state_machine.h"
-#include "p2p/common/p2p_types.h"
+#include "ha/oplog/oplog_replicator.h"
+#include "ha/oplog/oplog_store_factory.h"
+#include "ha/oplog/p2p_oplog_applier.h"
+#include "ha/oplog/p2p_standby_metadata_store.h"
+#include "ha/oplog/p2p_standby_snapshot_service.h"
+#include "ha/standby_state_machine.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

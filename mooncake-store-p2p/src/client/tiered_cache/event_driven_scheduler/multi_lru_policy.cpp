@@ -1,4 +1,4 @@
-#include "p2p/client/tiered_cache/event_driven_scheduler/multi_lru_policy.h"
+#include "client/tiered_cache/event_driven_scheduler/multi_lru_policy.h"
 
 #include <glog/logging.h>
 
@@ -8,7 +8,7 @@
 #include <string>
 #include <utility>
 
-#include "p2p/client/tiered_cache/tiered_backend.h"  // TieredBackend, TierView, DataSource
+#include "client/tiered_cache/tiered_backend.h"  // TieredBackend, TierView, DataSource
 
 namespace mooncake {
 

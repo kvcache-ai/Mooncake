@@ -2,9 +2,9 @@
 #include <memory>
 #include <utility>
 
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/copier_registry.h"
-#include "p2p/client/tiered_cache/data_copier.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/copier_registry.h"
+#include "client/tiered_cache/data_copier.h"
 
 namespace mooncake {
 

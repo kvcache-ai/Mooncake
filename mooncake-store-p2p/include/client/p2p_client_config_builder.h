@@ -4,8 +4,8 @@
 #include <sstream>
 #include <json/json.h>
 #include <ylt/util/tl/expected.hpp>
-#include "p2p/client/p2p_client_config.h"
-#include "p2p/common/p2p_types.h"
+#include "client/p2p_client_config.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

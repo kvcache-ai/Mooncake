@@ -1,5 +1,5 @@
-#include "p2p/client/tiered_cache/copier_registry.h"
-#include "p2p/client/tiered_cache/data_copier.h"
+#include "client/tiered_cache/copier_registry.h"
+#include "client/tiered_cache/data_copier.h"
 #include <utility>
 
 namespace mooncake {

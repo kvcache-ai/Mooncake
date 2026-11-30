@@ -2,12 +2,12 @@
 #include <pybind11/stl.h>
 #include <numa.h>
 
-#include "p2p/client/p2p_client_config_builder.h"
-#include "p2p/client/p2p_dummy_client.h"
-#include "p2p/client/p2p_pyclient.h"
-#include "p2p/client/p2p_real_client.h"
+#include "client/p2p_client_config_builder.h"
+#include "client/p2p_dummy_client.h"
+#include "client/p2p_pyclient.h"
+#include "client/p2p_real_client.h"
 #include "allocator.h"
-#include "p2p/client/shm_helper.h"
+#include "client/shm_helper.h"
 #include "types.h"
 
 #include <cstdlib>  // for atexit

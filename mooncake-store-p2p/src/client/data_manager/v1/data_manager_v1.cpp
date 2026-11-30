@@ -1,4 +1,4 @@
-#include "p2p/client/data_manager/v1/data_manager_v1.h"
+#include "client/data_manager/v1/data_manager_v1.h"
 
 #include <algorithm>
 #include <cstring>
@@ -14,9 +14,9 @@
 #include <vector>
 #include "transfer_engine.h"
 #include "transport/transport.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/data_copier.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/data_copier.h"
 #include "common/scoped_vlog_timer.h"
 #include "common/client_buffer_allocation.h"
 #include "utils.h"

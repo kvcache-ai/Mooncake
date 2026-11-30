@@ -4,9 +4,9 @@
 #include <cstring>
 #include <exception>
 
-#include "p2p/client/tiered_cache/tiers/storage_tier.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/copier_registry.h"
+#include "client/tiered_cache/tiers/storage_tier.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/copier_registry.h"
 #include "common/client_buffer_allocation.h"
 #include "utils.h"
 

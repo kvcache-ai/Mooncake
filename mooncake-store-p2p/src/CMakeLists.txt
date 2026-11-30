@@ -233,7 +233,7 @@ target_include_directories(mooncake_store_p2p
 
 install(TARGETS mooncake_p2p_master mooncake_p2p_client DESTINATION bin)
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/p2p/CMakeLists.txt")
+include("${CMAKE_CURRENT_SOURCE_DIR}/p2p_sources.cmake")
 
 set_target_properties(mooncake_p2p_master mooncake_p2p_client
                       PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")

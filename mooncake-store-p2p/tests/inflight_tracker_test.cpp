@@ -14,7 +14,7 @@
 #include <optional>
 #include <thread>
 
-#include "p2p/common/inflight_tracker.h"
+#include "common/inflight_tracker.h"
 
 namespace mooncake {
 

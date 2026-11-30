@@ -1,8 +1,8 @@
-#include "p2p/ha/standby_state_machine.h"
+#include "ha/standby_state_machine.h"
 
 #include <glog/logging.h>
 
-#include "p2p/ha/ha_metric_manager.h"
+#include "ha/ha_metric_manager.h"
 
 namespace mooncake {
 

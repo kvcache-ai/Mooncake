@@ -21,10 +21,10 @@
 
 #include <boost/functional/hash.hpp>
 
-#include "p2p/client/data_manager/v2/block.h"
-#include "p2p/client/data_manager/v2/block_registry.h"
-#include "p2p/client/data_manager/v2/copier.h"
-#include "p2p/client/data_manager/v2/v2_common.h"
+#include "client/data_manager/v2/block.h"
+#include "client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/copier.h"
+#include "client/data_manager/v2/v2_common.h"
 #include "common_types.h"
 
 namespace mooncake::v2 {

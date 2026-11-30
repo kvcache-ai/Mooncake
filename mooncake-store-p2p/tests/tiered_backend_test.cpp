@@ -12,9 +12,9 @@
 #include "acl/acl.h"
 #endif
 
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
+#include "client/p2p_client_metric.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
 
 // Helper function to parse JSON string using thread-safe CharReaderBuilder
 static bool parseJsonString(const std::string& json_str, Json::Value& value,

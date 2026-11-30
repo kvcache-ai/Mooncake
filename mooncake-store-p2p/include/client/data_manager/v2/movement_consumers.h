@@ -27,12 +27,12 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/client/data_manager/v2/block_registry.h"
-#include "p2p/client/data_manager/v2/event_center.h"
-#include "p2p/client/data_manager/v2/frequency_tracker.h"
-#include "p2p/client/data_manager/v2/movement_tracker.h"
-#include "p2p/client/data_manager/v2/tier_graph.h"
-#include "p2p/client/data_manager/v2/tiler_manager.h"
+#include "client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/event_center.h"
+#include "client/data_manager/v2/frequency_tracker.h"
+#include "client/data_manager/v2/movement_tracker.h"
+#include "client/data_manager/v2/tier_graph.h"
+#include "client/data_manager/v2/tiler_manager.h"
 #include "common_types.h"
 
 namespace mooncake::v2 {

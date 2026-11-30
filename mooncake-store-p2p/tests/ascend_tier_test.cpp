@@ -8,12 +8,12 @@
 #include <thread>
 #include <vector>
 
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/tiered_backend.h"
 #include "types.h"
 
 #ifdef USE_ASCEND_CACHE_TIER
-#include "p2p/client/tiered_cache/tiers/ascend_tier.h"
+#include "client/tiered_cache/tiers/ascend_tier.h"
 #endif
 
 // Helper function to parse JSON string using thread-safe CharReaderBuilder

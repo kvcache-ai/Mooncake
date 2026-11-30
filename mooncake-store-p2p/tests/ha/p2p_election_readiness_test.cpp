@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "p2p/ha/p2p_election_readiness.h"
+#include "ha/p2p_election_readiness.h"
 
 namespace mooncake {
 namespace {

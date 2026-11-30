@@ -28,7 +28,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/client/data_manager/v2/block.h"
+#include "client/data_manager/v2/block.h"
 #include "common_types.h"
 
 namespace mooncake {

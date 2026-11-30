@@ -1,4 +1,4 @@
-#include "p2p/ha/oplog/p2p_hot_standby_service.h"
+#include "ha/oplog/p2p_hot_standby_service.h"
 
 #include <glog/logging.h>
 
@@ -8,8 +8,8 @@
 #include <utility>
 #include <vector>
 
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
 
 namespace mooncake {
 

@@ -1,4 +1,4 @@
-#include "p2p/client/tiered_cache/scheduler/simple_policy.h"
+#include "client/tiered_cache/scheduler/simple_policy.h"
 
 #include <glog/logging.h>
 

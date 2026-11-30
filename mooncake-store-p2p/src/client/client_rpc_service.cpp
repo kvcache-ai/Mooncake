@@ -1,5 +1,5 @@
-#include "p2p/client/client_rpc_service.h"
-#include "p2p/util/metric_util.h"
+#include "client/client_rpc_service.h"
+#include "util/metric_util.h"
 
 #include <utility>
 #include <exception>

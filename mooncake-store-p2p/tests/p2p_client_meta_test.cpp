@@ -7,10 +7,10 @@
 #include <vector>
 
 #define private public
-#include "p2p/master/p2p_client_meta.h"
+#include "master/p2p_client_meta.h"
 #undef private
 
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "master/p2p_master_metric_manager.h"
 
 namespace mooncake {
 namespace {

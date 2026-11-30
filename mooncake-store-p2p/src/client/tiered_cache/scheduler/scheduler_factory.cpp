@@ -1,4 +1,4 @@
-#include "p2p/client/tiered_cache/scheduler/scheduler_factory.h"
+#include "client/tiered_cache/scheduler/scheduler_factory.h"
 
 #include <glog/logging.h>
 
@@ -8,11 +8,11 @@
 #include <string>
 #include <unordered_map>
 
-#include "p2p/client/tiered_cache/event_driven_scheduler/event_driven_client_scheduler.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/json_config_util.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/multi_lru_policy.h"
-#include "p2p/client/tiered_cache/scheduler/client_scheduler.h"
+#include "client/tiered_cache/event_driven_scheduler/event_driven_client_scheduler.h"
+#include "client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
+#include "client/tiered_cache/event_driven_scheduler/json_config_util.h"
+#include "client/tiered_cache/event_driven_scheduler/multi_lru_policy.h"
+#include "client/tiered_cache/scheduler/client_scheduler.h"
 
 namespace mooncake {
 

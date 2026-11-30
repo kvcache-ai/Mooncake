@@ -1,10 +1,10 @@
-#include "p2p/client/peer_client.h"
+#include "client/peer_client.h"
 
 #include <cstdlib>
 #include <glog/logging.h>
 
-#include "p2p/client/client_rpc_service.h"
-#include "p2p/common/p2p_types.h"
+#include "client/client_rpc_service.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

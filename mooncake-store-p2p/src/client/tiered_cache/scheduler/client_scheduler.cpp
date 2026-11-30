@@ -1,9 +1,9 @@
-#include "p2p/client/tiered_cache/scheduler/client_scheduler.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
-#include "p2p/client/tiered_cache/scheduler/lru_policy.h"
-#include "p2p/client/tiered_cache/scheduler/lru_stats_collector.h"
-#include "p2p/client/tiered_cache/scheduler/simple_policy.h"
+#include "client/tiered_cache/scheduler/client_scheduler.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
+#include "client/tiered_cache/scheduler/lru_policy.h"
+#include "client/tiered_cache/scheduler/lru_stats_collector.h"
+#include "client/tiered_cache/scheduler/simple_policy.h"
 #include <algorithm>
 #include <chrono>
 #include <functional>

@@ -33,17 +33,17 @@
 #include <async_simple/coro/Lazy.h>
 #include <ylt/coro_io/io_context_pool.hpp>
 #include <ylt/util/tl/expected.hpp>
-#include "p2p/client/async_memcpy_executor.h"
+#include "client/async_memcpy_executor.h"
 #include "client_buffer.h"
-#include "p2p/client/data_manager.h"
-#include "p2p/client/data_manager_test_hook.h"
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/task_handle.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
+#include "client/data_manager.h"
+#include "client/data_manager_test_hook.h"
+#include "client/data_manager_types.h"
+#include "client/task_handle.h"
+#include "client/tiered_cache/tiered_backend.h"
 #include "transfer_engine.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_types.h"
 #include "utils.h"
-#include "p2p/client/client_rpc_types.h"
+#include "client/client_rpc_types.h"
 
 namespace mooncake {
 

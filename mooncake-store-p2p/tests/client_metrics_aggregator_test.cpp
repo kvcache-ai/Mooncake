@@ -13,9 +13,9 @@
 #include <utility>
 #include <vector>
 
-#include "p2p/client/heartbeat_type.h"
-#include "p2p/util/metric_util.h"
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "client/heartbeat_type.h"
+#include "util/metric_util.h"
+#include "master/p2p_master_metric_manager.h"
 
 namespace mooncake {
 namespace test {

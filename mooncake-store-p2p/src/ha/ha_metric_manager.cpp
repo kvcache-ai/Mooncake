@@ -1,6 +1,6 @@
-#include "p2p/ha/ha_metric_manager.h"
+#include "ha/ha_metric_manager.h"
 
-#include "p2p/ha/ha_status.h"
+#include "ha/ha_status.h"
 
 #include <glog/logging.h>
 

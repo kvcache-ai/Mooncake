@@ -13,10 +13,10 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "mutex.h"
-#include "p2p/client/heartbeat_type.h"
-#include "p2p/common/p2p_rpc_types.h"
-#include "p2p/master/p2p_client_meta.h"
-#include "p2p/common/p2p_types.h"
+#include "client/heartbeat_type.h"
+#include "common/p2p_rpc_types.h"
+#include "master/p2p_client_meta.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

@@ -8,8 +8,8 @@
 
 #include <ylt/metric/gauge.hpp>
 
-#include "p2p/client/heartbeat_type.h"
-#include "p2p/common/p2p_types.h"
+#include "client/heartbeat_type.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

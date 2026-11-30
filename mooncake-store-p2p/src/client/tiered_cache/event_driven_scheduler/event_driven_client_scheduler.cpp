@@ -1,4 +1,4 @@
-#include "p2p/client/tiered_cache/event_driven_scheduler/event_driven_client_scheduler.h"
+#include "client/tiered_cache/event_driven_scheduler/event_driven_client_scheduler.h"
 
 #include <glog/logging.h>
 
@@ -12,10 +12,10 @@
 #include <utility>
 #include <vector>
 
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/json_config_util.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
-#include "p2p/client/tiered_cache/tiers/cache_tier.h"
+#include "client/p2p_client_metric.h"
+#include "client/tiered_cache/event_driven_scheduler/json_config_util.h"
+#include "client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/tiers/cache_tier.h"
 
 namespace mooncake {
 

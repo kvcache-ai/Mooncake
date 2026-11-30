@@ -1,4 +1,4 @@
-#include "p2p/ha/oplog/p2p_standby_snapshot_service.h"
+#include "ha/oplog/p2p_standby_snapshot_service.h"
 
 #include <glog/logging.h>
 
@@ -13,11 +13,11 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "p2p/ha/oplog/p2p_hot_standby_service.h"
-#include "p2p/master/p2p_master_service.h"
+#include "ha/oplog/p2p_hot_standby_service.h"
+#include "master/p2p_master_service.h"
 #ifdef STORE_USE_REDIS
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/redis_util.h"
+#include "ha/ha_status.h"
+#include "ha/redis_util.h"
 #endif
 
 namespace mooncake {

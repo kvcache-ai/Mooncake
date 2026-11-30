@@ -1,4 +1,4 @@
-#include "p2p/master/p2p_route_table.h"
+#include "master/p2p_route_table.h"
 
 #include <algorithm>
 #include <utility>

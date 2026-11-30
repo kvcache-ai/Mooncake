@@ -12,8 +12,8 @@
 #include <vector>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "p2p/client/p2p_pyclient.h"
-#include "p2p/client/p2p_client_service.h"
+#include "client/p2p_pyclient.h"
+#include "client/p2p_client_service.h"
 #include "client_buffer.h"
 #include "mutex.h"
 #include "utils.h"

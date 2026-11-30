@@ -8,8 +8,8 @@
 
 #include <ylt/struct_pack.hpp>
 
-#include "p2p/common/p2p_rpc_types.h"
-#include "p2p/master/p2p_rpc_service.h"
+#include "common/p2p_rpc_types.h"
+#include "master/p2p_rpc_service.h"
 
 namespace mooncake {
 namespace {

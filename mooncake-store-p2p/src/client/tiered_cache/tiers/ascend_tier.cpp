@@ -1,4 +1,4 @@
-#include "p2p/client/tiered_cache/tiers/ascend_tier.h"
+#include "client/tiered_cache/tiers/ascend_tier.h"
 
 #include <glog/logging.h>
 
@@ -6,8 +6,8 @@
 #include <cstring>
 #include <functional>
 
-#include "p2p/client/tiered_cache/copier_registry.h"
-#include "p2p/client/tiered_cache/tiered_backend.h"
+#include "client/tiered_cache/copier_registry.h"
+#include "client/tiered_cache/tiered_backend.h"
 
 #ifdef USE_ASCEND_CACHE_TIER
 #include "acl/acl.h"

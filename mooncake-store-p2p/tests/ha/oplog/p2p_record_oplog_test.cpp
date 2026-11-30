@@ -1,4 +1,4 @@
-#include "p2p/master/p2p_master_service.h"
+#include "master/p2p_master_service.h"
 
 #include <unistd.h>
 
@@ -14,11 +14,11 @@
 #include <thread>
 #include <vector>
 
-#include "p2p/ha/oplog/localfs_oplog_store.h"
-#include "p2p/ha/oplog/oplog_store.h"
-#include "p2p/ha/oplog/p2p_oplog_applier.h"
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/common/p2p_rpc_types.h"
+#include "ha/oplog/localfs_oplog_store.h"
+#include "ha/oplog/oplog_store.h"
+#include "ha/oplog/p2p_oplog_applier.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "common/p2p_rpc_types.h"
 #include "types.h"
 #include "mock_oplog_store.h"
 

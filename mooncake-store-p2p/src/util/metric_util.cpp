@@ -1,4 +1,4 @@
-#include "p2p/util/metric_util.h"
+#include "util/metric_util.h"
 
 #include <algorithm>
 #include <iomanip>

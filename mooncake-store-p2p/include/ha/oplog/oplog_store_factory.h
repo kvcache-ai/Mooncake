@@ -5,8 +5,8 @@
 #include <memory>
 #include <string>
 
-#include "p2p/ha/oplog/oplog_store.h"
-#include "p2p/ha/oplog/redis_oplog_limits.h"
+#include "ha/oplog/oplog_store.h"
+#include "ha/oplog/redis_oplog_limits.h"
 
 namespace mooncake {
 

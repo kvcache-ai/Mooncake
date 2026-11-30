@@ -1,11 +1,11 @@
-#include "p2p/ha/oplog/oplog_replicator.h"
+#include "ha/oplog/oplog_replicator.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 
-#include "p2p/ha/oplog/p2p_oplog_applier.h"
-#include "p2p/ha/ha_metric_manager.h"
+#include "ha/oplog/p2p_oplog_applier.h"
+#include "ha/ha_metric_manager.h"
 
 namespace mooncake {
 

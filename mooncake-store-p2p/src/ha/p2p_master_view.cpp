@@ -1,4 +1,4 @@
-#include "p2p/ha/p2p_master_view.h"
+#include "ha/p2p_master_view.h"
 
 #include <chrono>
 #include <thread>
@@ -6,7 +6,7 @@
 #include <glog/logging.h>
 
 #include "etcd_helper.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

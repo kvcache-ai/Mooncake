@@ -23,9 +23,9 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/data_manager/v2/block.h"
-#include "p2p/client/data_manager/v2/copier.h"
+#include "client/data_manager_types.h"
+#include "client/data_manager/v2/block.h"
+#include "client/data_manager/v2/copier.h"
 #include "common_types.h"
 
 namespace mooncake::v2 {

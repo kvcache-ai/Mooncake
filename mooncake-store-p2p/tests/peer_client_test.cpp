@@ -15,7 +15,7 @@
 #include <async_simple/coro/SyncAwait.h>
 
 #include "peer_client_process_test_helper.h"
-#include "p2p/client/peer_client.h"
+#include "client/peer_client.h"
 
 namespace mooncake {
 

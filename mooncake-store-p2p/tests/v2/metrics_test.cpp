@@ -18,11 +18,11 @@
 #include <thread>
 #include <vector>
 
-#include "p2p/client/data_manager_types.h"
-#include "p2p/client/p2p_client_metric.h"
-#include "p2p/client/data_manager/v2/data_manager_v2.h"
+#include "client/data_manager_types.h"
+#include "client/p2p_client_metric.h"
+#include "client/data_manager/v2/data_manager_v2.h"
 #include "transfer_engine.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_types.h"
 
 namespace mooncake::v2 {
 namespace {

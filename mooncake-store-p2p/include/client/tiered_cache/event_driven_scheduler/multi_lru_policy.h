@@ -11,9 +11,9 @@
 
 #include <boost/functional/hash.hpp>
 
-#include "p2p/client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/multi_lru_stats_collector.h"
-#include "p2p/common/p2p_types.h"
+#include "client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
+#include "client/tiered_cache/event_driven_scheduler/multi_lru_stats_collector.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

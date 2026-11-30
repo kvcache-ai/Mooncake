@@ -4,8 +4,8 @@
 
 #include <json/value.h>
 
-#include "p2p/client/tiered_cache/event_driven_scheduler/multi_lru_policy.h"
-#include "p2p/client/tiered_cache/scheduler/client_scheduler_interface.h"
+#include "client/tiered_cache/event_driven_scheduler/multi_lru_policy.h"
+#include "client/tiered_cache/scheduler/client_scheduler_interface.h"
 
 namespace mooncake {
 

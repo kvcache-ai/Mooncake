@@ -4,8 +4,8 @@
 #include <thread>
 #include <vector>
 
-#include "p2p/master/p2p_segment_manager.h"
-#include "p2p/master/p2p_master_metric_manager.h"
+#include "master/p2p_segment_manager.h"
+#include "master/p2p_master_metric_manager.h"
 
 namespace mooncake {
 namespace {

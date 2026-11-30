@@ -19,11 +19,11 @@
 #include <exception>
 #include <vector>
 
-#include "p2p/client/p2p_client_config_builder.h"
-#include "p2p/client/p2p_real_client.h"
+#include "client/p2p_client_config_builder.h"
+#include "client/p2p_real_client.h"
 #include "client_buffer.h"
 #include "mutex.h"
-#include "p2p/client/shm_helper.h"
+#include "client/shm_helper.h"
 #include "types.h"
 #include "utils.h"
 #include "common/result.h"

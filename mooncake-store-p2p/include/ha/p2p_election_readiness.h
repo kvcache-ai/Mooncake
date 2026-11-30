@@ -4,8 +4,8 @@
 #include <functional>
 #include <string>
 
-#include "p2p/common/p2p_master_config.h"
-#include "p2p/ha/oplog/p2p_hot_standby_service.h"
+#include "common/p2p_master_config.h"
+#include "ha/oplog/p2p_hot_standby_service.h"
 
 namespace mooncake {
 

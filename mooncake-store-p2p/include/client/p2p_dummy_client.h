@@ -1,12 +1,12 @@
 #pragma once
 
-#include "p2p/client/p2p_client_config.h"
+#include "client/p2p_client_config.h"
 #include <csignal>
 #include <ylt/coro_io/client_pool.hpp>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
-#include "p2p/client/p2p_pyclient.h"
-#include "p2p/client/shm_helper.h"
+#include "client/p2p_pyclient.h"
+#include "client/shm_helper.h"
 #include <atomic>
 #include <memory>
 #include <mutex>

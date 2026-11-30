@@ -11,8 +11,8 @@
 #include <string>
 #include <vector>
 
-#include "p2p/ha/oplog/p2p_oplog_types.h"
-#include "p2p/ha/oplog/p2p_standby_metadata_store.h"
+#include "ha/oplog/p2p_oplog_types.h"
+#include "ha/oplog/p2p_standby_metadata_store.h"
 
 namespace mooncake {
 

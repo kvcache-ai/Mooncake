@@ -26,11 +26,11 @@
 #include <string>
 #include <vector>
 
-#include "p2p/client/data_manager.h"
-#include "p2p/client/data_manager_factory.h"
-#include "p2p/client/data_manager_test_hook.h"
+#include "client/data_manager.h"
+#include "client/data_manager_factory.h"
+#include "client/data_manager_test_hook.h"
 #include "transfer_engine.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_types.h"
 #include "utils.h"
 
 namespace mooncake {

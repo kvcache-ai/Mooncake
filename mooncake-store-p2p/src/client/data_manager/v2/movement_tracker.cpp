@@ -1,11 +1,11 @@
-#include "p2p/client/data_manager/v2/movement_tracker.h"
+#include "client/data_manager/v2/movement_tracker.h"
 
 #include <algorithm>
 #include <utility>
 
 #include <glog/logging.h>
 
-#include "p2p/client/data_manager/v2/block_registry.h"
+#include "client/data_manager/v2/block_registry.h"
 
 namespace mooncake::v2 {
 

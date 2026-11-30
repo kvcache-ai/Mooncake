@@ -16,13 +16,13 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "mutex.h"
-#include "p2p/common/p2p_master_config.h"
-#include "p2p/common/p2p_rpc_types.h"
-#include "p2p/ha/oplog/oplog_manager.h"
-#include "p2p/ha/oplog/p2p_standby_metadata_store.h"
-#include "p2p/master/p2p_client_manager.h"
-#include "p2p/master/p2p_route_table.h"
-#include "p2p/common/p2p_types.h"
+#include "common/p2p_master_config.h"
+#include "common/p2p_rpc_types.h"
+#include "ha/oplog/oplog_manager.h"
+#include "ha/oplog/p2p_standby_metadata_store.h"
+#include "master/p2p_client_manager.h"
+#include "master/p2p_route_table.h"
+#include "common/p2p_types.h"
 
 namespace mooncake {
 

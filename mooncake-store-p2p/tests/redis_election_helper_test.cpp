@@ -16,16 +16,16 @@
 #include "types.h"
 
 #ifdef STORE_USE_REDIS
-#include "p2p/ha/ha_metric_manager.h"
-#include "p2p/ha/ha_status.h"
-#include "p2p/ha/redis_election_helper.h"
-#include "p2p/ha/p2p_master_view.h"
+#include "ha/ha_metric_manager.h"
+#include "ha/ha_status.h"
+#include "ha/redis_election_helper.h"
+#include "ha/p2p_master_view.h"
 #include "redis_test_utils.h"
 
 // Keep this include after standard dependencies; the private runner is used to
 // exercise the same master-view startup path without launching the RPC loop.
 #define private public
-#include "p2p/master/p2p_master.h"
+#include "master/p2p_master.h"
 #undef private
 #include <hiredis/hiredis.h>
 

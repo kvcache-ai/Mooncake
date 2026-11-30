@@ -15,13 +15,13 @@
 
 #define private public
 #define protected public
-#include "p2p/master/p2p_master_service.h"
+#include "master/p2p_master_service.h"
 #undef protected
 #undef private
 
-#include "p2p/master/p2p_client_meta.h"
-#include "p2p/master/p2p_master_metric_manager.h"
-#include "p2p/common/p2p_rpc_types.h"
+#include "master/p2p_client_meta.h"
+#include "master/p2p_master_metric_manager.h"
+#include "common/p2p_rpc_types.h"
 #include "types.h"
 
 namespace mooncake::test {

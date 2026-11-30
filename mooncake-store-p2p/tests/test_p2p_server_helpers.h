@@ -11,8 +11,8 @@
 #include <csignal>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
-#include "p2p/master/p2p_rpc_service.h"
-#include "p2p/master/p2p_master_client.h"
+#include "master/p2p_rpc_service.h"
+#include "master/p2p_master_client.h"
 #include "types.h"
 #include "utils.h"
 

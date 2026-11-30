@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "p2p/client/tiered_cache/scheduler/stats_collector.h"
+#include "client/tiered_cache/scheduler/stats_collector.h"
 #include "utils.h"
 
 namespace mooncake {

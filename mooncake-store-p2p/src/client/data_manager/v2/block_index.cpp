@@ -1,4 +1,4 @@
-#include "p2p/client/data_manager/v2/block_index.h"
+#include "client/data_manager/v2/block_index.h"
 
 #include <algorithm>
 #include <array>
@@ -15,8 +15,8 @@
 
 // Reuse the sketch only in this implementation; the backend interface does not
 // expose a dependency on the tiered-cache scheduler.
-#include "p2p/client/tiered_cache/event_driven_scheduler/frequency_sketch.h"
-#include "p2p/client/tiered_cache/event_driven_scheduler/multi_lru.h"
+#include "client/tiered_cache/event_driven_scheduler/frequency_sketch.h"
+#include "client/tiered_cache/event_driven_scheduler/multi_lru.h"
 #include "utils.h"
 
 namespace mooncake::v2 {

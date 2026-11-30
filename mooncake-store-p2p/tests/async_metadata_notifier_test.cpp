@@ -16,9 +16,9 @@
 
 #define private public
 #define protected public
-#include "p2p/client/async_metadata_notifier.h"
+#include "client/async_metadata_notifier.h"
 
-#include "p2p/master/p2p_master_client.h"
+#include "master/p2p_master_client.h"
 #include "rpc_types.h"
 #include "test_p2p_server_helpers.h"
 #include "types.h"

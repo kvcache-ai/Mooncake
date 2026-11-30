@@ -7,8 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "p2p/client/tiered_cache/tiered_backend.h"  // TierView
-#include "p2p/common/p2p_types.h"                    // UUID
+#include "client/tiered_cache/tiered_backend.h"  // TierView
+#include "common/p2p_types.h"                    // UUID
 
 namespace mooncake {
 
