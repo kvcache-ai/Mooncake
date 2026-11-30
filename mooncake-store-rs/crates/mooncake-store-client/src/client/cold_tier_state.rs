@@ -596,18 +596,18 @@ impl PendingBackingRoute {
 }
 
 enum PendingOffloadPayload {
-    Hot(PinnedHotOffloadPayload),
+    Hot(PinnedLocalAllocation),
     Ordinary(Vec<u8>),
 }
 
-struct PinnedHotOffloadPayload {
+struct PinnedLocalAllocation {
     allocator: Arc<Mutex<LocalAllocatorState>>,
     identity: AllocationIdentity,
     region: StorageRegionSlice,
 }
 
-impl PendingOffloadPayload {
-    fn pin_local_memory(
+impl PinnedLocalAllocation {
+    fn pin(
         allocator: &Arc<Mutex<LocalAllocatorState>>,
         state: &Arc<Mutex<StoreState>>,
         replica: &ReplicaRoute,
@@ -621,7 +621,7 @@ impl PendingOffloadPayload {
             let mut allocator = allocator.lock();
             let identity = allocator.allocation_identity(&span).ok_or_else(|| {
                 StoreError::Allocator(format!(
-                    "local offload allocation is missing for {} offset={} len={}",
+                    "local allocation is missing for {} offset={} len={}",
                     replica.segment_name.0, replica.segment_offset, replica.length
                 ))
             })?;
@@ -630,7 +630,7 @@ impl PendingOffloadPayload {
                 .is_some_and(|allocation_id| allocation_id != identity.allocation_id)
             {
                 return Err(StoreError::Allocator(format!(
-                    "local offload allocation generation changed for {} offset={}: route={:?} current={}",
+                    "local allocation generation changed for {} offset={}: route={:?} current={}",
                     replica.segment_name.0,
                     replica.segment_offset,
                     replica.allocation_id,
@@ -648,11 +648,11 @@ impl PendingOffloadPayload {
             )
         });
         match region {
-            Ok(region) => Ok(Self::Hot(PinnedHotOffloadPayload {
+            Ok(region) => Ok(Self {
                 allocator: Arc::clone(allocator),
                 identity,
                 region,
-            })),
+            }),
             Err(error) => {
                 if let Err(unpin_error) = allocator.lock().unpin_allocation(&identity) {
                     warn!(
@@ -660,12 +660,26 @@ impl PendingOffloadPayload {
                         offset_bytes = identity.offset_bytes,
                         allocation_id = identity.allocation_id,
                         error = %unpin_error,
-                        "failed to undo local offload allocation pin"
+                        "failed to undo local allocation pin"
                     );
                 }
                 Err(error)
             }
         }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.region.as_slice()
+    }
+}
+
+impl PendingOffloadPayload {
+    fn pin_local_memory(
+        allocator: &Arc<Mutex<LocalAllocatorState>>,
+        state: &Arc<Mutex<StoreState>>,
+        replica: &ReplicaRoute,
+    ) -> Result<Self> {
+        PinnedLocalAllocation::pin(allocator, state, replica).map(Self::Hot)
     }
 
     fn from_vec(payload: Vec<u8>) -> Self {
@@ -674,7 +688,7 @@ impl PendingOffloadPayload {
 
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Hot(payload) => payload.region.as_slice(),
+            Self::Hot(payload) => payload.as_slice(),
             Self::Ordinary(payload) => payload,
         }
     }
@@ -684,7 +698,7 @@ impl PendingOffloadPayload {
     }
 }
 
-impl Drop for PinnedHotOffloadPayload {
+impl Drop for PinnedLocalAllocation {
     fn drop(&mut self) {
         if let Err(error) = self.allocator.lock().unpin_allocation(&self.identity) {
             warn!(
@@ -692,7 +706,7 @@ impl Drop for PinnedHotOffloadPayload {
                 offset_bytes = self.identity.offset_bytes,
                 allocation_id = self.identity.allocation_id,
                 error = %error,
-                "failed to release local offload allocation pin"
+                "failed to release local allocation pin"
             );
         }
     }
