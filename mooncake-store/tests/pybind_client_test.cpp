@@ -7,6 +7,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
@@ -1027,6 +1028,37 @@ TEST_F(RealClientTest, AllocateAndMountSegmentAlignsAndUnmounts) {
     EXPECT_EQ(allocated_size, slab_size * 2);
     ASSERT_FALSE(segment_ids.empty());
     EXPECT_EQ(py_client_->unmountAndFreeSegment(segment_ids), 0);
+}
+
+TEST_F(RealClientTest, MountBufferSegmentLeavesTheBufferToItsOwner) {
+    StartMasterAndSetupClient();
+
+    const size_t size = 2 * facebook::cachelib::Slab::kSize;
+    void* buffer = std::aligned_alloc(facebook::cachelib::Slab::kSize, size);
+    ASSERT_NE(buffer, nullptr);
+    std::memset(buffer, 0x5a, size);
+
+    std::vector<std::string> segment_ids;
+    ASSERT_EQ(py_client_->mountBufferSegment(buffer, size, FLAGS_protocol, "",
+                                             segment_ids),
+              0);
+    ASSERT_EQ(segment_ids.size(), 1u);
+
+    {
+        // The buffer belongs to the caller, so the freeing unmount rejects it.
+        GLogMuter muter;
+        EXPECT_NE(py_client_->unmountAndFreeSegment(segment_ids), 0);
+    }
+    EXPECT_EQ(py_client_->unmountSegment(segment_ids), 0);
+    {
+        GLogMuter muter;
+        EXPECT_NE(py_client_->unmountSegment(segment_ids), 0);
+    }
+
+    // Still mapped and owned by the caller after the unmount.
+    EXPECT_EQ(static_cast<unsigned char*>(buffer)[size - 1], 0x5a);
+    std::memset(buffer, 0, size);
+    std::free(buffer);
 }
 
 TEST_F(RealClientTest, TcpSetupDoesNotSplitAtMaxMrSize) {
