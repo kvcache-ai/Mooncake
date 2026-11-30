@@ -93,6 +93,10 @@ class PrefetchTeardownTest : public ::testing::Test {
         server_->register_handler<&RealClient::batchIsExist_internal>(
             client_.get());
         if (with_options_rpc) {
+            server_->register_handler<&RealClient::isExist_internal_rpc>(
+                client_.get());
+            server_->register_handler<&RealClient::batchIsExist_internal_rpc>(
+                client_.get());
             server_->register_handler<&RealClient::isExistWithOptions_internal>(
                 client_.get());
             server_->register_handler<

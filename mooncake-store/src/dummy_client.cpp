@@ -183,7 +183,8 @@ constexpr bool can_invoke_when_disconnected() {
                               decltype(&RealClient::ascend_ipc_shm_internal)>>;
 }
 
-template <auto ServiceMethod, typename ReturnType, typename... Args>
+template <auto ServiceMethod, typename ReturnType, auto LegacyMethod,
+          typename... Args>
 tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
@@ -220,6 +221,21 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
             auto result = co_await std::move(ret.value());
+            // A missing route is safe to retry with the legacy RPC. Other
+            // errors can occur after the server has processed the request.
+            if constexpr (LegacyMethod != nullptr) {
+                if (!result && result.error().code ==
+                                   coro_rpc::errc::function_not_registered) {
+                    auto legacy = co_await pool->send_request(
+                        [&](coro_io::client_reuse_hint,
+                            coro_rpc::coro_rpc_client& client) {
+                            return client.send_request<LegacyMethod>(args...);
+                        });
+                    if (legacy) {
+                        result = co_await std::move(legacy.value());
+                    }
+                }
+            }
             if (!result) {
                 LOG(ERROR) << "RPC call failed: " << result.error().msg;
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -228,7 +244,8 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
         }());
 }
 
-template <auto ServiceMethod, typename ResultType, typename... Args>
+template <auto ServiceMethod, typename ResultType, auto LegacyMethod,
+          typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
@@ -269,6 +286,21 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
                     input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
             }
             auto result = co_await std::move(ret.value());
+            // A missing route is safe to retry with the legacy RPC. Other
+            // errors can occur after the server has processed the request.
+            if constexpr (LegacyMethod != nullptr) {
+                if (!result && result.error().code ==
+                                   coro_rpc::errc::function_not_registered) {
+                    auto legacy = co_await pool->send_request(
+                        [&](coro_io::client_reuse_hint,
+                            coro_rpc::coro_rpc_client& client) {
+                            return client.send_request<LegacyMethod>(args...);
+                        });
+                    if (legacy) {
+                        result = co_await std::move(legacy.value());
+                    }
+                }
+            }
             if (!result) {
                 LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
@@ -1321,7 +1353,8 @@ std::vector<int> DummyClient::batchRemove(const std::vector<std::string>& keys,
 }
 
 int DummyClient::isExist(const std::string& key) {
-    auto result = invoke_rpc<&RealClient::isExist_internal_rpc, bool>(key);
+    auto result = invoke_rpc<&RealClient::isExist_internal_rpc, bool,
+                             &RealClient::isExist_internal>(key);
 
     if (result.has_value()) {
         return *result ? 1 : 0;  // 1 if exists, 0 if not
@@ -1347,8 +1380,8 @@ int DummyClient::isExist(const std::string& key, const ExistOptions& options) {
 std::vector<int> DummyClient::batchIsExist(
     const std::vector<std::string>& keys) {
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batchIsExist_internal_rpc, bool>(
-            keys.size(), keys);
+        invoke_batch_rpc<&RealClient::batchIsExist_internal_rpc, bool,
+                         &RealClient::batchIsExist_internal>(keys.size(), keys);
     std::vector<int> results;
     results.reserve(internal_results.size());
 
