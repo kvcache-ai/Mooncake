@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -89,6 +90,25 @@ void copyDeviceToDevice(void* dst, const void* src, size_t bytes,
     PG_ASSERT_CUDA(
         cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
 }
+
+#ifdef USE_CUDA
+bool shouldPipelineAllGather(const void* send, const void* recv,
+                             size_t send_bytes, size_t ranks) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MOONCAKE_PG_PIPELINE_ALL_GATHER");
+        return value && std::string_view(value) == "1";
+    }();
+    if (!enabled || send_bytes > std::numeric_limits<size_t>::max() / ranks) {
+        return false;
+    }
+    const auto input = reinterpret_cast<uintptr_t>(send);
+    const auto output = reinterpret_cast<uintptr_t>(recv);
+    const size_t recv_bytes = send_bytes * ranks;
+    // Packing ahead may otherwise observe a write into overlapping input.
+    return input <= output ? output - input >= send_bytes
+                           : input - output >= recv_bytes;
+}
+#endif
 
 PGResult<void> checkBuffer(const void* buffer, size_t bytes, const char* name) {
     PG_VALIDATE_ARG(buffer || bytes == 0, std::string(name) + " is null");
@@ -1126,6 +1146,13 @@ PGResult<void> MooncakeCommunicator::allGatherGpu(
     PG_TRY(
         initializeFailedRanksHint(failed_ranks_hint, failed_ranks_hint_count));
     const int active_size = getSize();
+    bool pipeline = false;
+#ifdef USE_CUDA
+    pipeline = initial_size_ == max_group_size_ &&
+               active_size == max_group_size_ &&
+               shouldPipelineAllGather(send_buffer, recv_buffer, send_bytes,
+                                       active_size);
+#endif
     worker_->putTaskCuda(
         OpType::AllGather, send_bytes, 0, meta_, stream, failed_ranks_hint,
         [=](void* dst, size_t pos, size_t size, cudaStream_t enqueue_stream) {
@@ -1141,7 +1168,8 @@ PGResult<void> MooncakeCommunicator::allGatherGpu(
                     static_cast<char*>(src) + peer * size, size,
                     enqueue_stream);
             }
-        });
+        },
+        pipeline);
     return {};
 }
 

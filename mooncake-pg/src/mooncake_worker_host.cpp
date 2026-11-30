@@ -10,6 +10,7 @@
 #include <mooncake_worker.cuh>
 #include <mooncake_worker_kernels.cuh>
 
+#include "collective_chunk_pipeline.h"
 #include "error_types.h"
 
 namespace mooncake {
@@ -263,7 +264,8 @@ void MooncakeWorker::putTaskCuda(
     const std::function<void(void* dst, size_t pos, size_t realSize,
                              cudaStream_t)>& copyToSendBuffer,
     const std::function<void(void* src, size_t pos, size_t realSize,
-                             cudaStream_t)>& copyFromRecvBuffer) {
+                             cudaStream_t)>& copyFromRecvBuffer,
+    bool pipeline) {
     size_t chunkSize = ((kBufferSize - 1) / meta->maxGroupSize) & ~(size_t)7;
 
     auto guard_result = GpuDeviceGuard::create(cuda_device_index_);
@@ -288,6 +290,12 @@ void MooncakeWorker::putTaskCuda(
     const bool is_capturing =
         issue_capture.value() != cudaStreamCaptureStatusNone ||
         enq_capture.value() != cudaStreamCaptureStatusNone;
+    if (is_capturing || (meta->pipelineCallerStream &&
+                         *meta->pipelineCallerStream != issueStream)) {
+        meta->pipelineDisabled = true;
+    } else {
+        meta->pipelineCallerStream = issueStream;
+    }
     auto event_start_result = GpuEvent::create(issue_stream.deviceIndex());
     PG_ASSERT(event_start_result.has_value(),
               "create CUDA worker entry event failed: ",
@@ -299,34 +307,85 @@ void MooncakeWorker::putTaskCuda(
     std::vector<CudaTaskSubmissionToken> submitted_tasks;
     submitted_tasks.reserve((tensorSize + chunkSize - 1) / chunkSize);
 
-    // Keep every chunk of one collective on the same task slot and enqueue
-    // stream. The next collective rotates to the other CUDA task slot.
-    for (size_t pos = 0; pos < tensorSize; pos += chunkSize) {
-        size_t realSize = std::min(tensorSize, pos + chunkSize) - pos;
-        int bufferOffset = meta->taskCount % 2;
-
+    const auto submit = [&](const CollectiveChunk& chunk) {
         const uint64_t taskSequence =
             next_cuda_task_sequence_.fetch_add(1, std::memory_order_relaxed);
         submitted_tasks.push_back(
             {.task_id = taskId, .sequence = taskSequence});
-        copyToSendBuffer(
-            (void*)meta->segmentInfos[meta->rank].send_buffer[bufferOffset],
-            pos, realSize, enq_stream.get());
-
         hasCallback_[taskId] = false;
-
         launchEnqueueTaskKernel(
-            (int)opType, realSize, broadcastRoot, bufferOffset, taskSequence,
-            failed_ranks_hint, pos == 0, meta.get(), meta->activeRanksDevice,
-            meta->activeRanksMirrorDevice, meta->maxGroupSize, tasks_device_,
-            taskId, enq_stream.get());
+            (int)opType, chunk.size, broadcastRoot, chunk.half, taskSequence,
+            failed_ranks_hint, chunk.offset == 0, meta.get(),
+            meta->activeRanksDevice, meta->activeRanksMirrorDevice,
+            meta->maxGroupSize, tasks_device_, taskId, enq_stream.get());
+    };
+    const auto pack = [&](const CollectiveChunk& chunk,
+                          const GpuStream& stream) {
+        copyToSendBuffer(
+            (void*)meta->segmentInfos[meta->rank].send_buffer[chunk.half],
+            chunk.offset, chunk.size, stream.get());
+    };
+    const auto copy_out = [&](const CollectiveChunk& chunk,
+                              const GpuStream& stream) {
         copyFromRecvBuffer(
-            (void*)meta->segmentInfos[meta->rank].recv_buffer[bufferOffset],
-            pos, realSize, enq_stream.get());
-        launchReadDoneKernel(meta->halfReadsDevice + bufferOffset,
-                             enq_stream.get());
-
+            (void*)meta->segmentInfos[meta->rank].recv_buffer[chunk.half],
+            chunk.offset, chunk.size, stream.get());
+        launchReadDoneKernel(meta->halfReadsDevice + chunk.half, stream.get());
         ++meta->taskCount;
+    };
+
+    if (pipeline && !meta->pipelineDisabled && tensorSize > chunkSize) {
+        auto& copy_slot = copy_streams_[cudaTaskSlot];
+        if (!copy_slot) {
+            auto result = GpuStream::createNonBlocking(cuda_device_index_);
+            PG_ASSERT(result.has_value(),
+                      "create all-gather copy stream failed: ",
+                      result.error().message);
+            copy_slot.emplace(std::move(result).value());
+        }
+        const auto& copy_stream = *copy_slot;
+        const auto create_event = [&] {
+            auto result = GpuEvent::create(cuda_device_index_);
+            PG_ASSERT(result.has_value(),
+                      "create all-gather stage event failed: ",
+                      result.error().message);
+            return std::move(result).value();
+        };
+        // Stream waits capture an event's current recording. By the time a
+        // half is visited again, both waits for its earlier run are enqueued.
+        auto packed = std::array{create_event(), create_event()};
+        auto received = std::array{create_event(), create_event()};
+        auto copied = create_event();
+        PG_ASSERT_OK(copy_stream.waitEvent(event_start));
+        enqueueTwoHalfPipeline(
+            tensorSize, chunkSize, meta->taskCount % 2,
+            [&](const CollectiveChunk& chunk) {
+                pack(chunk, copy_stream);
+                PG_ASSERT_OK(packed[chunk.half].record(copy_stream));
+            },
+            [&](const CollectiveChunk& chunk) {
+                PG_ASSERT_OK(enq_stream.waitEvent(packed[chunk.half]));
+                submit(chunk);
+                PG_ASSERT_OK(received[chunk.half].record(enq_stream));
+            },
+            [&](const CollectiveChunk& chunk) {
+                PG_ASSERT_OK(copy_stream.waitEvent(received[chunk.half]));
+                copy_out(chunk, copy_stream);
+            });
+        // Join the copy stream back to the task stream before another
+        // collective can use this slot or the caller observes completion.
+        PG_ASSERT_OK(copied.record(copy_stream));
+        PG_ASSERT_OK(enq_stream.waitEvent(copied));
+    } else {
+        for (size_t pos = 0; pos < tensorSize;) {
+            const CollectiveChunk chunk{pos,
+                                        std::min(chunkSize, tensorSize - pos),
+                                        meta->taskCount % 2};
+            pack(chunk, enq_stream);
+            submit(chunk);
+            copy_out(chunk, enq_stream);
+            pos += chunk.size;
+        }
     }
 
     // Each CUDA task slot is paired with a dedicated enqueue stream. All chunks
