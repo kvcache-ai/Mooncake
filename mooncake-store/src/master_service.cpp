@@ -11609,10 +11609,15 @@ KvEventPublisher::Stats MasterService::GetKvEventStats() const {
     return kv_event_publisher_->GetStats();
 }
 
-auto MasterService::GetKvEventSnapshot(const TenantId& tenant_id)
+auto MasterService::GetKvEventSnapshot(const TenantId& tenant_id,
+                                       size_t first_stripe, size_t max_objects)
     -> tl::expected<KvEventSnapshot, ErrorCode> {
     if (!kv_events_enabled_) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    constexpr size_t kStripeCount = route::ObjectRoute::kStripeCount;
+    if (first_stripe >= kStripeCount || max_objects == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const TenantId& resolved_tenant = ResolveRequestTenantId(tenant_id);
     KvEventSnapshot snapshot;
@@ -11621,11 +11626,16 @@ auto MasterService::GetKvEventSnapshot(const TenantId& tenant_id)
     // with a larger sequence.
     snapshot.sequence = kv_event_publisher_->LastSequence();
     std::vector<KvEventPublisher::SnapshotObject> objects;
+    size_t stripe = first_stripe;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
         const metadata::Namespace* ns = namespaces_.Lookup(resolved_tenant);
-        if (ns != nullptr) {
-            for (auto object : ns->objects.ReadCursor()) {
+        if (ns == nullptr) {
+            stripe = kStripeCount;
+        }
+        for (; stripe < kStripeCount && objects.size() < max_objects;
+             ++stripe) {
+            for (auto object : ns->objects.ReadCursor(stripe, stripe + 1)) {
                 const uint8_t media = object.state().announced_kv_media;
                 if (media == 0) {
                     continue;
@@ -11635,6 +11645,9 @@ auto MasterService::GetKvEventSnapshot(const TenantId& tenant_id)
                                    metadata.session_id, media});
             }
         }
+    }
+    if (stripe < kStripeCount) {
+        snapshot.next_stripe = stripe;
     }
     snapshot.object_count = objects.size();
     snapshot.batch = kv_event_publisher_->EncodeStoredSnapshot(

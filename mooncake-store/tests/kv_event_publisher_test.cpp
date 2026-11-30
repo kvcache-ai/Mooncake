@@ -618,6 +618,25 @@ TEST(KvEventPublisherTest, SnapshotListsAnnouncedMediaUpToLastSequence) {
                                  ReplicateConfig{}));
     EXPECT_EQ(snapshot_keys(2), (std::vector<std::string>{"key-a", "key-b"}));
 
+    // Pages of whole stripes, one object or more each, add up to the listing.
+    std::vector<std::string> paged;
+    std::optional<size_t> cursor = 0;
+    while (cursor.has_value()) {
+        auto page = service.GetKvEventSnapshot(TenantId::Default(), *cursor, 1);
+        ASSERT_TRUE(page.has_value());
+        EXPECT_EQ(page->sequence, 2u);
+        auto payload = msgpack::unpack(page->batch.data(), page->batch.size());
+        for (uint32_t i = 0; i < EventCount(payload); ++i) {
+            paged.push_back(MsgpackString(
+                *FindMapValue(EventAt(payload, i), "object_key")));
+        }
+        ASSERT_TRUE(!page->next_stripe.has_value() ||
+                    *page->next_stripe > *cursor);
+        cursor = page->next_stripe;
+    }
+    std::sort(paged.begin(), paged.end());
+    EXPECT_EQ(paged, (std::vector<std::string>{"key-a", "key-b"}));
+
     ASSERT_TRUE(service.Remove("key-a", TenantId::Default(), true));
     ASSERT_TRUE(ReceivePayload(subscriber.sub, &payload));
     ExpectObjectEvent(FirstEvent(payload), "removed", "key-a");

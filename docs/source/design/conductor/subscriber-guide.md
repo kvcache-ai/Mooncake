@@ -128,20 +128,23 @@ counter to move backwards.
 
 A subscriber that joins after objects were stored, sees a gap, or sees the
 counter move backwards reconciles through `GET /kv_events/snapshot` on the
-master admin port. The response body is one batch in the stream's encoding,
-holding a `stored` event for every object and announced medium of the tenant,
-with `event_id` 0. The `Kv-Events-Sequence` header is the sequence of the last
-message sent before the master listed the objects.
+master admin port. Each page is one batch in the stream's encoding, holding a
+`stored` event for every object and announced medium in the page, with
+`event_id` 0. The `Kv-Events-Sequence` header of the first page is the sequence
+of the last message sent before the master listed any object, and
+`Kv-Events-Next-Cursor` names the next page.
 
-1. Messages read before the request is sent are covered by the snapshot and can
-   be discarded.
-2. Drop the state held for that `backend_id + tenant_id` and apply the batch.
-3. Discard live messages at or below `Kv-Events-Sequence` and apply the rest in
-   order. A gap above it calls for another snapshot.
+1. Messages read before the first request is sent are covered by the snapshot
+   and can be discarded.
+2. Drop the state held for that `backend_id + tenant_id` and apply every page.
+3. Discard live messages at or below the first page's `Kv-Events-Sequence` and
+   apply the rest in order. A gap above it calls for another snapshot.
 
 The master reads the sequence before it lists the objects, and a change to an
 object's announced media is queued under that object's lock, so every change
-the listing misses is published with a higher sequence.
+the listing misses is published with a higher sequence. A page walks whole
+metadata stripes and a key never changes stripe, so each object is listed at
+most once.
 
 ## Observability
 
@@ -154,6 +157,7 @@ the listing misses is published with a higher sequence.
 | `published_events` | Events inside those messages |
 | `dropped_events` | Events dropped by a full queue; each leaves a sequence gap |
 | `skipped_keyless_events` | Per-object events suppressed because no `object_key` was available |
+| `last_sequence` | Sequence of the last message sent, or reserved for a dropped event |
 
 A nonzero `skipped_keyless_events` with `kv_events_emit_object_key=false` is
 expected: that flag suppresses all `stored` and `removed` events, leaving only

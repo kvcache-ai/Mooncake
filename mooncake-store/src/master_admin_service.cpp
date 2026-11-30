@@ -1,6 +1,7 @@
 #include "master_admin_service.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -612,9 +613,24 @@ struct HttpKvEventsStatusResponse {
     uint64_t published_events{0};
     uint64_t dropped_events{0};
     uint64_t skipped_keyless_events{0};
+    uint64_t last_sequence{0};
 };
 YLT_REFL(HttpKvEventsStatusResponse, enabled, published_batches,
-         published_events, dropped_events, skipped_keyless_events);
+         published_events, dropped_events, skipped_keyless_events,
+         last_sequence);
+
+constexpr size_t kKvSnapshotDefaultPageObjects = 50000;
+constexpr size_t kKvSnapshotMaxPageObjects = 200000;
+
+// An absent parameter keeps `*value`; anything but a decimal number fails.
+static bool ParseSizeQuery(std::string_view text, size_t* value) {
+    if (text.empty()) {
+        return true;
+    }
+    const auto [end, ec] =
+        std::from_chars(text.data(), text.data() + text.size(), *value);
+    return ec == std::errc() && end == text.data() + text.size();
+}
 
 void MasterAdminServer::HandleKvEventsStatus(
     coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
@@ -627,16 +643,28 @@ void MasterAdminServer::HandleKvEventsStatus(
             payload.published_events = stats.published_events;
             payload.dropped_events = stats.dropped_events;
             payload.skipped_keyless_events = stats.skipped_keyless_events;
+            payload.last_sequence = stats.last_sequence;
             WriteJsonResponse(resp, coro_http::status_type::ok, payload);
         });
 }
 
 void MasterAdminServer::HandleKvEventsSnapshot(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    size_t cursor = 0;
+    size_t limit = kKvSnapshotDefaultPageObjects;
+    if (!ParseSizeQuery(req.get_query_value("cursor"), &cursor) ||
+        !ParseSizeQuery(req.get_query_value("limit"), &limit) || limit == 0) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "cursor and limit must be decimal numbers, limit "
+                           "at least 1");
+        return;
+    }
+    limit = std::min(limit, kKvSnapshotMaxPageObjects);
     WithActiveService(
         resp, [&](const std::shared_ptr<WrappedMasterService>& service) {
             auto result = service->GetKvEventSnapshotForAdmin(
-                req.get_decode_query_value("tenant_id"));
+                req.get_decode_query_value("tenant_id"), cursor, limit);
             if (!result) {
                 WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
                                    result.error());
@@ -647,6 +675,10 @@ void MasterAdminServer::HandleKvEventsSnapshot(
                             std::to_string(result->sequence));
             resp.add_header("Kv-Events-Objects",
                             std::to_string(result->object_count));
+            if (result->next_stripe.has_value()) {
+                resp.add_header("Kv-Events-Next-Cursor",
+                                std::to_string(*result->next_stripe));
+            }
             resp.set_status_and_content(coro_http::status_type::ok,
                                         std::move(result->batch));
         });

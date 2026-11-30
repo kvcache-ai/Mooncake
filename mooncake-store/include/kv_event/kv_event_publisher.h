@@ -54,6 +54,7 @@ class KvEventPublisher {
         uint64_t published_events{0};
         uint64_t dropped_events{0};
         uint64_t skipped_keyless_events{0};
+        uint64_t last_sequence{0};
     };
     Stats GetStats() const;
 
@@ -143,6 +144,7 @@ class KvEventPublisher {
         uint64_t published_events{0};
         uint64_t dropped_events{0};
         uint64_t skipped_keyless_events{0};
+        uint64_t last_sequence{0};
     };
     Stats GetStats() const { return {}; }
 

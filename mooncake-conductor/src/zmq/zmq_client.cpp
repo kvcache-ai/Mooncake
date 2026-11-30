@@ -796,66 +796,101 @@ std::string ZMQClient::RebuildFromSnapshot() {
     const auto started = std::chrono::steady_clock::now();
     std::string_view base = config_.replay_endpoint;
     while (base.ends_with('/')) base.remove_suffix(1);
-    const std::string url =
+    const std::string url_prefix =
         std::string(base) +
-        "/kv_events/snapshot?tenant_id=" + PercentEncode(config_.tenant_id);
-
-    coro_http::coro_http_client client;
-    client.set_conn_timeout(config_.replay_timeout);
-    client.set_req_timeout(config_.replay_recovery_timeout);
-    auto response = client.get(url);
-    if (response.net_err) {
-        return "GET " + url + " failed: " + response.net_err.message();
-    }
-    if (response.status != 200) {
-        return "GET " + url + " returned HTTP " +
-               std::to_string(response.status) + ": " +
-               std::string(response.resp_body.substr(0, 256));
-    }
-    std::optional<int64_t> sequence;
-    for (const auto& header : response.resp_headers) {
-        if (!HeaderNameEquals(header.name, "Kv-Events-Sequence")) continue;
-        int64_t value = 0;
-        const auto [end, ec] =
-            std::from_chars(header.value.data(),
-                            header.value.data() + header.value.size(), value);
-        if (ec == std::errc() &&
-            end == header.value.data() + header.value.size() && value >= 0) {
-            sequence = value;
-        }
-    }
-    if (!sequence.has_value()) {
-        return "snapshot response has no valid Kv-Events-Sequence header";
-    }
-    auto decoded = DecodeMooncakeEventBatch(response.resp_body.data(),
-                                            response.resp_body.size());
-    if (!decoded.ok) {
-        return "failed to decode snapshot: " + decoded.error;
-    }
+        "/kv_events/snapshot?tenant_id=" + PercentEncode(config_.tenant_id) +
+        "&cursor=";
     if (event_handler_ == nullptr) {
         return "event handler is nil";
     }
 
-    ResetSourceForSnapshot("rebuilding from the master snapshot");
-    if (auto err = event_handler_->HandleBatch(
-            decoded.batch, {.publisher_kind = config_.publisher_kind,
-                            .endpoint = config_.endpoint,
-                            .topic = "",
-                            .sequence = *sequence});
-        !err.empty()) {
-        return "failed to apply snapshot: " + err;
+    coro_http::coro_http_client client;
+    client.set_conn_timeout(config_.replay_timeout);
+    client.set_req_timeout(config_.replay_recovery_timeout);
+    // The first page's sequence is taken before any page is listed, so it
+    // anchors the whole snapshot.
+    std::optional<int64_t> anchor;
+    std::optional<uint64_t> cursor = 0;
+    size_t pages = 0;
+    size_t events = 0;
+    while (cursor.has_value()) {
+        if (stop_requested_.load()) {
+            return "client is stopping";
+        }
+        const std::string url = url_prefix + std::to_string(*cursor);
+        auto response = client.get(url);
+        if (response.net_err) {
+            return "GET " + url + " failed: " + response.net_err.message();
+        }
+        if (response.status != 200) {
+            return "GET " + url + " returned HTTP " +
+                   std::to_string(response.status) + ": " +
+                   std::string(response.resp_body.substr(0, 256));
+        }
+        std::optional<int64_t> sequence;
+        cursor.reset();
+        for (const auto& header : response.resp_headers) {
+            const bool is_sequence =
+                HeaderNameEquals(header.name, "Kv-Events-Sequence");
+            if (!is_sequence &&
+                !HeaderNameEquals(header.name, "Kv-Events-Next-Cursor")) {
+                continue;
+            }
+            uint64_t value = 0;
+            const char* last = header.value.data() + header.value.size();
+            const auto [end, ec] =
+                std::from_chars(header.value.data(), last, value);
+            if (ec != std::errc() || end != last ||
+                value > static_cast<uint64_t>(
+                            std::numeric_limits<int64_t>::max())) {
+                return "snapshot response has an invalid " +
+                       std::string(header.name) + " header";
+            }
+            if (is_sequence) {
+                sequence = static_cast<int64_t>(value);
+            } else {
+                cursor = value;
+            }
+        }
+        if (!sequence.has_value()) {
+            return "snapshot response has no Kv-Events-Sequence header";
+        }
+        if (!anchor.has_value()) {
+            anchor = sequence;
+        } else if (*sequence < *anchor) {
+            return "the master's sequence moved backwards between pages";
+        }
+        auto decoded = DecodeMooncakeEventBatch(response.resp_body.data(),
+                                                response.resp_body.size());
+        if (!decoded.ok) {
+            return "failed to decode snapshot page: " + decoded.error;
+        }
+
+        if (pages == 0) {
+            ResetSourceForSnapshot("rebuilding from the master snapshot");
+        }
+        snapshot_source_reset_ = false;
+        if (auto err = event_handler_->HandleBatch(
+                decoded.batch, {.publisher_kind = config_.publisher_kind,
+                                .endpoint = config_.endpoint,
+                                .topic = "",
+                                .sequence = *anchor});
+            !err.empty()) {
+            return "failed to apply snapshot page: " + err;
+        }
+        ++pages;
+        events += decoded.batch.events.size();
     }
     {
         std::unique_lock lock(mu_);
-        last_seq_ = *sequence;
+        last_seq_ = *anchor;
         snapshot_pending_ = false;
     }
-    snapshot_source_reset_ = false;
     snapshot_rebuilds_.fetch_add(1);
     LOG(INFO) << "Rebuilt source from the master snapshot service="
-              << config_.cache_pool_key
-              << " events=" << decoded.batch.events.size()
-              << " sequence=" << *sequence << " elapsed_ms="
+              << config_.cache_pool_key << " pages=" << pages
+              << " events=" << events << " sequence=" << *anchor
+              << " elapsed_ms="
               << std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - started)
                      .count();

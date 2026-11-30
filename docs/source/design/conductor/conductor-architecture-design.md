@@ -146,8 +146,8 @@ empty.
   `GET /kv_events/snapshot` instead: when the subscription starts or
   reconnects, on a gap, when the sequence moves backwards, and when an engine
   registers the same context. The client retracts the source's entries,
-  applies the snapshot, drops live messages up to the snapshot's sequence, and
-  continues from there. A failed snapshot request is retried after the
+  applies the snapshot page by page, drops live messages up to the first
+  page's sequence, and continues from there. A failed snapshot request is retried after the
   reconnect delay, with the source's entries retracted meanwhile.
 - Without a replay endpoint, and for a Mooncake publisher without the master's
   admin endpoint, a gap cannot be recovered.

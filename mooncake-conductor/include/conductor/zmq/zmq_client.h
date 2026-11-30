@@ -183,7 +183,8 @@ class ZMQClient {
     // Snapshot rebuilds of a Mooncake source.
     bool snapshot_pending_ = false;
     std::chrono::steady_clock::time_point next_snapshot_attempt_{};
-    // Loop thread only: entries were dropped for the pending rebuild.
+    // Loop thread only: the source's entries were retracted and no snapshot
+    // page has been applied since.
     bool snapshot_source_reset_ = false;
     std::atomic<int64_t> snapshot_rebuilds_{0};
     // Counters updated when a transport sequence skips one or more events.

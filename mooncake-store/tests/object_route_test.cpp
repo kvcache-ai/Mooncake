@@ -592,6 +592,22 @@ TEST(ObjectRouteTest, ReadCursorVisitsEveryObjectOnce) {
     }
     EXPECT_EQ(Sorted(keys), Sorted(expected));
 
+    // Cursors over adjacent stripe ranges split the same walk.
+    std::vector<std::string> ranged;
+    const size_t half = ObjectRoute::kStripeCount / 2;
+    for (const auto& [first, end] :
+         {std::pair<size_t, size_t>{0, half},
+          std::pair<size_t, size_t>{half, ObjectRoute::kStripeCount}}) {
+        for (auto object : route.ReadCursor(first, end)) {
+            const size_t stripe =
+                ObjectRouteTestPeer::StripeIndex(object.key());
+            EXPECT_GE(stripe, first);
+            EXPECT_LT(stripe, end);
+            ranged.push_back(object.key());
+        }
+    }
+    EXPECT_EQ(Sorted(ranged), Sorted(expected));
+
     // Named, since a temporary route would go before the loop body runs.
     const ObjectRoute empty;
     size_t count = 0;

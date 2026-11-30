@@ -537,15 +537,21 @@ class FakeMasterAdmin {
                 std::lock_guard<std::mutex> lock(mu_);
                 ++requests_;
                 tenant_ = req.get_decode_query_value("tenant_id");
-                if (failing_) {
+                const size_t page =
+                    std::stoul(std::string(req.get_query_value("cursor")));
+                if (failing_ || page >= pages_.size()) {
                     resp.set_status_and_content(
                         coro_http::status_type::service_unavailable, "down");
                     return;
                 }
                 resp.add_header("Kv-Events-Sequence",
-                                std::to_string(sequence_));
+                                std::to_string(pages_[page].first));
+                if (page + 1 < pages_.size()) {
+                    resp.add_header("Kv-Events-Next-Cursor",
+                                    std::to_string(page + 1));
+                }
                 resp.set_status_and_content(coro_http::status_type::ok,
-                                            std::string(batch_));
+                                            std::string(pages_[page].second));
             });
         server_.async_start();
     }
@@ -557,9 +563,13 @@ class FakeMasterAdmin {
     }
 
     void SetSnapshot(int64_t sequence, std::string batch) {
+        SetPages({{sequence, std::move(batch)}});
+    }
+
+    // Each page is served with its own sequence; cursor N names page N.
+    void SetPages(std::vector<std::pair<int64_t, std::string>> pages) {
         std::lock_guard<std::mutex> lock(mu_);
-        sequence_ = sequence;
-        batch_ = std::move(batch);
+        pages_ = std::move(pages);
     }
 
     void SetFailing(bool failing) {
@@ -580,8 +590,7 @@ class FakeMasterAdmin {
    private:
     coro_http::coro_http_server server_;
     std::mutex mu_;
-    int64_t sequence_ = 0;
-    std::string batch_;
+    std::vector<std::pair<int64_t, std::string>> pages_;
     bool failing_ = false;
     size_t requests_ = 0;
     std::string tenant_;
@@ -1415,6 +1424,32 @@ TEST(ZMQClient, MooncakeSnapshotRebuildsSourceBeforeLaterMessages) {
     EXPECT_EQ(client.GetLastSequence(), 11);
     EXPECT_EQ(client.GetSnapshotRebuilds(), 1);
     EXPECT_FALSE(client.IsStale());
+    client.Stop();
+}
+
+TEST(ZMQClient, MooncakeSnapshotAppliesEveryPageAfterOneReset) {
+    MockPublisher publisher;
+    FakeMasterAdmin master;
+    master.SetPages({{10, PackMooncakeStoredBatch(0, 100)},
+                     {12, PackMooncakeStoredBatch(0, 200)},
+                     {15, PackMooncakeStoredBatch(0, 300)}});
+    auto handler = std::make_shared<MockEventHandler>();
+    const auto config = MooncakeSnapshotConfig(publisher, master);
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 1; },
+                          std::chrono::seconds(2)));
+    EXPECT_EQ(master.Requests(), 3u);
+    // Every page is applied under the first page's sequence, after a single
+    // retraction.
+    EXPECT_EQ(handler->CountBatches(10, endpoint), 3u);
+    EXPECT_EQ(handler->ResetNotificationCount(), 1u);
+    EXPECT_EQ(client.GetLastSequence(), 10);
+    ASSERT_TRUE(PublishUntilHandled(*handler, 11, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(11, 11), 11);
+    }));
     client.Stop();
 }
 

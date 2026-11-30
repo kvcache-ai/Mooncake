@@ -240,6 +240,7 @@ KvEventPublisher::Stats KvEventPublisher::GetStats() const {
     stats.published_events = published_events_.load();
     stats.dropped_events = dropped_events_.load();
     stats.skipped_keyless_events = skipped_keyless_events_.load();
+    stats.last_sequence = LastSequence();
     return stats;
 }
 

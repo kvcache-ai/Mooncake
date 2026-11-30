@@ -224,7 +224,8 @@ curl http://localhost:9003/kv_events/status
   "published_batches": 1024,
   "published_events": 65536,
   "dropped_events": 0,
-  "skipped_unparsed_keys": 3
+  "skipped_unparsed_keys": 3,
+  "last_sequence": 1024
 }
 ```
 
@@ -234,27 +235,37 @@ curl http://localhost:9003/kv_events/status
 - `published_events` (integer): Total published events
 - `dropped_events` (integer): Events dropped due to queue pressure
 - `skipped_unparsed_keys` (integer): Events skipped because the key could not be parsed
+- `last_sequence` (integer): ZMQ sequence of the last message sent, or reserved for a dropped event
 
 #### `/kv_events/snapshot`
-Return the media announced for every object of a tenant as one batch of
-`stored` events, for a subscriber that rebuilds its view of the KV event stream.
+Return the media announced for the objects of a tenant as `stored` events, one
+page at a time, for a subscriber that rebuilds its view of the KV event stream.
 
 **Method**: `GET`
-**Parameters**: `tenant_id` (query parameter, optional, default `default`)
+**Parameters** (query):
+- `tenant_id` (optional, default `default`)
+- `cursor` (optional, default `0`): where the page starts; pass the previous
+  page's `Kv-Events-Next-Cursor`
+- `limit` (optional, default `50000`, at most `200000`): the page stops after
+  the metadata stripe that brings it to this many objects
+
 **Content-Type**: `application/msgpack`
 **Response**: One batch in the KV event stream's encoding. Every event has
 `event_id` 0.
 
 **Headers**:
-- `Kv-Events-Sequence`: ZMQ sequence of the last message sent before the objects
-  were listed. Apply the batch, then the live messages above this sequence.
-- `Kv-Events-Objects`: Number of objects in the batch
+- `Kv-Events-Sequence`: ZMQ sequence of the last message sent before this page
+  was listed. The first page's value anchors the snapshot: apply every page,
+  then the live messages above it.
+- `Kv-Events-Objects`: Number of objects in the page
+- `Kv-Events-Next-Cursor`: Cursor of the next page; absent on the last page
 
-Returns `409` when KV events are disabled.
+Returns `400` for a malformed `cursor` or `limit` and `409` when KV events are
+disabled.
 
 **Example**:
 ```bash
-curl -sD - -o snapshot.msgpack "http://localhost:9003/kv_events/snapshot?tenant_id=default"
+curl -sD - -o page0.msgpack "http://localhost:9003/kv_events/snapshot?tenant_id=default&cursor=0"
 ```
 
 ### Data Management Endpoints
