@@ -76,7 +76,8 @@ struct RemoteCopyRegion {
     SegmentID segmentId{};
 };
 
-const RemoteCopyRegion *FindRemoteCopyRegion(const std::map<uint64_t, RemoteCopyRegion> &regions, uint64_t address)
+template <typename Region>
+const Region *FindCopyRegion(const std::map<uint64_t, Region> &regions, uint64_t address)
 {
     const auto next = regions.upper_bound(address);
     if (next == regions.begin()) {
@@ -433,7 +434,7 @@ Status MemoryEngine::Impl::MapPeerRegion(uint32_t rank, PeerMapping &peer, const
     if (role == RegionRole::User) {
         const auto next = mRemoteCopyRegions.lower_bound(region.address);
         if ((next != mRemoteCopyRegions.end() && next->first - region.address < region.size) ||
-            FindRemoteCopyRegion(mRemoteCopyRegions, region.address)) [[unlikely]] {
+            FindCopyRegion(mRemoteCopyRegions, region.address)) [[unlikely]] {
             LOG(ERROR) << "MemoryEngine remote region overlaps a mapped region, registration ID:" << mId
                        << ", rank:" << mRank << ", peer rank:" << rank << ", bytes:" << region.size << ".";
             return Status::InvalidEntry("MemoryEngine remote GVA routing would be ambiguous");
@@ -763,11 +764,14 @@ MemoryEngineCopyResult MemoryEngine::Impl::PlanCopy(const MemoryEngineCopyEntry 
         return MemoryEngineCopyResult::InvalidArgument;
     }
 
-    // Use the destination segment for WRITE, or the source segment for a peer READ.
-    const auto *targetPeer = FindRemoteCopyRegion(mRemoteCopyRegions, targetAddress);
-    const auto *sourcePeer = targetPeer ? nullptr : FindRemoteCopyRegion(mRemoteCopyRegions, sourceAddress);
+    const auto *targetPeer = FindCopyRegion(mRemoteCopyRegions, targetAddress);
+    const auto *sourcePeer = targetPeer ? nullptr : FindCopyRegion(mRemoteCopyRegions, sourceAddress);
     const auto *peer = targetPeer ? targetPeer : sourcePeer;
-    const bool read = sourcePeer != nullptr;
+    const auto *localSource = peer ? nullptr : FindCopyRegion(mLocalRegions, sourceAddress);
+    // Route local readback through the registered GVA in target_offset.
+    const bool localRead = localSource && localSource->state == RegionState::Published &&
+                           !FindCopyRegion(mLocalRegions, targetAddress);
+    const bool read = sourcePeer != nullptr || localRead;
     Request request{};
     request.opcode = read ? Request::READ : Request::WRITE;
     request.source = read ? entry.dst : const_cast<void *>(entry.src);
