@@ -33,7 +33,8 @@ namespace tent {
 namespace {
 
 constexpr size_t RPC_SERVER_THREADS = 4;
-constexpr uint64_t HYBM_GLOBAL_GVM_START_ADDR = 0x340000000000UL;
+// Use the common DEFAULT range starting after the A5 offload window.
+constexpr uint64_t GVA_RESERVE_BASE = 0x360000000000UL;
 
 enum class MemberState { Pending, Registered, Joining, Joined, Leaving };
 constexpr std::array MEMBER_STATE_NAMES{"Pending", "Registered", "Joining", "Joined", "Leaving"};
@@ -371,7 +372,7 @@ Status MemoryEngineServer::Impl::Register(const RegisterRequest &request, Regist
                    << ", cluster device window bytes:" << mLayout.deviceWindow << ".";
         return Status::InvalidArgument("MemoryEngine rank layout differs from registered server layout");
     }
-    response.gvaBase = HYBM_GLOBAL_GVM_START_ADDR;
+    response.gvaBase = GVA_RESERVE_BASE;
     auto found = mRegistrations.find(request.id);
     if (found != mRegistrations.end()) {
         if (found->second.callback != request.callbackAddress ||
