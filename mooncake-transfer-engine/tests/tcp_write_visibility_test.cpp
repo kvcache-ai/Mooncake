@@ -74,6 +74,8 @@ void tcpTransportSetSessionProgressHookForTest(
 void tcpTransportSetStartTransferMetadataHookForTest(
     void (*hook)() noexcept) noexcept;
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept;
+size_t tcpTransportOneShotSessionCountForTest(
+    const Transport* transport) noexcept;
 }  // namespace mooncake
 #endif
 
@@ -2076,7 +2078,8 @@ TEST(TcpWriteVisibilityTest, UnpooledParallelBatchSubmitCompletesCleanly) {
     auto engine = std::make_unique<TransferEngine>(false);
     ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.2:17998", "127.0.0.2", 17998),
               0);
-    ASSERT_NE(engine->installTransport("tcp", nullptr), nullptr);
+    auto* tcp_transport = engine->installTransport("tcp", nullptr);
+    ASSERT_NE(tcp_transport, nullptr);
     ASSERT_EQ(engine->registerLocalMemory(pool.data(), pool.size(), "cpu:0"),
               0);
     const auto seg_id = engine->openSegment(engine->getLocalIpAndPort());
@@ -2111,6 +2114,10 @@ TEST(TcpWriteVisibilityTest, UnpooledParallelBatchSubmitCompletesCleanly) {
                    pool.data() + (kNumSlices + i) * kSliceBytes, kSliceBytes),
             0);
     }
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+    EXPECT_EQ(tcpTransportOneShotSessionCountForTest(tcp_transport), 0u)
+        << "normal unpooled completions must drain one_shot_sessions to empty";
+#endif
 }
 
 // Mixed-version quadrant: a pooled legacy (v1) initiator against the current

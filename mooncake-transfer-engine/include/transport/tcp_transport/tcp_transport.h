@@ -525,6 +525,8 @@ class TcpTransport : public Transport {
 
 #ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
     friend bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept;
+    friend size_t tcpTransportOneShotSessionCountForTest(
+        const Transport *transport) noexcept;
 #endif
 };
 }  // namespace mooncake

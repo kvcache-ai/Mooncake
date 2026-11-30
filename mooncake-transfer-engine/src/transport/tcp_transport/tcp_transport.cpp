@@ -269,6 +269,14 @@ size_t tcpTransportStagingBufferAllocationCountForTest() noexcept {
 size_t tcpTransportStagingDeviceQueryCountForTest() noexcept {
     return staging_device_query_count.load(std::memory_order_relaxed);
 }
+
+size_t tcpTransportOneShotSessionCountForTest(
+    const Transport* transport) noexcept {
+    const auto* tcp = dynamic_cast<const TcpTransport*>(transport);
+    if (!tcp || !tcp->lane_state_) return 0;
+    std::lock_guard<std::mutex> lock(tcp->lane_state_->mutex);
+    return tcp->lane_state_->one_shot_sessions.size();
+}
 #endif
 
 #include "tcp_transport_session_impl.h"
@@ -933,6 +941,7 @@ void TcpTransport::startTransferWithSocket(
         asio::dispatch(executor, [state, entry, finish_on_executor, source_addr,
                                   dest_addr, length, opcode, target_id,
                                   use_v2]() noexcept {
+            std::shared_ptr<ClientSession> session;
             bool failed = false;
             {
                 std::lock_guard<std::mutex> lock(entry->mutex);
@@ -942,7 +951,7 @@ void TcpTransport::startTransferWithSocket(
                 }
                 try {
                     std::weak_ptr<OneShotSession> weak_entry(entry);
-                    auto session = std::make_shared<ClientSession>(
+                    session = std::make_shared<ClientSession>(
                         entry->socket, use_v2,
                         [state, weak_entry, finish_on_executor](
                             TransferStatusEnum status, bool) noexcept {
@@ -951,6 +960,30 @@ void TcpTransport::startTransferWithSocket(
                             }
                         });
                     entry->session = session;
+                } catch (const std::exception& e) {
+                    LOG(ERROR) << "TcpTransport::startTransfer encountered an "
+                                  "exception. Slice details - source_addr: "
+                               << source_addr << ", length: " << length
+                               << ", opcode: " << (int)opcode
+                               << ", target_id: " << target_id
+                               << ". Exception: " << e.what();
+                    failed = true;
+                } catch (...) {
+                    LOG(ERROR) << "TcpTransport::startTransfer encountered an "
+                                  "unknown exception. Slice details - "
+                                  "source_addr: "
+                               << source_addr << ", length: " << length
+                               << ", opcode: " << (int)opcode
+                               << ", target_id: " << target_id;
+                    failed = true;
+                }
+            }
+            if (!failed && session) {
+                // Invoke initiate() after releasing entry->mutex so even a
+                // synchronous terminal callback into finish_on_executor cannot
+                // re-enter entry->mutex. Shutdown's cancel runs on this same
+                // executor, so it cannot race with initiate() here.
+                try {
                     session->initiate(source_addr, dest_addr, length, opcode);
                 } catch (const std::exception& e) {
                     LOG(ERROR) << "TcpTransport::startTransfer encountered an "
