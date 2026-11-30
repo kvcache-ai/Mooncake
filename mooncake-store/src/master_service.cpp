@@ -10700,8 +10700,9 @@ tl::expected<void, ErrorCode> MasterService::MarkTaskToComplete(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto write_access = task_manager_.get_write_access();
-    ErrorCode err = write_access.complete_task(client_id, request.id,
-                                               request.status, request.message);
+    ErrorCode err = write_access.complete_task(
+        client_id, request.id, request.status, request.message,
+        request.target_allocation_failed.value_or(false));
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "task_id=" << request.id
                    << ", error=complete_task_failed";
@@ -11022,8 +11023,9 @@ void MasterService::FinishDrainJobCancellation(DrainJob& job) {
 }
 
 std::optional<std::string> MasterService::SelectDrainTargetForKey(
-    const std::vector<std::string>& existing_segments,
-    const std::string& source_segment, const CreateDrainJobRequest& request) {
+    const std::vector<std::string>& existing_segments, size_t object_size,
+    const std::string& source_segment, const CreateDrainJobRequest& request,
+    const std::unordered_set<std::string>* failed_targets) {
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     std::vector<std::string> candidate_segments = request.target_segments;
     if (candidate_segments.empty()) {
@@ -11036,6 +11038,9 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
     double best_util = std::numeric_limits<double>::max();
     std::optional<std::string> best_target;
     for (const auto& candidate : candidate_segments) {
+        if (failed_targets && failed_targets->contains(candidate)) {
+            continue;
+        }
         if (std::find(request.segments.begin(), request.segments.end(),
                       candidate) != request.segments.end()) {
             continue;
@@ -11051,7 +11056,7 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
         size_t used = 0, capacity = 0;
         if (segment_access.QuerySegments(candidate, used, capacity) !=
                 ErrorCode::OK ||
-            capacity == 0) {
+            capacity == 0 || used > capacity || object_size > capacity - used) {
             continue;
         }
         const double util =
@@ -11065,24 +11070,33 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
 }
 
 void MasterService::RefreshDrainJobTasks(DrainJob& job) {
-    std::vector<std::pair<UUID, TaskStatus>> finished_tasks;
+    struct FinishedTask {
+        UUID id;
+        TaskStatus status;
+        bool target_allocation_failed;
+    };
+    std::vector<FinishedTask> finished_tasks;
     {
         auto read_access = task_manager_.get_read_access();
         for (const auto& [task_id, _] : job.active_tasks) {
-            const auto status = read_access.find_task_status_by_id(task_id);
+            bool target_allocation_failed = false;
+            const auto status = read_access.find_task_status_by_id(
+                task_id, &target_allocation_failed);
             if (!status) {
                 // Drain tasks are retained until observed. A missing task
                 // gives no evidence that its worker has stopped.
                 LOG(ERROR) << "Drain task disappeared: " << task_id;
             } else if (is_finished_status(*status)) {
-                finished_tasks.emplace_back(task_id, *status);
+                finished_tasks.push_back(
+                    {task_id, *status, target_allocation_failed});
             }
         }
     }
     std::vector<UUID> finished_task_ids;
     finished_task_ids.reserve(finished_tasks.size());
 
-    for (const auto& [task_id, status] : finished_tasks) {
+    for (const auto& [task_id, status, target_allocation_failed] :
+         finished_tasks) {
         auto& active_task = job.active_tasks.at(task_id);
         auto& candidate = active_task.candidate;
         if (status != TaskStatus::SUCCESS) {
@@ -11103,8 +11117,18 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
             job.succeeded_units++;
             job.migrated_bytes += active_task.bytes;
         }
+        if (target_allocation_failed && job.plan &&
+            !DrainJobStopRequested(job)) {
+            if (!candidate.failed_targets) {
+                candidate.failed_targets =
+                    std::make_unique<std::unordered_set<std::string>>();
+            }
+            candidate.failed_targets->insert(std::move(active_task.target));
+            job.plan->ready.push_back(std::move(candidate));
+            continue;
+        }
         const bool failed =
-            status == TaskStatus::FAILED ||
+            (status == TaskStatus::FAILED && !target_allocation_failed) ||
             (status == TaskStatus::CANCELED && !DrainJobStopRequested(job));
         if (failed && RecordDrainFailure(job, candidate)) {
             job.plan->ready.push_back(std::move(candidate));
@@ -11166,6 +11190,7 @@ tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
     if (candidate.object.generation != accessor.Generation()) {
         candidate.object.generation = accessor.Generation();
         candidate.failed_attempts = 0;
+        candidate.failed_targets.reset();
     }
 
     const auto& state = accessor.GetState();
@@ -11190,11 +11215,15 @@ tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    auto target = SelectDrainTargetForKey(segments, source, request);
+    const size_t object_size = metadata.TotalLength();
+    auto target = SelectDrainTargetForKey(
+        segments, object_size, source, request, candidate.failed_targets.get());
     if (!target) {
+        // The delayed queue gives targets time to recover before retrying.
+        candidate.failed_targets.reset();
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    return DrainMove{std::move(*target), metadata.TotalLength()};
+    return DrainMove{std::move(*target), object_size};
 }
 
 void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
@@ -11238,7 +11267,8 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
                                    source_segment, move->target, true);
         if (task_id) {
             job.active_tasks.emplace(
-                *task_id, ActiveDrainTask{std::move(candidate), move->bytes});
+                *task_id, ActiveDrainTask{std::move(candidate), move->bytes,
+                                          std::move(move->target)});
             continue;
         }
 
