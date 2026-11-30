@@ -249,9 +249,9 @@ Set `"data_manager_version": "v2"` at the root of the file supplied through
 SSD tiers. Cross-node I/O requires DRAM registration with Transfer Engine,
 which is enabled by default.
 
-- [V2 configuration reference](gh-file:mooncake-store/conf/datamanager_v2_configuration.md)
-- [Full DRAM and SSD configuration example](gh-file:mooncake-store/conf/datamanager_v2_full_example.json)
-- [Allocator node capacity](gh-file:mooncake-store/conf/datamanager_v2_allocator_capacity.md)
-- [DataManager interface](gh-file:mooncake-store-p2p/include/p2p/client/data_manager.h)
-- [V2 implementation](gh-dir:mooncake-store-p2p/src/p2p/client/data_manager/v2)
-- [V2 component tests](gh-dir:mooncake-store/tests/p2p/v2)
+- [V2 configuration reference](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store/conf/datamanager_v2_configuration.md)
+- [Full DRAM and SSD configuration example](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store/conf/datamanager_v2_full_example.json)
+- [Allocator node capacity](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store/conf/datamanager_v2_allocator_capacity.md)
+- [DataManager interface](https://github.com/kvcache-ai/Mooncake/blob/P2P-Mooncake-Store/mooncake-store-p2p/include/p2p/client/data_manager.h)
+- [V2 implementation](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store-p2p/src/p2p/client/data_manager/v2)
+- [V2 component tests](https://github.com/kvcache-ai/Mooncake/tree/P2P-Mooncake-Store/mooncake-store/tests/p2p/v2)
