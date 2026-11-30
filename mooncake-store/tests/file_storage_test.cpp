@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <unordered_set>
 #include <variant>
 #include <string>
@@ -38,6 +39,18 @@
 #include "utils/common.h"
 
 namespace mooncake {
+
+int64_t SerializedCounterValue(const std::string& name) {
+    std::istringstream metrics(
+        MasterMetricManager::instance().serialize_metrics());
+    std::string line;
+    while (std::getline(metrics, line)) {
+        if (line.starts_with(name + " ")) {
+            return std::stoll(line.substr(name.size() + 1));
+        }
+    }
+    return 0;
+}
 
 void SetEnv(const std::string& key, const std::string& value) {
     setenv(key.c_str(), value.c_str(), 1);
@@ -418,6 +431,68 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    // Offloading an object must not lease it: a leased object cannot be
+    // evicted, so with SSD offload on, DRAM fills with leased objects and
+    // puts fail.
+    void RunOffloadLeaseScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(60 * 1000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "offload-lease-key";
+        auto* buffer = allocator.allocate(kSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kSize);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<Slice> slices{{buffer, kSize}};
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        allocator.deallocate(buffer, kSize);
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/offload_lease";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+
+        std::vector<OffloadTaskItem> tasks;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        ASSERT_TRUE(
+            backend->GetObjectDataSize(TenantId::Default().MakeScopedKey(key)));
+
+        // A non-forced remove is refused while the object holds a lease.
+        EXPECT_TRUE(client->Remove(key));
+
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
     void RunOrdinaryRemoveAllReclaimScenario(StorageBackendType backend_type) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
@@ -788,6 +863,7 @@ class FileStorageTest : public ::testing::Test {
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = 2;
         bucket_config.flush_partial_buckets = false;
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
         std::shared_ptr<BucketStorageBackend> backend;
         if (capacity_limit) {
             backend =
@@ -1750,6 +1826,14 @@ class FileStorageTest : public ::testing::Test {
 
         // Put the same key again: the dangling replica must be evicted and the
         // Put must really store new data.
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         void* buf = allocator.allocate(512);
         ASSERT_NE(buf, nullptr);
         std::string updated(512, 'y');
@@ -1761,6 +1845,14 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(put.has_value())
             << "Put over a dangling replica failed: " << toString(put.error());
         allocator.deallocate(buf, 512);
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // The new data is readable through the normal Get path.
         void* read_buf = allocator.allocate(512);
@@ -1887,6 +1979,14 @@ class FileStorageTest : public ::testing::Test {
                 std::vector<std::vector<std::string>>{
                     {"mlx5_0"}, {}, {"mlx5_1"}};
         }
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         auto results = client.value()->BatchPut(keys, batched_slices, cfg);
         ASSERT_EQ(results.size(), keys.size());
         for (size_t i = 0; i < results.size(); ++i) {
@@ -1894,6 +1994,14 @@ class FileStorageTest : public ::testing::Test {
                 << "BatchPut over a dangling replica failed for " << keys[i]
                 << ": " << toString(results[i].error());
         }
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // Every key, healed or fresh, reads the new data back.
         for (const auto& key : keys) {
@@ -1939,6 +2047,10 @@ TEST_F(FileStorageTest, SkippedOffloadAllFileWritesFailReleasesSourceTasks) {
 
 TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
     RunSkippedOffloadScenario(1, true);
+}
+
+TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
+    RunOffloadLeaseScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {
