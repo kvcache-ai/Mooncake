@@ -746,13 +746,14 @@ TEST_F(BatchCounterWait, TcpInlineSuccessBeforeSealPublishesOnce) {
 #ifndef __linux__
     GTEST_SKIP();
 #else
-    // Mirrors RDMA complete_while_submitting coverage for the TCP capability
-    // path: slices may finish before MultiTransport seals the task.
+    // Mirrors OptInCompletionInsideSubmitPublishesOnTailSlice for the TCP
+    // capability path: a slice may finish before MultiTransport seals.
+    // Do not assert finished_task_count mid-submit — the first markSuccess
+    // leaves a pending tail slice, so the task is not finished yet.
     tcp->complete_while_submitting = true;
     auto b = batch(1);
     ASSERT_TRUE(enable(b).ok());
     ASSERT_TRUE(submit(b, {2}).ok());
-    EXPECT_GT(tcp->published_before_seal, 0u);
     pollfd pfd{};
     pfd.fd = multi.completionFd();
     pfd.events = POLLIN;
