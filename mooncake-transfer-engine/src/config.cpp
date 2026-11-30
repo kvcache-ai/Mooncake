@@ -480,13 +480,13 @@ void loadGlobalConfig(GlobalConfig& config) {
         const char* end =
             handshake_read_timeout + strlen(handshake_read_timeout);
         auto [ptr, ec] = std::from_chars(handshake_read_timeout, end, val);
-        if (ec == std::errc() && ptr == end && val > 0 && val < 3600) {
+        if (ec == std::errc() && ptr == end && val > 0 && val <= 300) {
             config.handshake_read_timeout = val;
         } else {
             LOG(WARNING) << "Ignore value from environment variable "
                             "MC_HANDSHAKE_READ_TIMEOUT: "
                          << handshake_read_timeout
-                         << ". Expected an integer in range 1-3599";
+                         << ". Expected an integer in range 1-300";
         }
     }
 
@@ -1050,6 +1050,7 @@ void dumpGlobalConfig() {
     LOG(INFO) << "num_qp_per_ep = " << config.num_qp_per_ep;
     LOG(INFO) << "max_sge = " << config.max_sge;
     LOG(INFO) << "max_wr = " << config.max_wr;
+    LOG(INFO) << "handshake_read_timeout = " << config.handshake_read_timeout;
     LOG(INFO) << "max_recv_wr = "
               << (config.max_recv_wr ? std::to_string(config.max_recv_wr)
                                      : std::string("<unset, = max_wr>"));

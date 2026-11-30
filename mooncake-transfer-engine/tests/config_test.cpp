@@ -339,6 +339,22 @@ TEST_F(ConnPauseTtlEnvTest, NonNumericKeepsDefault) {
     EXPECT_EQ(config.conn_pause_ttl_ms, 13);
 }
 
+TEST_F(ConnPauseTtlEnvTest, NumericSuffixKeepsDefault) {
+    ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "5000s", 1), 0);
+    GlobalConfig config;
+    config.conn_pause_ttl_ms = 15;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.conn_pause_ttl_ms, 15);
+}
+
+TEST_F(ConnPauseTtlEnvTest, EmptyStringKeepsDefault) {
+    ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "", 1), 0);
+    GlobalConfig config;
+    config.conn_pause_ttl_ms = 17;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.conn_pause_ttl_ms, 17);
+}
+
 // MC_HANDSHAKE_READ_TIMEOUT bounds how long an outbound handshake-port request
 // waits for the peer's reply (SO_RCVTIMEO). The default keeps the previous
 // hardcoded 60 seconds; invalid values preserve the current setting.
@@ -355,36 +371,23 @@ TEST_F(HandshakeReadTimeoutEnvTest, DefaultIsSixtySecondsWhenUnset) {
 }
 
 TEST_F(HandshakeReadTimeoutEnvTest, ValidOverrideIsApplied) {
-    ASSERT_EQ(::setenv("MC_HANDSHAKE_READ_TIMEOUT", "15", 1), 0);
-    GlobalConfig config;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.handshake_read_timeout, 15);
+    for (const auto value : {1, 15, 300}) {
+        const auto text = std::to_string(value);
+        ASSERT_EQ(::setenv("MC_HANDSHAKE_READ_TIMEOUT", text.c_str(), 1), 0);
+        GlobalConfig config;
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.handshake_read_timeout, value);
+    }
 }
 
 TEST_F(HandshakeReadTimeoutEnvTest, InvalidValuesKeepCurrentValue) {
-    for (const char* value : {"0", "-1", "3600", "abc", "15s", ""}) {
+    for (const char* value : {"0", "-1", "301", "3600", "abc", "15s", ""}) {
         ASSERT_EQ(::setenv("MC_HANDSHAKE_READ_TIMEOUT", value, 1), 0);
         GlobalConfig config;
         config.handshake_read_timeout = 17;
         loadGlobalConfig(config);
         EXPECT_EQ(config.handshake_read_timeout, 17) << "value=" << value;
     }
-}
-
-TEST_F(ConnPauseTtlEnvTest, NumericSuffixKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "5000s", 1), 0);
-    GlobalConfig config;
-    config.conn_pause_ttl_ms = 15;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.conn_pause_ttl_ms, 15);
-}
-
-TEST_F(ConnPauseTtlEnvTest, EmptyStringKeepsDefault) {
-    ASSERT_EQ(::setenv("MC_CONN_PAUSE_TTL_MS", "", 1), 0);
-    GlobalConfig config;
-    config.conn_pause_ttl_ms = 17;
-    loadGlobalConfig(config);
-    EXPECT_EQ(config.conn_pause_ttl_ms, 17);
 }
 
 // MC_IB_PORT names the RDMA port opened on every device. Port numbers are
