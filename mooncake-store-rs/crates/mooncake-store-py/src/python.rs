@@ -367,13 +367,22 @@ impl PyMooncakeDistributedStore {
     }
 
     #[pyo3(signature = (key, *, tenant = None))]
-    fn is_exist(&self, key: &str, tenant: Option<&str>) -> PyResult<bool> {
+    fn is_exist(&self, key: &str, tenant: Option<&str>) -> PyResult<i32> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
                 let key = key.to_string();
                 let results = run_without_gil(move || dummy.batch_is_exist(&[key], tenant))
                     .map_err(store_error_to_py)?;
-                Ok(results.first().copied().unwrap_or_default() == 1)
+                match results.as_slice() {
+                    [status] if *status <= 1 => Ok(*status),
+                    [status] => Err(PyRuntimeError::new_err(format!(
+                        "dummy batch_is_exist returned invalid status {status}"
+                    ))),
+                    _ => Err(PyRuntimeError::new_err(format!(
+                        "dummy batch_is_exist returned {} statuses for single key",
+                        results.len()
+                    ))),
+                }
             }
             StoreBackend::Real(dispatcher) => {
                 let key = key.to_string();
@@ -388,12 +397,23 @@ impl PyMooncakeDistributedStore {
                         if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
                             object = object.object_set(scope.object_set());
                         }
-                        client
-                            .batch_is_exist(&[object])
-                            .map(|items| items.first().copied().unwrap_or(false))
+                        let items = client.batch_is_exist(&[object])?;
+                        match items.as_slice() {
+                            [exists] => Ok(i32::from(*exists)),
+                            _ => Err(StoreError::InvalidState(format!(
+                                "batch_is_exist returned {} statuses for single key",
+                                items.len()
+                            ))),
+                        }
                     })
                 })
-                .map_err(store_error_to_py)
+                .or_else(|error| {
+                    if should_soft_miss_error(&error) {
+                        Ok(soft_miss_status(&error) as i32)
+                    } else {
+                        Err(store_error_to_py(error))
+                    }
+                })
             }
         }
     }
@@ -425,9 +445,15 @@ impl PyMooncakeDistributedStore {
                                 object
                             })
                             .collect::<Vec<_>>();
-                        client
-                            .batch_is_exist(&objects)
-                            .map(|items| items.into_iter().map(i32::from).collect())
+                        let items = client.batch_is_exist(&objects)?;
+                        if items.len() != objects.len() {
+                            return Err(StoreError::InvalidState(format!(
+                                "batch_is_exist returned {} statuses for {} keys",
+                                items.len(),
+                                objects.len()
+                            )));
+                        }
+                        Ok(items.into_iter().map(i32::from).collect())
                     })
                 })
                 .or_else(|error| {
@@ -2793,9 +2819,18 @@ mod tests {
             );
         });
 
-        assert!(store_a
-            .is_exist("same-key", None)
-            .expect("is_exist should use default object_set"));
+        assert_eq!(
+            store_a
+                .is_exist("same-key", None)
+                .expect("is_exist should use default object_set"),
+            1
+        );
+        assert_eq!(
+            store_a
+                .is_exist("missing-key", None)
+                .expect("is_exist should report missing key as 0"),
+            0
+        );
         assert_eq!(
             store_a
                 .batch_is_exist(vec!["same-key".to_string()], None)
@@ -2905,9 +2940,18 @@ mod tests {
             assert_eq!(mirrored[0].bind(py).as_bytes(), b"three");
         });
 
-        assert!(store
-            .is_exist("alpha", None)
-            .expect("is_exist should succeed"));
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("is_exist should succeed"),
+            1
+        );
+        assert_eq!(
+            store
+                .is_exist("missing", None)
+                .expect("is_exist should return 0 for missing key"),
+            0
+        );
         assert_eq!(
             store
                 .batch_is_exist(vec!["alpha".to_string(), "missing".to_string()], None)
@@ -3656,9 +3700,18 @@ mod tests {
             assert_eq!(batch[2].bind(py).as_bytes(), b"four");
             assert!(store.query_route(py, "alpha", None).is_err());
         });
-        assert!(store
-            .is_exist("alpha", None)
-            .expect("dummy is_exist should succeed"));
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("dummy is_exist should succeed"),
+            1
+        );
+        assert_eq!(
+            store
+                .is_exist("missing", None)
+                .expect("dummy is_exist should return 0 for missing key"),
+            0
+        );
         assert_eq!(
             store
                 .batch_is_exist(vec!["alpha".to_string(), "missing".to_string()], None)
@@ -4355,5 +4408,233 @@ mod tests {
 
         store_a.close();
         store_b.close();
+    }
+
+    struct ReleaseGuard(Arc<AtomicBool>);
+
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn real_is_exist_distinguishes_present_missing_and_timeout_failure() {
+        init_python();
+        let uninitialized = PyMooncakeDistributedStore::new();
+        assert!(uninitialized.is_exist("alpha", None).is_err());
+
+        let block_route_lookup = Arc::new(AtomicBool::new(false));
+        let fail_route_lookup = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(
+            BlockingHealthMetadata::new_with_route_lookup(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                block_route_lookup.clone(),
+                Arc::new(AtomicBool::new(false)),
+                release.clone(),
+                entered_tx,
+            )
+            .with_fail_route_lookup(fail_route_lookup.clone()),
+        );
+        let client = build_client_with_metadata("py-real-is-exist-contract", metadata);
+        let dispatcher = StoreDispatcher::spawn_with_timeouts(
+            client,
+            "dispatcher-py-real-is-exist-contract",
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+        )
+        .expect("dispatcher should spawn");
+        dispatcher
+            .register_local_memory()
+            .expect("local memory should register");
+        let mut store = PyMooncakeDistributedStore::new();
+        store.replace_backend(StoreBackend::Real(dispatcher));
+
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("missing key should return 0"),
+            0
+        );
+        store
+            .put(
+                "alpha",
+                b"payload".to_vec(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("put should succeed");
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("present key should return 1"),
+            1
+        );
+
+        // Immediate metadata failure returns negative status (-3) rather than missing (0).
+        fail_route_lookup.store(true, Ordering::SeqCst);
+        let metadata_err_status = store
+            .is_exist("alpha", None)
+            .expect("soft-fail metadata error should return negative status");
+        assert_eq!(metadata_err_status, -3);
+        assert_eq!(
+            store
+                .batch_is_exist(vec!["alpha".to_string()], None)
+                .expect("batch_is_exist metadata error should return negative status"),
+            vec![-3]
+        );
+        fail_route_lookup.store(false, Ordering::SeqCst);
+
+        // Dispatcher timeout returns negative status (-4) rather than missing (0).
+        // Declare guard after `store` so it drops before the Tokio runtime shuts down.
+        let _release_guard = ReleaseGuard(release.clone());
+        block_route_lookup.store(true, Ordering::SeqCst);
+        let timeout_status = store
+            .is_exist("alpha", None)
+            .expect("soft-fail timeout should return negative status");
+        assert_eq!(timeout_status, -4);
+        assert_eq!(
+            store
+                .batch_is_exist(vec!["alpha".to_string()], None)
+                .expect("batch_is_exist timeout should return negative status"),
+            vec![-4]
+        );
+        let _ = entered_rx.recv_timeout(Duration::from_secs(1));
+        release.store(true, Ordering::SeqCst);
+        block_route_lookup.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            store
+                .remove("alpha", true, None)
+                .expect("remove should succeed"),
+            0
+        );
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("deleted key should return 0"),
+            0
+        );
+
+        store.close();
+        assert!(store.is_exist("alpha", None).is_err());
+    }
+
+    #[test]
+    fn dummy_is_exist_preserves_daemon_error_and_rpc_failure() {
+        let _guard = env_test_lock().lock();
+        init_python();
+        let block_route_lookup = Arc::new(AtomicBool::new(false));
+        let fail_route_lookup = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let metadata: Arc<dyn MetadataBackend> = Arc::new(
+            BlockingHealthMetadata::new_with_route_lookup(
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                block_route_lookup.clone(),
+                Arc::new(AtomicBool::new(false)),
+                release.clone(),
+                entered_tx,
+            )
+            .with_fail_route_lookup(fail_route_lookup.clone()),
+        );
+        let client = build_client_with_metadata("py-dummy-is-exist-contract", metadata);
+        let dispatcher = Arc::new(
+            StoreDispatcher::spawn_with_timeouts(
+                client,
+                "dispatcher-py-dummy-is-exist-contract",
+                Duration::from_millis(50),
+                Duration::from_secs(5),
+            )
+            .expect("dummy dispatcher should spawn"),
+        );
+        dispatcher
+            .register_local_memory()
+            .expect("dummy local memory should register");
+        let worker_scope = "dummy-worker-is-exist-contract".to_string();
+        let server = start_dummy_store_server(dispatcher, &bind_addr(), &worker_scope)
+            .expect("dummy server should start");
+        let mut store = PyMooncakeDistributedStore::new();
+        store
+            .setup_dummy(0, 0, server.address(), None, Some(worker_scope))
+            .expect("dummy store should connect");
+        for _ in 0..40 {
+            if store.health_check().expect("health check should succeed") == 0 {
+                break;
+            }
+            sleep(Duration::from_millis(25));
+        }
+
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("missing dummy key should return 0"),
+            0
+        );
+        store
+            .put(
+                "alpha",
+                b"payload".to_vec(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .expect("dummy put should succeed");
+        assert_eq!(
+            store
+                .is_exist("alpha", None)
+                .expect("present dummy key should return 1"),
+            1
+        );
+
+        // Immediate metadata error inside execute_batch_is_exist causes the daemon
+        // to return [-1]; dummy is_exist must preserve -1 instead of folding it to 0.
+        fail_route_lookup.store(true, Ordering::SeqCst);
+        let daemon_error_status = store
+            .is_exist("alpha", None)
+            .expect("daemon backend failure should return negative status");
+        assert_eq!(daemon_error_status, -1);
+        assert_eq!(
+            store
+                .batch_is_exist(vec!["alpha".to_string()], None)
+                .expect("dummy batch_is_exist should preserve daemon -1"),
+            vec![-1]
+        );
+        fail_route_lookup.store(false, Ordering::SeqCst);
+
+        // Dispatcher timeout surfaces as a gRPC DeadlineExceeded -> Err on native dummy.
+        // Declare guard after `server` and `store` so it unblocks the worker before teardown.
+        let _release_guard = ReleaseGuard(release.clone());
+        block_route_lookup.store(true, Ordering::SeqCst);
+        assert!(store.is_exist("alpha", None).is_err());
+        assert!(store
+            .batch_is_exist(vec!["alpha".to_string()], None)
+            .is_err());
+        let _ = entered_rx.recv_timeout(Duration::from_secs(1));
+        release.store(true, Ordering::SeqCst);
+        block_route_lookup.store(false, Ordering::SeqCst);
+
+        server.shutdown().expect("dummy server should stop");
+        assert!(store.is_exist("alpha", None).is_err());
+        store.close();
     }
 }

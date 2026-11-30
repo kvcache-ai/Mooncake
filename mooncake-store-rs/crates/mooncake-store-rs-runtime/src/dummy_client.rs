@@ -197,10 +197,23 @@ impl DummySession {
                 })
                 .collect(),
         };
-        Ok(self
+        let statuses = self
             .rpc(|mut client| async move { client.batch_is_exist(request).await })?
             .into_inner()
-            .statuses)
+            .statuses;
+        if statuses.len() != keys.len() {
+            return Err(StoreError::InvalidState(format!(
+                "dummy batch_is_exist returned {} statuses for {} keys",
+                statuses.len(),
+                keys.len()
+            )));
+        }
+        if let Some(&status) = statuses.iter().find(|&&status| status > 1) {
+            return Err(StoreError::InvalidState(format!(
+                "dummy batch_is_exist returned invalid status {status}"
+            )));
+        }
+        Ok(statuses)
     }
 
     pub fn register_buffer(&self, buffer_ptr: usize, size: usize) -> Result<i32> {
