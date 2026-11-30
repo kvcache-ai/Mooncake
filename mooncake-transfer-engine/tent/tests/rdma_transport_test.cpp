@@ -29,9 +29,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -4083,6 +4085,29 @@ class RdmaWorkersSharedQpTest : public ::testing::Test {
     static std::vector<int> post_flags;
     static std::vector<ibv_wc> cq_completions;
 
+    struct SubmitGate {
+        ibv_qp* blocked_qp = nullptr;
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered = false;
+        bool released = false;
+        std::atomic<bool> intact{true};
+        static int post(ibv_qp* qp, ibv_send_wr* wr, ibv_send_wr** bad) {
+            auto& gate = *static_cast<SubmitGate*>(qp->qp_context);
+            const auto cookie = wr->wr_id;
+            const auto length = wr->sg_list->length;
+            if (qp == gate.blocked_qp) {
+                std::unique_lock<std::mutex> guard(gate.mutex);
+                gate.entered = true;
+                gate.cv.notify_all();
+                gate.cv.wait(guard, [&] { return gate.released; });
+            }
+            if (wr->wr_id != cookie || wr->sg_list->length != length || wr->next)
+                gate.intact.store(false);
+            return postSend(qp, wr, bad);
+        }
+    };
+
     static ibv_cq* createCq(ibv_context*, int, void*, ibv_comp_channel*, int) {
         return &fake.cq;
     }
@@ -4349,6 +4374,65 @@ std::mutex RdmaWorkersSharedQpTest::post_mutex;
 std::vector<RdmaSlice*> RdmaWorkersSharedQpTest::post_order;
 std::vector<int> RdmaWorkersSharedQpTest::post_flags;
 std::vector<ibv_wc> RdmaWorkersSharedQpTest::cq_completions;
+
+TEST_F(RdmaWorkersSharedQpTest, IndependentQpScratchAndActualRetirementBarrier) {
+    endpoint_.reset();
+    params_->endpoint.qp_mul_factor = 2;
+    const int first_qp = fake.next_qp;
+    endpoint_ = std::make_shared<RdmaEndPoint>();
+    ASSERT_EQ(endpoint_->construct(context_.get(), &params_->endpoint, "peer:0"), 0);
+    RdmaEndPointTestPeer::markReady(endpoint_);
+    SubmitGate gate;
+    gate.blocked_qp = &fake.qp[first_qp];
+    for (int i = first_qp; i < first_qp + 2; ++i)
+        fake.qp[i].qp_context = &gate;
+    fake.native.ops.post_send = SubmitGate::post;
+    std::vector<RdmaSlice*> first{makeSlice()}, second{makeSlice()};
+    auto posting = std::async(std::launch::async, [&] {
+        return endpoint_->submitSlices(first, 0, nullptr);
+    });
+    bool entered;
+    {
+        std::unique_lock<std::mutex> guard(gate.mutex);
+        entered = gate.cv.wait_for(guard, std::chrono::seconds(2),
+                                   [&] { return gate.entered; });
+    }
+    auto independent = std::async(std::launch::async, [&] {
+        return endpoint_->submitSlices(second, 1, nullptr);
+    });
+    const bool progressed = independent.wait_for(std::chrono::seconds(2)) ==
+                            std::future_status::ready;
+    std::promise<void> retiring_started;
+    auto started = retiring_started.get_future();
+    auto retiring = std::async(std::launch::async, [&] {
+        retiring_started.set_value();
+        endpoint_->beginDestroy();
+    });
+    started.wait();
+    const bool teardown_waited = retiring.wait_for(std::chrono::milliseconds(50)) ==
+                                 std::future_status::timeout;
+    {
+        std::lock_guard<std::mutex> guard(gate.mutex);
+        gate.released = true;
+    }
+    gate.cv.notify_all();
+    const int posted0 = posting.get();
+    const int posted1 = independent.get();
+    retiring.get();
+    fake.native.ops.post_send = postSend;
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(progressed);
+    EXPECT_TRUE(teardown_waited);
+    EXPECT_TRUE(gate.intact.load());
+    EXPECT_EQ(posted0, 1);
+    EXPECT_EQ(posted1, 1);
+    EXPECT_EQ(endpoint_->status(), RdmaEndPoint::EP_DESTROYING);
+    EXPECT_FALSE(endpoint_->finishDestroy());
+    EXPECT_EQ(endpoint_->acknowledge(first[0], CANCELED), 1u);
+    EXPECT_EQ(endpoint_->acknowledge(second[0], CANCELED), 1u);
+    EXPECT_TRUE(endpoint_->finishDestroy());
+    EXPECT_EQ(cq_.getQuota(), 0);
+}
 
 TEST_F(RdmaWorkersSharedQpTest, EndpointPinsConstructionAddressGeneration) {
     const auto endpoint_address =
