@@ -370,7 +370,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
 #elif defined(USE_MACA)
 
-        if (getenv("MC_MACA_HOST_TRANSPORT")) {
+        if (globalConfig().maca_host_transport) {
             if ((local_topology_->getHcaList().size() > 0 &&
                  !getenv("MC_FORCE_TCP")) ||
                 getenv("MC_FORCE_HCA")) {

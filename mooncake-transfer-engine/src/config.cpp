@@ -777,6 +777,13 @@ void loadGlobalConfig(GlobalConfig& config) {
                             "MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS";
     }
 
+    const char* maca_host_transport_env = std::getenv("MC_MACA_HOST_TRANSPORT");
+    if (maca_host_transport_env) {
+        parseBoolConfigEnv(maca_host_transport_env,
+                           "MC_MACA_HOST_TRANSPORT",
+                           config.maca_host_transport);
+    }
+
     const char* enable_parallel_reg_mr =
         std::getenv("MC_ENABLE_PARALLEL_REG_MR");
     if (enable_parallel_reg_mr) {
