@@ -682,6 +682,28 @@ class MooncakeStorePyWrapper {
     py::dict mount_segment(const std::string &path, size_t size, size_t offset,
                            const std::string &protocol,
                            const std::string &location) {
+        return mount_with_real_client(
+            [&](RealClient &client, std::vector<std::string> &segment_ids) {
+                return client.mountSegment(path, offset, size, protocol,
+                                           location, segment_ids);
+            });
+    }
+
+    py::dict mount_buffer_segment(uintptr_t buffer_ptr, size_t size,
+                                  const std::string &protocol,
+                                  const std::string &location) {
+        return mount_with_real_client(
+            [&](RealClient &client, std::vector<std::string> &segment_ids) {
+                return client.mountSegment(reinterpret_cast<void *>(buffer_ptr),
+                                           size, protocol, location,
+                                           segment_ids);
+            });
+    }
+
+    // Runs a RealClient mount without the GIL and returns its
+    // {"ret", "segment_ids"} result.
+    template <typename Mount>
+    py::dict mount_with_real_client(Mount &&mount) {
         py::dict result;
         result["ret"] = -1;
         result["segment_ids"] = py::list();
@@ -695,37 +717,7 @@ class MooncakeStorePyWrapper {
         int ret;
         {
             py::gil_scoped_release release;
-            ret = real_client->mountSegment(path, offset, size, protocol,
-                                            location, segment_ids);
-        }
-        result["ret"] = ret;
-        py::list ids;
-        for (const auto &id : segment_ids) {
-            ids.append(id);
-        }
-        result["segment_ids"] = ids;
-        return result;
-    }
-
-    py::dict mount_buffer_segment(uintptr_t buffer_ptr, size_t size,
-                                  const std::string &protocol,
-                                  const std::string &location) {
-        py::dict result;
-        result["ret"] = -1;
-        result["segment_ids"] = py::list();
-
-        auto real_client = std::dynamic_pointer_cast<RealClient>(store_);
-        if (!real_client) {
-            LOG(ERROR) << "mount_buffer_segment requires RealClient";
-            return result;
-        }
-        std::vector<std::string> segment_ids;
-        int ret;
-        {
-            py::gil_scoped_release release;
-            ret = real_client->mountBufferSegment(
-                reinterpret_cast<void *>(buffer_ptr), size, protocol, location,
-                segment_ids);
+            ret = mount(*real_client, segment_ids);
         }
         result["ret"] = ret;
         result["segment_ids"] = py::cast(segment_ids);
@@ -3109,12 +3101,11 @@ NB_MODULE(_store, m) {
         .def("mount_segment", &MooncakeStorePyWrapper::mount_segment,
              py::arg("path"), py::arg("size"), py::arg("offset") = 0,
              py::arg("protocol") = "tcp", py::arg("location") = "")
-        .def("mount_buffer_segment",
-             &MooncakeStorePyWrapper::mount_buffer_segment,
+        .def("mount_segment", &MooncakeStorePyWrapper::mount_buffer_segment,
              py::arg("buffer_ptr"), py::arg("size"), py::arg("protocol"),
              py::arg("location") = "",
-             "Mount a caller-owned buffer (e.g. device memory) as one "
-             "segment. Release it with unmount_segment() before freeing it.")
+             "Mount a caller-owned buffer, such as device memory. Release it "
+             "with unmount_segment() before freeing it.")
         .def("unmount_segment", &MooncakeStorePyWrapper::unmount_segment,
              py::arg("segment_ids"), py::arg("grace_period_seconds") = 0)
         .def("allocate_and_mount_segment",

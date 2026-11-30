@@ -2416,6 +2416,13 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
                 if (first_error == 0) first_error = -1;
                 continue;
             }
+            if (grace_period_ms != 0 && it->second.caller_owned) {
+                LOG(ERROR) << "caller-owned segment " << segment_id
+                           << " cannot be unmounted with a grace period: its "
+                              "owner may free it while it is still read";
+                if (first_error == 0) first_error = -1;
+                continue;
+            }
 
             to_unmount.push_back({segment_id, id});
         }
@@ -2460,28 +2467,55 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
     return first_error;
 }
 
-int RealClient::mountBufferSegment(void *buffer, size_t size,
-                                   const std::string &protocol,
-                                   const std::string &location,
-                                   std::vector<std::string> &out_segment_ids) {
+int RealClient::mountSegment(void *buffer, size_t size,
+                             const std::string &protocol,
+                             const std::string &location,
+                             std::vector<std::string> &out_segment_ids) {
     if (!client_) {
         LOG(ERROR) << "Client not initialized";
         return -1;
     }
-    auto result =
-        client_->MountSegmentAndGetId(buffer, size, protocol, location);
-    if (!result.has_value()) {
-        LOG(ERROR) << "MountSegmentAndGetId failed for buffer " << buffer
-                   << " size " << size << ": " << toString(result.error());
-        return static_cast<int>(result.error());
+    if (!buffer || size == 0) {
+        LOG(ERROR) << "invalid buffer " << buffer << " of size " << size;
+        return -1;
     }
-    std::string segment_id = UuidToString(result.value());
+
+    const auto split_limit = GetTransportRegistrationLimit(protocol);
+    std::vector<std::string> mounted_ids;
+    size_t offset = 0;
+    while (offset < size) {
+        const size_t chunk_size = GetNextSegmentSize(
+            size - offset, split_limit, facebook::cachelib::Slab::kSize);
+        if (chunk_size == 0) break;
+        auto result =
+            client_->MountSegmentAndGetId(static_cast<char *>(buffer) + offset,
+                                          chunk_size, protocol, location);
+        if (!result.has_value()) {
+            LOG(ERROR) << "MountSegmentAndGetId failed for buffer " << buffer
+                       << " at offset " << offset << ": "
+                       << toString(result.error());
+            break;
+        }
+        mounted_ids.push_back(UuidToString(result.value()));
+        offset += chunk_size;
+    }
+
+    if (offset < size) {
+        for (const auto &segment_id : mounted_ids) {
+            UUID id;
+            if (StringToUuid(segment_id, id)) client_->UnmountSegmentById(id);
+        }
+        out_segment_ids.clear();
+        return -1;
+    }
+
     {
-        // No mmap_base: unmountSegment() then leaves the memory to its owner.
         std::lock_guard<std::mutex> lock(mounted_segment_records_mutex_);
-        mounted_segment_records_[segment_id] = {nullptr, size, ""};
+        for (const auto &segment_id : mounted_ids) {
+            mounted_segment_records_[segment_id].caller_owned = true;
+        }
     }
-    out_segment_ids = {std::move(segment_id)};
+    out_segment_ids = std::move(mounted_ids);
     return 0;
 }
 
