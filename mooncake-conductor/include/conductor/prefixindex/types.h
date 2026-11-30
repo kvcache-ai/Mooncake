@@ -65,6 +65,7 @@ struct EngineRegistration {
     common::PublisherKind publisher_kind = common::PublisherKind::kVllm;
     std::shared_ptr<const CacheLayout> layout;
     std::set<std::string> readable_domains;
+    std::optional<common::SharedBackendIds> shared_backend_ids;
 };
 
 struct EngineMutation {
