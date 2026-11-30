@@ -68,8 +68,8 @@ class TransferMetadata {
 
     struct BufferDesc {
         std::string name;
-        uint64_t addr;
-        uint64_t length;
+        uint64_t addr{0};
+        uint64_t length{0};
         int32_t device_id = -1;  // CUDA device (NCCL) or Ascend engine index
 #ifdef ENABLE_MULTI_PROTOCOL
         std::string protocol;  // for multi-protocol mode (cxl/tcp/rdma)
@@ -94,7 +94,7 @@ class TransferMetadata {
 
     struct NVMeoFBufferDesc {
         std::string file_path;
-        uint64_t length;
+        uint64_t length{0};
         std::unordered_map<std::string, std::string> local_path_map;
 
         bool operator==(const NVMeoFBufferDesc &other) const = default;
@@ -103,13 +103,13 @@ class TransferMetadata {
     struct RankInfoDesc {
         uint64_t rankId = 0xFFFFFFFF;  // rank id, user rank
         std::string hostIp;
-        uint64_t hostPort;
-        uint64_t deviceLogicId;
-        uint64_t devicePhyId;
+        uint64_t hostPort{0};
+        uint64_t deviceLogicId{0};
+        uint64_t devicePhyId{0};
         uint64_t deviceType = 5;  // default
         std::string deviceIp;
-        uint64_t devicePort;
-        uint64_t pid;
+        uint64_t devicePort{0};
+        uint64_t pid{0};
         std::vector<std::string> endpoints;
 
         bool operator==(const RankInfoDesc &other) const = default;
@@ -147,7 +147,7 @@ class TransferMetadata {
         std::vector<NVMeoFBufferDesc> nvmeof_buffers;
         // this is for cxl.
         std::string cxl_name;
-        uint64_t cxl_base_addr;
+        uint64_t cxl_base_addr{0};
         // TODO : make these two a union or a std::variant
         std::string timestamp;
         // this is for ascend
@@ -186,12 +186,12 @@ class TransferMetadata {
 
     struct RpcMetaDesc {
         std::string ip_or_host_name;
-        uint16_t rpc_port;
+        uint16_t rpc_port{0};
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
-        uint16_t barex_port;
+        uint16_t barex_port{0};
 #endif
-        int sockfd;  // local cache
+        int sockfd{-1};  // local cache
     };
 
     struct HandShakeDesc {
