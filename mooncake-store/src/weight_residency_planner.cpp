@@ -1,6 +1,7 @@
 #include "weight_residency_planner.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -14,6 +15,18 @@ struct Subset {
     uint64_t bytes;
     uint32_t mask;
 };
+
+// Masks enumerate IDs in ascending order, including the shorter-prefix rule.
+bool LexicographicallyLess(uint32_t lhs, uint32_t rhs) {
+    while (lhs != 0 && rhs != 0) {
+        const auto left = std::countr_zero(lhs);
+        const auto right = std::countr_zero(rhs);
+        if (left != right) return left < right;
+        lhs &= lhs - 1;
+        rhs &= rhs - 1;
+    }
+    return lhs == 0 && rhs != 0;
+}
 
 std::vector<Subset> Enumerate(const std::vector<WeightAffinityUnit>& units,
                               size_t begin, size_t count) {
@@ -73,13 +86,6 @@ PlanMixedWeightResidency(const std::vector<WeightAffinityUnit>& units,
             best_distance = distance;
             hot_bytes = bytes;
             selected = make_ids();
-        } else if (ordered.size() <= kExactAffinityLimit &&
-                   distance == best_distance) {
-            auto ids = make_ids();
-            if (ids < selected) {
-                hot_bytes = bytes;
-                selected = std::move(ids);
-            }
         }
     };
     if (ordered.size() <= kExactAffinityLimit) {
@@ -89,9 +95,19 @@ PlanMixedWeightResidency(const std::vector<WeightAffinityUnit>& units,
         auto right = Enumerate(ordered, middle, ordered.size() - middle);
         std::sort(right.begin(), right.end(),
                   [](const auto& lhs, const auto& rhs) {
-                      return std::tie(lhs.bytes, lhs.mask) <
-                             std::tie(rhs.bytes, rhs.mask);
+                      return lhs.bytes != rhs.bytes
+                                 ? lhs.bytes < rhs.bytes
+                                 : LexicographicallyLess(lhs.mask, rhs.mask);
                   });
+        // Positive sizes prevent equal-sum subsets from being strict prefixes.
+        // The first mask therefore remains lexicographically best with any
+        // fixed left half; retain one representative per distinct right sum.
+        right.erase(std::unique(right.begin(), right.end(),
+                                [](const auto& lhs, const auto& rhs) {
+                                    return lhs.bytes == rhs.bytes;
+                                }),
+                    right.end());
+        uint32_t best_mask = 0;
         for (const auto& lhs : left) {
             const auto lower = std::lower_bound(
                 right.begin(), right.end(), target - lhs.bytes,
@@ -108,18 +124,23 @@ PlanMixedWeightResidency(const std::vector<WeightAffinityUnit>& units,
                     continue;
                 }
                 const auto& rhs = right[candidate];
-                consider(lhs.bytes + rhs.bytes, [&] {
-                    std::vector<std::string> ids;
-                    for (size_t i = 0; i < ordered.size(); ++i) {
-                        const bool included =
-                            i < middle ? (lhs.mask & (uint32_t{1} << i)) != 0
-                                       : (rhs.mask &
-                                          (uint32_t{1} << (i - middle))) != 0;
-                        if (included) ids.push_back(ordered[i].affinity_id);
-                    }
-                    return ids;
-                });
+                const uint64_t bytes = lhs.bytes + rhs.bytes;
+                if (bytes == 0 || bytes == total_bytes) continue;
+                const auto distance =
+                    std::fabs(static_cast<long double>(bytes) - target);
+                const uint32_t mask = lhs.mask | (rhs.mask << middle);
+                if (distance < best_distance ||
+                    (distance == best_distance &&
+                     LexicographicallyLess(mask, best_mask))) {
+                    best_distance = distance;
+                    hot_bytes = bytes;
+                    best_mask = mask;
+                }
             }
+        }
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            if (best_mask & (uint32_t{1} << i))
+                selected.push_back(ordered[i].affinity_id);
         }
     } else {
         std::sort(ordered.begin(), ordered.end(),
