@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "prefetch_throttle.h"
+#include "replica.h"
 #include "thread_pool.h"
 #include "types.h"
 
@@ -83,6 +84,16 @@ class SsdPrefetcher {
         std::latch arrived{1};
         std::latch release{1};
     };
+    struct RouteForTest {
+        int64_t local_disk_size = 0;
+        std::string holder_endpoint;
+        std::string storage_key;
+    };
+    static std::optional<RouteForTest> ClassifyRouteForTest(
+        const std::vector<Replica::Descriptor>& replicas,
+        const std::string& local_rpc_addr = "",
+        std::optional<UUID> local_client_id = std::nullopt);
+
     void SetJobGateForTest(std::shared_ptr<JobGateForTest> gate) {
         job_gate_for_test_ = std::move(gate);
     }

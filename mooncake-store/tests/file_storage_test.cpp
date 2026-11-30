@@ -1,4 +1,3 @@
-#include "offload_storage_key.h"
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <sys/stat.h>
@@ -333,6 +332,14 @@ class FileStorageTest : public ::testing::Test {
         }
         std::atomic<bool> fail{false};
     };
+
+    bool CallFindDeadKeys(
+        FileStorage& storage,
+        const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
+        bool offload_targets,
+        std::unordered_map<int64_t, std::vector<std::string>>& dead_keys) {
+        return storage.FindDeadKeys(bucket_keys, offload_targets, dead_keys);
+    }
 
     void RunReclaimScenario(ReclaimCase reclaim_case) {
         testing::InProcMaster master;
@@ -4662,10 +4669,132 @@ TEST_F(FileStorageTest,
     RunUncertainNotificationScenario("generation_rewrite_force");
 }
 
+TEST_F(FileStorageTest,
+       FindDeadKeysHandlesMultiTenantRollingUpgradeAndLegacyMatching) {
+    class StubQueryClient : public Client {
+       public:
+        StubQueryClient()
+            : Client(/*local_hostname=*/"127.0.0.1:50099",
+                     /*metadata_connstring=*/"",
+                     /*protocol=*/"tcp",
+                     /*labels=*/{}) {}
+
+        std::function<std::vector<tl::expected<QueryResult, ErrorCode>>(
+            const std::vector<std::string>&, const std::string&)>
+            handler;
+
+        std::vector<tl::expected<QueryResult, ErrorCode>> BatchQueryReadOnly(
+            const std::vector<std::string>& keys,
+            const std::string& tenant) override {
+            return handler(keys, tenant);
+        }
+    };
+
+    const std::string endpoint = "127.0.0.1:50099";
+    auto stub = std::make_shared<StubQueryClient>();
+    FileStorageConfig config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path + "/find_dead_keys";
+    config.local_buffer_size = 1024 * 1024;
+    fs::create_directories(config.storage_filepath);
+    FileStorage storage(config, stub, endpoint);
+
+    auto make_query = [&](const std::string& tenant,
+                          const std::string& object_generation,
+                          const std::string& disk_storage_key) {
+        Replica disk(stub->getClientId(), 128, endpoint,
+                     ReplicaStatus::COMPLETE);
+        disk.update_local_disk_descriptor(128, endpoint, disk_storage_key,
+                                          object_generation);
+        return QueryResult({disk.get_descriptor()},
+                           std::chrono::steady_clock::now(), {}, tenant,
+                           object_generation);
+    };
+
+    // 1. Periodic reclaim: multi-tenant V6 keys (same logical key across two
+    // tenants) + rolling upgrade where an old master omits object_generation.
+    const std::string kTenantASuperseded =
+        TenantId("tenant-a").MakeScopedKey(MakeOffloadStorageKey("k", "gen1"));
+    const std::string kTenantBLive =
+        TenantId("tenant-b").MakeScopedKey(MakeOffloadStorageKey("k", "gen1"));
+    const std::string kRollingLive = TenantId::Default().MakeScopedKey(
+        MakeOffloadStorageKey("rolling", "gen1"));
+
+    stub->handler = [&](const std::vector<std::string>& keys,
+                        const std::string& tenant) {
+        std::vector<tl::expected<QueryResult, ErrorCode>> out;
+        for (const auto& k : keys) {
+            if (tenant == "tenant-a" && k == "k") {
+                out.emplace_back(make_query(
+                    tenant, "gen2", MakeOffloadStorageKey("k", "gen2")));
+            } else if (tenant == "tenant-b" && k == "k") {
+                out.emplace_back(make_query(
+                    tenant, "gen1", MakeOffloadStorageKey("k", "gen1")));
+            } else if (tenant == "default" && k == "rolling") {
+                // Old master: empty object_generation must retain V6 bucket.
+                out.emplace_back(make_query(tenant, "", ""));
+            } else {
+                out.emplace_back(
+                    tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+            }
+        }
+        return out;
+    };
+
+    std::unordered_map<int64_t, std::vector<std::string>> dead;
+    ASSERT_TRUE(CallFindDeadKeys(
+        storage,
+        {{1, kTenantASuperseded}, {2, kTenantBLive}, {3, kRollingLive}},
+        /*offload_targets=*/false, dead));
+    ASSERT_EQ(dead.count(1), 1u);
+    EXPECT_EQ(dead.at(1), std::vector<std::string>({kTenantASuperseded}));
+    EXPECT_EQ(dead.count(2), 0u);
+    EXPECT_EQ(dead.count(3), 0u);
+
+    // 2. offload_targets == true: legacy bucket key must NOT match a V6 master
+    // replica carrying a non-empty storage_key, while matching V6 storage_key
+    // stays alive and stale V6 generation is marked dead.
+    const std::string kLegacyStale =
+        TenantId::Default().MakeScopedKey("legacy-k");
+    const std::string kV6Match = TenantId::Default().MakeScopedKey(
+        MakeOffloadStorageKey("v6-live", "gen1"));
+    const std::string kV6Mismatch = TenantId::Default().MakeScopedKey(
+        MakeOffloadStorageKey("v6-stale", "gen1"));
+
+    stub->handler = [&](const std::vector<std::string>& keys,
+                        const std::string& tenant) {
+        std::vector<tl::expected<QueryResult, ErrorCode>> out;
+        for (const auto& k : keys) {
+            if (k == "legacy-k") {
+                out.emplace_back(make_query(
+                    tenant, "gen1", MakeOffloadStorageKey("legacy-k", "gen1")));
+            } else if (k == "v6-live") {
+                out.emplace_back(make_query(
+                    tenant, "gen1", MakeOffloadStorageKey("v6-live", "gen1")));
+            } else if (k == "v6-stale") {
+                out.emplace_back(make_query(
+                    tenant, "gen2", MakeOffloadStorageKey("v6-stale", "gen2")));
+            }
+        }
+        return out;
+    };
+
+    dead.clear();
+    ASSERT_TRUE(CallFindDeadKeys(
+        storage, {{10, kLegacyStale}, {11, kV6Match}, {12, kV6Mismatch}},
+        /*offload_targets=*/true, dead));
+    ASSERT_EQ(dead.count(10), 1u);
+    EXPECT_EQ(dead.at(10), std::vector<std::string>({kLegacyStale}));
+    EXPECT_EQ(dead.count(11), 0u);
+    ASSERT_EQ(dead.count(12), 1u);
+    EXPECT_EQ(dead.at(12), std::vector<std::string>({kV6Mismatch}));
+
+    // 3. Defensive result-size mismatch check returns false.
+    stub->handler = [](const std::vector<std::string>&, const std::string&) {
+        return std::vector<tl::expected<QueryResult, ErrorCode>>{};
+    };
+    dead.clear();
+    EXPECT_FALSE(CallFindDeadKeys(storage, {{20, kV6Match}},
+                                  /*offload_targets=*/false, dead));
+}
+
 }  // namespace mooncake
-
-namespace mooncake {}  // namespace mooncake
-
-#if defined(__linux__) && defined(USE_URING)
-namespace mooncake {}  // namespace mooncake
-#endif

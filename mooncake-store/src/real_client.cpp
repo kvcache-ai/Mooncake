@@ -9981,8 +9981,6 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         std::string tenant_id;  // scope probed and evicted under
         bool exact_scope;       // resolved tenant known: skip the default probe
         std::vector<std::string> raw_keys;
-        std::vector<std::string> scoped_keys;
-        std::vector<std::string> default_scoped_keys;
         // Parallel to raw_keys; empty when the reader predates the field.
         std::vector<uint64_t> replica_ids;
         std::shared_ptr<FileStorage> file_storage;
@@ -9996,15 +9994,7 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         state->tenant_id = request.tenant_id;
         state->exact_scope = false;
     }
-    const TenantId scoped_tenant(state->tenant_id);
     state->raw_keys = request.keys;
-    state->scoped_keys.reserve(request.keys.size());
-    state->default_scoped_keys.reserve(request.keys.size());
-    for (const auto &key : request.keys) {
-        state->scoped_keys.emplace_back(scoped_tenant.MakeScopedKey(key));
-        state->default_scoped_keys.emplace_back(
-            TenantId::Default().MakeScopedKey(key));
-    }
     state->file_storage = file_storage_;
     state->client = client_;
     if (request.replica_ids) {

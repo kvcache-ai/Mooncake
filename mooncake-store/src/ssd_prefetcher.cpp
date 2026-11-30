@@ -45,11 +45,13 @@ std::string ScopeTenantKey(const std::string& own_tenant,
 // someone is already promoting/writing it).
 std::optional<SsdPrefetchRoute> ClassifySsdPrefetchRoute(
     const std::vector<Replica::Descriptor>& replicas,
-    const std::string& local_rpc_addr = "") {
+    const std::string& local_rpc_addr = "",
+    std::optional<UUID> local_client_id = std::nullopt) {
     bool has_memory = false;
     SsdPrefetchRoute route;
     bool has_local_disk = false;
     bool matched_local_holder = false;
+    bool matched_local_client = false;
     for (const auto& replica : replicas) {
         if (replica.is_memory_replica()) {
             has_memory = true;
@@ -58,13 +60,22 @@ std::optional<SsdPrefetchRoute> ClassifySsdPrefetchRoute(
         if (replica.is_local_disk_replica() &&
             replica.status == ReplicaStatus::COMPLETE) {
             const auto& disk = replica.get_local_disk_descriptor();
+            const bool is_local_client = local_client_id.has_value() &&
+                                         disk.client_id == *local_client_id;
             const bool is_local_holder =
-                !local_rpc_addr.empty() &&
-                (disk.transport_endpoint.empty() ||
-                 disk.transport_endpoint == local_rpc_addr);
-            if (!has_local_disk || (!matched_local_holder && is_local_holder)) {
+                is_local_client ||
+                (!local_rpc_addr.empty() &&
+                 (disk.transport_endpoint.empty() ||
+                  disk.transport_endpoint == local_rpc_addr));
+            const bool prefer =
+                !has_local_disk || (!matched_local_client && is_local_client) ||
+                (!matched_local_holder && is_local_holder) ||
+                (!matched_local_holder && route.holder_endpoint.empty() &&
+                 !disk.transport_endpoint.empty());
+            if (prefer) {
                 has_local_disk = true;
                 matched_local_holder = is_local_holder;
+                matched_local_client = is_local_client;
                 route.local_disk_size =
                     static_cast<int64_t>(calculate_total_size(replica));
                 route.holder_endpoint = disk.transport_endpoint;
@@ -146,6 +157,19 @@ void RegisterAndPromote(Client& client, FileStorage& file_storage,
 }
 
 }  // namespace
+
+std::optional<SsdPrefetcher::RouteForTest> SsdPrefetcher::ClassifyRouteForTest(
+    const std::vector<Replica::Descriptor>& replicas,
+    const std::string& local_rpc_addr, std::optional<UUID> local_client_id) {
+    auto route =
+        ClassifySsdPrefetchRoute(replicas, local_rpc_addr, local_client_id);
+    if (!route) {
+        return std::nullopt;
+    }
+    return RouteForTest{route->local_disk_size,
+                        std::move(route->holder_endpoint),
+                        std::move(route->storage_key)};
+}
 
 void SsdPrefetcher::Init(std::weak_ptr<Client> client,
                          std::weak_ptr<FileStorage> file_storage,
@@ -265,7 +289,10 @@ void SsdPrefetcher::TriggerPrefetch(const std::vector<std::string>& keys,
                     continue;
                 }
                 auto route = ClassifySsdPrefetchRoute(
-                    batch_results[i].value().replicas, local_rpc_addr);
+                    batch_results[i].value().replicas,
+                    file_storage ? local_rpc_addr : std::string{},
+                    file_storage ? std::optional<UUID>(client->getClientId())
+                                 : std::nullopt);
                 if (!route) {
                     throttle->markAlreadyResident(chunk[i]);
                     continue;

@@ -1322,7 +1322,8 @@ bool FileStorage::FindDeadKeys(
         if (disk == nullptr || disk->transport_endpoint != local_rpc_addr_) {
             return false;
         }
-        return !is_physical || disk->storage_key.value_or("") == physical_key;
+        return is_physical ? (disk->storage_key.value_or("") == physical_key)
+                           : disk->storage_key.value_or("").empty();
     };
     for (const auto& [tenant_id, indices] : indices_by_tenant) {
         for (size_t begin = 0, end = 0; begin < indices.size(); begin = end) {
@@ -1344,6 +1345,9 @@ bool FileStorage::FindDeadKeys(
                 bytes += keys.back().size();
             }
             auto results = client_->BatchQueryReadOnly(keys, tenant_id.value());
+            if (results.size() != keys.size()) {
+                return false;
+            }
             for (size_t i = 0; i < results.size(); ++i) {
                 // Stored key: dead once the object is gone or superseded by a
                 // newer generation (replica lists omit unreadable replicas).

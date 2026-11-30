@@ -2209,11 +2209,13 @@ class MasterService {
         uint32_t failed_attempts{0};
         std::chrono::steady_clock::time_point retry_at{};
         bool blocked{false};
+        std::unique_ptr<std::unordered_set<std::string>> failed_targets{};
     };
 
     struct ActiveDrainTask {
         DrainCandidate candidate;
         size_t bytes;
+        std::string target;
     };
 
     enum class DrainSourceState {
@@ -2299,9 +2301,9 @@ class MasterService {
     tl::expected<DrainMove, ErrorCode> PlanDrainMove(
         DrainCandidate& candidate, const CreateDrainJobRequest& request);
     std::optional<std::string> SelectDrainTargetForKey(
-        const std::vector<std::string>& existing_segments,
-        const std::string& source_segment,
-        const CreateDrainJobRequest& request);
+        const std::vector<std::string>& existing_segments, size_t object_size,
+        const std::string& source_segment, const CreateDrainJobRequest& request,
+        const std::unordered_set<std::string>* failed_targets);
 
     std::thread job_dispatch_thread_;
     std::atomic<bool> job_dispatch_running_{false};
