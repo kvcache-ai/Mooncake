@@ -507,6 +507,27 @@ if(USE_INTRA_NVLINK
            COMMAND intranode_nvlink_remap_test)
 endif()
 
+# Hardware-free unit test for IntraNodeNvlinkTransport sub-allocation alias
+# refcounting.
+add_executable(intranode_nvlink_alias_tracker_test
+               ${WORKSPACE}/intranode_nvlink_alias_tracker_test.cpp)
+target_include_directories(intranode_nvlink_alias_tracker_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(intranode_nvlink_alias_tracker_test PRIVATE gtest
+                                                                  gtest_main)
+add_test(NAME intranode_nvlink_alias_tracker_test
+         COMMAND intranode_nvlink_alias_tracker_test)
+
+if(USE_INTRA_NVLINK)
+  add_executable(intranode_nvlink_alias_test
+                 ${WORKSPACE}/intranode_nvlink_alias_test.cpp)
+  target_link_libraries(intranode_nvlink_alias_test PUBLIC transfer_engine
+                                                           gtest CUDA::cudart)
+  add_test(NAME intranode_nvlink_alias_test COMMAND intranode_nvlink_alias_test)
+  set_tests_properties(intranode_nvlink_alias_test PROPERTIES LABELS
+                                                              "nvlink_gpu")
+endif()
+
 if(USE_HIP)
   add_executable(hip_transport_test ${WORKSPACE}/hip_transport_test.cpp)
   target_link_libraries(hip_transport_test PUBLIC transfer_engine gtest
