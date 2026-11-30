@@ -107,6 +107,7 @@ python-api-reference/ep-backend
 
 design/architecture
 design/mooncake-store
+design/datamanager-v2
 design/p2p-store
 design/transfer-engine/index
 design/tent/overview

@@ -1,0 +1,132 @@
+# DataManager V2
+
+DataManager V2 manages the replicas held by a native Mooncake Store P2P peer.
+It allocates blocks, serves local and remote I/O, and moves replicas between
+local DRAM and SSD tiers. The P2P master tracks nodes, segments, and replica
+locations for routing. Each peer manages the bytes for its own replicas and
+uses the [Transfer Engine](transfer-engine/index.md) for network transfers.
+
+The P2P client service uses the shared `DataManager` interface for local
+reads and writes, lookup and deletion, replica enumeration, and peer transfer
+protocols. A factory selects V1 or V2 from the tier configuration.
+
+## Logical tiers and physical storage
+
+Each entry in `tiers[]` defines a logical tier, managed by a
+`TilerManager`. The tier has a UUID, priority, master segment, and
+`BlockIndex`. Its block pool can span multiple physical targets. A DRAM
+tier can contain several arenas, and an SSD tier can contain several files.
+Targets in the same tier share placement and reclamation policy. Several
+logical tiers can use the same media type with different priorities or NUMA
+layouts.
+
+```text
+DataManagerV2
+  +-- DRAM tier / UUID A / BlockIndex A
+  |     +-- DRAM block pool: arena 0, arena 1
+  +-- SSD tier / UUID B / BlockIndex B
+        +-- SSD block pool: file 0, file 1
+```
+
+The pool rotates allocations across physical targets and tries another target
+when one is full. The allocation-failure policy determines whether the peer
+attempts tier-local reclamation, how long it waits, and how many rounds it
+retries. Allocator metadata budgets apply to each physical target.
+
+## Block lifecycle and visibility
+
+A pool allocates a `MutableBlock` for writing. Completing it produces a
+`CompletedBlock`, and inserting it into the tier's `BlockIndex` makes the
+replica visible. Lookup returns an immutable snapshot that keeps the underlying
+block alive while a reader or a transfer uses it. A physical block can expose a
+Transfer Engine address when its memory is registered. SSD handles access file
+extents through positional I/O.
+
+`BlockRegistry` tracks the canonical registration for a key. A registration
+can have replicas on multiple tiers. Deleting and recreating a key changes its
+registration identity, and a block ID distinguishes reused physical slots.
+Asynchronous operations use these identities to reject stale work.
+
+Each tier's `BlockIndex` owns replica visibility and victim ordering. The
+ordered implementation supports `lru`, `multi_lru`, and `tinylfu_lru`.
+Victim selection returns weak tokens, and removal validates the block ID.
+See the [Unified V2 BlockIndex RFC](rfcs/unified-block-index.md) for index
+locking, ordering, and publication details.
+
+## Local and peer I/O
+
+A local put allocates a block, writes the slices, and commits the replica.
+The returned task handle tracks completion. The caller keeps the slice
+buffers alive until the operation completes.
+
+The P2P client supports two peer transfer directions:
+
+| Direction | Remote write | Remote read |
+| --- | --- | --- |
+| Reverse (default) | The destination peer pulls data from buffers supplied by the requester and commits its local block. | The owner sends data to the requester's buffers. For an SSD source, the owner first copies the block into registered DRAM. |
+| Forward | The requester reserves space with `PreWrite`, transfers data, and calls `WriteCommit` or `WriteRevoke`. | The requester obtains an address with `PinKey` and initiates the transfer. A lease keeps the source alive. The selected replica must be addressable by Transfer Engine. |
+
+Both remote write paths require an addressable destination. If allocation
+fails, the request can return `NO_AVAILABLE_HANDLE`. Background movement
+can place committed replicas on SSD later. Reverse reads keep both the
+source snapshot and any staging block alive through transfer completion.
+Staging is temporary and does not publish a DRAM replica.
+
+Local commit and master metadata updates have separate failure paths.
+DataManager reports replica changes through metadata callbacks, and the peer
+can request route correction when a routed replica is unavailable locally.
+
+## Tier movement and reclamation
+
+Commit and access events feed the background movement policies. Offload
+checks the source tier's high watermark and uses its index to select cold
+blocks. The selected block can be older than the one that triggered the event.
+Onboard evaluates read heat to select blocks for promotion. The
+`FrequencyTracker` decays read heat over time, the `MovementTracker`
+applies cooldown and minimum residency, and the `TierGraph` defines eligible
+routes between logical tiers.
+
+`MigrationEngine` executes replication and migration. Replication keeps the
+source. Migration removes it after the destination is visible and final
+identity checks pass. The engine verifies the canonical registration and
+source block before copying and revalidates them before publishing the result.
+It batches work by route, item count, byte threshold, and queue age.
+Concurrency limits apply per route and destination logical tier. Transient
+failures receive bounded retries for the failed items.
+
+`EvictEngine` reclaims space within a tier independently of migration.
+Under allocation pressure, it can remove the sole replica before offload
+completes. The `reclaim_destroyed_sole_replica` metric records that outcome.
+Retention under sustained writes depends on available headroom and the rate
+at which offload can move blocks.
+
+## Transfer lifetime and shutdown
+
+`TransferCoordinator` owns transfer batches until their backend tasks reach
+terminal states. Timeouts can require draining outstanding I/O, so buffers
+must remain valid while the backend can still access them. `Stop()` blocks
+new operations, handles queued work, and drains active work. `Destroy()`
+then releases the tiers and reports their removal through metadata callbacks.
+
+## SSD durability and restart recovery
+
+An SSD pool manages extents in files. With `fsync_on_commit` enabled, commit
+performs a durability barrier for the file bytes. V2 initializes its local
+indexes and allocator state empty, so retained bytes alone cannot recover
+key-to-extent mappings after a peer restart. Master metadata recovery and
+peer re-registration are separate from local SSD index recovery.
+
+## Configuration and source
+
+Enable the native P2P backend with the CMake option `-DWITH_STORE_P2P=ON`.
+Set `"data_manager_version": "v2"` at the root of the file supplied through
+`tiered_backend_config`. The default version is V1. V2 supports DRAM and
+SSD tiers. Cross-node I/O requires DRAM registration with Transfer Engine,
+which is enabled by default.
+
+- [V2 configuration reference](gh-file:mooncake-store/conf/datamanager_v2_configuration.md)
+- [Full DRAM and SSD configuration example](gh-file:mooncake-store/conf/datamanager_v2_full_example.json)
+- [Allocator node capacity](gh-file:mooncake-store/conf/datamanager_v2_allocator_capacity.md)
+- [DataManager interface](gh-file:mooncake-store-p2p/include/p2p/client/data_manager.h)
+- [V2 implementation](gh-dir:mooncake-store-p2p/src/p2p/client/data_manager/v2)
+- [V2 component tests](gh-dir:mooncake-store/tests/p2p/v2)
