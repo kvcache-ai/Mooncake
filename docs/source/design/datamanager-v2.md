@@ -100,6 +100,114 @@ completes. The `reclaim_destroyed_sole_replica` metric records that outcome.
 Retention under sustained writes depends on available headroom and the rate
 at which offload can move blocks.
 
+### Offload
+
+Offload runs in the background after a commit. It can enqueue at most one
+migration per event.
+
+```text
+Commit on source tier
+    |
+    v
+Source usage at or above the high watermark? -- no --> End
+    | yes
+    v
+Scan cold candidates in the source BlockIndex
+    |
+    v
+Can a candidate use a slower route and pass movement gates?
+    | no candidate --> End
+    | yes
+    v
+Enqueue migration; worker validates registration and source block ID
+    |
+    v
+Destination already has a matching replica? -- yes --+
+    | no                                             |
+    v                                                |
+Allocate, copy and complete destination block        |
+    |                                                |
+    v                                                |
+Revalidate source and publish destination replica    |
+    |                                                |
+    v                                                v
+Remove source replica and report the replica changes
+```
+
+The movement gates cover in-flight work, cooldown, and minimum source
+residency. If the request is stale or expires, the worker discards it.
+An allocation or copy failure leaves the source in place.
+
+### Evict
+
+Eviction can run on the allocation path when the target tier runs out of
+space. The allocation policy bounds the number of reclaim rounds and sets
+one deadline for the whole loop.
+
+```text
+Allocate on target tier
+    |
+    v
+Out of space, eviction enabled, and reclaim budget available?
+    | no --> Return allocation result
+    | yes
+    v
+Select victims from that tier's BlockIndex
+    |
+    v
+Skip stale victims; detach matching replicas under the mutation guard
+    |
+    v
+End round at byte target, end of candidates, or deadline
+    |
+    v
+Report replica removals and measure bytes actually freed
+    |
+    v
+Retry allocation on the same tier
+    |
+    v
+Still out of space with rounds and time remaining?
+    | yes --> Start another reclaim round
+    | no  --> Return allocation result
+```
+
+A detached block can still occupy pool space while an active reader or lease
+holds it. Detaching the only replica removes the key from the available set.
+
+### Onboard
+
+Onboard uses read heat to promote an accessed replica to an eligible faster
+tier in the background.
+
+```text
+Read records heat and emits an access event
+    |
+    v
+Onboard enabled, event valid, and read heat high enough? -- no --> End
+    | yes
+    v
+Eligible faster addressable tier without the replica
+and movement gates pass? --------------------------------- no --> End
+    | yes
+    v
+Enqueue movement; worker validates registration and source block ID
+    |
+    v
+Allocate, copy and complete destination block
+    |
+    v
+Revalidate source and publish destination replica
+    |
+    v
+onboard_keeps_source?
+    | yes (default) --> Keep slower replica
+    | no            --> Remove slower replica
+```
+
+The worker can skip allocation and copying in migrate mode if the destination
+has acquired a matching replica by the time the request runs.
+
 ## Transfer lifetime and shutdown
 
 `TransferCoordinator` owns transfer batches until their backend tasks reach
