@@ -31,12 +31,6 @@ env:
   SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}
 
 jobs:
-  check-approval:
-    permissions:
-      contents: read
-      pull-requests: read
-    uses: ./.github/workflows/_check-approval.yml
-
   fast-checks:
     name: Fast lint, format, contract, and path checks
     runs-on: ubuntu-22.04
@@ -45,6 +39,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      run_ci: ${{ steps.approval.outputs.run_ci }}
       src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
       tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
       store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
@@ -134,6 +129,10 @@ jobs:
           docs:
             - 'docs/**'
             - '.github/workflows/ci.yml'
+
+    - name: Check CI approval
+      id: approval
+      uses: ./.github/actions/check-approval
 
     - name: Set up Python 3.10 and 3.12
       uses: actions/setup-python@v5
@@ -300,8 +299,8 @@ jobs:
   # Build the artifact tested below through the exact release wheel path. The
   # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
   build-wheel:
-    needs: [check-approval, fast-checks]
-    if: &run-ci-for-source-changes needs.check-approval.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true'
+    needs: [fast-checks]
+    if: &run-ci-for-source-changes needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       python-versions: '["3.10", "3.12"]'
@@ -503,7 +502,7 @@ jobs:
 
   unit-tests:
     name: CTest unit tests (Python 3.12)
-    needs: [check-approval, fast-checks]
+    needs: [fast-checks]
     if: *run-ci-for-source-changes
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -670,7 +669,7 @@ jobs:
       run: make html SPHINXOPTS=-W
 
   build-wheel-cu13:
-    needs: [check-approval, fast-checks]
+    needs: [fast-checks]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/_build-wheel.yaml
     with:
@@ -687,7 +686,7 @@ jobs:
   # arm64 default wheels use a different transport set (USE_MNNVL) than
   # x86_64 (USE_INTRA_NVLINK), so build one here instead of only at release.
   build-wheel-cu13-arm64:
-    needs: [check-approval, fast-checks]
+    needs: [fast-checks]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/_build-wheel.yaml
     with:
@@ -698,7 +697,7 @@ jobs:
       version-override: 0.0.0.dev0
 
   build-wheel-rocm:
-    needs: [check-approval, fast-checks]
+    needs: [fast-checks]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_rocm.yml
     with:
@@ -708,13 +707,13 @@ jobs:
     secrets: inherit
 
   build-wheel-xpu:
-    needs: [check-approval, fast-checks]
+    needs: [fast-checks]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_xpu.yml
 
   tent-ci:
-    needs: [check-approval, fast-checks]
-    if: needs.check-approval.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -904,8 +903,8 @@ jobs:
 
   store-rs-ci:
     name: Store-RS Classic TE smoke
-    needs: [check-approval, fast-checks]
-    if: needs.check-approval.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -1033,7 +1032,6 @@ jobs:
     # required check for a PR head whose run was cancelled.
     if: ${{ (github.event_name != 'push' && always()) || !cancelled() }}
     needs:
-      - check-approval
       - fast-checks
       - docs-check
       - build-wheel
@@ -1053,9 +1051,7 @@ jobs:
       - name: Check unconditional jobs
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          PASSED: >-
-            ${{ needs.check-approval.result == 'success' &&
-                needs.fast-checks.result == 'success' }}
+          PASSED: ${{ needs.fast-checks.result == 'success' }}
         run: |
           echo "$NEEDS_JSON"
           test "$PASSED" = true
@@ -1068,7 +1064,7 @@ jobs:
 
       - name: Require approval for heavy CI
         env:
-          RUN_CI: ${{ needs.check-approval.outputs.run_ci }}
+          RUN_CI: ${{ needs.fast-checks.outputs.run_ci }}
           NEEDS_HEAVY_CI: >-
             ${{ needs.fast-checks.outputs.src == 'true' ||
                 needs.fast-checks.outputs.tent == 'true' ||
@@ -1086,7 +1082,7 @@ jobs:
 
       - name: Check source jobs
         env:
-          EXPECTED: ${{ (needs.check-approval.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true') && 'success' || 'skipped' }}
+          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true') && 'success' || 'skipped' }}
           RESULTS: >-
             ${{ needs.build-wheel.result }}
             ${{ needs.unit-tests.result }}
@@ -1102,12 +1098,12 @@ jobs:
 
       - name: Check TENT jobs
         env:
-          EXPECTED: ${{ (needs.check-approval.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true') && 'success' || 'skipped' }}
+          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true') && 'success' || 'skipped' }}
           RESULT: ${{ needs.tent-ci.result }}
         run: test "$RESULT" = "$EXPECTED"
 
       - name: Check Store-RS job
         env:
-          EXPECTED: ${{ (needs.check-approval.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true') && 'success' || 'skipped' }}
+          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true') && 'success' || 'skipped' }}
           RESULT: ${{ needs.store-rs-ci.result }}
         run: test "$RESULT" = "$EXPECTED"

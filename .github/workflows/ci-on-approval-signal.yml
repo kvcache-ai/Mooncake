@@ -1,15 +1,7 @@
 name: CI Approval Signal
 run-name: >-
   ${{
-  (github.event.review.state == 'approved' &&
-  github.event.review.user.type == 'User' &&
-  !endsWith(github.event.review.user.login, '[bot]') &&
-  github.event.review.user.login != github.event.pull_request.user.login &&
-  (github.event.review.author_association == 'OWNER' ||
-  github.event.review.author_association == 'MEMBER' ||
-  github.event.review.author_association == 'COLLABORATOR') &&
-  (github.event.pull_request.base.ref == 'main' ||
-  startsWith(github.event.pull_request.base.ref, 'release/'))) &&
+  github.event.review.state == 'approved' &&
   format('ci-approval:{0}:{1}', github.event.pull_request.number, github.event.pull_request.head.sha) ||
   format('ci-review-ignored:#{0}', github.event.pull_request.number)
   }}

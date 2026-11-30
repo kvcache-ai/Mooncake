@@ -28,7 +28,7 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       startsWith(github.event.workflow_run.display_title, 'ci-approval:')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - name: Verify approval and rerun gated CI
         env:
@@ -36,28 +36,10 @@ jobs:
           REPO: ${{ github.repository }}
           DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
           POLL_INTERVAL_SECONDS: "10"
-          MAX_DISCOVERY_POLLS: "6"
-          MAX_WAIT_POLLS: "60"
+          MAX_WAIT_POLLS: "30"
         shell: bash
         run: |
           set -euo pipefail
-
-          verify_pr_head_current() {
-            local meta state cur_sha
-            local -a f=()
-            meta=$(
-              gh api "repos/${REPO}/pulls/${pr_number}" \
-                --jq '(.state // ""), (.head.sha // "")'
-            ) || return 2
-            mapfile -t f <<< "$meta"
-            state="${f[0]:-}"
-            cur_sha="${f[1]:-}"
-            if [ "$state" != "open" ] || [ "$cur_sha" != "$head_sha" ]; then
-              echo "PR #${pr_number} moved or closed (state=${state}, head=${cur_sha}); skipping rerun for ${head_sha}."
-              return 1
-            fi
-            return 0
-          }
 
           if [[ ! "$DISPLAY_TITLE" =~ ^ci-approval:([0-9]+):([0-9a-f]{40})$ ]]; then
             echo "::error::Unexpected approval signal title: ${DISPLAY_TITLE}"
@@ -72,32 +54,26 @@ jobs:
             gh api "repos/${REPO}/pulls/${pr_number}" \
               --jq '(.state // ""), (.base.ref // ""), (.head.sha // ""), (.user.login // "")'
           )
-          mapfile -t pr_fields <<< "$pr_meta"
-          pr_state="${pr_fields[0]:-}"
-          base_ref="${pr_fields[1]:-}"
-          current_head_sha="${pr_fields[2]:-}"
-          pr_author="${pr_fields[3]:-}"
-          if [ "$pr_state" != "open" ] || [ "$current_head_sha" != "$head_sha" ] ||
-             [[ "$base_ref" != "main" && "$base_ref" != release/* ]]; then
-            echo "Skipping PR #${pr_number} (state=${pr_state}, base=${base_ref}, head=${current_head_sha})."
+          mapfile -t pr <<< "$pr_meta"
+          if [ "${pr[0]:-}" != "open" ] || [ "${pr[2]:-}" != "$head_sha" ] ||
+             [[ "${pr[1]:-}" != "main" && "${pr[1]:-}" != release/* ]]; then
+            echo "Skipping PR #${pr_number} (state=${pr[0]:-}, base=${pr[1]:-}, head=${pr[2]:-})."
             exit 0
           fi
 
           approver=$(
             gh api --paginate "repos/${REPO}/pulls/${pr_number}/reviews" | jq -s -r \
-              --arg pr_author "$pr_author" '
+              --arg author "${pr[3]:-}" '
                 add // []
                 | map(select(
-                    ((.user.type // "") == "User")
-                    and (((.user.login // "") | endswith("[bot]")) | not)
-                    and ((.user.login // "") != $pr_author)
-                    and (.author_association as $a
-                         | ["OWNER", "MEMBER", "COLLABORATOR"] | index($a) != null)
-                    and (.state as $s
-                         | ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"] | index($s) != null)
+                    (.user.type // "") == "User"
+                    and ((.user.login // "") | endswith("[bot]") | not)
+                    and (.user.login // "") != $author
+                    and ((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR"))
+                    and ((.state // "") | IN("APPROVED", "CHANGES_REQUESTED", "DISMISSED"))
                   ))
                 | group_by(.user.login)
-                | map(sort_by(.id) | last)
+                | map(max_by(.id))
                 | map(select(.state == "APPROVED"))
                 | .[0].user.login // ""
               '
@@ -109,24 +85,23 @@ jobs:
           echo "Verified approval by @${approver} for PR #${pr_number} (${head_sha})."
 
           retrigger_workflow() {
-            local wf="$1" skip_unauth_success="$2"
-            local max_discovery=1
-            [ "$wf" = "ci.yml" ] && max_discovery="$MAX_DISCOVERY_POLLS"
+            local wf="$1" run_meta run_id="" status="" conclusion="" cur_meta
+            local -a run=() cur=()
 
-            local run_meta run_id="" status="" conclusion="" attempt=1
-            local -a fields=()
-            while [ "$attempt" -le "$max_discovery" ]; do
+            # Brief discovery window for ci.yml right after a push.
+            local attempts=1
+            [ "$wf" = "ci.yml" ] && attempts=3
+            for ((i = 1; i <= attempts; i++)); do
               run_meta=$(
                 gh api "repos/${REPO}/actions/workflows/${wf}/runs?head_sha=${head_sha}&event=pull_request&per_page=20" \
                   --jq '(.workflow_runs[0] // {}) | (.id // "" | tostring), (.status // ""), (.conclusion // "")'
               ) || return 1
-              mapfile -t fields <<< "$run_meta"
-              run_id="${fields[0]:-}"
-              status="${fields[1]:-}"
-              conclusion="${fields[2]:-}"
+              mapfile -t run <<< "$run_meta"
+              run_id="${run[0]:-}"
+              status="${run[1]:-}"
+              conclusion="${run[2]:-}"
               [ -n "$run_id" ] && break
-              [ "$attempt" -lt "$max_discovery" ] && sleep "$POLL_INTERVAL_SECONDS"
-              attempt=$((attempt + 1))
+              [ "$i" -lt "$attempts" ] && sleep "$POLL_INTERVAL_SECONDS"
             done
 
             if [ -z "$run_id" ]; then
@@ -134,75 +109,51 @@ jobs:
               return 0
             fi
 
-            local poll=0
-            while true; do
-              if [ "$status" = "action_required" ]; then
-                echo "::notice::[${wf}] Run ${run_id} is awaiting first-time contributor approval in Actions."
-                return 0
-              fi
-
-              local jobs_meta job_count approval_status auth_conclusion
-              jobs_meta=$(
-                gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100" | jq -s -r '
-                  [.[].jobs[]] as $jobs
-                  | ($jobs | map(select(.name == "Check CI approval" or (.name | endswith(" / Check CI approval")))) | first // {}) as $ap
-                  | ($jobs | length | tostring),
-                    ($ap.status // ""),
-                    (($ap.steps // []) | map(select(.name == "Full CI authorized")) | first | .conclusion // "")
-                '
-              ) || return 1
-              mapfile -t fields <<< "$jobs_meta"
-              job_count="${fields[0]:-0}"
-              approval_status="${fields[1]:-}"
-              auth_conclusion="${fields[2]:-}"
-
-              if [ "$status" = "completed" ]; then
-                if [ "$auth_conclusion" = "success" ] && [ "$conclusion" != "cancelled" ]; then
-                  echo "[${wf}] Run ${run_id} already ran with full CI authorized (${conclusion}); skipping."
-                  return 0
-                fi
-                if [ "$skip_unauth_success" = "true" ] && [ "$conclusion" = "success" ]; then
-                  echo "[${wf}] Run ${run_id} already passed without heavy CI; skipping."
-                  return 0
-                fi
-                # Re-verify that the PR is still open at this exact SHA so a
-                # rerun of a cancelled stale run cannot cancel CI on a newer push.
-                local pr_rc=0
-                verify_pr_head_current || pr_rc=$?
-                if [ "$pr_rc" -eq 1 ]; then
-                  return 0
-                elif [ "$pr_rc" -ne 0 ]; then
-                  return "$pr_rc"
-                fi
-                echo "[${wf}] Rerunning run ${run_id}..."
-                gh run rerun "$run_id" --repo "$REPO" || return 1
-                return 0
-              fi
-
-              if { [ "$approval_status" = "completed" ] && [ "$auth_conclusion" = "success" ]; } ||
-                 { [ -z "$approval_status" ] && [ "$job_count" -gt 0 ]; }; then
-                echo "[${wf}] Run ${run_id} already has full CI ${status}; not duplicating."
-                return 0
-              fi
-
-              poll=$((poll + 1))
-              if [ "$poll" -gt "$MAX_WAIT_POLLS" ]; then
-                echo "::warning::[${wf}] Timed out waiting for fast-only run ${run_id} to complete."
-                return 1
-              fi
-              echo "[${wf}] Waiting for fast-only run ${run_id} (poll ${poll}/${MAX_WAIT_POLLS}, status=${status})..."
+            # Wait up to ~5m for an in-progress fast-checks run to finish; if
+            # still running after that, full CI is likely already underway.
+            for ((poll = 1; poll <= MAX_WAIT_POLLS; poll++)); do
+              [ "$status" = "completed" ] || [ "$status" = "action_required" ] && break
+              echo "[${wf}] Run ${run_id} is ${status} (poll ${poll}/${MAX_WAIT_POLLS})..."
               sleep "$POLL_INTERVAL_SECONDS"
               run_meta=$(
                 gh api "repos/${REPO}/actions/runs/${run_id}" \
                   --jq '(.status // ""), (.conclusion // "")'
               ) || return 1
-              mapfile -t fields <<< "$run_meta"
-              status="${fields[0]:-}"
-              conclusion="${fields[1]:-}"
+              mapfile -t run <<< "$run_meta"
+              status="${run[0]:-}"
+              conclusion="${run[1]:-}"
             done
+
+            if [ "$status" = "action_required" ]; then
+              echo "::notice::[${wf}] Run ${run_id} is awaiting first-time contributor approval in Actions."
+              return 0
+            fi
+            if [ "$status" != "completed" ]; then
+              echo "::notice::[${wf}] Run ${run_id} is still ${status}; assuming full CI is already running."
+              return 0
+            fi
+            if [ "$conclusion" = "success" ]; then
+              echo "[${wf}] Run ${run_id} already succeeded; skipping."
+              return 0
+            fi
+
+            # Re-verify PR head SHA before rerunning so a stale rerun cannot
+            # cancel CI on a newer push.
+            cur_meta=$(
+              gh api "repos/${REPO}/pulls/${pr_number}" \
+                --jq '(.state // ""), (.head.sha // "")'
+            ) || return 1
+            mapfile -t cur <<< "$cur_meta"
+            if [ "${cur[0]:-}" != "open" ] || [ "${cur[1]:-}" != "$head_sha" ]; then
+              echo "PR #${pr_number} moved or closed (state=${cur[0]:-}, head=${cur[1]:-}); skipping rerun."
+              return 0
+            fi
+
+            echo "[${wf}] Rerunning run ${run_id} (previous conclusion=${conclusion})..."
+            gh run rerun "$run_id" --repo "$REPO"
           }
 
           failed=0
-          retrigger_workflow "ci.yml" "true" || failed=1
-          retrigger_workflow "ci-macos.yml" "false" || failed=1
+          retrigger_workflow "ci.yml" || failed=1
+          retrigger_workflow "ci-macos.yml" || failed=1
           exit "$failed"
