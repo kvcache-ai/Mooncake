@@ -824,7 +824,8 @@ class Client {
 }  // namespace
 
 DEFINE_string(master, "127.0.0.1:50051", "Master server address");
-DEFINE_string(model, "qwen3.5-9b", "Model name; selects profiles/<model>.json");
+DEFINE_string(model, "qwen3.5-9b-steady",
+              "Workload profile name; selects profiles/<model>.json");
 DEFINE_string(profile_dir, "",
               "Directory containing model profiles (auto-detected if empty)");
 DEFINE_bool(list_models, false, "List available model profiles and exit");
@@ -835,16 +836,19 @@ DEFINE_uint64(object_bytes, 0,
               "Allocated bytes per object; 0 uses the profile default");
 DEFINE_uint64(rpc_timeout_ms, 60000,
               "Per-request Master RPC timeout; 0 leaves the environment value");
-DEFINE_uint64(segment_bytes, 64 * GiB, "Capacity of each clone segment");
+DEFINE_uint64(segment_bytes, 16 * GiB, "Capacity of each clone segment");
 DEFINE_string(key_prefix, "tracebench", "Object key prefix");
 DEFINE_string(segment_prefix, "tracebench", "Segment name prefix");
 DEFINE_uint64(speed, 1,
               "Playback speed multiplier; 0 replays unpaced at max throughput");
 DEFINE_uint64(clone_spread_us, 0,
               "Deterministic start offset between adjacent clones");
-DEFINE_bool(
-    allow_eviction, false,
-    "Allow evicted keys on causal Exist->Get reads (for eviction-churn runs)");
+DEFINE_bool(allow_eviction, true,
+            "Allow evicted keys on causal Exist->Get reads (steady-state "
+            "default)");
+DEFINE_double(
+    read_hit_ratio, -1.0,
+    "Override the profile read-hit share; leave unset to keep the profile");
 DEFINE_uint64(progress_interval_sec, 30,
               "Progress log interval in seconds; 0 disables progress logs");
 DEFINE_string(result_file, "", "Write the result JSON to this path");
@@ -875,6 +879,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    gflags::CommandLineFlagInfo ratio_flag;
+    gflags::GetCommandLineFlagInfo("read_hit_ratio", &ratio_flag);
+    if (!ratio_flag.is_default && FLAGS_read_hit_ratio < 0.0) {
+        LOG(ERROR) << "--read_hit_ratio must be >= 0";
+        return 2;
+    }
+
     if (FLAGS_rpc_timeout_ms > 0) {
         setenv("MC_RPC_TIMEOUT_MS",
                std::to_string(FLAGS_rpc_timeout_ms).c_str(), 1);
@@ -884,6 +895,16 @@ int main(int argc, char** argv) {
     std::vector<WorkloadPlan> plans;
     try {
         profile = LoadProfile(profile_dir, FLAGS_model);
+        if (FLAGS_read_hit_ratio >= 0.0) {
+            const double limit = 0.95 - profile.prefix_probe_ratio;
+            if (FLAGS_read_hit_ratio >= limit) {
+                throw std::runtime_error(
+                    "--read_hit_ratio must stay below 0.95 - "
+                    "prefix_probe_ratio (" +
+                    std::to_string(limit) + ")");
+            }
+            profile.read_hit_ratio = FLAGS_read_hit_ratio;
+        }
         const std::string max_prefix =
             FLAGS_key_prefix + "/" + std::to_string(FLAGS_amplify - 1);
         if (profile.key_bytes < max_prefix.size() + 21) {
@@ -909,6 +930,18 @@ int main(int argc, char** argv) {
         LOG(ERROR) << "amplified key count overflows uint64";
         return 2;
     }
+    if (clone_keys > max_u64 / object_bytes) {
+        LOG(ERROR) << "clone payload size overflows uint64";
+        return 2;
+    }
+    const uint64_t clone_payload = clone_keys * object_bytes;
+    if (!FLAGS_allow_eviction && FLAGS_segment_bytes <= clone_payload) {
+        LOG(ERROR) << "segment_bytes=" << FLAGS_segment_bytes
+                   << " cannot hold the " << clone_payload
+                   << " bytes one clone writes; raise --segment_bytes or pass "
+                      "--allow_eviction";
+        return 2;
+    }
     uint64_t planned_ops = 0;
     uint64_t planned_put_ops = 0;
     uint64_t planned_get_ops = 0;
@@ -931,6 +964,7 @@ int main(int argc, char** argv) {
               << "), keys/clone=" << clone_keys
               << ", key_bytes=" << profile.key_bytes
               << ", object_bytes=" << object_bytes
+              << ", read_hit_ratio=" << profile.read_hit_ratio
               << ", clones=" << FLAGS_amplify << ", total_keys=" << keys_total
               << ", speed=" << FLAGS_speed;
 
@@ -1255,6 +1289,7 @@ int main(int argc, char** argv) {
     result["amplify"] = Json::UInt64(FLAGS_amplify);
     result["object_bytes"] = Json::UInt64(object_bytes);
     result["key_bytes"] = Json::UInt64(profile.key_bytes);
+    result["read_hit_ratio"] = profile.read_hit_ratio;
     result["speed"] = Json::UInt64(FLAGS_speed);
     result["clone_spread_us"] = Json::UInt64(FLAGS_clone_spread_us);
     result["segment_bytes"] = Json::UInt64(FLAGS_segment_bytes);

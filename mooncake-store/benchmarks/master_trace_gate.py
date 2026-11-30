@@ -12,6 +12,7 @@ PLAN_FIELDS = (
     "object_bytes",
     "key_bytes",
     "keys_per_clone",
+    "read_hit_ratio",
     "speed",
     "clone_spread_us",
     "segment_bytes",

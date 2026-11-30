@@ -27,13 +27,14 @@ RUNNER = load_module("master_trace_runner", RUNNER_PATH)
 def sample_report(**overrides):
     report = {
         "benchmark": "master_trace",
-        "model": "qwen3.5-9b",
+        "model": "qwen3.5-9b-steady",
         "profile_hash": "63018421c2224086",
         "seed": 42,
         "amplify": 2,
         "object_bytes": 24576,
         "key_bytes": 64,
         "keys_per_clone": 1073077,
+        "read_hit_ratio": 0.658,
         "speed": 0,
         "clone_spread_us": 1000,
         "segment_bytes": 64 * 1024**3,
@@ -107,12 +108,10 @@ def run_gate(baseline, current, extra_args=()):
 
 
 class TestProfiles(unittest.TestCase):
-    def test_qwen_profile_valid(self):
-        profile = json.loads(
-            (PROFILE_DIR / "qwen3.5-9b.json").read_text(encoding="utf-8")
-        )
+    def check_profile(self, name):
+        profile = json.loads((PROFILE_DIR / f"{name}.json").read_text(encoding="utf-8"))
         self.assertEqual(profile["format"], "mooncake-master-profile-v1")
-        self.assertEqual(profile["model"], "qwen3.5-9b")
+        self.assertEqual(profile["model"], name)
         self.assertTrue(profile["desensitized"])
         self.assertGreaterEqual(profile["key_bytes"], 24)
         self.assertGreater(profile["object_bytes"], 0)
@@ -123,6 +122,90 @@ class TestProfiles(unittest.TestCase):
             for entry in profile[field]:
                 self.assertGreater(entry["size"], 0)
                 self.assertGreater(entry["weight"], 0)
+        return profile
+
+    def test_profiles_are_valid(self):
+        coldfill = self.check_profile("qwen3.5-9b-coldfill")
+        steady = self.check_profile("qwen3.5-9b-steady")
+        self.assertLessEqual(coldfill["read_hit_ratio"], 0.1)
+        self.assertGreaterEqual(steady["read_hit_ratio"], 0.6)
+        self.assertLessEqual(steady["read_hit_ratio"], 0.7)
+
+
+class TestRunnerPlan(unittest.TestCase):
+    def parse(self, *extra):
+        return RUNNER.build_parser().parse_args(
+            [
+                "--base-master",
+                "base",
+                "--current-master",
+                "current",
+                "--bench",
+                "bench",
+                "--result-dir",
+                "out",
+                *extra,
+            ]
+        )
+
+    def test_defaults_reproduce_the_steady_state_run(self):
+        args = self.parse()
+        self.assertEqual(args.model, "qwen3.5-9b-steady")
+        self.assertEqual(args.segment_bytes, 16 * 1024**3)
+        self.assertEqual(args.eviction_high_watermark_ratio, 0.7)
+        self.assertTrue(args.allow_eviction)
+        self.assertIsNone(args.read_hit_ratio)
+
+    def test_allow_eviction_flag(self):
+        self.assertFalse(self.parse("--no-allow-eviction").allow_eviction)
+
+    def test_capacity_requires_room_for_a_whole_clone(self):
+        profile = RUNNER.load_profile(PROFILE_DIR, "qwen3.5-9b-coldfill")
+        with self.assertRaises(SystemExit):
+            RUNNER.validate_capacity(
+                self.parse("--no-allow-eviction", "--segment-bytes", str(16 * 1024**3)),
+                profile,
+            )
+        RUNNER.validate_capacity(
+            self.parse(
+                "--no-allow-eviction",
+                "--segment-bytes",
+                str(64 * 1024**3),
+                "--eviction-high-watermark-ratio",
+                "1.0",
+            ),
+            profile,
+        )
+
+    def test_eviction_needs_a_watermark_below_one(self):
+        profile = RUNNER.load_profile(PROFILE_DIR, "qwen3.5-9b-coldfill")
+        with self.assertRaises(SystemExit):
+            RUNNER.validate_capacity(
+                self.parse("--eviction-high-watermark-ratio", "1.0"), profile
+            )
+
+    def test_rejects_incomplete_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "broken-example.json"
+            path.write_text(json.dumps({"keys_per_clone": 10}), encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                RUNNER.load_profile(td, "broken-example")
+            path.write_text(
+                json.dumps({"keys_per_clone": 10, "object_bytes": 24576}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                RUNNER.load_profile(td, "broken-example")
+
+    def test_read_hit_ratio_ceiling_follows_the_profile(self):
+        profile = RUNNER.load_profile(PROFILE_DIR, "qwen3.5-9b-steady")
+        limit = 0.95 - profile["prefix_probe_ratio"]
+        RUNNER.validate_read_ratio(
+            self.parse("--read-hit-ratio", repr(limit - 0.01)), profile
+        )
+        for bad in ("0.9", "-0.1", "1.0"):
+            with self.assertRaises(SystemExit):
+                RUNNER.validate_read_ratio(self.parse("--read-hit-ratio", bad), profile)
 
 
 class TestGate(unittest.TestCase):
@@ -159,6 +242,9 @@ class TestGate(unittest.TestCase):
     def test_rejects_plan_mismatch_and_malformed_fields(self):
         base = sample_report()
         self.assertEqual(run_gate(base, sample_report(seed=99)).returncode, 2)
+        self.assertEqual(
+            run_gate(base, sample_report(read_hit_ratio=0.7)).returncode, 2
+        )
         self.assertEqual(run_gate(base, sample_report(errors=False)).returncode, 2)
         bad_skip = sample_report(completed_ops=19370, skipped_ops=10)
         self.assertEqual(run_gate(base, bad_skip).returncode, 2)

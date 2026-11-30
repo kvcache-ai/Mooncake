@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import http.client
 import json
 import os
 import signal
@@ -8,8 +9,6 @@ import statistics
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -22,6 +21,7 @@ PLAN_FIELDS = (
     "object_bytes",
     "key_bytes",
     "keys_per_clone",
+    "read_hit_ratio",
     "speed",
     "clone_spread_us",
     "segment_bytes",
@@ -72,16 +72,73 @@ def metric_reporting_disabled(master_args):
     return False
 
 
-def health_ready(metrics_port):
-    url = f"http://127.0.0.1:{metrics_port}/health"
+def load_profile(profile_dir, model):
+    path = Path(profile_dir) / f"{model}.json"
     try:
-        with urllib.request.urlopen(url, timeout=0.5) as resp:
-            if resp.status != 200:
-                return False
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return bool(payload.get("service_ready"))
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
+        with open(path, "r", encoding="utf-8") as stream:
+            profile = json.load(stream)
+    except OSError as error:
+        fail(f"cannot read profile {path}: {error}")
+    except json.JSONDecodeError as error:
+        fail(f"invalid profile JSON {path}: {error}")
+    for field in ("keys_per_clone", "object_bytes"):
+        value = profile.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            fail(f"profile {path} has invalid {field}")
+    probe = profile.get("prefix_probe_ratio")
+    if (
+        isinstance(probe, bool)
+        or not isinstance(probe, (int, float))
+        or not 0.0 <= probe < 1.0
+    ):
+        fail(f"profile {path} has invalid prefix_probe_ratio")
+    return profile
+
+
+def validate_read_ratio(args, profile):
+    if args.read_hit_ratio is None:
+        return
+    limit = 0.95 - profile["prefix_probe_ratio"]
+    if not 0.0 <= args.read_hit_ratio < limit:
+        fail(
+            f"--read-hit-ratio must be in [0, {limit:g}); the profile keeps "
+            f"{profile['prefix_probe_ratio']:g} of the batches as prefix probes "
+            f"and reserves the rest of 0.95 for reads and writes"
+        )
+
+
+def validate_capacity(args, profile):
+    object_bytes = args.object_bytes or profile["object_bytes"]
+    clone_bytes = profile["keys_per_clone"] * object_bytes
+    headroom = args.segment_bytes * args.eviction_high_watermark_ratio
+    if args.allow_eviction:
+        if args.eviction_high_watermark_ratio >= 1.0:
+            fail(
+                "--allow-eviction needs --eviction-high-watermark-ratio below "
+                "1.0; a 1.0 watermark never evicts"
+            )
+        return
+    if clone_bytes >= headroom:
+        fail(
+            f"a no-eviction run needs --segment-bytes whose high watermark "
+            f"({headroom:g} bytes) stays above one clone's {clone_bytes} bytes; "
+            f"raise --segment-bytes or pass --allow-eviction"
+        )
+
+
+def health_ready(metrics_port):
+    connection = http.client.HTTPConnection("127.0.0.1", metrics_port, timeout=0.5)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        return bool(payload.get("service_ready"))
+    except (OSError, http.client.HTTPException, ValueError):
         return False
+    finally:
+        connection.close()
 
 
 def wait_for_master(rpc_port, metrics_port, use_health, process, log_path, timeout):
@@ -229,6 +286,8 @@ def run_once(args, side, master, rpc_port, metrics_port, bench, run_index):
             f"--allow_eviction={'true' if args.allow_eviction else 'false'}",
             f"--result_file={result_path}",
         ]
+        if args.read_hit_ratio is not None:
+            command.append(f"--read_hit_ratio={args.read_hit_ratio}")
         try:
             with open(bench_log, "w", encoding="utf-8") as blog:
                 completed = subprocess.run(
@@ -313,9 +372,7 @@ def install_signal_handlers():
     signal.signal(signal.SIGINT, handle_signal)
 
 
-def main():
-    install_signal_handlers()
-
+def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-master", required=True)
     parser.add_argument("--current-master", required=True)
@@ -332,7 +389,7 @@ def main():
     )
     parser.add_argument("--workdir", default=str(Path.cwd()))
     parser.add_argument("--result-dir", required=True)
-    parser.add_argument("--model", default="qwen3.5-9b")
+    parser.add_argument("--model", default="qwen3.5-9b-steady")
     parser.add_argument(
         "--profile-dir",
         default=str(SCRIPT_DIR / "profiles"),
@@ -347,7 +404,13 @@ def main():
         default=0,
         help="Allocated bytes per object; 0 uses the profile default",
     )
-    parser.add_argument("--segment-bytes", type=int, default=64 * 1024**3)
+    parser.add_argument(
+        "--read-hit-ratio",
+        type=float,
+        default=None,
+        help="Override the profile read-hit share; default keeps the profile",
+    )
+    parser.add_argument("--segment-bytes", type=int, default=16 * 1024**3)
     parser.add_argument("--rpc-timeout-ms", type=int, default=60000)
     parser.add_argument("--rpc-threads", type=int, default=32)
     parser.add_argument("--runs", type=int, default=5)
@@ -361,10 +424,21 @@ def main():
     parser.add_argument("--max-rps-drop-pct", type=float, default=10.0)
     parser.add_argument("--max-p50-increase-pct", type=float, default=10.0)
     parser.add_argument("--min-latency-samples", type=int, default=30)
-    parser.add_argument("--eviction-high-watermark-ratio", type=float, default=1.0)
-    parser.add_argument("--allow-eviction", action="store_true")
+    parser.add_argument("--eviction-high-watermark-ratio", type=float, default=0.7)
+    parser.add_argument(
+        "--allow-eviction",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Allow keys evicted before their causal read (steady-state run)",
+    )
     parser.add_argument("--master-arg", action="append", default=[])
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    install_signal_handlers()
+
+    args = build_parser().parse_args()
 
     if args.runs < 1 or args.runs % 2 == 0:
         fail("--runs must be a positive odd number")
@@ -386,13 +460,6 @@ def main():
         fail("timeouts must be positive")
     if not (0.0 < args.eviction_high_watermark_ratio <= 1.0):
         fail("--eviction-high-watermark-ratio must be in (0, 1]")
-    if args.eviction_high_watermark_ratio < 1.0 and not args.allow_eviction:
-        print(
-            "note: --eviction-high-watermark-ratio < 1.0 without "
-            "--allow-eviction; evicted reads will fail",
-            file=sys.stderr,
-            flush=True,
-        )
 
     args.workdir = str(Path(args.workdir).resolve())
     if not Path(args.workdir).is_dir():
@@ -446,6 +513,10 @@ def main():
         fail(f"--gate does not exist: {args.gate}")
     if not Path(args.profile_dir).is_dir():
         fail(f"--profile-dir does not exist: {args.profile_dir}")
+
+    profile = load_profile(args.profile_dir, args.model)
+    validate_read_ratio(args, profile)
+    validate_capacity(args, profile)
 
     args.result_dir = Path(args.result_dir).resolve()
     args.result_dir.mkdir(parents=True, exist_ok=True)

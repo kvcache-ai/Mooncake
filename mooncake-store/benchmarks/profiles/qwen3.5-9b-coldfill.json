@@ -1,6 +1,6 @@
 {
   "format": "mooncake-master-profile-v1",
-  "model": "qwen3.5-9b",
+  "model": "qwen3.5-9b-coldfill",
   "source": "sglang_hicache_offline_capture",
   "desensitized": true,
   "model_config": {

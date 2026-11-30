@@ -6,6 +6,14 @@ inference engine or traffic recorder at runtime, scales linearly to 100M+ keys
 via multi-stream cloning (`--amplify`), and ships with an A/B regression runner
 (`master_trace_runner.py`) and gate (`master_trace_gate.py`).
 
+Two profiles ship with the tool. `qwen3.5-9b-steady` (default) reproduces the
+captured distributions with the read share raised to `0.658` (70:30
+read/write batches) and expects eviction to run, which is the mix a warm
+multi-turn or agent workload puts on the L3 Master. `qwen3.5-9b-coldfill` keeps
+the raw capture at about 95:5 `Put`:`Get`, which is what the Master sees while a
+cache fills, and is the profile for the 100M-key run. `--read_hit_ratio`
+overrides either share for a single run.
+
 ## Scope
 
 - **What it measures**: Master RPC, metadata index, and virtual Memory Segment
@@ -47,21 +55,21 @@ python3 mooncake-store/benchmarks/master_trace_runner.py \
   --current-master ./build/mooncake-store/src/mooncake_master \
   --bench ./build/mooncake-store/benchmarks/master_trace_bench \
   --result-dir /tmp/trace-run \
-  --model qwen3.5-9b --amplify 2 --speed 0 --runs 3
+  --amplify 2 --speed 0 --runs 3
 ```
 
 ## Common Scenarios
 
 ### 1. Single-clone or small multi-clone standalone run
 
-Start a Master on loopback:
+Start a Master on loopback with eviction enabled:
 
 ```bash
 ./build/mooncake-store/src/mooncake_master \
   --rpc_port=50051 --rpc_address=127.0.0.1 \
   --metrics_port=51051 --metrics_host=127.0.0.1 \
   --rpc_thread_num=16 --memory_allocator=offset \
-  --eviction_high_watermark_ratio=1.0 \
+  --eviction_high_watermark_ratio=0.7 \
   --allow_evict_soft_pinned_objects=false
 ```
 
@@ -70,8 +78,21 @@ comparisons) or paced mode (`--speed=1`, preserves synthesized arrival cadence):
 
 ```bash
 ./build/mooncake-store/benchmarks/master_trace_bench \
-  --master=127.0.0.1:50051 --model=qwen3.5-9b \
+  --master=127.0.0.1:50051 --model=qwen3.5-9b-steady \
   --seed=42 --amplify=1 --speed=0
+```
+
+The bench defaults (`--segment_bytes=17179869184`, eviction on) make one clone
+outgrow its 16 GiB segment past the 11.2 GiB watermark, so the Master evicts
+continuously and the run exercises the eviction path. For a fully resident
+single clone, use the cold-fill profile with 64 GiB segments and a watermark of
+`1.0`:
+
+```bash
+./build/mooncake-store/benchmarks/master_trace_bench \
+  --master=127.0.0.1:50051 --model=qwen3.5-9b-coldfill \
+  --seed=42 --amplify=1 --speed=0 \
+  --segment_bytes=68719476736 --noallow_eviction
 ```
 
 For multi-stream concurrency (`--amplify=2` or `3`), add `--clone_spread_us=1000`
@@ -79,10 +100,12 @@ so clones do not issue identical batches in lockstep.
 
 ### 2. 100M-key Memory Segment run (`--amplify=94`)
 
-With `qwen3.5-9b` (`1,073,077` keys/clone), `--amplify=94` creates
-**100,869,238 keys** across 94 disjoint 64 GiB virtual Memory Segments
-(5.88 TiB virtual capacity). Start Master with 64 RPC threads on a host with
-at least ~128 GiB free RAM (~116 GiB peak Master RSS observed on Linux x86_64):
+The cold-fill profile writes 95:5 with no eviction, so it needs 64 GiB virtual
+segments and a Master watermark of 1.0. With `qwen3.5-9b-coldfill` (`1,073,077`
+keys/clone), `--amplify=94` creates **100,869,238 keys** across 94 disjoint
+64 GiB virtual Memory Segments (5.88 TiB virtual capacity). Start Master with
+64 RPC threads on a host with at least ~160 GiB free RAM (~140 GiB peak Master
+RSS observed on Linux x86_64 at 100.87M keys):
 
 ```bash
 ./build/mooncake-store/src/mooncake_master \
@@ -90,57 +113,118 @@ at least ~128 GiB free RAM (~116 GiB peak Master RSS observed on Linux x86_64):
   --metrics_port=51051 --metrics_host=127.0.0.1 \
   --rpc_thread_num=64 --memory_allocator=offset \
   --eviction_high_watermark_ratio=1.0 \
-  --allow_evict_soft_pinned_objects=false
+  --allow_evict_soft_pinned_objects=false \
+  --put_start_release_timeout_sec=7200
 
 ./build/mooncake-store/benchmarks/master_trace_bench \
-  --master=127.0.0.1:50051 --model=qwen3.5-9b \
+  --master=127.0.0.1:50051 --model=qwen3.5-9b-coldfill \
   --seed=42 --amplify=94 --speed=0 \
+  --segment_bytes=68719476736 --noallow_eviction \
   --clone_spread_us=1000 --rpc_timeout_ms=60000 \
-  --result_file=/tmp/qwen3.5-9b-94clones.json
+  --result_file=/tmp/qwen3.5-9b-coldfill-94clones.json
 ```
 
 Progress is logged to stderr every 30 seconds (`--progress_interval_sec`).
-An unpaced 94-clone run takes ~27 minutes on a 180-core Linux host; graceful
-`mooncake_master` shutdown after 100M keys can take several minutes, so
-`master_trace_runner.py` escalates to `SIGKILL` after `--stop-timeout`
-(default 60 s) to avoid hanging multi-run sweeps.
+An unpaced 94-clone run takes ~28 minutes (1,670 s, 548 batch RPC/s) on a
+180-core Linux host; graceful `mooncake_master` shutdown after 100M keys can
+take several minutes, so `master_trace_runner.py` escalates to `SIGKILL` after
+`--stop-timeout` (default 60 s) to avoid hanging multi-run sweeps.
 
-### 3. Eviction-churn A/B regression
+`--put_start_release_timeout_sec=7200` is what makes a fill this long finish:
+with the Master default of 600 s, the stale-put release fires mid-run and a
+later causal read of a key written in the first seconds returns
+`REPLICA_IS_NOT_READY` (`-703`), which stops the benchmark (observed at 616.9 s /
+32.4M keys and at 617.7 s / 33.4M keys). Keep the timeout above the run length.
 
-With `qwen3.5-9b`'s default 24 KiB object size, each clone writes ~24.6 GiB of
-virtual objects. Shrinking `--segment-bytes` to 16 GiB (`17179869184`) and
-setting `--eviction-high-watermark-ratio 0.7` together with `--allow-eviction`
-triggers continuous Master eviction during mixed reads and writes:
+### 3. Steady-state A/B regression (default)
+
+The defaults reproduce the steady-state mix: `qwen3.5-9b-steady` reads 47
+batches for every 53 it writes, 16 GiB segments force eviction, and the Master
+runs with watermark `0.7`:
 
 ```bash
 python3 mooncake-store/benchmarks/master_trace_runner.py \
   --base-master ./build-base/mooncake-store/src/mooncake_master \
   --current-master ./build/mooncake-store/src/mooncake_master \
   --bench ./build/mooncake-store/benchmarks/master_trace_bench \
-  --result-dir /tmp/trace-evict \
-  --model qwen3.5-9b --amplify 2 --speed 0 --runs 3 \
-  --segment-bytes 17179869184 \
-  --eviction-high-watermark-ratio 0.7 \
-  --allow-eviction
+  --result-dir /tmp/trace-steady \
+  --amplify 2 --speed 0 --runs 3
 ```
 
-When `--allow_eviction=true`:
+Those are the runner defaults (`--model qwen3.5-9b-steady`, 16 GiB segments,
+watermark `0.7`, eviction on). For the cold-fill path instead, select the
+captured profile with 64 GiB segments, no eviction and a `1.0` watermark, so the
+write and allocator paths are gated without eviction in play:
+
+```bash
+python3 mooncake-store/benchmarks/master_trace_runner.py \
+  --base-master ./build-base/mooncake-store/src/mooncake_master \
+  --current-master ./build/mooncake-store/src/mooncake_master \
+  --bench ./build/mooncake-store/benchmarks/master_trace_bench \
+  --result-dir /tmp/trace-fill \
+  --model qwen3.5-9b-coldfill --segment-bytes 68719476736 \
+  --eviction-high-watermark-ratio 1.0 --no-allow-eviction \
+  --amplify 2 --speed 0 --runs 3
+```
+
+When `--allow_eviction` is on:
 - `BatchExistKey` filters out evicted keys before issuing `BatchGetReplicaList`.
 - Fully-evicted read batches are skipped and counted in `skipped_ops`.
 - Race-window `OBJECT_NOT_FOUND` errors during `Get` are counted in
   `evicted_misses` rather than fatal `missing`, while real RPC/transport errors
   still fail the run.
 
-## Built-in Profile: `qwen3.5-9b`
+### 4. Read/write mix sweep
 
-`mooncake-store/benchmarks/profiles/qwen3.5-9b.json` encodes empirical
-distributions extracted offline from real Qwen3.5-9B SGLang HiCache runs
-(TP=1, 64-token pages, 96 unique 3.8K-token prompts + 16 reused prefixes):
+`--read_hit_ratio` overrides the profile share without editing JSON, which is
+useful for a cache warmed by a preceding run or for a deployment with a
+different hit rate. The value must stay below `0.95 - prefix_probe_ratio`
+(`0.89` for the built-in profiles):
+
+```bash
+./build/mooncake-store/benchmarks/master_trace_bench \
+  --master=127.0.0.1:50051 \
+  --seed=42 --amplify=2 --speed=0 --read_hit_ratio=0.7
+```
+
+The effective value lands in the result JSON and in the plan-parity fields, so
+the gate rejects an A/B pair whose two sides used different mixes.
+
+## Built-in Profiles
+
+`--model` names a file in `mooncake-store/benchmarks/profiles/`, and the file
+stem must equal the `model` field. Two profiles ship with the tool and share
+every captured distribution, differing only in the read share:
+
+| Profile | `read_hit_ratio` | Read share | Use |
+|---|---|---|---|
+| `qwen3.5-9b-steady` (default) | `0.658` | 70% of read/write batches | steady-state and eviction regression |
+| `qwen3.5-9b-coldfill` | `0.05` | 5.5% of read/write batches | the raw cold-fill capture; 100M-key fill runs |
+
+Every read and every write issues a `BatchExistKey` first, so on the steady
+profile `Get` is about 33% of all operations; on the cold-fill profile `Get`
+stays under 3%.
+
+Both encode empirical distributions extracted offline from real Qwen3.5-9B
+SGLang HiCache runs (TP=1, 64-token pages, 96 unique 3.8K-token prompts + 16
+reused prefixes). The capture is a **cold start**: single-node HiCache keeps
+hot prefix reads in L1/L2, so the traffic that reaches the L3 Master is
+write-heavy — about 95% `Put` against 5% `Get`, with `Get` under 3% of all
+operations. That is what `qwen3.5-9b-coldfill` reproduces, and it is the right
+stress for the write and allocator paths and for building toward 100M keys. A
+cache benchmark that only writes never exercises the read path, so the same
+geometry is also offered as `qwen3.5-9b-steady`, which is the default and the
+mix to gate on once the prefix cache is warm.
 
 - **Geometry & sizing**: 32 layers (8 full-attention), 4 KV heads, 256 head dim,
   bfloat16, 2 MiB KV page, 64-byte hash-length keys, and 24 KiB (`24576` B)
   default allocated object size (matching the captured `44.46 GiB / 1,851,985`
   keys average; override with `--object_bytes`).
+- **Stream mix**: with `r` drawn uniformly in `[0, 1)` per batch,
+  `r < prefix_probe_ratio` issues a prefix-tree probe,
+  `r < prefix_probe_ratio + read_hit_ratio` issues an `Exist` → `Get` hit pair,
+  and the remainder issues an `Exist` → `PutStart` + `PutEnd` miss-write pair.
+  `--read_hit_ratio` overrides the profile value for a single run.
 - **Batch-size PMFs**:
   - `put_batch_pmf`: 256-page chunks (91.4%) plus tail chunks (2, 114, 116, 192,
     244).
@@ -173,7 +257,7 @@ disjoint client UUID, segment UUID/address range, and key prefix
 | Flag | Default | Description |
 |---|---|---|
 | `--master` | `127.0.0.1:50051` | Master RPC `host:port` |
-| `--model` | `qwen3.5-9b` | Profile name under `profiles/<model>.json` |
+| `--model` | `qwen3.5-9b-steady` | Profile name under `profiles/<model>.json` |
 | `--profile_dir` | *(auto-detected)* | Override profile directory |
 | `--list_models` | `false` | Print available model names and exit |
 | `--seed` | `42` | Deterministic PRNG seed |
@@ -181,9 +265,10 @@ disjoint client UUID, segment UUID/address range, and key prefix
 | `--speed` | `1` | `0` = unpaced max throughput; `1` = synthesized cadence; `>1` = compressed |
 | `--clone_spread_us` | `0` | Deterministic start offset (`clone * spread`) between clones |
 | `--object_bytes` | `0` | Allocated bytes per object (`0` uses profile default) |
-| `--segment_bytes` | `64 GiB` | Virtual capacity per clone Memory Segment |
+| `--segment_bytes` | `16 GiB` | Virtual capacity per clone Memory Segment |
 | `--rpc_timeout_ms` | `60000` | Per-request Master RPC timeout (`0` keeps env default) |
-| `--allow_eviction` | `false` | Tolerate evicted reads on causal `Exist` → `Get` |
+| `--allow_eviction` | `true` | Allow keys evicted before their causal `Exist` → `Get` |
+| `--read_hit_ratio` | unset | Override the profile read share (`[0, 0.95 - prefix_probe_ratio)`) |
 | `--progress_interval_sec` | `30` | Stderr progress log interval (`0` disables) |
 | `--result_file` | `""` | Also write the JSON summary to this path |
 
@@ -195,9 +280,17 @@ failure, `2` = invalid flags or profile.
 - **Runner defaults**: `--gate`, `--profile-dir`, and `--workdir` default
   automatically; pass `--bench` when both sides share one benchmark binary (or
   `--base-bench` / `--current-bench` separately). `--runs` defaults to `5` (use
-  `3` for quick local checks; must be odd). `--rpc-threads` defaults to `32`,
+  `--3` for quick local checks; must be odd). `--rpc-threads` defaults to `32`,
   `--speed` to `0`, `--clone-spread-us` to `1000`, and `--master-arg` can be
-  repeated to forward extra Master flags.
+  repeated to forward extra Master flags. `--model` defaults to
+  `qwen3.5-9b-steady`, `--segment-bytes` to `16 GiB`,
+  `--eviction-high-watermark-ratio` to `0.7`, and `--allow-eviction` on
+  (`--no-allow-eviction` turns it off), so a default sweep gates the
+  steady-state path with eviction.
+- **Prestart checks**: before launching any Master the runner loads
+  `profiles/<model>.json` and validates the capacity combination — an eviction
+  run needs a watermark below `1.0`, and a no-eviction run needs
+  `keys_per_clone * object_bytes` to fit under the watermark-scaled segment.
 - **Result directory contents**:
   - `baseline.json`, `current.json`: aggregated median reports (`min` for
     completion counts and `max` for failure counts so a bad run is never masked).
@@ -210,23 +303,23 @@ failure, `2` = invalid flags or profile.
 - **Gate rules** (`master_trace_gate.py`, exit `0` pass / `1` regression / `2`
   invalid or mismatched workload plan):
   - Rejects any mismatch across `model`, `profile_hash`, `seed`, `amplify`,
-    `object_bytes`, `key_bytes`, `keys_per_clone`, `speed`, `clone_spread_us`,
-    `segment_bytes`, or `allow_eviction`.
+    `object_bytes`, `key_bytes`, `keys_per_clone`, `read_hit_ratio`, `speed`,
+    `clone_spread_us`, `segment_bytes`, or `allow_eviction`.
   - Fails on any `errors`, `missing`, `failed_ops`, incomplete trace, or
     missing keys.
   - Fails if `ops_per_second` drops by more than `--max-rps-drop-pct` (default
     `10.0%`).
   - Fails if `p50` increases by more than `--max-p50-increase-pct` (default
     `10.0%`) for any op kind with at least `--min-latency-samples` samples
-    (default `30`). With `qwen3.5-9b`, `put`, `get`, and `exist` all exceed 30
+    (default `30`). With the built-in profiles, `put`, `get`, and `exist` all exceed 30
     samples even at `--amplify=1`. `p95`, `p99`, and low-sample ops are
     reported as advisory.
 
 ## Adding a New Model Profile
 
 Drop a plain JSON file at `mooncake-store/benchmarks/profiles/<model>.json`
-with `format: "mooncake-master-profile-v1"`, `model: "<model>"`,
-`desensitized: true`, `key_bytes >= 24`, `object_bytes > 0`,
+with `format: "mooncake-master-profile-v1"`, `model: "<model>"` (the stem must
+match), `desensitized: true`, `key_bytes >= 24`, `object_bytes > 0`,
 `keys_per_clone > 0`, `read_hit_ratio + prefix_probe_ratio < 0.95`,
 `hot_key_fraction > 0`, non-empty `put_batch_pmf` / `get_batch_pmf` /
 `prefix_probe_pmf` (`{"size", "weight"}` arrays), and `arrival_us`
