@@ -47,6 +47,29 @@ bool waitFd(int fd, int timeout_ms) {
     return rc > 0 && (pfd.revents & POLLIN);
 }
 
+// init(..., "tcp") only stores a protocol hint. On the CUDA CI image
+// (USE_MNNVL, no active HCA) that hint is ignored and NVLink is installed,
+// so host registerLocalMemory fails. MC_FORCE_TCP is the override that
+// installs TCP before that fallback.
+struct ForceTcpEnv {
+    ForceTcpEnv() {
+        const char* old = std::getenv("MC_FORCE_TCP");
+        if (old) {
+            had_ = true;
+            old_ = old;
+        }
+        setenv("MC_FORCE_TCP", "1", 1);
+    }
+    ~ForceTcpEnv() {
+        if (had_)
+            setenv("MC_FORCE_TCP", old_.c_str(), 1);
+        else
+            unsetenv("MC_FORCE_TCP");
+    }
+    bool had_ = false;
+    std::string old_;
+};
+
 }  // namespace
 
 class TcpCompletionFdTest : public ::testing::Test {
@@ -55,6 +78,7 @@ class TcpCompletionFdTest : public ::testing::Test {
         if (sliceTimeoutDisablesEvents()) {
             GTEST_SKIP() << "MC_SLICE_TIMEOUT disables completion notification";
         }
+        force_tcp_ = std::make_unique<ForceTcpEnv>();
         loadGlobalConfig(globalConfig());
         sender_ = makeEngine();
         receiver_ = makeEngine();
@@ -68,6 +92,7 @@ class TcpCompletionFdTest : public ::testing::Test {
     void TearDown() override {
         sender_.reset();
         receiver_.reset();
+        force_tcp_.reset();
     }
 
     std::unique_ptr<TransferEngine> makeEngine() {
@@ -117,6 +142,7 @@ class TcpCompletionFdTest : public ::testing::Test {
         return false;
     }
 
+    std::unique_ptr<ForceTcpEnv> force_tcp_;
     std::string receiver_name_;
     std::unique_ptr<TransferEngine> sender_;
     std::unique_ptr<TransferEngine> receiver_;
