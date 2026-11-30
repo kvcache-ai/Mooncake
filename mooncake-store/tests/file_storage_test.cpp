@@ -555,6 +555,71 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    // Offloading an object must not lease it: a leased object cannot be
+    // evicted, so with SSD offload on, DRAM fills with leased objects and
+    // puts fail.
+    void RunOffloadLeaseScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(60 * 1000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "offload-lease-key";
+        auto* buffer = allocator.allocate(kSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kSize);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<Slice> slices{{buffer, kSize}};
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        allocator.deallocate(buffer, kSize);
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/offload_lease";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+
+        std::vector<OffloadTaskItem> tasks;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        const std::string generation = tasks[0].object_generation.value_or("");
+        const std::string physical =
+            generation.empty() ? key : MakeOffloadStorageKey(key, generation);
+        ASSERT_TRUE(backend->GetObjectDataSize(
+            TenantId::Default().MakeScopedKey(physical)));
+
+        // A non-forced remove is refused while the object holds a lease.
+        EXPECT_TRUE(client->Remove(key));
+
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
     void RunOrdinaryRemoveAllReclaimScenario(StorageBackendType backend_type) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
@@ -2853,6 +2918,10 @@ TEST_F(FileStorageTest, SkippedOffloadAllFileWritesFailReleasesSourceTasks) {
 
 TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
     RunSkippedOffloadScenario(1, true);
+}
+
+TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
+    RunOffloadLeaseScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {
