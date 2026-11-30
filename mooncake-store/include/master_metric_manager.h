@@ -32,8 +32,6 @@ class MasterMetricManager {
     MasterMetricManager& operator=(MasterMetricManager&&) = delete;
 
     // Memory Storage Metrics(global & segment)
-    void inc_allocated_mem_size(const std::string& segment, int64_t val = 1);
-    void dec_allocated_mem_size(const std::string& segment, int64_t val = 1);
     void reset_allocated_mem_size();
     void inc_total_mem_capacity(const std::string& segment, int64_t val = 1);
     void dec_total_mem_capacity(const std::string& segment, int64_t val = 1);
@@ -57,8 +55,6 @@ class MasterMetricManager {
     void inc_total_get_nums(int64_t val = 1);
 
     // NoF segment Metrics
-    void inc_allocated_nof_size(const std::string& segment, int64_t val = 1);
-    void dec_allocated_nof_size(const std::string& segment, int64_t val = 1);
     void reset_allocated_nof_size();
     void inc_total_nof_capacity(const std::string& segment, int64_t val = 1);
     void dec_total_nof_capacity(const std::string& segment, int64_t val = 1);
