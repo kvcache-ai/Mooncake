@@ -1113,6 +1113,82 @@ TEST_F(WeightGroupLifecycleTest,
     EXPECT_TRUE(manifest_has_memory);
 }
 
+TEST_F(WeightGroupLifecycleTest, PendingReplicationDoesNotAdmitManagedOffload) {
+    for (const bool move : {false, true}) {
+        SCOPED_TRACE(move);
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        config.enable_offload = true;
+        config.offload_on_evict = true;
+        MasterService service(config);
+        const auto source = PrepareSimpleSegment(service);
+        ASSERT_TRUE(service.MountLocalDiskSegment(source.client_id, true));
+        const auto ready = PublishReady(service, source.client_id);
+        PrepareSimpleSegment(service, "target",
+                             kDefaultSegmentBase + kDefaultSegmentSize);
+        auto operation = service.StartWeightResidencyOperation({
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .target_residency = WeightResidencyState::COLD,
+        });
+        ASSERT_TRUE(operation);
+        if (move) {
+            ASSERT_TRUE(service.MoveStart(source.client_id, "payload-a",
+                                          TenantId::Default(), "test_segment",
+                                          "target"));
+        } else {
+            ASSERT_TRUE(service.CopyStart(source.client_id, "payload-a",
+                                          TenantId::Default(), "test_segment",
+                                          {"target"}));
+        }
+        ASSERT_TRUE(
+            service.ReconcileWeightRevision({.identity = ready.identity}));
+        auto queued = service.OffloadObjectHeartbeat(source.client_id, true);
+        ASSERT_TRUE(queued);
+        EXPECT_TRUE(queued->empty());
+        if (move) {
+            EXPECT_TRUE(service.MoveEnd(source.client_id, "payload-a",
+                                        TenantId::Default()));
+        } else {
+            EXPECT_TRUE(service.CopyEnd(source.client_id, "payload-a",
+                                        TenantId::Default()));
+        }
+    }
+}
+
+TEST_F(WeightGroupLifecycleTest, OffloadFailureSurvivesLaterBatchTenantError) {
+    auto config = MakeStrictTenantConfig({"default"});
+    config.default_kv_lease_ttl = 0;
+    config.enable_offload = true;
+    config.offload_on_evict = true;
+    MasterService service(config);
+    const auto source = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(source.client_id, true));
+    const auto ready = PublishReady(service, source.client_id);
+    const auto operation = service.StartWeightResidencyOperation({
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .target_residency = WeightResidencyState::COLD,
+    });
+    ASSERT_TRUE(operation);
+    ASSERT_TRUE(service.ReconcileWeightRevision({.identity = ready.identity}));
+    auto queue = service.OffloadObjectHeartbeat(source.client_id, true);
+    ASSERT_TRUE(queue);
+    ASSERT_EQ(queue->size(), 1u);
+    queue->push_back(
+        {.tenant_id = "unregistered", .key = "missing", .size = 1});
+    auto result = service.NotifyOffloadSuccess(
+        source.client_id, *queue,
+        {StorageObjectMetadata{-1, 0, 0, -1, ""},
+         StorageObjectMetadata{7, 0, 0, 1, "test_segment"}});
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::TENANT_NOT_REGISTERED);
+    auto failed =
+        service.QueryWeightOperation({.operation_id = operation->operation_id});
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(failed->message, "cold replica write failed");
+}
+
 TEST_F(WeightGroupLifecycleTest,
        ColdOperationOffloadsOnlyWeightsAndWaitsForLeaseBeforeDemotion) {
     MasterServiceConfig config;

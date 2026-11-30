@@ -1725,6 +1725,9 @@ bool MasterService::QueueManagedWeightMemberOffload(
     if (!accessor.Exists()) {
         return false;
     }
+    if (accessor.InProcessing() || accessor.HasReplicationTask()) {
+        return false;
+    }
     auto& metadata = accessor.Get();
     if (metadata.group_id != revision.manifest.payload_group_id ||
         metadata.data_type != ObjectDataType::WEIGHT ||
@@ -1756,12 +1759,14 @@ bool MasterService::QueueManagedWeightMemberOffload(
             if (source_id.has_value()) {
                 return;
             }
+            std::vector<UUID> replica_mirror_clients;
             auto queued =
                 PushOffloadingQueue(MakeObjectIdentity(member_key, tenant_id),
-                                    replica, &mirror_clients);
+                                    replica, &replica_mirror_clients);
             if (queued) {
                 replica.inc_refcnt();
                 source_id = replica.id();
+                mirror_clients = std::move(replica_mirror_clients);
             }
         });
     if (source_id.has_value()) {
@@ -8421,6 +8426,7 @@ auto MasterService::NotifyOffloadSuccess(
     // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
     bool refused_unmounted = false;
     std::vector<uint64_t> failed_weight_operation_ids;
+    std::optional<ErrorCode> batch_error;
 
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
@@ -8490,7 +8496,8 @@ auto MasterService::NotifyOffloadSuccess(
                     replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
                                << ". Expected ReplicaType::LOCAL_DISK.";
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    batch_error = ErrorCode::INVALID_PARAMS;
+                    break;
                 }
 
                 // Existing orphan objects can only bypass tenant registration
@@ -8549,7 +8556,8 @@ auto MasterService::NotifyOffloadSuccess(
             auto normalized_tenant_result =
                 ResolveTenantIdForWrite(request_object_id.tenant_id);
             if (!normalized_tenant_result) {
-                return tl::make_unexpected(normalized_tenant_result.error());
+                batch_error = normalized_tenant_result.error();
+                break;
             }
             const ObjectIdentity object_id{
                 std::move(normalized_tenant_result.value()),
@@ -8572,7 +8580,8 @@ auto MasterService::NotifyOffloadSuccess(
                            << ", client_id=" << client_id
                            << ", tenant_id=" << object_id.tenant_id.value()
                            << ", key=" << object_id.user_key;
-                return tl::make_unexpected(res.error());
+                batch_error = res.error();
+                break;
             }
             added_new_local_disk_replica = res.value();
         }
@@ -8581,10 +8590,16 @@ auto MasterService::NotifyOffloadSuccess(
         }
     }
 
+    // Release both object locks and the client session before persisting NACKs,
+    // including those preceding an invalid later entry in the same batch.
+    retaining_guard.reset();
     const bool operation_error_persist_failed =
         !weight_manager_.RecordOffloadFailures(
             std::move(failed_weight_operation_ids));
 
+    if (batch_error) {
+        return tl::make_unexpected(*batch_error);
+    }
     if (refused_unmounted) {
         LOG(WARNING) << "client_id=" << client_id
                      << ", action=notify_offload_success_refused"
