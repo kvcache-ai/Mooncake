@@ -322,6 +322,17 @@ class RdmaContext {
     int activeSpeed() const { return active_speed_; }
     int activeWidth() const { return active_width_; }
 
+    // Member ports behind this device and one member's line rate, read from
+    // sysfs at open. A bonded RoCE device reports its slaves; anything else
+    // reports one member. The rate is 0 when the driver does not publish it,
+    // and callers then plan without it rather than guessing.
+    uint32_t linkMembers() const { return link_members_; }
+    double linkMemberGbitps() const { return link_member_gbitps_; }
+
+    // Device QP budget, so spending more pairs per endpoint can be paid for by
+    // caching fewer endpoints instead of running the device out of QPs.
+    int maxQpTotal() const { return max_qp_total_; }
+
     ibv_mtu activeMTU() const { return active_mtu_; }
 
     // Per-NIC outstanding RD-atomic depths, derived from this device's
@@ -406,6 +417,9 @@ class RdmaContext {
     int active_width_ = 1;
     ibv_mtu active_mtu_;
     uint8_t num_lag_ports_ = 0;  // 0/1 = not in LAG; ≥2 = LAG active
+    uint32_t link_members_ = 1;
+    double link_member_gbitps_ = 0.0;
+    int max_qp_total_ = 0;
     int max_qp_rd_atom_ = kIdealRdAtomicDepth;
     int max_qp_init_rd_atom_ = kIdealRdAtomicDepth;
     ibv_gid gid_;
