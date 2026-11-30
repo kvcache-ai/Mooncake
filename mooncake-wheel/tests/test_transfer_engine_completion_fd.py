@@ -94,12 +94,8 @@ class TestTransferEngineCompletionFd(unittest.TestCase):
         host = os.environ.get("MC_TEST_LOCAL_IP") or "127.0.0.1"
         source = TransferEngine()
         target = TransferEngine()
-        self.assertEqual(
-            source.initialize(f"{host}:0", "P2PHANDSHAKE", "tcp", ""), 0
-        )
-        self.assertEqual(
-            target.initialize(f"{host}:0", "P2PHANDSHAKE", "tcp", ""), 0
-        )
+        self.assertEqual(source.initialize(f"{host}:0", "P2PHANDSHAKE", "tcp", ""), 0)
+        self.assertEqual(target.initialize(f"{host}:0", "P2PHANDSHAKE", "tcp", ""), 0)
         peer = f"{host}:{target.get_rpc_port()}"
         length = 4096
         local = source.allocate_managed_buffer(length)
@@ -124,16 +120,12 @@ class TestTransferEngineCompletionFd(unittest.TestCase):
         ready, _, _ = select.select([fd], [], [], 10)
         self.assertTrue(ready, "completion fd was not readable")
         rows = [
-            row
-            for row in source.drain_completions()
-            if row["batch_id"] == batch_id
+            row for row in source.drain_completions() if row["batch_id"] == batch_id
         ]
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], int(TransferStatus.COMPLETED))
         self.assertEqual(rows[0]["transferred_bytes"], length)
-        self.assertEqual(
-            target.read_bytes_from_buffer(remote, length), b"T" * length
-        )
+        self.assertEqual(target.read_bytes_from_buffer(remote, length), b"T" * length)
         self.assertIn(source.free_batch_id(batch_id), (0, 1))
 
     def test_rdma_round_trip(self) -> None:

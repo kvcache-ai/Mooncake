@@ -233,8 +233,8 @@ class BatchCounterWait : public ::testing::Test {
         MultiTransportTestPeer::install(multi, "poll", poll);
         MultiTransportTestPeer::install(multi, "nvmeof", nvmeof);
         for (auto [id, proto] :
-             {std::pair{1, "rdma"}, std::pair{2, "tcp"},
-              std::pair{3, "nvmeof"}, std::pair{5, "poll"}}) {
+             {std::pair{1, "rdma"}, std::pair{2, "tcp"}, std::pair{3, "nvmeof"},
+              std::pair{5, "poll"}}) {
             auto d = std::make_shared<TransferMetadata::SegmentDesc>();
             d->name = "peer:" + std::to_string(id);
             d->protocol = proto;
