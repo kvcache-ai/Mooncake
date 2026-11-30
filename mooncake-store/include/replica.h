@@ -317,7 +317,8 @@ YLT_REFL(ReplicateConfig, replica_num, nof_replica_num, dfs_replica_num,
          preferred_segments, preferred_segment, preferred_nof_segments,
          prefer_alloc_in_same_node, data_type, host_id, group_ids, session_ids,
          preferred_hca_names, per_key_preferred_hca_names,
-         residency_affinity_ids);
+         residency_affinity_ids, requester_self_id, fabric_domain,
+         requester_placement);
 
 enum class ReplicaWriteMode {
     SINGLE_REPLICA,
