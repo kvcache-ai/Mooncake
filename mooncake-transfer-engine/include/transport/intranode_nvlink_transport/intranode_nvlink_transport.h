@@ -11,13 +11,14 @@
 #include <mutex>
 #include <queue>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include <utility>
 
 #include "common/hash_utils.h"
 #include "topology.h"
 #include "transfer_metadata.h"
+#include "transport/intranode_nvlink_transport/alias_tracker.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -82,7 +83,7 @@ class IntraNodeNvlinkTransport : public Transport {
     // bool use_fabric_mem_;
 
     std::mutex register_mutex_;
-    std::unordered_set<uint64_t> registered_base_addrs_;
+    SubAllocationAliasTracker alias_tracker_;
 };
 
 }  // namespace mooncake

@@ -169,6 +169,16 @@ static CudaStreamEntry getStreamForRequest(const void *source) {
     return tl_device_stream_pool.getOrCreate(device_id);
 }
 
+// Matches the descriptors published by this transport so removing a base
+// address never deletes another transport's entry under multi-protocol builds.
+static bool isOwnDesc(const TransferMetadata::BufferDesc &desc) {
+#ifdef ENABLE_MULTI_PROTOCOL
+    return desc.protocol == "nvlink_intra";
+#else
+    return !desc.shm_name.empty();
+#endif
+}
+
 }  // anonymous namespace
 
 using Slice = Transport::Slice;
@@ -699,14 +709,19 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
-    // Skip if this cudaMalloc block is already registered
-    if (registered_base_addrs_.count((uint64_t)base_ptr)) {
+    // Re-registering the same address is idempotent; a new sub-range of an
+    // already exported allocation takes another reference on the shared base.
+    const uint64_t alias = reinterpret_cast<uint64_t>(addr);
+    const uint64_t base = static_cast<uint64_t>(base_ptr);
+    const auto action = alias_tracker_.beginRegister(alias, base);
+    if (action != SubAllocationAliasTracker::RegisterAction::kExportBase) {
         return 0;
     }
 
     cudaIpcMemHandle_t handle;
     err = cudaIpcGetMemHandle(&handle, (void *)base_ptr);
     if (err != cudaSuccess) {
+        alias_tracker_.rollbackExport(alias);
         LOG(ERROR) << "IntraNodeNvlinkTransport: cudaIpcGetMemHandle failed: "
                    << cudaGetErrorString(err);
         // Virtual-memory allocations (cuMemCreate) have no legacy IPC handle.
@@ -729,39 +744,42 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
     (void)remote_accessible;
     BufferDesc desc;
-    desc.addr = (uint64_t)base_ptr;
+    desc.addr = base;
     desc.length = alloc_size;
     desc.name = location;
     desc.shm_name = serializeBinaryData(&handle, sizeof(cudaIpcMemHandle_t));
+#ifdef ENABLE_MULTI_PROTOCOL
+    desc.protocol = "nvlink_intra";
+#endif
     int rc = metadata_->addLocalMemoryBuffer(desc, true);
     if (rc == 0) {
-        registered_base_addrs_.insert((uint64_t)base_ptr);
+        alias_tracker_.commitExport(base);
+    } else {
+        // addLocalMemoryBuffer appends the desc before publishing it; drop the
+        // leftover so a failed registration leaves no stale metadata entry.
+        metadata_->removeLocalMemoryBuffer((void *)base, isOwnDesc, false);
+        alias_tracker_.rollbackExport(alias);
     }
     return rc;
 }
 
 int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
                                                     bool update_metadata) {
-    CUdeviceptr base_ptr = 0;
-    size_t alloc_size = 0;
-    CUresult cu_err =
-        cuMemGetAddressRange(&base_ptr, &alloc_size, (CUdeviceptr)addr);
-
-    void *key_ptr = addr;
-    if (cu_err == CUDA_SUCCESS) {
-        key_ptr = (void *)base_ptr;
-    } else {
-        LOG(WARNING)
-            << "IntraNodeNvlinkTransport: cuMemGetAddressRange failed for "
-            << "addr " << addr << " during unregister (error " << cu_err
-            << "). Memory may already be freed, using provided address.";
+    // Hold register_mutex_ through metadata removal, mirroring
+    // registerLocalMemory, so a concurrent register of another sub-range
+    // cannot republish the shared base in between.
+    std::lock_guard<std::mutex> lock(register_mutex_);
+    uint64_t base = 0;
+    const auto action =
+        alias_tracker_.unregister(reinterpret_cast<uint64_t>(addr), base);
+    if (action == SubAllocationAliasTracker::UnregisterAction::kNotRegistered) {
+        return ERR_ADDRESS_NOT_REGISTERED;
     }
-
-    {
-        std::lock_guard<std::mutex> lock(register_mutex_);
-        registered_base_addrs_.erase((uint64_t)key_ptr);
+    if (action == SubAllocationAliasTracker::UnregisterAction::kKeepBase) {
+        return 0;
     }
-    return metadata_->removeLocalMemoryBuffer(key_ptr, update_metadata);
+    return metadata_->removeLocalMemoryBuffer((void *)base, isOwnDesc,
+                                              update_metadata);
 }
 
 int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
