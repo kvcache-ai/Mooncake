@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,7 @@
 
 #include <glog/logging.h>
 
+#include "integer_parser.h"
 #include "tent/common/utils/string_builder.h"
 #include "tent/runtime/segment.h"
 #include "tent/thirdparty/nlohmann/json.h"
@@ -36,6 +38,17 @@
 
 namespace mooncake::tent {
 namespace {
+
+uint64_t maxSegmentSize() {
+    if (const char* value = std::getenv("MC_MAX_SEG_SIZE")) {
+        const auto parsed =
+            TryParseInteger<uint64_t>(value, {.trim_ascii_whitespace = true});
+        if (parsed && *parsed > 0) return *parsed;
+        LOG(WARNING)
+            << "Ignore value from environment variable MC_MAX_SEG_SIZE";
+    }
+    return ub::UbBufferManager::kDefaultMaxSegmentSize;
+}
 
 bool filterAllows(const std::vector<std::string>& filter,
                   const ub::DeviceInfo& device) {
@@ -289,7 +302,8 @@ struct UbTransport::Impl {
             params.slice_size = safe_slice_size;
         }
 
-        buffers = std::make_unique<ub::UbBufferManager>(adapter, contexts);
+        buffers = std::make_unique<ub::UbBufferManager>(adapter, contexts,
+                                                        maxSegmentSize());
         endpoints = std::make_unique<ub::EndpointStore>(
             adapter, params.max_endpoints, params.jetty_per_endpoint,
             jetty_options);
@@ -718,6 +732,32 @@ Status UbTransport::submitTransferTasks(
                 "UB request exceeds "
                 "transports/ub/max_slices_per_task" LOC_MARK);
         }
+        const auto local_address = reinterpret_cast<uint64_t>(request.source);
+        std::vector<uint64_t> local_ends;
+        CHECK_STATUS(impl_->buffers->localChunkEnds(
+            local_address, request.length, local_ends));
+        ub::UbBufferMetadata remote;
+        CHECK_STATUS(impl_->metadata->segmentManager().withCachedSegment(
+            request.target_id, [&](SegmentDesc* segment) -> Status {
+                if (!segment || segment->type != SegmentType::Memory) {
+                    return Status::InvalidMetadataType(
+                        "UB target is not a memory segment" LOC_MARK);
+                }
+                const auto* buffer =
+                    segment->findBuffer(request.target_offset, request.length);
+                if (!buffer) {
+                    return Status::NeedsRefreshCache(
+                        "UB target range is not registered" LOC_MARK);
+                }
+                return ub::decodeBufferMetadata(*buffer, remote);
+            }));
+        auto local_end = local_ends.begin();
+        const auto* remote_chunk = remote.findChunk(request.target_offset, 1);
+        if (!remote_chunk) {
+            return Status::InvalidArgument(
+                "UB request has no target chunk" LOC_MARK);
+        }
+
         auto task = ub::UbTask::create(
             request, [notify_progress, progress_batch_id,
                       progress_armed](const TransferStatus&) {
@@ -727,9 +767,19 @@ Status UbTransport::submitTransferTasks(
                 }
             });
         size_t offset = 0;
+        size_t actual_slices = 0;
         while (offset < request.length) {
-            const size_t length =
-                std::min(impl_->params.slice_size, request.length - offset);
+            if (actual_slices++ == impl_->params.max_slices_per_task) {
+                return Status::InvalidArgument(
+                    "UB request exceeds transports/ub/max_slices_per_task "
+                    "after chunk splitting" LOC_MARK);
+            }
+            const uint64_t remote_end =
+                remote.base + remote_chunk->offset + remote_chunk->length;
+            const size_t length = std::min<uint64_t>(
+                {impl_->params.slice_size, request.length - offset,
+                 *local_end - (local_address + offset),
+                 remote_end - (request.target_offset + offset)});
             ub::UbSliceSpec spec;
             spec.local_address = static_cast<char*>(request.source) + offset;
             spec.remote_address = request.target_offset + offset;
@@ -741,6 +791,9 @@ Status UbTransport::submitTransferTasks(
                     "Unable to construct UB slice" LOC_MARK);
             }
             offset += length;
+            if (offset == request.length) break;
+            if (local_address + offset == *local_end) ++local_end;
+            if (request.target_offset + offset == remote_end) ++remote_chunk;
         }
         (void)task->seal();
         new_tasks.push_back(std::move(task));
@@ -823,7 +876,10 @@ Status UbTransport::removeMemoryBuffer(BufferDesc& desc) {
 
 bool UbTransport::warmupMemory(void* addr, size_t length) {
     std::lock_guard<std::mutex> lock(impl_->lifecycle_mutex);
-    if (!addr || length == 0 || !impl_->adapter || impl_->contexts.empty()) {
+    // Let the runtime prefault large buffers; a one-segment warmup cannot
+    // cover them under the same cap used by the actual registration.
+    if (!addr || length == 0 || !impl_->buffers ||
+        !impl_->buffers->shouldWarmup(length) || impl_->contexts.empty()) {
         return false;
     }
     ub::LocalSegmentPtr segment;
