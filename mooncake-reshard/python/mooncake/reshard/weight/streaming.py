@@ -279,7 +279,9 @@ class WeightStreamCoordinator:
             set[str], self.consumers
         ):
             raise ValueError("Invalid stream consumer generation")
-        entry = self.chunks[(generation, writer, ordinal)]
+        entry = self.chunks.get((generation, writer, ordinal))
+        if entry is None:
+            raise ValueError("Unknown stream chunk completion")
         if entry["value"]["bounded"]["token"] != token or consumer in entry["acks"]:
             raise ValueError("Stale or duplicate chunk completion")
         entry["acks"].add(consumer)

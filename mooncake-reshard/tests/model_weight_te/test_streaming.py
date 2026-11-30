@@ -122,6 +122,17 @@ def test_duplicate_and_stale_ack_are_rejected_without_releasing_slot():
     assert not control.reusable(1, 0, 2)
 
 
+@pytest.mark.parametrize("ordinal", [-1, 1, 99])
+def test_unknown_chunk_ack_is_value_error_without_releasing_slot(ordinal):
+    control = coordinator(chunks=1)
+    publish(control, 0)
+    with pytest.raises(ValueError, match="Unknown stream chunk"):
+        control.ack_chunk(1, 0, ordinal, "unknown", "target-a")
+    assert not control.reusable(1, 0, 2)
+    assert control.ack_chunk(1, 0, 0, "token-0", "target-a")
+    assert not control.reusable(1, 0, 2)
+
+
 def test_empty_writer_and_known_source_world():
     control = WeightStreamCoordinator()
     control.configure(["target"], writer_world_size=2)
