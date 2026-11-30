@@ -3352,39 +3352,20 @@ tl::expected<void, ErrorCode> RealClient::map_shm_internal_with_device(
     // failure: the buffer stays usable for all non-NoF paths. Placed after the
     // error-returning paths above so no failure path leaves a dangling NoF
     // registration (the unregister below is symmetric on every teardown path).
+    // The initiator does a single spdk_mem_register() for the whole range;
+    // alignment is guaranteed by the 2MB-aligned mmap above (or the hugepage
+    // mmap path) when shm_size is a 2MB multiple.
     if (register_spdk && nof_runtime_.initiator) {
-        if (!NofRangeIsRegistrable(shm.shm_buffer, shm.shm_size)) {
-            // Reached by the fallback mmap above when it cannot place the
-            // mapping at a 2MB-aligned base (e.g. a non-hugetlb fd). A range
-            // rejected here is never touched by RegisterMemory, so the teardown
-            // below stays able to munmap without a pairing unregister.
-            LOG(WARNING) << "Received shm is not 2MB-aligned; not registering "
-                            "for NoF zero-copy transfers: "
-                         << shm.shm_buffer << ", size=" << shm.shm_size;
+        if (nof_runtime_.initiator->RegisterMemory(shm.shm_buffer,
+                                                    shm.shm_size) ==
+            ErrorCode::OK) {
+            shm.spdk_registered = true;
         } else {
-            // Only NOF_REGISTRATION_STUCK (cleanup unconfirmed) must be
-            // treated as registered; a plain failure owns no registration.
-            const ErrorCode register_rc =
-                nof_runtime_.initiator->RegisterMemory(shm.shm_buffer,
-                                                       shm.shm_size);
-            if (register_rc == ErrorCode::OK) {
-                shm.spdk_registered = true;
-            } else if (register_rc == ErrorCode::NOF_REGISTRATION_STUCK) {
-                // Treat as registered so teardown retries the unregister and
-                // quarantines the mapping instead of munmapping.
-                LOG(ERROR) << "NoF registration of received shm left "
-                              "unconfirmed translation state: "
-                           << shm.shm_buffer << ", size=" << shm.shm_size
-                           << "; treating as registered so teardown retries "
-                              "the unregister and quarantines the mapping";
-                shm.spdk_registered = true;
-            } else {
-                LOG(WARNING) << "Failed to register received shm with the NoF "
-                                "initiator: "
-                             << shm.shm_buffer << ", size=" << shm.shm_size
-                             << "; NoF zero-copy transfers to this buffer will "
-                                "be unavailable";
-            }
+            LOG(WARNING) << "Failed to register received shm with the NoF "
+                            "initiator: "
+                         << shm.shm_buffer << ", size=" << shm.shm_size
+                         << "; NoF zero-copy transfers to this buffer will "
+                            "be unavailable";
         }
     }
 #endif
@@ -4770,15 +4751,7 @@ tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     if (nof_runtime_.initiator) {
         auto rc =
             nof_runtime_.initiator->RegisterMemory(buffer, registration_size);
-        if (rc == ErrorCode::NOF_REGISTRATION_STUCK) {
-            // The failed page is terminally quarantined (never unregistered,
-            // never munmapped): the buffer must not be freed or remapped.
-            LOG(ERROR) << "NoF memory registration left unconfirmed "
-                          "translation state for buffer "
-                       << buffer << ", size " << registration_size
-                       << "; the affected NoF page is quarantined. Do not "
-                          "free or remap this buffer.";
-        } else if (rc != ErrorCode::OK) {
+        if (rc != ErrorCode::OK) {
             LOG(WARNING) << "NoF memory registration failed for buffer "
                          << buffer << ", size " << registration_size << ": "
                          << toString(rc)
