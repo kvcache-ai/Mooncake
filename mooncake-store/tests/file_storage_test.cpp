@@ -110,6 +110,11 @@ class FailingReadBackend : public BucketStorageBackend {
         observer_ = std::move(observer);
     }
 
+    void RemoveAll() override {
+        if (before_remove_all) before_remove_all();
+        BucketStorageBackend::RemoveAll();
+    }
+
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>&) override {
         ++loads;
@@ -138,6 +143,7 @@ class FailingReadBackend : public BucketStorageBackend {
     int loads = 0;
     int span_loads = 0;
     int offloads = 0;
+    std::function<void()> before_remove_all;
 
    private:
     int read_errno_;
@@ -1414,7 +1420,8 @@ class FileStorageTest : public ::testing::Test {
     // and defers its key to the backend's ungrouped pool (#3006 carry).
     void RunDiskErrorScenario(const std::string& name, int read_errno,
                               int check_errno, DiskFenceOutcome& out,
-                              bool carry_before_fence = false) {
+                              bool carry_before_fence = false,
+                              bool remove_all_during_fence = false) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
                                      .set_enable_offload(true)
@@ -1494,6 +1501,34 @@ class FileStorageTest : public ::testing::Test {
             std::unordered_map<std::string, Slice> batch{
                 {"key", Slice{read_buffer.data(), read_buffer.size()}}};
             EXPECT_FALSE(file_storage.BatchLoad(batch).has_value());
+        }
+        if (remove_all_during_fence) {
+            std::promise<void> reset_entered, release_reset, heartbeat_started;
+            auto entered = reset_entered.get_future();
+            auto release = release_reset.get_future();
+            auto started = heartbeat_started.get_future();
+            backend->before_remove_all = [&] {
+                reset_entered.set_value();
+                release.wait();
+            };
+            auto reset = std::async(std::launch::async,
+                                    [&] { file_storage.RemoveAll(); });
+            EXPECT_EQ(entered.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            auto fence = std::async(std::launch::async, [&] {
+                heartbeat_started.set_value();
+                return file_storage.Heartbeat();
+            });
+            EXPECT_EQ(started.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+            // RemoveAll still owns the cycle lock inside the backend reset.
+            EXPECT_EQ(fence.wait_for(std::chrono::milliseconds(100)),
+                      std::future_status::timeout);
+            EXPECT_FALSE(file_storage.draining_.load());
+            release_reset.set_value();
+            reset.get();
+            EXPECT_TRUE(fence.get());
+            backend->before_remove_all = nullptr;
         }
         for (int i = 0; i < 2; ++i) {
             (void)file_storage.Heartbeat();
@@ -3059,6 +3094,18 @@ TEST_F(FileStorageTest, DiskFenceNacksCarriedOffloadTasks) {
     EXPECT_TRUE(out.offload_released);
 }
 
+TEST_F(FileStorageTest, DiskFenceWaitsForRemoveAllWithCarriedTasks) {
+    DiskFenceOutcome out;
+    RunDiskErrorScenario("fence_during_remove_all", ENODEV, 0, out,
+                         /*carry_before_fence=*/true,
+                         /*remove_all_during_fence=*/true);
+    EXPECT_EQ(out.carried_before_fence, 1u);
+    EXPECT_TRUE(out.fenced);
+    EXPECT_FALSE(out.segment_mounted);
+    EXPECT_EQ(out.carried_after_fence, 0u);
+    EXPECT_TRUE(out.offload_released);
+}
+
 // Concurrent failures do not run parallel filesystem checks: one that finds
 // a check running is queued behind it. Once the running check fences, the
 // queued failure needs no check. A write failure's check runs syncfs first.
@@ -3132,8 +3179,9 @@ TEST_F(FileStorageTest, DrainUnmountFailureKeepsLatchAndRetries) {
     ASSERT_TRUE(client.has_value());
     ASSERT_TRUE(client.value()->MountLocalDiskSegment(true).has_value());
 
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "2");
     FileStorageConfig config = FileStorageConfig::FromEnvironment();
-    config.storage_backend_type = StorageBackendType::kFilePerKey;
+    config.storage_backend_type = StorageBackendType::kBucket;
     config.storage_filepath = data_path + "/drain_retry";
     config.local_buffer_size = 4 * 1024 * 1024;
     fs::create_directories(config.storage_filepath);
@@ -3141,10 +3189,17 @@ TEST_F(FileStorageTest, DrainUnmountFailureKeepsLatchAndRetries) {
     // A heartbeat that is not skipped runs a full pass, which needs an
     // initialized backend (Init() does this in production).
     ASSERT_TRUE(InitStorageBackend(file_storage).has_value());
+    const OffloadTaskItem tail{
+        .tenant_id = TenantId::Default().value(), .key = "tail", .size = 4096};
+    ASSERT_TRUE(FileStorageOffloadObjects(file_storage, {tail}));
+    ASSERT_EQ(GetDeferredTaskByStorageKey(file_storage).size(), 1u);
+    ASSERT_EQ(GetUngroupedOffloadingObjectsSize(file_storage), 1u);
 
     master.Stop();
     ASSERT_FALSE(file_storage.DrainLocalDiskSegment(0).has_value());
     EXPECT_TRUE(IsDraining(file_storage));
+    EXPECT_TRUE(GetDeferredTaskByStorageKey(file_storage).empty());
+    EXPECT_EQ(GetUngroupedOffloadingObjectsSize(file_storage), 0u);
     (void)FileStorageHeartbeat(file_storage);  // master down: no-op
     EXPECT_TRUE(IsDraining(file_storage));
 
