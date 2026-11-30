@@ -44,7 +44,7 @@
 #include "client/data_manager/v2/block_index.h"
 #include "client/data_manager/v2/tiler_manager.h"
 #include "client/data_manager/v2/v2_common.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 namespace {

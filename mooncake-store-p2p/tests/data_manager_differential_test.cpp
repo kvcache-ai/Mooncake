@@ -30,8 +30,8 @@
 #include "client/data_manager_factory.h"
 #include "client/data_manager_test_hook.h"
 #include "transfer_engine.h"
-#include "common/p2p_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 namespace mooncake {
 namespace {

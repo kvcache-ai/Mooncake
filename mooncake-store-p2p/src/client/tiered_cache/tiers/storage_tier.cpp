@@ -8,7 +8,7 @@
 #include "client/tiered_cache/tiered_backend.h"
 #include "client/tiered_cache/copier_registry.h"
 #include "common/client_buffer_allocation.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

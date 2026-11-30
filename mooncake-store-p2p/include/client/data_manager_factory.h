@@ -16,7 +16,7 @@
 #include "client/data_manager.h"
 #include "client/data_manager_types.h"
 #include "transfer_engine.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

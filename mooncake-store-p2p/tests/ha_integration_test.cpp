@@ -25,6 +25,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include <ylt/coro_http/coro_http_client.hpp>
@@ -80,13 +81,12 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 #include "client/p2p_client_config_builder.h"
 #include "client/p2p_client_service.h"
 #include "master/p2p_master_service.h"
-#include "master_service.h"
 #undef protected
 #undef private
 
 #include "master/p2p_client_meta.h"
 #include "test_p2p_server_helpers.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake {
 namespace testing {

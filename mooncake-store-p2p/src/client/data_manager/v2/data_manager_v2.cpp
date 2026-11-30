@@ -18,7 +18,7 @@
 #include <glog/logging.h>
 
 #include "client/p2p_client_metric.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 namespace {

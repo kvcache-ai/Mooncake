@@ -16,7 +16,7 @@
 #include "client/data_manager/v1/data_manager_v1.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "transfer_engine.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

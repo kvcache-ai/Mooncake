@@ -8,7 +8,7 @@
 #include <async_simple/coro/Dispatch.h>
 #include <async_simple/coro/Lazy.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
-#include "utils.h"
+#include "common/utils.h"
 #include "common/scoped_vlog_timer.h"
 
 namespace mooncake {

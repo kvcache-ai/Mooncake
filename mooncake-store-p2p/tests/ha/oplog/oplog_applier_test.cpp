@@ -16,7 +16,7 @@
 #include "ha/oplog/oplog_manager.h"
 #include "ha/ha_metric_manager.h"
 #include "ha/ha_status.h"
-#include "types.h"
+#include "common/types.h"
 
 using mooncake::test::MockOpLogStore;
 

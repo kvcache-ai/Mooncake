@@ -19,9 +19,9 @@
 #include "client/async_metadata_notifier.h"
 
 #include "master/p2p_master_client.h"
-#include "rpc_types.h"
+#include "common/p2p_rpc_types.h"
 #include "test_p2p_server_helpers.h"
-#include "types.h"
+#include "common/types.h"
 #undef protected
 #undef private
 

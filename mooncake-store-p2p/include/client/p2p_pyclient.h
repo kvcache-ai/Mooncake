@@ -8,8 +8,7 @@
 #include <tuple>
 #include <ylt/util/tl/expected.hpp>
 
-#include "common_types.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 #include "client_buffer.h"
 
 namespace mooncake {

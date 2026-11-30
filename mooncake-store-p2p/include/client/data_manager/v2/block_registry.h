@@ -35,8 +35,8 @@
 #include <boost/functional/hash.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "common_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 

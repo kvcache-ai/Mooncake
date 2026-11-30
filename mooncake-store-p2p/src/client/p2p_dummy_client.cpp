@@ -12,10 +12,10 @@
 #include "client/p2p_real_client.h"
 #include "client/p2p_dummy_client.h"
 #include "common/client_buffer_allocation.h"
-#include "utils.h"
+#include "common/utils.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
-#include "types.h"
+#include "common/types.h"
 #include "default_config.h"
 
 namespace mooncake {

@@ -10,7 +10,7 @@
 #include "client/data_manager.h"
 #include "common/inflight_tracker.h"
 #include "client/p2p_client_metric.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 namespace mooncake {

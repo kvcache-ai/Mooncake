@@ -18,7 +18,7 @@
 #include "ha/oplog/oplog_serializer.h"
 #include "ha/oplog/polling_oplog_change_notifier.h"
 #include "mock_oplog_store.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake::test {
 

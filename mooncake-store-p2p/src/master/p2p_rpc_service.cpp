@@ -14,7 +14,7 @@
 #include "ha/ha_status.h"
 #include "ha/p2p_status_http_server.h"
 #include "master/p2p_master_metric_manager.h"
-#include "rpc_helper.h"
+#include "common/rpc_helper.h"
 #include "common/scoped_vlog_timer.h"
 #include "version.h"
 

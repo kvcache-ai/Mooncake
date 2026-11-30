@@ -30,7 +30,7 @@
 
 #include "client/data_manager/v2/block.h"
 #include "client/data_manager/v2/block_pool.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 namespace {

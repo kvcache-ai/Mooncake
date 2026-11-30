@@ -21,10 +21,10 @@
 #include <ylt/coro_io/client_pool.hpp>
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
-#include "mutex.h"
+#include "common/mutex.h"
 #include "client/p2p_client_metric.h"
 #include "common/p2p_rpc_types.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

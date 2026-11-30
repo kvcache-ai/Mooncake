@@ -7,7 +7,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

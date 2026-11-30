@@ -50,8 +50,8 @@
 
 #include "client/data_manager/v2/block.h"
 #include "client/data_manager/v2/v2_common.h"
-#include "common_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 

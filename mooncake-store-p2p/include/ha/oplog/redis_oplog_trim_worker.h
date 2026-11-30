@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "ha/oplog/p2p_standby_snapshot_service.h"
-#include "types.h"
+#include "common/types.h"
 
 struct redisContext;
 

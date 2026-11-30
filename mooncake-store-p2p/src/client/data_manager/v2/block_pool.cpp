@@ -21,7 +21,7 @@
 
 #include "offset_allocator/offset_allocator.h"
 #include "transfer_engine.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 

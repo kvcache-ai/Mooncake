@@ -36,7 +36,7 @@
 
 #include "client/client_rpc_types.h"
 #include "transfer_engine.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 

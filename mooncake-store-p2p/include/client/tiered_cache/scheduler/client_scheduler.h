@@ -12,12 +12,12 @@
 #include <unordered_set>
 #include <string_view>
 #include <boost/functional/hash.hpp>
-#include "mutex.h"
+#include "common/mutex.h"
 #include "client/tiered_cache/scheduler/client_scheduler_interface.h"
 #include "client/tiered_cache/scheduler/scheduler_policy.h"
 #include "client/tiered_cache/scheduler/stats_collector.h"
-#include "common/p2p_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 #include <json/value.h>
 

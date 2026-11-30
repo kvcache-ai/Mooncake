@@ -35,7 +35,7 @@
 #include "client/data_manager_types.h"
 #include "client/task_handle.h"
 #include "transfer_engine.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

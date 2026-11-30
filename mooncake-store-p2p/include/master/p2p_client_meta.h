@@ -12,11 +12,11 @@
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
-#include "mutex.h"
+#include "common/mutex.h"
 #include "client/heartbeat_type.h"
 #include "common/p2p_rpc_types.h"
 #include "master/p2p_segment_manager.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

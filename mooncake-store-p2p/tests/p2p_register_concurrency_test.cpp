@@ -27,7 +27,7 @@
 
 #include "default_config.h"
 #include "test_p2p_server_helpers.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake {
 namespace testing {

@@ -14,7 +14,7 @@
 #include <boost/functional/hash.hpp>
 
 #include "master/p2p_master_client.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

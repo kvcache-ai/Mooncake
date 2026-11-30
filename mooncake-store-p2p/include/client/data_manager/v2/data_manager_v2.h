@@ -51,7 +51,7 @@
 #include "client/data_manager/v2/transfer_coordinator.h"
 #include "client/data_manager/v2/v2_common.h"
 #include "transfer_engine.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 struct TierMetric;

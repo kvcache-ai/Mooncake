@@ -15,8 +15,8 @@
 #include "client/p2p_pyclient.h"
 #include "client/p2p_client_service.h"
 #include "client_buffer.h"
-#include "mutex.h"
-#include "utils.h"
+#include "common/mutex.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

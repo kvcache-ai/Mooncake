@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-#include "common/p2p_types.h"
+#include "common/types.h"
 #include "ha/oplog/redis_oplog_limits.h"
 
 namespace mooncake {

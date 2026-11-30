@@ -22,7 +22,7 @@
 #include "client/p2p_client_metric.h"
 #include "client/data_manager/v2/data_manager_v2.h"
 #include "transfer_engine.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 namespace {

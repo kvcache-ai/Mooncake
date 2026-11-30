@@ -8,7 +8,7 @@
 #include "client/p2p_real_client.h"
 #include "allocator.h"
 #include "client/shm_helper.h"
-#include "types.h"
+#include "common/types.h"
 
 #include <cstdlib>  // for atexit
 #include <cstdint>

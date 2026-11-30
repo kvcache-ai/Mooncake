@@ -24,9 +24,9 @@
 #include "client/peer_client.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "transfer_engine.h"
-#include "types.h"
+#include "common/types.h"
 #include "common/client_buffer_allocation.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

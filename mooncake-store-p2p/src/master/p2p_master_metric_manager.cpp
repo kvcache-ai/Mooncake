@@ -6,7 +6,7 @@
 #include <vector>   // Required by histogram serialization
 #include <new>
 
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

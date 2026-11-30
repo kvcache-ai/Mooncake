@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "client/tiered_cache/tiers/cache_tier.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

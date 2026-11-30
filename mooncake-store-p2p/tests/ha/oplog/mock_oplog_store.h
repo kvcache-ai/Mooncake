@@ -8,7 +8,7 @@
 
 #include "ha/oplog/oplog_manager.h"
 #include "ha/oplog/oplog_store.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake::test {
 

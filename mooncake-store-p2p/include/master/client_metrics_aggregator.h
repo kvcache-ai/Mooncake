@@ -9,7 +9,7 @@
 #include <ylt/metric/gauge.hpp>
 
 #include "client/heartbeat_type.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

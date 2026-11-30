@@ -34,7 +34,7 @@
 #include "process_handler.h"
 #include "ha/p2p_master_view.h"
 #include "../redis_test_utils.h"
-#include "types.h"
+#include "common/types.h"
 
 #include <hiredis/hiredis.h>
 

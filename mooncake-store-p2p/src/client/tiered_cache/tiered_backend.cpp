@@ -13,7 +13,7 @@
 #include "client/tiered_cache/tiers/storage_tier.h"
 #include "client/tiered_cache/scheduler/client_scheduler.h"
 #include "client/tiered_cache/scheduler/scheduler_factory.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

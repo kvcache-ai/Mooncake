@@ -20,7 +20,7 @@
 #include "ha/oplog/oplog_store.h"
 #include "ha/oplog/p2p_oplog_types.h"
 #include "ha/oplog/redis_oplog_limits.h"
-#include "mutex.h"
+#include "common/mutex.h"
 #include "ha/redis_util.h"
 
 namespace mooncake {

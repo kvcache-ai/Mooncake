@@ -26,7 +26,7 @@
 #include "ha/p2p_status_http_server.h"
 #include "ha/oplog/p2p_oplog_types.h"
 #include "master/p2p_rpc_service.h"
-#include "utils.h"
+#include "common/utils.h"
 
 // Standard-library and YLT dependencies are included before exposing only the
 // master's private runner, following the existing master test convention.

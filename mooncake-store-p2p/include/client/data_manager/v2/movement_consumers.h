@@ -33,7 +33,7 @@
 #include "client/data_manager/v2/movement_tracker.h"
 #include "client/data_manager/v2/tier_graph.h"
 #include "client/data_manager/v2/tiler_manager.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 

@@ -14,7 +14,7 @@
 #include "ha/oplog/p2p_oplog_types.h"
 #include "ha/oplog/p2p_standby_metadata_store.h"
 #include "mock_oplog_store.h"
-#include "types.h"
+#include "common/types.h"
 
 using mooncake::test::MockOpLogStore;
 

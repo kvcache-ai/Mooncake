@@ -4,8 +4,8 @@
 #include <string>
 #include <string_view>
 
-#include "common/p2p_types.h"
-#include "etcd_helper.h"
+#include "common/types.h"
+#include "ha/etcd_helper.h"
 #ifdef STORE_USE_REDIS
 #include "ha/redis_election_helper.h"
 #endif

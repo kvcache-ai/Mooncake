@@ -27,7 +27,7 @@
 #include "ha/oplog/p2p_hot_standby_service.h"
 #include "ha/p2p_master_view.h"
 #include "master/p2p_rpc_service.h"
-#include "utils.h"
+#include "common/utils.h"
 #ifdef STORE_USE_REDIS
 #include "ha/oplog/redis_oplog_store.h"
 #include "ha/oplog/redis_oplog_trim_worker.h"

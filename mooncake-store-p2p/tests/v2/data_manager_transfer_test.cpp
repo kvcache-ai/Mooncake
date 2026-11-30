@@ -17,7 +17,7 @@
 
 #include "common/network.h"
 #include "client/data_manager/v2/data_manager_v2.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 namespace {

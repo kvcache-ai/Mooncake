@@ -15,7 +15,7 @@
 #include "client/tiered_cache/tiers/storage_tier.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "allocator.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace fs = std::filesystem;
 namespace mooncake::test {

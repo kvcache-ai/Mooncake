@@ -6,7 +6,7 @@
 #include <sstream>
 
 #include "util/metric_util.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

@@ -15,14 +15,14 @@
 #include <boost/functional/hash.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "mutex.h"
+#include "common/mutex.h"
 #include "common/p2p_master_config.h"
 #include "common/p2p_rpc_types.h"
 #include "ha/oplog/oplog_manager.h"
 #include "ha/oplog/p2p_standby_metadata_store.h"
 #include "master/p2p_client_manager.h"
 #include "master/p2p_route_table.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

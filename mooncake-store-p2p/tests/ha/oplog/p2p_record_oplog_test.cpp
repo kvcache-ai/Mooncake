@@ -19,7 +19,7 @@
 #include "ha/oplog/p2p_oplog_applier.h"
 #include "ha/oplog/p2p_oplog_types.h"
 #include "common/p2p_rpc_types.h"
-#include "types.h"
+#include "common/types.h"
 #include "mock_oplog_store.h"
 
 namespace mooncake {

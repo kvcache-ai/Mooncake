@@ -16,8 +16,8 @@
 #include "client/tiered_cache/tiers/cache_tier.h"
 #include "client/tiered_cache/data_copier.h"
 #include "client/tiered_cache/scheduler/stats_collector.h"
-#include "common/p2p_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

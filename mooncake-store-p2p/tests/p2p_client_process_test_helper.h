@@ -19,8 +19,8 @@
 #include "client/p2p_client_service.h"
 #include "test_exit_codes.h"
 #include "test_p2p_server_helpers.h"
-#include "common_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 #ifdef _WIN32
 #include <windows.h>

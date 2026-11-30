@@ -9,8 +9,8 @@
 #include <vector>
 #include <ylt/util/tl/expected.hpp>
 
-#include "mutex.h"
-#include "common/p2p_types.h"
+#include "common/mutex.h"
+#include "common/types.h"
 
 namespace mooncake {
 

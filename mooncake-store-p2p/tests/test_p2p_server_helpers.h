@@ -13,8 +13,8 @@
 
 #include "master/p2p_rpc_service.h"
 #include "master/p2p_master_client.h"
-#include "types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 namespace mooncake {
 namespace testing {

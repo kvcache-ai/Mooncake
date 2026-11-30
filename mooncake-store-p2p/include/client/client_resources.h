@@ -8,7 +8,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

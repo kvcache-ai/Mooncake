@@ -17,7 +17,7 @@
 #include <ylt/reflection/user_reflect_macro.hpp>
 
 #include "ha/oplog/p2p_standby_metadata_store.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

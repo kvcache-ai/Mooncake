@@ -5,7 +5,7 @@
 #include "ha/oplog/redis_oplog_limits.h"
 #include "ha/oplog/oplog_store_factory.h"
 #include "master/p2p_master.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 #include <gflags/gflags.h>
 

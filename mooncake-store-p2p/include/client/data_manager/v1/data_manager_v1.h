@@ -41,8 +41,8 @@
 #include "client/task_handle.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "transfer_engine.h"
-#include "common/p2p_types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 #include "client/client_rpc_types.h"
 
 namespace mooncake {

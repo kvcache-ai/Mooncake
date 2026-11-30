@@ -9,7 +9,7 @@
 
 #include "ha/oplog/oplog_change_notifier.h"
 #include "ha/oplog/oplog_manager.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

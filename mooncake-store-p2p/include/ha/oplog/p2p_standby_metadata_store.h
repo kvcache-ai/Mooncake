@@ -10,7 +10,7 @@
 #include <boost/functional/hash.hpp>
 #include <ylt/reflection/user_reflect_macro.hpp>
 
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

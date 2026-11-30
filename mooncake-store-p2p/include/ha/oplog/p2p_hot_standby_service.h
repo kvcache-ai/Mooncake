@@ -23,7 +23,7 @@
 #include "ha/oplog/p2p_standby_metadata_store.h"
 #include "ha/oplog/p2p_standby_snapshot_service.h"
 #include "ha/standby_state_machine.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

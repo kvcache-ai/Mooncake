@@ -14,7 +14,7 @@
 #include "common/byte_size.h"
 #include "integer_parser.h"
 #include "common.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

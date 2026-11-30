@@ -27,7 +27,7 @@
 #include "master/p2p_master_client.h"
 #include "client/tiered_cache/tiered_backend.h"
 #include "test_p2p_server_helpers.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake {
 namespace test {

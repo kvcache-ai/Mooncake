@@ -17,7 +17,7 @@
 // expose a dependency on the tiered-cache scheduler.
 #include "client/tiered_cache/event_driven_scheduler/frequency_sketch.h"
 #include "client/tiered_cache/event_driven_scheduler/multi_lru.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 namespace {

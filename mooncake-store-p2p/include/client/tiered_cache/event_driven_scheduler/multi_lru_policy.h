@@ -13,7 +13,7 @@
 
 #include "client/tiered_cache/event_driven_scheduler/event_driven_policy.h"
 #include "client/tiered_cache/event_driven_scheduler/multi_lru_stats_collector.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

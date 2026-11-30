@@ -42,8 +42,8 @@
 #include "ha/p2p_status_http_server.h"
 #include "master/p2p_master.h"
 #include "master/p2p_rpc_service.h"
-#include "types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 namespace mooncake {
 namespace testing {

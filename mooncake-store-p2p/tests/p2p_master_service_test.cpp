@@ -22,7 +22,7 @@
 #include "master/p2p_client_meta.h"
 #include "master/p2p_master_metric_manager.h"
 #include "common/p2p_rpc_types.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake::test {
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "client/client_rpc_types.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 #include <csignal>
 #include <vector>
 #include <string>

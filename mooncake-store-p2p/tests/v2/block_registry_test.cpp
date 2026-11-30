@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 

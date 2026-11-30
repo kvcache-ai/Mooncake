@@ -14,7 +14,7 @@
 #include "common/network.h"
 #include "config.h"
 #include "client/data_manager/v2/transfer_coordinator.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 using namespace std::chrono_literals;

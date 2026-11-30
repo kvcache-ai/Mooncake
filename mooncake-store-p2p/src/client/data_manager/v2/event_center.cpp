@@ -6,7 +6,7 @@
 #include <boost/functional/hash.hpp>
 #include <glog/logging.h>
 
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake::v2 {
 

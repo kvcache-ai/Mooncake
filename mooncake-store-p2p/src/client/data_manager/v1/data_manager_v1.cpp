@@ -19,7 +19,7 @@
 #include "client/tiered_cache/data_copier.h"
 #include "common/scoped_vlog_timer.h"
 #include "common/client_buffer_allocation.h"
-#include "utils.h"
+#include "common/utils.h"
 
 #include <async_simple/Promise.h>
 #include <async_simple/Try.h>

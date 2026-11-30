@@ -21,7 +21,7 @@
 #include <boost/functional/hash.hpp>
 #include <ylt/util/tl/expected.hpp>
 
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 

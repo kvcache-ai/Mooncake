@@ -13,7 +13,7 @@
 #include <string>
 #include <thread>
 
-#include "types.h"
+#include "common/types.h"
 
 #ifdef STORE_USE_REDIS
 #include "ha/ha_metric_manager.h"

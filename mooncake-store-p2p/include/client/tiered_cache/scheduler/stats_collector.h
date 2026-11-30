@@ -17,7 +17,7 @@
 
 #include "client/data_manager_types.h"
 #include "client/tiered_cache/scheduler/scheduler_policy.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

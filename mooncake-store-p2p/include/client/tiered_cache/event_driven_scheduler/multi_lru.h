@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "utils.h"  // StringHash
+#include "common/utils.h"  // StringHash
 
 namespace mooncake {
 

@@ -5,8 +5,8 @@
 
 #include <glog/logging.h>
 
-#include "etcd_helper.h"
-#include "common/p2p_types.h"
+#include "ha/etcd_helper.h"
+#include "common/types.h"
 
 namespace mooncake {
 

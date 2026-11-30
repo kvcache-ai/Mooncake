@@ -9,7 +9,7 @@
 #include "ha/oplog/oplog_store.h"
 #include "ha/ha_metric_manager.h"
 #include "ha/ha_status.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

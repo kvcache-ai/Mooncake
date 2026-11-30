@@ -13,8 +13,8 @@
 
 #include "client/p2p_client_config_builder.h"
 #include "client/p2p_client_service.h"
-#include "types.h"
-#include "utils.h"
+#include "common/types.h"
+#include "common/utils.h"
 
 // Configuration flags
 DEFINE_string(protocol, "rdma", "Transfer protocol: rdma|tcp");

@@ -16,8 +16,8 @@
 #include <ylt/metric/gauge.hpp>
 
 #include "client/heartbeat_type.h"
-#include "hybrid_metric.h"
-#include "common/p2p_types.h"
+#include "util/hybrid_metric.h"
+#include "common/types.h"
 
 namespace mooncake {
 

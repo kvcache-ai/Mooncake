@@ -18,9 +18,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common_types.h"
-#include "file_interface.h"
-#include "mutex.h"
+#include "common/types.h"
+#include "common/file_interface.h"
+#include "common/mutex.h"
 
 namespace mooncake::v1 {
 

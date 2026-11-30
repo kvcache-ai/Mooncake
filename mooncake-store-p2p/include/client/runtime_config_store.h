@@ -7,7 +7,7 @@
 #include <string>
 
 #include "common/p2p_rpc_types.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

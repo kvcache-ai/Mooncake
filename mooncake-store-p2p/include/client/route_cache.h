@@ -13,9 +13,9 @@
 #include <memory>
 #include <optional>
 #include <utility>
-#include "common/p2p_types.h"
+#include "common/types.h"
 #include "offset_allocator/offset_allocator.h"
-#include "mutex.h"
+#include "common/mutex.h"
 
 namespace mooncake {
 

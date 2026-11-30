@@ -4,7 +4,7 @@
 #include <glog/logging.h>
 
 #include "client/client_rpc_service.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

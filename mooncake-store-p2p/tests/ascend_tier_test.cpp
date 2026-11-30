@@ -10,7 +10,7 @@
 
 #include "client/tiered_cache/tiers/cache_tier.h"
 #include "client/tiered_cache/tiered_backend.h"
-#include "types.h"
+#include "common/types.h"
 
 #ifdef USE_ASCEND_CACHE_TIER
 #include "client/tiered_cache/tiers/ascend_tier.h"

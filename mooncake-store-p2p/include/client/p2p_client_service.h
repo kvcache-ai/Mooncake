@@ -26,7 +26,7 @@
 #include "client/client_resources.h"
 #include "common/p2p_rpc_types.h"
 #include "client/p2p_client_config_builder.h"
-#include "mutex.h"
+#include "common/mutex.h"
 #include "common/inflight_tracker.h"
 #include "client/runtime_config_store.h"
 #include "transfer_engine.h"

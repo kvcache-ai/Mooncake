@@ -13,7 +13,7 @@
 
 #include <hiredis/hiredis.h>
 #include "ha/redis_util.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

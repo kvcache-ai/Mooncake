@@ -24,7 +24,7 @@
 #include "client/data_manager/v2/copier.h"
 #include "client/data_manager/v2/local_copy_engine.h"
 #include "client/data_manager/v2/tiler_manager.h"
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 namespace {

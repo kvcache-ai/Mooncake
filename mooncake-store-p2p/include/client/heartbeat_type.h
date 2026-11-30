@@ -4,7 +4,7 @@
 #include <variant>
 #include <vector>
 
-#include "common/p2p_types.h"
+#include "common/types.h"
 
 namespace mooncake {
 

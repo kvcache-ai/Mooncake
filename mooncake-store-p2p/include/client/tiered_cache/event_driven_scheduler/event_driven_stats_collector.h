@@ -6,7 +6,7 @@
 #include <string_view>
 
 #include "client/tiered_cache/scheduler/stats_collector.h"  // AccessStats
-#include "common/p2p_types.h"                               // UUID
+#include "common/types.h"                               // UUID
 
 namespace mooncake {
 

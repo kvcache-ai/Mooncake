@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "client/tiered_cache/scheduler/stats_collector.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 

@@ -27,7 +27,7 @@
 #include "client/data_manager/v2/block.h"
 #include "client/data_manager/v2/block_registry.h"
 #include "client/data_manager/v2/movement.h"
-#include "common_types.h"
+#include "common/types.h"
 
 namespace mooncake::v2 {
 namespace {

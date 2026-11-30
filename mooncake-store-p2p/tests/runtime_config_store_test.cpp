@@ -14,7 +14,7 @@
 #include "client/p2p_client_service.h"
 #include "client/runtime_config_store.h"
 #include "test_p2p_server_helpers.h"
-#include "types.h"
+#include "common/types.h"
 
 namespace mooncake {
 namespace testing {

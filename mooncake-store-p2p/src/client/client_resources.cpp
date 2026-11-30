@@ -16,7 +16,7 @@
 #include "common/network.h"
 #include "config.h"
 #include "transfer_engine.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace mooncake {
 namespace {
