@@ -954,16 +954,11 @@ Status NvlinkTransport::submitTransferTask(
     // not an empty task that reads as COMPLETED with zero bytes.
     auto fail_rejected_tasks = [&task_list]() {
         for (auto *task : task_list) {
-            const auto &request = *task->request;
-            task->total_bytes = request.length;
             Slice *slice = getSliceCache().allocate();
-            slice->source_addr = (char *)request.source;
-            slice->length = request.length;
-            slice->opcode = request.opcode;
+            slice->source_addr = nullptr;
+            slice->length = 0;
             slice->task = task;
-            slice->target_id = request.target_id;
             slice->status = Slice::PENDING;
-            slice->ts = getCurrentTimeInNano();
             task->slice_list.push_back(slice);
             __sync_fetch_and_add(&task->slice_count, 1);
             slice->markFailed();
@@ -1442,7 +1437,6 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                         LOG(ERROR)
                             << "NvlinkTransport: cuMemAddressReserve failed: "
                             << result;
-                        cuMemRelease(handle);
                         return -1;
                     }
                     result = cuMemMap((CUdeviceptr)shm_addr, entry.length, 0,
@@ -1450,8 +1444,6 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR)
                             << "NvlinkTransport: cuMemMap failed: " << result;
-                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
-                        cuMemRelease(handle);
                         return -1;
                     }
 
@@ -1471,9 +1463,6 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
                                    << result;
-                        cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
-                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
-                        cuMemRelease(handle);
                         return -1;
                     }
                     OpenedShmEntry shm_entry;
