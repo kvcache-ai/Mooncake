@@ -528,7 +528,7 @@ assert not {
             text=True,
         )
         assert result.returncode != 0
-        assert "must be exactly 'cpp' or 'rs'" in result.stderr
+        assert "must be exactly 'cpp', 'p2p', or 'rs'" in result.stderr
 
     engine_environment = clean_environment.copy()
     result = subprocess.run(

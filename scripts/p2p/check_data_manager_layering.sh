@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# Enforces the DataManager implementation boundaries:
-#   1. No header under client/data_manager/v2/ may include tiered_backend.h or anything
-#      under tiered_cache/. "V2 does not reuse TieredBackend" has to be a
-#      compile-time fact, not a comment.
-#   2. The base mooncake_store source list must not pull in v1/ or v2/ sources.
+# Checks the P2P DataManager V2 headers, namespaces, and standalone type header.
 #
 # Usage: scripts/p2p/check_data_manager_layering.sh [repo_root]
 set -euo pipefail
@@ -51,14 +47,6 @@ if [[ -f "${types_cpp}" ]]; then
         echo "${extra_includes}" >&2
         status=1
     fi
-fi
-
-# The base library must stay free of DataManager implementations.
-cmake_file="${root}/mooncake-store/src/CMakeLists.txt"
-base_block="$(awk '/^set\(MOONCAKE_STORE_SOURCES/,/^\)/' "${cmake_file}")"
-if grep -qE 'p2p/client/(data_manager/)?v[12]/' <<<"${base_block}"; then
-    echo "ERROR: MOONCAKE_STORE_SOURCES lists a DataManager V1/V2 source" >&2
-    status=1
 fi
 
 if [[ ${status} -eq 0 ]]; then

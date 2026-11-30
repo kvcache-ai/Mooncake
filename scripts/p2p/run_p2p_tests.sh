@@ -112,6 +112,7 @@ wait_ready "$METADATA_SERVER_PID" 8080
 export MC_METADATA_SERVER=http://127.0.0.1:8080/metadata
 export LOCAL_HOSTNAME=127.0.0.1 PROTOCOL=tcp DEVICE_NAME=""
 export MC_FORCE_TCP=true DEFAULT_KV_LEASE_TTL=500
+P2P_TEST_DIR="$PWD/python/tests/store/p2p"
 cd mooncake-wheel/tests
 
 echo "Running transfer_engine tests..."
@@ -138,14 +139,14 @@ wait_ready "$MASTER_PID" 50051
 
 # Cross-process I/O must run before other Real clients join this master.
 echo "Running P2P cross-process I/O tests..."
-timeout --verbose --kill-after=5s 600s python p2p/test_p2p_cross_process_io.py \
+timeout --verbose --kill-after=5s 600s python "$P2P_TEST_DIR/test_p2p_cross_process_io.py" \
     >"$LOG_DIR/p2p-cross-process-io.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"
 TEST_PID=""
 
 echo "Running P2P distributed object store tests..."
-timeout --verbose --kill-after=5s 300s python p2p/test_p2p_distributed_object_store.py \
+timeout --verbose --kill-after=5s 300s python "$P2P_TEST_DIR/test_p2p_distributed_object_store.py" \
     >"$LOG_DIR/p2p-distributed-object-store.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"
@@ -154,7 +155,7 @@ TEST_PID=""
 # Run Tensor tests before stopping a Client that may leave stale segments.
 pip install torch numpy
 echo "Running Tensor and metadata tests..."
-timeout --verbose --kill-after=5s 180s python test_put_get_tensor.py -f \
+timeout --verbose --kill-after=5s 180s python "$P2P_TEST_DIR/tensor_io_integration.py" -f \
     >"$LOG_DIR/put-get-tensor.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"
@@ -170,7 +171,7 @@ CLIENT_PID=$!
 wait_ready "$CLIENT_PID" 50052 ipc
 
 echo "Running Dummy client tests..."
-timeout --verbose --kill-after=5s 180s python test_dummy_client.py \
+timeout --verbose --kill-after=5s 180s python "$P2P_TEST_DIR/dummy_client_integration.py" \
     >"$LOG_DIR/dummy.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"
@@ -193,10 +194,11 @@ stop_process "$MASTER_PID"
 MASTER_PID=""
 
 echo "Running CLI entry point tests..."
-setsid python test_cli.py >"$LOG_DIR/cli.log" 2>&1 &
-TEST_PID=$!
-wait "$TEST_PID"
-TEST_PID=""
+{
+    mooncake_p2p_master --version
+    mooncake_p2p_client --version
+    command -v transfer_engine_bench
+} >"$LOG_DIR/cli.log" 2>&1
 stop_process "$METADATA_SERVER_PID"
 METADATA_SERVER_PID=""
 

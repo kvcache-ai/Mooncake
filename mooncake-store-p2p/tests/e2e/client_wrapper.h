@@ -16,19 +16,9 @@
 
 namespace mooncake {
 
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
 class P2PClientService;
-#else
-class Client;
-#endif
 
 namespace testing {
-
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
-using NativeTestClient = P2PClientService;
-#else
-using NativeTestClient = Client;
-#endif
 
 struct SegmentInfo {
     void* base;
@@ -49,7 +39,7 @@ class ClientTestWrapper {
      * @param client The client instance.
      * @param allocator Allocate slice memory for get and put operations.
      */
-    ClientTestWrapper(std::shared_ptr<NativeTestClient> client,
+    ClientTestWrapper(std::shared_ptr<P2PClientService> client,
                       std::shared_ptr<SimpleAllocator> allocator);
     ~ClientTestWrapper();
 
@@ -70,7 +60,7 @@ class ClientTestWrapper {
      * @param redis_cluster_id Optional Redis HA cluster ID for tests using
      * redis:// master discovery.
      * @param enable_http_server Whether to start the P2P client's HTTP metrics
-     * server. Centralized metrics use native environment controls.
+     * server.
      * @return The client wrapper.
      */
     static std::optional<std::shared_ptr<ClientTestWrapper>>
@@ -140,8 +130,7 @@ class ClientTestWrapper {
         }
     };
 
-    // The native client type is fixed by the build architecture.
-    std::shared_ptr<NativeTestClient> client_;
+    std::shared_ptr<P2PClientService> client_;
     // The segments that are mounted by the client.
     std::unordered_map<uintptr_t, SegmentInfo> segments_;
     // Manage the memory allocation for get and put operations.

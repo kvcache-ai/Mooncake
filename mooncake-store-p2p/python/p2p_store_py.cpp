@@ -15,7 +15,7 @@
 #include <map>
 #include <unordered_map>
 
-#include "integration_utils.h"
+#include "p2p_tensor_utils.h"
 
 namespace py = pybind11;
 

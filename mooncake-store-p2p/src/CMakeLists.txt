@@ -207,8 +207,6 @@ target_link_libraries(
          transfer_engine yalantinglibs::yalantinglibs
   PRIVATE ${ETCD_WRAPPER_LIB} Mooncake::xxhash gflags::gflags
           $<$<PLATFORM_ID:Linux>:numa>)
-# The E2E fixtures still select the P2P client through this definition.
-target_compile_definitions(mooncake_store_p2p PUBLIC MOONCAKE_STORE_CLIENT_P2P)
 
 if(STORE_USE_REDIS)
   # Discovery headers consumed by the Store and its callers expose hiredis.

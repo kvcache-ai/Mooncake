@@ -21,12 +21,6 @@ namespace testing {
 // Flags for master and client
 #define FLAG_etcd_endpoints \
     DEFINE_string(etcd_endpoints, "localhost:2379", "Etcd endpoints");
-#define FLAG_master_path                                               \
-    DEFINE_string(master_path, "./mooncake-store/src/mooncake_master", \
-                  "Path to the master executable");
-#define FLAG_client_path                                                   \
-    DEFINE_string(client_path, "./mooncake-store/tests/e2e/client_runner", \
-                  "Path to the client executable");
 #define FLAG_out_dir \
     DEFINE_string(out_dir, "./output", "Directory for log files");
 

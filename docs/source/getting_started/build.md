@@ -257,12 +257,13 @@ then select its Store backend before importing mooncake.store:
 
 | Setting | Backend |
 |---------|---------|
-| Unset or cpp | C++ Store |
+| Unset or `cpp` | Central C++ Store |
+| `p2p` | C++ P2P Store, built with `WITH_STORE_P2P=ON` and the version-specific CPython ABI |
 | rs | Store-RS, included by WITH_STORE_RS=ON |
 
-The facade reads MOONCAKE_STORE_BACKEND when mooncake.store is first imported.
-Use exactly cpp or rs. The setting does not change the standalone command
-names.
+The facade reads `MOONCAKE_STORE_BACKEND` when `mooncake.store` is first
+imported. Use separate processes to select different backends from the same
+installation. Each standalone command selects a fixed backend.
 
 ```bash
 MOONCAKE_STORE_BACKEND=rs .venv-store-rs/bin/python -c \

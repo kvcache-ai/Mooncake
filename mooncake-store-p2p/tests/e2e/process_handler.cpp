@@ -126,7 +126,6 @@ bool MasterProcessHandler::start() {
         std::vector<std::string> args = {master_path_, "--enable-ha=true",
                                          rpc_address_arg, rpc_port_arg};
 
-#if defined(MOONCAKE_STORE_CLIENT_P2P)
         if (config_.metrics_port_base > 0) {
             args.emplace_back(
                 "--metrics_port=" +
@@ -188,14 +187,6 @@ bool MasterProcessHandler::start() {
                        << config_.election_backend;
             exit(1);
         }
-
-#else
-        if (config_.election_backend != "etcd") {
-            LOG(ERROR) << "Centralized master tests require etcd election";
-            exit(1);
-        }
-        args.emplace_back("--etcd-endpoints=" + config_.etcd_endpoints);
-#endif
 
         if (!config_.cluster_id.empty()) {
             args.emplace_back("--cluster-id=" + config_.cluster_id);

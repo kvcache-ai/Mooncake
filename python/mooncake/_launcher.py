@@ -1,10 +1,8 @@
 """Locate and launch fixed-backend native binaries bundled with the wheel.
 
-The ``mooncake.cli`` / ``cli_client`` / ``cli_bench`` console entry points
-launch C++ binaries. The ``mooncake-store-rs-*`` entry points below launch the
-Store-RS binaries directly; they do not follow ``MOONCAKE_STORE_BACKEND``,
-which selects only the Python Store facade. Package resources keep both command
-families independent of their installation directory.
+The central C++, P2P C++, and Store-RS console entry points each select a
+specific native binary. ``MOONCAKE_STORE_BACKEND`` selects only the Python
+Store facade. Package resources locate binaries in the installed package.
 """
 
 from __future__ import annotations
@@ -38,18 +36,26 @@ def locate(name: str) -> str:
     return file_path
 
 
-def _exec_store_rs_binary(name: str) -> None:
+def _exec_binary(name: str) -> None:
     path = locate(name)
     os.execv(path, [path, *sys.argv[1:]])
 
 
 def store_rs_client() -> None:
-    _exec_store_rs_binary("mooncake-store-rs-client")
+    _exec_binary("mooncake-store-rs-client")
 
 
 def store_rs_admin() -> None:
-    _exec_store_rs_binary("mooncake-store-rs-admin")
+    _exec_binary("mooncake-store-rs-admin")
 
 
 def store_rs_bench() -> None:
-    _exec_store_rs_binary("mooncake-store-rs-bench")
+    _exec_binary("mooncake-store-rs-bench")
+
+
+def store_p2p_master() -> None:
+    _exec_binary("mooncake_p2p_master")
+
+
+def store_p2p_client() -> None:
+    _exec_binary("mooncake_p2p_client")

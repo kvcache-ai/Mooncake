@@ -173,7 +173,7 @@ def test_invalid_backend_fails_when_facade_is_imported(
         text=True,
     )
     assert result.returncode != 0
-    assert "must be exactly 'cpp' or 'rs'" in result.stderr
+    assert "must be exactly 'cpp', 'p2p', or 'rs'" in result.stderr
 
 
 def test_cpp_selection_requires_the_cpp_component(tmp_path: Path) -> None:
@@ -190,6 +190,49 @@ def test_cpp_selection_requires_the_cpp_component(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "requires a Mooncake wheel built with WITH_STORE=ON" in result.stderr
+
+
+def test_p2p_setup_adapts_nested_config_and_keeps_the_native_api(
+    tmp_path: Path,
+) -> None:
+    _run_python(
+        tmp_path,
+        """
+import json
+import sys
+import types
+
+
+class NativeStore:
+    def setup_p2p_real_client(self, config):
+        self.received = config
+        return -1
+
+
+native = types.ModuleType("mooncake._store_p2p")
+native.MooncakeDistributedStore = NativeStore
+sys.modules[native.__name__] = native
+
+from mooncake.store import MooncakeDistributedStore
+from mooncake.store.p2p.store import MooncakeDistributedStore as P2PStore
+
+assert MooncakeDistributedStore is P2PStore
+assert "mooncake._store" not in sys.modules
+store = MooncakeDistributedStore()
+assert isinstance(store, NativeStore)
+tier = {"tiers": [{"type": "DRAM", "capacity": "64MB"}]}
+config = {"tiered_backend_config": tier, "local_hostname": "localhost"}
+assert store.setup(config) == -1
+assert store.received == {
+    "tiered_backend_config": json.dumps(tier),
+    "local_hostname": "localhost",
+}
+assert config["tiered_backend_config"] is tier
+assert store.setup_p2p_real_client({"local_hostname": "direct"}) == -1
+assert store.received == {"local_hostname": "direct"}
+""",
+        backend="p2p",
+    )
 
 
 def test_rs_selection_uses_private_native_and_rejects_cpp_only_apis(

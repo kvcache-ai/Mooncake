@@ -72,6 +72,21 @@ _CPP_INTERNAL_EXPORTS = frozenset(
     }
 )
 
+_P2P_EXPORTS = frozenset(
+    {
+        "Descriptor",
+        "BufferHandle",
+        "MooncakeHostMemAllocator",
+        "MooncakeDistributedStore",
+        "bind_to_numa_node",
+        "P2PClientSelectionStrategy",
+        "P2PReadRouteConfig",
+        "TransferDirectionMode",
+        "P2PWriteRouteConfig",
+        "P2PRouteDescriptor",
+    }
+)
+
 _RS_EXPORTS = frozenset(
     {
         "MooncakeDistributedStore",
@@ -97,6 +112,8 @@ _RS_EXPORTS = frozenset(
     }
 )
 
+# TODO(v6 S2-08): Prefer "centralized" for the central C++ Store and keep
+# "cpp" as a compatibility alias for existing callers.
 _BACKEND = os.environ.get("MOONCAKE_STORE_BACKEND", "cpp")
 if _BACKEND == "cpp":
     try:
@@ -109,6 +126,17 @@ if _BACKEND == "cpp":
             "WITH_STORE=ON"
         ) from exc
     _EXPORTS = _CPP_EXPORTS
+elif _BACKEND == "p2p":
+    try:
+        _IMPLEMENTATION = importlib.import_module("mooncake.store.p2p.store")
+    except ModuleNotFoundError as exc:
+        if exc.name != "mooncake._store_p2p":
+            raise
+        raise ImportError(
+            "MOONCAKE_STORE_BACKEND='p2p' requires mooncake._store_p2p "
+            "from a Mooncake wheel built with WITH_STORE_P2P=ON."
+        ) from exc
+    _EXPORTS = _P2P_EXPORTS
 elif _BACKEND == "rs":
     try:
         _IMPLEMENTATION = importlib.import_module("mooncake.store.rs.store")
@@ -122,7 +150,8 @@ elif _BACKEND == "rs":
     _EXPORTS = _RS_EXPORTS
 else:
     raise ValueError(
-        "MOONCAKE_STORE_BACKEND must be exactly 'cpp' or 'rs'; " f"got {_BACKEND!r}"
+        "MOONCAKE_STORE_BACKEND must be exactly 'cpp', 'p2p', or 'rs'; "
+        f"got {_BACKEND!r}"
     )
 
 __all__ = sorted(_EXPORTS)

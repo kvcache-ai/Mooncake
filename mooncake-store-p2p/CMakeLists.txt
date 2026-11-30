@@ -2,6 +2,14 @@ if(NOT TARGET transfer_engine)
     message(FATAL_ERROR "WITH_STORE_P2P=ON requires WITH_TE=ON")
 endif()
 
+# TODO(v6 S2-08): Migrate the P0 pybind11 binding to nanobind's Stable ABI.
+# U0 (8cd2bd5b4, #5664) supports abi3 wheels, while P still uses the
+# version-specific CPython ABI. Remove this guard after ABI auditing and
+# cross-version import and read/write validation of the same P2P wheel.
+if(SKBUILD_SABI_COMPONENT)
+    message(FATAL_ERROR "WITH_STORE_P2P=ON requires a CPython-specific wheel")
+endif()
+
 set(MOONCAKE_STORE_P2P_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set(MOONCAKE_STORE_P2P_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
 # Match the RPC protocol version of the legacy P2P build.
@@ -50,8 +58,19 @@ endif()
 
 add_subdirectory(src)
 
+pybind11_add_module(store_p2p python/p2p_store_py.cpp)
+set_target_properties(
+    store_p2p PROPERTIES OUTPUT_NAME "_store_p2p"
+                         INSTALL_RPATH "$ORIGIN")
+target_link_libraries(
+    store_p2p PRIVATE mooncake_store_p2p JsonCpp::JsonCpp
+                      $<$<PLATFORM_ID:Linux>:numa>)
+
+install(TARGETS store_p2p LIBRARY DESTINATION mooncake COMPONENT python)
+
 add_custom_target(build_store_p2p)
-add_dependencies(build_store_p2p mooncake_store_p2p mooncake_p2p_master mooncake_p2p_client)
+add_dependencies(build_store_p2p mooncake_store_p2p mooncake_p2p_master
+                 mooncake_p2p_client store_p2p)
 
 if(BUILD_UNIT_TESTS)
     add_subdirectory(tests)
