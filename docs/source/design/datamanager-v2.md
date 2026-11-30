@@ -10,6 +10,22 @@ The P2P client service uses the shared `DataManager` interface for local
 reads and writes, lookup and deletion, replica enumeration, and peer transfer
 protocols. A factory selects V1 or V2 from the tier configuration.
 
+## Component relationships
+
+![DataManager V2 component relationships](datamanager-v2-components.svg)
+
+`DataManagerV2` coordinates request handling, key registration, peer leases,
+and I/O. Each `TilerManager` owns a `BlockIndex` for replica visibility and a
+`BlockPool` for physical allocation. For remote I/O initiated by V2,
+`TransferCoordinator` submits batches to Transfer Engine.
+
+`EventCenter` delivers commit and access events to the background consumers.
+The consumers use read heat, movement state, and tier placement to decide
+what to enqueue. `MigrationEngine` applies those commands to the source and
+destination tiers and delegates copying to `LocalCopyEngine`. The
+allocation-failure path calls `EvictEngine` to reclaim space on the target
+tier.
+
 ## Logical tiers and physical storage
 
 Each entry in `tiers[]` defines a logical tier, managed by a
@@ -102,8 +118,9 @@ at which offload can move blocks.
 
 ### Offload
 
-Offload runs in the background after a commit. It can enqueue at most one
-migration per event.
+Offload runs in the background after a commit. Periodic maintenance also
+checks each tier for offload opportunities. Each check can enqueue at most
+one migration.
 
 ```text
 Commit on source tier
