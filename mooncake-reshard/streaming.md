@@ -24,6 +24,15 @@ GPU allocations. Existing Reader allocation guards and the framework must retain
 the actual owners. Unknown completion must not produce an ACK. Source failure
 blocks slot reuse and wakes pending waiters without making the memory reusable.
 
+`fail_source` before all final consumer ACKs aborts the coordinator session:
+chunk ACKs, final ACKs, and later generations remain blocked. There is no
+reset/retire API.
+The framework must abort that job and retain allocation owners until transfer
+completion and asynchronous consumption are terminal before retiring them.
+A fresh coordinator for a new session does not itself establish those fences.
+`state()["unsafe_reuse"] = 0` is an invariant of the publication/ACK guards, not
+a measurement of framework or GPU behavior.
+
 `acknowledge` is the separate final generation ACK. It follows all chunk ACKs and
 framework post-load completion. A new generation cannot start until all
 consumers complete the previous generation. Empty writers still publish headers.
@@ -45,7 +54,8 @@ Tensors use the Torch tensor interface, but Torch is passed by the caller rather
 than imported by the SDK module. Packing supports canonical vectors and matrices,
 splits oversized rows, preserves storage bits, and uses the existing
 `TiledCOOLayout` for chunk metadata. The optional grouping callback is owned by
-the adapter; the SDK does not infer model layers from parameter names.
+the adapter; the SDK does not infer model layers from parameter names. Grouping
+only combines adjacent equal keys, preserving input order without sorting.
 
 `partition_source_views(shard, axis, partitions)` optionally divides a canonical
 source into aliasing `narrow` views before chunk planning. The adapter supplies

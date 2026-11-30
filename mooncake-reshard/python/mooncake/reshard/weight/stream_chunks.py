@@ -108,7 +108,10 @@ def plan_chunks(
     *,
     group_key: Callable[[Any], object] | None = None,
 ) -> tuple[tuple[Any, ...], ...]:
-    """Preserve source order and optional groups; split oversized rows safely."""
+    """Preserve source order; group only adjacent equal keys, without sorting.
+
+    Oversized groups and rows are split to fit the byte limit.
+    """
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("bucket capacity must be a positive integer")
     shards = tuple(shards)

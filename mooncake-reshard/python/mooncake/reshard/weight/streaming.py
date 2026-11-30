@@ -19,7 +19,13 @@ from typing import Any, cast
 
 
 class WeightStreamCoordinator:
-    """Coordinate bounded publication and completion for one consumer fleet."""
+    """Coordinate bounded publication and completion for one consumer fleet.
+
+    Source failure before all final consumer ACKs aborts this session, including
+    later generations.
+    Replacing the coordinator does not fence transfers or release allocations;
+    the framework must establish terminal consumption before retiring owners.
+    """
 
     def __init__(self, timeout_seconds: float = 300, slot_count: int = 2) -> None:
         if type(slot_count) is not int or slot_count <= 0:
