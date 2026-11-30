@@ -77,8 +77,12 @@ int main() {
                "binary key must be bytes");
         expect(!py::isinstance<py::str>(binary_key),
                "binary key must not be str");
-        expect(py::cast<std::string>(binary_key) == binary,
-               "binary key must keep its bytes");
+        // nanobind's std::string caster only accepts str; compare via bytes.
+        {
+            const py::bytes as_bytes = py::cast<py::bytes>(binary_key);
+            expect(std::string(as_bytes.c_str(), as_bytes.size()) == binary,
+                   "binary key must keep its bytes");
+        }
 
         const std::string embedded_nul("a\0b", 3);
         const py::object nul_key = mooncake::StoreKeyToPy(embedded_nul);
