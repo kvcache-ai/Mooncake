@@ -1215,23 +1215,15 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
 
-    if (egm_config.enabled) {
-        // Strict Store EGM runs on TENT MNNVL, which never exposes the
-        // classic NVLink transport; classic NVLink pools still require it.
-        const bool strict_mnnvl = client_->GetProtocol() == "mnnvl";
-        const bool transport_ready =
-            strict_mnnvl ? client_->GetTransferEngine() &&
-                               client_->GetTransferEngine()->isStrictMnnvlEgm()
-                         : client_->HasClassicTransport("nvlink");
-        if (!transport_ready) {
-            LOG(ERROR)
-                << (strict_mnnvl
-                        ? "MNNVL EGM Store requires a strict TENT MNNVL/Fabric "
-                          "engine"
-                        : "EGM Store requires the classic NVLink transport; "
-                          "check MC_MS_AUTO_DISC and MC_FORCE_MNNVL");
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
+    if (egm_config.enabled && client_->GetProtocol() != "mnnvl" &&
+        !client_->HasClassicTransport("nvlink")) {
+        // Classic NVLink pools need the classic transport. A TENT MNNVL pool
+        // has no engine-wide flag to check: each mounted range is registered
+        // with a remote export and the mount fails if the fabric cannot
+        // publish it.
+        LOG(ERROR) << "EGM Store requires the classic NVLink transport; "
+                      "check MC_MS_AUTO_DISC and MC_FORCE_MNNVL";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
     // Local_buffer_size is allowed to be 0, but we only register memory when

@@ -308,10 +308,6 @@ class TransferEngineImpl {
 
     Status unmapRemoteMemory(SegmentID peer, void* gva, TransportType type);
 
-    bool isStrictMnnvlEgm() const;
-    Status getEgmNumaNodes(std::vector<int>& nodes, bool nearest);
-    Status getEgmGranularity(int node, size_t& granularity);
-    bool isMnnvlExported(void* addr, size_t size) const;
     // Caller must prevent new submissions while draining/freeing memory.
     Status quiesce();
 
@@ -653,6 +649,10 @@ class TransferEngineImpl {
                                 std::chrono::steady_clock::time_point end_time);
 
    private:
+    // True when [base, base + size) asked for a remote export (or carries a
+    // retry marker from one). Caller holds strict_memory_mutex_.
+    bool requiresStagedCleanup(uint64_t base, size_t size) const;
+
     std::recursive_mutex strict_memory_mutex_;
     // Unpublished registration failures retain their transport identity here.
     // Failed tracked removals are restored and retried by SegmentTracker.

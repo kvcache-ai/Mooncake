@@ -523,29 +523,6 @@ Status MnnvlTransport::install(std::string &local_segment_name,
     }
     CHECK_STATUS(setPeerAccess());
     installed_ = true;
-    if (conf_->get("transports/mnnvl/store_egm", false)) {
-        std::vector<int> nodes;
-        CHECK_STATUS(getEgmNumaNodes(nodes, false));
-        for (int node : nodes) {
-            size_t granularity = 0;
-            CHECK_STATUS(getEgmGranularity(node, granularity));
-            CUmemAllocationProp prop = {};
-            CHECK_STATUS(buildEgmAllocationProp(handle_type_, prop, node));
-            CUmemGenericAllocationHandle allocation;
-            CHECK_CU(cuMemCreate(&allocation, granularity, &prop, 0));
-            CUmemFabricHandle exported;
-            auto result = cuMemExportToShareableHandle(&exported, allocation,
-                                                       handle_type_, 0);
-            LocalAllocation probe{nullptr, granularity, allocation, false};
-            auto released = releaseLocalAllocation(probe);
-            if (!released.ok()) {
-                std::lock_guard<std::mutex> lock(allocate_mutex_);
-                failed_allocations_.push_back(probe);
-            }
-            CHECK_CU(result);
-            CHECK_STATUS(released);
-        }
-    }
 #if CUDART_VERSION >= 13000
     const char *copy_api = "cudaMemcpyBatchAsync";
 #elif CUDART_VERSION >= 12080
@@ -1089,6 +1066,18 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
         }
         return pin_host();
     }
+    // A range that must stay remotely addressable may not silently degrade to
+    // a local-only registration. transports/mnnvl/egm_strict keeps the
+    // engine-wide policy that predates the per-buffer flag.
+    const bool required_export =
+        options.require_remote_export || (egm_strict_ && options.type == MNNVL);
+    // A POSIX-fd handle is only shareable within the host, so it cannot
+    // satisfy a request for a remote export.
+    if (options.require_remote_export &&
+        handle_type_ != CU_MEM_HANDLE_TYPE_FABRIC)
+        return Status::InvalidArgument(
+            "MnnvlTransport: require_remote_export needs fabric "
+            "handles" LOC_MARK);
     CUmemGenericAllocationHandle handle;
     auto result = cuMemRetainAllocationHandle(&handle, (void *)desc.addr);
     if (is_host) {
@@ -1096,7 +1085,7 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
                    isEgmAllocation(handle, handle_type_);
         if (result == CUDA_SUCCESS && !egm) cuMemRelease(handle);
         if (!egm) {
-            if (egm_strict_ && options.type == MNNVL) {
+            if (required_export) {
                 return Status::InvalidArgument(
                     "MnnvlTransport: strict EGM registration of a host "
                     "buffer that is not an exportable EGM allocation" LOC_MARK);
@@ -1112,7 +1101,7 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
             return pin_host();
         }
     } else if (result != CUDA_SUCCESS) {
-        if (egm_strict_ && options.type == MNNVL)
+        if (required_export)
             return Status::InvalidArgument(
                 "MNNVL remote registration requires exportable VMM "
                 "memory" LOC_MARK);
@@ -1155,7 +1144,7 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
             return Status::InternalError(
                 "Strict MNNVL cannot determine export allocation extent");
         }
-        if (egm_strict_ && options.type == MNNVL)
+        if (required_export)
             return Status::InvalidArgument(
                 std::string(
                     "MNNVL export has no covering VMM range: cuResult ") +
@@ -1255,45 +1244,6 @@ Status MnnvlTransport::removeMemoryBuffer(BufferDesc &desc) {
     return Status::OK();
 }
 
-Status MnnvlTransport::getEgmNumaNodes(std::vector<int> &nodes, bool nearest) {
-    nodes.clear();
-    if (!strictFabricEgm())
-        return Status::InvalidArgument(
-            "Strict Fabric EGM is unavailable" LOC_MARK);
-    int count = 0;
-    CHECK_CUDA(cudaGetDeviceCount(&count));
-    int current = -1;
-    if (nearest) CHECK_CUDA(cudaGetDevice(&current));
-    for (int device = 0; device < count; ++device) {
-        if (nearest && device != current) continue;
-        int node = -1;
-        CHECK_CUDA(
-            cudaDeviceGetAttribute(&node, cudaDevAttrHostNumaId, device));
-        if (node < 0)
-            return Status::InvalidArgument(
-                "GPU has no EGM host NUMA attachment" LOC_MARK);
-        nodes.push_back(node);
-    }
-    std::sort(nodes.begin(), nodes.end());
-    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
-    if (nodes.empty())
-        return Status::InvalidArgument("No EGM NUMA nodes" LOC_MARK);
-    return Status::OK();
-}
-
-Status MnnvlTransport::getEgmGranularity(int node, size_t &granularity) {
-    granularity = 0;
-    if (!strictFabricEgm() || node < 0)
-        return Status::InvalidArgument("Invalid EGM NUMA query" LOC_MARK);
-    CUmemAllocationProp prop = {};
-    CHECK_STATUS(buildEgmAllocationProp(handle_type_, prop, node));
-    CHECK_CU(cuMemGetAllocationGranularity(&granularity, &prop,
-                                           CU_MEM_ALLOC_GRANULARITY_MINIMUM));
-    if (!granularity || (granularity & (granularity - 1)))
-        return Status::InvalidArgument("Invalid EGM granularity" LOC_MARK);
-    return Status::OK();
-}
-
 Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
                                            MemoryOptions &options) {
     if (!addr)
@@ -1306,6 +1256,13 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
         options.location != kWildcardLocation)
         return Status::InvalidArgument(
             "Unsupported MNNVL allocation location" LOC_MARK);
+    // Reject a requirement this transport cannot satisfy before spending a
+    // VMM allocation on it.
+    if (options.require_remote_export &&
+        handle_type_ != CU_MEM_HANDLE_TYPE_FABRIC)
+        return Status::InvalidArgument(
+            "MnnvlTransport: require_remote_export needs fabric "
+            "handles" LOC_MARK);
     if (options.global_address) {
         const bool host = location.type() != "cuda";
         if (!installed_ || (host && !egm_enabled_))
@@ -1341,7 +1298,9 @@ Status MnnvlTransport::allocateLocalMemory(void **addr, size_t size,
     }
     bool is_host = location.type() != "cuda";
     if (is_host && !egm_enabled_) {
-        if (egm_strict_)
+        // A requiring allocation must not hand out a plain host buffer that
+        // cannot be exported; fail here instead of at registration.
+        if (egm_strict_ || options.require_remote_export)
             return Status::InvalidArgument(
                 "MnnvlTransport: strict EGM host allocation requires "
                 "transports/mnnvl/egm" LOC_MARK);
@@ -1487,12 +1446,8 @@ Status MnnvlTransport::freeLocalMemory(void *addr, size_t size) {
         return Status::OK();
     }
     auto it = allocate_set_.find(addr);
-    if (it == allocate_set_.end()) {
-        if (conf_ && conf_->get("transports/mnnvl/store_egm", false))
-            return Status::InvalidArgument(
-                "Not an engine-owned EGM allocation" LOC_MARK);
+    if (it == allocate_set_.end())
         return Platform::getLoader().free(addr, size);
-    }
     // Retry only unfinished stages using the recorded rounded extent.
     CHECK_STATUS(releaseLocalAllocation(it->second));
     allocate_set_.erase(it);

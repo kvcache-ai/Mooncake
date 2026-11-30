@@ -1233,9 +1233,9 @@ std::optional<std::shared_ptr<Client>> Client::Create(
             return std::nullopt;
         }
         if (!ParseEgmStorePoolConfig({}, protocol, 0) ||
-            (transfer_engine && !transfer_engine->isStrictMnnvlEgm())) {
-            LOG(ERROR)
-                << "Store requires an already strict TENT MNNVL/Fabric engine";
+            (transfer_engine && !transfer_engine->isUsingTent())) {
+            LOG(ERROR) << "MNNVL requires a TENT transfer engine; each mounted "
+                          "range is then registered with a remote export";
             return std::nullopt;
         }
     }
@@ -1360,8 +1360,8 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     }
 
     if (normalized_protocol == "mnnvl" &&
-        !client->transfer_engine_->isStrictMnnvlEgm()) {
-        LOG(ERROR) << "Strict Store MNNVL/Fabric transport is unavailable";
+        !client->transfer_engine_->isUsingTent()) {
+        LOG(ERROR) << "MNNVL requires a TENT transfer engine";
         return std::nullopt;
     }
     client->InitTransferSubmitter();
@@ -4178,9 +4178,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     }
     if (cleanup_state && !cleanup_state->cleanup_confirmed.load())
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    if ((normalized_protocol == "mnnvl") != strict ||
-        (strict && !mnnvl_ops_for_test_ &&
-         !transfer_engine_->isStrictMnnvlEgm()))
+    if ((normalized_protocol == "mnnvl") != strict)
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     auto check_result =
         CheckRegisterMemoryParams(buffer, size, normalized_protocol);
@@ -4246,7 +4244,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                      ? mnnvl_ops_for_test_->register_memory((void*)buffer, size,
                                                             location)
                      : transfer_engine_->registerLocalMemory(
-                           (void*)buffer, size, location, true, true);
+                           (void*)buffer, size, location, true, true, strict);
         if (rc != 0) {
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
@@ -4254,10 +4252,11 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                 (void)UnmountSegmentImpl(mounted_segments_.find(pending.id));
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (strict &&
-            !(mnnvl_ops_for_test_
-                  ? mnnvl_ops_for_test_->exported((void*)buffer, size)
-                  : transfer_engine_->isMnnvlExported((void*)buffer, size))) {
+        // The real engine refuses a registration that published no export, so
+        // this confirmation covers only an injected fake engine, which has no
+        // export to verify.
+        if (strict && mnnvl_ops_for_test_ &&
+            !mnnvl_ops_for_test_->exported((void*)buffer, size)) {
             (void)UnmountSegmentImpl(mounted_segments_.find(pending.id));
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }

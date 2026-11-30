@@ -1244,6 +1244,8 @@ class Client {
     // Fault injection is confined to the test peer; production uses TE/Master.
     struct MnnvlLifecycleOps {
         std::function<int(void*, size_t, const std::string&)> register_memory;
+        // Export confirmation, used only with an injected fake engine: the
+        // real engine rejects a registration that published no export.
         std::function<bool(void*, size_t)> exported;
         std::function<tl::expected<void, ErrorCode>(const Segment&)> mount;
         std::function<tl::expected<void, ErrorCode>(const UUID&)> unmount;

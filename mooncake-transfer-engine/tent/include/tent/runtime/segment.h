@@ -81,6 +81,9 @@ struct BufferDesc {
     bool internal{false};
     // Local registration policy, deliberately excluded from JSON metadata.
     Permission permission{kGlobalReadWrite};
+    // The range must stay remotely addressable; its removal is staged and
+    // drained. Local only, never published.
+    bool require_remote_export{false};
     // Local-only ownership token; copies in registry snapshots retain identity.
     std::shared_ptr<const uint8_t> mnnvl_host_pin;
 

@@ -189,20 +189,21 @@ class TransferEngine {
     // expose neighbouring bytes must register the whole hugepage-aligned
     // mapping itself (whose sub-ranges it then owns exclusively) rather than
     // passing a sub-view.
+    //
+    // require_remote_export (TENT only) makes the registration fail unless the
+    // range is published as a fabric export: no silent degradation to a
+    // local-only buffer. The range is pinned to MNNVL, the only transport that
+    // exports; every other registration keeps its normal routing. Removal of
+    // such a range is staged: the transports are drained first and a failed
+    // cleanup is retried before the memory may be freed.
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
-                            bool update_metadata = true);
+                            bool update_metadata = true,
+                            bool require_remote_export = false);
 
-    // Strict TENT MNNVL EGM bridge. Unsupported on classic engines.
-    bool isStrictMnnvlEgm() const;
-    int allocateLocalMemory(void** addr, size_t length,
-                            const std::string& location = "cpu");
-    int freeLocalMemory(void* addr);
-    int getEgmNumaNodes(std::vector<int>& nodes, bool nearest = false);
-    int getEgmGranularity(int node, size_t& granularity);
-    bool isMnnvlExported(void* addr, size_t length) const;
-    // No new submissions may race quiesce/unregister/free.
+    // No new submissions may race quiesce/unregister/free. Requests still
+    // waiting in the dispatcher queue are canceled rather than drained.
     int quiesce();
 
     // Allocate shared memory that ShmTransport can export to same-host peers.

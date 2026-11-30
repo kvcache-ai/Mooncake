@@ -129,6 +129,8 @@ typedef struct tent_notifi_info tent_notifi_info;
 #define TRANSPORT_MLU (17)
 #define TRANSPORT_MEMFABRIC (18)
 
+/* Zero-initialize before use: fields are appended over releases, so an
+ * uninitialized tail would be read as an enabled option. */
 struct tent_memory_options {
     char location[64];
     int permission;     /* PERM_LOCAL_READ_WRITE, etc. */
@@ -136,6 +138,7 @@ struct tent_memory_options {
     char shm_path[256];
     size_t shm_offset;
     int internal; /* 0 = false, nonzero = true */
+    int require_remote_export; /* 0 = false; must publish a fabric export */
 };
 
 typedef struct tent_memory_options tent_memory_options_t;
@@ -329,11 +332,11 @@ class TransferEngine {
     Status unmapRemoteMemory(SegmentID peer, void* gva,
                              TransportType type = UNSPEC);
 
-    bool isStrictMnnvlEgm() const;
-    Status getEgmNumaNodes(std::vector<int>& nodes, bool nearest = false);
-    Status getEgmGranularity(int node, size_t& granularity);
-    bool isMnnvlExported(void* addr, size_t size) const;
-    // Caller must prevent concurrent submissions until memory is released.
+    // Stops all transfer progress: requests still waiting in the dispatcher
+    // queue are canceled, because a transport drain cannot cover them, and
+    // every transport is drained. Caller must prevent concurrent submissions
+    // until memory is released; remote-initiated tasks are covered because
+    // they are owned by the local transports.
     Status quiesce();
 
     Status registerLocalMemory(void* addr, size_t size,

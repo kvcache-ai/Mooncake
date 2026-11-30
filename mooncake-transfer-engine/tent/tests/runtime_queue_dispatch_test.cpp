@@ -123,6 +123,7 @@ class FakeTransport : public Transport {
     bool fail_drain{false};
     int unregister_calls{0};
     int free_calls{0};
+    int quiesce_calls{0};
     TransportType allocation_type{UNSPEC};
     std::string allocation_location;
 
@@ -210,13 +211,16 @@ class FakeTransport : public Transport {
         return Status::OK();
     }
 
-    Status addMemoryBuffer(BufferDesc& desc, const MemoryOptions&) override {
+    Status addMemoryBuffer(BufferDesc& desc,
+                           const MemoryOptions& options) override {
         registered_buffers_.insert(desc.addr);
         // Simulate failed registration whose defensive rollback also needs
         // retry, without advertising an unsuccessful transport registration.
         if (fail_register)
             return Status::InternalError("injected registration failure");
         desc.transports.push_back(self_type_);
+        if (self_type_ == MNNVL && options.require_remote_export)
+            desc.mnnvl_handle = "fake-export";
         return Status::OK();
     }
 
@@ -240,6 +244,7 @@ class FakeTransport : public Transport {
         return registered_buffers_.count(desc.addr) != 0;
     }
     Status quiesce() override {
+        ++quiesce_calls;
         return fail_drain ? Status::InternalError("injected drain failure")
                           : Status::OK();
     }
@@ -327,12 +332,12 @@ TEST(StrictMnnvlLifecycle,
     ASSERT_TRUE(engine.available());
     auto fake = std::make_shared<FakeTransport>(MNNVL);
     engine.swapTransportForTest(MNNVL, fake);
-    // Activate only the cleanup policy after construction; this fake does not
-    // claim to satisfy real CUDA/Fabric installation requirements.
-    cfg->set("transports/mnnvl/store_egm", true);
+    // The allocation itself carries the staged cleanup contract; this fake
+    // does not claim to satisfy real CUDA/Fabric installation requirements.
     MemoryOptions options;
     options.type = MNNVL;
     options.location = "cpu:3";
+    options.require_remote_export = true;
     void* base = nullptr;
     ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
     EXPECT_EQ(fake->allocation_type, MNNVL);
@@ -369,10 +374,11 @@ TEST(StrictMnnvlLifecycle, UnregisterRetryPreservesCompletedTransportCleanup) {
     auto rdma = std::make_shared<FakeTransport>(RDMA);
     engine.swapTransportForTest(MNNVL, mnnvl);
     engine.swapTransportForTest(RDMA, rdma);
-    cfg->set("transports/mnnvl/store_egm", true);
     MemoryOptions options;
     options.type = MNNVL;
     options.location = "cpu:0";
+    // The range must stay remotely addressable: staged cleanup applies.
+    options.require_remote_export = true;
     void* base = nullptr;
     ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
     // Allocation resolves the transport in-place; request both fake transports
@@ -414,10 +420,11 @@ TEST(StrictMnnvlLifecycle, UnpublishedRegistrationCleanupRemainsRetryable) {
     ASSERT_TRUE(engine.available());
     auto fake = std::make_shared<FakeTransport>(MNNVL);
     engine.swapTransportForTest(MNNVL, fake);
-    cfg->set("transports/mnnvl/store_egm", true);
     MemoryOptions options;
     options.type = MNNVL;
     options.location = "cpu:0";
+    // The range must stay remotely addressable: staged cleanup applies.
+    options.require_remote_export = true;
     void* base = nullptr;
     ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
     fake->fail_register = true;
@@ -447,11 +454,11 @@ TEST(StrictMnnvlLifecycle, DrainFailureAndDuplicateRegistrationsPreventFree) {
     ASSERT_TRUE(engine.available());
     auto fake = std::make_shared<FakeTransport>(MNNVL);
     engine.swapTransportForTest(MNNVL, fake);
-    cfg->set("transports/mnnvl/store_egm", true);
     MemoryOptions options;
     options.type = MNNVL;
     options.location = "cpu:0";
-    options.perm = kLocalReadWrite;
+    // The range must stay remotely addressable: staged cleanup applies.
+    options.require_remote_export = true;
     void* base = nullptr;
     ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
     ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
@@ -465,6 +472,89 @@ TEST(StrictMnnvlLifecycle, DrainFailureAndDuplicateRegistrationsPreventFree) {
     ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
     EXPECT_EQ(fake->unregister_calls, 1);
     EXPECT_TRUE(engine.freeLocalMemory(base).ok());
+}
+
+TEST(StrictMnnvlLifecycle, RemoteExportRejectsLocalOnlyPermission) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    std::vector<uint8_t> buffer(4096);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.perm = kLocalReadWrite;
+    options.require_remote_export = true;
+    // A local-only permission and a remote export contradict each other, so
+    // the request must fail before any transport publishes the range.
+    auto status =
+        engine.registerLocalMemory({buffer.data()}, {buffer.size()}, options);
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+}
+
+TEST(StrictMnnvlLifecycle, RemoteExportRequiresMnnvlTransport) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+    std::vector<uint8_t> buffer(4096);
+    MemoryOptions options;
+    options.require_remote_export = true;
+    // Only MNNVL can export; without it the request must fail instead of
+    // falling back to the RDMA registration below.
+    auto status =
+        engine.registerLocalMemory({buffer.data()}, {buffer.size()}, options);
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_TRUE(TransferEngineImplTestPeer::localBuffers(engine).empty());
+
+    // The same range stays registerable without the requirement.
+    ASSERT_TRUE(engine.registerLocalMemory(buffer.data(), buffer.size()).ok());
+    EXPECT_EQ(TransferEngineImplTestPeer::localBuffers(engine).size(), 1);
+    EXPECT_TRUE(
+        engine.unregisterLocalMemory(buffer.data(), buffer.size()).ok());
+}
+
+TEST(StrictMnnvlLifecycle, PlainRangeSkipsTheStagedDrain) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    // One engine now serves exported and ordinary MNNVL ranges together, so
+    // the drain must stay scoped to the range that asked for the export.
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 4096, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {4096}, options).ok());
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_EQ(fake->unregister_calls, 1);
+    ASSERT_TRUE(engine.freeLocalMemory(base).ok());
+    EXPECT_EQ(fake->free_calls, 1);
+    EXPECT_EQ(fake->quiesce_calls, 0);
+}
+
+TEST(StrictMnnvlLifecycle, AllocateRequiresMnnvlForRemoteExport) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(RDMA);
+    installFakeRdma(engine, fake);
+    MemoryOptions options;
+    options.require_remote_export = true;
+    void* base = nullptr;
+    // Auto-selection would otherwise pick RDMA, whose allocation can never be
+    // exported; the requirement must fail before any memory is handed out.
+    auto status = engine.allocateLocalMemory(&base, 4096, options);
+    EXPECT_TRUE(status.IsInvalidArgument()) << status.ToString();
+    EXPECT_EQ(base, nullptr);
 }
 
 TEST(RuntimeQueueDispatch, RejectsUnsupportedProducerEventBeforeSubmission) {
