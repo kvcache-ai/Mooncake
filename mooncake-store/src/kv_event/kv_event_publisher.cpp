@@ -24,8 +24,14 @@ int64_t CurrentUnixTimeMs() {
         .count();
 }
 
-void PackOptionalString(msgpack::packer<msgpack::sbuffer>& packer,
-                        const std::string& value) {
+// A msgpack stream that appends to a std::string.
+struct StringStream {
+    std::string* out;
+    void write(const char* data, size_t size) { out->append(data, size); }
+};
+using Packer = msgpack::packer<StringStream>;
+
+void PackOptionalString(Packer& packer, const std::string& value) {
     if (value.empty()) {
         packer.pack_nil();
     } else {
@@ -304,7 +310,32 @@ void KvEventPublisher::WorkerLoop() {
     DrainRemainingQueue(batch);
 }
 
-void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
+uint64_t KvEventPublisher::LastSequence() const {
+    return next_zmq_sequence_.load() - 1;
+}
+
+std::string KvEventPublisher::EncodeStoredSnapshot(
+    std::string_view tenant_id, const std::vector<SnapshotObject>& objects) {
+    const std::string normalized_tenant = NormalizeTenant(tenant_id);
+    std::vector<PendingEvent> events;
+    events.reserve(objects.size());
+    for (const auto& object : objects) {
+        for (const auto& [mask, medium] :
+             {std::pair{kMediumCpu, "cpu"}, std::pair{kMediumDisk, "disk"}}) {
+            if ((object.media & mask) != 0) {
+                events.push_back(PendingEvent{
+                    EventKind::kStored, object.object_key, medium,
+                    normalized_tenant, object.group_id, object.session_id});
+            }
+        }
+    }
+    std::string payload;
+    PackBatch(events, /*live=*/false, &payload);
+    return payload;
+}
+
+size_t KvEventPublisher::PackBatch(const std::vector<PendingEvent>& batch,
+                                   bool live, std::string* payload) {
     struct EncodedEvent {
         PendingEvent pending;
         uint64_t event_id{0};
@@ -314,18 +345,18 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
     for (const auto& pending : batch) {
         if (pending.kind != EventKind::kCleared &&
             (!config_.emit_object_key || pending.object_key.empty())) {
-            skipped_keyless_events_.fetch_add(1, std::memory_order_relaxed);
+            if (live) {
+                skipped_keyless_events_.fetch_add(1, std::memory_order_relaxed);
+            }
             continue;
         }
         encoded.push_back(EncodedEvent{
-            pending, next_event_id_.fetch_add(1, std::memory_order_relaxed)});
-    }
-    if (encoded.empty()) {
-        return;
+            pending,
+            live ? next_event_id_.fetch_add(1, std::memory_order_relaxed) : 0});
     }
 
-    msgpack::sbuffer payload_buffer;
-    msgpack::packer<msgpack::sbuffer> packer(&payload_buffer);
+    StringStream stream{payload};
+    Packer packer(stream);
 
     const int64_t timestamp_ms = CurrentUnixTimeMs();
 
@@ -421,6 +452,15 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
     }
 
     packer.pack(config_.dp_rank);
+    return encoded.size();
+}
+
+void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
+    std::string payload;
+    const size_t event_count = PackBatch(batch, /*live=*/true, &payload);
+    if (event_count == 0) {
+        return;
+    }
 
     const uint64_t seq = next_zmq_sequence_.fetch_add(1);
     const uint64_t seq_be = htobe64(seq);
@@ -431,9 +471,8 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
     zmq_msg_init_size(&topic_msg, 0);
     zmq_msg_init_size(&seq_msg, sizeof(seq_be));
     std::memcpy(zmq_msg_data(&seq_msg), &seq_be, sizeof(seq_be));
-    zmq_msg_init_size(&payload_msg, payload_buffer.size());
-    std::memcpy(zmq_msg_data(&payload_msg), payload_buffer.data(),
-                payload_buffer.size());
+    zmq_msg_init_size(&payload_msg, payload.size());
+    std::memcpy(zmq_msg_data(&payload_msg), payload.data(), payload.size());
 
     const int rc_topic = zmq_sendmsg(zmq_socket_, &topic_msg, ZMQ_SNDMORE);
     const int rc_seq =
@@ -447,9 +486,9 @@ void KvEventPublisher::PublishBatch(const std::vector<PendingEvent>& batch) {
 
     if (rc_topic >= 0 && rc_seq >= 0 && rc_payload >= 0) {
         published_batches_.fetch_add(1, std::memory_order_relaxed);
-        published_events_.fetch_add(encoded.size(), std::memory_order_relaxed);
+        published_events_.fetch_add(event_count, std::memory_order_relaxed);
     } else {
-        dropped_events_.fetch_add(encoded.size(), std::memory_order_relaxed);
+        dropped_events_.fetch_add(event_count, std::memory_order_relaxed);
     }
 }
 

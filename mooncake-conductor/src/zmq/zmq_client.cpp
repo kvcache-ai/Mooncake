@@ -4,9 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <charconv>
 #include <limits>
 #include <utility>
 #include <vector>
+
+#include <ylt/coro_http/coro_http_client.hpp>
 
 #include "conductor/zmq/msg_decoder.h"
 
@@ -34,6 +38,34 @@ bool ReplayEnabled(const ZMQClientConfig& config) {
     return (config.publisher_kind == common::PublisherKind::kVllm ||
             config.publisher_kind == common::PublisherKind::kSglang) &&
            !config.replay_endpoint.empty();
+}
+
+bool SnapshotEnabled(const ZMQClientConfig& config) {
+    return config.publisher_kind == common::PublisherKind::kMooncake &&
+           config.replay_endpoint.starts_with("http://");
+}
+
+std::string PercentEncode(std::string_view value) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (const unsigned char c : value) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            encoded.push_back(static_cast<char>(c));
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(kHex[c >> 4]);
+            encoded.push_back(kHex[c & 0xF]);
+        }
+    }
+    return encoded;
+}
+
+bool HeaderNameEquals(std::string_view name, std::string_view expected) {
+    return std::equal(name.begin(), name.end(), expected.begin(),
+                      expected.end(), [](char a, char b) {
+                          return std::tolower(static_cast<unsigned char>(a)) ==
+                                 std::tolower(static_cast<unsigned char>(b));
+                      });
 }
 
 }  // namespace
@@ -69,6 +101,11 @@ std::string ZMQClient::Start() {
         return "initial connection failed: " + err;
     }
 
+    if (SnapshotEnabled(config_)) {
+        // Give the subscription one poll interval to reach the publisher, so
+        // the snapshot's sequence is not taken before it can see the stream.
+        RequestSnapshot("source started", config_.poll_timeout);
+    }
     loop_thread_ = std::thread([this] { Loop(); });
 
     LOG(INFO) << "ZMQ client started service=" << config_.cache_pool_key
@@ -107,7 +144,10 @@ void ZMQClient::Loop() {
             continue;
         }
 
-        // 2. If connected, consume events
+        // 2. Rebuild a Mooncake source from the master when one is due
+        MaybeRebuildFromSnapshot();
+
+        // 3. If connected, consume events
         if (auto err = Consume(); !err.empty()) {
             LOG(ERROR) << "Consumption error service=" << config_.cache_pool_key
                        << " error=" << err;
@@ -135,6 +175,10 @@ void ZMQClient::HandleReconnect() {
     if (auto err = Connect(); !err.empty()) {
         LOG(ERROR) << "Reconnect failed service=" << config_.cache_pool_key
                    << " error=" << err;
+        return;
+    }
+    if (SnapshotEnabled(config_)) {
+        RequestSnapshot("connection was interrupted", config_.poll_timeout);
         return;
     }
 
@@ -199,11 +243,14 @@ std::string ZMQClient::Connect() {
               << config_.cache_pool_key << " endpoint=" << config_.endpoint
               << " publisher_kind="
               << common::PublisherKindName(config_.publisher_kind)
-              << " live_only=" << !ReplayEnabled(config_);
-    if (!config_.replay_endpoint.empty() && !ReplayEnabled(config_)) {
+              << " live_only="
+              << (!ReplayEnabled(config_) && !SnapshotEnabled(config_));
+    if (!config_.replay_endpoint.empty() && !ReplayEnabled(config_) &&
+        !SnapshotEnabled(config_)) {
         LOG(WARNING) << "Ignoring replay_endpoint for publisher kind="
                      << common::PublisherKindName(config_.publisher_kind)
-                     << "; replay is supported only for vLLM and SGLang";
+                     << "; a Mooncake source takes the master's http:// "
+                        "admin endpoint";
     }
 
     return "";
@@ -299,6 +346,12 @@ std::string ZMQClient::ProcessMessage() {
         VLOG(1) << "Dropping event from stale source service="
                 << config_.cache_pool_key << " seq=" << seq;
         return "";
+    }
+
+    if (SnapshotEnabled(config_)) {
+        return ProcessSnapshotSourceMessage(
+            topic, seq, static_cast<const char*>(payload_msg.data()),
+            payload_msg.size());
     }
 
     const bool new_gap = last_live_seq != -1 &&
@@ -637,6 +690,176 @@ void ZMQClient::MarkStale(const std::string& reason) {
     if (event_handler_ != nullptr) {
         event_handler_->OnSourceStale(config_.cache_pool_key, metadata, reason);
     }
+}
+
+std::string ZMQClient::ProcessSnapshotSourceMessage(const std::string& topic,
+                                                    int64_t sequence,
+                                                    const char* payload,
+                                                    size_t payload_size) {
+    int64_t last_seq;
+    int64_t last_received;
+    bool pending;
+    {
+        std::unique_lock lock(mu_);
+        last_seq = last_seq_;
+        last_received = last_live_seq_;
+        pending = snapshot_pending_;
+        last_live_seq_ = sequence;
+    }
+    // The stream is ordered, so a sequence below the previous one comes from
+    // a publisher that restarted with a new counter.
+    if (last_received != -1 && sequence < last_received) {
+        RequestSnapshot("sequence moved backwards from " +
+                        std::to_string(last_received) + " to " +
+                        std::to_string(sequence));
+        return "";
+    }
+    // A message read before the snapshot is taken was sent before its
+    // sequence, so the snapshot already covers it.
+    if (pending || sequence <= last_seq) {
+        return "";
+    }
+    if (sequence > last_seq + 1) {
+        const int64_t missed = sequence - last_seq - 1;
+        const int64_t total = dropped_events_.fetch_add(missed) + missed;
+        const int64_t gaps = gap_count_.fetch_add(1) + 1;
+        LOG(WARNING) << "Event gap detected service=" << config_.cache_pool_key
+                     << " missed=" << missed << " last=" << last_seq
+                     << " current=" << sequence
+                     << " cumulative_dropped=" << total << " gaps=" << gaps;
+        RequestSnapshot("sequence gap");
+        return "";
+    }
+    if (auto err = DispatchMessage(topic, sequence, payload, payload_size);
+        !err.empty()) {
+        // The handler may have applied only part of the batch.
+        RequestSnapshot("failed to dispatch live sequence " +
+                        std::to_string(sequence) + ": " + err);
+        return "";
+    }
+    UpdateLastSequence(sequence);
+    return "";
+}
+
+void ZMQClient::RequestSnapshot(const std::string& reason,
+                                std::chrono::milliseconds delay) {
+    if (!SnapshotEnabled(config_)) {
+        return;
+    }
+    {
+        std::unique_lock lock(mu_);
+        if (snapshot_pending_) {
+            return;
+        }
+        snapshot_pending_ = true;
+        next_snapshot_attempt_ = std::chrono::steady_clock::now() + delay;
+    }
+    LOG(INFO) << "Rebuilding source from the master snapshot service="
+              << config_.cache_pool_key << " reason=" << reason;
+}
+
+void ZMQClient::MaybeRebuildFromSnapshot() {
+    {
+        std::shared_lock lock(mu_);
+        if (!snapshot_pending_ ||
+            std::chrono::steady_clock::now() < next_snapshot_attempt_) {
+            return;
+        }
+    }
+    if (auto err = RebuildFromSnapshot(); !err.empty()) {
+        LOG(WARNING) << "Snapshot rebuild failed service="
+                     << config_.cache_pool_key << " error=" << err
+                     << " retry_in_ms=" << config_.reconnect_delay.count();
+        // After a gap or a restart the entries may be out of date. Drop them
+        // until a snapshot applies.
+        ResetSourceForSnapshot("snapshot unavailable: " + err);
+        std::unique_lock lock(mu_);
+        next_snapshot_attempt_ =
+            std::chrono::steady_clock::now() + config_.reconnect_delay;
+    }
+}
+
+void ZMQClient::ResetSourceForSnapshot(const std::string& reason) {
+    if (snapshot_source_reset_ || event_handler_ == nullptr) {
+        return;
+    }
+    snapshot_source_reset_ = true;
+    event_handler_->OnSourceReset(config_.cache_pool_key,
+                                  {.publisher_kind = config_.publisher_kind,
+                                   .endpoint = config_.endpoint,
+                                   .topic = "",
+                                   .sequence = GetLastSequence()},
+                                  reason);
+}
+
+std::string ZMQClient::RebuildFromSnapshot() {
+    const auto started = std::chrono::steady_clock::now();
+    std::string_view base = config_.replay_endpoint;
+    while (base.ends_with('/')) base.remove_suffix(1);
+    const std::string url =
+        std::string(base) +
+        "/kv_events/snapshot?tenant_id=" + PercentEncode(config_.tenant_id);
+
+    coro_http::coro_http_client client;
+    client.set_conn_timeout(config_.replay_timeout);
+    client.set_req_timeout(config_.replay_recovery_timeout);
+    auto response = client.get(url);
+    if (response.net_err) {
+        return "GET " + url + " failed: " + response.net_err.message();
+    }
+    if (response.status != 200) {
+        return "GET " + url + " returned HTTP " +
+               std::to_string(response.status) + ": " +
+               std::string(response.resp_body.substr(0, 256));
+    }
+    std::optional<int64_t> sequence;
+    for (const auto& header : response.resp_headers) {
+        if (!HeaderNameEquals(header.name, "Kv-Events-Sequence")) continue;
+        int64_t value = 0;
+        const auto [end, ec] =
+            std::from_chars(header.value.data(),
+                            header.value.data() + header.value.size(), value);
+        if (ec == std::errc() &&
+            end == header.value.data() + header.value.size() && value >= 0) {
+            sequence = value;
+        }
+    }
+    if (!sequence.has_value()) {
+        return "snapshot response has no valid Kv-Events-Sequence header";
+    }
+    auto decoded = DecodeMooncakeEventBatch(response.resp_body.data(),
+                                            response.resp_body.size());
+    if (!decoded.ok) {
+        return "failed to decode snapshot: " + decoded.error;
+    }
+    if (event_handler_ == nullptr) {
+        return "event handler is nil";
+    }
+
+    ResetSourceForSnapshot("rebuilding from the master snapshot");
+    if (auto err = event_handler_->HandleBatch(
+            decoded.batch, {.publisher_kind = config_.publisher_kind,
+                            .endpoint = config_.endpoint,
+                            .topic = "",
+                            .sequence = *sequence});
+        !err.empty()) {
+        return "failed to apply snapshot: " + err;
+    }
+    {
+        std::unique_lock lock(mu_);
+        last_seq_ = *sequence;
+        snapshot_pending_ = false;
+    }
+    snapshot_source_reset_ = false;
+    snapshot_rebuilds_.fetch_add(1);
+    LOG(INFO) << "Rebuilt source from the master snapshot service="
+              << config_.cache_pool_key
+              << " events=" << decoded.batch.events.size()
+              << " sequence=" << *sequence << " elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - started)
+                     .count();
+    return "";
 }
 
 ZMQClient::ReplayResult ZMQClient::RequestReplay(

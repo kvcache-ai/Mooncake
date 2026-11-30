@@ -57,6 +57,25 @@ class KvEventPublisher {
     };
     Stats GetStats() const;
 
+    // One object of a snapshot and the media announced for it.
+    struct SnapshotObject {
+        std::string object_key;
+        std::string group_id;
+        std::string session_id;
+        uint8_t media{0};
+    };
+
+    // The highest ZMQ sequence number handed out so far. Every message sent
+    // after this call carries a larger one, and so does the gap reserved for
+    // an event dropped from a full queue.
+    uint64_t LastSequence() const;
+
+    // Encodes `objects` as one batch of `stored` events, one per announced
+    // medium, in the format of the live stream. Event ids are 0 because the
+    // events are not part of the stream.
+    std::string EncodeStoredSnapshot(
+        std::string_view tenant_id, const std::vector<SnapshotObject>& objects);
+
    private:
     enum class EventKind { kStored, kRemoved, kCleared };
 
@@ -71,6 +90,10 @@ class KvEventPublisher {
 
     void PushEventLocked(PendingEvent&& event);
     void WorkerLoop();
+    // Packs `batch` into `payload` and returns the number of events packed.
+    // Live batches take event ids from the stream; snapshot batches use 0.
+    size_t PackBatch(const std::vector<PendingEvent>& batch, bool live,
+                     std::string* payload);
     void PublishBatch(const std::vector<PendingEvent>& batch);
     void DrainRemainingQueue(std::vector<PendingEvent>& batch);
 
@@ -122,6 +145,18 @@ class KvEventPublisher {
         uint64_t skipped_keyless_events{0};
     };
     Stats GetStats() const { return {}; }
+
+    struct SnapshotObject {
+        std::string object_key;
+        std::string group_id;
+        std::string session_id;
+        uint8_t media{0};
+    };
+    uint64_t LastSequence() const { return 0; }
+    std::string EncodeStoredSnapshot(std::string_view,
+                                     const std::vector<SnapshotObject>&) {
+        return {};
+    }
 
    private:
     KvEventConfig config_;

@@ -502,6 +502,24 @@ void KVEventHandler::OnSourceStale(const std::string& cache_pool_key,
     }
 }
 
+void KVEventHandler::OnSourceReset(const std::string& cache_pool_key,
+                                   const zmq::MessageMetadata& metadata,
+                                   const std::string& reason) {
+    // Like OnSourceStale this runs on the source's own event loop between
+    // dispatches, so no batch of ours is in flight while the index is mutated.
+    // Unlike it, the handler stays available for the rebuild that follows.
+    if (std::string error = RetractIndexEntries(); !error.empty()) {
+        LOG(ERROR) << "Failed to retract source before rebuild service_key="
+                   << cache_pool_key << " endpoint=" << service_.endpoint
+                   << " error=" << error;
+    } else {
+        LOG(WARNING) << "Retracted source before rebuild service_key="
+                     << cache_pool_key << " endpoint=" << service_.endpoint
+                     << " last_sequence=" << metadata.sequence
+                     << " reason=" << reason;
+    }
+}
+
 std::string KVEventHandler::HandleVllmBatch(
     const zmq::VllmEventBatch& batch, const zmq::MessageMetadata& metadata) {
     if (batch.data_parallel_rank.has_value() &&
@@ -1330,6 +1348,10 @@ std::string KVEventHandler::ClearMooncakeBindings(
 
 std::string KVEventHandler::InvalidateEndpoint() {
     MarkUnavailable();
+    return RetractIndexEntries();
+}
+
+std::string KVEventHandler::RetractIndexEntries() {
     std::unique_lock<std::mutex> grouped_lock;
     if (grouped_context())
         grouped_lock = std::unique_lock(grouped_dispatch_mu_);

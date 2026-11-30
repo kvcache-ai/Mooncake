@@ -631,6 +631,27 @@ void MasterAdminServer::HandleKvEventsStatus(
         });
 }
 
+void MasterAdminServer::HandleKvEventsSnapshot(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    WithActiveService(
+        resp, [&](const std::shared_ptr<WrappedMasterService>& service) {
+            auto result = service->GetKvEventSnapshotForAdmin(
+                req.get_decode_query_value("tenant_id"));
+            if (!result) {
+                WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                                   result.error());
+                return;
+            }
+            resp.add_header("Content-Type", "application/msgpack");
+            resp.add_header("Kv-Events-Sequence",
+                            std::to_string(result->sequence));
+            resp.add_header("Kv-Events-Objects",
+                            std::to_string(result->object_count));
+            resp.set_status_and_content(coro_http::status_type::ok,
+                                        std::move(result->batch));
+        });
+}
+
 void MasterAdminServer::HandleQueryKey(coro_http::coro_http_request& req,
                                        coro_http::coro_http_response& resp) {
     WithActiveService(resp, [&](auto service) {
@@ -1477,6 +1498,11 @@ void MasterAdminServer::RegisterHandler() {
         "/kv_events/status",
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleKvEventsStatus(req, resp);
+        });
+    http_server_.set_http_handler<GET>(
+        "/kv_events/snapshot",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleKvEventsSnapshot(req, resp);
         });
     http_server_.set_http_handler<GET>(
         "/leader", [this](coro_http_request& req, coro_http_response& resp) {

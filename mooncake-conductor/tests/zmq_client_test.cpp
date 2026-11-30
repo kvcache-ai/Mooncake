@@ -19,6 +19,8 @@
 #include <variant>
 #include <vector>
 
+#include <ylt/coro_http/coro_http_server.hpp>
+
 #include "conductor/zmq/transport.h"
 #include "conductor/zmq/zmq_client.h"
 
@@ -120,6 +122,17 @@ class MockEventHandler : public EventHandler {
         stale_reason_ = reason;
     }
 
+    void OnSourceReset(const std::string&, const MessageMetadata&,
+                       const std::string&) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++reset_notifications_;
+    }
+
+    size_t ResetNotificationCount() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return reset_notifications_;
+    }
+
     std::optional<HandledBatch> FindBatch(int64_t sequence,
                                           const std::string& endpoint) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -190,6 +203,7 @@ class MockEventHandler : public EventHandler {
     std::unordered_set<uint64_t> present_hashes_;
     std::string handle_error_;
     size_t stale_notifications_ = 0;
+    size_t reset_notifications_ = 0;
     std::string stale_cache_pool_key_;
     MessageMetadata stale_metadata_;
     std::string stale_reason_;
@@ -512,6 +526,75 @@ class MockPublisher {
     std::atomic<uint64_t> last_replay_from_sequence_{0};
     std::thread replay_thread_;
 };
+
+// Serves /kv_events/snapshot the way the master's admin port does.
+class FakeMasterAdmin {
+   public:
+    FakeMasterAdmin() : server_(1, 0) {
+        server_.set_http_handler<coro_http::GET>(
+            "/kv_events/snapshot", [this](coro_http::coro_http_request& req,
+                                          coro_http::coro_http_response& resp) {
+                std::lock_guard<std::mutex> lock(mu_);
+                ++requests_;
+                tenant_ = req.get_decode_query_value("tenant_id");
+                if (failing_) {
+                    resp.set_status_and_content(
+                        coro_http::status_type::service_unavailable, "down");
+                    return;
+                }
+                resp.add_header("Kv-Events-Sequence",
+                                std::to_string(sequence_));
+                resp.set_status_and_content(coro_http::status_type::ok,
+                                            std::string(batch_));
+            });
+        server_.async_start();
+    }
+
+    ~FakeMasterAdmin() { server_.stop(); }
+
+    std::string Endpoint() {
+        return "http://127.0.0.1:" + std::to_string(server_.port());
+    }
+
+    void SetSnapshot(int64_t sequence, std::string batch) {
+        std::lock_guard<std::mutex> lock(mu_);
+        sequence_ = sequence;
+        batch_ = std::move(batch);
+    }
+
+    void SetFailing(bool failing) {
+        std::lock_guard<std::mutex> lock(mu_);
+        failing_ = failing;
+    }
+
+    size_t Requests() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return requests_;
+    }
+
+    std::string Tenant() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return tenant_;
+    }
+
+   private:
+    coro_http::coro_http_server server_;
+    std::mutex mu_;
+    int64_t sequence_ = 0;
+    std::string batch_;
+    bool failing_ = false;
+    size_t requests_ = 0;
+    std::string tenant_;
+};
+
+template <typename Predicate>
+bool WaitUntil(Predicate predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return predicate();
+}
 
 ZMQClientConfig TestConfig(MockPublisher& publisher) {
     ZMQClientConfig config;
@@ -1292,6 +1375,134 @@ TEST(ZMQClient, FailedReconnectDoesNotRequestReplayUntilSuccess) {
     ASSERT_TRUE(publisher.WaitForReplayRequests(1, std::chrono::seconds(2)));
     EXPECT_EQ(publisher.ReplayRequestCount(), 1u);
     EXPECT_EQ(publisher.LastReplayFromSequence(), 11u);
+    client.Stop();
+}
+
+ZMQClientConfig MooncakeSnapshotConfig(MockPublisher& publisher,
+                                       FakeMasterAdmin& master) {
+    auto config = TestConfig(publisher);
+    config.publisher_kind = PublisherKind::kMooncake;
+    config.replay_endpoint = master.Endpoint();
+    return config;
+}
+
+TEST(ZMQClient, MooncakeSnapshotRebuildsSourceBeforeLaterMessages) {
+    MockPublisher publisher;
+    FakeMasterAdmin master;
+    master.SetSnapshot(10, PackMooncakeStoredBatch(0, 100));
+    auto handler = std::make_shared<MockEventHandler>();
+    auto config = MooncakeSnapshotConfig(publisher, master);
+    config.tenant_id = "tenant a&b";
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 1; },
+                          std::chrono::seconds(2)));
+    EXPECT_EQ(master.Tenant(), "tenant a&b");
+    EXPECT_EQ(handler->ResetNotificationCount(), 1u);
+    const auto snapshot = handler->FindBatch(10, endpoint);
+    ASSERT_TRUE(snapshot.has_value());
+    ASSERT_NE(GetMooncakeStored(*snapshot), nullptr);
+    EXPECT_EQ(client.GetLastSequence(), 10);
+
+    // Sent before the snapshot's sequence, so the snapshot covers it.
+    publisher.Publish("", PackMooncakeStoredBatch(9, 9), 9);
+    ASSERT_TRUE(PublishUntilHandled(*handler, 11, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(11, 11), 11);
+    }));
+    EXPECT_FALSE(handler->FindBatch(9, endpoint).has_value());
+    EXPECT_EQ(client.GetLastSequence(), 11);
+    EXPECT_EQ(client.GetSnapshotRebuilds(), 1);
+    EXPECT_FALSE(client.IsStale());
+    client.Stop();
+}
+
+TEST(ZMQClient, MooncakeSnapshotRebuildsAfterGapInsteadOfMarkingStale) {
+    MockPublisher publisher;
+    FakeMasterAdmin master;
+    master.SetSnapshot(10, PackMooncakeStoredBatch(0, 100));
+    auto handler = std::make_shared<MockEventHandler>();
+    const auto config = MooncakeSnapshotConfig(publisher, master);
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 1; },
+                          std::chrono::seconds(2)));
+    ASSERT_TRUE(PublishUntilHandled(*handler, 11, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(11, 11), 11);
+    }));
+
+    master.SetSnapshot(20, PackMooncakeStoredBatch(0, 200));
+    publisher.Publish("", PackMooncakeStoredBatch(13, 13), 13);
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 2; },
+                          std::chrono::seconds(2)));
+    EXPECT_FALSE(handler->FindBatch(13, endpoint).has_value());
+    EXPECT_TRUE(handler->FindBatch(20, endpoint).has_value());
+    EXPECT_EQ(handler->ResetNotificationCount(), 2u);
+    EXPECT_EQ(client.GetGapCount(), 1);
+    EXPECT_EQ(client.GetDroppedEvents(), 1);
+    ASSERT_TRUE(PublishUntilHandled(*handler, 21, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(21, 21), 21);
+    }));
+    EXPECT_FALSE(client.IsStale());
+    EXPECT_EQ(handler->StaleNotificationCount(), 0u);
+    client.Stop();
+}
+
+TEST(ZMQClient, MooncakeSnapshotRebuildsWhenSequenceMovesBackwards) {
+    MockPublisher publisher;
+    FakeMasterAdmin master;
+    master.SetSnapshot(10, PackMooncakeStoredBatch(0, 100));
+    auto handler = std::make_shared<MockEventHandler>();
+    const auto config = MooncakeSnapshotConfig(publisher, master);
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 1; },
+                          std::chrono::seconds(2)));
+    ASSERT_TRUE(PublishUntilHandled(*handler, 11, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(11, 11), 11);
+    }));
+
+    // A restarted master counts from 1 again.
+    master.SetSnapshot(3, PackMooncakeStoredBatch(0, 300));
+    publisher.Publish("", PackMooncakeStoredBatch(3, 3), 3);
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 2; },
+                          std::chrono::seconds(2)));
+    EXPECT_EQ(client.GetLastSequence(), 3);
+    ASSERT_TRUE(PublishUntilHandled(*handler, 4, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(4, 4), 4);
+    }));
+    client.Stop();
+}
+
+TEST(ZMQClient, MooncakeSnapshotRetriesWhileMasterIsUnavailable) {
+    MockPublisher publisher;
+    FakeMasterAdmin master;
+    master.SetFailing(true);
+    master.SetSnapshot(10, PackMooncakeStoredBatch(0, 100));
+    auto handler = std::make_shared<MockEventHandler>();
+    const auto config = MooncakeSnapshotConfig(publisher, master);
+    const std::string endpoint = config.endpoint;
+    ZMQClient client(config, handler);
+    ASSERT_EQ(client.Start(), "");
+
+    ASSERT_TRUE(WaitUntil([&] { return master.Requests() >= 3; },
+                          std::chrono::seconds(3)));
+    publisher.Publish("", PackMooncakeStoredBatch(5, 5), 5);
+    EXPECT_EQ(client.GetSnapshotRebuilds(), 0);
+    EXPECT_EQ(handler->ResetNotificationCount(), 1u);
+
+    master.SetFailing(false);
+    ASSERT_TRUE(WaitUntil([&] { return client.GetSnapshotRebuilds() == 1; },
+                          std::chrono::seconds(2)));
+    EXPECT_EQ(handler->ResetNotificationCount(), 1u);
+    EXPECT_FALSE(handler->FindBatch(5, endpoint).has_value());
+    ASSERT_TRUE(PublishUntilHandled(*handler, 11, endpoint, [&] {
+        publisher.Publish("", PackMooncakeStoredBatch(11, 11), 11);
+    }));
+    EXPECT_FALSE(client.IsStale());
     client.Stop();
 }
 

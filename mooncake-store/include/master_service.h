@@ -359,6 +359,23 @@ class MasterService {
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;
 
+    struct KvEventSnapshot {
+        // ZMQ sequence of the last live message sent before the scan.
+        uint64_t sequence{0};
+        size_t object_count{0};
+        // One `stored` batch in the live-stream encoding.
+        std::string batch;
+    };
+
+    /**
+     * @brief Lists the media announced for every object of a tenant, for a
+     *        subscriber that rebuilds its view of the KV event stream.
+     *        Applying the batch and then every live message after `sequence`
+     *        yields the announced state.
+     */
+    auto GetKvEventSnapshot(const TenantId& tenant_id)
+        -> tl::expected<KvEventSnapshot, ErrorCode>;
+
     /**
      * @brief Batch clear KV cache replicas for specified object keys.
      * @param object_keys Vector of object key strings to clear.

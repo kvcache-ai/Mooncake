@@ -121,12 +121,27 @@ subscriber must either invalidate the affected `backend_id + tenant_id` state or
 reconcile it against the master, which is the authoritative source for key
 placement.
 
-There is no replay endpoint and no startup snapshot. A subscriber that joins
-after objects were stored receives nothing about them. Publisher state is
-per-process and not persisted, so a master restart resets the sequence counter to
-1 without emitting a reset signal; a subscriber that filters on monotonic
-sequence must be prepared for the counter to move backwards and should reconcile
-against the master rather than discarding the new events.
+There is no replay endpoint. Publisher state is per-process and not persisted,
+so a master restart resets the sequence counter to 1 without emitting a reset
+signal; a subscriber that filters on monotonic sequence must be prepared for the
+counter to move backwards.
+
+A subscriber that joins after objects were stored, sees a gap, or sees the
+counter move backwards reconciles through `GET /kv_events/snapshot` on the
+master admin port. The response body is one batch in the stream's encoding,
+holding a `stored` event for every object and announced medium of the tenant,
+with `event_id` 0. The `Kv-Events-Sequence` header is the sequence of the last
+message sent before the master listed the objects.
+
+1. Messages read before the request is sent are covered by the snapshot and can
+   be discarded.
+2. Drop the state held for that `backend_id + tenant_id` and apply the batch.
+3. Discard live messages at or below `Kv-Events-Sequence` and apply the rest in
+   order. A gap above it calls for another snapshot.
+
+The master reads the sequence before it lists the objects, and a change to an
+object's announced media is queued under that object's lock, so every change
+the listing misses is published with a higher sequence.
 
 ## Observability
 

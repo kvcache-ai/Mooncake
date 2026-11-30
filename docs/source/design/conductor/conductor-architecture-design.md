@@ -141,8 +141,16 @@ empty.
   range in order. The replay stream ends with sequence `UINT64_MAX` and an empty
   payload. Recovery is bounded to 30 seconds and to a 10000-message / 64 MiB
   buffer.
-- Without a replay endpoint, and for every Mooncake publisher (the master has
-  no replay service), a gap cannot be recovered.
+- A Mooncake publisher registered with `replay_endpoint` set to the master's
+  admin endpoint (`http://host:port`) is rebuilt from
+  `GET /kv_events/snapshot` instead: when the subscription starts or
+  reconnects, on a gap, when the sequence moves backwards, and when an engine
+  registers the same context. The client retracts the source's entries,
+  applies the snapshot, drops live messages up to the snapshot's sequence, and
+  continues from there. A failed snapshot request is retried after the
+  reconnect delay, with the source's entries retracted meanwhile.
+- Without a replay endpoint, and for a Mooncake publisher without the master's
+  admin endpoint, a gap cannot be recovered.
 
 When recovery is impossible, the source is marked stale: its entries are
 removed from the index and further events from it are dropped until the

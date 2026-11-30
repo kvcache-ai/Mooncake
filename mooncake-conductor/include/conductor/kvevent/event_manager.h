@@ -59,6 +59,12 @@ class KVEventHandler : public zmq::EventHandler {
                        const zmq::MessageMetadata& metadata,
                        const std::string& reason) override;
 
+    // The source is about to be rebuilt from a snapshot: retract what it
+    // contributed but keep admitting batches.
+    void OnSourceReset(const std::string& cache_pool_key,
+                       const zmq::MessageMetadata& metadata,
+                       const std::string& reason) override;
+
     void MarkUnavailable();
 
     // Waits for callbacks admitted before MarkUnavailable() to finish. Must be
@@ -129,6 +135,7 @@ class KVEventHandler : public zmq::EventHandler {
     std::string ClearMooncakeBindings(
         const std::optional<std::string>& backend_id,
         const std::optional<std::string>& tenant_id);
+    std::string RetractIndexEntries();
 
     std::string HandleGroupedVllmStored(const zmq::VllmStoredEvent& event);
     std::string HandleGroupedVllmRemoved(const zmq::VllmRemovedEvent& event);

@@ -235,6 +235,28 @@ curl http://localhost:9003/kv_events/status
 - `dropped_events` (integer): Events dropped due to queue pressure
 - `skipped_unparsed_keys` (integer): Events skipped because the key could not be parsed
 
+#### `/kv_events/snapshot`
+Return the media announced for every object of a tenant as one batch of
+`stored` events, for a subscriber that rebuilds its view of the KV event stream.
+
+**Method**: `GET`
+**Parameters**: `tenant_id` (query parameter, optional, default `default`)
+**Content-Type**: `application/msgpack`
+**Response**: One batch in the KV event stream's encoding. Every event has
+`event_id` 0.
+
+**Headers**:
+- `Kv-Events-Sequence`: ZMQ sequence of the last message sent before the objects
+  were listed. Apply the batch, then the live messages above this sequence.
+- `Kv-Events-Objects`: Number of objects in the batch
+
+Returns `409` when KV events are disabled.
+
+**Example**:
+```bash
+curl -sD - -o snapshot.msgpack "http://localhost:9003/kv_events/snapshot?tenant_id=default"
+```
+
 ### Data Management Endpoints
 
 #### `/query_key`

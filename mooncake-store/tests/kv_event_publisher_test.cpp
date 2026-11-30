@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -550,6 +551,84 @@ TEST(KvEventPublisherTest, MemoryEvictionRetractsLastReplica) {
                   "cpu");
         EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
     }
+}
+
+// A snapshot lists the announced media of every object as `stored` events,
+// tagged with the sequence of the last message already sent, so a subscriber
+// that applies it and then the messages after that sequence matches the
+// stream.
+TEST(KvEventPublisherTest, SnapshotListsAnnouncedMediaUpToLastSequence) {
+    const std::string endpoint = MakeIpcEndpoint();
+    MasterServiceConfig config;
+    config.enable_kv_events = true;
+    config.kv_events_bind_endpoint = endpoint;
+    config.kv_events_backend_id = "snapshot-test";
+    config.kv_events_model_name = "model-a";
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    ScopedSubscriber subscriber;
+    ASSERT_TRUE(subscriber.Connect(endpoint));
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "kv_event_snapshot_segment";
+    segment.te_endpoint = segment.name;
+    segment.base = 0x300000000;
+    segment.size = 16 * 1024 * 1024;
+    const UUID client = generate_uuid();
+    ASSERT_TRUE(service.MountSegment(segment, client));
+
+    auto snapshot_keys = [&](uint64_t expected_sequence) {
+        auto snapshot = service.GetKvEventSnapshot(TenantId::Default());
+        EXPECT_TRUE(snapshot.has_value());
+        if (!snapshot) return std::vector<std::string>{};
+        EXPECT_EQ(snapshot->sequence, expected_sequence);
+        auto payload =
+            msgpack::unpack(snapshot->batch.data(), snapshot->batch.size());
+        std::vector<std::string> keys;
+        for (uint32_t i = 0; i < EventCount(payload); ++i) {
+            const auto& event = EventAt(payload, i);
+            EXPECT_EQ(MsgpackString(*FindMapValue(event, "event_type")),
+                      "stored");
+            EXPECT_EQ(MsgpackString(*FindMapValue(event, "medium")), "cpu");
+            EXPECT_EQ(MsgpackString(*FindMapValue(event, "tenant_id")),
+                      "default");
+            EXPECT_EQ(MsgpackString(*FindMapValue(event, "model_name")),
+                      "model-a");
+            EXPECT_EQ(FindMapValue(event, "event_id")->via.u64, 0u);
+            keys.push_back(MsgpackString(*FindMapValue(event, "object_key")));
+        }
+        EXPECT_EQ(snapshot->object_count, keys.size());
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    };
+
+    EXPECT_TRUE(snapshot_keys(0).empty());
+
+    msgpack::object_handle payload;
+    for (const std::string key : {"key-a", "key-b"}) {
+        ASSERT_TRUE(service.PutStart(client, key, TenantId::Default(), 1024,
+                                     ReplicateConfig{}));
+        ASSERT_TRUE(service.PutEnd(client, key, TenantId::Default(),
+                                   ReplicaType::MEMORY));
+        ASSERT_TRUE(ReceivePayload(subscriber.sub, &payload));
+    }
+    // Not complete, so never announced.
+    ASSERT_TRUE(service.PutStart(client, "key-c", TenantId::Default(), 1024,
+                                 ReplicateConfig{}));
+    EXPECT_EQ(snapshot_keys(2), (std::vector<std::string>{"key-a", "key-b"}));
+
+    ASSERT_TRUE(service.Remove("key-a", TenantId::Default(), true));
+    ASSERT_TRUE(ReceivePayload(subscriber.sub, &payload));
+    ExpectObjectEvent(FirstEvent(payload), "removed", "key-a");
+    EXPECT_EQ(snapshot_keys(3), (std::vector<std::string>{"key-b"}));
+}
+
+TEST(KvEventPublisherTest, SnapshotIsUnavailableWithoutKvEvents) {
+    MasterService service{MasterServiceConfig{}};
+    auto snapshot = service.GetKvEventSnapshot(TenantId::Default());
+    ASSERT_FALSE(snapshot.has_value());
+    EXPECT_EQ(snapshot.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 }
 
 TEST(KvEventPublisherTest, SegmentUnmountRetractsOnlyLastCpuReplica) {

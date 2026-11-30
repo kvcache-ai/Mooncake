@@ -2074,6 +2074,15 @@ KvEventPublisher::Stats WrappedMasterService::GetKvEventStats() const {
     return master_service_.GetKvEventStats();
 }
 
+tl::expected<MasterService::KvEventSnapshot, ErrorCode>
+WrappedMasterService::GetKvEventSnapshotForAdmin(const std::string& tenant_id) {
+    TenantId resolved_tenant_id(tenant_id);
+    if (!resolved_tenant_id.IsValid()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return master_service_.GetKvEventSnapshot(resolved_tenant_id);
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::RestoreFromStandby(
     const std::vector<StandbyObjectEntry>& objects,
     uint64_t initial_oplog_sequence_id,

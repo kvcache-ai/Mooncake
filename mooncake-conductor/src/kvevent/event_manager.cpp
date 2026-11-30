@@ -932,6 +932,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     zmq_config.cache_pool_key = svc_key;
     zmq_config.endpoint = svc.endpoint;
     zmq_config.replay_endpoint = replay_endpoint;
+    zmq_config.tenant_id = svc.tenant_id;
     zmq_config.publisher_kind = svc.publisher_kind;
     zmq_config.poll_timeout = std::chrono::milliseconds(100);
     zmq_config.replay_timeout = std::chrono::seconds(5);
@@ -942,8 +943,12 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     }
 
     bool inserted_registration = false;
+    bool new_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
+        new_context = indexer_.ValidateProfileBinding(
+                          ContextFromService(svc), ProfileFromService(svc)) ==
+                      "ContextKey is not registered";
         auto registration = RegistrationFromService(svc);
         registration.layout = layout.layout;
         registration.readable_domains = layout.readable_domains;
@@ -988,6 +993,19 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     handlers_[svc_key] = handler;
     active_configs_[svc_key] = svc;
     active_endpoints_[svc.endpoint] = svc_key;
+
+    if (new_context) {
+        // Store events for a context nobody had registered were rejected, so
+        // rebuild the context's Mooncake sources from the master.
+        for (const auto& [key, active] : active_configs_) {
+            if (active.publisher_kind == common::PublisherKind::kMooncake &&
+                ContextFromService(active) == ContextFromService(svc)) {
+                subscribers_.at(key)->RequestSnapshot(
+                    "an engine registered the context",
+                    zmq_config.poll_timeout);
+            }
+        }
+    }
 
     LOG(INFO) << "Successfully subscribed to service publisher_kind="
               << common::PublisherKindName(svc.publisher_kind)

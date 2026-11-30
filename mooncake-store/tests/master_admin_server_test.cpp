@@ -735,6 +735,10 @@ TEST_F(MasterAdminServerTest, ServiceEndpointsReturn503WhenServiceUnavailable) {
     EXPECT_EQ(batch.http_status, 503);
     EXPECT_NE(batch.body.find(unavailable_msg), std::string::npos);
 
+    auto snapshot = HttpGet(port, "/kv_events/snapshot");
+    EXPECT_EQ(snapshot.http_status, 503);
+    EXPECT_NE(snapshot.body.find(unavailable_msg), std::string::npos);
+
     auto seg_status = HttpGet(port, "/api/v1/segments/status?segment=foo");
     EXPECT_EQ(seg_status.http_status, 503);
     EXPECT_NE(seg_status.body.find(unavailable_msg), std::string::npos);

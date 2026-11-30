@@ -11609,6 +11609,39 @@ KvEventPublisher::Stats MasterService::GetKvEventStats() const {
     return kv_event_publisher_->GetStats();
 }
 
+auto MasterService::GetKvEventSnapshot(const TenantId& tenant_id)
+    -> tl::expected<KvEventSnapshot, ErrorCode> {
+    if (!kv_events_enabled_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+    }
+    const TenantId& resolved_tenant = ResolveRequestTenantId(tenant_id);
+    KvEventSnapshot snapshot;
+    // Taken before the scan. An announcement the scan does not see changes
+    // after this point, under the object's lock, so its event is published
+    // with a larger sequence.
+    snapshot.sequence = kv_event_publisher_->LastSequence();
+    std::vector<KvEventPublisher::SnapshotObject> objects;
+    {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        const metadata::Namespace* ns = namespaces_.Lookup(resolved_tenant);
+        if (ns != nullptr) {
+            for (auto object : ns->objects.ReadCursor()) {
+                const uint8_t media = object.state().announced_kv_media;
+                if (media == 0) {
+                    continue;
+                }
+                const ObjectMetadata& metadata = object.metadata();
+                objects.push_back({object.key(), metadata.group_id,
+                                   metadata.session_id, media});
+            }
+        }
+    }
+    snapshot.object_count = objects.size();
+    snapshot.batch = kv_event_publisher_->EncodeStoredSnapshot(
+        resolved_tenant.value(), objects);
+    return snapshot;
+}
+
 void MasterService::setHttpMetadataServer(HttpMetadataServer* server) {
     http_metadata_server_ = server;
     if (server) {
