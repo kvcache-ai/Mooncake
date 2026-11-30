@@ -797,6 +797,14 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
 
     std::set<std::string> hot_affinities;
     bool offload_failed = false;
+    bool promotion_failed = false;
+    auto observe_promotion = [&](PromotionQueueResult result) {
+        promotion_failed =
+            (result != PromotionQueueResult::kQueued &&
+             result != PromotionQueueResult::kAlreadyInFlight &&
+             result != PromotionQueueResult::kMemoryReplicaPresent) ||
+            promotion_failed;
+    };
     if (active_operation.has_value() && !absent &&
         (active_operation->target_residency != WeightResidencyState::MIXED ||
          payload_layout_complete) &&
@@ -836,6 +844,7 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
             if (member_budget) --*member_budget;
             const auto result =
                 backend_.PromoteWeightObject(tenant_id, manifest->key);
+            observe_promotion(result);
             VLOG(1) << "weight_manifest_promotion key=" << manifest->key
                     << " result=" << static_cast<int>(result);
         }
@@ -902,6 +911,7 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
             if (should_be_hot) {
                 const auto result =
                     backend_.PromoteWeightObject(tenant_id, key);
+                observe_promotion(result);
                 VLOG(1) << "weight_rehydrate_promotion key=" << key
                         << " result=" << static_cast<int>(result);
             } else if (!member.has_cold) {
@@ -993,10 +1003,15 @@ WeightStoreManager::ReconcileWeightRevisionBounded(
             processed_bytes == operation.processed_bytes) {
             cursor = operation.cursor;
         }
+        std::string message = offload_failed ? "cold replica write failed" : "";
+        if (promotion_failed) {
+            if (!message.empty()) message += "; ";
+            message += "hot replica promotion failed";
+        }
         auto progress = weight_metadata_.PrepareUpdateOperationProgress(
             operation.operation_id, processed_units, operation.total_units,
             processed_bytes, operation.total_bytes, std::move(cursor),
-            offload_failed ? "cold replica write failed" : "",
+            std::move(message),
             complete ? WeightAvailabilityState::READY
                      : WeightAvailabilityState::DEGRADED,
             observed_residency, observed_hot_ratio, now_ms);
