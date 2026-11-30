@@ -7,7 +7,7 @@
 #include "p2p/client/p2p_pyclient.h"
 #include "p2p/client/p2p_real_client.h"
 #include "allocator.h"
-#include "shm_helper.h"
+#include "p2p/client/shm_helper.h"
 #include "types.h"
 
 #include <cstdlib>  // for atexit

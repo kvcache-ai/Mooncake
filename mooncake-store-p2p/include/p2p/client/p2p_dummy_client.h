@@ -6,7 +6,7 @@
 #include <ylt/coro_rpc/coro_rpc_client.hpp>
 
 #include "p2p/client/p2p_pyclient.h"
-#include "shm_helper.h"
+#include "p2p/client/shm_helper.h"
 #include <atomic>
 #include <memory>
 #include <mutex>

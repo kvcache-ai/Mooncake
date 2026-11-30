@@ -1,4 +1,4 @@
-#include "client_resources.h"
+#include "p2p/client/client_resources.h"
 
 #include <glog/logging.h>
 

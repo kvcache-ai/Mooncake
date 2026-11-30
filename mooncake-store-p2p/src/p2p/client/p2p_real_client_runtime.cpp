@@ -23,7 +23,7 @@
 #include "p2p/client/p2p_real_client.h"
 #include "client_buffer.h"
 #include "mutex.h"
-#include "shm_helper.h"
+#include "p2p/client/shm_helper.h"
 #include "types.h"
 #include "utils.h"
 #include "common/result.h"
