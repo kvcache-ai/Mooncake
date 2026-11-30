@@ -19,14 +19,54 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <utility>
 
 #include "config.h"
+#include "rdma_common/link_plan.h"
 #include "transport/rdma_transport/rdma_context.h"
 #include "transport/rdma_transport/rdma_endpoint.h"
 
 namespace mooncake {
+namespace {
+
+// Queue pairs a new endpoint should open.
+//
+// MC_NUM_QP_PER_EP stays the operator's word. Without it the count follows the
+// device's member ports, because a striped port cannot reach its rate through
+// one pair per member; the lane model refines that when a single-pair ceiling
+// has been measured for this device (MC_RDMA_QP_CAP_GBITPS). Extra pairs are
+// paid for by caching fewer endpoints, never by overrunning the device's QP
+// budget.
+size_t plannedQpCount(RdmaContext *context, size_t configured,
+                      size_t *store_capacity) {
+    const bool auto_scale = std::getenv("MC_NUM_QP_PER_EP") == nullptr;
+    double qp_cap_gbitps = 0.0;
+    if (const char *cap = std::getenv("MC_RDMA_QP_CAP_GBITPS")) {
+        const double parsed = std::strtod(cap, nullptr);
+        if (parsed > 0.0) qp_cap_gbitps = parsed;
+    }
+    const size_t before = store_capacity ? *store_capacity : 0;
+    const size_t budget =
+        context->maxQpTotal() > 0
+            ? static_cast<size_t>(context->maxQpTotal())
+            : configured * before;
+    const size_t planned = mooncake::rdma::planEndpointQps(
+        configured, auto_scale, context->linkMembers(),
+        mooncake::rdma::usableCores(), context->linkMemberGbitps(),
+        qp_cap_gbitps, budget, store_capacity);
+    if (store_capacity && *store_capacity != before) {
+        LOG(INFO) << "Lane plan opens " << planned
+                  << " QPs per endpoint on " << context->deviceName()
+                  << "; endpoint cache " << before << " -> " << *store_capacity
+                  << " to stay within " << budget << " device QPs";
+    }
+    return planned;
+}
+
+}  // namespace
+
 std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::getEndpoint(
     const std::string &peer_nic_path) {
     RWSpinlock::ReadGuard guard(endpoint_map_lock_);
@@ -65,8 +105,10 @@ std::shared_ptr<RdmaEndPoint> FIFOEndpointStore::insertEndpoint(
         return nullptr;
     }
     auto &config = globalConfig();
-    int ret = endpoint->construct(cq, config.num_qp_per_ep, config.max_sge,
-                                  config.max_wr, config.max_inline);
+    const size_t num_qp =
+        plannedQpCount(context, config.num_qp_per_ep, &max_size_);
+    int ret = endpoint->construct(cq, num_qp, config.max_sge, config.max_wr,
+                                  config.max_inline);
     if (ret) return nullptr;
 
     while (this->getSize() >= max_size_) evictEndpoint();
@@ -243,8 +285,10 @@ std::shared_ptr<RdmaEndPoint> SIEVEEndpointStore::insertEndpoint(
         return nullptr;
     }
     auto &config = globalConfig();
-    int ret = endpoint->construct(cq, config.num_qp_per_ep, config.max_sge,
-                                  config.max_wr, config.max_inline);
+    const size_t num_qp =
+        plannedQpCount(context, config.num_qp_per_ep, &max_size_);
+    int ret = endpoint->construct(cq, num_qp, config.max_sge, config.max_wr,
+                                  config.max_inline);
     if (ret) return nullptr;
 
     while (this->getSize() >= max_size_) evictEndpoint();
