@@ -350,6 +350,14 @@ if(USE_TCP)
                                                   gtest_main)
   add_test(NAME tcp_transport_test COMMAND tcp_transport_test)
 
+  # Loopback TCP completions through the eventfd (RFC #5751). No RDMA needed.
+  add_executable(tcp_completion_fd_test
+                 ${WORKSPACE}/tcp_completion_fd_test.cpp)
+  target_link_libraries(tcp_completion_fd_test PUBLIC transfer_engine gtest
+                                                      gtest_main)
+  add_test(NAME tcp_completion_fd_test COMMAND tcp_completion_fd_test)
+  set_tests_properties(tcp_completion_fd_test PROPERTIES TIMEOUT 120)
+
   add_executable(tcp_write_visibility_test
                  ${WORKSPACE}/tcp_write_visibility_test.cpp)
   target_compile_definitions(tcp_write_visibility_test

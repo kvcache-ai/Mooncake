@@ -214,7 +214,11 @@ class BatchCounterWait : public ::testing::Test {
     MultiTransport multi{md, local};
     std::shared_ptr<ProbeTransport> rdma =
         std::make_shared<ProbeTransport>(true);
+    // TCP is counter-capable after RFC #5751 (matches real TcpTransport).
     std::shared_ptr<ProbeTransport> tcp =
+        std::make_shared<ProbeTransport>(true);
+    // Generic poll-driven stand-in for the pre-#5751 TCP behavior.
+    std::shared_ptr<ProbeTransport> poll =
         std::make_shared<ProbeTransport>(false);
     std::shared_ptr<SliceStatusProbe> nvmeof =
         std::make_shared<SliceStatusProbe>();
@@ -226,9 +230,11 @@ class BatchCounterWait : public ::testing::Test {
         globalConfig().slice_timeout = -1;
         MultiTransportTestPeer::install(multi, "rdma", rdma);
         MultiTransportTestPeer::install(multi, "tcp", tcp);
+        MultiTransportTestPeer::install(multi, "poll", poll);
         MultiTransportTestPeer::install(multi, "nvmeof", nvmeof);
-        for (auto [id, proto] : {std::pair{1, "rdma"}, std::pair{2, "tcp"},
-                                 std::pair{3, "nvmeof"}}) {
+        for (auto [id, proto] :
+             {std::pair{1, "rdma"}, std::pair{2, "tcp"},
+              std::pair{3, "nvmeof"}, std::pair{5, "poll"}}) {
             auto d = std::make_shared<TransferMetadata::SegmentDesc>();
             d->name = "peer:" + std::to_string(id);
             d->protocol = proto;
@@ -313,11 +319,11 @@ TEST_F(BatchCounterWait, LegacySliceStatusBytesStayOnTheWalk) {
 }
 TEST_F(BatchCounterWait, LegacyAndMixedBatchesKeepPolling) {
     auto b = batch();
-    ASSERT_TRUE(submit(b, {1, 2}).ok());
+    ASSERT_TRUE(submit(b, {1, 5}).ok());
     rdma->finish(0);
     EXPECT_EQ(query(b).s, Transport::WAITING);
-    EXPECT_GT(tcp->polls, 0);
-    tcp->finish(0);
+    EXPECT_GT(poll->polls, 0);
+    poll->finish(0);
     EXPECT_EQ(query(b).s, Transport::COMPLETED);
     EXPECT_EQ(query(b).transferred_bytes, 34u);
 }
@@ -342,10 +348,10 @@ TEST_F(BatchCounterWait, AppendLegacyDisablesCounterShortcut) {
     auto b = batch();
     ASSERT_TRUE(submit(b, {1}).ok());
     rdma->finish(0);
-    ASSERT_TRUE(submit(b, {2}).ok());
+    ASSERT_TRUE(submit(b, {5}).ok());
     EXPECT_EQ(query(b).s, Transport::WAITING);
-    EXPECT_GT(tcp->polls, 0);
-    tcp->finish(0);
+    EXPECT_GT(poll->polls, 0);
+    poll->finish(0);
     EXPECT_EQ(query(b).s, Transport::COMPLETED);
 }
 TEST_F(BatchCounterWait, PublicationWaitsForAllSlicesToBeSubmitted) {
@@ -727,12 +733,55 @@ TEST_F(BatchCounterWait, OptInOnPollDrivenTransportFailsAtSubmit) {
 #else
     auto b = batch(1);
     ASSERT_TRUE(enable(b).ok());
-    auto status = submit(b, {2});  // tcp probe: not counter-capable
+    auto status = submit(b, {5});  // poll probe: not counter-capable
     EXPECT_TRUE(status.IsCompletionNotificationUnsupported());
     pollfd pfd{};
     pfd.fd = multi.completionFd();
     pfd.events = POLLIN;
     EXPECT_EQ(::poll(&pfd, 1, 0), 0);
+#endif
+}
+
+TEST_F(BatchCounterWait, TcpInlineSuccessBeforeSealPublishesOnce) {
+#ifndef __linux__
+    GTEST_SKIP();
+#else
+    // Mirrors RDMA complete_while_submitting coverage for the TCP capability
+    // path: slices may finish before MultiTransport seals the task.
+    tcp->complete_while_submitting = true;
+    auto b = batch(1);
+    ASSERT_TRUE(enable(b).ok());
+    ASSERT_TRUE(submit(b, {2}).ok());
+    EXPECT_GT(tcp->published_before_seal, 0u);
+    pollfd pfd{};
+    pfd.fd = multi.completionFd();
+    pfd.events = POLLIN;
+    EXPECT_EQ(::poll(&pfd, 1, 0), 0);
+    tcp->finish(0);
+    ASSERT_TRUE(fdReadable(multi.completionFd()));
+    std::vector<BatchCompletion> done;
+    ASSERT_TRUE(multi.drainCompletions(done).ok());
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done[0].batch_id, b);
+    EXPECT_EQ(done[0].status.s, Transport::COMPLETED);
+    EXPECT_EQ(done[0].status.transferred_bytes, 40u);
+#endif
+}
+
+TEST_F(BatchCounterWait, TcpEmptyTaskPublishesAfterSuccessfulSubmit) {
+#ifndef __linux__
+    GTEST_SKIP();
+#else
+    tcp->empty_task = true;
+    auto b = batch(1);
+    ASSERT_TRUE(enable(b).ok());
+    ASSERT_TRUE(submit(b, {2}).ok());
+    ASSERT_TRUE(fdReadable(multi.completionFd()));
+    std::vector<BatchCompletion> done;
+    ASSERT_TRUE(multi.drainCompletions(done).ok());
+    ASSERT_EQ(done.size(), 1u);
+    EXPECT_EQ(done[0].batch_id, b);
+    EXPECT_EQ(done[0].status.s, Transport::COMPLETED);
 #endif
 }
 
