@@ -695,11 +695,17 @@ TEST(RuntimeQueueDispatch, TimeoutDoesNotDispatchQueuedRequestsOfBatch) {
     // The first poll itself runs past the 1ms deadline and reports the
     // in-window request completed. progressBatch would then refill and
     // submit the queued request unless that wait already closed admission.
+    // Only the waiting thread may advance the scripted poll sequence.
+    const auto waiter_id = std::this_thread::get_id();
     std::atomic<int> polls{0};
     auto fake_rdma = std::make_shared<FakeTransport>(
-        RDMA, [&polls](const Request& request, int) {
-            if (++polls == 1)
+        RDMA, [waiter_id, &polls](const Request& request, int) {
+            if (std::this_thread::get_id() != waiter_id) {
+                return TransferStatus{TransferStatusEnum::PENDING, 0};
+            }
+            if (++polls == 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             return TransferStatus{TransferStatusEnum::COMPLETED,
                                   request.length};
         });
@@ -744,11 +750,16 @@ TEST(RuntimeQueueDispatch, TimeoutWithoutStatusListPreservesTimedOut) {
     TransferEngineImpl engine(cfg);
     ASSERT_TRUE(engine.available());
 
+    const auto waiter_id = std::this_thread::get_id();
     std::atomic<int> polls{0};
     auto fake_rdma = std::make_shared<FakeTransport>(
-        RDMA, [&polls](const Request& request, int) {
-            if (++polls == 1)
+        RDMA, [waiter_id, &polls](const Request& request, int) {
+            if (std::this_thread::get_id() != waiter_id) {
+                return TransferStatus{TransferStatusEnum::PENDING, 0};
+            }
+            if (++polls == 1) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             return TransferStatus{TransferStatusEnum::COMPLETED,
                                   request.length};
         });
