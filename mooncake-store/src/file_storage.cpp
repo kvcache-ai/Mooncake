@@ -628,10 +628,10 @@ FileStorage::LoadBatchShared(
     const int required_waiters =
         cold_read_waiters_required_for_test_.load(std::memory_order_acquire);
     if (required_waiters > 0) {
-        const auto deadline =
+        const auto waiter_deadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (flight.WaiterCount() < required_waiters) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (std::chrono::steady_clock::now() >= waiter_deadline) {
                 LOG(ERROR) << "Cold-read leader timed out waiting for "
                            << required_waiters << " coalesced waiters";
                 auto failure = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
