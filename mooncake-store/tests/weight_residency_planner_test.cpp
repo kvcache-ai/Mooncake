@@ -227,6 +227,39 @@ TEST(WeightResidencyPlannerTest, LargeSearchPreservesNonemptyEndpoints) {
     EXPECT_EQ(32, high->hot_affinity_ids.size());
 }
 
+TEST(WeightResidencyPlannerTest, GreedySelectionRendersChosenRange) {
+    std::vector<WeightAffinityUnit> units;
+    for (size_t i = 0; i < 33; ++i) {
+        units.push_back({"unit-" + std::to_string(100 + i), i + 1});
+    }
+    struct Case {
+        double ratio;
+        size_t begin;
+        size_t end;
+        uint64_t bytes;
+    };
+    for (const auto& test : {Case{0.25, 0, 16, 136}, Case{0.5, 0, 23, 276},
+                             Case{0.999, 1, 33, 560}}) {
+        SCOPED_TRACE(test.ratio);
+        std::vector<std::string> expected;
+        for (size_t i = test.begin; i < test.end; ++i) {
+            expected.push_back("unit-" + std::to_string(100 + i));
+        }
+        const auto plan = PlanMixedWeightResidency(units, test.ratio);
+        ASSERT_TRUE(plan);
+        EXPECT_EQ(expected, plan->hot_affinity_ids);
+        EXPECT_EQ(test.bytes, plan->hot_logical_bytes);
+        std::reverse(units.begin(), units.end());
+        EXPECT_EQ(plan, PlanMixedWeightResidency(units, test.ratio));
+    }
+    for (auto& unit : units) unit.logical_bytes = 1;
+    const auto tied = PlanMixedWeightResidency(units, 0.5);
+    ASSERT_TRUE(tied);
+    EXPECT_EQ(16u, tied->hot_affinity_ids.size());
+    EXPECT_EQ("unit-100", tied->hot_affinity_ids.front());
+    EXPECT_EQ("unit-115", tied->hot_affinity_ids.back());
+}
+
 TEST(WeightResidencyPlannerTest, RejectsInvalidInputs) {
     const std::vector<WeightAffinityUnit> units{{"a", 1}, {"b", 2}};
     for (const double ratio :

@@ -76,18 +76,6 @@ PlanMixedWeightResidency(const std::vector<WeightAffinityUnit>& units,
     uint64_t hot_bytes = 0;
     long double best_distance = std::numeric_limits<long double>::infinity();
     constexpr size_t kExactAffinityLimit = 32;
-    auto consider = [&](uint64_t bytes, auto make_ids) {
-        if (bytes == 0 || bytes == total_bytes) {
-            return;
-        }
-        const auto distance =
-            std::fabs(static_cast<long double>(bytes) - target);
-        if (distance < best_distance) {
-            best_distance = distance;
-            hot_bytes = bytes;
-            selected = make_ids();
-        }
-    };
     if (ordered.size() <= kExactAffinityLimit) {
         // Each half has at most 65536 states, independent of byte magnitudes.
         const size_t middle = ordered.size() / 2;
@@ -151,22 +139,25 @@ PlanMixedWeightResidency(const std::vector<WeightAffinityUnit>& units,
         // Proper prefixes plus complement(min) span [min, total-min], with
         // gaps <= max. Nearest distance is <= max/2 inside that interval;
         // outside it, the closest feasible endpoint is selected exactly.
+        auto consider = [&](uint64_t bytes) {
+            const auto distance =
+                std::fabs(static_cast<long double>(bytes) - target);
+            if (distance >= best_distance) return false;
+            best_distance = distance;
+            hot_bytes = bytes;
+            return true;
+        };
         uint64_t prefix = 0;
-        size_t best_prefix = 0;
+        size_t begin = 0;
+        size_t end = 0;
         for (size_t i = 0; i + 1 < ordered.size(); ++i) {
             prefix += ordered[i].logical_bytes;
-            consider(prefix, [&] {
-                best_prefix = i + 1;
-                return std::vector<std::string>{};
-            });
+            if (consider(prefix)) end = i + 1;
         }
-        const auto before = best_distance;
-        consider(total_bytes - ordered.front().logical_bytes, [&] {
-            best_prefix = 0;
-            return std::vector<std::string>{};
-        });
-        const size_t begin = best_distance < before ? 1 : 0;
-        const size_t end = begin == 1 ? ordered.size() : best_prefix;
+        if (consider(total_bytes - ordered.front().logical_bytes)) {
+            begin = 1;
+            end = ordered.size();
+        }
         for (size_t i = begin; i < end; ++i)
             selected.push_back(ordered[i].affinity_id);
         std::sort(selected.begin(), selected.end());
