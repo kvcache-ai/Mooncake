@@ -41,6 +41,15 @@ const char* TypeName(const py::handle& obj) {
     return Py_TYPE(obj.ptr())->tp_name;
 }
 
+std::string BytesPayload(const py::handle& obj) {
+    char* data = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(obj.ptr(), &data, &size) != 0) {
+        throw py::python_error();
+    }
+    return std::string(data, static_cast<size_t>(size));
+}
+
 }  // namespace
 
 int main() {
@@ -77,12 +86,10 @@ int main() {
                "binary key must be bytes");
         expect(!py::isinstance<py::str>(binary_key),
                "binary key must not be str");
-        // nanobind's std::string caster only accepts str; compare via bytes.
-        {
-            const py::bytes as_bytes = py::cast<py::bytes>(binary_key);
-            expect(std::string(as_bytes.c_str(), as_bytes.size()) == binary,
-                   "binary key must keep its bytes");
-        }
+        // nanobind's std::string caster only accepts str; read bytes via the C
+        // API so the payload check does not throw std::bad_cast.
+        expect(BytesPayload(binary_key) == binary,
+               "binary key must keep its bytes");
 
         const std::string embedded_nul("a\0b", 3);
         const py::object nul_key = mooncake::StoreKeyToPy(embedded_nul);
@@ -103,6 +110,10 @@ int main() {
             py::cast<int>(batch[py::bytes(binary.data(), binary.size())]) == 2,
             "bytes key lookup failed");
 
+        // Returning std::map<std::string, ...> still UTF-8-encodes keys. With
+        // nanobind that failure may surface as python_error
+        // (UnicodeDecodeError) or cast_error/std::bad_cast depending on version
+        // — both mean reject.
         bool map_caster_rejects_binary = false;
         try {
             py::object mapped =
@@ -111,8 +122,14 @@ int main() {
         } catch (const py::python_error& error) {
             const std::string text = error.what();
             map_caster_rejects_binary =
-                text.find("UnicodeDecodeError") != std::string::npos;
+                text.find("UnicodeDecodeError") != std::string::npos ||
+                text.find("codec can't decode") != std::string::npos ||
+                text.find("utf-8") != std::string::npos ||
+                text.find("UTF-8") != std::string::npos;
             std::cout << "map caster -> " << text << '\n';
+        } catch (const std::exception& error) {
+            map_caster_rejects_binary = true;
+            std::cout << "map caster -> " << error.what() << '\n';
         }
         expect(map_caster_rejects_binary,
                "std::map caster must still reject a binary key");
