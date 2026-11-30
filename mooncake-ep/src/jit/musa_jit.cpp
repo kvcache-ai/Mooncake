@@ -9,12 +9,15 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <spawn.h>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
 #include <dlfcn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace mooncake::jit {
 namespace {
@@ -25,49 +28,91 @@ struct ProcessResult {
 };
 
 bool run_process(const std::vector<std::string>& argv, ProcessResult* result) {
-    if (argv.empty() || result == nullptr) return false;
+    if (result == nullptr) return false;
+    result->exit_code = -1;
+    result->output.clear();
+    if (argv.empty()) {
+        result->output = "empty command";
+        return false;
+    }
+
     int pipe_fd[2] = {-1, -1};
     if (pipe(pipe_fd) != 0) {
-        result->output = std::strerror(errno);
+        result->output = std::string("pipe failed: ") + std::strerror(errno);
         return false;
     }
-    std::vector<char*> raw;
-    raw.reserve(argv.size() + 1);
-    for (const auto& arg : argv) raw.push_back(const_cast<char*>(arg.c_str()));
-    raw.push_back(nullptr);
-    const pid_t pid = fork();
-    if (pid < 0) {
-        result->output = std::strerror(errno);
+
+    std::vector<char*> raw_argv;
+    raw_argv.reserve(argv.size() + 1);
+    for (const auto& arg : argv)
+        raw_argv.push_back(const_cast<char*>(arg.c_str()));
+    raw_argv.push_back(nullptr);
+
+    const auto close_pipe_and_report_error = [&](const char* operation,
+                                                 int error) {
         close(pipe_fd[0]);
         close(pipe_fd[1]);
+        result->output = std::string(operation) +
+                         " failed: " + std::strerror(error) +
+                         " (errno=" + std::to_string(error) + ")";
         return false;
+    };
+
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error != 0)
+        return close_pipe_and_report_error("posix_spawn_file_actions_init",
+                                           error);
+
+    error = posix_spawn_file_actions_addclose(&actions, pipe_fd[0]);
+    if (error == 0)
+        error = posix_spawn_file_actions_adddup2(&actions, pipe_fd[1],
+                                                 STDOUT_FILENO);
+    if (error == 0)
+        error = posix_spawn_file_actions_adddup2(&actions, pipe_fd[1],
+                                                 STDERR_FILENO);
+    if (error == 0 && pipe_fd[1] != STDOUT_FILENO &&
+        pipe_fd[1] != STDERR_FILENO)
+        error = posix_spawn_file_actions_addclose(&actions, pipe_fd[1]);
+    if (error != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return close_pipe_and_report_error("posix_spawn_file_actions", error);
     }
-    if (pid == 0) {
-        close(pipe_fd[0]);
-        dup2(pipe_fd[1], STDOUT_FILENO);
-        dup2(pipe_fd[1], STDERR_FILENO);
-        close(pipe_fd[1]);
-        execvp(raw[0], raw.data());
-        _exit(127);
-    }
+
+    pid_t pid = -1;
+    error = posix_spawnp(&pid, raw_argv[0], &actions, nullptr, raw_argv.data(),
+                         environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error != 0) return close_pipe_and_report_error("posix_spawnp", error);
+
     close(pipe_fd[1]);
     char buffer[4096];
-    for (;;) {
-        const ssize_t n = read(pipe_fd[0], buffer, sizeof(buffer));
-        if (n > 0) {
-            result->output.append(buffer, static_cast<size_t>(n));
-        } else if (n == 0) {
-            break;
-        } else if (errno != EINTR) {
-            break;
+    while (true) {
+        const ssize_t bytes_read = read(pipe_fd[0], buffer, sizeof(buffer));
+        if (bytes_read > 0) {
+            result->output.append(buffer, static_cast<size_t>(bytes_read));
+            continue;
         }
+        if (bytes_read == 0) break;
+        if (errno == EINTR) continue;
+        result->output += std::string("\nread failed: ") + std::strerror(errno);
+        break;
     }
     close(pipe_fd[0]);
+
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        result->output +=
+            std::string("\nwaitpid failed: ") + std::strerror(errno);
+        return false;
     }
-    result->exit_code =
-        WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+
+    if (WIFEXITED(status)) {
+        result->exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        result->exit_code = 128 + WTERMSIG(status);
+    }
     return result->exit_code == 0;
 }
 
