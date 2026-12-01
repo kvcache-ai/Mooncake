@@ -38,22 +38,31 @@ class SourceFile {
     std::vector<std::byte> bytes;
 };
 
-TEST(SsdReadSource, ReadsRealFileAndExposesBlockingNativeFd) {
+TEST(SsdReadSource, ReadsRealFileConcurrentlyAcrossThreads) {
     SourceFile file;
     ASSERT_GE(file.fd, 0);
     ASSERT_EQ(file.written, static_cast<ssize_t>(file.bytes.size()));
     auto result = OpenPosixReadSource(file.path, file.bytes.size());
     ASSERT_EQ(result.error, Error::kOk);
     ASSERT_TRUE(result.source);
-    ASSERT_TRUE(result.source->native_read_fd());
-    EXPECT_EQ(fcntl(*result.source->native_read_fd(), F_GETFL) & O_NONBLOCK, 0);
     EXPECT_EQ(result.source->file_bytes(), file.bytes.size());
-    std::array<std::byte, 257> buffer{};
-    auto read = result.source->ReadAt(buffer, 617);
-    ASSERT_EQ(read.error, Error::kOk);
-    ASSERT_EQ(read.bytes, buffer.size());
-    EXPECT_EQ(
-        std::memcmp(buffer.data(), file.bytes.data() + 617, buffer.size()), 0);
+
+    std::vector<std::future<void>> readers;
+    for (size_t t = 0; t < 8; ++t) {
+        readers.push_back(std::async(std::launch::async, [&, t] {
+            for (size_t iter = 0; iter < 16; ++iter) {
+                const size_t off = (t * 733 + iter * 211) % (file.bytes.size() - 257);
+                std::array<std::byte, 257> buffer{};
+                auto read = result.source->ReadAt(buffer, off);
+                ASSERT_EQ(read.error, Error::kOk);
+                ASSERT_EQ(read.bytes, buffer.size());
+                EXPECT_EQ(std::memcmp(buffer.data(), file.bytes.data() + off,
+                                      buffer.size()),
+                          0);
+            }
+        }));
+    }
+    for (auto& reader : readers) reader.get();
 }
 
 TEST(SsdReadSource, ReportsShortReadAtEof) {
@@ -74,9 +83,15 @@ TEST(SsdReadSource, RejectsShortFileDirectoryAndMissingPath) {
     EXPECT_EQ(OpenPosixReadSource(file.path, file.bytes.size() + 1).error,
               Error::kInvalidArgument);
     const auto directory = file.path + ".directory";
+    struct ScopedPath {
+        std::string p;
+        ~ScopedPath() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } cleanup_dir{directory};
     std::filesystem::create_directory(directory);
     EXPECT_EQ(OpenPosixReadSource(directory, 1).error, Error::kInvalidArgument);
-    std::filesystem::remove(directory);
     EXPECT_EQ(OpenPosixReadSource(file.path + ".missing", 1).error,
               Error::kIoError);
 }
@@ -109,6 +124,11 @@ TEST(SsdReadSource, ChecksSignedOffsetsBeforeCallingPosix) {
     EXPECT_EQ(result.source->ReadAt(buffer, UINT64_MAX).error,
               Error::kOverflow);
     EXPECT_EQ(result.source->ReadAt(buffer, INT64_MAX).error, Error::kOverflow);
+    EXPECT_EQ(
+        result.source
+            ->ReadAt(buffer, static_cast<uint64_t>(INT64_MAX) - 16)
+            .error,
+        Error::kOverflow);
     EXPECT_EQ(result.source->ReadAt({}, 0).bytes, 0u);
 }
 
@@ -116,16 +136,19 @@ TEST(SsdReadSource, RejectsFifoWithoutWaitingForAWriter) {
     SourceFile file;
     const auto fifo = file.path + ".fifo";
     ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
+    struct ScopedUnlink {
+        std::string p;
+        ~ScopedUnlink() { unlink(p.c_str()); }
+    } cleanup_fifo{fifo};
     auto opening = std::async(std::launch::async,
                               [&] { return OpenPosixReadSource(fifo, 0); });
     const auto status = opening.wait_for(std::chrono::seconds(10));
     EXPECT_EQ(status, std::future_status::ready);
     if (status != std::future_status::ready) {
-        const int writer = open(fifo.c_str(), O_WRONLY);
+        const int writer = open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
         if (writer >= 0) close(writer);
     }
     EXPECT_EQ(opening.get().error, Error::kInvalidArgument);
-    unlink(fifo.c_str());
 }
 
 }  // namespace

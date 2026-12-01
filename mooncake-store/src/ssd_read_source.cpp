@@ -31,7 +31,6 @@ class PosixReadSource final : public ReadSource {
         : fd_(fd), file_bytes_(file_bytes), lifetime_(std::move(lifetime)) {}
     ~PosixReadSource() override { close(fd_); }
     uint64_t file_bytes() const noexcept override { return file_bytes_; }
-    std::optional<int> native_read_fd() const noexcept override { return fd_; }
     ReadResult ReadAt(std::span<std::byte> buffer,
                       uint64_t file_offset) noexcept override {
         constexpr uint64_t max_offset = std::numeric_limits<off_t>::max();

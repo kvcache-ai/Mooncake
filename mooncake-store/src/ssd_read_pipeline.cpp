@@ -133,37 +133,6 @@ PlanResult BuildReadPlan(const ObjectRead& object, PlanOptions options) {
     return {Error::kOk, std::move(plan)};
 }
 
-UringReadStep ClassifyUringReadResult(int completed, size_t done,
-                                      size_t requested, unsigned retries,
-                                      unsigned max_retries) noexcept {
-    if (done >= requested) {
-        return {false, done, retries, Error::kIoError, 0};
-    }
-    if (completed == -EINTR || completed == -EAGAIN) {
-        if (retries < max_retries) {
-            return {true, done, retries + 1, Error::kOk, 0};
-        }
-        return {false, done, retries, Error::kIoError, -completed};
-    }
-    if (completed < 0) {
-        const int sys_errno =
-            completed > std::numeric_limits<int>::min() ? -completed : 0;
-        return {false, done, retries, Error::kIoError, sys_errno};
-    }
-    if (completed == 0) {
-        return {false, done, retries, Error::kOk, 0};
-    }
-    const auto got = static_cast<size_t>(completed);
-    if (got > requested - done) {
-        return {false, done, retries, Error::kIoError, 0};
-    }
-    const size_t next_done = done + got;
-    if (next_done < requested) {
-        return {true, next_done, 0, Error::kOk, 0};
-    }
-    return {false, next_done, 0, Error::kOk, 0};
-}
-
 ReadPipeline::ReadPipeline(ReadPlan plan, std::vector<SlotBuffer> buffers,
                            PipelineDriver& driver)
     : plan_(std::move(plan)), driver_(driver) {

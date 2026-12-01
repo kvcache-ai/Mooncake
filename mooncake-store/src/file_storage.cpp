@@ -154,6 +154,12 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
     client_buffer_allocator_ = AlignedClientBufferAllocator::create(
         config.local_buffer_size, client ? client->GetProtocol() : "");
+    if (!client_buffer_allocator_) {
+        LOG(ERROR) << "Failed to allocate FileStorage staging buffer of size "
+                   << config.local_buffer_size;
+        throw std::runtime_error(
+            "Failed to allocate FileStorage staging buffer");
+    }
 
     if (config.pinned_restore_arena_size > 0) {
         if (config.use_uring) {
@@ -185,9 +191,11 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
     storage_backend_ = create_storage_backend_result.value();
-    streaming_bucket_ready_ = config_.streaming_read.enabled &&
-                              std::dynamic_pointer_cast<BucketStorageBackend>(
-                                  storage_backend_) != nullptr;
+    streaming_bucket_ready_ =
+        config_.streaming_read.enabled && client_buffer_allocator_ != nullptr &&
+        config_.streaming_read.Validate(client_buffer_allocator_->size()) &&
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_) !=
+            nullptr;
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
                 storage_backend_)) {
@@ -249,10 +257,10 @@ FileStorage::~FileStorage() {
 }
 
 tl::expected<void, ErrorCode> FileStorage::Shutdown() {
-    std::lock_guard lock(shutdown_mutex_);
+    std::lock_guard shutdown_lock(shutdown_mutex_);
     LOG(INFO) << "Shutdown FileStorage...";
     {
-        std::unique_lock lock(streaming_mutex_);
+        std::unique_lock streaming_lock(streaming_mutex_);
         streaming_stopped_ = true;
         streaming_reads_.reset();
     }
@@ -729,7 +737,7 @@ FileStorage::BatchGetLocalRanges(const std::vector<std::string>& keys,
 }
 
 bool FileStorage::SupportsLocalStreamingRead() const {
-    if (!streaming_bucket_ready_) return false;
+    if (!streaming_bucket_ready_ || !client_buffer_allocator_) return false;
     std::shared_lock lock(streaming_mutex_);
     return !streaming_stopped_;
 }
@@ -778,6 +786,8 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     const auto& config = config_.streaming_read;
     auto* buckets = dynamic_cast<BucketStorageBackend*>(storage_backend_.get());
     if (!buckets) return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    if (!client_buffer_allocator_)
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     if (!config.Validate(client_buffer_allocator_->size()))
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     if (requests.size() > config.max_fragments)
@@ -787,7 +797,7 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     request_destinations.reserve(requests.size());
     std::vector<Slice> all_destinations;
     std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
-    size_t destination_count = 0;
+    size_t non_empty_slices = 0;
     const auto arena_begin =
         reinterpret_cast<uintptr_t>(client_buffer_allocator_->getBase());
     const auto arena_end = arena_begin + client_buffer_allocator_->size();
@@ -795,10 +805,6 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     // destinations return NOT_SUPPORTED so RealClient can fall back to the
     // sequential restore path.
     for (const auto& request : requests) {
-        if (request.destinations.size() >
-            config.max_fragments - destination_count)
-            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
-        destination_count += request.destinations.size();
         std::vector<DestinationSlice> dst_slices;
         dst_slices.reserve(request.destinations.size());
         for (const auto& slice : request.destinations) {
@@ -810,7 +816,12 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
             const auto end = begin + slice.size;
             if (slice.size && begin < arena_end && end > arena_begin)
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            if (slice.size) intervals.emplace_back(begin, end);
+            if (slice.size) {
+                if (non_empty_slices >= config.max_fragments)
+                    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                ++non_empty_slices;
+                intervals.emplace_back(begin, end);
+            }
             const size_t dst_index = all_destinations.size();
             all_destinations.push_back(slice);
             dst_slices.push_back({dst_index, 0, slice.size});
@@ -863,15 +874,24 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     // parallel while sharing deduplicated bucket file descriptors.
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& loc = acquired->locations[i];
+        bool has_payload = false;
+        for (const auto& slice : request_destinations[i]) {
+            if (slice.length > 0) {
+                has_payload = true;
+                break;
+            }
+        }
         const size_t remaining_chunks =
             config.max_chunks - batch_plan.chunks.size();
         const size_t remaining_fragments = config.max_fragments - fragments;
-        if (remaining_chunks == 0 || remaining_fragments == 0)
+        if (has_payload && (remaining_chunks == 0 || remaining_fragments == 0))
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         auto result = BuildReadPlan(
             {loc.object_bytes, loc.value_file_offset, requests[i].source_offset,
              std::move(request_destinations[i])},
-            {config.slot_bytes, 1, remaining_chunks, remaining_fragments});
+            {config.slot_bytes, 1,
+             has_payload ? remaining_chunks : size_t{1},
+             has_payload ? remaining_fragments : size_t{1}});
         if (result.error == Error::kPlanLimit ||
             result.plan.chunks.size() > remaining_chunks)
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
@@ -894,7 +914,25 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
             chunk_sources.push_back(loc.source_index);
         }
     }
-    if (batch_plan.chunks.empty()) return {};
+    auto observe_read_metrics = [&](uint64_t bytes) {
+        if (!ssd_metric_ || requests.empty()) return;
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+        ssd_metric_->ssd_read_ops.inc(requests.size());
+        ssd_metric_->ssd_read_bytes.inc(bytes);
+        ssd_metric_->ssd_read_latency_us.observe(elapsed);
+        ssd_metric_->ssd_read_latency_summary.observe(elapsed);
+        ssd_metric_->ssd_total_ops.inc(requests.size());
+        ssd_metric_->ssd_total_bytes.inc(bytes);
+        ssd_metric_->ssd_total_latency_us.observe(elapsed);
+        ssd_metric_->ssd_total_latency_summary.observe(elapsed);
+    };
+    if (batch_plan.chunks.empty()) {
+        observe_read_metrics(0);
+        return {};
+    }
     if (disk_fenced_.load())
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
 
@@ -961,20 +999,7 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     }
     if (pipeline->state() != PipelineState::kSucceeded)
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
-    if (ssd_metric_) {
-        const auto elapsed =
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - start)
-                .count();
-        ssd_metric_->ssd_read_ops.inc(requests.size());
-        ssd_metric_->ssd_read_bytes.inc(payload_bytes);
-        ssd_metric_->ssd_read_latency_us.observe(elapsed);
-        ssd_metric_->ssd_read_latency_summary.observe(elapsed);
-        ssd_metric_->ssd_total_ops.inc(requests.size());
-        ssd_metric_->ssd_total_bytes.inc(payload_bytes);
-        ssd_metric_->ssd_total_latency_us.observe(elapsed);
-        ssd_metric_->ssd_total_latency_summary.observe(elapsed);
-    }
+    observe_read_metrics(payload_bytes);
     return {};
 }
 
@@ -2279,7 +2304,7 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
     // access" (the pool is only reachable through the address-range lookup,
     // and with remote_accessible=false the rkey array is left empty).
     auto error_code = client_->RegisterLocalMemory(
-        client_buffer_allocator_->getBase(), config_.local_buffer_size,
+        client_buffer_allocator_->getBase(), client_buffer_allocator_->size(),
         kWildcardLocation, true, true);
     if (!error_code) {
         LOG(ERROR) << "Failed to register local memory: " << error_code.error();

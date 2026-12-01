@@ -136,77 +136,43 @@ TEST(SsdReadPlan, RejectsOverflowOverlapAndInvalidOptions) {
     }
 }
 
-TEST(UringReadClassifier, HandlesFullShortEofRetryBudgetAndErrors) {
-    // Exact full read succeeds with no retry.
-    auto step = ClassifyUringReadResult(4096, 0, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.next_done, 4096u);
-    EXPECT_EQ(step.next_retries, 0u);
-    EXPECT_EQ(step.error, Error::kOk);
-    EXPECT_EQ(step.sys_errno, 0);
+TEST(SsdReadPipeline, HandlesMixedZeroLengthSlicesAndRefillFailure) {
+    // Zero-length slices interspersed with payload slices do not consume
+    // fragments or break planning.
+    auto mixed = BuildReadPlan(
+        {8192, 0, 100, {{0, 0, 0}, {1, 0, 1024}, {2, 0, 0}, {3, 0, 2048}}},
+        {4096, 1, 8, 2});
+    ASSERT_EQ(mixed.error, Error::kOk);
+    EXPECT_EQ(mixed.plan.payload_bytes, 3072u);
+    ASSERT_EQ(mixed.plan.chunks.size(), 1u);
+    EXPECT_EQ(mixed.plan.chunks[0].fragments.size(), 2u);
 
-    // Partial read retries from advanced offset and resets transient retries.
-    step = ClassifyUringReadResult(1500, 0, 4096, 2);
-    EXPECT_TRUE(step.retry);
-    EXPECT_EQ(step.next_done, 1500u);
-    EXPECT_EQ(step.next_retries, 0u);
-    EXPECT_EQ(step.error, Error::kOk);
+    // Cross-stage event (WriteDrained while slot is kReading) is rejected as
+    // kStaleEvent without corrupting state, and SubmitRead failure during
+    // refill transitions cleanly to kDraining -> kFailed.
+    Arena arena;
+    RecordingDriver driver;
+    auto plan = Plan(12000);
+    ASSERT_EQ(plan.error, Error::kOk);
+    ReadPipeline pipeline(std::move(plan.plan), arena.Buffers(), driver);
+    ASSERT_EQ(pipeline.Start(), Error::kOk);
+    ASSERT_EQ(driver.reads.size(), 2u);
+    EXPECT_EQ(pipeline.WriteDrained(driver.reads[0].token), Error::kStaleEvent);
 
-    // Remaining bytes finish without another retry.
-    step = ClassifyUringReadResult(2596, 1500, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.next_done, 4096u);
-    EXPECT_EQ(step.error, Error::kOk);
-
-    // EOF returns partial bytes accumulated so far with kOk (ReadPipeline
-    // checks payload coverage).
-    step = ClassifyUringReadResult(0, 1500, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.next_done, 1500u);
-    EXPECT_EQ(step.error, Error::kOk);
-    EXPECT_EQ(step.sys_errno, 0);
-
-    // Transient -EINTR and -EAGAIN retry up to max_retries, then fail with
-    // preserved errno.
-    for (int err : {EINTR, EAGAIN}) {
-        unsigned retries = 0;
-        for (unsigned attempt = 0; attempt < 3; ++attempt) {
-            step = ClassifyUringReadResult(-err, 512, 4096, retries, 3);
-            EXPECT_TRUE(step.retry);
-            EXPECT_EQ(step.next_done, 512u);
-            EXPECT_EQ(step.next_retries, attempt + 1);
-            EXPECT_EQ(step.error, Error::kOk);
-            retries = step.next_retries;
-        }
-        step = ClassifyUringReadResult(-err, 512, 4096, retries, 3);
-        EXPECT_FALSE(step.retry);
-        EXPECT_EQ(step.next_done, 512u);
-        EXPECT_EQ(step.error, Error::kIoError);
-        EXPECT_EQ(step.sys_errno, err);
-    }
-
-    // Permanent negative errno fails immediately with errno preserved.
-    step = ClassifyUringReadResult(-EIO, 0, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.error, Error::kIoError);
-    EXPECT_EQ(step.sys_errno, EIO);
-
-    // INT_MIN does not overflow negation.
-    step = ClassifyUringReadResult(std::numeric_limits<int>::min(), 0, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.error, Error::kIoError);
-    EXPECT_EQ(step.sys_errno, 0);
-
-    // Over-long completion or invalid done >= requested fails closed.
-    step = ClassifyUringReadResult(3000, 2000, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.error, Error::kIoError);
-    step = ClassifyUringReadResult(-EINTR, 0, 0, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.error, Error::kIoError);
-    step = ClassifyUringReadResult(10, 5000, 4096, 0);
-    EXPECT_FALSE(step.retry);
-    EXPECT_EQ(step.error, Error::kIoError);
+    driver.reject_read_after =
+        2;  // Fail the refill read triggered by WriteDrained
+    EXPECT_EQ(pipeline.ReadDrained(driver.reads[0].token, 4096), Error::kOk);
+    EXPECT_EQ(pipeline.WriteDrained(driver.reads[0].token), Error::kOk);
+    EXPECT_EQ(pipeline.state(), PipelineState::kDraining);
+    EXPECT_EQ(pipeline.error(), Error::kIoError);
+    EXPECT_EQ(pipeline.inflight(), 1u);
+    // Drain remaining in-flight read with explicit kIoError.
+    EXPECT_EQ(
+        pipeline.ReadDrained(driver.reads[1].token, 0, Error::kIoError),
+        Error::kOk);
+    EXPECT_EQ(pipeline.inflight(), 0u);
+    EXPECT_EQ(pipeline.state(), PipelineState::kFailed);
+    EXPECT_EQ(pipeline.error(), Error::kIoError);
 }
 
 TEST(SsdReadPipeline, StreamsRefillsAndRejectsStaleEvents) {

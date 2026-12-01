@@ -18,7 +18,6 @@ enum class Error {
     kStaleEvent,
     kIoError,
     kTransferError,
-    kNotSupported,
 };
 
 struct DestinationSlice {
@@ -70,20 +69,6 @@ struct PlanResult {
 
 // Any failure returns an empty plan; no partial plan may be submitted.
 PlanResult BuildReadPlan(const ObjectRead& object, PlanOptions options);
-
-// Pure completion classifier for buffered io_uring read CQEs: handles short
-// reads, transient -EINTR/-EAGAIN retries, EOF, and over-long completions.
-struct UringReadStep {
-    bool retry{false};
-    size_t next_done{0};
-    unsigned next_retries{0};
-    Error error{Error::kOk};
-    int sys_errno{0};
-};
-
-UringReadStep ClassifyUringReadResult(int completed, size_t done,
-                                      size_t requested, unsigned retries,
-                                      unsigned max_retries = 3) noexcept;
 
 enum class SlotStage { kFree, kReading, kWriting };
 enum class PipelineState {

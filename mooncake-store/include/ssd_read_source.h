@@ -3,7 +3,6 @@
 #pragma once
 
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 
@@ -25,9 +24,6 @@ class ReadSource {
     // can still write into the supplied buffer, including on failure.
     virtual ReadResult ReadAt(std::span<std::byte> buffer,
                               uint64_t file_offset) noexcept = 0;
-    // Borrowed fd, pinned by the source lifetime. Async drivers must retain
-    // this source until every submitted read has actually completed.
-    virtual std::optional<int> native_read_fd() const noexcept { return {}; }
 };
 
 struct ReadSourceResult {
