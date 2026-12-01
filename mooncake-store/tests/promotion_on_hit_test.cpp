@@ -90,6 +90,14 @@ class PromotionOnHitTest : public ::testing::Test {
             std::memory_order_relaxed);
     }
 
+    static void StopEvictionThreadForTesting(MasterService& service) {
+        MasterServiceTestPeer::EvictionRunning(service).store(
+            false, std::memory_order_relaxed);
+        if (MasterServiceTestPeer::EvictionThread(service).joinable()) {
+            MasterServiceTestPeer::EvictionThread(service).join();
+        }
+    }
+
     static void MarkClientOfflineForTesting(MasterService* service,
                                             const UUID& client_id) {
         // Isolate replica visibility from asynchronous resource offboarding.
@@ -2635,6 +2643,7 @@ TEST_F(PromotionOnHitTest, MetricsRejectionCountersIncrementOnGateMiss) {
     wm_config.eviction_high_watermark_ratio = 0.0;
     wm_config.default_kv_lease_ttl = 2000;
     auto wm_service = std::make_unique<MasterService>(wm_config);
+    StopEvictionThreadForTesting(*wm_service);
 
     auto wm_seg =
         PrepareSegment(*wm_service, "wm_seg", kDefaultSegmentBase, seg_size);
@@ -2872,6 +2881,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_WatermarkRejectionRecordsCandidate) {
     config.default_kv_lease_ttl = 2000;
     config.eviction_high_watermark_ratio = 0.0;  // all promotions rejected
     auto service = std::make_unique<MasterService>(config);
+    StopEvictionThreadForTesting(*service);
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto seg =
@@ -2990,6 +3000,7 @@ TEST_F(PromotionOnHitTest,
     config.default_kv_lease_ttl = 2000;
     config.eviction_high_watermark_ratio = 0.0;
     auto service = std::make_unique<MasterService>(config);
+    StopEvictionThreadForTesting(*service);
 
     EXPECT_EQ(RunPromotionCandidateRetryForTesting(service.get()), 0u);
 
@@ -3024,6 +3035,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ExhaustedAfterMaxRetries) {
     config.default_kv_lease_ttl = 2000;
     config.eviction_high_watermark_ratio = 0.0;
     auto service = std::make_unique<MasterService>(config);
+    StopEvictionThreadForTesting(*service);
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto seg =
@@ -3072,6 +3084,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_ObjectRemovedMidRetry) {
     config.default_kv_lease_ttl = 2000;
     config.eviction_high_watermark_ratio = 0.0;
     auto service = std::make_unique<MasterService>(config);
+    StopEvictionThreadForTesting(*service);
 
     constexpr size_t seg_size = 1024 * 1024 * 16;
     auto seg =
@@ -3115,6 +3128,7 @@ TEST_F(PromotionOnHitTest, RetryCandidate_MultipleKeysTracked) {
     config.default_kv_lease_ttl = 2000;
     config.eviction_high_watermark_ratio = 0.0;
     auto service = std::make_unique<MasterService>(config);
+    StopEvictionThreadForTesting(*service);
 
     constexpr size_t seg_size = 1024 * 1024 * 64;
     auto seg =

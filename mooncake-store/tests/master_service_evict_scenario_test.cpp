@@ -994,7 +994,10 @@ TEST_P(MasterServiceEvictScenarioTest,
                     .has_value());
         }
         // Writing the 13th 1MB object crosses 80% (13/16 = 81.25%) and
-        // immediately wakes eviction, which drops key count to <= 11.
+        // immediately wakes eviction (eviction_ratio=0.25 -> 4 keys evicted,
+        // dropping key count from 13 to 9). Wait for the full 4-key batch to
+        // settle so the previous wave's BatchEvict cannot race the next wave's
+        // top-up loop.
         const std::string trigger_key = prefix + "_trigger";
         auto trigger_start = service.PutStart(
             owner_id, trigger_key, TenantId::Default(), kObjBytes, rep_cfg);
@@ -1013,7 +1016,7 @@ TEST_P(MasterServiceEvictScenarioTest,
         while (std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - wave_start)
                    .count() < 200) {
-            if (service.GetKeyCount() <= 11) {
+            if (service.GetKeyCount() <= 9) {
                 evicted = true;
                 break;
             }
