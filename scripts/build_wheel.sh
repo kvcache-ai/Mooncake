@@ -369,6 +369,7 @@ MIGRATED_PYTHON_MODULES=(
     engine.pyi
     structured_object_store.py
     _structured_ranges.py
+    _tensor_destination.py
     _fast_copy.c
     http_metadata_server.py
     _launcher.py
