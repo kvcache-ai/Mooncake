@@ -32,6 +32,8 @@ set_target_properties(tent_metrics PROPERTIES INSTALL_RPATH "$ORIGIN")
 target_link_libraries(
   tent_metrics PUBLIC tent_common tent_interface yalantinglibs::yalantinglibs
                       glog::glog pthread)
+target_include_directories(
+  tent_metrics PRIVATE ${TENT_REPOSITORY_ROOT}/mooncake-common/include)
 target_compile_definitions(
   tent_metrics PRIVATE TENT_BUILD_VERSION="${TENT_BUILD_VERSION}"
                        TENT_GIT_COMMIT="${TENT_GIT_COMMIT}")

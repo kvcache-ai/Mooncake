@@ -1,3 +1,6 @@
+// Reuse one refresh result, including failure, within a single read operation.
+type ReadableRuntimeRefresh = std::cell::OnceCell<Result<BTreeSet<ClientRuntimeId>>>;
+
 const TENANT_LOCAL_EVICTION_CANDIDATE_BATCH_SIZE: usize = 32;
 const PARALLEL_CHECKSUM_MIN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PARALLEL_CHECKSUM_WORKERS: usize = 16;
@@ -16,14 +19,16 @@ impl StoreClient {
         reservations: &[mooncake_store_core::SegmentReservation],
         reason: &str,
     ) {
-        if let Err(error) = self.release_reserved_allocations(targets, reservations) {
+        if targets.len() != reservations.len() {
             warn!(
                 runtime = %self.lease.runtime,
-                error = %error,
+                targets = targets.len(),
+                reservations = reservations.len(),
                 reason,
-                "failed to release reserved allocations"
+                "rollback target and reservation counts differ"
             );
         }
+        self.release_reservations_or_enqueue(reservations, reason);
     }
 
     fn load_tenant_quota_policies(
@@ -418,7 +423,7 @@ impl StoreClient {
         options: PutObjectCurrentOptions<'_>,
     ) -> Result<ObjectRoute> {
         self.ensure_local_memory()?;
-        self.flush_due_reclaims()?;
+        self.flush_due_reclaims_best_effort();
         let tenant = object_id.scope.tenant.as_str();
         let key = object_id.logical_key.as_str();
         let scoped_key = mooncake_store_core::ObjectKey::from_logical_id(object_id);
@@ -456,7 +461,7 @@ impl StoreClient {
         let mut attempt = 0usize;
         loop {
             attempt = attempt.saturating_add(1);
-            self.flush_due_reclaims()?;
+            self.flush_due_reclaims_best_effort();
             let quota_reservation = self.reserve_tenant_quota_for_put(
                 object_id,
                 &scoped_key,
@@ -473,10 +478,41 @@ impl StoreClient {
             let (targets, reservations) = match reserve_result {
                 Ok(reserved) => reserved,
                 Err(error) => {
-                    let _ = self.abort_tenant_quota_reservation(
+                    let quota_abort = self.abort_tenant_quota_reservation(
                         quota_reservation.as_ref(),
                         "allocation_reserve_failed",
                     );
+                    if attempt < max_write_attempts
+                        && self.should_retry_put_after_reservation_failure(&error, &policy)
+                    {
+                        quota_abort?;
+                        match refresh_live_client_cache(
+                            self.metadata.as_ref(),
+                            &self.live_client_cache,
+                            "live_client_snapshot_put_reserve_failure",
+                        ) {
+                            Ok(_) => {
+                                debug!(
+                                    runtime = %self.lease.runtime,
+                                    tenant,
+                                    key,
+                                    attempt,
+                                    max_write_attempts,
+                                    error = %error,
+                                    "retrying put after placement reservation failure and membership refresh"
+                                );
+                                continue;
+                            }
+                            Err(refresh_error) => debug!(
+                                runtime = %self.lease.runtime,
+                                tenant,
+                                key,
+                                error = %error,
+                                refresh_error = %refresh_error,
+                                "membership refresh failed after placement reservation failure"
+                            ),
+                        }
+                    }
                     return Err(error);
                 }
             };
@@ -552,6 +588,7 @@ impl StoreClient {
                     .map(|(priority, (target, offset))| ReplicaRoute {
                         owner: target.storage_runtime.clone(),
                         segment_name: target.segment_name.clone(),
+                        allocation_id: Some(reservations[priority].allocation_id),
                         offset: Some(*offset),
                         segment_offset: reservations[priority].offset_bytes,
                         length: value.len() as u64,
@@ -592,11 +629,28 @@ impl StoreClient {
                 "route_publish_cas_complete"
             );
             cas_tracker.finish(&cas_result, 0);
-            let mut cas = cas_result?;
+            let mut cas = match cas_result {
+                Ok(cas) => cas,
+                Err(error) => {
+                    self.release_only_legacy_reservations_after_unknown_route_publish(
+                        &reservations,
+                        "put_stage_route_compare_and_swap_outcome_unknown",
+                    );
+                    let _ = self.abort_tenant_quota_reservation(
+                        quota_reservation.as_ref(),
+                        "put_stage_route_compare_and_swap_outcome_unknown",
+                    );
+                    return Err(error);
+                }
+            };
             if !cas.applied && expected_version.is_none() && cas.current.is_none() {
+                if cas.delete_version.is_none() && cas.version_floor.is_some() {
+                    registry::record_delete_marker_event("legacy_floor_retry", 1);
+                }
                 let retry_version = cas
-                    .version_floor
-                    .map(|floor| floor.next())
+                    .delete_version
+                    .or(cas.version_floor)
+                    .map(|version| version.next())
                     .unwrap_or_else(|| next_route_version(None, &self.route_ops(), &scoped_key));
                 if retry_version > route.version {
                     route.version = retry_version;
@@ -613,7 +667,20 @@ impl StoreClient {
                         },
                         retry_started.elapsed(),
                     );
-                    cas = retry_result?;
+                    cas = match retry_result {
+                        Ok(cas) => cas,
+                        Err(error) => {
+                            self.release_only_legacy_reservations_after_unknown_route_publish(
+                                &reservations,
+                                "put_stage_route_floor_retry_outcome_unknown",
+                            );
+                            let _ = self.abort_tenant_quota_reservation(
+                                quota_reservation.as_ref(),
+                                "put_stage_route_floor_retry_outcome_unknown",
+                            );
+                            return Err(error);
+                        }
+                    };
                 }
             }
             if !cas.applied {
@@ -1085,7 +1152,7 @@ impl StoreClient {
         plan: &ExplicitMigrationPlan,
     ) -> Result<ObjectRoute> {
         self.ensure_local_memory()?;
-        self.flush_due_reclaims()?;
+        self.flush_due_reclaims_best_effort();
 
         let current = self
             .route_ops()
@@ -1135,6 +1202,7 @@ impl StoreClient {
             .map(|(priority, (target, offset))| ReplicaRoute {
                 owner: target.storage_runtime.clone(),
                 segment_name: target.segment_name.clone(),
+                allocation_id: Some(reservations[priority].allocation_id),
                 offset: Some(*offset),
                 segment_offset: reservations[priority].offset_bytes,
                 length: payload.len() as u64,
@@ -1183,10 +1251,9 @@ impl StoreClient {
             {
                 Ok(cas) => cas,
                 Err(error) => {
-                    self.best_effort_release_reserved_allocations(
-                        &targets,
+                    self.release_only_legacy_reservations_after_unknown_route_publish(
                         &reservations,
-                        "explicit_migration_route_cas_error",
+                        "explicit_migration_route_cas_outcome_unknown",
                     );
                     return Err(error);
                 }
@@ -1545,6 +1612,11 @@ impl StoreClient {
                 },
             ) {
                 Ok(next) => {
+                    refresh_live_client_cache(
+                        self.metadata.as_ref(),
+                        &self.live_client_cache,
+                        "live_client_snapshot_after_drain_route_publish",
+                    )?;
                     writer.ensure_object_route_at_least(&next)?;
                     if let Err(error) = self.reclaim_route(&confirmed, ReclaimMode::Immediate) {
                         warn!(
@@ -1657,6 +1729,11 @@ impl StoreClient {
                 },
             ) {
                 Ok(next) => {
+                    refresh_live_client_cache(
+                        self.metadata.as_ref(),
+                        &self.live_client_cache,
+                        "live_client_snapshot_after_drain_route_publish",
+                    )?;
                     writer.ensure_object_route_at_least(&next)?;
                     if let Err(error) = self.reclaim_route(&confirmed, ReclaimMode::Immediate) {
                         warn!(
@@ -1712,11 +1789,21 @@ impl StoreClient {
             })
     }
 
-    fn current_owned_allocations(&self) -> Result<BTreeSet<AllocationSpan>> {
+    fn current_owned_allocations(
+        &self,
+        previous_owner_scan: mooncake_store_core::RouteOwnerScanStatus,
+    ) -> Result<BTreeSet<AllocationSpan>> {
+        if previous_owner_scan == mooncake_store_core::RouteOwnerScanStatus::Incomplete {
+            return Err(StoreError::Transport(
+                "owner route scan incomplete; stale allocation reclamation is deferred"
+                    .to_string(),
+            ));
+        }
         let mut allocations = BTreeSet::new();
         let owner = self.lease.runtime.clone();
-        self.route_ops()
-            .visit_routes_by_replica_owner(&owner, &mut |route| {
+        let scan_status = self
+            .route_ops()
+            .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
                 let object_id = self.route_object_id(&route)?;
                 let tenant = object_id.scope.tenant;
                 let key = object_id.logical_key;
@@ -1739,6 +1826,12 @@ impl StoreClient {
                 }
                 Ok(())
             })?;
+        if scan_status == mooncake_store_core::RouteOwnerScanStatus::Incomplete {
+            return Err(StoreError::Transport(
+                "owner route scan incomplete; stale allocation reclamation is deferred"
+                    .to_string(),
+            ));
+        }
         Ok(allocations)
     }
 
@@ -1781,12 +1874,14 @@ impl StoreClient {
         &self,
         live_allocations: &BTreeSet<AllocationSpan>,
     ) -> Result<usize> {
+        let recovered_pending_publications =
+            self.storage_owner.recover_due_pending_publications()?;
         let stale = self
             .allocator
             .lock()
             .stale_allocations(live_allocations, now_ms());
         if stale.is_empty() {
-            return Ok(0);
+            return Ok(recovered_pending_publications);
         }
         let releases = stale
             .iter()
@@ -1795,10 +1890,11 @@ impl StoreClient {
                 segment_name: allocation.segment_name.clone(),
                 offset_bytes: allocation.offset_bytes,
                 length_bytes: allocation.length_bytes,
+                allocation_id: 0,
             })
             .collect::<Vec<_>>();
         self.release_segment_allocations_batch(&releases)?;
-        Ok(stale.len())
+        Ok(recovered_pending_publications.saturating_add(stale.len()))
     }
 
     fn retire_empty_draining_segments(&self) -> Result<()> {
@@ -1891,8 +1987,9 @@ impl StoreClient {
             self.pin_draining_lease_for_evacuation()?;
             let owner = self.lease.runtime.clone();
             let mut had_routes = false;
-            self.route_ops()
-                .visit_routes_by_replica_owner(&owner, &mut |route| {
+            let owner_scan_status = self
+                .route_ops()
+                .visit_routes_by_replica_owner_with_status(&owner, &mut |route| {
                     had_routes = true;
                     if migrate_route(&route)? {
                         migrated = migrated.saturating_add(1);
@@ -1900,8 +1997,7 @@ impl StoreClient {
                     Ok(())
                 })?;
 
-            flush_reclaims(self)?;
-            let live_allocations = self.current_owned_allocations()?;
+            let live_allocations = self.current_owned_allocations(owner_scan_status)?;
             let _ = self.release_stale_local_allocations(&live_allocations)?;
             flush_reclaims(self)?;
             self.retire_empty_draining_segments()?;
@@ -1982,6 +2078,7 @@ impl StoreClient {
 
         let local_segments = self.local_storage_segments();
         let readable_runtimes = self.readable_runtime_set(false)?;
+        let refreshed_readable_runtimes = ReadableRuntimeRefresh::new();
 
         let needs_refresh = routes.iter().filter_map(Option::as_ref).any(|route| {
             Self::select_readable_replica(
@@ -1993,9 +2090,9 @@ impl StoreClient {
             .is_none()
         });
         let readable_runtimes = if needs_refresh {
-            self.readable_runtime_set(true)?
+            self.refresh_readable_runtimes_once(&refreshed_readable_runtimes)?
         } else {
-            readable_runtimes
+            &readable_runtimes
         };
 
         for route in &mut routes {
@@ -2006,7 +2103,7 @@ impl StoreClient {
                 candidate,
                 &self.lease.runtime,
                 &local_segments,
-                &readable_runtimes,
+                readable_runtimes,
             ) else {
                 if cold_tier::materialized_cold_backing(candidate).is_some() {
                     continue;
@@ -2020,14 +2117,18 @@ impl StoreClient {
                 .min_by_key(|candidate| candidate.priority)
                 .is_some_and(|primary| primary.owner != replica.owner)
             {
-                self.prune_unreadable_replicas_best_effort(candidate, &readable_runtimes);
+                self.prune_unreadable_replicas_best_effort(
+                    candidate,
+                    readable_runtimes,
+                    &refreshed_readable_runtimes,
+                );
             }
         }
 
         self.report_readable_route_hits_best_effort(
             routes.iter().filter_map(Option::as_ref),
             &local_segments,
-            &readable_runtimes,
+            readable_runtimes,
             false,
         );
         Ok(routes)
@@ -2082,11 +2183,42 @@ impl StoreClient {
             .unwrap_or_default()
     }
 
+    fn refresh_readable_runtimes_once<'a>(
+        &self,
+        refresh: &'a ReadableRuntimeRefresh,
+    ) -> Result<&'a BTreeSet<ClientRuntimeId>> {
+        refresh
+            .get_or_init(|| self.readable_runtime_set(true))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     fn prune_unreadable_replicas_best_effort(
         &self,
         route: &ObjectRoute,
         readable_runtimes: &BTreeSet<ClientRuntimeId>,
+        refresh: &ReadableRuntimeRefresh,
     ) {
+        // A healthy non-primary selection is load balancing, not evidence of a stale owner.
+        if route
+            .replicas
+            .iter()
+            .all(|replica| readable_runtimes.contains(&replica.owner))
+        {
+            return;
+        }
+        let readable_runtimes = match self.refresh_readable_runtimes_once(refresh) {
+            Ok(readable_runtimes) => readable_runtimes,
+            Err(error) => {
+                debug!(
+                    runtime = %self.lease.runtime,
+                    key = %route.key.0,
+                    error = %error,
+                    "skipping route prune because membership refresh failed"
+                );
+                return;
+            }
+        };
         let filtered = route
             .replicas
             .iter()
@@ -2140,6 +2272,18 @@ impl StoreClient {
             && left.length == right.length
     }
 
+    fn should_retry_put_after_reservation_failure(
+        &self,
+        error: &StoreError,
+        policy: &ResolvedReplicationPolicy,
+    ) -> bool {
+        policy.required_preferred_segments.is_empty()
+            && matches!(
+                error,
+                StoreError::Transport(_) | StoreError::NotFound(_) | StoreError::InvalidState(_)
+            )
+    }
+
     fn should_retry_put_after_write_failure(
         &self,
         error: &StoreError,
@@ -2174,12 +2318,24 @@ impl StoreClient {
                 }
             }
         }
-        for runtime in failed_runtimes {
+        if failed_runtimes.len() == 1 {
+            let runtime = failed_runtimes
+                .into_iter()
+                .next()
+                .expect("single failed runtime checked above");
             eprintln!(
                 "[mooncake-store] marking remote write target suspect runtime={} context={} error={}",
                 runtime, context, error
             );
             self.mark_runtime_suspect(&runtime, context);
+        } else if !failed_runtimes.is_empty() {
+            debug!(
+                runtime = %self.lease.runtime,
+                targets = failed_runtimes.len(),
+                context,
+                error = %error,
+                "ambiguous remote write failure invalidated segment caches without quarantining every target"
+            );
         }
         let _ = refresh_live_client_cache(
             self.metadata.as_ref(),
@@ -2257,7 +2413,8 @@ impl StoreClient {
             .min_by_key(|candidate| candidate.priority)
             .is_some_and(|primary| primary.owner != entry.replica.owner)
         {
-            self.prune_unreadable_replicas_best_effort(&entry.route, readable_runtimes);
+            let refresh = ReadableRuntimeRefresh::from(Ok(readable_runtimes.clone()));
+            self.prune_unreadable_replicas_best_effort(&entry.route, readable_runtimes, &refresh);
         }
     }
 
@@ -2273,19 +2430,15 @@ impl StoreClient {
         &self,
         entry: &mut ResolvedObject,
     ) -> Result<bool> {
-        let _ = refresh_live_client_cache(
-            self.metadata.as_ref(),
-            &self.live_client_cache,
-            "live_client_snapshot_read_route_refresh",
-        );
         let local_segments = self.local_storage_segments();
-        let readable_runtimes = self.readable_runtime_set(true)?;
         let Some(route) = self.query_route_in_tenant(&entry.tenant, &entry.key)? else {
             return Ok(false);
         };
         if route.state != RouteState::Active {
             return Ok(false);
         }
+        // Membership used for pruning must be fetched after the route it validates.
+        let readable_runtimes = self.readable_runtime_set(true)?;
         let Some(replica) = Self::select_readable_replica(
             &route,
             &self.lease.runtime,
@@ -2352,29 +2505,36 @@ impl StoreClient {
         route: Option<ObjectRoute>,
         local_segments: &BTreeSet<SegmentName>,
         readable_runtimes: &BTreeSet<ClientRuntimeId>,
+        refresh: &ReadableRuntimeRefresh,
     ) -> Result<ResolvedObject> {
-        let route = route.ok_or_else(|| {
-            StoreError::NotFound(format!("tenant={tenant} key={logical_key}"))
-        })?;
+        // Ranged reads load routes lazily. Only a refresh initiated after this
+        // route was loaded can authorize pruning its replicas.
+        let can_prune = refresh.get().is_none();
+        let route = route
+            .ok_or_else(|| StoreError::NotFound(format!("tenant={tenant} key={logical_key}")))?;
         if route.state != RouteState::Active {
             return Err(StoreError::NotFound(format!(
                 "tenant={tenant} key={logical_key} is not readable"
             )));
         }
+        let readable_runtimes = refresh
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .unwrap_or(readable_runtimes);
         let (replica, readable_for_route) = match Self::select_readable_replica(
             &route,
             &self.lease.runtime,
             local_segments,
             readable_runtimes,
         ) {
-            Some(replica) => (replica, readable_runtimes.clone()),
+            Some(replica) => (replica, readable_runtimes),
             None => {
-                let refreshed_readable = self.readable_runtime_set(true)?;
+                let refreshed_readable = self.refresh_readable_runtimes_once(refresh)?;
                 match Self::select_readable_replica(
                     &route,
                     &self.lease.runtime,
                     local_segments,
-                    &refreshed_readable,
+                    refreshed_readable,
                 ) {
                     Some(replica) => (replica, refreshed_readable),
                     None if cold_tier::cold_tier_enabled() => {
@@ -2382,7 +2542,7 @@ impl StoreClient {
                             route,
                             tenant,
                             logical_key,
-                            &refreshed_readable,
+                            refreshed_readable,
                         );
                     }
                     None => {
@@ -2393,20 +2553,21 @@ impl StoreClient {
                 }
             }
         };
-        if route
-            .replicas
-            .iter()
-            .min_by_key(|candidate| candidate.priority)
-            .is_some_and(|primary| primary.owner != replica.owner)
+        if can_prune
+            && route
+                .replicas
+                .iter()
+                .min_by_key(|candidate| candidate.priority)
+                .is_some_and(|primary| primary.owner != replica.owner)
         {
-            self.prune_unreadable_replicas_best_effort(&route, &readable_for_route);
+            self.prune_unreadable_replicas_best_effort(&route, readable_for_route, refresh);
         }
         let fallback_replicas = Self::fallback_replicas_for_route(
             &route,
             &replica,
             &self.lease.runtime,
             local_segments,
-            &readable_for_route,
+            readable_for_route,
         );
         Ok(ResolvedObject {
             tenant: tenant.to_string(),
@@ -2448,6 +2609,7 @@ impl StoreClient {
                 })?;
             let local_segments = self.local_storage_segments();
             let readable_runtimes = self.readable_runtime_set(false)?;
+            let refreshed_readable_runtimes = ReadableRuntimeRefresh::new();
             let mut resolved = Vec::with_capacity(objects.len());
             let mut resolved_indices = Vec::with_capacity(objects.len());
             for (index, (((tenant, _scoped), object), route)) in scoped
@@ -2466,20 +2628,25 @@ impl StoreClient {
                             object.key
                         )));
                     }
+                    let readable_runtimes = refreshed_readable_runtimes
+                        .get()
+                        .and_then(|result| result.as_ref().ok())
+                        .unwrap_or(&readable_runtimes);
                     let (replica, readable_for_route) = match Self::select_readable_replica(
                         &route,
                         &self.lease.runtime,
                         &local_segments,
-                        &readable_runtimes,
+                        readable_runtimes,
                     ) {
-                        Some(replica) => (replica, readable_runtimes.clone()),
+                        Some(replica) => (replica, readable_runtimes),
                         None => {
-                            let refreshed_readable = self.readable_runtime_set(true)?;
+                            let refreshed_readable =
+                                self.refresh_readable_runtimes_once(&refreshed_readable_runtimes)?;
                             match Self::select_readable_replica(
                                 &route,
                                 &self.lease.runtime,
                                 &local_segments,
-                                &refreshed_readable,
+                                refreshed_readable,
                             ) {
                                 Some(replica) => (replica, refreshed_readable),
                                 None => {
@@ -2487,7 +2654,7 @@ impl StoreClient {
                                         route,
                                         &tenant,
                                         object.key,
-                                        &readable_runtimes,
+                                        readable_runtimes,
                                     );
                                 }
                             }
@@ -2499,14 +2666,18 @@ impl StoreClient {
                         .min_by_key(|candidate| candidate.priority)
                         .is_some_and(|primary| primary.owner != replica.owner)
                     {
-                        self.prune_unreadable_replicas_best_effort(&route, &readable_for_route);
+                        self.prune_unreadable_replicas_best_effort(
+                            &route,
+                            readable_for_route,
+                            &refreshed_readable_runtimes,
+                        );
                     }
                     let fallback_replicas = Self::fallback_replicas_for_route(
                         &route,
                         &replica,
                         &self.lease.runtime,
                         &local_segments,
-                        &readable_for_route,
+                        readable_for_route,
                     );
                     Ok(ResolvedObject {
                         tenant: tenant.to_string(),
@@ -3645,6 +3816,7 @@ impl StoreClient {
                     resolved[index].replica = ReplicaRoute {
                         owner: batch.owner_lease.runtime.clone(),
                         segment_name: segment_name.clone(),
+                        allocation_id: None,
                         offset: absolute_offset,
                         segment_offset: reply.segment_offset,
                         length: reply.length,
@@ -3932,6 +4104,7 @@ impl StoreClient {
                         resolved[index].replica = ReplicaRoute {
                             owner: batch.owner_lease.runtime.clone(),
                             segment_name: segment_name.clone(),
+                            allocation_id: None,
                             offset: absolute_offset,
                             segment_offset: reply.segment_offset,
                             length: reply.length,
@@ -5906,8 +6079,8 @@ impl StoreClient {
                         return Err(error);
                     }
                     self.mark_runtime_suspect(&failed_owner, "route_read_replica_failed");
-                    let pruned_runtimes = self.readable_runtime_set(true)?;
-                    self.maybe_prune_route_after_failover(resolved, &pruned_runtimes);
+                    let readable_runtimes = self.readable_runtime_set(false)?;
+                    self.maybe_prune_route_after_failover(resolved, &readable_runtimes);
                     debug!(
                         runtime = %self.lease.runtime,
                         tenant = %resolved.tenant,
@@ -6340,6 +6513,7 @@ mod runtime_io_tests {
         ReplicaRoute {
             owner: ClientRuntimeId::new("test-runtime", ClientEpoch(0)),
             segment_name: SegmentName::new(segment_name),
+            allocation_id: None,
             offset: Some(offset),
             segment_offset,
             length,

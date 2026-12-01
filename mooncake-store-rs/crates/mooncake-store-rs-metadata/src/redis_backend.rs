@@ -862,6 +862,7 @@ const MAX_REDIS_CONNECTION_POOL_SIZE: usize = 256;
 const MAX_REDIS_LIST_ITEMS: usize = 4096;
 const MAX_REDIS_SCAN_PAGES: usize = 64;
 const REDIS_SCAN_COUNT: usize = 256;
+const ROUTE_READ_PIPELINE_SIZE: usize = 256;
 const DEFAULT_TENANT_QUOTA_TERMINAL_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug)]
@@ -968,9 +969,12 @@ struct RedisConnectionLease<'a> {
 
 impl RedisConnectionPool {
     fn new(client: redis::Client) -> Self {
-        let slots = (0..redis_connection_pool_size())
-            .map(|_| Mutex::new(None))
-            .collect();
+        Self::with_size(client, redis_connection_pool_size())
+    }
+
+    fn with_size(client: redis::Client, size: usize) -> Self {
+        assert!(size > 0, "redis connection pool must not be empty");
+        let slots = (0..size).map(|_| Mutex::new(None)).collect();
         Self {
             client,
             slots,
@@ -2027,6 +2031,7 @@ impl MetadataBackend for RedisMetadataBackend {
                 segment_name: segment.clone(),
                 offset_bytes: result.1 as u64,
                 length_bytes,
+                allocation_id: 0,
             }),
             _ if result.1 == -1 => Err(StoreError::NotFound(key)),
             _ if result.1 == -2 => Err(StoreError::InvalidState(format!(
@@ -2079,6 +2084,38 @@ impl MetadataBackend for RedisMetadataBackend {
         payload
             .map(|payload| serde_json::from_str(&payload).map_err(json_error))
             .transpose()
+    }
+
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        let mut routes = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(ROUTE_READ_PIPELINE_SIZE) {
+            let mut pipeline = redis::pipe();
+            for key in chunk {
+                pipeline
+                    .cmd("HGET")
+                    .arg(self.keyspace.object(key))
+                    .arg("payload");
+            }
+            let payloads: Vec<Option<String>> = self
+                .query_readonly("redis hget route payloads", |connection| {
+                    pipeline.query(connection)
+                })?;
+            if payloads.len() != chunk.len() {
+                return Err(StoreError::Metadata(format!(
+                    "Redis route pipeline returned {} replies for {} keys",
+                    payloads.len(),
+                    chunk.len()
+                )));
+            }
+            for payload in payloads {
+                routes.push(
+                    payload
+                        .map(|value| serde_json::from_str(&value).map_err(json_error))
+                        .transpose()?,
+                );
+            }
+        }
+        Ok(routes)
     }
 
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>> {
@@ -3229,7 +3266,7 @@ mod tests {
         redis_connection_pool_size, redis_error_diagnostic_hint, redis_io_timeout,
         redis_retry_attempts, redis_retry_delay, resolve_redis_auth, scan_keys_bounded,
         should_log_redis_diagnostic_occurrence, should_retry_readonly_redis_error,
-        MetadataKeyspace, RedisMetadataBackend, RedisMetadataConfig,
+        MetadataKeyspace, RedisConnectionPool, RedisMetadataBackend, RedisMetadataConfig,
         DEFAULT_REDIS_AUTH_PROBE_TIMEOUT, DEFAULT_REDIS_CONNECTION_POOL_SIZE,
         DEFAULT_REDIS_CONNECT_TIMEOUT, DEFAULT_REDIS_IO_TIMEOUT, DEFAULT_REDIS_RETRY_ATTEMPTS,
         DEFAULT_REDIS_RETRY_DELAY, DEFAULT_TENANT_QUOTA_TERMINAL_TTL,
@@ -3399,6 +3436,7 @@ mod tests {
             replicas: vec![ReplicaRoute {
                 owner: sample_runtime(),
                 segment_name: SegmentName::new("segment-a"),
+                allocation_id: None,
                 offset: Some(32),
                 segment_offset: 32,
                 length: 12,
@@ -4177,6 +4215,84 @@ mod tests {
             .zrange(keyspace.client_lease_expiry_index(), 0, -1)
             .expect("expiry index read should succeed");
         assert_eq!(expiry_members, vec![keyspace.client(&lease.runtime)]);
+    }
+
+    #[test]
+    fn redis_cold_backing_continuation_survives_index_backfill_and_cursor_delete() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let keyspace = MetadataKeyspace::new("test/redis-cold-continuation");
+        let backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url()).keyspace(keyspace.clone()),
+        )
+        .unwrap();
+        for key in ["c-cold", "a-cold", "b-cold"] {
+            let mut route = sample_route(1);
+            route.key = ObjectKey::new(key);
+            route.cold_backing = Some(mooncake_store_core::ColdBackingRoute {
+                owner: sample_runtime(),
+                cold_tier_id: "cold-device".to_string(),
+                object_locator: key.to_string(),
+                length: 12,
+                checksum: None,
+                state: mooncake_store_core::ColdBackingState::Materialized,
+                replicas: vec![],
+            });
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&route.key, None, Some(&route))
+                    .unwrap()
+                    .applied
+            );
+        }
+        let client = redis::Client::open(server.url()).unwrap();
+        let mut connection = client.get_connection().unwrap();
+        // Exercise normal indexing and missing-index repair separately.
+        for repair in [false, true] {
+            if repair {
+                connection
+                    .del::<_, ()>(keyspace.object_cold_tier_device_index("cold-device"))
+                    .unwrap();
+            }
+            let mut filter = mooncake_store_core::ColdBackingRouteFilter {
+                device_id: Some("cold-device".to_string()),
+                limit: Some(1),
+                ..Default::default()
+            };
+            for key in ["a-cold", "b-cold", "c-cold"] {
+                let page = backend.list_object_routes_by_cold_backing(&filter).unwrap();
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].key, ObjectKey::new(key));
+                filter.after_key = Some(page[0].key.clone());
+            }
+            assert!(backend
+                .list_object_routes_by_cold_backing(&filter)
+                .unwrap()
+                .is_empty());
+        }
+        // The global path has no device/owner/state index and must also page.
+        let first = backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(first[0].key, ObjectKey::new("a-cold"));
+        assert!(
+            backend
+                .compare_and_swap_object_route(&first[0].key, Some(first[0].version), None)
+                .unwrap()
+                .applied
+        );
+        let next = backend
+            .list_object_routes_by_cold_backing(&mooncake_store_core::ColdBackingRouteFilter {
+                after_key: Some(first[0].key.clone()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(next[0].key, ObjectKey::new("b-cold"));
     }
 
     #[test]
@@ -5983,6 +6099,44 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn redis_batch_route_lookup_preserves_order_duplicates_and_misses() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let backend = RedisMetadataBackend::new(RedisMetadataConfig::new(server.url())).unwrap();
+        let mut inputs = vec![ObjectKey::new("missing"); super::ROUTE_READ_PIPELINE_SIZE + 2];
+        for (index, name) in [(0, "first"), (1, "second")] {
+            let key = ObjectKey::new(name);
+            let mut route = sample_route(1);
+            route.key = key.clone();
+            assert!(
+                backend
+                    .compare_and_swap_object_route(&key, None, Some(&route))
+                    .unwrap()
+                    .applied
+            );
+            inputs[index] = key;
+        }
+        *inputs.last_mut().unwrap() = inputs[0].clone();
+        assert!(backend.get_object_routes(&[]).unwrap().is_empty());
+        let other = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url()).keyspace(MetadataKeyspace::new("other")),
+        )
+        .unwrap();
+        assert_eq!(
+            other.get_object_routes(&inputs[..2]).unwrap(),
+            vec![None, None]
+        );
+        for keys in [&inputs[..1], inputs.as_slice()] {
+            let expected: Vec<_> = keys
+                .iter()
+                .map(|key| backend.get_object_route(key).unwrap())
+                .collect();
+            assert_eq!(backend.get_object_routes(keys).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn redis_backend_concurrent_route_cas_only_one_wins() {
         let Some(server) = RedisTestServer::start() else {
             return;
@@ -6024,6 +6178,33 @@ mod tests {
             wins.load(std::sync::atomic::Ordering::Relaxed),
             1,
             "exactly one insert CAS must win"
+        );
+    }
+
+    #[test]
+    fn redis_backend_route_cas_completes_with_single_connection() {
+        let Some(server) = RedisTestServer::start() else {
+            return;
+        };
+        let mut backend = RedisMetadataBackend::new(
+            RedisMetadataConfig::new(server.url())
+                .keyspace(MetadataKeyspace::new("test/redis-single-connection-cas")),
+        )
+        .expect("redis backend");
+        let client = redis::Client::open(server.url()).expect("redis client");
+        backend.connection_pool = Arc::new(RedisConnectionPool::with_size(client, 1));
+
+        let key = ObjectKey::new("single-connection-key");
+        let mut route = sample_route(1);
+        route.key = key.clone();
+        let result = backend
+            .compare_and_swap_object_route(&key, None, Some(&route))
+            .expect("CAS must not require a second pooled connection");
+
+        assert!(result.applied);
+        assert_eq!(
+            backend.get_object_route(&key).unwrap().unwrap().version,
+            RouteVersion(1)
         );
     }
 

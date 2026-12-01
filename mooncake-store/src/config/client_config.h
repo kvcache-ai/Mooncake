@@ -70,6 +70,15 @@ struct ClientConfig {
     }
 
     tl::expected<void, ErrorCode> Validate() const {
+        constexpr int64_t max_prefetch_seconds =
+            std::numeric_limits<int64_t>::max() / 1000;
+        if (ssd_prefetch_cooldown_sec < 0 || ssd_prefetch_dedup_ttl_sec < 0 ||
+            ssd_prefetch_cooldown_sec > max_prefetch_seconds ||
+            ssd_prefetch_dedup_ttl_sec > max_prefetch_seconds) {
+            LOG(ERROR) << "SSD prefetch durations must be non-negative seconds "
+                          "representable in milliseconds";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
         if (local_hostname.empty()) {
             LOG(ERROR) << "local_hostname is empty";
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
