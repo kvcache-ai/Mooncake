@@ -1,0 +1,278 @@
+{
+  "format": "mooncake-master-profile-v1",
+  "model": "fast25-toolagent",
+  "source": "FAST25",
+  "desensitized": true,
+  "key_bytes": 64,
+  "object_bytes": 24576,
+  "keys_per_clone": 183300,
+  "amplify_for_100m": 546,
+  "read_hit_ratio": 0.5525,
+  "prefix_probe_ratio": 0.0,
+  "prefix_probe_hit_ratio": 0.0,
+  "hot_key_fraction": 0.1774,
+  "hot_access_prob": 0.8,
+  "put_batch_pmf": [
+    {
+      "size": 2,
+      "weight": 18409
+    },
+    {
+      "size": 10,
+      "weight": 1777
+    },
+    {
+      "size": 18,
+      "weight": 973
+    },
+    {
+      "size": 25,
+      "weight": 582
+    },
+    {
+      "size": 32,
+      "weight": 450
+    },
+    {
+      "size": 39,
+      "weight": 278
+    },
+    {
+      "size": 46,
+      "weight": 191
+    },
+    {
+      "size": 53,
+      "weight": 146
+    },
+    {
+      "size": 60,
+      "weight": 110
+    },
+    {
+      "size": 67,
+      "weight": 76
+    },
+    {
+      "size": 74,
+      "weight": 57
+    },
+    {
+      "size": 81,
+      "weight": 48
+    },
+    {
+      "size": 88,
+      "weight": 26
+    },
+    {
+      "size": 94,
+      "weight": 25
+    },
+    {
+      "size": 102,
+      "weight": 26
+    },
+    {
+      "size": 110,
+      "weight": 15
+    },
+    {
+      "size": 117,
+      "weight": 18
+    },
+    {
+      "size": 126,
+      "weight": 20
+    },
+    {
+      "size": 132,
+      "weight": 14
+    },
+    {
+      "size": 140,
+      "weight": 13
+    },
+    {
+      "size": 147,
+      "weight": 11
+    },
+    {
+      "size": 156,
+      "weight": 10
+    },
+    {
+      "size": 168,
+      "weight": 10
+    },
+    {
+      "size": 178,
+      "weight": 8
+    },
+    {
+      "size": 189,
+      "weight": 16
+    },
+    {
+      "size": 210,
+      "weight": 10
+    },
+    {
+      "size": 222,
+      "weight": 12
+    },
+    {
+      "size": 234,
+      "weight": 17
+    },
+    {
+      "size": 244,
+      "weight": 2
+    }
+  ],
+  "get_batch_pmf": [
+    {
+      "size": 3,
+      "weight": 11449
+    },
+    {
+      "size": 12,
+      "weight": 9796
+    },
+    {
+      "size": 15,
+      "weight": 874
+    },
+    {
+      "size": 21,
+      "weight": 318
+    },
+    {
+      "size": 28,
+      "weight": 281
+    },
+    {
+      "size": 34,
+      "weight": 200
+    },
+    {
+      "size": 39,
+      "weight": 126
+    },
+    {
+      "size": 46,
+      "weight": 115
+    },
+    {
+      "size": 52,
+      "weight": 105
+    },
+    {
+      "size": 57,
+      "weight": 68
+    },
+    {
+      "size": 63,
+      "weight": 49
+    },
+    {
+      "size": 69,
+      "weight": 24
+    },
+    {
+      "size": 76,
+      "weight": 25
+    },
+    {
+      "size": 82,
+      "weight": 19
+    },
+    {
+      "size": 87,
+      "weight": 13
+    },
+    {
+      "size": 94,
+      "weight": 11
+    },
+    {
+      "size": 99,
+      "weight": 17
+    },
+    {
+      "size": 106,
+      "weight": 10
+    },
+    {
+      "size": 113,
+      "weight": 13
+    },
+    {
+      "size": 119,
+      "weight": 14
+    },
+    {
+      "size": 129,
+      "weight": 15
+    },
+    {
+      "size": 138,
+      "weight": 7
+    },
+    {
+      "size": 146,
+      "weight": 17
+    },
+    {
+      "size": 158,
+      "weight": 9
+    },
+    {
+      "size": 172,
+      "weight": 9
+    },
+    {
+      "size": 185,
+      "weight": 7
+    },
+    {
+      "size": 201,
+      "weight": 8
+    },
+    {
+      "size": 235,
+      "weight": 5
+    }
+  ],
+  "prefix_probe_pmf": [
+    {
+      "size": 1,
+      "weight": 1
+    }
+  ],
+  "arrival_us": {
+    "intra_burst_p50": 1,
+    "intra_burst_p99": 3001000,
+    "burst_gap_prob": 0.0499,
+    "burst_gap_us": 3000000
+  },
+  "block_tokens": 64,
+  "provenance": {
+    "converter": "trace_to_profile.py",
+    "version": "1",
+    "trace": "toolagent_trace.jsonl",
+    "trace_url": "FAST25-release/traces/toolagent_trace.jsonl",
+    "licence": "see the Mooncake FAST25-release directory",
+    "trace_sha256": "48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71",
+    "rows": 23608,
+    "read_share_key": 0.5525,
+    "read_share_batch": 0.5027,
+    "session_field": null,
+    "replay": "gateway",
+    "nodes": null,
+    "local_share": null,
+    "sticky": null,
+    "global_share": null,
+    "seed": 0
+  }
+}

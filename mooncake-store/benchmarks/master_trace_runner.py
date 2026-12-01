@@ -253,6 +253,7 @@ def run_once(args, side, master, rpc_port, metrics_port, bench, run_index):
         f"--rpc_thread_num={args.rpc_threads}",
         "--memory_allocator=offset",
         f"--eviction_high_watermark_ratio={args.eviction_high_watermark_ratio}",
+        f"--eviction_worker_threads={args.eviction_worker_threads}",
         "--allow_evict_soft_pinned_objects=false",
     ] + args.master_arg
     use_health = not metric_reporting_disabled(master_args)
@@ -411,7 +412,7 @@ def build_parser():
     )
     parser.add_argument("--workdir", default=str(Path.cwd()))
     parser.add_argument("--result-dir", required=True)
-    parser.add_argument("--model", default="qwen3.5-9b-steady")
+    parser.add_argument("--model", default="fast25-toolagent")
     parser.add_argument(
         "--profile-dir",
         default=str(SCRIPT_DIR / "profiles"),
@@ -432,9 +433,10 @@ def build_parser():
         default=None,
         help="Override the profile read-hit share; default keeps the profile",
     )
-    parser.add_argument("--segment-bytes", type=int, default=16 * 1024**3)
+    parser.add_argument("--segment-bytes", type=int, default=4 * 1024**3)
     parser.add_argument("--rpc-timeout-ms", type=int, default=60000)
     parser.add_argument("--rpc-threads", type=int, default=32)
+    parser.add_argument("--eviction-worker-threads", type=int, default=4)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--base-port", type=int, default=50071)
     parser.add_argument("--current-port", type=int, default=50072)
@@ -468,6 +470,8 @@ def main():
         fail("--runs must be a positive odd number")
     if args.rpc_threads < 1:
         fail("--rpc-threads must be positive")
+    if args.eviction_worker_threads < 1:
+        fail("--eviction-worker-threads must be positive")
     if args.amplify < 1:
         fail("--amplify must be >= 1")
     if args.seed < 0:

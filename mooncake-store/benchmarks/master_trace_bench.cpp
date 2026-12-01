@@ -824,7 +824,7 @@ class Client {
 }  // namespace
 
 DEFINE_string(master, "127.0.0.1:50051", "Master server address");
-DEFINE_string(model, "qwen3.5-9b-steady",
+DEFINE_string(model, "fast25-toolagent",
               "Workload profile name; selects profiles/<model>.json");
 DEFINE_string(profile_dir, "",
               "Directory containing model profiles (auto-detected if empty)");
@@ -836,7 +836,9 @@ DEFINE_uint64(object_bytes, 0,
               "Allocated bytes per object; 0 uses the profile default");
 DEFINE_uint64(rpc_timeout_ms, 60000,
               "Per-request Master RPC timeout; 0 leaves the environment value");
-DEFINE_uint64(segment_bytes, 16 * GiB, "Capacity of each clone segment");
+DEFINE_uint64(segment_bytes, 4 * GiB,
+              "Capacity of each clone segment; the default fills past the "
+              "high watermark so eviction runs");
 DEFINE_string(key_prefix, "tracebench", "Object key prefix");
 DEFINE_string(segment_prefix, "tracebench", "Segment name prefix");
 DEFINE_uint64(speed, 1,

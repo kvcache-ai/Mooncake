@@ -1,0 +1,290 @@
+{
+  "format": "mooncake-master-profile-v1",
+  "model": "fast25-synthetic",
+  "source": "FAST25",
+  "desensitized": true,
+  "key_bytes": 64,
+  "object_bytes": 24576,
+  "keys_per_clone": 43924,
+  "amplify_for_100m": 2277,
+  "read_hit_ratio": 0.6396,
+  "prefix_probe_ratio": 0.0,
+  "prefix_probe_hit_ratio": 0.0,
+  "hot_key_fraction": 0.548,
+  "hot_access_prob": 0.8,
+  "put_batch_pmf": [
+    {
+      "size": 1,
+      "weight": 2821
+    },
+    {
+      "size": 6,
+      "weight": 75
+    },
+    {
+      "size": 10,
+      "weight": 39
+    },
+    {
+      "size": 14,
+      "weight": 19
+    },
+    {
+      "size": 19,
+      "weight": 18
+    },
+    {
+      "size": 22,
+      "weight": 21
+    },
+    {
+      "size": 27,
+      "weight": 67
+    },
+    {
+      "size": 31,
+      "weight": 153
+    },
+    {
+      "size": 34,
+      "weight": 132
+    },
+    {
+      "size": 38,
+      "weight": 78
+    },
+    {
+      "size": 42,
+      "weight": 49
+    },
+    {
+      "size": 46,
+      "weight": 47
+    },
+    {
+      "size": 50,
+      "weight": 32
+    },
+    {
+      "size": 55,
+      "weight": 28
+    },
+    {
+      "size": 59,
+      "weight": 22
+    },
+    {
+      "size": 62,
+      "weight": 22
+    },
+    {
+      "size": 66,
+      "weight": 15
+    },
+    {
+      "size": 71,
+      "weight": 25
+    },
+    {
+      "size": 74,
+      "weight": 30
+    },
+    {
+      "size": 78,
+      "weight": 12
+    },
+    {
+      "size": 83,
+      "weight": 13
+    },
+    {
+      "size": 86,
+      "weight": 8
+    },
+    {
+      "size": 92,
+      "weight": 8
+    },
+    {
+      "size": 97,
+      "weight": 8
+    },
+    {
+      "size": 100,
+      "weight": 5
+    },
+    {
+      "size": 105,
+      "weight": 7
+    },
+    {
+      "size": 109,
+      "weight": 7
+    },
+    {
+      "size": 118,
+      "weight": 6
+    },
+    {
+      "size": 126,
+      "weight": 5
+    },
+    {
+      "size": 156,
+      "weight": 4
+    },
+    {
+      "size": 267,
+      "weight": 4
+    }
+  ],
+  "get_batch_pmf": [
+    {
+      "size": 2,
+      "weight": 51
+    },
+    {
+      "size": 6,
+      "weight": 232
+    },
+    {
+      "size": 10,
+      "weight": 151
+    },
+    {
+      "size": 14,
+      "weight": 59
+    },
+    {
+      "size": 18,
+      "weight": 37
+    },
+    {
+      "size": 22,
+      "weight": 88
+    },
+    {
+      "size": 28,
+      "weight": 95
+    },
+    {
+      "size": 32,
+      "weight": 128
+    },
+    {
+      "size": 35,
+      "weight": 158
+    },
+    {
+      "size": 39,
+      "weight": 32
+    },
+    {
+      "size": 44,
+      "weight": 65
+    },
+    {
+      "size": 48,
+      "weight": 47
+    },
+    {
+      "size": 51,
+      "weight": 41
+    },
+    {
+      "size": 55,
+      "weight": 31
+    },
+    {
+      "size": 60,
+      "weight": 67
+    },
+    {
+      "size": 64,
+      "weight": 53
+    },
+    {
+      "size": 68,
+      "weight": 44
+    },
+    {
+      "size": 72,
+      "weight": 66
+    },
+    {
+      "size": 75,
+      "weight": 91
+    },
+    {
+      "size": 79,
+      "weight": 36
+    },
+    {
+      "size": 83,
+      "weight": 25
+    },
+    {
+      "size": 88,
+      "weight": 16
+    },
+    {
+      "size": 94,
+      "weight": 25
+    },
+    {
+      "size": 100,
+      "weight": 33
+    },
+    {
+      "size": 104,
+      "weight": 7
+    },
+    {
+      "size": 107,
+      "weight": 35
+    },
+    {
+      "size": 112,
+      "weight": 25
+    },
+    {
+      "size": 132,
+      "weight": 33
+    },
+    {
+      "size": 315,
+      "weight": 11
+    }
+  ],
+  "prefix_probe_pmf": [
+    {
+      "size": 1,
+      "weight": 1
+    }
+  ],
+  "arrival_us": {
+    "intra_burst_p50": 175000,
+    "intra_burst_p99": 1215000,
+    "burst_gap_prob": 0.0,
+    "burst_gap_us": 1215000
+  },
+  "block_tokens": 64,
+  "provenance": {
+    "converter": "trace_to_profile.py",
+    "version": "1",
+    "trace": "synthetic_trace.jsonl",
+    "trace_url": "FAST25-release/traces/synthetic_trace.jsonl",
+    "licence": "see the Mooncake FAST25-release directory",
+    "trace_sha256": "bd070915a98fc0ed264d7cfef2ce746002eb3076a695ec31ba2674c0111ec131",
+    "rows": 3993,
+    "read_share_key": 0.6396,
+    "read_share_batch": 0.3204,
+    "session_field": null,
+    "replay": "gateway",
+    "nodes": null,
+    "local_share": null,
+    "sticky": null,
+    "global_share": null,
+    "seed": 0
+  }
+}

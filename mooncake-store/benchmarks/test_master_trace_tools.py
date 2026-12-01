@@ -11,6 +11,8 @@ from pathlib import Path
 BENCH_DIR = Path(__file__).resolve().parent
 GATE_PATH = BENCH_DIR / "master_trace_gate.py"
 RUNNER_PATH = BENCH_DIR / "master_trace_runner.py"
+CONVERTER_PATH = BENCH_DIR / "tools" / "trace_to_profile.py"
+SUITE_PATH = BENCH_DIR / "tools" / "run_suite.py"
 PROFILE_DIR = BENCH_DIR / "profiles"
 
 
@@ -27,14 +29,14 @@ RUNNER = load_module("master_trace_runner", RUNNER_PATH)
 def sample_report(**overrides):
     report = {
         "benchmark": "master_trace",
-        "model": "qwen3.5-9b-steady",
+        "model": "fast25-toolagent",
         "profile_hash": "63018421c2224086",
         "seed": 42,
         "amplify": 2,
         "object_bytes": 24576,
         "key_bytes": 64,
-        "keys_per_clone": 1073077,
-        "read_hit_ratio": 0.658,
+        "keys_per_clone": 183300,
+        "read_hit_ratio": 0.5525,
         "speed": 0,
         "clone_spread_us": 1000,
         "segment_bytes": 64 * 1024**3,
@@ -129,10 +131,18 @@ class TestProfiles(unittest.TestCase):
 
     def test_profiles_are_valid(self):
         coldfill = self.check_profile("qwen3.5-9b-coldfill")
-        steady = self.check_profile("qwen3.5-9b-steady")
         self.assertLessEqual(coldfill["read_hit_ratio"], 0.1)
-        self.assertGreaterEqual(steady["read_hit_ratio"], 0.6)
-        self.assertLessEqual(steady["read_hit_ratio"], 0.7)
+        expected = {
+            "fast25-toolagent": (0.50, 0.60),
+            "fast25-synthetic": (0.60, 0.70),
+            "fast25-conversation": (0.30, 0.40),
+        }
+        for name, (low, high) in expected.items():
+            profile = self.check_profile(name)
+            self.assertGreaterEqual(profile["read_hit_ratio"], low)
+            self.assertLessEqual(profile["read_hit_ratio"], high)
+            self.assertIn("provenance", profile)
+            self.assertTrue(profile["provenance"]["trace_sha256"])
 
 
 class TestRunnerPlan(unittest.TestCase):
@@ -151,11 +161,12 @@ class TestRunnerPlan(unittest.TestCase):
             ]
         )
 
-    def test_defaults_reproduce_the_steady_state_run(self):
+    def test_defaults_reproduce_the_trace_run(self):
         args = self.parse()
-        self.assertEqual(args.model, "qwen3.5-9b-steady")
-        self.assertEqual(args.segment_bytes, 16 * 1024**3)
+        self.assertEqual(args.model, "fast25-toolagent")
+        self.assertEqual(args.segment_bytes, 4 * 1024**3)
         self.assertEqual(args.eviction_high_watermark_ratio, 0.7)
+        self.assertEqual(args.eviction_worker_threads, 4)
         self.assertTrue(args.allow_eviction)
         self.assertIsNone(args.read_hit_ratio)
 
@@ -201,12 +212,12 @@ class TestRunnerPlan(unittest.TestCase):
                 RUNNER.load_profile(td, "broken-example")
 
     def test_read_hit_ratio_ceiling_follows_the_profile(self):
-        profile = RUNNER.load_profile(PROFILE_DIR, "qwen3.5-9b-steady")
+        profile = RUNNER.load_profile(PROFILE_DIR, "fast25-toolagent")
         limit = 0.95 - profile["prefix_probe_ratio"]
         RUNNER.validate_read_ratio(
             self.parse("--read-hit-ratio", repr(limit - 0.01)), profile
         )
-        for bad in ("0.9", "-0.1", "1.0"):
+        for bad in (repr(limit), "1.0", "-0.1"):
             with self.assertRaises(SystemExit):
                 RUNNER.validate_read_ratio(self.parse("--read-hit-ratio", bad), profile)
 
@@ -399,6 +410,89 @@ class TestRunnerHelpers(unittest.TestCase):
         bad = sample_report(attempted_ops=1000)
         with self.assertRaises(RuntimeError):
             RUNNER.validate_single_run(bad, "base", 0)
+
+
+class TestConverter(unittest.TestCase):
+    def write_trace(self, directory):
+        rows = [
+            {"timestamp": 0, "hash_ids": [0, 1, 2, 3]},
+            {"timestamp": 10, "hash_ids": [0, 1, 2, 3]},
+            {"timestamp": 20, "hash_ids": [0, 1, 2, 3, 4]},
+            {"timestamp": 40, "hash_ids": [0, 1, 2, 3, 4, 5]},
+        ]
+        path = Path(directory) / "trace.jsonl"
+        text = "\n".join(json.dumps(row) for row in rows) + "\n"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def run_converter(self, trace, out, *extra):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(CONVERTER_PATH),
+                "--trace",
+                str(trace),
+                "--out",
+                str(out),
+                "--name",
+                "tiny-trace",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_replays_a_trace_into_a_valid_profile(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            out = Path(td) / "profiles"
+            completed = self.run_converter(trace, out)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
+            self.assertEqual(profile["format"], "mooncake-master-profile-v1")
+            self.assertEqual(profile["model"], "tiny-trace")
+            self.assertTrue(profile["desensitized"])
+            # 13 个命中键对 6 个新键
+            self.assertAlmostEqual(profile["read_hit_ratio"], 13 / 19, places=4)
+            self.assertEqual(profile["keys_per_clone"], 6)
+            self.assertEqual(profile["prefix_probe_ratio"], 0.0)
+            self.assertGreater(profile["hot_key_fraction"], 0)
+            self.assertEqual(profile["provenance"]["rows"], 4)
+            self.assertTrue(profile["provenance"]["trace_sha256"])
+
+    def test_l3_filter_requires_a_session_field(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            completed = self.run_converter(trace, Path(td) / "out", "--l3-filter")
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("--session-field", completed.stderr)
+
+    def test_mix_check_rejects_a_wrong_expectation(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            completed = self.run_converter(
+                trace,
+                Path(td) / "out",
+                "--expect-key",
+                "45:55",
+                "--max-mix-delta",
+                "0.05",
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("read share", completed.stderr)
+
+
+class TestSuite(unittest.TestCase):
+    def test_worst_verdict_ranks_invalid_above_pass(self):
+        suite = load_module("run_suite", SUITE_PATH)
+        self.assertEqual(suite.worst_verdict(["pass", "pass"]), "pass")
+        self.assertEqual(suite.worst_verdict(["pass", "inconclusive"]), "inconclusive")
+        self.assertEqual(
+            suite.worst_verdict(["inconclusive", "regression"]), "regression"
+        )
+        self.assertEqual(suite.worst_verdict(["regression", "invalid"]), "invalid")
+        self.assertEqual(suite.VERDICT_EXIT[suite.worst_verdict(["invalid"])], 2)
 
 
 if __name__ == "__main__":
