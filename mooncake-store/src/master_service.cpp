@@ -9979,7 +9979,7 @@ bool MasterService::BatchEvict(double evict_ratio_target,
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
     const bool has_pending_async_reclaim =
         (enable_oplog_ && report.released_bytes > 0) ||
-        (offload_on_evict_ && report.offload_bytes > 0);
+        (offload_config_.ShouldOffloadOnEvict() && report.offload_bytes > 0);
     const bool freed_memory =
         !has_pending_async_reclaim &&
         (report.released_bytes > 0 || released_discarded > 0 ||
