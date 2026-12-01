@@ -1076,8 +1076,11 @@ Transport* MultiTransport::installTransport(const std::string& proto,
         } else {
             transport = new RdmaTwoSidedTransport();
         }
-        static_cast<RdmaTransport*>(transport)->setNotifyEnabled(
-            rdma_notify_enabled_);
+        if (proto == "rdma" ||
+            rdma_notify_override_.scope == RdmaNotifyScope::All) {
+            static_cast<RdmaTransport*>(transport)->setNotifyEnabled(
+                rdma_notify_override_.enabled);
+        }
     }
 #ifdef USE_UB
     else if (std::string(proto) == "ub") {

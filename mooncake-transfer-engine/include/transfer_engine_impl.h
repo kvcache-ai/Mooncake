@@ -23,7 +23,6 @@
 #include <cstdint>
 #include <map>
 #include <memory>
-#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -443,18 +442,13 @@ class TransferEngineImpl {
     }
 
     // See TransferEngine::setRdmaNotifyEnabled().
-    void setRdmaNotifyEnabled(bool enabled) {
+    void setRdmaNotifyEnabled(bool enabled, RdmaNotifyScope scope) {
         if (multi_transports_) {
             LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
                           "init(); ignoring it";
             return;
         }
-        rdma_notify_enabled_ = enabled;
-    }
-
-    bool rdmaNotifyEnabled() const {
-        return rdma_notify_enabled_.value_or(
-            globalConfig().rdma_notify_enabled);
+        rdma_notify_override_ = {enabled, scope};
     }
 
     // Optional transport hint carried by the protocol argument of init(). An
@@ -556,7 +550,7 @@ class TransferEngineImpl {
     // Discover topology and install transports automatically when enabled.
     AutoDiscoverConfig auto_discover_config_;
     // Set by setRdmaNotifyEnabled(); unset follows MC_RDMA_NOTIFY_ENABLED.
-    std::optional<bool> rdma_notify_enabled_;
+    RdmaNotifyOverride rdma_notify_override_;
     std::vector<std::string> filter_;
     bool use_barex_ = false;
 

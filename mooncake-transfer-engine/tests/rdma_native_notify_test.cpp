@@ -463,6 +463,28 @@ TEST_F(NativeNotifyTest, EngineSwitchAppliesToTwosided) {
     EXPECT_EQ(got[0].name, "quiet");
 }
 
+TEST_F(NativeNotifyTest, OrdinaryOnlySwitchLeavesTwosidedOn) {
+    sender_.reset();
+    receiver_.reset();
+    setenv("MC_USE_RDMA_TWOSIDED", "1", 1);
+    loadGlobalConfig(globalConfig());
+    sender_ = makeEngine("127.0.0.1:0");
+    ASSERT_NE(sender_, nullptr);
+    receiver_ = std::make_unique<TransferEngine>(
+        true, std::vector<std::string>{device_});
+    receiver_->setRdmaNotifyEnabled(false, RdmaNotifyScope::OrdinaryOnly);
+    ASSERT_EQ(receiver_->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+    ASSERT_NE(receiver_->getTransport("rdma_twosided"), nullptr);
+    // Fallback is off, so the receiver must accept the control channel.
+    ASSERT_EQ(sender_->sendNotifyByName(receiver_->getLocalIpAndPort(),
+                                        {"twosided", "ctrl"}),
+              0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].notify_msg, "ctrl");
+}
+
 TEST_F(NativeNotifyTest, TwosidedKeepsItsOwnNotificationService) {
     sender_.reset();
     receiver_.reset();

@@ -377,10 +377,12 @@ class TransferEngine {
     void setAutoDiscover(const AutoDiscoverConfig& config);
 
     // Overrides MC_RDMA_NOTIFY_ENABLED for the rdma and rdma_twosided
-    // transports of this engine; without a call they follow the variable.
+    // transports of this engine. OrdinaryOnly leaves rdma_twosided using
+    // the process setting.
     // Must be called before init(); a later call logs an error and changes
     // nothing. Has no effect with TENT.
-    void setRdmaNotifyEnabled(bool enabled);
+    void setRdmaNotifyEnabled(bool enabled,
+                              RdmaNotifyScope scope = RdmaNotifyScope::All);
 
     void* getBaseAddr();
 

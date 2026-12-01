@@ -219,7 +219,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
         std::make_shared<MultiTransport>(metadata_, local_server_name_);
-    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
+    multi_transports_->setRdmaNotifyOverride(rdma_notify_override_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -696,10 +696,11 @@ int TransferEngineImpl::sendNotifyByID(
 
 int TransferEngineImpl::sendNotifyByName(
     std::string remote_agent, TransferMetadata::NotifyDesc notify_msg) {
-    if (rdmaNotifyEnabled()) {
-        Transport* transport = getTransport("rdma_twosided");
-        if (!transport) transport = getTransport("rdma");
-        auto* rdma_twosided = dynamic_cast<RdmaTwoSidedTransport*>(transport);
+    Transport* transport = getTransport("rdma_twosided");
+    if (!transport) transport = getTransport("rdma");
+    auto* rdma = dynamic_cast<RdmaTransport*>(transport);
+    if (rdma && rdma->notifyEnabled()) {
+        auto* rdma_twosided = dynamic_cast<RdmaTwoSidedTransport*>(rdma);
         if (rdma_twosided) {
             int ret = rdma_twosided->sendRdmaNotify(remote_agent, notify_msg);
             if (ret == 0) return 0;
@@ -711,7 +712,7 @@ int TransferEngineImpl::sendNotifyByName(
             }
             VLOG(1) << "sendNotifyByName: RDMA notify unavailable for "
                     << remote_agent << ", falling back to OOB";
-        } else if (auto* rdma = dynamic_cast<RdmaTransport*>(transport)) {
+        } else {
             int ret = rdma->sendNativeNotify(remote_agent, notify_msg);
             if (ret == 0) return 0;
             // Only unsupported peers/oversized payloads may use OOB. A QP

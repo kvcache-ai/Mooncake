@@ -37,6 +37,13 @@ struct BatchCompletion {
     Transport::TransferStatus status{};
 };
 
+enum class RdmaNotifyScope { All, OrdinaryOnly };
+
+struct RdmaNotifyOverride {
+    std::optional<bool> enabled;
+    RdmaNotifyScope scope = RdmaNotifyScope::All;
+};
+
 class TransferEngineImpl;
 class TransferEngineImplTestPeer;
 class MultiTransportTestPeer;
@@ -111,8 +118,8 @@ class MultiTransport {
 
     // Passed to the rdma or rdma_twosided transport installed afterwards; see
     // TransferEngine::setRdmaNotifyEnabled().
-    void setRdmaNotifyEnabled(std::optional<bool> enabled) {
-        rdma_notify_enabled_ = enabled;
+    void setRdmaNotifyOverride(RdmaNotifyOverride config) {
+        rdma_notify_override_ = config;
     }
 
     Transport *installTransport(const std::string &proto,
@@ -191,7 +198,7 @@ class MultiTransport {
    private:
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
-    std::optional<bool> rdma_notify_enabled_;
+    RdmaNotifyOverride rdma_notify_override_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;

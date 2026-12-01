@@ -978,12 +978,14 @@ ErrorCode Client::InitTransferEngine(
     }
 
     // The Store never sends or reads Transfer Engine notifications, so its
-    // engine has no use for the RDMA notification channel, which registers
-    // 32 MiB per endpoint. Keep the channel off for this engine unless
-    // MC_RDMA_NOTIFY_ENABLED is set.
-    if (protocol == "rdma" && !globalConfig().use_rdma_twosided &&
-        std::getenv("MC_RDMA_NOTIFY_ENABLED") == nullptr) {
-        transfer_engine_->setRdmaNotifyEnabled(false);
+    // engine has no use for the notification channel of ordinary rdma, which
+    // registers 32 MiB per endpoint. Keep that channel off unless
+    // MC_RDMA_NOTIFY_ENABLED is set. The engine applies this when it installs
+    // ordinary rdma, so it does not depend on the protocol argument, and
+    // rdma_twosided keeps following the variable.
+    if (std::getenv("MC_RDMA_NOTIFY_ENABLED") == nullptr) {
+        transfer_engine_->setRdmaNotifyEnabled(false,
+                                               RdmaNotifyScope::OrdinaryOnly);
     }
 
     // Check if using TENT mode - TENT handles transport configuration
