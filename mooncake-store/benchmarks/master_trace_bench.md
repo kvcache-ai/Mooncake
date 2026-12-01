@@ -293,27 +293,52 @@ failure, `2` = invalid flags or profile.
   `keys_per_clone * object_bytes` to fit under the watermark-scaled segment.
 - **Result directory contents**:
   - `baseline.json`, `current.json`: aggregated median reports (`min` for
-    completion counts and `max` for failure counts so a bad run is never masked).
-  - `gate.json`: pass/fail verdict with absolute throughput (`baseline_ops_per_second`,
-    `current_ops_per_second`), `rps_drop_pct`, per-op `baseline_p50_us` /
-    `current_p50_us` / `p50`/`p95`/`p99` deltas, and `gated_p50_ops` /
-    `advisory_p50_ops`.
+    completion counts and `max` for failure counts so a bad run is never masked)
+    plus the per-run series the gate reads for spread: `runs_ops_per_second`,
+    `runs_skipped_ops`, and `runs_{put,get,exist}_{p50,p99}_us`.
+  - `gate.json`: verdict plus the evidence behind it — absolute throughput
+    (`baseline_ops_per_second`, `current_ops_per_second`), `rps_drop_pct`,
+    `rps_spread_pct`, `rps_verdict`, per-op `baseline_p50_us` / `current_p50_us`
+    / `p50`/`p95`/`p99` deltas with `p50_spread_pct` / `p99_spread_pct` /
+    `p50_verdict` / `p99_verdict`, `gated_ops`, `advisory_ops`, and — when the
+    two sides ran with eviction — `baseline_skip_share_pct` /
+    `current_skip_share_pct` / `skip_verdict`.
   - `{base,current}-{i}.json`, `{base,current}-master-{i}.log`,
     `{base,current}-bench-{i}.log`: per-run raw JSON and logs.
-- **Gate rules** (`master_trace_gate.py`, exit `0` pass / `1` regression / `2`
-  invalid or mismatched workload plan):
-  - Rejects any mismatch across `model`, `profile_hash`, `seed`, `amplify`,
-    `object_bytes`, `key_bytes`, `keys_per_clone`, `read_hit_ratio`, `speed`,
-    `clone_spread_us`, `segment_bytes`, or `allow_eviction`.
-  - Fails on any `errors`, `missing`, `failed_ops`, incomplete trace, or
-    missing keys.
-  - Fails if `ops_per_second` drops by more than `--max-rps-drop-pct` (default
-    `10.0%`).
-  - Fails if `p50` increases by more than `--max-p50-increase-pct` (default
-    `10.0%`) for any op kind with at least `--min-latency-samples` samples
-    (default `30`). With the built-in profiles, `put`, `get`, and `exist` all exceed 30
-    samples even at `--amplify=1`. `p95`, `p99`, and low-sample ops are
-    reported as advisory.
+- **Gate rules** (`master_trace_gate.py`): every comparison resolves to one of
+  three verdicts, and the exit code reports which one:
+  - `0` pass: every gated metric is inside its tolerance.
+  - `1` regression: at least one gated metric moved beyond its tolerance **and**
+    beyond the run-to-run spread of that metric.
+  - `2` invalid: malformed input or an A/B pair produced by different workloads.
+  - `3` inconclusive: the measured delta is no wider than the run-to-run spread,
+    or the eviction exposure of the two sides differs by more than
+    `--max-skip-share-delta-pct`. The run cannot tell a change from noise, so it
+    must not be reported as either a pass or a regression.
+- **Workload identity**: the gate rejects any mismatch across `model`,
+  `profile_hash`, `seed`, `amplify`, `object_bytes`, `key_bytes`,
+  `keys_per_clone`, `read_hit_ratio`, `speed`, `clone_spread_us`,
+  `segment_bytes`, or `allow_eviction`.
+- **Hard failures**: any `errors`, `missing`, `failed_ops`, incomplete trace, or
+  missing keys.
+- **Throughput**: fails if `ops_per_second` drops by more than
+  `--max-rps-drop-pct` (default `10.0%`).
+- **Latency**: gates both `p50` (`--max-p50-increase-pct`, default `10.0%`) and
+  `p99` (`--max-p99-increase-pct`, default `25.0%`) for every op kind with at
+  least `--min-latency-samples` samples (default `30`). With the built-in
+  profiles, `put`, `get`, and `exist` all exceed 30 samples even at
+  `--amplify=1`; low-sample op kinds are reported as advisory instead of gated.
+  A latency delta is only compared against the spread of that same metric, so a
+  noisy tail cannot alone turn a run red.
+- **Noise handling**: `spread_pct` is `(max - min) / median * 100` over the
+  per-run series and requires at least three runs; with `--runs 1` there is no
+  spread and the tolerances apply directly. A metric whose delta sits inside the
+  spread is reported as inconclusive rather than attributed to the change.
+- **Eviction comparability**: when both sides ran with `--allow_eviction`, the
+  share of read batches skipped because their keys were already evicted
+  (`skipped / (skipped + get)`) must stay within
+  `--max-skip-share-delta-pct` (default `1.0`). A wider shift means the two runs
+  read a different working set, so latency and throughput are not comparable.
 
 ## Adding a New Model Profile
 

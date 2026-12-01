@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import statistics
 import sys
 
 PLAN_FIELDS = (
@@ -21,10 +22,19 @@ PLAN_FIELDS = (
 
 OP_KINDS = ("put", "get", "exist")
 
+PASS = "pass"
+REGRESSION = "regression"
+INCONCLUSIVE = "inconclusive"
+
+EXIT_PASS = 0
+EXIT_REGRESSION = 1
+EXIT_INVALID = 2
+EXIT_INCONCLUSIVE = 3
+
 
 def fail(message):
     print(message, file=sys.stderr)
-    raise SystemExit(2)
+    raise SystemExit(EXIT_INVALID)
 
 
 def load(path):
@@ -64,8 +74,43 @@ def latency_stats(report, op, path):
         fail(f"invalid result ({path}): {field} is missing")
     p50 = finite_number(value.get("p50"), f"{field}.p50")
     p99 = finite_number(value.get("p99"), f"{field}.p99")
-    p95 = finite_number(value["p95"], f"{field}.p95") if "p95" in value else 0.0
+    p95 = finite_number(value.get("p95", 0.0), f"{field}.p95")
     return p50, p95, p99
+
+
+def spread_pct(values):
+    if not isinstance(values, list):
+        return None
+    samples = [
+        float(value)
+        for value in values
+        if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    ]
+    if len(samples) < 3:
+        return None
+    middle = statistics.median(samples)
+    if middle <= 0:
+        return None
+    return (max(samples) - min(samples)) / middle * 100.0
+
+
+def combine_spread(*values):
+    known = [value for value in values if value is not None]
+    return max(known) if known else None
+
+
+def skip_share_pct(report):
+    skipped = report.get("skipped_ops", 0)
+    attempts = skipped + report.get("get_ops", 0)
+    if attempts <= 0:
+        return 0.0
+    return skipped / attempts * 100.0
+
+
+def format_pct(value):
+    return None if value is None else round(value, 3)
 
 
 def pct_increase(base, cur):
@@ -74,19 +119,44 @@ def pct_increase(base, cur):
     return (cur - base) / base * 100.0
 
 
+def judge(delta, limit, spread):
+    if delta is None:
+        return PASS
+    if delta <= limit:
+        return PASS
+    if spread is not None and delta <= spread:
+        return INCONCLUSIVE
+    return REGRESSION
+
+
+def worst_verdict(verdicts):
+    if REGRESSION in verdicts:
+        return REGRESSION
+    if INCONCLUSIVE in verdicts:
+        return INCONCLUSIVE
+    return PASS
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--current", required=True)
     parser.add_argument("--max-rps-drop-pct", type=float, default=10.0)
     parser.add_argument("--max-p50-increase-pct", type=float, default=10.0)
+    parser.add_argument("--max-p99-increase-pct", type=float, default=25.0)
+    parser.add_argument("--max-skip-share-delta-pct", type=float, default=1.0)
     parser.add_argument("--min-latency-samples", type=int, default=30)
     args = parser.parse_args()
 
-    if args.max_rps_drop_pct < 0 or not math.isfinite(args.max_rps_drop_pct):
-        fail("--max-rps-drop-pct must be non-negative")
-    if args.max_p50_increase_pct < 0 or not math.isfinite(args.max_p50_increase_pct):
-        fail("--max-p50-increase-pct must be non-negative")
+    for name in (
+        "max_rps_drop_pct",
+        "max_p50_increase_pct",
+        "max_p99_increase_pct",
+        "max_skip_share_delta_pct",
+    ):
+        value = getattr(args, name)
+        if value < 0 or not math.isfinite(value):
+            fail(f"--{name.replace('_', '-')} must be a non-negative number")
     if args.min_latency_samples < 1:
         fail("--min-latency-samples must be >= 1")
 
@@ -131,8 +201,21 @@ def main():
     if base_rps <= 0 or cur_rps <= 0:
         fail("baseline and current ops_per_second must be positive")
 
+    reasons = []
+
     rps_drop = (base_rps - cur_rps) / base_rps * 100.0
-    rps_ok = rps_drop <= args.max_rps_drop_pct
+    rps_spread = combine_spread(
+        spread_pct(baseline.get("runs_ops_per_second")),
+        spread_pct(current.get("runs_ops_per_second")),
+    )
+    rps_verdict = judge(rps_drop, args.max_rps_drop_pct, rps_spread)
+    if rps_verdict == INCONCLUSIVE:
+        reasons.append(
+            f"ops_per_second dropped {rps_drop:.2f}% with a {rps_spread:.2f}% "
+            f"run-to-run spread; raise --runs instead of gating on this pair"
+        )
+    elif rps_verdict == REGRESSION:
+        reasons.append(f"ops_per_second dropped {rps_drop:.2f}%")
 
     base_kps = (
         finite_number(baseline["keys_per_second"], "keys_per_second")
@@ -148,9 +231,9 @@ def main():
         (base_kps - cur_kps) / base_kps * 100.0 if base_kps > 0 and cur_kps > 0 else 0.0
     )
 
-    p50_ok = True
-    gated_p50_ops = []
-    advisory_p50_ops = []
+    verdicts = [rps_verdict]
+    gated_ops = []
+    advisory_ops = []
     op_metrics = {}
 
     for op in OP_KINDS:
@@ -167,6 +250,8 @@ def main():
                 "p50_increase_pct": None,
                 "p95_increase_pct": None,
                 "p99_increase_pct": None,
+                "p50_verdict": PASS,
+                "p99_verdict": PASS,
             }
             continue
 
@@ -178,13 +263,34 @@ def main():
         p50_inc = pct_increase(base_p50, cur_p50)
         p95_inc = pct_increase(base_p95, cur_p95)
         p99_inc = pct_increase(base_p99, cur_p99)
+        p50_spread = combine_spread(
+            spread_pct(baseline.get(f"runs_{op}_p50_us")),
+            spread_pct(current.get(f"runs_{op}_p50_us")),
+        )
+        p99_spread = combine_spread(
+            spread_pct(baseline.get(f"runs_{op}_p99_us")),
+            spread_pct(current.get(f"runs_{op}_p99_us")),
+        )
+        p50_verdict = judge(p50_inc, args.max_p50_increase_pct, p50_spread)
+        p99_verdict = judge(p99_inc, args.max_p99_increase_pct, p99_spread)
         is_gated = sample_count >= args.min_latency_samples
         if is_gated:
-            gated_p50_ops.append(op)
-            if p50_inc > args.max_p50_increase_pct:
-                p50_ok = False
+            gated_ops.append(op)
+            verdicts.extend((p50_verdict, p99_verdict))
+            if p50_verdict != PASS:
+                reasons.append(
+                    f"{op} p50 moved {p50_inc:.2f}% "
+                    f"(limit {args.max_p50_increase_pct:.2f}%, "
+                    f"spread {format_pct(p50_spread)})"
+                )
+            if p99_verdict != PASS:
+                reasons.append(
+                    f"{op} p99 moved {p99_inc:.2f}% "
+                    f"(limit {args.max_p99_increase_pct:.2f}%, "
+                    f"spread {format_pct(p99_spread)})"
+                )
         else:
-            advisory_p50_ops.append(op)
+            advisory_ops.append(op)
 
         op_metrics[op] = {
             "samples": sample_count,
@@ -192,21 +298,44 @@ def main():
             "baseline_p50_us": round(base_p50, 3),
             "current_p50_us": round(cur_p50, 3),
             "p50_increase_pct": round(p50_inc, 3),
+            "p50_spread_pct": format_pct(p50_spread),
+            "p99_spread_pct": format_pct(p99_spread),
+            "p50_verdict": p50_verdict,
+            "p99_verdict": p99_verdict,
             "p95_increase_pct": round(p95_inc, 3) if p95_inc is not None else None,
             "p99_increase_pct": round(p99_inc, 3) if p99_inc is not None else None,
         }
 
-    if not gated_p50_ops:
+    if not gated_ops:
         fail(
             f"no operation kind reached --min-latency-samples={args.min_latency_samples}"
         )
 
-    passed = rps_ok and p50_ok
+    base_skip_share = skip_share_pct(baseline)
+    cur_skip_share = skip_share_pct(current)
+    skip_verdict = PASS
+    if allow_eviction:
+        skip_delta = abs(cur_skip_share - base_skip_share)
+        if skip_delta > args.max_skip_share_delta_pct:
+            skip_verdict = INCONCLUSIVE
+            reasons.append(
+                f"skipped reads are {base_skip_share:.2f}% of reads on baseline and "
+                f"{cur_skip_share:.2f}% on current; the two sides read different key "
+                f"populations (limit {args.max_skip_share_delta_pct:.2f} points)"
+            )
+        verdicts.append(skip_verdict)
+
+    verdict = worst_verdict(verdicts)
+    for reason in reasons:
+        print(f"gate: {reason}", file=sys.stderr)
     result = {
-        "passed": passed,
+        "verdict": verdict,
+        "passed": verdict == PASS,
         "baseline_ops_per_second": round(base_rps, 3),
         "current_ops_per_second": round(cur_rps, 3),
         "rps_drop_pct": round(rps_drop, 3),
+        "rps_spread_pct": format_pct(rps_spread),
+        "rps_verdict": rps_verdict,
         "kps_drop_pct": round(kps_drop, 3),
         "completed_ops_ratio": round(cur_ops / base_ops, 6),
         "put_p50_increase_pct": op_metrics["put"]["p50_increase_pct"],
@@ -216,22 +345,32 @@ def main():
         "get_p99_increase_pct": op_metrics["get"]["p99_increase_pct"],
         "exist_p99_increase_pct": op_metrics["exist"]["p99_increase_pct"],
         "op_metrics": op_metrics,
-        "gated_p50_ops": gated_p50_ops,
-        "advisory_p50_ops": advisory_p50_ops,
+        "gated_ops": gated_ops,
+        "advisory_ops": advisory_ops,
         "min_latency_samples": args.min_latency_samples,
         "max_rps_drop_pct": args.max_rps_drop_pct,
         "max_p50_increase_pct": args.max_p50_increase_pct,
+        "max_p99_increase_pct": args.max_p99_increase_pct,
+        "max_skip_share_delta_pct": args.max_skip_share_delta_pct,
+        "baseline_skip_share_pct": round(base_skip_share, 3),
+        "current_skip_share_pct": round(cur_skip_share, 3),
+        "skip_verdict": skip_verdict,
         "baseline_missed_deadlines": baseline.get("missed_deadlines", 0),
         "current_missed_deadlines": current.get("missed_deadlines", 0),
         "baseline_evicted_misses": baseline.get("evicted_misses", 0),
         "current_evicted_misses": current.get("evicted_misses", 0),
         "baseline_skipped_ops": baseline.get("skipped_ops", 0),
         "current_skipped_ops": current.get("skipped_ops", 0),
-        "rps_ok": rps_ok,
-        "p50_ok": p50_ok,
+        "rps_ok": rps_verdict == PASS,
+        "p50_ok": all(m["p50_verdict"] != REGRESSION for m in op_metrics.values()),
+        "p99_ok": all(m["p99_verdict"] != REGRESSION for m in op_metrics.values()),
     }
     print(json.dumps(result, indent=2))
-    return 0 if passed else 1
+    return {
+        PASS: EXIT_PASS,
+        REGRESSION: EXIT_REGRESSION,
+        INCONCLUSIVE: EXIT_INCONCLUSIVE,
+    }[verdict]
 
 
 if __name__ == "__main__":

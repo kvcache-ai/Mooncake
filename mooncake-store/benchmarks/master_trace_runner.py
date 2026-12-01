@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import signal
 import socket
@@ -208,6 +209,8 @@ def stop(process, ports, timeout):
 
 
 def validate_single_run(result, side, run_index):
+    if result.get("benchmark") != "master_trace":
+        raise RuntimeError(f"{side} run {run_index} is not a master_trace result")
     allow_eviction = bool(result.get("allow_eviction", False))
     skipped_ops = result.get("skipped_ops", 0)
     if (
@@ -361,6 +364,16 @@ def aggregate(results):
 
     out["runs_seconds"] = [round(r["seconds"], 4) for r in results]
     out["runs_ops_per_second"] = [round(r["ops_per_second"], 3) for r in results]
+    out["runs_skipped_ops"] = [r.get("skipped_ops", 0) for r in results]
+    for op in OP_KINDS:
+        # The gate needs the per-run dispersion of every gated metric: a delta
+        # smaller than the run-to-run spread cannot be told apart from noise.
+        out[f"runs_{op}_p50_us"] = [
+            round(r[f"{op}_latency_us"]["p50"], 3) for r in results
+        ]
+        out[f"runs_{op}_p99_us"] = [
+            round(r[f"{op}_latency_us"]["p99"], 3) for r in results
+        ]
     return out
 
 
@@ -423,6 +436,8 @@ def build_parser():
     parser.add_argument("--bench-timeout", type=float, default=3600)
     parser.add_argument("--max-rps-drop-pct", type=float, default=10.0)
     parser.add_argument("--max-p50-increase-pct", type=float, default=10.0)
+    parser.add_argument("--max-p99-increase-pct", type=float, default=25.0)
+    parser.add_argument("--max-skip-share-delta-pct", type=float, default=1.0)
     parser.add_argument("--min-latency-samples", type=int, default=30)
     parser.add_argument("--eviction-high-watermark-ratio", type=float, default=0.7)
     parser.add_argument(
@@ -460,6 +475,15 @@ def main():
         fail("timeouts must be positive")
     if not (0.0 < args.eviction_high_watermark_ratio <= 1.0):
         fail("--eviction-high-watermark-ratio must be in (0, 1]")
+    for name in (
+        "max_rps_drop_pct",
+        "max_p50_increase_pct",
+        "max_p99_increase_pct",
+        "max_skip_share_delta_pct",
+    ):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            fail(f"--{name.replace('_', '-')} must be a non-negative number")
 
     args.workdir = str(Path(args.workdir).resolve())
     if not Path(args.workdir).is_dir():
@@ -563,6 +587,10 @@ def main():
             str(args.max_rps_drop_pct),
             "--max-p50-increase-pct",
             str(args.max_p50_increase_pct),
+            "--max-p99-increase-pct",
+            str(args.max_p99_increase_pct),
+            "--max-skip-share-delta-pct",
+            str(args.max_skip_share_delta_pct),
             "--min-latency-samples",
             str(args.min_latency_samples),
         ],

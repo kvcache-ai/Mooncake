@@ -215,8 +215,9 @@ class TestGate(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
         self.assertTrue(out["passed"])
-        self.assertEqual(out["gated_p50_ops"], ["put", "get", "exist"])
-        self.assertEqual(out["advisory_p50_ops"], [])
+        self.assertEqual(out["verdict"], "pass")
+        self.assertEqual(out["gated_ops"], ["put", "get", "exist"])
+        self.assertEqual(out["advisory_ops"], [])
         self.assertEqual(out["baseline_ops_per_second"], 1292.0)
         self.assertEqual(out["op_metrics"]["put"]["baseline_p50_us"], 2100.0)
 
@@ -229,6 +230,56 @@ class TestGate(unittest.TestCase):
         slow_get["get_latency_us"]["p50"] *= 1.15
         self.assertEqual(run_gate(base, slow_get).returncode, 1)
 
+    def test_fails_on_p99_tail_regression(self):
+        base = sample_report()
+        slow_tail = sample_report()
+        slow_tail["exist_latency_us"]["p99"] *= 1.4
+        proc = run_gate(base, slow_tail)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)["verdict"], "regression")
+
+        inside_limit = sample_report()
+        inside_limit["exist_latency_us"]["p99"] *= 1.15
+        self.assertEqual(run_gate(base, inside_limit).returncode, 0)
+
+    def test_noise_wider_than_the_delta_is_inconclusive(self):
+        base = sample_report(runs_ops_per_second=[1200.0, 1292.0, 1420.0])
+        noisy = sample_report(
+            ops_per_second=1292.0 * 0.88,
+            runs_ops_per_second=[1050.0, 1136.0, 1260.0],
+        )
+        proc = run_gate(base, noisy)
+        self.assertEqual(proc.returncode, 3)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["verdict"], "inconclusive")
+        self.assertGreater(out["rps_spread_pct"], out["rps_drop_pct"])
+
+    def test_regression_wider_than_the_noise_still_fails(self):
+        base = sample_report(runs_ops_per_second=[1200.0, 1292.0, 1420.0])
+        slow = sample_report(
+            ops_per_second=1292.0 * 0.70,
+            runs_ops_per_second=[1180.0, 1290.0, 1400.0],
+        )
+        self.assertEqual(run_gate(base, slow).returncode, 1)
+
+    def test_eviction_skip_share_shift_is_inconclusive(self):
+        base = sample_report(
+            allow_eviction=True,
+            completed_ops=19300,
+            skipped_ops=80,
+            get_ops=408,
+        )
+        shifted = sample_report(
+            allow_eviction=True,
+            completed_ops=19200,
+            skipped_ops=180,
+            get_ops=308,
+        )
+        proc = run_gate(base, shifted)
+        self.assertEqual(proc.returncode, 3)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["skip_verdict"], "inconclusive")
+
     def test_low_sample_op_is_advisory(self):
         base = sample_report(get_ops=5)
         cur = sample_report(get_ops=5)
@@ -236,8 +287,8 @@ class TestGate(unittest.TestCase):
         proc = run_gate(base, cur)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["gated_p50_ops"], ["put", "exist"])
-        self.assertEqual(out["advisory_p50_ops"], ["get"])
+        self.assertEqual(out["gated_ops"], ["put", "exist"])
+        self.assertEqual(out["advisory_ops"], ["get"])
 
     def test_rejects_plan_mismatch_and_malformed_fields(self):
         base = sample_report()
@@ -264,12 +315,33 @@ class TestGate(unittest.TestCase):
             get_ops=398,
             evicted_misses=18,
         )
-        proc = run_gate(ev_base, ev_cur)
+        proc = run_gate(ev_base, ev_cur, ("--max-skip-share-delta-pct", "5"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(run_gate(sample_report(), ev_base).returncode, 2)
 
 
 class TestRunnerHelpers(unittest.TestCase):
+    def test_aggregate_keeps_per_run_series_for_spread(self):
+        results = [
+            sample_report(ops_per_second=1200.0, skipped_ops=80),
+            sample_report(ops_per_second=1300.0, skipped_ops=100),
+            sample_report(ops_per_second=1250.0, skipped_ops=90),
+        ]
+        agg = RUNNER.aggregate(results)
+        self.assertEqual(agg["runs_ops_per_second"], [1200.0, 1300.0, 1250.0])
+        self.assertEqual(agg["runs_skipped_ops"], [80, 100, 90])
+        self.assertEqual(len(agg["runs_put_p50_us"]), 3)
+        self.assertEqual(agg["runs_put_p50_us"][0], 2100.0)
+
+    def test_validate_single_run_rejects_foreign_report(self):
+        with self.assertRaises(RuntimeError):
+            RUNNER.validate_single_run({"benchmark": "master_memory"}, "base", 0)
+
+    def test_parser_accepts_the_gate_tolerances(self):
+        args = TestRunnerPlan().parse()
+        self.assertEqual(args.max_p99_increase_pct, 25.0)
+        self.assertEqual(args.max_skip_share_delta_pct, 1.0)
+
     def test_aggregate_preserves_min_completed_and_max_skipped(self):
         r0 = sample_report(
             allow_eviction=True,
