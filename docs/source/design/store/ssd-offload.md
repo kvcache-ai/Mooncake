@@ -170,13 +170,18 @@ Streaming read tuning knobs (validated when
   destination fragments. Shutdown waits for accepted local reads before
   releasing their staging memory.
 
-Destinations, limits, and destination overlaps are checked before opening files
-and planning ranges. Overlapping destinations and preflight capacity limits fall
-back to the existing sequential restore path; invalid ranges, arena-aliasing
-destinations, exhausted staging arenas (`BUFFER_OVERFLOW`), shut-down storage
-(`UNAVAILABLE_IN_CURRENT_STATUS`), and post-preflight I/O errors fail directly.
-An I/O failure after copying starts reports failure after accepted work has
-drained. Publish the destination data only after the read succeeds.
+Destination pointers, staging-arena aliasing, non-empty slice limits, and
+destination overlaps are checked before opening any bucket files. Deduplicated
+bucket sources are then opened and read-pinned within `max_outstanding` before
+range planning enforces the remaining `65536` chunk and fragment budgets prior
+to writing any destination bytes. Overlapping destinations and preflight
+capacity/budget limits (`NOT_SUPPORTED` / `NO_AVAILABLE_HANDLE`) fall back to
+the existing sequential restore path; invalid ranges, arena-aliasing
+destinations, exhausted staging arenas (`BUFFER_OVERFLOW`), shut-down
+`FileStorage` (`UNAVAILABLE_IN_CURRENT_STATUS`) or draining `RealClient`
+(`INTERNAL_ERROR`), and post-preflight I/O errors (`FILE_READ_FAIL`) fail
+directly. An I/O failure after copying starts reports failure after accepted
+work has drained. Publish the destination data only after the read succeeds.
 
 ### Optional streaming io_uring
 

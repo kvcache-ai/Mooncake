@@ -308,7 +308,11 @@ struct RescheduleOnExecutor {
     auto coAwait(async_simple::Executor *) const noexcept { return *this; }
     bool await_ready() const noexcept { return executor == nullptr; }
     bool await_suspend(std::coroutine_handle<> handle) const noexcept {
-        return executor->schedule(std::move(handle));
+        try {
+            return executor->schedule(std::move(handle));
+        } catch (...) {
+            return false;
+        }
     }
     void await_resume() const noexcept {}
 };
@@ -1416,11 +1420,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &hostname = local_hostname;
     bool user_specified_port = hasExplicitPort(hostname);
 
+    this->local_rpc_addr.clear();
+    this->offload_rpc_port_ = 0;
+
     if (user_specified_port) {
         // User specified port, no retry needed
         this->local_hostname = local_hostname;
-        this->local_rpc_addr = buildHostNameWithPort(
-            getHostNameWithoutPort(hostname), local_rpc_port);
         auto client_opt = mooncake::Client::Create(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
@@ -1450,8 +1455,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             }
 
             this->local_hostname = buildHostNameWithPort(hostname, port);
-            this->local_rpc_addr =
-                buildHostNameWithPort(hostname, local_rpc_port);
             auto client_opt = mooncake::Client::Create(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
@@ -1902,6 +1905,12 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     }
     const auto distributed_config = DistributedStorageConfig::FromEnvironment();
     const bool enable_kvcs = distributed_config.UsesKvcs();
+    if ((enable_ssd_offload || enable_kvcs ||
+         ssd_offload::SsdDirectRuntime::Enabled(client_)) &&
+        this->local_rpc_addr.empty()) {
+        this->local_rpc_addr = buildHostNameWithPort(
+            getHostNameWithoutPort(this->local_hostname), local_rpc_port);
+    }
     if (enable_ssd_offload || enable_kvcs) {
         auto file_storage_config = FileStorageConfig::FromEnvironment();
         if (enable_kvcs) {
@@ -1918,6 +1927,15 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
+            (void)file_storage_->Shutdown();
+            file_storage_.reset();
+            if (offload_rpc_server_) {
+                offload_rpc_server_->stop();
+                offload_rpc_server_.reset();
+            }
+            StopOffloadReadPool();
+            this->local_rpc_addr.clear();
+            this->offload_rpc_port_ = 0;
             return init_result;
         }
     }
@@ -2435,6 +2453,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal(
     sunrise_segment_ptrs_.clear();
 #endif
     local_hostname = "";
+    local_rpc_addr.clear();
+    offload_rpc_port_ = 0;
     device_name = "";
     protocol = "";
     auto shm_it = shm_contexts_.begin();
@@ -5695,11 +5715,21 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         std::unordered_map<std::string, std::vector<Slice>> objects{
             {key, {{dst, size}}}};
         bool use_pinned_restore = false;
+        bool tried_local_streaming = false;
         const bool is_local_owner =
             !local_rpc_addr.empty() && endpoint == local_rpc_addr;
         if (is_local_owner) {
+            RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+            if (!inflight.ok()) {
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            auto storage = file_storage_;
+            auto client = client_;
+            if (!client) {
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
             use_pinned_restore =
-                can_use_pinned_restore_arena(endpoint, objects);
+                can_use_pinned_restore_arena(storage.get(), endpoint, objects);
         }
         // Try Owner-Push outside offload_rpc_drain_ so remote peer network
         // timeouts never block tearDownAll_internal().
@@ -5718,16 +5748,21 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                 return static_cast<int64_t>(size);
             }
         }
-        if (is_local_owner && !use_pinned_restore && file_storage_ &&
-            file_storage_->SupportsLocalStreamingRead()) {
+        if (is_local_owner && !use_pinned_restore) {
             RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
             if (!inflight.ok()) {
                 return tl::unexpected(ErrorCode::INTERNAL_ERROR);
             }
-            if (CanUseLocalStreamingRestore(file_storage_.get(), local_rpc_addr,
+            auto storage = file_storage_;
+            auto client = client_;
+            if (!client) {
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            if (CanUseLocalStreamingRestore(storage.get(), local_rpc_addr,
                                             endpoint, objects)) {
-                const TenantId tenant_id(client_->tenant_id());
-                auto result = file_storage_->ReadLocalStreaming({{
+                tried_local_streaming = true;
+                const TenantId tenant_id(client->tenant_id());
+                auto result = storage->ReadLocalStreaming({{
                     tenant_id.MakeScopedKey(key),
                     uint64_t(read_range.object_size),
                     read_range.source_offset,
@@ -5755,7 +5790,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                                          {static_cast<char *>(tmp_buf), size}});
                 return batch_get_into_offload_object_internal(
                     endpoint, objects, &read_range, 0,
-                    /*allow_local_streaming=*/false);
+                    /*allow_local_streaming=*/!tried_local_streaming);
             },
             size);
     }
@@ -10771,10 +10806,10 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
 }
 
 bool RealClient::can_use_pinned_restore_arena(
-    const std::string &target_rpc_service_addr,
+    const FileStorage *storage, const std::string &target_rpc_service_addr,
     const std::unordered_map<std::string, std::vector<Slice>> &objects) const {
     if (local_rpc_addr.empty() || target_rpc_service_addr != local_rpc_addr ||
-        !file_storage_ || !file_storage_->HasPinnedRestoreArena()) {
+        !storage || !storage->HasPinnedRestoreArena()) {
         return false;
     }
     auto accelerators = device::GetAcceleratorRegistry().RuntimeAccelerators();
@@ -10809,11 +10844,33 @@ RealClient::restore_offload_objects(
         offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
     }
     const auto start_time = std::chrono::steady_clock::now();
+    std::optional<RpcDrainGuard::ScopedCall> local_inflight;
+    std::shared_ptr<FileStorage> local_storage;
+    std::shared_ptr<Client> client;
+    if (allow_pinned && !local_rpc_addr.empty() &&
+        target_rpc_service_addr == local_rpc_addr) {
+        local_inflight.emplace(offload_rpc_drain_);
+        if (!local_inflight->ok()) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        local_storage = file_storage_;
+        client = client_;
+    } else {
+        client = client_;
+    }
+    if (!client) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
     const bool local_batch =
-        allow_pinned &&
-        can_use_pinned_restore_arena(target_rpc_service_addr, objects);
+        allow_pinned && can_use_pinned_restore_arena(
+                            local_storage.get(), target_rpc_service_addr,
+                            objects);
+    if (!local_batch) {
+        local_storage.reset();
+        local_inflight.reset();
+    }
 
-    const TenantId tenant_id(client_->tenant_id());
+    const TenantId tenant_id(client->tenant_id());
     std::vector<std::string> storage_keys;
     storage_keys.reserve(keys.size());
     for (const auto &key : keys) {
@@ -10834,17 +10891,17 @@ RealClient::restore_offload_objects(
         }
         auto result =
             value_offsets != nullptr
-                ? file_storage_->BatchGetLocalRanges(
+                ? local_storage->BatchGetLocalRanges(
                       storage_keys, *value_offsets, restore_sizes,
                       *object_sizes)
-                : file_storage_->BatchGetLocal(storage_keys, restore_sizes);
+                : local_storage->BatchGetLocal(storage_keys, restore_sizes);
         if (!result) {
             return tl::unexpected(result.error());
         }
         local_owner.emplace(std::move(result.value()));
         return BatchGetOffloadObjectResponse(0,
                                              std::move(local_owner->pointers),
-                                             client_->GetSegmentEndpoint(), 0);
+                                             client->GetSegmentEndpoint(), 0);
     }();
     if (!response) {
         LOG(ERROR) << "Batch get offload object failed with error: "
@@ -10944,20 +11001,24 @@ RealClient::batch_get_into_offload_object_internal(
     }
 
     if (deadline.Expired()) return tl::unexpected(ErrorCode::TRANSFER_FAIL);
-    // Only enter offload_rpc_drain_ locally when actually touching local
-    // file_storage_ directly (streaming enabled on this client). The fallback
-    // loopback RPC acquires offload_rpc_drain_ on the server handler itself,
-    // and default-off paths avoid extra atomic/lock overhead.
+    // Enter offload_rpc_drain_ before touching file_storage_ when targeting
+    // this client's local disk endpoint. Remote endpoints bypass the guard, and
+    // any loopback RPC fallback acquires its own guard on the server handler
+    // after local_inflight has exited scope.
     if (allow_local_streaming && !local_rpc_addr.empty() &&
-        target_rpc_service_addr == local_rpc_addr && file_storage_ &&
-        file_storage_->SupportsLocalStreamingRead()) {
+        target_rpc_service_addr == local_rpc_addr) {
         RpcDrainGuard::ScopedCall local_inflight(offload_rpc_drain_);
         if (!local_inflight.ok()) {
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
-        if (CanUseLocalStreamingRestore(file_storage_.get(), local_rpc_addr,
+        auto storage = file_storage_;
+        auto client = client_;
+        if (!client) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        if (CanUseLocalStreamingRestore(storage.get(), local_rpc_addr,
                                         target_rpc_service_addr, objects)) {
-            const TenantId tenant_id(client_->tenant_id());
+            const TenantId tenant_id(client->tenant_id());
             std::vector<FileStorage::LocalReadRequest> requests;
             requests.reserve(keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
@@ -10968,7 +11029,7 @@ RealClient::batch_get_into_offload_object_internal(
                      read_range ? read_range->source_offset : 0,
                      objects.at(keys[i])});
             }
-            auto result = file_storage_->ReadLocalStreaming(requests);
+            auto result = storage->ReadLocalStreaming(requests);
             if (result && deadline.Expired()) {
                 return tl::unexpected(ErrorCode::TRANSFER_FAIL);
             }

@@ -1046,7 +1046,7 @@ class RealClient : public PyClient {
         const std::vector<int64_t> *object_sizes = nullptr);
 
     bool can_use_pinned_restore_arena(
-        const std::string &target_rpc_service_addr,
+        const FileStorage *storage, const std::string &target_rpc_service_addr,
         const std::unordered_map<std::string, std::vector<Slice>> &objects)
         const;
 

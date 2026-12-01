@@ -20,6 +20,7 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
     storage/distributed/kvcs/kvcs_capi_driver.cpp
+    offset_allocator.cpp
     nof/nof_runtime.cpp)
 
 set(MOONCAKE_STORE_MASTER_SOURCES
@@ -63,7 +64,6 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     weight_metadata_store.cpp
     rpc_service.cpp
     master_admin_service.cpp
-    offset_allocator.cpp
     http_metadata_server.cpp
     embedded_master.cpp
     storage/distributed/shard_allocator.cpp
