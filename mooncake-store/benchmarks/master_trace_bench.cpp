@@ -736,14 +736,14 @@ class Client {
     }
 
     bool Get(const std::vector<std::string>& keys, bool allow_eviction,
-             double* latency_us, uint64_t* evicted_misses, uint64_t* found_keys,
+             double* latency_us, uint64_t* evicted_keys, uint64_t* found_keys,
              bool* transport_error) {
         const auto start = std::chrono::steady_clock::now();
         const auto results = client_.BatchGetReplicaList(keys);
         *latency_us = std::chrono::duration<double, std::micro>(
                           std::chrono::steady_clock::now() - start)
                           .count();
-        *evicted_misses = 0;
+        *evicted_keys = 0;
         *found_keys = 0;
         *transport_error = false;
         if (results.size() != keys.size()) {
@@ -757,7 +757,7 @@ class Client {
             if (!r.has_value()) {
                 if (allow_eviction &&
                     r.error() == mooncake::ErrorCode::OBJECT_NOT_FOUND) {
-                    ++*evicted_misses;
+                    ++*evicted_keys;
                     continue;
                 }
                 LOG_FIRST_N(WARNING, 20) << "BatchGetReplicaList item failed: "
@@ -768,7 +768,7 @@ class Client {
             }
             if (r->replicas.empty()) {
                 if (allow_eviction) {
-                    ++*evicted_misses;
+                    ++*evicted_keys;
                     continue;
                 }
                 LOG_FIRST_N(WARNING, 20)
@@ -1001,7 +1001,8 @@ int main(int argc, char** argv) {
     std::condition_variable hb_cv;
     std::atomic<uint64_t> put_ops{0}, get_ops{0}, exist_ops{0};
     std::atomic<uint64_t> put_keys{0}, get_keys{0}, exist_keys{0};
-    std::atomic<uint64_t> exist_not_found{0}, evicted_misses{0}, skipped_ops{0};
+    std::atomic<uint64_t> exist_not_found{0}, read_evicted_keys{0};
+    std::atomic<uint64_t> read_attempts{0}, read_evicted{0};
     std::atomic<uint64_t> errors{0}, missing{0}, missed{0};
 
     const auto request_stop = [&]() {
@@ -1038,9 +1039,8 @@ int main(int argc, char** argv) {
                                 put_keys.load(std::memory_order_relaxed);
                             const uint64_t done =
                                 put_ops.load(std::memory_order_relaxed) +
-                                get_ops.load(std::memory_order_relaxed) +
-                                exist_ops.load(std::memory_order_relaxed) +
-                                skipped_ops.load(std::memory_order_relaxed);
+                                read_attempts.load(std::memory_order_relaxed) +
+                                exist_ops.load(std::memory_order_relaxed);
                             const double pct =
                                 keys_total == 0
                                     ? 100.0
@@ -1153,10 +1153,15 @@ int main(int argc, char** argv) {
                             put_latencies[clone].push_back(us);
                         }
                     } else if (op.kind == OpKind::kGet) {
+                        read_attempts.fetch_add(1, std::memory_order_relaxed);
                         const std::vector<std::string>* target_keys = &keys;
                         if (FLAGS_allow_eviction && has_causal_found) {
+                            // The causal Exist fixes the read target. When
+                            // nothing survived it, the read found its keys
+                            // evicted: count an evicted read instead of a plan
+                            // step that never ran.
                             if (causal_found_keys.empty()) {
-                                skipped_ops.fetch_add(
+                                read_evicted.fetch_add(
                                     1, std::memory_order_relaxed);
                                 has_causal_found = false;
                                 continue;
@@ -1170,12 +1175,12 @@ int main(int argc, char** argv) {
                             }
                         }
                         has_causal_found = false;
-                        uint64_t ev_miss = 0;
+                        uint64_t evicted_keys = 0;
                         uint64_t got_keys = 0;
                         bool transport_error = false;
                         if (!clients[clone]->Get(
                                 *target_keys, FLAGS_allow_eviction, &us,
-                                &ev_miss, &got_keys, &transport_error)) {
+                                &evicted_keys, &got_keys, &transport_error)) {
                             if (transport_error) {
                                 errors.fetch_add(1, std::memory_order_relaxed);
                                 LOG(ERROR) << "clone " << clone
@@ -1189,8 +1194,8 @@ int main(int argc, char** argv) {
                             get_ops.fetch_add(1, std::memory_order_relaxed);
                             get_keys.fetch_add(got_keys,
                                                std::memory_order_relaxed);
-                            evicted_misses.fetch_add(ev_miss,
-                                                     std::memory_order_relaxed);
+                            read_evicted_keys.fetch_add(
+                                evicted_keys, std::memory_order_relaxed);
                             get_latencies[clone].push_back(us);
                         }
                     } else {
@@ -1278,6 +1283,8 @@ int main(int argc, char** argv) {
     const auto exist_summary = Summarize(std::move(exist_samples));
     const uint64_t completed_ops =
         put_ops.load() + get_ops.load() + exist_ops.load();
+    const uint64_t attempted_ops =
+        put_ops.load() + read_attempts.load() + exist_ops.load();
     const uint64_t failed_ops = errors.load() + missing.load();
 
     Json::Value result;
@@ -1299,21 +1306,33 @@ int main(int argc, char** argv) {
     result["keys_total"] = Json::UInt64(put_keys.load());
     result["planned_ops"] = Json::UInt64(planned_ops);
     result["completed_ops"] = Json::UInt64(completed_ops);
-    result["skipped_ops"] = Json::UInt64(skipped_ops.load());
+    result["attempted_ops"] = Json::UInt64(attempted_ops);
     result["failed_ops"] = Json::UInt64(failed_ops);
     result["seconds"] = seconds;
+    // Attempted ops are the plan's own work: a read whose keys were evicted
+    // still consumed its causal Exist round trip, so counting only issued RPCs
+    // would shrink the numerator whenever eviction removed a read batch.
     result["ops_per_second"] =
+        seconds == 0.0 ? 0.0 : static_cast<double>(attempted_ops) / seconds;
+    result["completed_ops_per_second"] =
         seconds == 0.0 ? 0.0 : static_cast<double>(completed_ops) / seconds;
     result["keys_per_second"] =
         seconds == 0.0 ? 0.0 : static_cast<double>(put_keys.load()) / seconds;
     result["put_ops"] = Json::UInt64(put_ops.load());
     result["get_ops"] = Json::UInt64(get_ops.load());
     result["exist_ops"] = Json::UInt64(exist_ops.load());
+    result["read_attempts"] = Json::UInt64(read_attempts.load());
+    result["read_evicted"] = Json::UInt64(read_evicted.load());
+    result["read_evicted_ratio"] =
+        read_attempts.load() == 0
+            ? 0.0
+            : static_cast<double>(read_evicted.load()) /
+                  static_cast<double>(read_attempts.load());
     result["put_keys"] = Json::UInt64(put_keys.load());
     result["get_keys"] = Json::UInt64(get_keys.load());
     result["exist_keys"] = Json::UInt64(exist_keys.load());
     result["exist_not_found"] = Json::UInt64(exist_not_found.load());
-    result["evicted_misses"] = Json::UInt64(evicted_misses.load());
+    result["read_evicted_keys"] = Json::UInt64(read_evicted_keys.load());
     result["errors"] = Json::UInt64(errors.load());
     result["missing"] = Json::UInt64(missing.load());
     result["missed_deadlines"] = Json::UInt64(missed.load());
@@ -1335,7 +1354,5 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    return failed_ops == 0 && completed_ops + skipped_ops.load() == planned_ops
-               ? 0
-               : 1;
+    return failed_ops == 0 && attempted_ops == planned_ops ? 0 : 1;
 }

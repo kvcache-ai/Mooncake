@@ -101,12 +101,11 @@ def combine_spread(*values):
     return max(known) if known else None
 
 
-def skip_share_pct(report):
-    skipped = report.get("skipped_ops", 0)
-    attempts = skipped + report.get("get_ops", 0)
+def read_evicted_pct(report):
+    attempts = report.get("read_attempts", 0)
     if attempts <= 0:
         return 0.0
-    return skipped / attempts * 100.0
+    return report.get("read_evicted", 0) / attempts * 100.0
 
 
 def format_pct(value):
@@ -148,7 +147,7 @@ def main():
     parser.add_argument("--max-rps-drop-pct", type=float, default=10.0)
     parser.add_argument("--max-p50-increase-pct", type=float, default=10.0)
     parser.add_argument("--max-p99-increase-pct", type=float, default=25.0)
-    parser.add_argument("--max-skip-share-delta-pct", type=float, default=1.0)
+    parser.add_argument("--max-read-evicted-pct", type=float, default=1.0)
     parser.add_argument("--min-latency-samples", type=int, default=30)
     args = parser.parse_args()
 
@@ -156,7 +155,7 @@ def main():
         "max_rps_drop_pct",
         "max_p50_increase_pct",
         "max_p99_increase_pct",
-        "max_skip_share_delta_pct",
+        "max_read_evicted_pct",
     ):
         value = getattr(args, name)
         if value < 0 or not math.isfinite(value):
@@ -182,15 +181,28 @@ def main():
         failed_ops = non_negative_int(report, "failed_ops", path)
         planned_ops = non_negative_int(report, "planned_ops", path)
         completed_ops = non_negative_int(report, "completed_ops", path)
-        skipped_ops = non_negative_int(report, "skipped_ops", path)
+        attempted_ops = non_negative_int(report, "attempted_ops", path)
+        read_attempts = non_negative_int(report, "read_attempts", path)
+        read_evicted = non_negative_int(report, "read_evicted", path)
+        get_ops = non_negative_int(report, "get_ops", path)
         keys_planned = non_negative_int(report, "keys_planned", path)
         keys_total = non_negative_int(report, "keys_total", path)
         if errors != 0 or missing != 0 or failed_ops != 0:
             fail(f"result has errors, missing reads, or failed ops: {path}")
-        if not allow_eviction and skipped_ops != 0:
-            fail(f"non-eviction result has skipped_ops={skipped_ops}: {path}")
-        if planned_ops == 0 or completed_ops + skipped_ops != planned_ops:
-            fail(f"result did not complete the planned trace: {path}")
+        if not allow_eviction and read_evicted != 0:
+            fail(f"non-eviction result has read_evicted={read_evicted}: {path}")
+        if read_attempts != get_ops + read_evicted:
+            fail(
+                f"read_attempts={read_attempts} does not split into "
+                f"get_ops={get_ops} and read_evicted={read_evicted}: {path}"
+            )
+        if completed_ops + read_evicted != attempted_ops:
+            fail(
+                f"completed_ops={completed_ops} plus read_evicted={read_evicted} "
+                f"does not reach attempted_ops={attempted_ops}: {path}"
+            )
+        if planned_ops == 0 or attempted_ops != planned_ops:
+            fail(f"result did not attempt the planned trace: {path}")
         if keys_planned == 0 or keys_total != keys_planned:
             fail(f"result did not create the planned keys: {path}")
 
@@ -315,19 +327,31 @@ def main():
             f"no operation kind reached --min-latency-samples={args.min_latency_samples}"
         )
 
-    base_skip_share = skip_share_pct(baseline)
-    cur_skip_share = skip_share_pct(current)
-    skip_verdict = PASS
+    base_evicted = read_evicted_pct(baseline)
+    cur_evicted = read_evicted_pct(current)
+    evicted_verdict = PASS
+    evicted_spread = combine_spread(
+        spread_pct(baseline.get("runs_read_evicted_pct")),
+        spread_pct(current.get("runs_read_evicted_pct")),
+    )
+    evicted_delta = abs(cur_evicted - base_evicted)
     if allow_eviction:
-        skip_delta = abs(cur_skip_share - base_skip_share)
-        if skip_delta > args.max_skip_share_delta_pct:
-            skip_verdict = INCONCLUSIVE
+        # A wider gap means the two runs served different key populations, so
+        # the pair cannot answer the question either way; the spread only
+        # widens how far apart the populations may sit before that happens.
+        limit = args.max_read_evicted_pct
+        if evicted_spread is not None:
+            limit = max(limit, evicted_spread)
+        if evicted_delta > limit:
+            evicted_verdict = INCONCLUSIVE
             reasons.append(
-                f"skipped reads are {base_skip_share:.2f}% of reads on baseline and "
-                f"{cur_skip_share:.2f}% on current; the two sides read different key "
-                f"populations (limit {args.max_skip_share_delta_pct:.2f} points)"
+                f"evicted reads are {base_evicted:.2f}% of read batches on "
+                f"baseline and {cur_evicted:.2f}% on current (limit "
+                f"{limit:.2f} points, spread "
+                f"{describe_spread(evicted_spread)}); the two sides served "
+                f"different key populations"
             )
-        verdicts.append(skip_verdict)
+        verdicts.append(evicted_verdict)
 
     verdict = worst_verdict(verdicts)
     for reason in reasons:
@@ -355,16 +379,19 @@ def main():
         "max_rps_drop_pct": args.max_rps_drop_pct,
         "max_p50_increase_pct": args.max_p50_increase_pct,
         "max_p99_increase_pct": args.max_p99_increase_pct,
-        "max_skip_share_delta_pct": args.max_skip_share_delta_pct,
-        "baseline_skip_share_pct": round(base_skip_share, 3),
-        "current_skip_share_pct": round(cur_skip_share, 3),
-        "skip_verdict": skip_verdict,
+        "max_read_evicted_pct": args.max_read_evicted_pct,
+        "baseline_read_evicted_pct": round(base_evicted, 3),
+        "current_read_evicted_pct": round(cur_evicted, 3),
+        "read_evicted_spread_pct": format_pct(evicted_spread),
+        "read_evicted_verdict": evicted_verdict,
         "baseline_missed_deadlines": baseline.get("missed_deadlines", 0),
         "current_missed_deadlines": current.get("missed_deadlines", 0),
-        "baseline_evicted_misses": baseline.get("evicted_misses", 0),
-        "current_evicted_misses": current.get("evicted_misses", 0),
-        "baseline_skipped_ops": baseline.get("skipped_ops", 0),
-        "current_skipped_ops": current.get("skipped_ops", 0),
+        "baseline_read_attempts": baseline.get("read_attempts", 0),
+        "current_read_attempts": current.get("read_attempts", 0),
+        "baseline_read_evicted": baseline.get("read_evicted", 0),
+        "current_read_evicted": current.get("read_evicted", 0),
+        "baseline_read_evicted_keys": baseline.get("read_evicted_keys", 0),
+        "current_read_evicted_keys": current.get("read_evicted_keys", 0),
         "rps_ok": rps_verdict == PASS,
         "p50_ok": all(
             metric["p50_verdict"] != REGRESSION

@@ -169,10 +169,15 @@ python3 mooncake-store/benchmarks/master_trace_runner.py \
 
 When `--allow_eviction` is on:
 - `BatchExistKey` filters out evicted keys before issuing `BatchGetReplicaList`.
-- Fully-evicted read batches are skipped and counted in `skipped_ops`.
-- Race-window `OBJECT_NOT_FOUND` errors during `Get` are counted in
-  `evicted_misses` rather than fatal `missing`, while real RPC/transport errors
-  still fail the run.
+- A read batch whose keys were all evicted still counts in `read_attempts` and
+  is counted in `read_evicted` with no `Get` issued; `read_evicted_ratio`
+  reports that share of read batches.
+- Keys that disappear between the causal `Exist` and the `Get` are counted in
+  `read_evicted_keys` rather than fatal `missing`, while real RPC/transport
+  errors still fail the run.
+- `ops_per_second` counts `attempted_ops`, so the throughput of a run does not
+  shrink when eviction removes read batches; `completed_ops_per_second` counts
+  the RPC batches actually issued.
 
 ### 4. Read/write mix sweep
 
@@ -295,14 +300,16 @@ failure, `2` = invalid flags or profile.
   - `baseline.json`, `current.json`: aggregated median reports (`min` for
     completion counts and `max` for failure counts so a bad run is never masked)
     plus the per-run series the gate reads for spread: `runs_ops_per_second`,
-    `runs_skipped_ops`, and `runs_{put,get,exist}_{p50,p99}_us`.
+    `runs_read_attempts`, `runs_read_evicted`, `runs_read_evicted_pct`, and
+    `runs_{put,get,exist}_{p50,p99}_us`.
   - `gate.json`: verdict plus the evidence behind it — absolute throughput
     (`baseline_ops_per_second`, `current_ops_per_second`), `rps_drop_pct`,
     `rps_spread_pct`, `rps_verdict`, per-op `baseline_p50_us` / `current_p50_us`
     / `p50`/`p95`/`p99` deltas with `p50_spread_pct` / `p99_spread_pct` /
     `p50_verdict` / `p99_verdict`, `gated_ops`, `advisory_ops`, and — when the
-    two sides ran with eviction — `baseline_skip_share_pct` /
-    `current_skip_share_pct` / `skip_verdict`.
+    two sides ran with eviction — `baseline_read_evicted_pct` /
+    `current_read_evicted_pct` / `read_evicted_spread_pct` /
+    `read_evicted_verdict`.
   - `{base,current}-{i}.json`, `{base,current}-master-{i}.log`,
     `{base,current}-bench-{i}.log`: per-run raw JSON and logs.
 - **Gate rules** (`master_trace_gate.py`): every comparison resolves to one of
@@ -313,16 +320,22 @@ failure, `2` = invalid flags or profile.
   - `2` invalid: malformed input or an A/B pair produced by different workloads.
   - `3` inconclusive: the measured delta is no wider than the run-to-run spread,
     or the eviction exposure of the two sides differs by more than
-    `--max-skip-share-delta-pct`. The run cannot tell a change from noise, so it
+    `--max-read-evicted-pct`. The run cannot tell a change from noise, so it
     must not be reported as either a pass or a regression.
 - **Workload identity**: the gate rejects any mismatch across `model`,
   `profile_hash`, `seed`, `amplify`, `object_bytes`, `key_bytes`,
   `keys_per_clone`, `read_hit_ratio`, `speed`, `clone_spread_us`,
   `segment_bytes`, or `allow_eviction`.
 - **Hard failures**: any `errors`, `missing`, `failed_ops`, incomplete trace, or
-  missing keys.
-- **Throughput**: fails if `ops_per_second` drops by more than
-  `--max-rps-drop-pct` (default `10.0%`).
+  missing keys. The gate also rechecks the accounting invariants
+  `read_attempts == get_ops + read_evicted` and
+  `completed_ops + read_evicted == attempted_ops`, so a report whose read
+  outcomes do not add up cannot be compared.
+- **Throughput**: `ops_per_second` divides `attempted_ops` by the wall clock, so
+  the fill and read side of the plan are counted whether or not eviction
+  removed a batch. It fails if it drops by more than `--max-rps-drop-pct`
+  (default `10.0%`). `completed_ops_per_second` reports the issued RPC batches
+  alongside it.
 - **Latency**: gates both `p50` (`--max-p50-increase-pct`, default `10.0%`) and
   `p99` (`--max-p99-increase-pct`, default `25.0%`) for every op kind with at
   least `--min-latency-samples` samples (default `30`). With the built-in
@@ -335,10 +348,13 @@ failure, `2` = invalid flags or profile.
   spread and the tolerances apply directly. A metric whose delta sits inside the
   spread is reported as inconclusive rather than attributed to the change.
 - **Eviction comparability**: when both sides ran with `--allow_eviction`, the
-  share of read batches skipped because their keys were already evicted
-  (`skipped / (skipped + get)`) must stay within
-  `--max-skip-share-delta-pct` (default `1.0`). A wider shift means the two runs
-  read a different working set, so latency and throughput are not comparable.
+  share of read batches that found their keys already evicted
+  (`read_evicted / read_attempts`) must stay within `--max-read-evicted-pct`
+  (default `1.0` point, widened to that metric's run-to-run spread when the
+  spread is larger). A wider shift means the two runs served a different key
+  population, so latency and throughput are not comparable. The share is
+  reported on its own rather than folded into a skip count, so it also shows how
+  much of the read path was actually exercised.
 
 ## Adding a New Model Profile
 

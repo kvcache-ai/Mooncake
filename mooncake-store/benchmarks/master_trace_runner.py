@@ -212,7 +212,7 @@ def validate_single_run(result, side, run_index):
     if result.get("benchmark") != "master_trace":
         raise RuntimeError(f"{side} run {run_index} is not a master_trace result")
     allow_eviction = bool(result.get("allow_eviction", False))
-    skipped_ops = result.get("skipped_ops", 0)
+    read_evicted = result.get("read_evicted", 0)
     if (
         result.get("errors") != 0
         or result.get("missing") != 0
@@ -222,14 +222,14 @@ def validate_single_run(result, side, run_index):
             f"{side} run {run_index} had errors={result.get('errors')}, "
             f"missing={result.get('missing')}, failed_ops={result.get('failed_ops')}"
         )
-    if not allow_eviction and skipped_ops != 0:
+    if not allow_eviction and read_evicted != 0:
         raise RuntimeError(
-            f"{side} run {run_index} had unexpected skipped_ops={skipped_ops}"
+            f"{side} run {run_index} had unexpected read_evicted={read_evicted}"
         )
-    if result.get("completed_ops", 0) + skipped_ops != result.get("planned_ops"):
+    if result.get("attempted_ops") != result.get("planned_ops"):
         raise RuntimeError(
-            f"{side} run {run_index} completed {result.get('completed_ops')} "
-            f"(skipped {skipped_ops}) of {result.get('planned_ops')} ops"
+            f"{side} run {run_index} attempted {result.get('attempted_ops')} "
+            f"of {result.get('planned_ops')} ops"
         )
     if result.get("keys_total") != result.get("keys_planned"):
         raise RuntimeError(
@@ -340,12 +340,14 @@ def aggregate(results):
     # Use min for completion counts and max for failure counts so a partial or
     # failing run cannot be masked by the median.
     out["completed_ops"] = min(r["completed_ops"] for r in results)
-    out["skipped_ops"] = max(r.get("skipped_ops", 0) for r in results)
+    out["attempted_ops"] = min(r["attempted_ops"] for r in results)
+    out["read_attempts"] = min(r["read_attempts"] for r in results)
+    out["read_evicted"] = max(r["read_evicted"] for r in results)
     out["keys_total"] = min(r["keys_total"] for r in results)
     out["failed_ops"] = max(r["failed_ops"] for r in results)
     out["errors"] = max(r["errors"] for r in results)
     out["missing"] = max(r["missing"] for r in results)
-    out["evicted_misses"] = max(r.get("evicted_misses", 0) for r in results)
+    out["read_evicted_keys"] = max(r.get("read_evicted_keys", 0) for r in results)
     out["seconds"] = median([r["seconds"] for r in results])
     out["ops_per_second"] = median([r["ops_per_second"] for r in results])
     out["keys_per_second"] = median([r.get("keys_per_second", 0.0) for r in results])
@@ -364,7 +366,14 @@ def aggregate(results):
 
     out["runs_seconds"] = [round(r["seconds"], 4) for r in results]
     out["runs_ops_per_second"] = [round(r["ops_per_second"], 3) for r in results]
-    out["runs_skipped_ops"] = [r.get("skipped_ops", 0) for r in results]
+    out["runs_read_attempts"] = [r["read_attempts"] for r in results]
+    out["runs_read_evicted"] = [r["read_evicted"] for r in results]
+    out["runs_read_evicted_pct"] = [
+        round(r["read_evicted"] / r["read_attempts"] * 100.0, 3)
+        if r["read_attempts"]
+        else 0.0
+        for r in results
+    ]
     for op in OP_KINDS:
         # The gate needs the per-run dispersion of every gated metric: a delta
         # smaller than the run-to-run spread cannot be told apart from noise.
@@ -437,7 +446,7 @@ def build_parser():
     parser.add_argument("--max-rps-drop-pct", type=float, default=10.0)
     parser.add_argument("--max-p50-increase-pct", type=float, default=10.0)
     parser.add_argument("--max-p99-increase-pct", type=float, default=25.0)
-    parser.add_argument("--max-skip-share-delta-pct", type=float, default=1.0)
+    parser.add_argument("--max-read-evicted-pct", type=float, default=1.0)
     parser.add_argument("--min-latency-samples", type=int, default=30)
     parser.add_argument("--eviction-high-watermark-ratio", type=float, default=0.7)
     parser.add_argument(
@@ -479,7 +488,7 @@ def main():
         "max_rps_drop_pct",
         "max_p50_increase_pct",
         "max_p99_increase_pct",
-        "max_skip_share_delta_pct",
+        "max_read_evicted_pct",
     ):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
@@ -589,8 +598,8 @@ def main():
             str(args.max_p50_increase_pct),
             "--max-p99-increase-pct",
             str(args.max_p99_increase_pct),
-            "--max-skip-share-delta-pct",
-            str(args.max_skip_share_delta_pct),
+            "--max-read-evicted-pct",
+            str(args.max_read_evicted_pct),
             "--min-latency-samples",
             str(args.min_latency_samples),
         ],

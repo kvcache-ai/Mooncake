@@ -41,13 +41,16 @@ def sample_report(**overrides):
         "allow_eviction": False,
         "planned_ops": 19380,
         "completed_ops": 19380,
-        "skipped_ops": 0,
+        "attempted_ops": 19380,
+        "read_attempts": 488,
+        "read_evicted": 0,
+        "read_evicted_ratio": 0.0,
         "keys_planned": 2146154,
         "keys_total": 2146154,
         "failed_ops": 0,
         "errors": 0,
         "missing": 0,
-        "evicted_misses": 0,
+        "read_evicted_keys": 0,
         "missed_deadlines": 0,
         "seconds": 15.0,
         "ops_per_second": 1292.0,
@@ -262,27 +265,31 @@ class TestGate(unittest.TestCase):
         )
         self.assertEqual(run_gate(base, slow).returncode, 1)
 
-    def test_eviction_skip_share_shift_is_inconclusive(self):
+    def test_evicted_read_share_shift_is_inconclusive(self):
         base = sample_report(
             allow_eviction=True,
             completed_ops=19300,
-            skipped_ops=80,
+            read_attempts=488,
+            read_evicted=80,
             get_ops=408,
         )
         shifted = sample_report(
             allow_eviction=True,
             completed_ops=19200,
-            skipped_ops=180,
+            read_attempts=488,
+            read_evicted=180,
             get_ops=308,
         )
         proc = run_gate(base, shifted)
         self.assertEqual(proc.returncode, 3)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["skip_verdict"], "inconclusive")
+        self.assertEqual(out["read_evicted_verdict"], "inconclusive")
+        self.assertAlmostEqual(out["baseline_read_evicted_pct"], 16.393, places=3)
+        self.assertAlmostEqual(out["current_read_evicted_pct"], 36.885, places=3)
 
     def test_low_sample_op_is_advisory(self):
-        base = sample_report(get_ops=5)
-        cur = sample_report(get_ops=5)
+        base = sample_report(get_ops=5, read_attempts=5)
+        cur = sample_report(get_ops=5, read_attempts=5)
         cur["get_latency_us"]["p50"] *= 1.5
         proc = run_gate(base, cur)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -299,25 +306,29 @@ class TestGate(unittest.TestCase):
             run_gate(base, sample_report(read_hit_ratio=0.7)).returncode, 2
         )
         self.assertEqual(run_gate(base, sample_report(errors=False)).returncode, 2)
-        bad_skip = sample_report(completed_ops=19370, skipped_ops=10)
-        self.assertEqual(run_gate(base, bad_skip).returncode, 2)
+        bad_split = sample_report(read_attempts=500, get_ops=488, read_evicted=0)
+        self.assertEqual(run_gate(base, bad_split).returncode, 2)
+        bad_attempted = sample_report(attempted_ops=19370)
+        self.assertEqual(run_gate(base, bad_attempted).returncode, 2)
 
-    def test_eviction_mode_allows_skipped_gets_and_forbids_mixing(self):
+    def test_eviction_mode_allows_evicted_reads_and_forbids_mixing(self):
         ev_base = sample_report(
             allow_eviction=True,
             completed_ops=19300,
-            skipped_ops=80,
+            read_attempts=488,
+            read_evicted=80,
             get_ops=408,
-            evicted_misses=12,
+            read_evicted_keys=12,
         )
         ev_cur = sample_report(
             allow_eviction=True,
             completed_ops=19290,
-            skipped_ops=90,
+            read_attempts=488,
+            read_evicted=90,
             get_ops=398,
-            evicted_misses=18,
+            read_evicted_keys=18,
         )
-        proc = run_gate(ev_base, ev_cur, ("--max-skip-share-delta-pct", "5"))
+        proc = run_gate(ev_base, ev_cur, ("--max-read-evicted-pct", "5"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(run_gate(sample_report(), ev_base).returncode, 2)
 
@@ -325,13 +336,16 @@ class TestGate(unittest.TestCase):
 class TestRunnerHelpers(unittest.TestCase):
     def test_aggregate_keeps_per_run_series_for_spread(self):
         results = [
-            sample_report(ops_per_second=1200.0, skipped_ops=80),
-            sample_report(ops_per_second=1300.0, skipped_ops=100),
-            sample_report(ops_per_second=1250.0, skipped_ops=90),
+            sample_report(ops_per_second=1200.0, read_evicted=80, get_ops=408),
+            sample_report(ops_per_second=1300.0, read_evicted=100, get_ops=388),
+            sample_report(ops_per_second=1250.0, read_evicted=90, get_ops=398),
         ]
         agg = RUNNER.aggregate(results)
         self.assertEqual(agg["runs_ops_per_second"], [1200.0, 1300.0, 1250.0])
-        self.assertEqual(agg["runs_skipped_ops"], [80, 100, 90])
+        self.assertEqual(agg["runs_read_attempts"], [488, 488, 488])
+        self.assertEqual(agg["runs_read_evicted"], [80, 100, 90])
+        self.assertEqual(len(agg["runs_read_evicted_pct"]), 3)
+        self.assertAlmostEqual(agg["runs_read_evicted_pct"][0], 16.393, places=3)
         self.assertEqual(len(agg["runs_put_p50_us"]), 3)
         self.assertEqual(agg["runs_put_p50_us"][0], 2100.0)
 
@@ -342,39 +356,47 @@ class TestRunnerHelpers(unittest.TestCase):
     def test_parser_accepts_the_gate_tolerances(self):
         args = TestRunnerPlan().parse()
         self.assertEqual(args.max_p99_increase_pct, 25.0)
-        self.assertEqual(args.max_skip_share_delta_pct, 1.0)
+        self.assertEqual(args.max_read_evicted_pct, 1.0)
 
-    def test_aggregate_preserves_min_completed_and_max_skipped(self):
+    def test_aggregate_preserves_min_completed_and_max_evicted(self):
         r0 = sample_report(
             allow_eviction=True,
             completed_ops=19300,
-            skipped_ops=80,
+            read_attempts=488,
+            read_evicted=80,
             get_ops=408,
+            read_evicted_keys=12,
             ops_per_second=1200.0,
         )
         r1 = sample_report(
             allow_eviction=True,
             completed_ops=19280,
-            skipped_ops=100,
+            read_attempts=488,
+            read_evicted=100,
             get_ops=388,
+            read_evicted_keys=18,
             ops_per_second=1300.0,
         )
         r2 = sample_report(
             allow_eviction=True,
             completed_ops=19290,
-            skipped_ops=90,
+            read_attempts=488,
+            read_evicted=90,
             get_ops=398,
+            read_evicted_keys=14,
             ops_per_second=1250.0,
         )
         agg = RUNNER.aggregate([r0, r1, r2])
         self.assertEqual(agg["completed_ops"], 19280)
-        self.assertEqual(agg["skipped_ops"], 100)
-        self.assertEqual(agg["completed_ops"] + agg["skipped_ops"], 19380)
+        self.assertEqual(agg["attempted_ops"], 19380)
+        self.assertEqual(agg["read_evicted"], 100)
+        self.assertEqual(agg["read_evicted_keys"], 18)
+        self.assertEqual(agg["completed_ops"] + agg["read_evicted"], 19380)
         self.assertEqual(agg["ops_per_second"], 1250.0)
         self.assertEqual(agg["get_ops"], 388)
 
     def test_validate_single_run_catches_short_run(self):
-        bad = sample_report(completed_ops=1000)
+        bad = sample_report(attempted_ops=1000)
         with self.assertRaises(RuntimeError):
             RUNNER.validate_single_run(bad, "base", 0)
 
