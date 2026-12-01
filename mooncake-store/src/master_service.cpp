@@ -385,7 +385,12 @@ struct MasterService::MemoryEviction {
                   : settings.offload_on_evict
                       ? static_cast<eviction::Reclaimer&>(offloading)
                       : static_cast<eviction::Reclaimer&>(immediate),
-                  {&metrics, &log}, settings.worker_threads) {}
+                  {&metrics, &log}, settings.worker_threads),
+          coordinator(eviction::EvictionCoordinator::Options{
+              .idle_sleep = std::chrono::milliseconds(kEvictionThreadSleepMs),
+              .no_progress_backoff =
+                  std::chrono::milliseconds(kEvictionThreadSleepMs),
+          }) {}
 
     static bool InPlan(const eviction::Plan& plan, const Replica& replica) {
         return std::find(plan.release.begin(), plan.release.end(),
@@ -401,6 +406,7 @@ struct MasterService::MemoryEviction {
     eviction::LogObserver log;
     // Last, so everything it refers to is built first.
     eviction::Evictor evictor;
+    eviction::EvictionCoordinator coordinator;
 };
 
 // KVCS reuses the common replica evictor above. Provider deletion and the DFS
@@ -497,7 +503,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_heartbeat_failures_threshold_(
           config.nof_heartbeat_failures_threshold),
       enable_ha_(config.enable_ha),
-      enable_offload_(config.enable_offload),
       dynamic_replication_(config.dynamic_replication_mode,
                            config.dynamic_replication_heat_window_seconds,
                            config.dynamic_replication_admission_qps_threshold,
@@ -515,6 +520,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       enable_disk_eviction_(config.enable_disk_eviction),
       quota_bytes_(config.quota_bytes),
       enable_multi_tenants_(config.enable_multi_tenants),
+      offload_config_(config.offload_config),
       segment_manager_(config.memory_allocator, config.enable_cxl),
       nof_segment_manager_(config.memory_allocator),
       memory_allocator_type_(config.memory_allocator),
@@ -525,7 +531,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
                                                     local_ssd_manager_)),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
-      offloading_queue_limit_(config.offloading_queue_limit),
       task_manager_(config.task_manager_config),
       drain_job_deadline_scheduler_([this](const std::weak_ptr<DrainJob>& job) {
           HandleDrainJobTimeout(job);
@@ -602,21 +607,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // Validate offload tuning knobs here (not only via gflags validator),
     // because values loaded from a configuration file bypass the gflags
     // validator chain.
-    if (config.offload_cap_ratio < 0.0 || config.offload_cap_ratio > 1.0) {
-        LOG(ERROR) << "offload_cap_ratio must be between 0.0 and 1.0, "
-                   << "current value: " << config.offload_cap_ratio;
-        throw std::invalid_argument("Invalid offload_cap_ratio");
-    }
-    if (offloading_queue_limit_ == 0) {
-        LOG(ERROR) << "offloading_queue_limit must be greater than 0";
-        throw std::invalid_argument("Invalid offloading_queue_limit");
-    }
-    if (offloading_queue_limit_ > 100'000'000ULL) {
-        LOG(ERROR) << "offloading_queue_limit must be <= 100000000 to avoid "
-                   << "overflow when computing offload_cap, current value: "
-                   << offloading_queue_limit_;
-        throw std::invalid_argument("Invalid offloading_queue_limit");
-    }
+    offload_config_.Validate();
 
     if (put_start_release_timeout_sec_ <= put_start_discard_timeout_sec_) {
         LOG(ERROR) << "put_start_release_timeout="
@@ -648,12 +639,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
 #endif
 
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
-    offload_on_evict_ = enable_offload_ && config.offload_on_evict;
-    if (offload_on_evict_) {
+    const bool offload_on_evict = offload_config_.ShouldOffloadOnEvict();
+    if (offload_on_evict) {
         LOG(INFO) << "Offload-on-evict mode enabled: DRAM offload to "
                      "LOCAL_DISK will occur at eviction time instead of "
                      "PutEnd";
-        if (config.offload_force_evict) {
+        if (offload_config_.offload_force_evict) {
             LOG(INFO) << "Force-evict enabled: objects exceeding offload "
                          "cap will be evicted without disk offload";
         }
@@ -667,14 +658,14 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .worker_threads = config.eviction_worker_threads,
             .through_oplog = enable_oplog_,
             .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
-            .offload_on_evict = offload_on_evict_,
-            .offload = {.cap = static_cast<long>(offloading_queue_limit_ *
-                                                 config.offload_cap_ratio),
-                        .force_evict = config.offload_force_evict}});
+            .offload_on_evict = offload_on_evict,
+            .offload = {.cap = offload_config_.OffloadCap(),
+                        .force_evict = offload_config_.offload_force_evict}});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
-    promotion_on_hit_ = enable_offload_ && config.promotion_on_hit;
+    promotion_on_hit_ =
+        offload_config_.enable_offload && config.promotion_on_hit;
     promotion_admission_threshold_ = config.promotion_admission_threshold;
     promotion_queue_limit_ = config.promotion_queue_limit;
     promotion_max_per_heartbeat_ = config.promotion_max_per_heartbeat;
@@ -693,7 +684,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     } else if (promotion_admission_threshold_ > 255) {
         promotion_admission_threshold_ = 255;
     }
-    if (config.promotion_on_hit && !enable_offload_) {
+    if (config.promotion_on_hit && !offload_config_.enable_offload) {
         LOG(WARNING) << "promotion_on_hit=true was requested but "
                      << "enable_offload=false; promotion is silently "
                      << "disabled because it requires offload to produce "
@@ -955,6 +946,9 @@ MasterService::~MasterService() {
     StopBatchOpLogPruningWorker();
     // Stop and join the threads
     eviction_running_ = false;
+    if (memory_eviction_) {
+        memory_eviction_->coordinator.Stop();
+    }
     // Stop publishing transitions and deliver what is already queued, while
     // the offboarding worker can still accept the resulting jobs and the
     // members the listener touches are still alive.
@@ -1010,11 +1004,6 @@ MasterService::~MasterService() {
     dynamic_replication_.Stop();
 
     client_offboarding_worker_.Stop();
-    for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
-        MasterMetricManager::instance().dec_allocated_mem_size(
-            segment, static_cast<int64_t>(bytes));
-        MasterMetricManager::instance().remove_segment_metrics(segment);
-    }
 
     // Segments still mounted here never went through CommitUnmountSegment;
     // release their capacity contribution so the process-lifetime
@@ -1075,11 +1064,26 @@ void MasterService::StopBatchOpLogWriter() {
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
-    TieredStorageUsageSnapshot snapshot{
-        .memory = segment_manager_.GetMemoryUsageSnapshot(),
-        .nof = nof_segment_manager_.GetUsageSnapshot(),
-        .dfs = {},
-    };
+    TieredStorageUsageSnapshot snapshot;
+    {
+        // Keep master_state_mutex_ ordered before segment_mutex_ and hold it
+        // across the snapshot so a concurrent restore cannot swap the standby
+        // accounting between the mount snapshot and the merge below.
+        std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
+        snapshot.memory = segment_manager_.GetMemoryUsageSnapshot();
+        // Standby-restored memory is not mounted yet, so it has no allocator
+        // in the segment manager. Account for it from the restore bookkeeping
+        // until ReMountSegment folds it into the mounted allocators.
+        for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
+            if (bytes == 0) {
+                continue;
+            }
+            const auto used = static_cast<size_t>(bytes);
+            snapshot.memory.used_bytes += used;
+            snapshot.memory.segments[segment].used_bytes += used;
+        }
+    }
+    snapshot.nof = nof_segment_manager_.GetUsageSnapshot();
     if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
         snapshot.dfs = {
             .enabled = true,
@@ -1490,17 +1494,13 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             return fail_remount(ErrorCode::INTERNAL_ERROR);
         }
         for (auto& restore : restores) {
-            if (restore.imported_size != 0) {
-                MasterMetricManager::instance().dec_allocated_mem_size(
-                    restore.segment.name,
-                    static_cast<int64_t>(restore.imported_size));
-                auto accounted =
-                    standby_accounted_memory_bytes_.find(restore.segment.name);
-                accounted->second -= restore.imported_size;
-                if (accounted->second == 0) {
-                    standby_accounted_memory_bytes_.erase(accounted);
-                }
-            }
+            // Once a segment is remounted, its mounted allocator becomes the
+            // sole source of truth for that segment's used bytes. Erase the
+            // entire standby entry (rather than subtracting imported_size) so
+            // objects deleted or evicted before remount do not leave orphaned
+            // standby bytes that would be double-counted alongside the mounted
+            // allocator in GetStorageUsageSnapshot().
+            standby_accounted_memory_bytes_.erase(restore.segment.name);
             for (size_t i = 0; i < restore.replicas.size(); ++i) {
                 (void)restore.replicas[i]->replace_memory_buffer(
                     std::move(restore.buffers[i]));
@@ -4153,9 +4153,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // A failed restore leaves nothing behind: installed keys go back out
     // through the canonical removal, bookkeeping returns to its pre-restore
     // snapshots, and staged owner sessions in `restore` are discarded on scope
-    // exit without touching exported metrics. The memory gauges are only
-    // swapped in once the restore can no longer fail, so rollback never has to
-    // undo a published metric delta.
+    // exit. The standby accounting map is only replaced once the restore can
+    // no longer fail, so rollback never has to republish a gauge delta.
     const auto rollback_restored_state = [&]() {
         for (const auto& [tenant, ref] : installed) {
             MetadataAccessorRW accessor(this, tenant, ref);
@@ -4294,19 +4293,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
         LOG(INFO) << "RestoreFromStandbySnapshot: durable repair records="
                   << total;
-    }
-
-    // Publish the accounting swap only after nothing can fail anymore: the
-    // fail-closed paths above must stay a no-op for the exported gauges, and
-    // the client/snapshot mutexes held here mean no concurrent reader can see
-    // the gauge drift between the map swap and this commit.
-    for (const auto& [segment, bytes] : prev_standby_accounted_memory_bytes) {
-        MasterMetricManager::instance().dec_allocated_mem_size(
-            segment, static_cast<int64_t>(bytes));
-    }
-    for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
-        MasterMetricManager::instance().inc_allocated_mem_size(
-            segment, static_cast<int64_t>(bytes));
     }
 
     LOG(INFO) << "Restored from standby: " << restored_object_count
@@ -4959,6 +4945,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
                 if (has_enough_memory_segments) {
                     need_mem_eviction_ = true;
+                    if (eviction_ratio_ > 0.0) {
+                        memory_eviction_->coordinator
+                            .NotifyMemoryAllocFailure();
+                    }
                 }
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
@@ -5013,6 +5003,9 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 allocated_memory_replicas != config.replica_num &&
                 has_enough_memory_segments) {
                 need_mem_eviction_ = true;
+                if (eviction_ratio_ > 0.0) {
+                    memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+                }
             }
             if (config.nof_replica_num > 0 &&
                 allocated_nof_replicas != config.nof_replica_num) {
@@ -5083,6 +5076,12 @@ auto MasterService::AllocateReplicas(const std::string& key,
             }
             replicas.emplace_back(std::move(*alloc), ReplicaStatus::PROCESSING);
         }
+    }
+
+    if (allocated_memory_replicas > 0 &&
+        segment_manager_.GetMemoryUsage().used_ratio() >
+            eviction_high_watermark_ratio_) {
+        memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
 
     return replicas;
@@ -5551,8 +5550,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS && enable_offload_ &&
-        !offload_on_evict_ && !metadata.HasReplica([](const Replica& replica) {
+    if (replica_type != ReplicaType::DFS &&
+        offload_config_.ShouldOffloadOnPutEnd() &&
+        !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
         auto& state = accessor.GetState();
@@ -5644,7 +5644,8 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     // deregistration can race; with the subsystem off both the mount and
     // unmount RPCs refuse, so there is nothing to check against and no race
     // to close.
-    if (enable_offload_ && !HasMountedLocalDiskSegment(client_id)) {
+    if (offload_config_.enable_offload &&
+        !HasMountedLocalDiskSegment(client_id)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     const ObjectIdentity object_id{normalized_tenant, key};
@@ -8170,7 +8171,7 @@ MasterService::GetStorageConfig() const {
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,
                                           bool enable_offloading)
     -> tl::expected<void, ErrorCode> {
-    if (!enable_offload_) {
+    if (!offload_config_.enable_offload) {
         LOG(ERROR) << "	The offload functionality is not enabled";
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
     }
@@ -8193,7 +8194,7 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
 
 auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
-    if (!enable_offload_) {
+    if (!offload_config_.enable_offload) {
         LOG(ERROR) << "The offload functionality is not enabled";
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
     }
@@ -8399,8 +8400,8 @@ auto MasterService::NotifyOffloadSuccess(
             // deregistration can race; with the subsystem off both the mount
             // and unmount RPCs refuse, so there is nothing to check against
             // and no race to close.
-            const bool segment_mounted =
-                !enable_offload_ || HasMountedLocalDiskSegment(client_id);
+            const bool segment_mounted = !offload_config_.enable_offload ||
+                                         HasMountedLocalDiskSegment(client_id);
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& obj_metadata = accessor.Get();
@@ -8569,7 +8570,7 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
             OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
                             .key = object_id.user_key,
                             .size = size},
-            offloading_queue_limit_);
+            offload_config_.offloading_queue_limit);
         if (err == ErrorCode::SEGMENT_NOT_FOUND) {
             return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
         }
@@ -9547,23 +9548,35 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
+    auto& coordinator = memory_eviction_->coordinator;
+    auto needs_mem_eviction = [this, &coordinator](double ratio) {
+        return ratio > eviction_high_watermark_ratio_ ||
+               (need_mem_eviction_.load(std::memory_order_relaxed) &&
+                eviction_ratio_ > 0.0 &&
+                !coordinator.IsInMemoryAllocCooldown());
+    };
     auto last_discard_time = std::chrono::system_clock::now();
     auto next_dfs_eviction_time = std::chrono::steady_clock::now();
+#ifdef USE_NOF
+    auto next_nof_eviction_time = std::chrono::steady_clock::now();
+#endif
     while (eviction_running_) {
         // RFC #4700 slice 1: eviction, tenant watermark eviction, DFS/NoF
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
         if (!AdmitsBusinessWorkers()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(kEvictionThreadSleepMs));
+            coordinator.WaitForNextCycle(/*keep_draining_memory=*/false);
             continue;
         }
 
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
-        if (used_ratio > eviction_high_watermark_ratio_ ||
-            (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
+        bool mem_freed = false;
+        if (!coordinator.IsInMemoryNoProgressBackoff() &&
+            needs_mem_eviction(used_ratio)) {
+            const bool above_hwm_before =
+                used_ratio > eviction_high_watermark_ratio_;
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
                       << " high_watermark=" << eviction_high_watermark_ratio_
                       << " need_mem_eviction=" << need_mem_eviction_
@@ -9574,7 +9587,13 @@ void MasterService::EvictionThreadFunc() {
             double evict_ratio_lowerbound =
                 std::max(evict_ratio_target * 0.5,
                          used_ratio - eviction_high_watermark_ratio_);
-            BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            mem_freed = BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            const bool above_hwm_after =
+                segment_manager_.GetMemoryUsage().used_ratio() >
+                eviction_high_watermark_ratio_;
+            coordinator.RecordMemoryRound(
+                mem_freed,
+                /*pace_alloc_failures=*/!above_hwm_before && !above_hwm_after);
             LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
             last_discard_time = now;
         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
@@ -9600,17 +9619,24 @@ void MasterService::EvictionThreadFunc() {
         }
 
 #ifdef USE_NOF
-        double nof_used_ratio = nof_segment_manager_.GetUsage().used_ratio();
-        if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
-            (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
-            double nof_evict_ratio_target =
-                std::max(nof_eviction_ratio_,
-                         nof_used_ratio - nof_eviction_high_watermark_ratio_ +
-                             nof_eviction_ratio_);
-            double nof_evict_ratio_lowerbound =
-                std::max(nof_evict_ratio_target * 0.5,
-                         nof_used_ratio - nof_eviction_high_watermark_ratio_);
-            NoFBatchEvict(nof_evict_ratio_target, nof_evict_ratio_lowerbound);
+        if (std::chrono::steady_clock::now() >= next_nof_eviction_time) {
+            double nof_used_ratio =
+                nof_segment_manager_.GetUsage().used_ratio();
+            if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
+                (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
+                double nof_evict_ratio_target = std::max(
+                    nof_eviction_ratio_,
+                    nof_used_ratio - nof_eviction_high_watermark_ratio_ +
+                        nof_eviction_ratio_);
+                double nof_evict_ratio_lowerbound = std::max(
+                    nof_evict_ratio_target * 0.5,
+                    nof_used_ratio - nof_eviction_high_watermark_ratio_);
+                NoFBatchEvict(nof_evict_ratio_target,
+                              nof_evict_ratio_lowerbound);
+            }
+            next_nof_eviction_time =
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(kEvictionThreadSleepMs);
         }
 #endif
 
@@ -9636,17 +9662,20 @@ void MasterService::EvictionThreadFunc() {
             RunPromotionCandidateRetry();
         }
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kEvictionThreadSleepMs));
+        const bool keep_draining =
+            mem_freed && segment_manager_.GetMemoryUsage().used_ratio() >
+                             eviction_high_watermark_ratio_;
+        coordinator.WaitForNextCycle(keep_draining);
     }
 
     VLOG(1) << "action=eviction_thread_stopped";
 }
 
-void MasterService::DiscardExpiredProcessingReplicas(
+uint64_t MasterService::DiscardExpiredProcessingReplicas(
     const metadata::Namespace& ns,
     const std::chrono::system_clock::time_point& now) {
     std::list<DiscardedReplicas> discarded_replicas;
+    uint64_t freed_memory_bytes = 0;
     const TenantId& tenant_id = ns.id();
 
     // Every task of the tenant lives on its own object, and the namespace
@@ -9865,10 +9894,16 @@ void MasterService::DiscardExpiredProcessingReplicas(
         }
         if (task->alloc_id != 0) {
             const ReplicaID alloc_id = task->alloc_id;
-            EraseReplicasWithCacheTotalAccounting(
+            const auto* alloc = metadata.GetReplicaByID(alloc_id);
+            const bool was_memory =
+                alloc != nullptr && alloc->is_memory_replica();
+            const size_t erased = EraseReplicasWithCacheTotalAccounting(
                 metadata, [alloc_id](const Replica& replica) {
                     return replica.id() == alloc_id;
                 });
+            if (was_memory && erased > 0) {
+                freed_memory_bytes += metadata.TotalLength();
+            }
         }
         LOG(WARNING) << "Promotion task expired for key: " << key;
         task.reset();
@@ -9882,6 +9917,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
         discarded_replicas_.splice(discarded_replicas_.end(),
                                    std::move(discarded_replicas));
     }
+    return freed_memory_bytes;
 }
 
 uint64_t MasterService::ReleaseExpiredDiscardedReplicas(
@@ -9911,7 +9947,7 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
             .evicted_objects = report.evicted_objects};
 }
 
-void MasterService::BatchEvict(double evict_ratio_target,
+bool MasterService::BatchEvict(double evict_ratio_target,
                                double evict_ratio_lowerbound) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
@@ -9922,9 +9958,10 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // Writes that expired before they finished, and replicas whose release
     // was deferred, go first, so the round judges what is left.
     const auto now = std::chrono::system_clock::now();
+    uint64_t freed_expired_bytes = 0;
     VisitNamespaces(
         [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
-            DiscardExpiredProcessingReplicas(ns, now);
+            freed_expired_bytes += DiscardExpiredProcessingReplicas(ns, now);
         });
     const uint64_t released_discarded = ReleaseExpiredDiscardedReplicas(now);
     const eviction::Report report = memory_eviction_->evictor.Run(
@@ -9932,6 +9969,13 @@ void MasterService::BatchEvict(double evict_ratio_target,
         eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                              .min_ratio = evict_ratio_lowerbound});
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
+    const bool has_pending_async_reclaim =
+        (enable_oplog_ && report.released_bytes > 0) ||
+        (offload_config_.ShouldOffloadOnEvict() && report.offload_bytes > 0);
+    const bool freed_memory =
+        !has_pending_async_reclaim &&
+        (report.released_bytes > 0 || released_discarded > 0 ||
+         freed_expired_bytes > 0);
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
         need_mem_eviction_.store(true, std::memory_order_relaxed);
@@ -9950,6 +9994,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
         metrics.inc_eviction_fail();
         metrics.inc_mem_eviction_fail();
     }
+    return freed_memory;
 }
 
 void MasterService::NoFBatchEvict(double evict_ratio_target,

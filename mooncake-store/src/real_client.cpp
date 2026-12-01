@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"
 #include "environment_variables.h"
@@ -2767,6 +2768,8 @@ int RealClient::start_http_server(int port) {
     }
 
     http_server_ = std::make_unique<coro_http_server>(/*thread_num=*/1, port);
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
     http_server_->set_http_handler<GET>(
         "/health", [this](coro_http_request &req, coro_http_response &resp) {
