@@ -50,8 +50,22 @@ struct AllocatorState {
     free: FreeSpanSet,
 }
 
+/// Block I/O surface required by the managed ExtentStore executor.
+///
+/// Kept separate from the SPDK transport so the release path can be exercised
+/// without a live NVMe-oF target.
+pub trait NofBlockIo: Send + Sync {
+    fn capacity_bytes(&self) -> u64;
+    fn sector_size(&self) -> u32;
+    fn submit_chunk_bytes(&self) -> u64;
+    fn write_all(&self, offset: u64, src: &[u8]) -> Result<()>;
+    fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()>;
+    fn flush(&self) -> Result<()>;
+    fn health(&self) -> Result<()>;
+}
+
 pub struct ExtentStoreExecutor {
-    device: Arc<SpdkNofBlockDevice>,
+    device: Arc<dyn NofBlockIo>,
     config: ExtentStoreExecutorConfig,
     limits: NofManagedLimits,
     state: Mutex<AllocatorState>,
@@ -59,7 +73,7 @@ pub struct ExtentStoreExecutor {
 }
 
 impl ExtentStoreExecutor {
-    pub fn new(device: Arc<SpdkNofBlockDevice>, config: ExtentStoreExecutorConfig) -> Result<Self> {
+    pub fn new(device: Arc<dyn NofBlockIo>, config: ExtentStoreExecutorConfig) -> Result<Self> {
         let config = validate_config(config, device.capacity_bytes(), device.sector_size())?;
         let free_len = config.device_bytes - config.start_offset;
         let buffer_pool_bytes = usize::try_from(free_len).unwrap_or(usize::MAX);
@@ -198,26 +212,103 @@ impl ExtentStoreExecutor {
     }
 
     fn release_one(&self, request: &NofManagedReadRequest) -> Result<()> {
-        let locator =
-            self.validate_locator(locator_from_managed(&request.locator)?, request.length)?;
-        let mut state = self.state.lock();
-        if state.free.contains(locator.offset, locator.record_len) {
-            return Ok(());
+        self.release_many(std::slice::from_ref(request))
+            .pop()
+            .unwrap_or_else(|| {
+                Err(StoreError::InvalidState(
+                    "managed ExtentStore release produced no result".to_string(),
+                ))
+            })
+    }
+
+    /// Releases a batch with one tombstone write per record and a single flush
+    /// for the whole batch. Extents become reusable only once the flush
+    /// completes, and the allocator lock is only held while the free set is
+    /// updated.
+    fn release_many(&self, requests: &[NofManagedReadRequest]) -> Vec<Result<()>> {
+        let mut results: Vec<Result<()>> = requests.iter().map(|_| Ok(())).collect();
+        let mut pending = Vec::with_capacity(requests.len());
+        for (index, request) in requests.iter().enumerate() {
+            let locator = match locator_from_managed(&request.locator)
+                .and_then(|locator| self.validate_locator(locator, request.length))
+            {
+                Ok(locator) => locator,
+                Err(error) => {
+                    results[index] = Err(error);
+                    continue;
+                }
+            };
+            {
+                let state = self.state.lock();
+                if state.free.contains(locator.offset, locator.record_len) {
+                    continue;
+                }
+                if state.free.overlaps(locator.offset, locator.record_len) {
+                    results[index] = Err(StoreError::InvalidState(
+                        "managed ExtentStore release overlaps an existing free range".to_string(),
+                    ));
+                    continue;
+                }
+            }
+            pending.push((index, locator));
         }
-        if state.free.overlaps(locator.offset, locator.record_len) {
-            return Err(StoreError::InvalidState(
-                "managed ExtentStore release overlaps an existing free range".to_string(),
-            ));
+        if pending.is_empty() {
+            return results;
         }
-        let tombstone_len = usize::try_from(self.config.alignment).map_err(|_| {
-            StoreError::InvalidState("managed ExtentStore alignment is too large".to_string())
-        })?;
-        let mut tombstone = self.buffer_pool.lease(tombstone_len)?;
-        tombstone.fill(0);
-        self.device.write_all(locator.offset, &tombstone)?;
-        self.device.flush()?;
-        state.free.insert(locator.offset, locator.record_len);
-        Ok(())
+        // One zero-filled sector is enough to make a record header
+        // unparsable; the rest of the slot stays owned by the allocator and
+        // is overwritten when the extent is reused.
+        let tombstone = match usize::try_from(self.device.sector_size())
+            .ok()
+            .and_then(|len| self.buffer_pool.lease(len).ok())
+        {
+            Some(mut tombstone) => {
+                tombstone.fill(0);
+                tombstone
+            }
+            None => {
+                for (index, _) in &pending {
+                    results[*index] = Err(StoreError::InvalidState(
+                        "managed ExtentStore tombstone buffer is unavailable".to_string(),
+                    ));
+                }
+                return results;
+            }
+        };
+        let mut invalidated = 0usize;
+        for (index, locator) in &pending {
+            match self.device.write_all(locator.offset, &tombstone) {
+                Ok(()) => invalidated += 1,
+                Err(error) => results[*index] = Err(error),
+            }
+        }
+        if invalidated > 0 {
+            if let Err(error) = self.device.flush() {
+                let message = format!("managed ExtentStore release flush failed: {error}");
+                for (index, _) in &pending {
+                    if results[*index].is_ok() {
+                        results[*index] = Err(StoreError::Transport(message.clone()));
+                    }
+                }
+                return results;
+            }
+            let mut state = self.state.lock();
+            for (index, locator) in &pending {
+                if results[*index].is_err()
+                    || state.free.contains(locator.offset, locator.record_len)
+                {
+                    continue;
+                }
+                if state.free.overlaps(locator.offset, locator.record_len) {
+                    results[*index] = Err(StoreError::InvalidState(
+                        "managed ExtentStore release overlaps an existing free range".to_string(),
+                    ));
+                    continue;
+                }
+                state.free.insert(locator.offset, locator.record_len);
+            }
+        }
+        results
     }
 }
 
@@ -298,10 +389,7 @@ impl NofManagedAllocator for ExtentStoreExecutor {
     }
 
     fn release_batch(&self, requests: &[NofManagedReadRequest]) -> Vec<Result<()>> {
-        requests
-            .iter()
-            .map(|request| self.release_one(request))
-            .collect()
+        self.release_many(requests)
     }
 }
 
@@ -329,7 +417,7 @@ impl NofManagedRead for ExtentStoreExecutor {
 impl NofManagedRecovery for ExtentStoreExecutor {
     fn scan_recovered_objects(&self, target_id: &str) -> Result<Vec<RecoveredColdObject>> {
         let mut recovered = Vec::new();
-        let cache_len = self.device.submit_chunk_bytes.max(self.config.alignment)
+        let cache_len = self.device.submit_chunk_bytes().max(self.config.alignment)
             / self.config.alignment
             * self.config.alignment;
         let cache_len = cache_len.min(self.config.device_bytes - self.config.start_offset);
@@ -446,6 +534,11 @@ fn validate_config(
     capacity: u64,
     sector_size: u32,
 ) -> Result<ExtentStoreExecutorConfig> {
+    if sector_size == 0 || !sector_size.is_power_of_two() {
+        return Err(StoreError::InvalidState(
+            "managed ExtentStore sector size must be a non-zero power of two".to_string(),
+        ));
+    }
     if config.alignment == 0 || !config.alignment.is_power_of_two() {
         return Err(StoreError::InvalidState(
             "managed ExtentStore alignment must be a non-zero power of two".to_string(),
@@ -748,6 +841,36 @@ impl Drop for SpdkNofBlockDevice {
     }
 }
 
+impl NofBlockIo for SpdkNofBlockDevice {
+    fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn submit_chunk_bytes(&self) -> u64 {
+        self.submit_chunk_bytes
+    }
+
+    fn write_all(&self, offset: u64, src: &[u8]) -> Result<()> {
+        SpdkNofBlockDevice::write_all(self, offset, src)
+    }
+
+    fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        SpdkNofBlockDevice::read_exact(self, offset, dst)
+    }
+
+    fn flush(&self) -> Result<()> {
+        SpdkNofBlockDevice::flush(self)
+    }
+
+    fn health(&self) -> Result<()> {
+        SpdkNofBlockDevice::health(self)
+    }
+}
+
 fn cstring(field: &str, value: &str) -> Result<CString> {
     CString::new(value).map_err(|_| StoreError::InvalidState(format!("SPDK {field} contains NUL")))
 }
@@ -798,4 +921,211 @@ extern "C" {
         err_len: usize,
     ) -> c_int;
     fn mc_nof_flush(device: *mut c_void, err: *mut c_char, err_len: usize) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::cold_tier::nof::managed::NofManagedRouteIdentity;
+    use mooncake_store_core::{ObjectKey, RouteVersion};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const SECTOR: u32 = 512;
+    const DEVICE_BYTES: u64 = 64 * 1024;
+
+    struct FakeBlockIo {
+        data: Mutex<Vec<u8>>,
+        writes: Mutex<Vec<(u64, usize)>>,
+        flushes: AtomicUsize,
+        fail_flush: AtomicBool,
+    }
+
+    impl FakeBlockIo {
+        fn new() -> Self {
+            Self {
+                data: Mutex::new(vec![0u8; DEVICE_BYTES as usize]),
+                writes: Mutex::new(Vec::new()),
+                flushes: AtomicUsize::new(0),
+                fail_flush: AtomicBool::new(false),
+            }
+        }
+
+        fn writes(&self) -> Vec<(u64, usize)> {
+            self.writes.lock().clone()
+        }
+
+        fn flushes(&self) -> usize {
+            self.flushes.load(Ordering::Relaxed)
+        }
+    }
+
+    impl NofBlockIo for FakeBlockIo {
+        fn capacity_bytes(&self) -> u64 {
+            DEVICE_BYTES
+        }
+
+        fn sector_size(&self) -> u32 {
+            SECTOR
+        }
+
+        fn submit_chunk_bytes(&self) -> u64 {
+            4 * 1024
+        }
+
+        fn write_all(&self, offset: u64, src: &[u8]) -> Result<()> {
+            assert!(offset.is_multiple_of(u64::from(SECTOR)));
+            assert!(src.len().is_multiple_of(SECTOR as usize));
+            self.writes.lock().push((offset, src.len()));
+            let start = usize::try_from(offset).unwrap();
+            self.data.lock()[start..start + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            let start = usize::try_from(offset).unwrap();
+            dst.copy_from_slice(&self.data.lock()[start..start + dst.len()]);
+            Ok(())
+        }
+
+        fn flush(&self) -> Result<()> {
+            if self.fail_flush.load(Ordering::Relaxed) {
+                return Err(StoreError::Transport("fake flush failure".to_string()));
+            }
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn health(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn identity() -> NofManagedRouteIdentity {
+        NofManagedRouteIdentity {
+            key: ObjectKey::new("object"),
+            namespace: None,
+            logical_key: None,
+            canonical_key: None,
+            sharing_scope: None,
+            qos_tier: None,
+            route_version: RouteVersion(1),
+            target_id: "target".to_string(),
+        }
+    }
+
+    fn executor(device: &Arc<FakeBlockIo>) -> ExtentStoreExecutor {
+        ExtentStoreExecutor::new(
+            device.clone(),
+            ExtentStoreExecutorConfig::new(0, DEVICE_BYTES),
+        )
+        .unwrap()
+    }
+
+    fn allocate(executor: &ExtentStoreExecutor, length: u64) -> ExtentStoreLocator {
+        let request = NofManagedAllocationRequest {
+            key: "object".to_string(),
+            length,
+            checksum: None,
+            route_identity: Some(identity()),
+        };
+        let locator = executor
+            .reserve_batch(std::slice::from_ref(&request))
+            .pop()
+            .expect("one reservation")
+            .expect("reservation succeeds");
+        locator_from_managed(&locator).unwrap()
+    }
+
+    fn put(executor: &ExtentStoreExecutor, locator: &ExtentStoreLocator, value: &[u8]) {
+        let request = NofManagedWriteRequest {
+            locator: locator_to_managed(*locator).unwrap(),
+            value,
+            checksum: None,
+            route_identity: Some(identity()),
+        };
+        executor
+            .put_batch(&[request])
+            .pop()
+            .expect("one write result")
+            .expect("write succeeds");
+    }
+
+    fn read(
+        executor: &ExtentStoreExecutor,
+        locator: &ExtentStoreLocator,
+    ) -> Result<Option<Vec<u8>>> {
+        let request = NofManagedReadRequest {
+            locator: locator_to_managed(*locator).unwrap(),
+            length: locator.value_len,
+            checksum: None,
+        };
+        executor
+            .get_batch(&[request])
+            .pop()
+            .expect("one read result")
+    }
+
+    fn release(executor: &ExtentStoreExecutor, locators: &[ExtentStoreLocator]) -> Vec<Result<()>> {
+        let requests = locators
+            .iter()
+            .map(|locator| NofManagedReadRequest {
+                locator: locator_to_managed(*locator).unwrap(),
+                length: locator.value_len,
+                checksum: None,
+            })
+            .collect::<Vec<_>>();
+        executor.release_batch(&requests)
+    }
+
+    #[test]
+    fn release_batch_writes_one_tombstone_sector_per_record_and_flushes_once() {
+        let device = Arc::new(FakeBlockIo::new());
+        let executor = executor(&device);
+        let values = [vec![7u8; 1024], vec![8u8; 2048], vec![9u8; 512]];
+        let locators = values
+            .iter()
+            .map(|value| {
+                let locator = allocate(&executor, value.len() as u64);
+                put(&executor, &locator, value);
+                locator
+            })
+            .collect::<Vec<_>>();
+        device.writes.lock().clear();
+
+        let results = release(&executor, &locators);
+        assert!(results.into_iter().all(|result| result.is_ok()));
+
+        let writes = device.writes();
+        assert_eq!(writes.len(), locators.len());
+        for (write, locator) in writes.iter().zip(locators.iter()) {
+            assert_eq!(write.0, locator.offset);
+            assert_eq!(write.1, SECTOR as usize);
+        }
+        assert_eq!(device.flushes(), 1);
+        for locator in &locators {
+            assert!(matches!(
+                read(&executor, locator),
+                Err(StoreError::NotFound(_))
+            ));
+        }
+        let state = executor.state.lock();
+        for locator in &locators {
+            assert!(state.free.contains(locator.offset, locator.record_len));
+        }
+    }
+
+    #[test]
+    fn failed_flush_keeps_the_extents_allocated() {
+        let device = Arc::new(FakeBlockIo::new());
+        let executor = executor(&device);
+        let value = vec![5u8; 1024];
+        let locator = allocate(&executor, value.len() as u64);
+        put(&executor, &locator, &value);
+        device.fail_flush.store(true, Ordering::Relaxed);
+
+        let results = release(&executor, &[locator]);
+        assert!(results.into_iter().all(|result| result.is_err()));
+        let state = executor.state.lock();
+        assert!(!state.free.contains(locator.offset, locator.record_len));
+    }
 }
