@@ -160,12 +160,7 @@ class NightlyCITest(unittest.TestCase):
             "free": "exit 0",
             "df": "exit 0",
             "vmstat": "exec sleep 30",
-            "numfmt": "echo 21474836480",
             "docker": """\
-if [ "$1" = info ]; then
-    echo /docker-data
-    exit 0
-fi
 printf '%s\\n' "$BUILDX_BUILDER" "$@" > "$DOCKER_ARGS_FILE"
 exit "$DOCKER_EXIT_CODE"
 """,
@@ -183,8 +178,6 @@ exit "$DOCKER_EXIT_CODE"
                     PATH=f"{bin_directory}:{os.environ['PATH']}",
                     BUILDX_BUILDER="nightly-builder",
                     CLEAN_BUILD_ARTIFACTS="1",
-                    CLEAN_BUILD_CACHE="1",
-                    BUILD_CACHE_MIN_FREE_GIB="20",
                     DOCKER_ARGS_FILE=str(arguments),
                     DOCKER_EXIT_CODE=str(code),
                 )

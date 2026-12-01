@@ -464,7 +464,8 @@ network access. `./docker/build-mooncake.sh` enables BuildKit, forwards proxy
 environment variables, and tags the image `mooncake:from-source` and
 `mooncake:<git short id>`. Direct `docker build` requires BuildKit (the
 default since Docker 23.0). Set `GH_MIRROR` when calling the helper or pass
-`--build-arg GH_MIRROR=...` directly to use a YLT download URL prefix.
+`--build-arg GH_MIRROR=...` directly to use a GitHub URL prefix for dependency
+downloads.
 Use Docker build arguments to override the Python or Torch version for both
 builder and runtime, or to change `MOONCAKE_WORK_DIR`, `MOONCAKE_DEPS_DIR` and
 `MOONCAKE_GO_INSTALL_PREFIX`.

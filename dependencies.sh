@@ -434,7 +434,7 @@ else
         check_success "Failed to register the Go binary directory for CI"
     else
         GO_PATH_ENTRY=$(printf 'export PATH=%q:"$PATH"' "$GO_BIN_DIR")
-        if ! grep -Fqx "$GO_PATH_ENTRY" ~/.bashrc; then
+        if ! grep -Fqx "$GO_PATH_ENTRY" ~/.bashrc 2>/dev/null; then
             echo -e "${YELLOW}Adding Go to your PATH in ~/.bashrc${NC}"
             printf '%s\n' "$GO_PATH_ENTRY" >> ~/.bashrc
             echo -e "${YELLOW}Please run 'source ~/.bashrc' or start a new terminal to use Go${NC}"
@@ -447,7 +447,7 @@ if [ "$USED_CN_MIRROR" = true ] && [ -z "$GOPROXY" ]; then
     export GOPROXY=https://goproxy.cn,https://goproxy.io,direct
     echo -e "${YELLOW}Detected restricted network (Go was downloaded from a CN mirror).${NC}"
     echo -e "${YELLOW}GOPROXY set to: ${GOPROXY}${NC}"
-    if ! grep -q "export GOPROXY=" ~/.bashrc; then
+    if ! grep -q "export GOPROXY=" ~/.bashrc 2>/dev/null; then
         echo 'export GOPROXY=https://goproxy.cn,https://goproxy.io,direct' >> ~/.bashrc
         echo -e "${YELLOW}GOPROXY added to ~/.bashrc for future sessions${NC}"
     fi

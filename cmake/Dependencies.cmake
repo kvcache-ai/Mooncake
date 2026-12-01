@@ -116,13 +116,27 @@ function(mooncake_provide_boost)
 
   # Docker uses script mode to prefetch the same pinned, verified archive.
   if(CMAKE_SCRIPT_MODE_FILE)
-    list(GET _boost_urls 0 _boost_download_url)
-    file(
-      DOWNLOAD "${_boost_download_url}" "${BOOST_ARCHIVE}"
-      EXPECTED_HASH SHA256=${_boost_sha256}
-      TLS_VERIFY ON
-      INACTIVITY_TIMEOUT 60
-      TIMEOUT 600)
+    set(_boost_downloaded FALSE)
+    foreach(_boost_download_url IN LISTS _boost_urls)
+      file(
+        DOWNLOAD "${_boost_download_url}" "${BOOST_ARCHIVE}"
+        STATUS _boost_download_status
+        TLS_VERIFY ON
+        INACTIVITY_TIMEOUT 60
+        TIMEOUT 600)
+      list(GET _boost_download_status 0 _boost_download_code)
+      if(_boost_download_code EQUAL 0)
+        file(SHA256 "${BOOST_ARCHIVE}" _boost_actual_sha256)
+        if(_boost_actual_sha256 STREQUAL _boost_sha256)
+          set(_boost_downloaded TRUE)
+          break()
+        endif()
+      endif()
+      file(REMOVE "${BOOST_ARCHIVE}")
+    endforeach()
+    if(NOT _boost_downloaded)
+      message(FATAL_ERROR "Failed to download the pinned Boost archive")
+    endif()
     cmake_policy(POP)
     return()
   endif()

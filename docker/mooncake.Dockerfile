@@ -67,17 +67,28 @@ RUN python${PYTHON_VERSION} -m pip download --only-binary=:all: \
     --dest "$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
 
 FROM system-deps AS python-wheels
+ARG TORCH_VERSION
 COPY mooncake-wheel/pyproject.toml /tmp/mooncake-pyproject.toml
+COPY mooncake-integration/CMakeLists.txt /tmp/mooncake-integration-CMakeLists.txt
 RUN python${PYTHON_VERSION} -m pip install --upgrade pip tomli && \
     python${PYTHON_VERSION} - <<'PYTHON'
+import re
 import tomli
 from pathlib import Path
 
 with open("/tmp/mooncake-pyproject.toml", "rb") as manifest:
     metadata = tomli.load(manifest)
-Path("/tmp/build-requirements.txt").write_text(
-    "\n".join(metadata["build-system"]["requires"] + ["build", "auditwheel", "patchelf"])
+nanobind_tag = re.search(
+    r"FetchContent_Declare\(\s*nanobind\b[^)]*?\bGIT_TAG\s+v([^\s)]+)",
+    Path("/tmp/mooncake-integration-CMakeLists.txt").read_text(),
+    re.DOTALL,
 )
+if nanobind_tag is None:
+    raise RuntimeError("Could not determine the pinned nanobind version")
+build_requirements = metadata["build-system"]["requires"] + [
+    f"nanobind=={nanobind_tag.group(1)}", "build", "auditwheel", "patchelf"
+]
+Path("/tmp/build-requirements.txt").write_text("\n".join(build_requirements))
 Path("/tmp/runtime-requirements.txt").write_text("\n".join(metadata["project"]["dependencies"]))
 PYTHON
 COPY scripts/conductor-wheel-api-requirements.txt scripts/conductor-wheel-e2e-requirements.txt /tmp/
@@ -89,7 +100,7 @@ RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH
     mkdir -p "$PYTHON_WHEEL_DIR/runtime" && \
     ln -s "$TORCH_WHEEL_DIR"/*.whl "$PYTHON_WHEEL_DIR/runtime/" && \
     python${PYTHON_VERSION} -m pip download --only-binary=:all: --find-links="$TORCH_WHEEL_DIR" \
-        --dest "$PYTHON_WHEEL_DIR/runtime" -r /tmp/runtime-requirements.txt "$TORCH_WHEEL_DIR"/torch-*.whl && \
+        --dest "$PYTHON_WHEEL_DIR/runtime" -r /tmp/runtime-requirements.txt "torch==${TORCH_VERSION}" && \
     find "$PYTHON_WHEEL_DIR/runtime" -type l -delete && \
     cp /tmp/build-requirements.txt /tmp/runtime-requirements.txt "$PYTHON_WHEEL_DIR/"
 
@@ -115,31 +126,29 @@ FROM system-deps AS pybind11-pin
 COPY .gitmodules /tmp/.gitmodules
 RUN --mount=type=bind,source=.git,target=${MOONCAKE_WORK_DIR}/.git \
     git config -f /tmp/.gitmodules --get submodule.extern/pybind11.url > /tmp/pybind11-url && \
-    git ls-files --stage -- extern/pybind11 | \
+    git -c "safe.directory=${MOONCAKE_WORK_DIR}" ls-files --stage -- extern/pybind11 | \
     awk '$1 == "160000" && $3 == 0 { print $2; found = 1 } END { exit !found }' > /tmp/pybind11-revision
 
 FROM system-deps AS pybind11-deps
+ARG GH_MIRROR
 COPY --from=pybind11-pin /tmp/pybind11-url /tmp/pybind11-revision /tmp/
 RUN git init -q "$PYBIND11_DIR" && \
     cd "$PYBIND11_DIR" && \
-    git remote add origin "$(cat /tmp/pybind11-url)" && \
+    git remote add origin "${GH_MIRROR}$(cat /tmp/pybind11-url)" && \
     git fetch --depth=1 origin "$(cat /tmp/pybind11-revision)" && \
     git checkout --detach FETCH_HEAD && \
     git submodule update --init --recursive
 
 FROM system-deps AS source
-RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
-    python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "$TORCH_WHEEL_DIR"/torch-*.whl
 ARG TORCH_VERSION
+RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
+    python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
 RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/build" \
         -r "$PYTHON_WHEEL_DIR/build-requirements.txt" && \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/runtime" \
         --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
-COPY --from=go-deps ${GOMODCACHE} ${GOMODCACHE}
-COPY --from=boost-deps ${BOOST_ARCHIVE} ${BOOST_ARCHIVE}
-COPY --from=ylt-deps ${YLT_ARCHIVE} ${YLT_ARCHIVE}
 COPY --from=pybind11-deps ${PYBIND11_DIR} ${PYBIND11_DIR}
 COPY . .
 RUN --network=none mkdir -p extern && rm -rf extern/pybind11 && mv "$PYBIND11_DIR" extern/pybind11
@@ -164,6 +173,9 @@ ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
 # The wheel smoke tests connect to a local server without a proxy.
 RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
+    --mount=type=bind,from=go-deps,source=${GOMODCACHE},target=${GOMODCACHE} \
+    --mount=type=bind,from=boost-deps,source=${BOOST_ARCHIVE},target=${BOOST_ARCHIVE} \
+    --mount=type=bind,from=ylt-deps,source=${YLT_ARCHIVE},target=${YLT_ARCHIVE} \
     unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY && \
     CUDA_STUB_DIR="${CUDA_HOME:-/usr/local/cuda}/lib64/stubs" && \
     export PIP_FIND_LINKS="${PYTHON_WHEEL_DIR}/build ${PYTHON_WHEEL_DIR}/runtime ${TORCH_WHEEL_DIR}" && \
@@ -239,12 +251,11 @@ RUN apt-get update && \
 
 ARG TORCH_WHEEL_DIR
 ARG PYTHON_WHEEL_DIR
+ARG TORCH_VERSION
 
 # Keep the Torch installation cached across Mooncake metadata changes.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
-    python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "$TORCH_WHEEL_DIR"/torch-*.whl
-
-ARG TORCH_VERSION
+    python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" \
