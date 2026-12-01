@@ -63,11 +63,13 @@ ENV GOMODCACHE=${MOONCAKE_DEPS_DIR}/go-mod-cache \
 
 FROM system-deps AS torch-wheels
 ARG TORCH_VERSION
+# Download the exact Torch wheel once for reuse in the builder and runtime.
 RUN python${PYTHON_VERSION} -m pip download --only-binary=:all: \
     --dest "$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
 
 FROM system-deps AS python-wheels
 ARG TORCH_VERSION
+# Generate Docker-only requirements, including nanobind's pinned CMake version.
 COPY mooncake-wheel/pyproject.toml /tmp/mooncake-pyproject.toml
 COPY mooncake-integration/CMakeLists.txt /tmp/mooncake-integration-CMakeLists.txt
 RUN python${PYTHON_VERSION} -m pip install --upgrade pip tomli && \
@@ -106,17 +108,20 @@ RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH
 
 FROM system-deps AS go-deps
 COPY mooncake-common/etcd/go.mod mooncake-common/etcd/go.sum /tmp/etcd/
+# Cache Go modules from their manifests, independently of source changes.
 RUN cd /tmp/etcd && go mod download
 
 FROM system-deps AS boost-deps
 ARG GH_MIRROR
 COPY cmake/Dependencies.cmake /tmp/Dependencies.cmake
+# Prefetch and verify the pinned Boost archive before copying the source tree.
 RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
     cmake -DGH_MIRROR="${GH_MIRROR}" -DBOOST_ARCHIVE="$BOOST_ARCHIVE" -P /tmp/Dependencies.cmake
 
 FROM system-deps AS ylt-deps
 ARG GH_MIRROR
 COPY mooncake-common/FindYLT.cmake /tmp/FindYLT.cmake
+# Prefetch and verify the pinned YLT archive before copying the source tree.
 RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
     cmake -DGH_MIRROR="${GH_MIRROR}" -DYLT_ARCHIVE="$YLT_ARCHIVE" -P /tmp/FindYLT.cmake
 
@@ -132,6 +137,7 @@ RUN --mount=type=bind,source=.git,target=${MOONCAKE_WORK_DIR}/.git \
 FROM system-deps AS pybind11-deps
 ARG GH_MIRROR
 COPY --from=pybind11-pin /tmp/pybind11-url /tmp/pybind11-revision /tmp/
+# Fetch exactly the pybind11 revision recorded by the repository's gitlink.
 RUN git init -q "$PYBIND11_DIR" && \
     cd "$PYBIND11_DIR" && \
     git remote add origin "${GH_MIRROR}$(cat /tmp/pybind11-url)" && \
@@ -141,8 +147,10 @@ RUN git init -q "$PYBIND11_DIR" && \
 
 FROM system-deps AS source
 ARG TORCH_VERSION
+# Install the cached Torch wheel independently of Mooncake source changes.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
+# Install the remaining Python dependencies from prefetched wheels, offline.
 RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/build" \
@@ -168,6 +176,7 @@ ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
     WHEEL_BUILD_NO_ISOLATION=1
 
 # Build and package in one layer so deleted intermediates never enter a snapshot.
+# Bind mounts expose dependency caches without copying them into image layers.
 # FREE_BUILD_DIR lets the wheel packager remove the native tree after staging
 # its inputs, before creating and repairing the wheel.
 # The wheel smoke tests connect to a local server without a proxy.
@@ -256,6 +265,7 @@ ARG TORCH_VERSION
 # Keep the Torch installation cached across Mooncake metadata changes.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
+# Install the remaining runtime dependencies from prefetched wheels, offline.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" \
