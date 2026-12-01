@@ -325,7 +325,7 @@ TEST(EgmStorePoolConfigTest, MnnvlDefaultsToEgmWithPrivateLocalBuffers) {
     ASSERT_TRUE(parsed);
     EXPECT_TRUE(parsed->enabled);
     EXPECT_TRUE(parsed->auto_numa_nodes);
-    EXPECT_FALSE(parsed->nearest_numa_node);
+    EXPECT_TRUE(parsed->numa_nodes.empty());
     EXPECT_TRUE(ParseEgmStorePoolConfig({}, "mnnvl", 0));
     ConfigDict disabled{{CONFIG_KEY_ENABLE_EGM_STORE_POOL, "false"}};
     EXPECT_FALSE(ParseEgmStorePoolConfig(disabled, "mnnvl", 1));
@@ -336,12 +336,13 @@ TEST(EgmStorePoolConfigTest, MnnvlDefaultsToEgmWithPrivateLocalBuffers) {
     EXPECT_EQ(NormalizeEgmStoreProtocol("nvlink"), "nvlink");
 }
 
-TEST(EgmStorePoolConfigTest, AliasUsesNearestOrStrictFabricNumaOverride) {
+TEST(EgmStorePoolConfigTest, AliasUsesAutoDiscoveryOrStrictFabricNumaOverride) {
     EgmEnvGuard backend("MC_NVLINK_HOST_BACKEND", "fabric");
     EgmEnvGuard unset_node("MC_FABRIC_NUMA", nullptr);
     auto parsed = ParseEgmStorePoolConfig({}, "nvlink_host", 0);
     ASSERT_TRUE(parsed);
-    EXPECT_TRUE(parsed->nearest_numa_node);
+    EXPECT_TRUE(parsed->auto_numa_nodes);
+    EXPECT_TRUE(parsed->numa_nodes.empty());
     {
         EgmEnvGuard node("MC_FABRIC_NUMA", " 3 ");
         parsed = ParseEgmStorePoolConfig({}, "nvlink_host", 32);
@@ -353,7 +354,8 @@ TEST(EgmStorePoolConfigTest, AliasUsesNearestOrStrictFabricNumaOverride) {
         EgmEnvGuard node("MC_FABRIC_NUMA", value);
         parsed = ParseEgmStorePoolConfig({}, "nvlink_host", 32);
         ASSERT_TRUE(parsed);
-        EXPECT_TRUE(parsed->nearest_numa_node);
+        EXPECT_TRUE(parsed->auto_numa_nodes);
+        EXPECT_TRUE(parsed->numa_nodes.empty());
     }
     for (const auto* value : {"", "-2", "+1", "1x", "2147483648"}) {
         EgmEnvGuard node("MC_FABRIC_NUMA", value);
