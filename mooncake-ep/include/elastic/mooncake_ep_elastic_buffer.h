@@ -3,11 +3,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <mooncake_ep_buffer.h>
@@ -15,7 +17,20 @@
 namespace mooncake {
 
 struct ElasticLaunchContext;
+struct ElasticFaultState;
+struct ElasticDeviceFaultState;
 struct NcclElasticState;
+
+class NcclInitCancelToken {
+   public:
+    NcclInitCancelToken() : flag_(std::make_shared<std::atomic<bool>>(false)) {}
+    void cancel() { flag_->store(true, std::memory_order_release); }
+    bool is_cancelled() const { return flag_->load(std::memory_order_acquire); }
+    std::shared_ptr<std::atomic<bool>> flag() const { return flag_; }
+
+   private:
+    std::shared_ptr<std::atomic<bool>> flag_;
+};
 
 std::vector<int32_t> create_elastic_nccl_unique_id();
 
@@ -81,13 +96,25 @@ class MooncakeElasticBuffer {
         int num_gpu_timeout_secs, const std::string& transport,
         const std::vector<int32_t>& nccl_unique_id,
         const std::vector<int32_t>& logical_to_transport_slots,
-        std::function<bool(bool)> init_status_callback = {});
+        std::function<bool(bool)> init_status_callback = {},
+        int init_deadline_ms = 0,
+        std::shared_ptr<NcclInitCancelToken> init_cancel_token = {});
 
     ~MooncakeElasticBuffer();
 
     // For NCCL, the caller must first quiesce CUDA work and coordinate every
     // communicator rank. The Python wrapper provides that collective protocol.
     void destroy();
+    void abort();
+    std::tuple<bool, uint64_t, uint64_t, uint64_t> query_fault_status() const;
+    bool run_recovery_fence(uint64_t alive_so_mask, uint64_t stream_ptr = 0);
+    uint64_t cleanup_and_apply_masks(uint64_t active_so_mask,
+                                     uint64_t active_su_mask,
+                                     uint64_t stream_ptr = 0);
+    std::pair<uint64_t, uint64_t> get_active_masks() const {
+        return {active_so_mask_, active_su_mask_};
+    }
+    uint64_t get_recovery_epoch() const { return recovery_epoch_; }
     bool using_nccl() const { return nccl_state_ != nullptr; }
 
     // Replace the NCCL communicator-owned resources while preserving this
@@ -178,6 +205,19 @@ class MooncakeElasticBuffer {
     int64_t host_workspace_bytes_ = 0;
     void* host_workspace_ = nullptr;
     void* mapped_host_workspace_ = nullptr;
+    ElasticFaultState* fault_state_ = nullptr;
+    ElasticFaultState* mapped_fault_state_ = nullptr;
+    std::shared_ptr<void> device_fault_state_owner_;
+    uint64_t active_so_mask_ = 1;
+    uint64_t active_su_mask_ = 1;
+    uint64_t last_fenced_rail_so_mask_ = 1;
+    uint64_t recovery_epoch_ = 0;
+    int max_channels_used_ = 0;
+    bool fence_ready_ = false;
+    bool fence_failed_ = false;
+    bool aborted_ = false;
+    uint64_t aborted_so_mask_ = 0;
+    uint64_t aborted_su_mask_ = 0;
     std::shared_ptr<void> deterministic_rank_count_buffer_;
     int64_t deterministic_rank_count_buffer_bytes_ = 0;
     int device_id_ = -1;

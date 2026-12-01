@@ -557,6 +557,48 @@ def test_xpu_store_rdma_agrees_through_the_store(monkeypatch) -> None:
     assert gathered == ["xpu-rdma-status"]
 
 
+@pytest.mark.parametrize("device_type", ["xpu", "cuda"])
+def test_capacity_runtime_uses_device_specific_constructor(
+    monkeypatch, device_type
+) -> None:
+    monkeypatch.setattr(elastic_buffer_module, "_ep_device_type", lambda: device_type)
+    monkeypatch.setattr(
+        elastic_buffer_module, "_native_current_stream_ptr", lambda: 123
+    )
+    token, callback = object(), object()
+    buffer = types.SimpleNamespace(
+        _transport_rank=0,
+        _capacity_ranks=2,
+        rank_idx=0,
+        num_ranks=2,
+        num_bytes=4096,
+        num_max_tokens_per_rank=4,
+        hidden=16,
+        num_topk=1,
+        use_fp8_dispatch=False,
+        deterministic=False,
+        allow_hybrid_mode=True,
+        allow_multiple_reduction=True,
+        prefer_overlap_with_compute=True,
+        sl_idx=3,
+        num_allocated_qps=0,
+        num_cpu_timeout_secs=30,
+        num_gpu_timeout_secs=30,
+        transport="ipc" if device_type == "xpu" else "nccl",
+        _members=[0, 1],
+        _init_deadline_ms=500,
+        _init_cancel_token=token,
+    )
+    ep = types.SimpleNamespace(ElasticBuffer=lambda *args, **kwargs: (args, kwargs))
+    args, kwargs = ElasticBuffer._construct_capacity_runtime(buffer, ep, [42], callback)
+    if device_type == "xpu":
+        assert args[-2:] == ([42], [0, 1])
+        assert kwargs == {"stream_ptr": 123}
+    else:
+        assert args[-3:] == ([42], [0, 1], callback)
+        assert kwargs == {"init_deadline_ms": 500, "init_cancel_token": token}
+
+
 @pytest.mark.parametrize("backend_name", ["gloo", "mooncake-cpu"])
 def test_nccl_unique_id_exchange_uses_cpu_metadata(monkeypatch, backend_name) -> None:
     buffer = object.__new__(ElasticBuffer)

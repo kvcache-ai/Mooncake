@@ -1,9 +1,11 @@
 import os
 import socket
+import threading
 import warnings
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -16,9 +18,13 @@ from .mooncake_ep_buffer import (
     _wait_native_event_on_current_stream,
 )
 from .mooncake_ep_tcpstore import (
+    MaskConsensusDecision,
+    MaskFaultReport,
     TCPStoreCollectives,
+    TCPStoreMaskConsensus,
     clone_tcp_store,
     membership_peers_to_disconnect,
+    project_2d_hybrid_masks,
     resolve_membership_transition,
     slice_peer_qp_row,
 )
@@ -379,6 +385,7 @@ class EPHandle:
         channel_linked_list: Optional[torch.Tensor],
         native_handle: Optional[Tuple[Any, ...]] = None,
         generation: Optional[Tuple[int, ...]] = None,
+        recovery_epoch: int = 0,
     ) -> None:
         assert topk_idx is not None
         self.do_expand = do_expand
@@ -398,6 +405,7 @@ class EPHandle:
         self.channel_linked_list = channel_linked_list
         self.native_handle = native_handle
         self._generation = generation
+        self.recovery_epoch = recovery_epoch
 
         # Same convention as DeepEP: without a CPU sync this is an inferred upper
         # bound; after CPU sync it tracks the actual received-token count.
@@ -415,6 +423,10 @@ class _PreparedMembership:
     transition_store: Any
     old_collectives: TCPStoreCollectives
     candidate: Optional[Any]
+    cancel_token: Any = None
+    allow_faulted_old: bool = False
+    previous_state: str = "ACTIVE"
+    cancelled: bool = False
     consumed: bool = False
 
 
@@ -442,6 +454,11 @@ class ElasticBuffer:
     _NUM_MAX_INFLIGHT_AGRS = 32
     _NCCL_UNIQUE_ID_WORDS = 32
     _store_collectives: Optional[TCPStoreCollectives] = None
+    _ft_state: str = "ACTIVE"
+    _recovery_epoch: int = 0
+    _inflight_launches: int = 0
+    _transition_lock = nullcontext()
+    _launch_done: Optional[threading.Condition] = None
 
     def __init__(
         self,
@@ -521,6 +538,7 @@ class ElasticBuffer:
         ) = self._calculate_logical_domain_size(group, allow_hybrid_mode)
         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
         self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
+        self._initialize_fault_state()
         self.num_rdma_ranks, self.num_nvlink_ranks = (
             self._calculate_physical_domain_size(group)
         )
@@ -576,6 +594,7 @@ class ElasticBuffer:
         # initialization. Keep the public topology fields in sync with the
         # exact native launch topology for both backends.
         self._refresh_topology_from_runtime()
+        self._reset_fault_masks()
         self._connect_native()
         if on_xpu:
             # The XPU runtime learns the nodes while connecting (init_rdma).
@@ -619,6 +638,8 @@ class ElasticBuffer:
         capacity_ranks: Optional[int] = None,
         active_members: Optional[Sequence[int]] = None,
         previous_members: Sequence[int] = (),
+        init_deadline_ms: int = 0,
+        init_cancel_token: Any = None,
         _prepared_membership: bool = False,
         _required_transport: Optional[str] = None,
         _tcp_store_owner: Optional[dist.TCPStore] = None,
@@ -637,7 +658,7 @@ class ElasticBuffer:
         session, even if its owner leaves active membership.
         Existing ranks use ``prepare_membership`` and ``commit_membership`` or
         the synchronous ``set_membership`` wrapper. IBGDA keeps its quiescent
-        transition path. This API does not provide rank-failure recovery.
+        transition path.
         """
         on_xpu = _ep_device_type() == "xpu"
         if not allow_multiple_reduction:
@@ -741,6 +762,9 @@ class ElasticBuffer:
         ) = cls._calculate_logical_domain_size(num_ranks, allow_hybrid_mode)
         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
         self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
+        self._initialize_fault_state()
+        self._init_deadline_ms = init_deadline_ms
+        self._init_cancel_token = init_cancel_token
         self.num_rdma_ranks, self.num_nvlink_ranks = (
             cls._calculate_physical_domain_size(num_ranks)
         )
@@ -775,21 +799,36 @@ class ElasticBuffer:
         staged_candidate = _prepared_membership or joining_nccl
         if staged_candidate:
             self.runtime = None
+            status_timeout_secs = (
+                min(store_timeout_secs, max(1, (init_deadline_ms + 999) // 1000))
+                if init_deadline_ms > 0
+                else store_timeout_secs
+            )
+            cancel_check = (
+                None
+                if init_cancel_token is None
+                else getattr(init_cancel_token, "is_cancelled", None)
+            )
             status_collectives = TCPStoreCollectives(
                 clone_tcp_store(self._tcp_store),
                 self.rank_idx,
                 self.num_ranks,
                 f"{store_namespace}/candidate-init-status",
-                store_timeout_secs,
+                status_timeout_secs,
+                cancel_check=cancel_check,
             )
             status_callback = _make_nccl_init_status_callback(status_collectives)
-            self.runtime = self._construct_capacity_runtime(
-                ep, nccl_unique_id, status_callback
-            )
-            with _device_context(self._device_index):
-                self._finish_native_runtime_initialization(staged_candidate=True)
-            if joining_nccl:
-                self._finish_joining_membership()
+            try:
+                self.runtime = self._construct_capacity_runtime(
+                    ep, nccl_unique_id, status_callback
+                )
+                with _device_context(self._device_index):
+                    self._finish_native_runtime_initialization(staged_candidate=True)
+                if joining_nccl:
+                    self._finish_joining_membership()
+            except BaseException:
+                self.abort_and_destroy()
+                raise
             return self
 
         if planned_scaling:
@@ -915,13 +954,315 @@ class ElasticBuffer:
         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
         self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
 
+    def _initialize_fault_state(self) -> None:
+        self._transition_lock = threading.RLock()
+        self._launch_done = threading.Condition(self._transition_lock)
+        self._inflight_launches = 0
+        self._ft_state = "ACTIVE"
+        self._recovery_epoch = 0
+        self._reset_fault_masks()
+
+    def _reset_fault_masks(self) -> None:
+        self._active_so_mask = (1 << self.num_scaleout_ranks) - 1
+        self._active_su_mask = (1 << self.num_scaleup_ranks) - 1
+
+    def _check_data_path(self) -> None:
+        state = self._ft_state
+        if state not in ("ACTIVE", "DEGRADED"):
+            raise RuntimeError(f"ElasticBuffer data path is {state}")
+        if not self._active:
+            raise RuntimeError("rank is outside the active ElasticBuffer membership")
+        if self.runtime is None:
+            raise RuntimeError("ElasticBuffer has been destroyed")
+
+    @contextmanager
+    def _launch_guard(self, runtime, operation, handle, generation, epoch):
+        transition_lock = self._transition_lock
+        with transition_lock:
+            self._check_data_path()
+            if (
+                self.runtime is not runtime
+                or self._generation != generation
+                or self._recovery_epoch != epoch
+            ):
+                raise RuntimeError(
+                    f"ElasticBuffer changed while {operation} was being prepared"
+                )
+            if handle is not None:
+                self._validate_handle_generation(handle)
+            self._inflight_launches += 1
+        try:
+            yield
+        finally:
+            with transition_lock:
+                self._inflight_launches -= 1
+                if self._launch_done is not None:
+                    self._launch_done.notify_all()
+
     def _validate_handle_generation(self, handle: EPHandle) -> None:
         handle_generation = getattr(handle, "_generation", None)
-        if self._generation is not None and handle_generation != self._generation:
+        if handle_generation != self._generation:
             raise RuntimeError(
                 "EPHandle belongs to an obsolete NCCL ElasticBuffer generation; "
                 "dispatch again after update_ep_member()"
             )
+        if getattr(handle, "recovery_epoch", 0) != self._recovery_epoch:
+            raise RuntimeError("EPHandle belongs to an obsolete recovery epoch")
+
+    def query_fault_status(self) -> dict:
+        with self._transition_lock:
+            runtime = self.runtime
+            query = getattr(runtime, "query_fault_status", None)
+            aborted, failed_so, failed_su, epoch = (
+                query() if query is not None else (False, 0, 0, self._recovery_epoch)
+            )
+            if aborted and self._ft_state in (
+                "ACTIVE",
+                "DEGRADED",
+                "PARKED",
+            ):
+                self._ft_state = "FAULTED"
+            return {
+                "aborted": bool(aborted),
+                "failed_so_mask": int(failed_so),
+                "failed_su_mask": int(failed_su),
+                "reporter_so": self.scaleout_rank_idx,
+                "reporter_su": self.scaleup_rank_idx,
+                "generation": self._generation,
+                "recovery_epoch": int(epoch),
+                "state": self._ft_state,
+            }
+
+    def _mask_consensus(
+        self, namespace, timeout_secs=None, gather_window_secs=0.05, cancel_check=None
+    ):
+        if self._tcp_store is None or self.runtime is None or not self._members:
+            raise RuntimeError("mask consensus requires a Store, runtime, and members")
+        return TCPStoreMaskConsensus(
+            clone_tcp_store(self._tcp_store),
+            namespace,
+            self._transport_rank,
+            self._members,
+            timeout_secs=timeout_secs or self._store_timeout_secs,
+            gather_window_secs=gather_window_secs,
+            cancel_check=cancel_check,
+        )
+
+    def consensus_update_mask(
+        self,
+        store_namespace: str,
+        *,
+        policy: str = "rail",
+        gather_window_secs: float = 0.05,
+        timeout_secs: Optional[float] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> MaskConsensusDecision:
+        with self._transition_lock:
+            consensus = self._mask_consensus(
+                store_namespace, timeout_secs, gather_window_secs, cancel_check
+            )
+            if policy not in ("rail", "node"):
+                raise ValueError("policy must be 'rail' or 'node'")
+            status = self.query_fault_status()
+            report = MaskFaultReport(
+                rank=self._transport_rank,
+                failed_so_mask=status["failed_so_mask"],
+                failed_su_mask=status["failed_su_mask"],
+                reporter_so=status["reporter_so"],
+                reporter_su=status["reporter_su"],
+                generation=status["generation"],
+            )
+            num_so, num_su = self.num_scaleout_ranks, self.num_scaleup_ranks
+            current_so, current_su, epoch = (
+                self._active_so_mask,
+                self._active_su_mask,
+                self._recovery_epoch,
+            )
+
+        def compute(next_epoch, reports):
+            alive, so, su, active = project_2d_hybrid_masks(
+                consensus.members,
+                num_so,
+                num_su,
+                current_so,
+                current_su,
+                reports,
+                policy=policy,
+            )
+            return MaskConsensusDecision(next_epoch, alive, active, so, su)
+
+        decision = consensus.propose_and_commit(
+            report,
+            current_epoch=epoch,
+            compute_proposal=compute,
+            gather_window_secs=gather_window_secs,
+        )
+        if decision.fenced_out:
+            self.abort_and_destroy()
+            raise RuntimeError("ElasticBuffer rank was fenced out by mask consensus")
+        self.recover_in_place(
+            decision.active_so_mask,
+            decision.active_su_mask,
+            f"{store_namespace}/recover-e{decision.epoch}",
+            decision.alive_members,
+        )
+        return decision
+
+    def verify_mask_consensus(
+        self, store_namespace: str, epoch: int
+    ) -> MaskConsensusDecision:
+        with self._transition_lock:
+            consensus = self._mask_consensus(store_namespace)
+            so_mask, su_mask = self._active_so_mask, self._active_su_mask
+            num_ranks, num_su = self.num_ranks, self.num_scaleup_ranks
+            transport_rank = self._transport_rank
+        decision = consensus.read_decision(epoch)
+        if decision is None:
+            raise RuntimeError("mask consensus decision is missing")
+        if transport_rank not in decision.alive_members:
+            raise RuntimeError(
+                "mask consensus view does not match the committed decision"
+            )
+        active = tuple(
+            int(
+                bool(so_mask & (1 << (rank // num_su)))
+                and bool(su_mask & (1 << (rank % num_su)))
+            )
+            for rank in range(num_ranks)
+        )
+        return consensus.verify_consensus_view(
+            epoch,
+            decision.alive_members,
+            active,
+            expected_so_mask=so_mask,
+            expected_su_mask=su_mask,
+        )
+
+    def recover_in_place(
+        self,
+        active_so_mask: int,
+        active_su_mask: int,
+        recovery_namespace: str,
+        alive_old_members: Sequence[int],
+    ) -> str:
+        alive = sorted(int(rank) for rank in alive_old_members)
+        with self._transition_lock:
+            if (
+                not alive
+                or len(set(alive)) != len(alive)
+                or not set(alive).issubset(self._members)
+                or self._transport_rank not in alive
+            ):
+                raise ValueError(
+                    "alive_old_members must contain this rank and be a unique old-member subset"
+                )
+            if (
+                active_so_mask <= 0
+                or active_su_mask <= 0
+                or active_so_mask & ~self._active_so_mask
+                or active_su_mask & ~self._active_su_mask
+            ):
+                raise ValueError(
+                    "recovery masks must be nonempty and cannot reactivate isolated bits"
+                )
+            active = {
+                member
+                for rank, member in enumerate(self._members)
+                if active_so_mask & (1 << (rank // self.num_scaleup_ranks))
+                and active_su_mask & (1 << (rank % self.num_scaleup_ranks))
+            }
+            if not active or not active.issubset(alive):
+                raise ValueError("recovery masks must select only alive old members")
+            if (
+                self.runtime is None
+                or self._pending_membership is not None
+                or self._ft_state not in ("ACTIVE", "FAULTED", "DEGRADED", "PARKED")
+            ):
+                raise RuntimeError("ElasticBuffer cannot recover in its current state")
+            runtime = self.runtime
+            self._ft_state = "RECOVERING"
+            while self._inflight_launches:
+                self._launch_done.wait()
+            if self.runtime is not runtime or self._ft_state != "RECOVERING":
+                raise RuntimeError("ElasticBuffer recovery was interrupted")
+            alive_so_mask = 0
+            for member in alive:
+                logical = self._members.index(member)
+                if logical % self.num_scaleup_ranks == self.scaleup_rank_idx:
+                    alive_so_mask |= 1 << (logical // self.num_scaleup_ranks)
+        try:
+            collectives = TCPStoreCollectives(
+                clone_tcp_store(self._tcp_store),
+                alive.index(self._transport_rank),
+                len(alive),
+                recovery_namespace,
+                self._store_timeout_secs,
+            )
+            plan = (int(active_so_mask), int(active_su_mask), tuple(alive))
+            plans = collectives.all_gather("recover-plan", plan)
+            if any(other != plan for other in plans):
+                raise RuntimeError(
+                    "alive ElasticBuffer members disagree on the recovery masks"
+                )
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(self._device_index)
+            if not runtime.run_recovery_fence(alive_so_mask):
+                raise RuntimeError("ElasticBuffer recovery fence failed")
+            collectives.barrier("recover-quiesced")
+            with self._transition_lock:
+                if self.runtime is not runtime or self._ft_state != "RECOVERING":
+                    raise RuntimeError("ElasticBuffer recovery was interrupted")
+                self._active_so_mask = active_so_mask
+                self._active_su_mask = active_su_mask
+            epoch = runtime.cleanup_and_apply_masks(active_so_mask, active_su_mask)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(self._device_index)
+            with self._transition_lock:
+                if self.runtime is not runtime or self._ft_state != "RECOVERING":
+                    raise RuntimeError("ElasticBuffer recovery was interrupted")
+                self._recovery_epoch = int(epoch)
+            collectives.barrier("recover-ready")
+            with self._transition_lock:
+                if self.runtime is not runtime or self._ft_state != "RECOVERING":
+                    raise RuntimeError("ElasticBuffer recovery was interrupted")
+                self._ft_state = (
+                    "DEGRADED" if self._transport_rank in active else "PARKED"
+                )
+                return self._ft_state
+        except BaseException:
+            with self._transition_lock:
+                if self._ft_state != "DESTROYED":
+                    self._ft_state = "FAULTED"
+            raise
+
+    @staticmethod
+    def _abort_runtime(runtime: Any) -> None:
+        if runtime is not None:
+            abort = getattr(runtime, "abort", None) or getattr(runtime, "destroy", None)
+            if abort is not None:
+                abort()
+
+    def abort_and_destroy(self) -> None:
+        with self._transition_lock:
+            if self._ft_state == "DESTROYED":
+                return
+            pending = self._pending_membership
+            if pending is not None:
+                pending.cancelled = True
+                if pending.cancel_token is not None:
+                    pending.cancel_token.cancel()
+                candidate, pending.candidate = pending.candidate, None
+            else:
+                candidate = None
+            runtime, self.runtime = self.runtime, None
+            if candidate is not None and candidate.runtime is runtime:
+                runtime = None
+            self._pending_membership = None
+            self._active = False
+            self._ft_state = "DESTROYED"
+        if candidate is not None:
+            candidate.abort_and_destroy()
+        self._abort_runtime(runtime)
 
     def _connect_native(
         self, is_update: bool = False, peer_ranks: Optional[Sequence[int]] = None
@@ -1485,12 +1826,18 @@ class ElasticBuffer:
         )
         if _ep_device_type() == "xpu":
             return ep.ElasticBuffer(*args, stream_ptr=_native_current_stream_ptr())
-        if init_status_callback is None:
-            return ep.ElasticBuffer(*args)
-        return ep.ElasticBuffer(*args, init_status_callback)
+        if init_status_callback is not None:
+            args += (init_status_callback,)
+        kwargs = {}
+        if self._init_deadline_ms:
+            kwargs["init_deadline_ms"] = self._init_deadline_ms
+        if self._init_cancel_token is not None:
+            kwargs["init_cancel_token"] = self._init_cancel_token
+        return ep.ElasticBuffer(*args, **kwargs)
 
     def _finish_native_runtime_initialization(self, staged_candidate: bool) -> None:
         self._refresh_topology_from_runtime()
+        self._reset_fault_masks()
         self._connect_native()
         self._active_ranks = torch.ones(
             self.num_ranks, dtype=torch.int32, device=_ep_device_type()
@@ -1635,220 +1982,382 @@ class ElasticBuffer:
         self.set_membership(target, store_namespace)
 
     def set_membership(
-        self, active_members: Sequence[int], store_namespace: str
+        self,
+        active_members: Sequence[int],
+        store_namespace: str,
+        *,
+        allow_faulted_old: bool = False,
+        alive_old_members: Optional[Sequence[int]] = None,
+        init_deadline_ms: int = 0,
     ) -> None:
         """Synchronously commit a planned transition; NCCL prepares first."""
         if self.transport == "nccl":
-            prepared = self.prepare_membership(active_members, store_namespace)
+            prepared = self.prepare_membership(
+                active_members,
+                store_namespace,
+                allow_faulted_old=allow_faulted_old,
+                alive_old_members=alive_old_members,
+                init_deadline_ms=init_deadline_ms,
+            )
             self.commit_membership(prepared)
             return
+        if allow_faulted_old or alive_old_members is not None or init_deadline_ms:
+            raise RuntimeError("faulted membership transitions require NCCL")
         self._set_membership_ibgda(active_members, store_namespace)
 
     def prepare_membership(
-        self, active_members: Sequence[int], store_namespace: str
+        self,
+        active_members: Sequence[int],
+        store_namespace: str,
+        *,
+        allow_faulted_old: bool = False,
+        alive_old_members: Optional[Sequence[int]] = None,
+        init_deadline_ms: int = 0,
     ) -> _PreparedMembership:
-        """Prepare target NCCL candidates while the current runtime is installed.
+        """Prepare target NCCL candidates while the old runtime is installed."""
+        from mooncake import ep
 
-        All old members call this method. Target members construct a new buffer
-        with ``previous_members`` and synchronize each initialization status
-        through the TCPStore. ``commit_membership`` waits for target
-        preparation before draining the old cohort. A buffer supports one
-        pending transition at a time; it cannot be cancelled.
-        """
-        if self.transport != "nccl":
-            raise RuntimeError(
-                "overlapped membership preparation currently requires NCCL"
-            )
-        if not self._planned_scaling or not self._active:
-            raise RuntimeError(
-                "prepare_membership() requires an active capacity-aware Store buffer"
-            )
-        if self._pending_membership is not None:
-            raise RuntimeError("an ElasticBuffer membership transition is pending")
-        source_generation = self._generation
-        source_runtime = self.runtime
-        (
-            old_members,
-            new_members,
-            _survivors,
-            _leavers,
-            _joiners,
-        ) = resolve_membership_transition(
-            self._members, list(active_members), self._capacity_ranks
-        )
-        if not store_namespace or store_namespace == self._store_namespace:
-            raise ValueError(
-                "store_namespace must be fresh for each membership generation"
-            )
-
-        transition_store = clone_tcp_store(self._tcp_store)
-        old_collectives = TCPStoreCollectives(
-            transition_store,
-            self.rank_idx,
-            self.num_ranks,
-            f"{store_namespace}/old-transition",
-            self._store_timeout_secs,
-        )
-        prepared = _PreparedMembership(
-            id(self),
-            source_generation,
-            source_runtime,
-            old_members,
-            new_members,
-            store_namespace,
-            transition_store,
-            old_collectives,
-            None,
-        )
-        self._pending_membership = prepared
-        plans = old_collectives.all_gather(
-            "membership-plan",
-            (
-                tuple(new_members),
-                store_namespace,
-                self.transport,
-            ),
-        )
-        if any(
-            tuple(members) != tuple(new_members)
-            or namespace != store_namespace
-            or transport != self.transport
-            for members, namespace, transport in plans
-        ):
-            raise RuntimeError(
-                "old ElasticBuffer members disagree on the target membership"
-            )
-        if self._transport_rank == min(old_members):
-            transition_store.set(
-                self._membership_transition_key(store_namespace, "required-transport"),
-                self.transport.encode(),
-            )
-
-        candidate = None
-        if self._transport_rank in new_members:
-            with torch.cuda.device(self._device_index):
-                candidate = type(self).create_elastic(
-                    self._transport_rank,
-                    len(new_members),
-                    transition_store,
-                    store_namespace=store_namespace,
-                    num_bytes=self.num_bytes,
-                    num_max_tokens_per_rank=self.num_max_tokens_per_rank,
-                    hidden=self.hidden,
-                    num_topk=self.num_topk,
-                    use_fp8_dispatch=self.use_fp8_dispatch,
-                    deterministic=self.deterministic,
-                    allow_hybrid_mode=self.allow_hybrid_mode,
-                    allow_multiple_reduction=self.allow_multiple_reduction,
-                    prefer_overlap_with_compute=self.prefer_overlap_with_compute,
-                    sl_idx=self.sl_idx,
-                    num_allocated_qps=self.num_allocated_qps,
-                    num_cpu_timeout_secs=self.num_cpu_timeout_secs,
-                    num_gpu_timeout_secs=self.num_gpu_timeout_secs,
-                    explicitly_destroy=self.explicitly_destroy,
-                    transport=self.requested_transport,
-                    store_timeout_secs=self._store_timeout_secs,
-                    capacity_ranks=self._capacity_ranks,
-                    active_members=new_members,
-                    _prepared_membership=True,
-                    _required_transport=self.transport,
-                    _tcp_store_owner=self._tcp_store_owner,
+        fault_transition = allow_faulted_old or alive_old_members is not None
+        with self._transition_lock:
+            if self.transport != "nccl":
+                raise RuntimeError(
+                    "overlapped membership preparation currently requires NCCL"
                 )
-
-        prepared.candidate = candidate
-        return prepared
-
-    def commit_membership(self, prepared: _PreparedMembership) -> None:
-        """Wait for target readiness, drain old work, install, then retire NCCL."""
-        if (
-            not isinstance(prepared, _PreparedMembership)
-            or prepared.source_id != id(self)
-            or self._pending_membership is not prepared
-        ):
-            raise ValueError("prepared membership belongs to another ElasticBuffer")
-        if prepared.consumed:
-            raise RuntimeError("prepared membership has already been committed")
-        if (
-            prepared.source_generation != self._generation
-            or prepared.source_runtime is not self.runtime
-        ):
-            raise RuntimeError("prepared membership belongs to an obsolete generation")
-        if not self._active or self.runtime is None:
-            raise RuntimeError("set_membership() requires a live ElasticBuffer")
-        prepared.consumed = True
-
-        old_runtime = self.runtime
-        old_members = prepared.old_members
-        new_members = prepared.new_members
-        store_namespace = prepared.store_namespace
-        transition_store = prepared.transition_store
-        old_collectives = prepared.old_collectives
-
-        with torch.cuda.device(self._device_index):
-            transition_store.wait(
-                [self._membership_transition_key(store_namespace, "prepared")],
-                timedelta(seconds=self._store_timeout_secs),
+            if (
+                not self._planned_scaling
+                or self.runtime is None
+                or not self._active
+                or self._ft_state
+                not in (
+                    ("ACTIVE", "DEGRADED", "FAULTED", "PARKED")
+                    if fault_transition
+                    else ("ACTIVE",)
+                )
+            ):
+                raise RuntimeError(
+                    "prepare_membership() requires a live capacity-aware Store buffer"
+                )
+            if self._pending_membership is not None:
+                raise RuntimeError("an ElasticBuffer membership transition is pending")
+            if init_deadline_ms < 0:
+                raise ValueError("init_deadline_ms must be nonnegative")
+            old_members = (
+                list(self._members)
+                if alive_old_members is None
+                else sorted(int(rank) for rank in alive_old_members)
             )
-            self._active = False
-            torch.cuda.synchronize()
-            old_collectives.barrier("membership-old-drained")
+            if (
+                not old_members
+                or len(set(old_members)) != len(old_members)
+                or not set(old_members).issubset(self._members)
+                or self._transport_rank not in old_members
+            ):
+                raise ValueError(
+                    "alive_old_members must contain this rank and be a unique old-member subset"
+                )
+            old_members, new_members, _, _, _ = resolve_membership_transition(
+                old_members, list(active_members), self._capacity_ranks
+            )
+            if not store_namespace or store_namespace == self._store_namespace:
+                raise ValueError(
+                    "store_namespace must be fresh for each membership generation"
+                )
+            transition_store = clone_tcp_store(self._tcp_store)
+            old_collectives = TCPStoreCollectives(
+                transition_store,
+                old_members.index(self._transport_rank),
+                len(old_members),
+                f"{store_namespace}/old-transition",
+                self._store_timeout_secs,
+            )
+            token_type = getattr(ep, "NcclInitCancelToken", None)
+            prepared = _PreparedMembership(
+                id(self),
+                self._generation,
+                self.runtime,
+                old_members,
+                new_members,
+                store_namespace,
+                transition_store,
+                old_collectives,
+                None,
+                cancel_token=token_type() if token_type is not None else None,
+                allow_faulted_old=fault_transition,
+                previous_state=self._ft_state,
+            )
+            self._pending_membership = prepared
+
+        try:
+            plans = old_collectives.all_gather(
+                "membership-plan",
+                (
+                    tuple(new_members),
+                    store_namespace,
+                    self.transport,
+                ),
+            )
+            if any(
+                tuple(members) != tuple(new_members)
+                or namespace != store_namespace
+                or transport != self.transport
+                for members, namespace, transport in plans
+            ):
+                raise RuntimeError(
+                    "old ElasticBuffer members disagree on the target membership"
+                )
+            with self._transition_lock:
+                if prepared.cancelled or self._pending_membership is not prepared:
+                    raise RuntimeError("prepared membership was cancelled")
             if self._transport_rank == min(old_members):
                 transition_store.set(
-                    self._membership_transition_key(store_namespace, "old-drained"),
-                    b"1",
+                    self._membership_transition_key(
+                        store_namespace, "required-transport"
+                    ),
+                    self.transport.encode(),
                 )
-
-            candidate = prepared.candidate
-            target_collectives = None
-            if candidate is not None:
-                candidate_state = candidate.__dict__.copy()
-                candidate_state["_active"] = False
-                candidate_state["_pending_membership"] = prepared
-                self.__dict__.update(candidate_state)
-                target_collectives = self._store_collectives
-
+            candidate = None
             if self._transport_rank in new_members:
-                target_collectives.barrier("membership-installed")
-                if target_collectives.rank == 0:
+                with torch.cuda.device(self._device_index):
+                    candidate = type(self).create_elastic(
+                        self._transport_rank,
+                        len(new_members),
+                        transition_store,
+                        store_namespace=store_namespace,
+                        num_bytes=self.num_bytes,
+                        num_max_tokens_per_rank=self.num_max_tokens_per_rank,
+                        hidden=self.hidden,
+                        num_topk=self.num_topk,
+                        use_fp8_dispatch=self.use_fp8_dispatch,
+                        deterministic=self.deterministic,
+                        allow_hybrid_mode=self.allow_hybrid_mode,
+                        allow_multiple_reduction=self.allow_multiple_reduction,
+                        prefer_overlap_with_compute=self.prefer_overlap_with_compute,
+                        sl_idx=self.sl_idx,
+                        num_allocated_qps=self.num_allocated_qps,
+                        num_cpu_timeout_secs=self.num_cpu_timeout_secs,
+                        num_gpu_timeout_secs=self.num_gpu_timeout_secs,
+                        explicitly_destroy=self.explicitly_destroy,
+                        transport=self.requested_transport,
+                        store_timeout_secs=self._store_timeout_secs,
+                        capacity_ranks=self._capacity_ranks,
+                        active_members=new_members,
+                        init_deadline_ms=init_deadline_ms,
+                        init_cancel_token=prepared.cancel_token,
+                        _prepared_membership=True,
+                        _required_transport=self.transport,
+                        _tcp_store_owner=self._tcp_store_owner,
+                    )
+            with self._transition_lock:
+                cancelled = (
+                    prepared.cancelled or self._pending_membership is not prepared
+                )
+                if not cancelled:
+                    prepared.candidate = candidate
+            if cancelled:
+                if candidate is not None:
+                    candidate.abort_and_destroy()
+                raise RuntimeError("prepared membership was cancelled")
+            return prepared
+        except BaseException:
+            self.cancel_prepared_membership(prepared)
+            raise
+
+    def cancel_prepared_membership(self, prepared: _PreparedMembership) -> None:
+        with self._transition_lock:
+            if not isinstance(
+                prepared, _PreparedMembership
+            ) or prepared.source_id != id(self):
+                raise ValueError("prepared membership belongs to another ElasticBuffer")
+            if prepared.cancelled:
+                return
+            if self._pending_membership is not prepared:
+                raise ValueError("prepared membership is no longer pending")
+            prepared.cancelled = True
+            if prepared.cancel_token is not None:
+                prepared.cancel_token.cancel()
+            candidate, prepared.candidate = prepared.candidate, None
+            self._pending_membership = None
+            if self._ft_state != "DESTROYED":
+                query = getattr(self.runtime, "query_fault_status", None)
+                self._ft_state = (
+                    "FAULTED"
+                    if self._ft_state == "FAULTED" or (query is not None and query()[0])
+                    else prepared.previous_state
+                )
+        if candidate is not None:
+            candidate.abort_and_destroy()
+
+    def commit_membership(
+        self,
+        prepared: _PreparedMembership,
+        *,
+        allow_faulted_old: bool = False,
+        alive_old_members: Optional[Sequence[int]] = None,
+        init_deadline_ms: int = 0,
+    ) -> None:
+        """Wait for target readiness, drain old work, install, then retire NCCL."""
+        with self._transition_lock:
+            if (
+                not isinstance(prepared, _PreparedMembership)
+                or prepared.source_id != id(self)
+                or self._pending_membership is not prepared
+            ):
+                raise ValueError("prepared membership belongs to another ElasticBuffer")
+            if prepared.consumed:
+                raise RuntimeError("prepared membership has already been committed")
+            if (
+                prepared.source_generation != self._generation
+                or prepared.source_runtime is not self.runtime
+            ):
+                raise RuntimeError(
+                    "prepared membership belongs to an obsolete generation"
+                )
+            if (
+                not self._active
+                or self.runtime is None
+                or (
+                    self._ft_state != "ACTIVE"
+                    and not prepared.allow_faulted_old
+                    and not allow_faulted_old
+                )
+            ):
+                raise RuntimeError("set_membership() requires a live ElasticBuffer")
+            if alive_old_members is not None and sorted(alive_old_members) != sorted(
+                prepared.old_members
+            ):
+                raise ValueError(
+                    "alive_old_members differs from the prepared membership"
+                )
+            if init_deadline_ms < 0:
+                raise ValueError("init_deadline_ms must be nonnegative")
+            prepared.consumed = True
+            old_runtime = self.runtime
+            old_members = prepared.old_members
+            new_members = prepared.new_members
+            store_namespace = prepared.store_namespace
+            transition_store = prepared.transition_store
+            old_collectives = prepared.old_collectives
+            previous_active = self._active
+        installed = False
+        retired = False
+
+        def check_pending() -> None:
+            with self._transition_lock:
+                if prepared.cancelled or self._pending_membership is not prepared:
+                    raise RuntimeError("prepared membership was cancelled")
+
+        try:
+            with torch.cuda.device(self._device_index):
+                transition_store.wait(
+                    [self._membership_transition_key(store_namespace, "prepared")],
+                    timedelta(seconds=self._store_timeout_secs),
+                )
+                with self._transition_lock:
+                    check_pending()
+                    self._active = False
+                    while self._inflight_launches:
+                        self._launch_done.wait()
+                    check_pending()
+                torch.cuda.synchronize()
+                old_collectives.barrier("membership-old-drained")
+                check_pending()
+                if self._transport_rank == min(old_members):
                     transition_store.set(
-                        self._membership_transition_key(store_namespace, "installed"),
+                        self._membership_transition_key(store_namespace, "old-drained"),
                         b"1",
                     )
-            transition_store.wait(
-                [self._membership_transition_key(store_namespace, "installed")],
-                timedelta(seconds=self._store_timeout_secs),
-            )
-
-            old_runtime.destroy()
-            old_collectives.barrier("membership-old-retired")
-            if self._transport_rank == min(old_members):
-                transition_store.set(
-                    self._membership_retired_key(store_namespace), b"1"
+                with self._transition_lock:
+                    check_pending()
+                    candidate = prepared.candidate
+                    target_collectives = None
+                    if candidate is not None:
+                        candidate_state = candidate.__dict__.copy()
+                        candidate_state["_active"] = False
+                        candidate_state["_pending_membership"] = prepared
+                        candidate_state["_transition_lock"] = self._transition_lock
+                        candidate_state["_launch_done"] = self._launch_done
+                        candidate_state["_inflight_launches"] = self._inflight_launches
+                        self.__dict__.update(candidate_state)
+                        target_collectives = self._store_collectives
+                        installed = True
+                if self._transport_rank in new_members:
+                    target_collectives.barrier("membership-installed")
+                    check_pending()
+                    if target_collectives.rank == 0:
+                        transition_store.set(
+                            self._membership_transition_key(
+                                store_namespace, "installed"
+                            ),
+                            b"1",
+                        )
+                transition_store.wait(
+                    [self._membership_transition_key(store_namespace, "installed")],
+                    timedelta(seconds=self._store_timeout_secs),
                 )
-
-            if self._transport_rank not in new_members:
-                self._members = new_members
-                self.num_ranks = len(new_members)
-                self.rank_idx = -1
-                self._active = False
-                self._store_collectives = None
-                self._store_namespace = store_namespace
-                self.runtime = None
-                self._pending_membership = None
-                return
-
-            transition_store.wait(
-                [self._membership_retired_key(store_namespace)],
-                timedelta(seconds=self._store_timeout_secs),
-            )
-            if self._active_ranks_ready is not None:
-                self._active_ranks_ready.synchronize()
-                self._active_ranks_ready = None
-            target_collectives.barrier("membership-active")
-            candidate._active = True
-            candidate._active_ranks_ready = None
-            self._active = True
-            self._pending_membership = None
+                check_pending()
+                if prepared.allow_faulted_old or allow_faulted_old:
+                    self._abort_runtime(old_runtime)
+                else:
+                    old_runtime.destroy()
+                retired = True
+                old_collectives.barrier("membership-old-retired")
+                check_pending()
+                if self._transport_rank == min(old_members):
+                    transition_store.set(
+                        self._membership_retired_key(store_namespace), b"1"
+                    )
+                if self._transport_rank not in new_members:
+                    with self._transition_lock:
+                        check_pending()
+                        self._members = new_members
+                        self.num_ranks = len(new_members)
+                        self.rank_idx = -1
+                        self._active = False
+                        self._store_collectives = None
+                        self._store_namespace = store_namespace
+                        self.runtime = None
+                        self._ft_state = "PARKED"
+                        self._pending_membership = None
+                    return
+                transition_store.wait(
+                    [self._membership_retired_key(store_namespace)],
+                    timedelta(seconds=self._store_timeout_secs),
+                )
+                check_pending()
+                if self._active_ranks_ready is not None:
+                    self._active_ranks_ready.synchronize()
+                    self._active_ranks_ready = None
+                target_collectives.barrier("membership-active")
+                with self._transition_lock:
+                    check_pending()
+                    candidate._active = True
+                    candidate._active_ranks_ready = None
+                    self._active = True
+                    self._reset_fault_masks()
+                    self._recovery_epoch = 0
+                    self._ft_state = "ACTIVE"
+                    self._pending_membership = None
+                    prepared.candidate = None
+        except BaseException:
+            with self._transition_lock:
+                candidate = prepared.candidate
+                prepared.candidate = None
+                if self._pending_membership is prepared:
+                    self._pending_membership = None
+                if self._ft_state != "DESTROYED":
+                    if installed or retired:
+                        self.runtime = None
+                        self._active = False
+                        self._ft_state = "FAULTED"
+                    else:
+                        self._active = previous_active
+                        if self._ft_state != "FAULTED":
+                            self._ft_state = prepared.previous_state
+            if candidate is not None:
+                candidate.abort_and_destroy()
+            if installed and not retired:
+                self._abort_runtime(old_runtime)
+            raise
 
     def _set_membership_ibgda(
         self, active_members: Sequence[int], store_namespace: str
@@ -2065,6 +2574,9 @@ class ElasticBuffer:
                 native_destroy()
         finally:
             self.runtime = None
+            with self._transition_lock:
+                self._active = False
+                self._ft_state = "DESTROYED"
             if is_nccl:
                 if self._store_collectives is not None:
                     self._store_collectives.barrier("destroy-after")
@@ -2290,13 +2802,15 @@ class ElasticBuffer:
         Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         Optional[torch.Tensor],
         Optional[torch.Tensor],
-        EPHandle,
+        Optional[EPHandle],
         EventOverlap,
     ]:
-        if not self._active:
-            raise RuntimeError("rank is outside the active ElasticBuffer membership")
-        if self.runtime is None:
-            raise RuntimeError("ElasticBuffer has been destroyed")
+        transition_lock = self._transition_lock
+        with transition_lock:
+            self._check_data_path()
+            runtime = self.runtime
+            generation = self._generation
+            recovery_epoch = self._recovery_epoch
         if handle is not None:
             self._validate_handle_generation(handle)
             if topk_idx is not None or topk_weights is not None:
@@ -2493,41 +3007,86 @@ class ElasticBuffer:
                 device=x_data.device,
             )
         )
-        event = self.runtime.dispatch(
-            x_data.data_ptr(),
-            x_data.element_size(),
-            0 if sf is None else sf.data_ptr(),
-            num_tokens,
-            hidden,
-            num_sf_packs,
-            sf_token_stride,
-            sf_hidden_stride,
-            topk_idx.data_ptr(),
-            num_topk,
-            0 if topk_weights is None else topk_weights.data_ptr(),
-            active_ranks.data_ptr(),
-            num_experts,
-            num_max_tokens_per_rank,
-            expert_alignment,
-            num_sms,
-            do_expand,
-            async_with_compute_stream,
-            _native_current_stream_ptr(),
-            handle is not None,
-            num_recv_tokens,
-            psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
-            full_psum_num_recv_tokens_per_expert.data_ptr(),
-            dst_buffer_slot_idx.data_ptr(),
-            0
-            if token_metadata_at_forward is None
-            else token_metadata_at_forward.data_ptr(),
-            0 if channel_linked_list is None else channel_linked_list.data_ptr(),
-            recv_x.data_ptr(),
-            0 if recv_x_scales is None else recv_x_scales.data_ptr(),
-            recv_topk_idx.data_ptr(),
-            0 if recv_topk_weights is None else recv_topk_weights.data_ptr(),
-            recv_src_metadata.data_ptr(),
-        )
+        with self._launch_guard(
+            runtime, "dispatch", handle, generation, recovery_epoch
+        ):
+            event = runtime.dispatch(
+                x_data.data_ptr(),
+                x_data.element_size(),
+                0 if sf is None else sf.data_ptr(),
+                num_tokens,
+                hidden,
+                num_sf_packs,
+                sf_token_stride,
+                sf_hidden_stride,
+                topk_idx.data_ptr(),
+                num_topk,
+                0 if topk_weights is None else topk_weights.data_ptr(),
+                active_ranks.data_ptr(),
+                num_experts,
+                num_max_tokens_per_rank,
+                expert_alignment,
+                num_sms,
+                do_expand,
+                async_with_compute_stream,
+                _native_current_stream_ptr(),
+                handle is not None,
+                num_recv_tokens,
+                psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
+                full_psum_num_recv_tokens_per_expert.data_ptr(),
+                dst_buffer_slot_idx.data_ptr(),
+                0
+                if token_metadata_at_forward is None
+                else token_metadata_at_forward.data_ptr(),
+                0 if channel_linked_list is None else channel_linked_list.data_ptr(),
+                recv_x.data_ptr(),
+                0 if recv_x_scales is None else recv_x_scales.data_ptr(),
+                recv_topk_idx.data_ptr(),
+                0 if recv_topk_weights is None else recv_topk_weights.data_ptr(),
+                recv_src_metadata.data_ptr(),
+            )
+        fault_query = getattr(runtime, "query_fault_status", None)
+        if fault_query is not None:
+            if async_with_compute_stream and do_cpu_sync:
+                _wait_native_event_on_current_stream(event)
+            # CPU psum reads require completion; the async path must not wait.
+            if do_cpu_sync and torch.cuda.is_available():
+                torch.cuda.current_stream(self._device_index).synchronize()
+        faulted = False
+        with transition_lock:
+            if fault_query is not None:
+                if self.runtime is not runtime:
+                    raise RuntimeError(
+                        "ElasticBuffer changed while dispatch was running"
+                    )
+                faulted = bool(fault_query()[0])
+                if faulted and self._ft_state in (
+                    "ACTIVE",
+                    "DEGRADED",
+                    "PARKED",
+                ):
+                    self._ft_state = "FAULTED"
+            if not faulted:
+                self._check_data_path()
+                if (
+                    self.runtime is not runtime
+                    or self._generation != generation
+                    or self._recovery_epoch != recovery_epoch
+                ):
+                    raise RuntimeError(
+                        "ElasticBuffer changed while dispatch was running"
+                    )
+        if faulted:
+            empty_x = recv_x[:0]
+            if recv_x_scales is not None:
+                empty_x = (empty_x, recv_x_scales[:0])
+            return (
+                empty_x,
+                recv_topk_idx[:0],
+                None if recv_topk_weights is None else recv_topk_weights[:0],
+                None,
+                EventOverlap(event),
+            )
         handle_psum_num_recv_tokens_per_expert = (
             full_psum_num_recv_tokens_per_expert
             if do_expand
@@ -2541,7 +3100,7 @@ class ElasticBuffer:
             # the compute stream wait for the dispatch so the copy reads the
             # final counts. This makes do_cpu_sync=True effectively synchronous:
             # for overlap, pass do_cpu_sync=False or a cached handle.
-            if async_with_compute_stream:
+            if async_with_compute_stream and fault_query is None:
                 _wait_native_event_on_current_stream(event)
             scaleup_psum_cpu = psum_num_recv_tokens_per_scaleup_rank.cpu()
             expert_psum_cpu = full_psum_num_recv_tokens_per_expert.cpu()
@@ -2597,7 +3156,8 @@ class ElasticBuffer:
                 token_metadata_at_forward=token_metadata_at_forward,
                 channel_linked_list=channel_linked_list,
                 native_handle=True,
-                generation=self._generation,
+                generation=generation,
+                recovery_epoch=recovery_epoch,
             )
         recv_x_out = (recv_x, recv_x_scales) if recv_x_scales is not None else recv_x
         tensors_to_record = None
@@ -2644,11 +3204,19 @@ class ElasticBuffer:
         num_sms: Optional[int] = None,
         async_with_compute_stream: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap]:
-        if not self._active:
-            raise RuntimeError("rank is outside the active ElasticBuffer membership")
-        if self.runtime is None:
-            raise RuntimeError("ElasticBuffer has been destroyed")
-        self._validate_handle_generation(handle)
+        with self._transition_lock:
+            fault_query = getattr(self.runtime, "query_fault_status", None)
+            if (
+                fault_query is not None
+                and fault_query()[0]
+                and self._ft_state in ("ACTIVE", "DEGRADED", "PARKED")
+            ):
+                self._ft_state = "FAULTED"
+            self._check_data_path()
+            self._validate_handle_generation(handle)
+            runtime = self.runtime
+            generation = self._generation
+            recovery_epoch = self._recovery_epoch
         if handle.native_handle is None:
             raise RuntimeError("Mooncake EPHandle does not contain a native handle")
         assert x.dim() == 2 and x.is_contiguous()
@@ -2661,31 +3229,32 @@ class ElasticBuffer:
         combined_x = torch.empty(
             (handle.topk_idx.shape[0], x.shape[1]), dtype=x.dtype, device=x.device
         )
-        event = self.runtime.combine(
-            x.data_ptr(),
-            x.shape[0],
-            x.shape[1],
-            handle.topk_idx.data_ptr(),
-            handle.topk_idx.shape[0],
-            handle.topk_idx.shape[1],
-            topk_weights.data_ptr(),
-            handle.psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
-            handle.recv_src_metadata.data_ptr(),
-            0
-            if handle.token_metadata_at_forward is None
-            else handle.token_metadata_at_forward.data_ptr(),
-            0
-            if handle.channel_linked_list is None
-            else handle.channel_linked_list.data_ptr(),
-            active_ranks.data_ptr(),
-            handle.num_experts,
-            handle.num_max_tokens_per_rank,
-            handle.do_expand,
-            num_sms if num_sms is not None else handle.num_sms,
-            async_with_compute_stream,
-            _native_current_stream_ptr(),
-            combined_x.data_ptr(),
-        )
+        with self._launch_guard(runtime, "combine", handle, generation, recovery_epoch):
+            event = runtime.combine(
+                x.data_ptr(),
+                x.shape[0],
+                x.shape[1],
+                handle.topk_idx.data_ptr(),
+                handle.topk_idx.shape[0],
+                handle.topk_idx.shape[1],
+                topk_weights.data_ptr(),
+                handle.psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
+                handle.recv_src_metadata.data_ptr(),
+                0
+                if handle.token_metadata_at_forward is None
+                else handle.token_metadata_at_forward.data_ptr(),
+                0
+                if handle.channel_linked_list is None
+                else handle.channel_linked_list.data_ptr(),
+                active_ranks.data_ptr(),
+                handle.num_experts,
+                handle.num_max_tokens_per_rank,
+                handle.do_expand,
+                num_sms if num_sms is not None else handle.num_sms,
+                async_with_compute_stream,
+                _native_current_stream_ptr(),
+                combined_x.data_ptr(),
+            )
         tensors_to_record = None
         if async_with_compute_stream:
             tensors_to_record = (

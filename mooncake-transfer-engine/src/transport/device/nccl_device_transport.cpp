@@ -19,15 +19,17 @@
 #include <nccl.h>
 #include <nccl_device.h>
 
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
-#if NCCL_VERSION_CODE < 23004
-#error "Mooncake NCCL DeviceTransport requires NCCL 2.30.4 or newer"
+#if NCCL_VERSION_CODE < 23102
+#error "Mooncake NCCL DeviceTransport requires NCCL 2.31.2 or newer"
 #endif
 
 namespace mooncake {
@@ -153,7 +155,8 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             !validGinConnectionType(config.gin_connection_type) ||
             config.gin_context_count > std::numeric_limits<int>::max() / 2 ||
             config.gin_queue_depth < 0 || config.gin_signal_count < 0 ||
-            config.gin_traffic_class < -1 || config.lsa_barrier_count < 0) {
+            config.gin_counter_count < 0 || config.gin_traffic_class < -1 ||
+            config.lsa_barrier_count < 0) {
             LOG(ERROR) << "[Device NCCL] invalid communicator configuration";
             return -1;
         }
@@ -186,9 +189,33 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             return -1;
         }
 
-        if (reportNcclError(
-                ncclCommInitRank(&comm_, config.num_ranks, id, config.rank),
-                "ncclCommInitRank") != 0) {
+        nonblocking_comm_ = config.nonblocking_init ||
+                            config.init_deadline_ms > 0 ||
+                            config.init_cancel_flag != nullptr;
+        init_deadline_ms_ = config.init_deadline_ms;
+        init_cancel_flag_ = config.init_cancel_flag;
+        if (nonblocking_comm_) {
+            ncclConfig_t nccl_cfg = NCCL_CONFIG_INITIALIZER;
+            nccl_cfg.blocking = 0;
+            if (reportNcclError(
+                    waitNonblockingOp(
+                        ncclCommInitRankConfig(&comm_, config.num_ranks, id,
+                                               config.rank, &nccl_cfg),
+                        "ncclCommInitRankConfig", init_deadline_ms_,
+                        init_cancel_flag_),
+                    "ncclCommInitRankConfig") != 0 ||
+                (init_cancel_flag_ &&
+                 init_cancel_flag_->load(std::memory_order_acquire))) {
+                if (comm_) {
+                    (void)reportNcclError(ncclCommAbort(comm_),
+                                          "ncclCommAbort(init)");
+                    comm_ = nullptr;
+                }
+                return -1;
+            }
+        } else if (reportNcclError(ncclCommInitRank(&comm_, config.num_ranks,
+                                                    id, config.rank),
+                                   "ncclCommInitRank") != 0) {
             comm_ = nullptr;
             return -1;
         }
@@ -262,13 +289,18 @@ class NcclDeviceTransportImpl final : public NcclTransport {
             config.enable_gin ? config.gin_queue_depth : 0;
         requirements.ginSignalCount =
             config.enable_gin ? config.gin_signal_count : 0;
+        requirements.ginCounterCount = config.gin_counter_count;
         if (config.enable_gin && config.gin_traffic_class >= 0) {
             requirements.ginTrafficClass = config.gin_traffic_class;
         }
 
         const bool local_dev_comm_valid =
-            reportNcclError(ncclDevCommCreate(comm_, &requirements, &dev_comm_),
-                            "ncclDevCommCreate") == 0;
+            reportNcclError(
+                waitNonblockingOp(
+                    ncclDevCommCreate(comm_, &requirements, &dev_comm_),
+                    "ncclDevCommCreate", init_deadline_ms_, init_cancel_flag_,
+                    true),
+                "ncclDevCommCreate") == 0;
         // Record rank-local ownership before group agreement so the abort path
         // destroys a successful local create even if another rank failed.
         dev_comm_created_ = local_dev_comm_valid;
@@ -416,16 +448,25 @@ class NcclDeviceTransportImpl final : public NcclTransport {
 
         ncclWindow_t window = nullptr;
         if (reportNcclError(
-                ncclCommWindowRegister(
-                    comm_, ptr, bytes, &window,
-                    NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING),
+                waitNonblockingOp(
+                    ncclCommWindowRegister(
+                        comm_, ptr, bytes, &window,
+                        NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING),
+                    "ncclCommWindowRegister", init_deadline_ms_,
+                    init_cancel_flag_, true),
                 "ncclCommWindowRegister") != 0) {
+            return -1;
+        }
+        if (!window) {
+            LOG(ERROR) << "[Device NCCL] window registration returned null";
             return -1;
         }
 
         if (next_registration_id_ == 0) {
             LOG(ERROR) << "[Device NCCL] registration ID space exhausted";
-            ncclCommWindowDeregister(comm_, window);
+            (void)waitNonblockingOp(ncclCommWindowDeregister(comm_, window),
+                                    "ncclCommWindowDeregister",
+                                    init_deadline_ms_, init_cancel_flag_, true);
             return -1;
         }
         const uint64_t id = next_registration_id_++;
@@ -436,14 +477,19 @@ class NcclDeviceTransportImpl final : public NcclTransport {
 
     int deregisterBuffer(NcclBufferRegistration* registration) override {
         if (!registration || !registration->valid()) return 0;
+        if (!comm_) return -1;
 
         auto it = registrations_.find(registration->id_);
         if (it == registrations_.end()) {
             LOG(ERROR) << "[Device NCCL] unknown buffer registration";
             return -1;
         }
-        if (reportNcclError(ncclCommWindowDeregister(comm_, it->second.window),
-                            "ncclCommWindowDeregister") != 0) {
+        if (reportNcclError(
+                waitNonblockingOp(
+                    ncclCommWindowDeregister(comm_, it->second.window),
+                    "ncclCommWindowDeregister", init_deadline_ms_,
+                    init_cancel_flag_, true),
+                "ncclCommWindowDeregister") != 0) {
             return -1;
         }
         registrations_.erase(it);
@@ -539,8 +585,13 @@ class NcclDeviceTransportImpl final : public NcclTransport {
 
         if (comm_) {
             for (const auto& entry : registrations_) {
+                if (!comm_) break;
                 if (reportNcclError(
-                        ncclCommWindowDeregister(comm_, entry.second.window),
+                        waitNonblockingOp(ncclCommWindowDeregister(
+                                              comm_, entry.second.window),
+                                          "ncclCommWindowDeregister",
+                                          init_deadline_ms_, init_cancel_flag_,
+                                          true),
                         "ncclCommWindowDeregister") != 0) {
                     status = -1;
                 }
@@ -578,21 +629,37 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         }
 
         if (dev_comm_created_) {
-            if (reportNcclError(ncclDevCommDestroy(comm_, &dev_comm_),
-                                "ncclDevCommDestroy") != 0) {
+            if (comm_ &&
+                reportNcclError(
+                    waitNonblockingOp(ncclDevCommDestroy(comm_, &dev_comm_),
+                                      "ncclDevCommDestroy", init_deadline_ms_,
+                                      init_cancel_flag_, true),
+                    "ncclDevCommDestroy") != 0) {
                 status = -1;
             }
             dev_comm_created_ = false;
             dev_comm_ = {};
         }
+        if (comm_ && nonblocking_comm_ &&
+            reportNcclError(
+                waitNonblockingOp(ncclCommFinalize(comm_), "ncclCommFinalize",
+                                  init_deadline_ms_, init_cancel_flag_, true),
+                "ncclCommFinalize") != 0) {
+            status = -1;
+        }
         if (comm_) {
-            if (reportNcclError(ncclCommDestroy(comm_), "ncclCommDestroy") !=
-                0) {
+            if (reportNcclError(
+                    waitNonblockingOp(ncclCommDestroy(comm_), "ncclCommDestroy",
+                                      init_deadline_ms_, init_cancel_flag_),
+                    "ncclCommDestroy") != 0) {
                 status = -1;
             }
             comm_ = nullptr;
         }
         initialized_ = false;
+        nonblocking_comm_ = false;
+        init_deadline_ms_ = 0;
+        init_cancel_flag_.reset();
         next_registration_id_ = 1;
         properties_ = {};
         lsa_topology_ = {};
@@ -608,8 +675,12 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         // generation must never keep recovery waiting on failed peers.
         if (comm_) {
             for (const auto& entry : registrations_) {
+                if (!comm_) break;
                 if (reportNcclError(
-                        ncclCommWindowDeregister(comm_, entry.second.window),
+                        waitNonblockingOp(ncclCommWindowDeregister(
+                                              comm_, entry.second.window),
+                                          "ncclCommWindowDeregister(abort)",
+                                          500, {}, true),
                         "ncclCommWindowDeregister(abort)") != 0) {
                     status = -1;
                 }
@@ -618,7 +689,10 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         registrations_.clear();
 
         if (dev_comm_created_) {
-            if (reportNcclError(ncclDevCommDestroy(comm_, &dev_comm_),
+            if (comm_ &&
+                reportNcclError(waitNonblockingOp(
+                                    ncclDevCommDestroy(comm_, &dev_comm_),
+                                    "ncclDevCommDestroy(abort)", 500, {}, true),
                                 "ncclDevCommDestroy(abort)") != 0) {
                 status = -1;
             }
@@ -662,6 +736,9 @@ class NcclDeviceTransportImpl final : public NcclTransport {
         }
 
         initialized_ = false;
+        nonblocking_comm_ = false;
+        init_deadline_ms_ = 0;
+        init_cancel_flag_.reset();
         next_registration_id_ = 1;
         properties_ = {};
         lsa_topology_ = {};
@@ -669,39 +746,116 @@ class NcclDeviceTransportImpl final : public NcclTransport {
     }
 
    private:
+    ncclResult_t waitNonblockingOp(
+        ncclResult_t state, const char* op_name, int deadline_ms,
+        const std::shared_ptr<std::atomic<bool>>& cancel_flag,
+        bool poll_on_success = false) {
+        const auto abort_wait = [this](ncclResult_t result) {
+            (void)reportNcclError(ncclCommAbort(comm_), "ncclCommAbort");
+            comm_ = nullptr;
+            initialized_ = false;
+            return result;
+        };
+        if (poll_on_success && nonblocking_comm_ && comm_ &&
+            state == ncclSuccess) {
+            const ncclResult_t result = ncclCommGetAsyncError(comm_, &state);
+            if (result != ncclSuccess) return abort_wait(result);
+            if (state != ncclSuccess && state != ncclInProgress) {
+                return abort_wait(state);
+            }
+        }
+        if (state != ncclInProgress) return state;
+        const auto start = std::chrono::steady_clock::now();
+        while (state == ncclInProgress) {
+            const bool cancelled =
+                cancel_flag && cancel_flag->load(std::memory_order_acquire);
+            const bool timed_out =
+                deadline_ms > 0 && std::chrono::steady_clock::now() - start >=
+                                       std::chrono::milliseconds(deadline_ms);
+            if (cancelled || timed_out) {
+                LOG(ERROR) << "[Device NCCL] " << op_name
+                           << (cancelled ? " cancelled" : " timed out");
+                return abort_wait(ncclSystemError);
+            }
+            const ncclResult_t result = ncclCommGetAsyncError(comm_, &state);
+            if (result != ncclSuccess) return abort_wait(result);
+            if (state != ncclSuccess && state != ncclInProgress) {
+                return abort_wait(state);
+            }
+            if (state == ncclInProgress) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return state;
+    }
+
     struct WindowRecord {
         ncclWindow_t window;
         void* ptr;
         size_t bytes;
     };
 
+    int waitControlStream(const char* op_name) {
+        if (!nonblocking_comm_ ||
+            (init_deadline_ms_ <= 0 && !init_cancel_flag_)) {
+            return reportCudaError(cudaStreamSynchronize(control_stream_),
+                                   op_name);
+        }
+        const auto start = std::chrono::steady_clock::now();
+        while (true) {
+            const cudaError_t q = cudaStreamQuery(control_stream_);
+            if (q == cudaSuccess) return 0;
+            if (q != cudaErrorNotReady) return reportCudaError(q, op_name);
+            const bool cancelled =
+                init_cancel_flag_ &&
+                init_cancel_flag_->load(std::memory_order_acquire);
+            const bool timed_out =
+                init_deadline_ms_ > 0 &&
+                std::chrono::steady_clock::now() - start >=
+                    std::chrono::milliseconds(init_deadline_ms_);
+            if (cancelled || timed_out) {
+                LOG(ERROR) << "[Device NCCL] " << op_name
+                           << (cancelled ? " cancelled" : " timed out");
+                if (comm_) {
+                    (void)ncclCommAbort(comm_);
+                    comm_ = nullptr;
+                }
+                return -1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
     bool collectiveAllSucceeded(bool local_success) {
         if (auto status_callback = status_callback_.lock()) {
             bool callback_local_success = local_success;
             if (!control_stream_ ||
-                reportCudaError(
-                    cudaStreamSynchronize(control_stream_),
+                waitControlStream(
                     "cudaStreamSynchronize(before CPU status agreement)") !=
                     0) {
                 callback_local_success = false;
             }
             return (*status_callback)(callback_local_success);
         }
+        if (!comm_) return false;
         int value = local_success ? 1 : 0;
         if (reportCudaError(
                 cudaMemcpyAsync(collective_status_, &value, sizeof(value),
                                 cudaMemcpyHostToDevice, control_stream_),
                 "cudaMemcpyAsync(collective status H2D)") != 0 ||
             reportNcclError(
-                ncclAllReduce(collective_status_, collective_status_, 1,
-                              ncclInt, ncclMin, comm_, control_stream_),
+                waitNonblockingOp(
+                    ncclAllReduce(collective_status_, collective_status_, 1,
+                                  ncclInt, ncclMin, comm_, control_stream_),
+                    "ncclAllReduce(collective status)", init_deadline_ms_,
+                    init_cancel_flag_, true),
                 "ncclAllReduce(collective status)") != 0 ||
             reportCudaError(
                 cudaMemcpyAsync(&value, collective_status_, sizeof(value),
                                 cudaMemcpyDeviceToHost, control_stream_),
                 "cudaMemcpyAsync(collective status D2H)") != 0 ||
-            reportCudaError(cudaStreamSynchronize(control_stream_),
-                            "cudaStreamSynchronize(collective status)") != 0) {
+            waitControlStream("cudaStreamSynchronize(collective status)") !=
+                0) {
             return false;
         }
         return value != 0;
@@ -714,6 +868,9 @@ class NcclDeviceTransportImpl final : public NcclTransport {
     ncclDevComm_t* device_comm_ = nullptr;
     bool dev_comm_created_ = false;
     bool initialized_ = false;
+    bool nonblocking_comm_ = false;
+    int init_deadline_ms_ = 0;
+    std::shared_ptr<std::atomic<bool>> init_cancel_flag_;
 
     cudaStream_t control_stream_ = nullptr;
     int* collective_status_ = nullptr;
