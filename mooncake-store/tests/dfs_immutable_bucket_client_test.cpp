@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +26,14 @@ namespace {
 class FailingBucketPosixAdapter : public PosixFsAdapter {
    public:
     void FailNextWrite() { fail_next_.store(true); }
+    std::function<void()> after_read;
+    tl::expected<size_t, ErrorCode> ReadAt(int fd, iovec* iov, int iovcnt,
+                                           int64_t offset) override {
+        auto result = PosixFsAdapter::ReadAt(fd, iov, iovcnt, offset);
+        if (after_read) after_read();
+        return result;
+    }
+
     tl::expected<size_t, ErrorCode> WriteAt(int fd, const iovec* iov,
                                             int iovcnt,
                                             int64_t offset) override {
@@ -154,6 +163,87 @@ class DfsImmutableBucketLruClientTest : public DfsImmutableBucketClientTest {
     int MaxBucketCount() const override { return 3; }
     uint64_t DefaultKvLeaseTtl() const override { return 50; }
 };
+
+// Hold the completed adapter read until the immutable query's deadline has
+// passed. This guarantees expiry after transfer start without relying on I/O
+// being slow enough, or mutating a QueryResult while it is being consumed.
+TEST_F(DfsImmutableBucketClientTest, CompletedReadValidatesExpiredReplica) {
+    std::string value(4096, 'V');
+    auto slices = Slices(value);
+    ASSERT_TRUE(writer_->Put("validated", slices, DfsConfig()));
+    auto queried = writer_->Query("validated");
+    ASSERT_TRUE(queried);
+    std::vector<Replica::Descriptor> replicas;
+    for (const auto& replica : queried->replicas)
+        if (replica.is_dfs_replica()) replicas.push_back(replica);
+    ASSERT_EQ(replicas.size(), 1u);
+    std::string output(value.size(), '\0');
+    auto destination = Slices(output);
+    auto read = [&](bool remove, Client::ReadLeasePolicy policy) {
+        QueryResult query(
+            std::vector<Replica::Descriptor>(replicas),
+            std::chrono::steady_clock::now() + std::chrono::seconds(1),
+            queried->object_checksum);
+        adapter_->after_read = [&] {
+            std::this_thread::sleep_until(query.lease_timeout);
+            if (remove) {
+                EXPECT_TRUE(writer_->Remove("validated", true));
+            }
+        };
+        auto result = writer_->Get("validated", query, destination, policy);
+        adapter_->after_read = {};
+        return result;
+    };
+    EXPECT_TRUE(read(false, Client::ReadLeasePolicy::ValidateReplica));
+    EXPECT_EQ(output, value);
+    QueryResult expired(
+        std::vector<Replica::Descriptor>(replicas),
+        std::chrono::steady_clock::now() - std::chrono::seconds(1));
+    EXPECT_EQ(writer_->Get("validated", expired, destination).error(),
+              ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(read(false, Client::ReadLeasePolicy::Strict).error(),
+              ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(read(true, Client::ReadLeasePolicy::ValidateReplica).error(),
+              ErrorCode::LEASE_EXPIRED);
+}
+
+TEST_F(DfsImmutableBucketClientTest, BatchExpiredValidationIsPerReplica) {
+    const std::vector<std::string> keys{"unchanged", "removed"};
+    std::vector<Replica::Descriptor> replicas;
+    std::string value(4096, 'B');
+    auto slices = Slices(value);
+    for (const auto& key : keys) {
+        ASSERT_TRUE(writer_->Put(key, slices, DfsConfig()));
+        auto query = writer_->Query(key);
+        ASSERT_TRUE(query);
+        for (const auto& replica : query->replicas)
+            if (replica.is_dfs_replica()) replicas.push_back(replica);
+    }
+    ASSERT_EQ(replicas.size(), 2u);
+    std::string first(value.size(), '\0'), second(value.size(), '\0');
+    std::unordered_map<std::string, std::vector<Slice>> destinations{
+        {keys[0], Slices(first)}, {keys[1], Slices(second)}};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    std::vector<QueryResult> queries;
+    for (const auto& replica : replicas)
+        queries.emplace_back(std::vector<Replica::Descriptor>{replica},
+                             deadline);
+    int reads = 0;
+    adapter_->after_read = [&] {
+        if (++reads != 2) return;
+        std::this_thread::sleep_until(deadline);
+        EXPECT_TRUE(writer_->Remove(keys[1], true));
+    };
+    auto results = writer_->BatchGet(keys, queries, destinations);
+    adapter_->after_read = {};
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_TRUE(results[0]);
+    ASSERT_FALSE(results[1]);
+    EXPECT_EQ(results[1].error(), ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(first, value);
+    EXPECT_EQ(second, value);
+}
 
 TEST_F(DfsImmutableBucketClientTest, PutReturnsAfterWriteAndFailureRevokes) {
     std::string value(4096, 'A');

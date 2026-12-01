@@ -92,6 +92,12 @@ class WrappedMasterService {
     GetReplicaListByRegex(const std::string& str,
                           const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeWrites(
+        const UUID& client_id, const std::vector<ObjectMeta>& objects,
+        ReplicaType replica_type, const std::string& tenant_id);
+    std::vector<tl::expected<void, ErrorCode>> BatchValidateReplicas(
+        const std::vector<ReplicaValidationRequest>& requests);
+
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaList(
         const std::string& key, const std::string& tenant_id = "default");
 

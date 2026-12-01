@@ -140,6 +140,9 @@ struct ReplicateConfig {
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
 
+    // End/Revoke must name the IDs allocated by this write's Start.
+    struct_pack::compatible<bool, 6> require_replica_id_fencing;
+
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||
@@ -449,6 +452,7 @@ class Replica {
         : id_(src.id_),
           data_(std::move(src.data_)),
           status_(src.status_),
+          read_validation_safe_(src.read_validation_safe_),
           refcnt_(src.refcnt_.exchange(0)) {
         // Mark the source as moved-from so its destructor doesn't
         // double-decrement metrics.
@@ -475,6 +479,7 @@ class Replica {
         id_ = src.id_;
         data_ = std::move(src.data_);
         status_ = src.status_;
+        read_validation_safe_ = src.read_validation_safe_;
         refcnt_.store(src.refcnt_.exchange(0));
         // Mark src as moved-from.
         src.status_ = ReplicaStatus::UNDEFINED;
@@ -690,6 +695,10 @@ class Replica {
     [[nodiscard]] std::vector<std::optional<std::string>> get_segment_names()
         const;
 
+    bool is_read_validation_safe() const { return read_validation_safe_; }
+    // Only a completion fenced against this write's allocated IDs may set it.
+    void mark_read_validation_safe() { read_validation_safe_ = true; }
+
     void mark_complete() {
         if (status_ == ReplicaStatus::PROCESSING) {
             status_ = ReplicaStatus::COMPLETE;
@@ -702,6 +711,9 @@ class Replica {
 
     void mark_processing() {
         if (status_ == ReplicaStatus::COMPLETE) {
+            // Invalidate the old content identity before granting write access.
+            id_ = next_id_.fetch_add(1);
+            read_validation_safe_ = false;
             status_ = ReplicaStatus::PROCESSING;
         } else {
             LOG(ERROR) << "Cannot mark_processing from status: " << status_;
@@ -979,6 +991,9 @@ class Replica {
     ReplicaID id_;
     Data data_;
     ReplicaStatus status_{ReplicaStatus::UNDEFINED};
+    // Runtime-only: restore and unfenced copy/move/promotion completions stay
+    // conservative until their own generation-fenced protocols are available.
+    bool read_validation_safe_{false};
 
     friend class MasterService;  // Standby restore advances next_id_
     std::atomic<uint32_t> refcnt_{0};

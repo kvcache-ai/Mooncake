@@ -391,6 +391,11 @@ class MasterService {
             std::unordered_map<std::string, std::vector<Replica::Descriptor>>,
             ErrorCode>;
 
+    // Point-in-time validation under the key lock; grants no lease.
+    tl::expected<void, ErrorCode> ValidateReplica(const std::string& key,
+                                                  ReplicaID replica_id,
+                                                  const TenantId& tenant_id);
+
     /**
      * @brief Get list of replicas for an object
      * @param[out] replica_list Vector to store replica information
@@ -465,6 +470,9 @@ class MasterService {
      * @return ErrorCode::OK on success, ErrorCode::OBJECT_NOT_FOUND if not
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
+    auto RevokeWrite(const UUID& client_id, const ObjectMeta& object_meta,
+                     const TenantId& tenant_id, ReplicaType replica_type)
+        -> tl::expected<void, ErrorCode>;
     auto PutRevoke(const UUID& client_id, const std::string& key,
                    const TenantId& tenant_id, ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;

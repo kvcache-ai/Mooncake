@@ -4647,6 +4647,28 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
     return results;
 }
 
+tl::expected<void, ErrorCode> MasterService::ValidateReplica(
+    const std::string& key, ReplicaID replica_id, const TenantId& tenant_id) {
+    std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+    MetadataAccessorRO accessor(this,
+                                MakeObjectIdentityForRequest(key, tenant_id));
+    if (replica_id != 0 && accessor.Exists() &&
+        accessor.Get().require_replica_id_fencing &&
+        accessor.Get().HasReplica([&](const Replica& replica) {
+            // Key-addressed backends can be overwritten by a late data-plane
+            // write without changing master metadata. Immutable DFS buckets
+            // and allocated memory/NoF buffers isolate write generations.
+            const bool versioned_storage =
+                replica.is_memory_replica() || replica.is_nof_replica() ||
+                (replica.is_dfs_replica() && bucket_allocator_ != nullptr);
+            return versioned_storage && replica.is_read_validation_safe() &&
+                   replica.id() == replica_id && IsReplicaReadable(replica);
+        })) {
+        return {};
+    }
+    return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+}
+
 auto MasterService::GetReplicaList(const std::string& key,
                                    const TenantId& tenant_id)
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
@@ -5139,6 +5161,8 @@ auto MasterService::InsertMetadata(
                      config.with_hard_pin, config.data_type, group_id,
                      tenant_id, key, residency_affinity_id);
     auto& metadata = accessor.Get();
+    metadata.require_replica_id_fencing =
+        config.require_replica_id_fencing.value_or(false);
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5441,6 +5465,33 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
 
+    if (metadata.require_replica_id_fencing ||
+        object_meta.expected_replica_ids) {
+        if (!object_meta.expected_replica_ids ||
+            object_meta.expected_replica_ids->empty() ||
+            !metadata.HasReplica([&](const Replica& replica) {
+                return replica_type == ReplicaType::ALL
+                           ? (replica.is_memory_replica() ||
+                              replica.is_nof_replica() ||
+                              replica.is_dfs_replica())
+                           : replica.type() == replica_type;
+            }) ||
+            metadata.HasReplica([&](const Replica& replica) {
+                const bool targeted =
+                    replica_type == ReplicaType::ALL
+                        ? (replica.is_memory_replica() ||
+                           replica.is_nof_replica() || replica.is_dfs_replica())
+                        : replica.type() == replica_type;
+                return targeted &&
+                       std::find(object_meta.expected_replica_ids->begin(),
+                                 object_meta.expected_replica_ids->end(),
+                                 replica.id()) ==
+                           object_meta.expected_replica_ids->end();
+            })) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
+    }
+
     auto is_target_replica = [replica_type](const Replica& replica) {
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
@@ -5530,6 +5581,10 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
+            if (metadata.require_replica_id_fencing) {
+                replica.mark_read_validation_safe();
+            }
+            metadata.MarkDynamicReplicasComplete({replica.id()});
             if (replica.is_dfs_replica() && dfs_allocator_) {
                 const auto& desc = replica.get_dfs_descriptor();
                 dfs_allocator_->UpdateAccess(key, desc);
@@ -5737,6 +5792,16 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               const TenantId& tenant_id,
                               ReplicaType replica_type)
     -> tl::expected<void, ErrorCode> {
+    return RevokeWrite(client_id, ObjectMeta{key, std::nullopt}, tenant_id,
+                       replica_type);
+}
+
+auto MasterService::RevokeWrite(const UUID& client_id,
+                                const ObjectMeta& object_meta,
+                                const TenantId& tenant_id,
+                                ReplicaType replica_type)
+    -> tl::expected<void, ErrorCode> {
+    const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     MetadataAccessorRW accessor(this, object_id);
@@ -5750,6 +5815,33 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         LOG(ERROR) << "Illegal client " << client_id << " to PutRevoke key "
                    << key << ", was PutStart-ed by " << metadata.client_id;
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+    }
+
+    if (metadata.require_replica_id_fencing ||
+        object_meta.expected_replica_ids) {
+        if (!object_meta.expected_replica_ids ||
+            object_meta.expected_replica_ids->empty() ||
+            !metadata.HasReplica([&](const Replica& replica) {
+                return replica_type == ReplicaType::ALL
+                           ? (replica.is_memory_replica() ||
+                              replica.is_nof_replica() ||
+                              replica.is_dfs_replica())
+                           : replica.type() == replica_type;
+            }) ||
+            metadata.HasReplica([&](const Replica& replica) {
+                const bool targeted =
+                    replica_type == ReplicaType::ALL
+                        ? (replica.is_memory_replica() ||
+                           replica.is_nof_replica() || replica.is_dfs_replica())
+                        : replica.type() == replica_type;
+                return targeted &&
+                       std::find(object_meta.expected_replica_ids->begin(),
+                                 object_meta.expected_replica_ids->end(),
+                                 replica.id()) ==
+                           object_meta.expected_replica_ids->end();
+            })) {
+            return tl::unexpected(ErrorCode::INVALID_WRITE);
+        }
     }
 
     if (!accessor.InProcessing()) {
@@ -6169,8 +6261,21 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 const bool has_bucket_dfs_replica =
                     bucket_allocator_ != nullptr &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
+                // A target completed by an unfenced legacy/copy/move/promotion
+                // notification may still have a late writer. A fenced primary
+                // write must get a fresh allocation before it can certify
+                // bytes.
+                const bool needs_fresh_fenced_storage =
+                    config.require_replica_id_fencing.value_or(false) &&
+                    metadata.HasReplica([](const Replica& replica) {
+                        return replica.is_completed() &&
+                               !replica.is_read_validation_safe();
+                    });
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
-                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
+                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs &&
+                    !needs_fresh_fenced_storage) {
+                    metadata.require_replica_id_fencing =
+                        config.require_replica_id_fencing.value_or(false);
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
 
@@ -6180,9 +6285,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     std::unordered_set<ReplicaID> eligible_replica_ids;
                     metadata.VisitReplicas(
                         &Replica::fn_is_completed,
-                        [&eligible_replica_ids](Replica& replica) {
-                            eligible_replica_ids.insert(replica.id());
+                        [&metadata, &eligible_replica_ids](Replica& replica) {
+                            const auto old_id = replica.id();
                             replica.mark_processing();
+                            metadata.RekeyDynamicReplica(old_id, replica.id());
+                            eligible_replica_ids.insert(replica.id());
                         });
                     // Pending durable removals may still retain a tier, but
                     // no replica may advertise the contents being overwritten.

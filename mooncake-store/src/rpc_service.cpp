@@ -394,6 +394,43 @@ WrappedMasterService::GetReplicaList(const std::string& key,
         });
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchRevokeWrites(const UUID& client_id,
+                                        const std::vector<ObjectMeta>& objects,
+                                        ReplicaType replica_type,
+                                        const std::string& tenant_id) {
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(objects.size());
+    for (const auto& object : objects) {
+        results.push_back(WithRequestTenant(
+            master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                                   : TenantId::kDefaultValue,
+            [&](const TenantId& tenant) {
+                return master_service_.RevokeWrite(client_id, object, tenant,
+                                                   replica_type);
+            }));
+    }
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchValidateReplicas(
+    const std::vector<ReplicaValidationRequest>& requests) {
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(requests.size());
+    for (const auto& request : requests) {
+        results.push_back(
+            WithRequestTenant(master_service_.IsTenantQuotaEnabled()
+                                  ? std::string_view(request.tenant_id)
+                                  : TenantId::kDefaultValue,
+                              [&](const TenantId& tenant) {
+                                  return master_service_.ValidateReplica(
+                                      request.key, request.replica_id, tenant);
+                              }));
+    }
+    return results;
+}
+
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                                           const std::string& tenant_id) {
@@ -2136,6 +2173,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetReplicaListByRegex,
         &WrappedMasterService::GetReplicaList,
         &WrappedMasterService::BatchGetReplicaList,
+        &WrappedMasterService::BatchValidateReplicas,
+        &WrappedMasterService::BatchRevokeWrites,
         &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,

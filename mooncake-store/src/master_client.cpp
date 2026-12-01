@@ -122,6 +122,16 @@ struct RpcNameTraits<&WrappedMasterService::BatchPutRevoke> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchRevokeWrites> {
+    static constexpr const char* value = "BatchRevokeWrites";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchValidateReplicas> {
+    static constexpr const char* value = "BatchValidateReplicas";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::UpsertStart> {
     static constexpr const char* value = "UpsertStart";
 };
@@ -796,6 +806,20 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
         object_keys.size(), object_keys, tenant_id);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRevokeWrites(
+    const std::vector<ObjectMeta>& objects, ReplicaType replica_type) {
+    if (objects.empty()) return {};
+    return invoke_batch_rpc<&WrappedMasterService::BatchRevokeWrites, void>(
+        objects.size(), client_id_, objects, replica_type, tenant_id_.value());
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchValidateReplicas(
+    const std::vector<ReplicaValidationRequest>& requests) {
+    if (requests.empty()) return {};
+    return invoke_batch_rpc<&WrappedMasterService::BatchValidateReplicas, void>(
+        requests.size(), requests);
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>

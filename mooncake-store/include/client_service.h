@@ -238,6 +238,16 @@ class Client {
         const std::vector<std::string>& object_keys,
         const std::string& tenant_id);
 
+    ReplicaValidationRequest MakeReplicaValidationRequest(
+        const std::string& key, const QueryResult& query, ReplicaID id) const;
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeWrites(
+        const std::vector<ObjectMeta>& objects, ReplicaType replica_type);
+    std::vector<tl::expected<void, ErrorCode>> BatchValidateReplicas(
+        const std::vector<ReplicaValidationRequest>& requests);
+    tl::expected<void, ErrorCode> ValidateReplica(const std::string& key,
+                                                  const QueryResult& query,
+                                                  ReplicaID id);
+
     tl::expected<void, ErrorCode> VerifyObjectChecksum(
         const std::string& object_key, const std::vector<Slice>& slices,
         size_t object_size, std::optional<uint64_t> expected_checksum);
@@ -264,9 +274,11 @@ class Client {
      * @param slices Vector of slices to store the data
      * @return ErrorCode indicating success/failure
      */
-    tl::expected<void, ErrorCode> Get(const std::string& object_key,
-                                      const QueryResult& query_result,
-                                      std::vector<Slice>& slices);
+    enum class ReadLeasePolicy { ValidateReplica, Strict };
+    tl::expected<void, ErrorCode> Get(
+        const std::string& object_key, const QueryResult& query_result,
+        std::vector<Slice>& slices,
+        ReadLeasePolicy lease_policy = ReadLeasePolicy::ValidateReplica);
     tl::expected<void, ErrorCode> Get(const std::string& object_key,
                                       const QueryResult& query_result,
                                       std::vector<Slice>& slices,
@@ -1105,7 +1117,8 @@ class Client {
 
     void PutToLocalFile(const std::string& object_key,
                         const std::vector<Slice>& slices,
-                        const DiskDescriptor& disk_descriptor);
+                        const DiskDescriptor& disk_descriptor,
+                        ReplicaID replica_id);
     /**
      * @brief Initialize local hot cache
      * @return ErrorCode::OK if disabled or initialized successfully;

@@ -18,8 +18,19 @@ using WeightRpcResult =
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    struct_pack::compatible<std::vector<ReplicaID>, 1> expected_replica_ids{};
+
+    static ObjectMeta ForWrite(
+        const std::string& key, std::optional<uint64_t> checksum,
+        const std::vector<Replica::Descriptor>& replicas) {
+        ObjectMeta result{key, checksum};
+        result.expected_replica_ids = std::vector<ReplicaID>{};
+        for (const auto& replica : replicas)
+            result.expected_replica_ids->push_back(replica.id);
+        return result;
+    }
 };
-YLT_REFL(ObjectMeta, key, object_checksum);
+YLT_REFL(ObjectMeta, key, object_checksum, expected_replica_ids);
 
 enum class ReplicaActionType {
     ADD = 0,
@@ -103,6 +114,17 @@ struct GetReplicaListResponse {
 };
 YLT_REFL(GetReplicaListResponse, replicas, lease_ttl_ms, object_checksum,
          resolved_tenant_id);
+
+// Identifies the exact source of an already completed read. This is not a
+// lease renewal and must never authorize starting a read from an expired lease.
+// Phase one assumes the master incarnation has not changed. Durable ID range
+// reservation across restart/restore is a separate follow-up.
+struct ReplicaValidationRequest {
+    std::string key;
+    ReplicaID replica_id{0};
+    std::string tenant_id{"default"};
+};
+YLT_REFL(ReplicaValidationRequest, key, replica_id, tenant_id);
 
 struct CachedQueryResultResponse {
     bool success;

@@ -4128,6 +4128,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
         std::make_shared<BufferHandle>(std::move(*alloc_result));
 
     if (best_replica->is_local_disk_replica()) {
+        if (query_result->IsLeaseExpired()) return nullptr;
         // LOCAL_DISK: data is on remote node's SSD. Use offload RPC.
         const auto &endpoint =
             best_replica->get_local_disk_descriptor().transport_endpoint;
@@ -4162,7 +4163,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
                        << "': " << toString(checksum_result.error());
             return nullptr;
         }
-        if (IsLocalDiskMasterLeaseExpired(query_result.value(), key)) {
+        if (IsLocalDiskMasterLeaseExpired(*query_result, key)) {
             return nullptr;
         }
         return buffer_handle;
@@ -4218,6 +4219,13 @@ RealClient::acquire_hot_cache(const std::string &key) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
+    auto validated = client_->BatchValidateReplicas(
+        {{key, blk->replica_id, client_->tenant_id()}});
+    if (!validated[0]) {
+        hot_cache->ReleaseHotKey(key);
+        hot_cache->RemoveHotKey(key);
+        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+    }
     size_t offset = hot_cache->GetBlockOffset(blk->addr);
     if (offset == SIZE_MAX) {
         hot_cache->ReleaseHotKey(key);
@@ -4337,6 +4345,8 @@ RealClient::batch_acquire_hot_cache(const std::vector<std::string> &keys) {
     }
 
     auto hot_cache = client_->GetHotCache();
+    std::vector<ReplicaValidationRequest> validations;
+    std::vector<size_t> validation_indices;
     for (const auto &key : keys) {
         HotMemBlock *blk = hot_cache->GetHotKey(key);
         if (!blk) {
@@ -4349,8 +4359,21 @@ RealClient::batch_acquire_hot_cache(const std::vector<std::string> &keys) {
             results.push_back(tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
             continue;
         }
+        validations.push_back({key, blk->replica_id, client_->tenant_id()});
+        validation_indices.push_back(results.size());
         results.push_back(
             std::make_tuple(static_cast<uint64_t>(offset), blk->size));
+    }
+    if (!validations.empty()) {
+        auto validated = client_->BatchValidateReplicas(validations);
+        for (size_t i = 0; i < validated.size(); ++i) {
+            if (!validated[i]) {
+                hot_cache->ReleaseHotKey(validations[i].key);
+                hot_cache->RemoveHotKey(validations[i].key);
+                results[validation_indices[i]] =
+                    tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            }
+        }
     }
     return results;
 }
@@ -4660,6 +4683,15 @@ RealClient::batch_get_buffer_internal(
         std::vector<tl::expected<int64_t, ErrorCode>> op_status(
             disk_ops.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
         for (auto &[endpoint, objects] : offload_objects) {
+            for (auto it = objects.begin(); it != objects.end();) {
+                const auto idx = disk_key_to_idx.at(it->first);
+                if (disk_ops[idx].query_result.IsLeaseExpired()) {
+                    op_status[idx] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                    it = objects.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             if (objects.empty()) continue;
             auto read_result =
                 batch_get_into_offload_object_internal(endpoint, objects);
@@ -4680,13 +4712,12 @@ RealClient::batch_get_buffer_internal(
                             tl::make_unexpected(checksum_result.error());
                         continue;
                     }
-                    if (IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
-                        op_status[idx_it->second] =
-                            tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
-                        continue;
-                    }
                     op_status[idx_it->second] =
                         static_cast<int64_t>(op.total_size);
+                    if (IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
+                        op_status[idx_it->second] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                    }
                 } else {
                     LOG(ERROR) << "SSD read failed for key '" << key
                                << "': " << toString(read_result.error());
@@ -5065,6 +5096,11 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
     const auto &replica = metadata.replica;
     const uint64_t total_size = metadata.total_size;
 
+    // Ranges/snapshots retain their strict lease contract, including when
+    // a range happens to cover the whole object.
+    const auto lease_policy = size_is_buffer_capacity
+                                  ? Client::ReadLeasePolicy::ValidateReplica
+                                  : Client::ReadLeasePolicy::Strict;
     if (size_is_buffer_capacity) {
         if (size < total_size) {
             LOG(ERROR) << "User buffer too small. Required: " << total_size
@@ -5084,6 +5120,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         // directly to SSD RPC (same pattern as single-buffer batch_get_into;
         // GPU buffers are pre-registered by vLLM via register_buffer).
         if (replica.is_local_disk_replica()) {
+            if (query_result.IsLeaseExpired())
+                return tl::unexpected(ErrorCode::LEASE_EXPIRED);
             const auto &endpoint =
                 replica.get_local_disk_descriptor().transport_endpoint;
             std::unordered_map<std::string, std::vector<Slice>> objects;
@@ -5101,6 +5139,9 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                     return tl::unexpected(checksum_result.error());
                 }
             }
+            if (IsLocalDiskMasterLeaseExpired(query_result, key)) {
+                return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            }
             return static_cast<int64_t>(total_size);
         }
 
@@ -5113,7 +5154,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                            static_cast<char *>(buffer) + dst_offset);
             auto filtered_qr =
                 FilterQueryResult(query_result, replica, verify_checksum);
-            auto get_result = client_->Get(key, filtered_qr, slices);
+            auto get_result =
+                client_->Get(key, filtered_qr, slices, lease_policy);
             if (!get_result) {
                 LOG(ERROR) << "DFS Get failed for key: " << key
                            << " with error: " << toString(get_result.error());
@@ -5139,7 +5181,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             allocateSlices(tmp_slices, replica, tmp_handle.ptr());
             auto filtered_qr =
                 FilterQueryResult(query_result, replica, verify_checksum);
-            auto get_result = client_->Get(key, filtered_qr, tmp_slices);
+            auto get_result =
+                client_->Get(key, filtered_qr, tmp_slices, lease_policy);
             if (!get_result) {
                 LOG(ERROR) << replica_type << " Get failed for key: " << key
                            << " with error: " << toString(get_result.error());
@@ -5179,7 +5222,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
 
             auto filtered_qr =
                 FilterQueryResult(query_result, replica, verify_checksum);
-            auto get_result = client_->Get(key, filtered_qr, tmp_slices);
+            auto get_result =
+                client_->Get(key, filtered_qr, tmp_slices, lease_policy);
             if (!get_result) {
                 LOG(ERROR) << "Get failed for key: " << key
                            << " with error: " << toString(get_result.error());
@@ -5199,7 +5243,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
 
         auto filtered_qr =
             FilterQueryResult(query_result, replica, verify_checksum);
-        auto get_result = client_->Get(key, filtered_qr, slices);
+        auto get_result = client_->Get(key, filtered_qr, slices, lease_policy);
         if (!get_result) {
             LOG(ERROR) << "Get failed for key: " << key
                        << " with error: " << toString(get_result.error());
@@ -7330,6 +7374,18 @@ RealClient::batch_get_into_internal(
     [[maybe_unused]] auto start_read_store_time =
         std::chrono::steady_clock::now();
     for (auto &offload_objects_it : offload_objects) {
+        auto &objects = offload_objects_it.second;
+        for (auto it = objects.begin(); it != objects.end();) {
+            const auto &op = valid_local_disk_operations.at(it->first);
+            if (op.query_result.IsLeaseExpired()) {
+                results[op.original_index] =
+                    tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                it = objects.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (objects.empty()) continue;
         offload_object_count += offload_objects_it.second.size();
         auto batch_get_offload_result = local_disk_reader(
             offload_objects_it.first, offload_objects_it.second);
@@ -7357,7 +7413,7 @@ RealClient::batch_get_into_internal(
             if (IsLocalDiskMasterLeaseExpired(op.query_result,
                                               offload_object_it.first)) {
                 results[op.original_index] =
-                    tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
+                    tl::unexpected(ErrorCode::LEASE_EXPIRED);
             }
         }
     }
@@ -8379,7 +8435,7 @@ std::vector<int> RealClient::batch_put_session_start(
 
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
-    std::vector<std::string> keys_to_revoke;
+    std::vector<ObjectMeta> metas_to_revoke;
     std::vector<std::string> hot_keys_to_remove;
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
@@ -8400,7 +8456,8 @@ std::vector<int> RealClient::batch_put_session_start(
             }
             if (!has_memory_replica) {
                 hot_keys_to_remove.push_back(keys[i]);
-                keys_to_revoke.push_back(keys[i]);
+                metas_to_revoke.push_back(
+                    ObjectMeta::ForWrite(keys[i], std::nullopt, replicas));
                 results[i] =
                     static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
                 continue;
@@ -8415,8 +8472,8 @@ std::vector<int> RealClient::batch_put_session_start(
     if (client_->GetHotCache() && !hot_keys_to_remove.empty()) {
         client_->GetHotCache()->RemoveHotKeys(hot_keys_to_remove);
     }
-    if (!keys_to_revoke.empty()) {
-        (void)client_->BatchPutRevoke(keys_to_revoke);
+    if (!metas_to_revoke.empty()) {
+        (void)client_->BatchRevokeWrites(metas_to_revoke, ReplicaType::ALL);
     }
     return results;
 }
@@ -8525,6 +8582,7 @@ std::vector<int> RealClient::batch_put_session_end(
     }
 
     std::vector<std::string> end_keys;
+    std::vector<ObjectMeta> end_metas;
     std::vector<size_t> end_indices;
     std::vector<char> has_nof;
     {
@@ -8552,6 +8610,8 @@ std::vector<int> RealClient::batch_put_session_end(
                 results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
+            end_metas.push_back(ObjectMeta::ForWrite(keys[i], std::nullopt,
+                                                     it->second.replicas));
             end_keys.push_back(keys[i]);
             end_indices.push_back(i);
             has_nof.push_back(static_cast<char>(nof));
@@ -8564,11 +8624,6 @@ std::vector<int> RealClient::batch_put_session_end(
         return ToPyResults(results);
     }
 
-    std::vector<ObjectMeta> end_metas;
-    end_metas.reserve(end_keys.size());
-    for (const auto &key : end_keys) {
-        end_metas.emplace_back(ObjectMeta{key, std::nullopt});
-    }
     auto end_responses = client_->BatchPutEnd(end_metas, ReplicaType::MEMORY);
     if (end_responses.size() != end_keys.size()) {
         for (size_t j = 0; j < end_keys.size(); ++j) {
@@ -8577,9 +8632,9 @@ std::vector<int> RealClient::batch_put_session_end(
         return ToPyResults(results);
     }
 
-    std::vector<std::string> nof_revoke_keys;
+    std::vector<ObjectMeta> nof_revoke_metas;
     std::vector<size_t> nof_revoke_end_indices;
-    nof_revoke_keys.reserve(end_keys.size());
+    nof_revoke_metas.reserve(end_keys.size());
     nof_revoke_end_indices.reserve(end_keys.size());
     for (size_t j = 0; j < end_keys.size(); ++j) {
         const size_t i = end_indices[j];
@@ -8588,7 +8643,7 @@ std::vector<int> RealClient::batch_put_session_end(
             continue;
         }
         if (has_nof[j]) {
-            nof_revoke_keys.push_back(end_keys[j]);
+            nof_revoke_metas.push_back(end_metas[j]);
             nof_revoke_end_indices.push_back(j);
             continue;
         }
@@ -8599,20 +8654,20 @@ std::vector<int> RealClient::batch_put_session_end(
         results[i] = {};
     }
 
-    if (nof_revoke_keys.empty()) {
+    if (nof_revoke_metas.empty()) {
         return ToPyResults(results);
     }
 
     auto nof_revoke_responses =
-        client_->BatchPutRevoke(nof_revoke_keys, ReplicaType::NOF_SSD);
-    if (nof_revoke_responses.size() != nof_revoke_keys.size()) {
-        for (size_t k = 0; k < nof_revoke_keys.size(); ++k) {
+        client_->BatchRevokeWrites(nof_revoke_metas, ReplicaType::NOF_SSD);
+    if (nof_revoke_responses.size() != nof_revoke_metas.size()) {
+        for (size_t k = 0; k < nof_revoke_metas.size(); ++k) {
             const size_t j = nof_revoke_end_indices[k];
             results[end_indices[j]] = tl::unexpected(ErrorCode::RPC_FAIL);
         }
         return ToPyResults(results);
     }
-    for (size_t k = 0; k < nof_revoke_keys.size(); ++k) {
+    for (size_t k = 0; k < nof_revoke_metas.size(); ++k) {
         const size_t j = nof_revoke_end_indices[k];
         const size_t i = end_indices[j];
         if (!nof_revoke_responses[k] &&
@@ -8622,7 +8677,7 @@ std::vector<int> RealClient::batch_put_session_end(
         }
         {
             std::lock_guard<std::mutex> lock(session_mutex_);
-            put_sessions_.erase(nof_revoke_keys[k]);
+            put_sessions_.erase(nof_revoke_metas[k].key);
         }
         results[i] = {};
     }
@@ -8639,6 +8694,7 @@ std::vector<int> RealClient::batch_put_session_revoke(
     }
 
     std::vector<std::string> revoke_keys;
+    std::vector<ObjectMeta> revoke_metas;
     std::vector<size_t> revoke_indices;
     {
         std::unique_lock<std::mutex> lock(session_mutex_);
@@ -8649,6 +8705,8 @@ std::vector<int> RealClient::batch_put_session_revoke(
                 continue;
             }
             it->second.writable = false;
+            revoke_metas.push_back(ObjectMeta::ForWrite(keys[i], std::nullopt,
+                                                        it->second.replicas));
             revoke_keys.push_back(keys[i]);
             revoke_indices.push_back(i);
         }
@@ -8664,7 +8722,7 @@ std::vector<int> RealClient::batch_put_session_revoke(
         client_->GetHotCache()->RemoveHotKeys(revoke_keys);
     }
     auto revoke_responses =
-        client_->BatchPutRevoke(revoke_keys, ReplicaType::ALL);
+        client_->BatchRevokeWrites(revoke_metas, ReplicaType::ALL);
     std::lock_guard<std::mutex> lock(session_mutex_);
     if (revoke_responses.size() != revoke_keys.size()) {
         for (size_t j = 0; j < revoke_keys.size(); ++j) {
@@ -9069,6 +9127,16 @@ RealClient::batch_get_into_multi_buffers_internal(
             }
 
             for (auto &[endpoint, objects] : offload_objects) {
+                for (auto it = objects.begin(); it != objects.end();) {
+                    const auto &op = valid_local_disk_ops.at(it->first);
+                    if (op.query_result.IsLeaseExpired()) {
+                        results[op.original_index] =
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                        it = objects.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 if (objects.empty()) continue;
                 auto read_result =
                     batch_get_into_offload_object_internal(endpoint, objects);
@@ -9100,7 +9168,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                     }
                     if (IsLocalDiskMasterLeaseExpired(op.query_result, key)) {
                         results[op.original_index] =
-                            tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
+                            tl::unexpected(ErrorCode::LEASE_EXPIRED);
                     }
                 }
             }

@@ -240,6 +240,11 @@ class MasterClient {
     BatchGetReplicaList(const std::vector<std::string>& object_keys,
                         const std::string& tenant_id);
 
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeWrites(
+        const std::vector<ObjectMeta>& objects, ReplicaType replica_type);
+    std::vector<tl::expected<void, ErrorCode>> BatchValidateReplicas(
+        const std::vector<ReplicaValidationRequest>& requests);
+
     /**
      * @brief Read-only variants of GetReplicaList / BatchGetReplicaList.
      *
