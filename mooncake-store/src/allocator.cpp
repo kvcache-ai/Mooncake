@@ -31,9 +31,15 @@ bool IsValidAllocation(const LiveAllocation& allocation,
 }  // namespace
 
 struct SegmentLifetime::State {
-    explicit State(ClientSessionSharedPtr owner) : session(std::move(owner)) {}
+    static constexpr uint8_t kValid = 1u << 0;
+    static constexpr uint8_t kServing = 1u << 1;
 
-    std::atomic<bool> valid{true};
+    explicit State(ClientSessionSharedPtr owner, bool initially_serving = true)
+        : flags(static_cast<uint8_t>(kValid |
+                                     (initially_serving ? kServing : 0u))),
+          session(std::move(owner)) {}
+
+    std::atomic<uint8_t> flags;
     // Retained directly by State and immutable from construction, so serving
     // and affiliation checks need neither an atomic shared_ptr load nor a
     // reference-count increment.
@@ -43,13 +49,37 @@ struct SegmentLifetime::State {
 SegmentLifetime::SegmentLifetime(ClientSessionSharedPtr session)
     : state_(std::make_shared<State>(std::move(session))) {}
 
+SegmentLifetime SegmentLifetime::Standby(bool serving) {
+    SegmentLifetime lifetime;
+    lifetime.state_ = std::make_shared<State>(nullptr, serving);
+    return lifetime;
+}
+
+void SegmentLifetime::SetServing(bool serving) noexcept {
+    if (!state_) {
+        return;
+    }
+    if (serving) {
+        state_->flags.fetch_or(State::kServing, std::memory_order_release);
+    } else {
+        state_->flags.fetch_and(static_cast<uint8_t>(~State::kServing),
+                                std::memory_order_release);
+    }
+}
+
 bool SegmentLifetime::isValid() const noexcept {
-    return !state_ || state_->valid.load(std::memory_order_acquire);
+    return !state_ ||
+           (state_->flags.load(std::memory_order_acquire) & State::kValid) != 0;
 }
 
 bool SegmentLifetime::isServing() const noexcept {
-    return isValid() &&
-           (!state_ || !state_->session || state_->session->IsServing());
+    if (!state_) {
+        return true;
+    }
+    constexpr uint8_t kValidAndServing = State::kValid | State::kServing;
+    return (state_->flags.load(std::memory_order_acquire) & kValidAndServing) ==
+               kValidAndServing &&
+           (!state_->session || state_->session->IsServing());
 }
 
 const ClientSessionSharedPtr& SegmentLifetime::getClientSession()
@@ -60,7 +90,8 @@ const ClientSessionSharedPtr& SegmentLifetime::getClientSession()
 
 void SegmentLifetime::Invalidate() noexcept {
     if (state_) {
-        state_->valid.store(false, std::memory_order_release);
+        state_->flags.fetch_and(static_cast<uint8_t>(~State::kValid),
+                                std::memory_order_release);
     }
 }
 
@@ -265,6 +296,38 @@ CreateBufferAllocator(BufferAllocatorType allocator_type,
                     std::move(transport_protocol), replica_type));
         default:
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+}
+
+tl::expected<RestoredBufferAllocator, ErrorCode> ImportBufferAllocator(
+    BufferAllocatorType allocator_type, std::string segment_name, size_t base,
+    size_t size, std::string transport_endpoint, std::string transport_protocol,
+    const std::vector<LiveAllocation>& allocations, ReplicaType replica_type) {
+    switch (allocator_type) {
+        case BufferAllocatorType::CACHELIB: {
+            auto restored = ImportCachelibBufferAllocator(
+                std::move(segment_name), base, size,
+                std::move(transport_endpoint), std::move(transport_protocol),
+                allocations, replica_type);
+            if (!restored) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            return RestoredBufferAllocator{std::move(restored->allocator),
+                                           std::move(restored->buffers)};
+        }
+        case BufferAllocatorType::OFFSET: {
+            auto restored = ImportOffsetBufferAllocator(
+                std::move(segment_name), base, size,
+                std::move(transport_endpoint), std::move(transport_protocol),
+                allocations, replica_type);
+            if (!restored) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            return RestoredBufferAllocator{std::move(restored->allocator),
+                                           std::move(restored->buffers)};
+        }
+        default:
+            return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
     }
 }
 
