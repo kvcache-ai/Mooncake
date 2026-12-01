@@ -51,7 +51,8 @@ TEST(SsdReadSource, ReadsRealFileConcurrentlyAcrossThreads) {
     for (size_t t = 0; t < 8; ++t) {
         readers.push_back(std::async(std::launch::async, [&, t] {
             for (size_t iter = 0; iter < 16; ++iter) {
-                const size_t off = (t * 733 + iter * 211) % (file.bytes.size() - 257);
+                const size_t off =
+                    (t * 733 + iter * 211) % (file.bytes.size() - 257);
                 std::array<std::byte, 257> buffer{};
                 auto read = result.source->ReadAt(buffer, off);
                 ASSERT_EQ(read.error, Error::kOk);
@@ -125,8 +126,7 @@ TEST(SsdReadSource, ChecksSignedOffsetsBeforeCallingPosix) {
               Error::kOverflow);
     EXPECT_EQ(result.source->ReadAt(buffer, INT64_MAX).error, Error::kOverflow);
     EXPECT_EQ(
-        result.source
-            ->ReadAt(buffer, static_cast<uint64_t>(INT64_MAX) - 16)
+        result.source->ReadAt(buffer, static_cast<uint64_t>(INT64_MAX) - 16)
             .error,
         Error::kOverflow);
     EXPECT_EQ(result.source->ReadAt({}, 0).bytes, 0u);

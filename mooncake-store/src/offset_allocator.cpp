@@ -659,7 +659,8 @@ std::pair<uint64_t, uint64_t> OffsetAllocator::slotBudget(
     const uint64_t rounded_bins = static_cast<uint64_t>(SmallFloat::floatToUint(
         SmallFloat::uintToFloatRoundUp(static_cast<uint32>(fake_size))));
     if (multiplier_bits >= 64 ||
-        rounded_bins > (std::numeric_limits<uint64_t>::max() >> multiplier_bits)) {
+        rounded_bins >
+            (std::numeric_limits<uint64_t>::max() >> multiplier_bits)) {
         return {0, 0};
     }
     const uint64_t normalized_slot = rounded_bins << multiplier_bits;

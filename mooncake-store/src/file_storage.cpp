@@ -889,8 +889,7 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
         auto result = BuildReadPlan(
             {loc.object_bytes, loc.value_file_offset, requests[i].source_offset,
              std::move(request_destinations[i])},
-            {config.slot_bytes, 1,
-             has_payload ? remaining_chunks : size_t{1},
+            {config.slot_bytes, 1, has_payload ? remaining_chunks : size_t{1},
              has_payload ? remaining_fragments : size_t{1}});
         if (result.error == Error::kPlanLimit ||
             result.plan.chunks.size() > remaining_chunks)

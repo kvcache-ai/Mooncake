@@ -374,9 +374,9 @@ TEST_F(RealClientShutdownTest,
             present_payload.size()}}}},
         nullptr));
 
-    VerifyDiskReplicaRequest req{"default",
-                                 {"present-verify-key", "missing-idless-key",
-                                  "missing-with-id-key"}};
+    VerifyDiskReplicaRequest req{
+        "default",
+        {"present-verify-key", "missing-idless-key", "missing-with-id-key"}};
     req.replica_ids = std::vector<uint64_t>{101, 0, 202};
     // Note: index 1 has replica_id=0? No, size() > 1 so let's pass size()==1
     // separately to cover missing replica_id -> 2u vs shipped replica_id -> 0u.
@@ -428,8 +428,9 @@ TEST_F(RealClientShutdownTest,
         client->batch_get_offload_object({"late"}, {16}));
     auto rejected_ranges = async_simple::coro::syncAwait(
         client->batch_get_offload_object_ranges({"late"}, {0}, {16}, {16}));
-    auto rejected_verify = async_simple::coro::syncAwait(
-        client->verify_disk_replica(VerifyDiskReplicaRequest{"default", {"x"}}));
+    auto rejected_verify =
+        async_simple::coro::syncAwait(client->verify_disk_replica(
+            VerifyDiskReplicaRequest{"default", {"x"}}));
     ASSERT_FALSE(rejected_get.has_value());
     EXPECT_EQ(rejected_get.error(), ErrorCode::INTERNAL_ERROR);
     ASSERT_FALSE(rejected_ranges.has_value());
@@ -463,12 +464,12 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     std::filesystem::create_directories(reinit_ssd);
     const std::string failed_host =
         "127.0.0.1:" + std::to_string(getFreeTcpPort());
-    EXPECT_EQ(client->setup_real(failed_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
-                                 16 * 1024 * 1024, "tcp", "",
-                                 master.master_address(), nullptr, "",
-                                 /*enable_ssd_offload=*/true,
-                                 reinit_ssd.string()),
-              static_cast<int>(ErrorCode::UNABLE_OFFLOAD));
+    EXPECT_EQ(
+        client->setup_real(failed_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                           16 * 1024 * 1024, "tcp", "", master.master_address(),
+                           nullptr, "",
+                           /*enable_ssd_offload=*/true, reinit_ssd.string()),
+        static_cast<int>(ErrorCode::UNABLE_OFFLOAD));
     EXPECT_EQ(client->file_storage_, nullptr);
     EXPECT_EQ(client->offload_rpc_server_, nullptr);
     EXPECT_TRUE(client->local_rpc_addr.empty());
@@ -479,35 +480,31 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     testing::InProcMaster offload_master;
     ASSERT_TRUE(offload_master.Start(
         InProcMasterConfigBuilder().set_enable_offload(true).build()));
-    const std::string host =
-        "127.0.0.1:" + std::to_string(getFreeTcpPort());
-    ASSERT_EQ(client->setup_real(host, "P2PHANDSHAKE", 16 * 1024 * 1024,
-                                 16 * 1024 * 1024, "tcp", "",
-                                 offload_master.master_address(), nullptr, "",
-                                 /*enable_ssd_offload=*/true,
-                                 reinit_ssd.string()),
+    const std::string host = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(client->setup_real(
+                  host, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", offload_master.master_address(), nullptr, "",
+                  /*enable_ssd_offload=*/true, reinit_ssd.string()),
               0);
     auto inflight = RealClientShutdownTestPeer::Enter(*client);
     EXPECT_TRUE(inflight->ok());
     inflight.reset();
 
-    auto backend =
-        FileStorageShutdownTestPeer::Backend(*client->file_storage_);
+    auto backend = FileStorageShutdownTestPeer::Backend(*client->file_storage_);
     const TenantId tenant(client->client_->tenant_id());
     std::string payload = "reinit-offload-payload-bytes";
-    ASSERT_TRUE(backend->BatchOffload(
-        {{tenant.MakeScopedKey("reinit-key"),
-          {{payload.data(), payload.size()}}}},
-        nullptr));
+    ASSERT_TRUE(backend->BatchOffload({{tenant.MakeScopedKey("reinit-key"),
+                                        {{payload.data(), payload.size()}}}},
+                                      nullptr));
 
-    auto verify_resp = async_simple::coro::syncAwait(
-        client->verify_disk_replica(
+    auto verify_resp =
+        async_simple::coro::syncAwait(client->verify_disk_replica(
             VerifyDiskReplicaRequest{"default", {"reinit-key"}}));
     ASSERT_TRUE(verify_resp.has_value());
     EXPECT_EQ(verify_resp->states, (std::vector<uint8_t>{1u}));
 
-    auto get_resp = async_simple::coro::syncAwait(
-        client->batch_get_offload_object(
+    auto get_resp =
+        async_simple::coro::syncAwait(client->batch_get_offload_object(
             {tenant.MakeScopedKey("reinit-key")},
             {static_cast<int64_t>(payload.size())}));
     ASSERT_TRUE(get_resp.has_value()) << get_resp.error();
@@ -807,11 +804,11 @@ TEST(RealClientPublicOffloadStreamingTest,
     std::fill(reg_buf.begin(), reg_buf.end(), '\0');
     char* dst_a = reg_buf.data();
     char* dst_b = reg_buf.data() + 2 * 1024 * 1024;
-    auto batch_res = e2e_client->batch_get_into(
-        {key_a, key_b}, {dst_a, dst_b}, {val_a.size(), val_b.size()});
-    ASSERT_EQ(batch_res, (std::vector<int64_t>{
-                             static_cast<int64_t>(val_a.size()),
-                             static_cast<int64_t>(val_b.size())}));
+    auto batch_res = e2e_client->batch_get_into({key_a, key_b}, {dst_a, dst_b},
+                                                {val_a.size(), val_b.size()});
+    ASSERT_EQ(batch_res,
+              (std::vector<int64_t>{static_cast<int64_t>(val_a.size()),
+                                    static_cast<int64_t>(val_b.size())}));
     EXPECT_EQ(std::memcmp(dst_a, val_a.data(), val_a.size()), 0);
     EXPECT_EQ(std::memcmp(dst_b, val_b.data(), val_b.size()), 0);
 
@@ -835,11 +832,11 @@ TEST(RealClientPublicOffloadStreamingTest,
     ASSERT_EQ(range_res[0].size(), 2u);
     EXPECT_EQ(range_res[0][0], (std::vector<int64_t>{4096}));
     EXPECT_EQ(range_res[0][1], (std::vector<int64_t>{4096}));
-    EXPECT_EQ(std::memcmp(reg_buf.data() + 64, val_a.data() + 512 * 1024 + 11,
-                          4096),
-              0);
-    EXPECT_EQ(std::memcmp(reg_buf.data() + 8192, val_b.data() + 1024 * 1024 + 23,
-                          4096),
+    EXPECT_EQ(
+        std::memcmp(reg_buf.data() + 64, val_a.data() + 512 * 1024 + 11, 4096),
+        0);
+    EXPECT_EQ(std::memcmp(reg_buf.data() + 8192,
+                          val_b.data() + 1024 * 1024 + 23, 4096),
               0);
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*e2e_client));
 
