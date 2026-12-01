@@ -8,7 +8,7 @@ via multi-stream cloning (`--amplify`), and ships with an A/B regression runner
 
 Five profiles are converted from public traces and one is the original
 single-node capture. `fast25-toolagent` (default) replays the FAST25 tool-agent
-trace at gateway level — 50:50 read/write requests and 48:52 on keys — with
+trace at gateway level — 50:50 read/write requests and 55:45 on keys — with
 16 GiB segments, so the Master evicts throughout the run. `fast25-synthetic` and
 `fast25-conversation` are the same conversion of the other two FAST25 traces;
 `qwen-bailian-tob` and `freeinference-agent` replay a Qwen Bailian To-B trace and
@@ -22,7 +22,8 @@ its trace, and `--read_hit_ratio` overrides the share for a single run.
 - **What it measures**: Master RPC, metadata index, and virtual Memory Segment
   allocator throughput/latency under causal `BatchExistKey` →
   `BatchGetReplicaList` / `BatchPutStart` + `BatchPutEnd` workloads, including
-  100M-key scale (`--amplify=94`) and optional eviction churn.
+  100M-key scale (`--amplify=100`, and `--amplify=94` on the cold-fill profile,
+  which writes 1,073,077 keys per clone) and optional eviction churn.
 - **What it does not measure**: KV payload data-plane transfer (segments are
   virtual address ranges). For end-to-end Store data-plane benchmarks, see
   [store_kv_bench.md](store_kv_bench.md).
@@ -262,8 +263,15 @@ python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
   --name fast25-toolagent \
   --out mooncake-store/benchmarks/profiles \
   --trace-block-tokens 512 --page-tokens 64 --global-share 0.5 \
-  --keys-per-clone 1000000 --source FAST25 --expect-req 50:50 --expect-key 45:55
+  --keys-per-clone 1000000 --source FAST25 \
+  --licence "see the Mooncake FAST25-release directory" \
+  --trace-url FAST25-release/traces/toolagent_trace.jsonl --expect-req 50:50
 ```
+
+`fast25-synthetic` and `fast25-conversation` are the same command with the
+matching trace name and `--expect-req 68:32` and `--expect-req 50:50`.
+`--expect-req` and `--expect-key` take the trace's `Put:Get` mix, so the read
+share is the second number.
 
 `--trace-block-tokens` is the trace's own block size (512 for the FAST'25
 traces, 16 for Bailian and FreeInference) and `--page-tokens` the page the
@@ -271,7 +279,10 @@ profile targets; every batch is scaled by their ratio, because the plan issues
 one operation per page. `--keys-per-clone` pins the clone so a profile's size
 does not drift with the trace, and `--global-share` sizes the replay cache as a
 share of the distinct keys (`1.0` keeps every key, and then no earlier write is
-ever re-issued). `--timestamp-unit {s,ms,us}` matches the trace's clock
+ever re-issued). `hot_key_fraction` comes from the replay as well: it is the
+smallest share of the written pages that covers 80% of the read hits, so the
+plan's hot window has the same width as the trace's reuse. `--timestamp-unit
+{s,ms,us}` matches the trace's clock
 (Bailian's clock is in seconds; FAST'25 and FreeInference are in
 milliseconds), `--limit-sessions` caps how much of a session trace is
 replayed, and `--max-batch-keys` splits a request that would otherwise become
@@ -285,7 +296,10 @@ python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
   --name freeinference-agent --out mooncake-store/benchmarks/profiles \
   --trace-block-tokens 16 --page-tokens 64 --l3-filter --session-field session_id \
   --nodes 8 --local-share 0.03 --sticky 0.65 --global-share 0.5 --seed 42 \
-  --keys-per-clone 1000000
+  --keys-per-clone 1000000 --max-batch-keys 1024 \
+  --source "FreeInference agentic trace" --licence CC-BY-4.0 \
+  --trace-url https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace/resolve/main/release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst \
+  --expect-req 74:26
 ```
 
 `--l3-filter` adds a two-level replay: `--nodes` node-local LRUs of
@@ -306,10 +320,13 @@ python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
   --trace qwen_traceB_blksz_16.jsonl \
   --name qwen-bailian-tob --out mooncake-store/benchmarks/profiles \
   --trace-block-tokens 16 --page-tokens 64 --global-share 0.5 \
-  --keys-per-clone 1000000 --timestamp-unit s
+  --keys-per-clone 1000000 --timestamp-unit s \
+  --source "Alibaba Qwen Bailian usage traces" --licence Apache-2.0 \
+  --trace-url https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/main/qwen_traceB_blksz_16.jsonl \
+  --expect-req 49:51
 ```
 
-Every read and every write issues a `BatchExistKey` first, so `Get` is about 23%
+Every read and every write issues a `BatchExistKey` first, so `Get` is about 25%
 of all operations on `fast25-toolagent` and under 3% on the cold-fill profile.
 
 The cold-fill profile encodes empirical distributions extracted offline from real
@@ -323,9 +340,10 @@ carry the read/write mixes instead, so a cache optimization is gated on both.
 
 - **Geometry & sizing**: on the cold-fill profile, 32 layers (8 full-attention),
   4 KV heads, 256 head dim, bfloat16, 2 MiB KV page, 64-byte hash-length keys,
-  and 24 KiB (`24576` B) default allocated object size (matching the captured
-  `44.46 GiB / 1,851,985` keys average; override with `--object_bytes`). The
-  trace-derived profiles carry their own batch sizes and object geometry.
+  and 24 KiB (`24576` B) default allocated object size (the captured run
+  averaged `25,777` B per key over `1,851,985` keys; override with
+  `--object_bytes`). The trace-derived profiles carry their own batch sizes and
+  object geometry.
 - **Stream mix**: with `r` drawn uniformly in `[0, 1)` per batch,
   `r < prefix_probe_ratio` issues a prefix-tree probe,
   `r < prefix_probe_ratio + read_hit_ratio` issues an `Exist` → `Get` hit pair,
@@ -457,10 +475,13 @@ failure, `2` = invalid flags or profile.
 - **Eviction comparability**: when both sides ran with `--allow_eviction`, the
   share of read batches that found their keys already evicted
   (`read_evicted / read_attempts`) must stay within `--max-read-evicted-pct`
-  (default `1.0` point, widened to that metric's run-to-run spread when the
-  spread is larger). This dimension uses `abs_spread` (`max - min` in
-  percentage points), because the share is already a percentage and a relative
-  spread would inflate a few tenths of a point into a wide limit. A wider shift
+  (default `1.0` point). The spread of that metric does not widen the limit:
+  noisier runs make the comparison inconclusive, never a pass, because a wide
+  spread does not make two different key populations comparable. This dimension
+  uses `abs_spread` (`max - min` in percentage points) only to describe the
+  noise in the reason text, because the share is already a percentage and a
+  relative spread would inflate a few tenths of a point into a wide limit. A
+  wider shift
   means the two runs served a different key population, so latency and
   throughput are not comparable. The share is reported on its own rather than
   folded into a skip count, so it also shows how much of the read path was
@@ -489,12 +510,14 @@ its own invocation in `provenance`, and `--expect-req` / `--expect-key` plus
 A hand-written profile is also accepted: drop a plain JSON file at
 `mooncake-store/benchmarks/profiles/<model>.json`
 with `format: "mooncake-master-profile-v1"`, `model: "<model>"` (the stem must
-match), `desensitized: true`, `key_bytes >= 24`, `object_bytes > 0`,
-`keys_per_clone > 0`, `read_hit_ratio + prefix_probe_ratio < 0.95`,
-`hot_key_fraction > 0`, non-empty `put_batch_pmf` / `get_batch_pmf` /
-`prefix_probe_pmf` (`{"size", "weight"}` arrays), and `arrival_us`
-(`intra_burst_p50`, `intra_burst_p99 >= intra_burst_p50`, `burst_gap_prob`,
-`burst_gap_us`). No C++ recompilation is needed; verify with `--list_models`.
+match), `desensitized: true`, `source: "<text>"`, `key_bytes >= 24`,
+`object_bytes > 0`, `keys_per_clone > 0`,
+`read_hit_ratio + prefix_probe_ratio < 0.95`, `prefix_probe_hit_ratio` and
+`hot_access_prob` in `[0, 1]`, `hot_key_fraction > 0`, non-empty
+`put_batch_pmf` / `get_batch_pmf` / `prefix_probe_pmf` (`{"size", "weight"}`
+arrays), and `arrival_us` (`intra_burst_p50`,
+`intra_burst_p99 >= intra_burst_p50`, `burst_gap_prob`, `burst_gap_us`). No C++
+recompilation is needed; verify with `--list_models`.
 
 ## Tool Unit Tests
 

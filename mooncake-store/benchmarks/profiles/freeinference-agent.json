@@ -2,7 +2,7 @@
   "format": "mooncake-master-profile-v1",
   "model": "freeinference-agent",
   "desensitized": true,
-  "source": "FreeInference agentic trace, 2026-08-30",
+  "source": "FreeInference agentic trace",
   "key_bytes": 64,
   "object_bytes": 24576,
   "keys_per_clone": 1000000,
@@ -10,7 +10,7 @@
   "read_hit_ratio": 0.3517,
   "prefix_probe_ratio": 0.0,
   "prefix_probe_hit_ratio": 0.0,
-  "hot_key_fraction": 0.5227,
+  "hot_key_fraction": 0.407,
   "hot_access_prob": 0.8,
   "put_batch_pmf": [
     {
@@ -285,8 +285,8 @@
     "converter": "trace_to_profile.py",
     "version": "2",
     "trace": "freeinference-2026-08-30.jsonl.zst",
-    "trace_url": "release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst",
-    "licence": "CC BY 4.0",
+    "trace_url": "https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace/resolve/main/release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst",
+    "licence": "CC-BY-4.0",
     "trace_sha256": "ed887579fc11e6c983a3b23cd40b8e4688b9209cccfa7c9d2130208c1f81b4cd",
     "rows": 30816,
     "format": "freeinference",

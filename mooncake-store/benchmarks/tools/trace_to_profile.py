@@ -36,16 +36,25 @@ def parse_read_share(text):
 @contextmanager
 def open_trace(path):
     if path.suffix == ".zst":
-        process = subprocess.Popen(
-            ["zstdcat", str(path)],
-            stdout=subprocess.PIPE,
-            text=True,
-        )
+        try:
+            process = subprocess.Popen(
+                ["zstdcat", str(path)],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        except FileNotFoundError:
+            fail(f"{path} is compressed but zstdcat is not on PATH")
+        returncode = None
         try:
             yield process.stdout
         finally:
+            process.stdout.close()
             process.terminate()
-            process.wait()
+            returncode = process.wait()
+        # A truncated stream parses as a short trace, so a failed decompressor
+        # has to abort the conversion instead of shortening the profile.
+        if returncode not in (0, -15):
+            fail(f"zstdcat failed on {path} with exit {returncode}")
         return
     handle = path.open("r", encoding="utf-8")
     try:
@@ -91,7 +100,7 @@ def read_rows(path, input_format, session_field, limit):
                 except json.JSONDecodeError as error:
                     fail(f"{path}:{number}: invalid JSON: {error}")
                 requests = []
-                collect_requests(row, row.get("session_id"), requests)
+                collect_requests(row, row.get(session_field), requests)
                 if not requests:
                     fail(f"{path}:{number}: session has no requests")
                 collected.extend(requests)
@@ -275,7 +284,10 @@ def summarize(rows, replay, timestamp_scale, max_keys, max_batch, page_scale):
             pages = to_pages(len(hits), page_scale)
             read_sizes.extend(split_batches(pages, max_batch))
             read_keys += pages
-            read_access.update(hits)
+            # Count the hits in page units as well: the denominator is the
+            # written page count, so a trace whose block is smaller than a page
+            # must not inflate the hot-key share by counting blocks.
+            read_access.update(int(block * page_scale) for block in hits)
         if new_keys:
             write_requests += 1
             pages = to_pages(new_keys, page_scale)
@@ -304,17 +316,19 @@ def summarize(rows, replay, timestamp_scale, max_keys, max_batch, page_scale):
     }
 
 
-def hot_fraction(access):
-    # Smallest key share that covers 80% of the read hits.
+def hot_fraction(access, written_keys):
+    # Smallest share of the written key space that covers 80% of read hits.
+    # GeneratePlan sizes the hot window from the keys already written, so the
+    # denominator is the write count, not the number of keys that were hit.
     total = sum(access.values())
-    if total == 0:
+    if total == 0 or written_keys <= 0:
         return 0.15
     ordered = sorted(access.values(), reverse=True)
     running = 0
     for index, value in enumerate(ordered, 1):
         running += value
         if running >= 0.8 * total:
-            return round(index / len(ordered), 4)
+            return max(0.0001, min(1.0, round(index / written_keys, 4)))
     return 1.0
 
 
@@ -398,8 +412,11 @@ def build_profile(args, stats):
     # the batch share: batch_ratio * mean_get : (1 - batch_ratio) * mean_put
     # reproduces the trace's key share as a consequence.
     batch_ratio = read_batches / (read_batches + write_batches)
-    if batch_ratio >= 0.95:
-        fail(f"batch read share {batch_ratio:.3f} leaves too few writes in the plan")
+    # The loader compares the rounded value it reads back, so the check has to
+    # run on the rounded value as well.
+    stored_ratio = round(batch_ratio, 4)
+    if stored_ratio >= 0.95:
+        fail(f"batch read share {stored_ratio:.4f} leaves too few writes in the plan")
     keys_per_clone = args.keys_per_clone or write_keys
     if keys_per_clone <= 0:
         fail("trace produced no write keys")
@@ -412,13 +429,13 @@ def build_profile(args, stats):
         "object_bytes": args.object_bytes or round(24576 * args.page_tokens / 64),
         "keys_per_clone": keys_per_clone,
         "amplify_for_100m": max(1, round(100_000_000 / keys_per_clone)),
-        "read_hit_ratio": round(batch_ratio, 4),
+        "read_hit_ratio": stored_ratio,
         # A trace records the requests that happened, so it carries no
         # prefix-probe traffic of its own; the replay puts every batch into the
         # read or the write branch.
         "prefix_probe_ratio": 0.0,
         "prefix_probe_hit_ratio": 0.0,
-        "hot_key_fraction": hot_fraction(stats["read_access"]),
+        "hot_key_fraction": hot_fraction(stats["read_access"], write_keys),
         "hot_access_prob": 0.8,
         "put_batch_pmf": histogram(stats["write_sizes"]),
         "get_batch_pmf": histogram(stats["read_sizes"]),
@@ -607,6 +624,12 @@ def main():
         fail("--max-batch-keys must be zero or positive")
     if args.l3_filter and args.format == "flat" and not args.session_field:
         fail("--l3-filter needs --session-field on a flat trace")
+    if args.format == "freeinference" and not args.session_field:
+        # The session record names its own id field; the filter and the arrival
+        # ordering both key on it.
+        args.session_field = "session_id"
+    if args.l3_filter and args.nodes < 1:
+        fail("--nodes must be positive")
     if args.l3_filter and not 0.0 < args.local_share < 1.0:
         fail("--local-share must be inside (0, 1)")
     if not 0.0 < args.global_share <= 1.0:
@@ -626,7 +649,7 @@ def main():
     # where the gateway view would be unbounded.
     if (args.l3_filter or args.global_share < 1.0) and not args.l3_capacity:
         args.l3_capacity = count_distinct(
-            read_rows(args.trace, args.format, args.session_field, 0)
+            read_rows(args.trace, args.format, args.session_field, args.limit_sessions)
         )
     replay = GatewayReplay(args.global_share, args.l3_capacity)
     if args.l3_filter:

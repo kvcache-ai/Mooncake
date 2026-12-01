@@ -241,6 +241,28 @@ def validate_single_run(result, side, run_index):
             f"{side} run {run_index} attempted {result.get('attempted_ops')} "
             f"of {result.get('planned_ops')} ops"
         )
+    read_attempts = result.get("read_attempts", 0)
+    get_ops = result.get("get_ops", 0)
+    if read_attempts != get_ops + read_evicted:
+        raise RuntimeError(
+            f"{side} run {run_index} read_attempts={read_attempts} does not "
+            f"split into get_ops={get_ops} and read_evicted={read_evicted}"
+        )
+    completed_ops = result.get("completed_ops", 0)
+    if completed_ops + read_evicted != result.get("attempted_ops"):
+        raise RuntimeError(
+            f"{side} run {run_index} completed_ops={completed_ops} plus "
+            f"read_evicted={read_evicted} does not reach "
+            f"attempted_ops={result.get('attempted_ops')}"
+        )
+    for op in OP_KINDS:
+        issued = result.get(f"{op}_ops", 0)
+        samples = result.get(f"{op}_latency_us", {}).get("count", 0)
+        if samples != issued:
+            raise RuntimeError(
+                f"{side} run {run_index} recorded {samples} {op} latency "
+                f"samples for {issued} {op} operations"
+            )
     if result.get("keys_total") != result.get("keys_planned"):
         raise RuntimeError(
             f"{side} run {run_index} wrote {result.get('keys_total')} "
@@ -603,6 +625,9 @@ def main():
         json.dumps(reports["current"], indent=2) + "\n", encoding="utf-8"
     )
 
+    # A gate.json from an earlier attempt would outlive a gate that fails
+    # without printing a report, so the file is removed before the run.
+    gate_path.unlink(missing_ok=True)
     gate = subprocess.run(
         [
             sys.executable,

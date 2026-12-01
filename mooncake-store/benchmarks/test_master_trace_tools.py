@@ -101,6 +101,8 @@ def evicted_report(evicted, **overrides):
         get_ops=488 - evicted,
         **overrides,
     )
+    # The gate ties the latency sample count to the issued get count.
+    report["get_latency_us"] = dict(report["get_latency_us"], count=488 - evicted)
     return report
 
 
@@ -135,7 +137,7 @@ class TestProfiles(unittest.TestCase):
         self.assertGreaterEqual(profile["key_bytes"], 24)
         self.assertEqual(profile["object_bytes"], 24576)
         self.assertGreater(profile["keys_per_clone"], 0)
-        self.assertLess(profile["read_hit_ratio"] + profile["prefix_probe_ratio"], 1.0)
+        self.assertLess(profile["read_hit_ratio"] + profile["prefix_probe_ratio"], 0.95)
         for field in ("put_batch_pmf", "get_batch_pmf", "prefix_probe_pmf"):
             self.assertTrue(profile[field])
             for entry in profile[field]:
@@ -322,9 +324,10 @@ class TestGate(unittest.TestCase):
         self.assertAlmostEqual(out["baseline_read_evicted_pct"], 16.393, places=3)
         self.assertAlmostEqual(out["current_read_evicted_pct"], 36.885, places=3)
 
-    def test_absolute_evicted_spread_keeps_small_shifts_inconclusive(self):
+    def test_evicted_shift_stays_inconclusive_however_noisy(self):
         # 1.0% -> 5.1% is a 4.1 point shift; a relative spread of these three
-        # samples would be ~33%, so the absolute form has to be used instead.
+        # samples would be ~33%, and a wide spread must not turn the shift into
+        # a pass, so only the point tolerance may decide.
         base = evicted_report(
             5, runs_read_evicted_pct=[1.0, 1.2, 1.4], runs_read_evicted=[5, 6, 7]
         )
@@ -337,9 +340,30 @@ class TestGate(unittest.TestCase):
         self.assertEqual(out["read_evicted_verdict"], "inconclusive")
         self.assertLess(out["read_evicted_spread_pct"], 1.0)
 
+    def test_non_positive_p99_is_invalid(self):
+        base = sample_report()
+        base["exist_latency_us"]["p99"] = 0.0
+        cur = copy.deepcopy(base)
+        cur["exist_latency_us"]["p99"] = 999999.0
+        proc = run_gate(base, cur)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("p99 must be positive", proc.stderr)
+
+    def test_latency_sample_count_decides_the_gate(self):
+        # Aggregated reports take the median of each field separately, so the
+        # op count and the latency count can drift; the gate decides on the
+        # samples the latency distribution actually holds.
+        base = sample_report()
+        base["get_latency_us"] = dict(base["get_latency_us"], count=5)
+        proc = run_gate(base, sample_report())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["advisory_ops"], ["get"])
+
     def test_low_sample_op_is_advisory(self):
         base = sample_report(get_ops=5, read_attempts=5)
-        cur = sample_report(get_ops=5, read_attempts=5)
+        base["get_latency_us"] = dict(base["get_latency_us"], count=5)
+        cur = copy.deepcopy(base)
         cur["get_latency_us"]["p50"] *= 1.5
         proc = run_gate(base, cur)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -424,6 +448,12 @@ class TestRunnerHelpers(unittest.TestCase):
 
     def test_validate_single_run_catches_short_run(self):
         bad = sample_report(attempted_ops=1000)
+        with self.assertRaises(RuntimeError):
+            RUNNER.validate_single_run(bad, "base", 0)
+
+    def test_validate_single_run_catches_missing_latency_samples(self):
+        bad = sample_report()
+        bad["get_latency_us"] = dict(bad["get_latency_us"], count=7)
         with self.assertRaises(RuntimeError):
             RUNNER.validate_single_run(bad, "base", 0)
 
@@ -517,12 +547,36 @@ class TestConverter(unittest.TestCase):
         hits, new_keys = replay.resolve(blocks, "session-a", 1)
         self.assertEqual((len(hits), new_keys), (0, 0))
 
-    def test_l3_serves_a_node_that_missed(self):
-        replay = CONVERTER.FilteredReplay(2, 0.001, 0.0, 1.0, distinct=1000, seed=1)
+    def test_l3_serves_the_node_a_session_moved_to(self):
+        # One session, no stickiness: the second turn has to land on the other
+        # node, whose local L1/L2 missed, so the L3 is what serves it.
+        replay = CONVERTER.FilteredReplay(2, 0.5, 0.0, 1.0, distinct=1000, seed=1)
         hits, new_keys = replay.resolve([1, 2, 3], "session-a", 0)
         self.assertEqual((len(hits), new_keys), (0, 3))
-        hits, new_keys = replay.resolve([1, 2, 3], "session-b", 1)
+        first_node = replay.owner["session-a"]
+        hits, new_keys = replay.resolve([1, 2, 3], "session-a", 1)
+        self.assertNotEqual(replay.owner["session-a"], first_node)
         self.assertEqual((len(hits), new_keys), (3, 0))
+
+    def test_zero_nodes_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            completed = self.run_converter(
+                trace,
+                Path(td) / "out",
+                "--l3-filter",
+                "--session-field",
+                "chat_id",
+                "--nodes",
+                "0",
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("--nodes", completed.stderr)
+
+    def test_hot_fraction_is_measured_against_written_keys(self):
+        # 80% of the hits sit on one key; the hot window is a share of the keys
+        # the plan writes, not a share of the keys that were hit.
+        self.assertEqual(CONVERTER.hot_fraction({1: 90, 2: 10}, 1000), 0.001)
 
     def test_l3_filter_requires_a_session_field_on_a_flat_trace(self):
         with tempfile.TemporaryDirectory() as td:
@@ -654,10 +708,14 @@ result_dir.mkdir(parents=True, exist_ok=True)
 if args.get("--stub-verdict") == "none":
     sys.exit(2)
 verdict = args.get("--stub-verdict", "pass")
-(result_dir / "gate.json").write_text(
-    json.dumps({"verdict": verdict}), encoding="utf-8"
-)
-sys.exit(0)
+raw = args.get("--stub-gate-raw")
+if raw is not None:
+    (result_dir / "gate.json").write_text(raw, encoding="utf-8")
+else:
+    (result_dir / "gate.json").write_text(
+        json.dumps({"verdict": verdict}), encoding="utf-8"
+    )
+sys.exit(int(args.get("--stub-exit", "0")))
 """
 
 
@@ -717,6 +775,28 @@ class TestSuite(unittest.TestCase):
             suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
             self.assertEqual(suite["reports"][0]["verdict"], "invalid")
             self.assertEqual(suite["worst_verdict"], "invalid")
+
+    def test_exit_code_must_agree_with_the_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            # A regression verdict is reported by exit 1; a pass verdict that
+            # arrives with any other exit code is not a measurement.
+            completed, suite_dir = self.run_suite(td, "--stub-exit=1")
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
+            self.assertEqual(suite["reports"][0]["verdict"], "invalid")
+
+    def test_malformed_gate_is_invalid(self):
+        with tempfile.TemporaryDirectory() as td:
+            completed, suite_dir = self.run_suite(td, "--stub-gate-raw={")
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
+            self.assertEqual(suite["reports"][0]["verdict"], "invalid")
+
+    def test_managed_flags_cannot_be_forwarded(self):
+        with tempfile.TemporaryDirectory() as td:
+            completed, _ = self.run_suite(td, "--model=beta")
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("assigned per profile", completed.stderr)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ def load(path):
     try:
         with open(path, "r", encoding="utf-8") as stream:
             report = json.load(stream)
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         fail(f"cannot read {path}: {error}")
     if not isinstance(report, dict) or report.get("benchmark") != "master_trace":
         fail(f"not a master_trace result: {path}")
@@ -72,10 +72,11 @@ def latency_stats(report, op, path):
     value = report.get(field)
     if not isinstance(value, dict):
         fail(f"invalid result ({path}): {field} is missing")
+    count = non_negative_int(value, "count", path)
     p50 = finite_number(value.get("p50"), f"{field}.p50")
     p99 = finite_number(value.get("p99"), f"{field}.p99")
     p95 = finite_number(value.get("p95", 0.0), f"{field}.p95")
-    return p50, p95, p99
+    return count, p50, p95, p99
 
 
 def numeric_samples(values):
@@ -272,7 +273,18 @@ def main():
         cur_count = non_negative_int(current, count_field, args.current)
         if not (allow_eviction and op == "get") and base_count != cur_count:
             fail(f"baseline and current {count_field} differ")
-        sample_count = min(base_count, cur_count)
+
+        base_latency_count, base_p50, base_p95, base_p99 = latency_stats(
+            baseline, op, args.baseline
+        )
+        cur_latency_count, cur_p50, cur_p95, cur_p99 = latency_stats(
+            current, op, args.current
+        )
+        # The sample count is what the latency distribution actually holds.
+        # Aggregated reports take the median of each field separately, so the
+        # op count and the latency count can differ by a few runs; the runner
+        # checks their equality per run before aggregation.
+        sample_count = min(base_latency_count, cur_latency_count)
         if sample_count == 0:
             op_metrics[op] = {
                 "samples": 0,
@@ -284,11 +296,10 @@ def main():
                 "p99_verdict": PASS,
             }
             continue
-
-        base_p50, base_p95, base_p99 = latency_stats(baseline, op, args.baseline)
-        cur_p50, cur_p95, cur_p99 = latency_stats(current, op, args.current)
         if base_p50 <= 0 or cur_p50 <= 0:
             fail(f"baseline/current {op} p50 must be positive")
+        if base_p99 <= 0 or cur_p99 <= 0:
+            fail(f"baseline/current {op} p99 must be positive")
 
         p50_inc = pct_increase(base_p50, cur_p50)
         p95_inc = pct_increase(base_p95, cur_p95)
@@ -303,6 +314,10 @@ def main():
         )
         p50_verdict = judge(p50_inc, args.max_p50_increase_pct, p50_spread)
         p99_verdict = judge(p99_inc, args.max_p99_increase_pct, p99_spread)
+        # The samples behind the latency figures decide whether an op is gated;
+        # the op count alone would let a report with fewer latency samples than
+        # issued RPCs pass the threshold.
+        sample_count = min(base_latency_count, cur_latency_count)
         is_gated = sample_count >= args.min_latency_samples
         if is_gated:
             gated_ops.append(op)
@@ -351,17 +366,14 @@ def main():
     evicted_delta = abs(cur_evicted - base_evicted)
     if allow_eviction:
         # A wider gap means the two runs served different key populations, so
-        # the pair cannot answer the question either way; the spread only
-        # widens how far apart the populations may sit before that happens.
-        limit = args.max_read_evicted_pct
-        if evicted_spread is not None:
-            limit = max(limit, evicted_spread)
-        if evicted_delta > limit:
+        # the pair cannot answer the question either way. The spread explains
+        # the gap in the message but never turns one into a pass.
+        if evicted_delta > args.max_read_evicted_pct:
             evicted_verdict = INCONCLUSIVE
             reasons.append(
                 f"evicted reads are {base_evicted:.2f}% of read batches on "
                 f"baseline and {cur_evicted:.2f}% on current (limit "
-                f"{limit:.2f} points, spread "
+                f"{args.max_read_evicted_pct:.2f} points, spread "
                 f"{describe_spread(evicted_spread)}); the two sides served "
                 f"different key populations"
             )

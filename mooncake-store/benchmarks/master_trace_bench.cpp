@@ -901,6 +901,7 @@ int main(int argc, char** argv) {
 
     ModelProfile profile;
     std::vector<WorkloadPlan> plans;
+    uint64_t object_bytes = 0;
     try {
         profile = LoadProfile(profile_dir, FLAGS_model);
         if (FLAGS_read_hit_ratio >= 0.0) {
@@ -920,6 +921,24 @@ int main(int argc, char** argv) {
                                      std::to_string(profile.key_bytes) +
                                      ") is too small for key_prefix");
         }
+        object_bytes =
+            FLAGS_object_bytes > 0 ? FLAGS_object_bytes : profile.object_bytes;
+        const uint64_t clone_keys = profile.keys_per_clone;
+        const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+        if (clone_keys > max_u64 / FLAGS_amplify) {
+            throw std::runtime_error("amplified key count overflows uint64");
+        }
+        if (clone_keys > max_u64 / object_bytes) {
+            throw std::runtime_error("clone payload size overflows uint64");
+        }
+        const uint64_t clone_payload = clone_keys * object_bytes;
+        if (!FLAGS_allow_eviction && FLAGS_segment_bytes <= clone_payload) {
+            throw std::runtime_error(
+                "segment_bytes=" + std::to_string(FLAGS_segment_bytes) +
+                " cannot hold the " + std::to_string(clone_payload) +
+                " bytes one clone writes; raise --segment_bytes or pass "
+                "--allow_eviction");
+        }
         plans.reserve(FLAGS_amplify);
         for (uint64_t clone = 0; clone < FLAGS_amplify; ++clone) {
             plans.push_back(
@@ -929,27 +948,8 @@ int main(int argc, char** argv) {
         LOG(ERROR) << error.what();
         return 2;
     }
-    const uint64_t object_bytes =
-        FLAGS_object_bytes > 0 ? FLAGS_object_bytes : profile.object_bytes;
-
     const uint64_t clone_keys = profile.keys_per_clone;
     const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
-    if (clone_keys > max_u64 / FLAGS_amplify) {
-        LOG(ERROR) << "amplified key count overflows uint64";
-        return 2;
-    }
-    if (clone_keys > max_u64 / object_bytes) {
-        LOG(ERROR) << "clone payload size overflows uint64";
-        return 2;
-    }
-    const uint64_t clone_payload = clone_keys * object_bytes;
-    if (!FLAGS_allow_eviction && FLAGS_segment_bytes <= clone_payload) {
-        LOG(ERROR) << "segment_bytes=" << FLAGS_segment_bytes
-                   << " cannot hold the " << clone_payload
-                   << " bytes one clone writes; raise --segment_bytes or pass "
-                      "--allow_eviction";
-        return 2;
-    }
     uint64_t planned_ops = 0;
     uint64_t planned_put_ops = 0;
     uint64_t planned_get_ops = 0;

@@ -3,6 +3,14 @@
   "model": "qwen3.5-9b-coldfill",
   "source": "sglang_hicache_offline_capture",
   "desensitized": true,
+  "provenance": {
+    "harness": "SGLang HiCache",
+    "model": "Qwen3.5-9B",
+    "tensor_parallel": 1,
+    "page_tokens": 64,
+    "workload": "96 unique 3.8K-token prompts plus 16 reused prefixes",
+    "traffic": "cold start: L1/L2 absorb the hot prefix reads, so the L3 Master sees about 95% Put against 5% Get"
+  },
   "model_config": {
     "layers": 32,
     "full_attention_layers": 8,

@@ -10,7 +10,7 @@
   "read_hit_ratio": 0.5027,
   "prefix_probe_ratio": 0.0,
   "prefix_probe_hit_ratio": 0.0,
-  "hot_key_fraction": 0.1766,
+  "hot_key_fraction": 0.0047,
   "hot_access_prob": 0.8,
   "put_batch_pmf": [
     {

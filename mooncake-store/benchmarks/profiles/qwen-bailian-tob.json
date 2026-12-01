@@ -2,7 +2,7 @@
   "format": "mooncake-master-profile-v1",
   "model": "qwen-bailian-tob",
   "desensitized": true,
-  "source": "Alibaba Qwen Bailian usage traces, To-B",
+  "source": "Alibaba Qwen Bailian usage traces",
   "key_bytes": 64,
   "object_bytes": 24576,
   "keys_per_clone": 1000000,
@@ -10,7 +10,7 @@
   "read_hit_ratio": 0.5074,
   "prefix_probe_ratio": 0.0,
   "prefix_probe_hit_ratio": 0.0,
-  "hot_key_fraction": 0.0446,
+  "hot_key_fraction": 0.0011,
   "hot_access_prob": 0.8,
   "put_batch_pmf": [
     {
@@ -269,7 +269,7 @@
     "converter": "trace_to_profile.py",
     "version": "2",
     "trace": "qwen_traceB_blksz_16.jsonl",
-    "trace_url": "qwen_traceB_blksz_16.jsonl",
+    "trace_url": "https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/main/qwen_traceB_blksz_16.jsonl",
     "licence": "Apache-2.0",
     "trace_sha256": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59",
     "rows": 172800,
