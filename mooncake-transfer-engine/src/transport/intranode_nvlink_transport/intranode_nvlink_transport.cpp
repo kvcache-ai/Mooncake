@@ -736,10 +736,12 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
+    const uint64_t alias = reinterpret_cast<uint64_t>(addr);
     if (!remote_accessible) {
         // TransferEngine owns local ranges; only exported IPC buffers belong
         // in segment metadata, whose addresses cover entire CUDA allocations.
-        local_only_addrs_.insert((uint64_t)addr);
+        local_only_addrs_.insert(alias);
+        pending_republish_.erase(alias);
         return 0;
     }
 
@@ -759,10 +761,12 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
     // Re-registering the same address is idempotent; a new sub-range of an
     // already exported allocation takes another reference on the shared base.
-    const uint64_t alias = reinterpret_cast<uint64_t>(addr);
     const uint64_t base = static_cast<uint64_t>(base_ptr);
     const auto action = alias_tracker_.beginRegister(alias, base);
     if (action != SubAllocationAliasTracker::RegisterAction::kExportBase) {
+        // A successful registration supersedes any pending cleanup for this
+        // alias; otherwise a later unregister could skip the new registration.
+        pending_republish_.erase(alias);
         return 0;
     }
 
@@ -801,6 +805,7 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
     int rc = metadata_->addLocalMemoryBuffer(desc, true);
     if (rc == 0) {
         alias_tracker_.commitExport(base);
+        pending_republish_.erase(alias);
     } else {
         // addLocalMemoryBuffer appends the desc before publishing it; drop the
         // leftover so a failed registration leaves no stale metadata entry.
@@ -812,12 +817,35 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
 int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
                                                     bool update_metadata) {
+    return unregisterLocalMemoryInternal(addr, update_metadata, false);
+}
+
+int IntraNodeNvlinkTransport::unregisterLocalMemoryInternal(
+    void *addr, bool update_metadata, bool defer_publish_to_caller) {
     // Hold register_mutex_ through metadata removal, mirroring
     // registerLocalMemory, so a concurrent register of another sub-range
     // cannot republish the shared base in between.
     std::lock_guard<std::mutex> lock(register_mutex_);
     const uint64_t alias = reinterpret_cast<uint64_t>(addr);
     if (local_only_addrs_.erase(alias)) {
+        // Retain a retry record if a batch fails on another member or on its
+        // final publication, since the engine keeps the batch's regions.
+        if (defer_publish_to_caller) pending_republish_.insert(alias);
+        return 0;
+    }
+    if (pending_republish_.contains(alias)) {
+        // The local descriptor and alias state are already gone. A retry must
+        // only publish the committed removal; removing the base again would
+        // return ERR_ADDRESS_NOT_REGISTERED and permanently wedge the engine.
+        if (update_metadata) {
+            int rc = metadata_->updateLocalSegmentDesc();
+            if (rc) return rc;
+            pending_republish_.erase(alias);
+            return 0;
+        }
+        // A batch publishes once after all members finish. A direct caller that
+        // explicitly disables metadata updates owes no further publication.
+        if (!defer_publish_to_caller) pending_republish_.erase(alias);
         return 0;
     }
     uint64_t base = 0;
@@ -826,10 +854,22 @@ int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
         return ERR_ADDRESS_NOT_REGISTERED;
     }
     if (action == SubAllocationAliasTracker::UnregisterAction::kKeepBase) {
+        // The engine still needs a retry record if this batch's final publish
+        // fails, although this alias itself did not remove the shared base.
+        if (defer_publish_to_caller) pending_republish_.insert(alias);
         return 0;
     }
-    return metadata_->removeLocalMemoryBuffer((void *)base, isOwnDesc,
-                                              update_metadata);
+
+    int rc = metadata_->removeLocalMemoryBuffer((void *)base, isOwnDesc,
+                                                update_metadata);
+    if (rc && update_metadata) {
+        // removeLocalMemoryBuffer commits the local removal before publishing.
+        // Keep only the original alias so the next attempt republishes instead
+        // of looking for an alias/descriptor that no longer exists.
+        pending_republish_.insert(alias);
+    }
+    if (defer_publish_to_caller) pending_republish_.insert(alias);
+    return rc;
 }
 
 int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
@@ -949,10 +989,18 @@ int IntraNodeNvlinkTransport::unregisterLocalMemoryBatch(
     const std::vector<void *> &addr_list) {
     int first_error = 0;
     for (auto &addr : addr_list) {
-        int ret = unregisterLocalMemory(addr, false);
+        int ret = unregisterLocalMemoryInternal(addr, false, true);
         if (ret && !first_error) first_error = ret;
     }
     int metadata_ret = metadata_->updateLocalSegmentDesc();
+    if (!first_error && !metadata_ret) {
+        std::lock_guard<std::mutex> lock(register_mutex_);
+        for (auto &addr : addr_list) {
+            pending_republish_.erase(reinterpret_cast<uint64_t>(addr));
+        }
+    }
+    // On a partial error, keep successful aliases pending: the engine retains
+    // the batch's regions, so a later retry can still finish their cleanup.
     return first_error ? first_error : metadata_ret;
 }
 

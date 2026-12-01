@@ -59,6 +59,9 @@ class IntraNodeNvlinkTransport : public Transport {
 
     int unregisterLocalMemory(void* addr, bool update_metadata = true) override;
 
+    int unregisterLocalMemoryInternal(void* addr, bool update_metadata,
+                                      bool defer_publish_to_caller);
+
     int registerLocalMemoryBatch(const std::vector<BufferEntry>& buffer_list,
                                  const std::string& location) override;
 
@@ -102,6 +105,10 @@ class IntraNodeNvlinkTransport : public Transport {
     SubAllocationAliasTracker alias_tracker_;
     // Local-only ranges retain the caller's address without an IPC handle.
     std::unordered_set<uint64_t> local_only_addrs_;
+    // Aliases whose transport cleanup completed but whose engine-level retry
+    // may still owe metadata publication. Keyed by the original alias, not by
+    // the shared base, so siblings retain independent retry state.
+    std::unordered_set<uint64_t> pending_republish_;
 };
 
 }  // namespace mooncake
