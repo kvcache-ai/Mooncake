@@ -1382,6 +1382,34 @@ TEST_F(TransportTest, SliceCleanupRunsOnceBeforeCacheReuse) {
     EXPECT_EQ(cleanup_count, 1);
 }
 
+TEST_F(TransportTest, SliceCacheGrowsOnDemandAndStaysFifo) {
+    Transport::ThreadLocalSliceCache cache(100);
+    EXPECT_EQ(cache.capacity(), 128u);  // rounded up to a power of two
+    EXPECT_EQ(cache.slots(), 0u);       // no storage before the first free
+    std::vector<Transport::Slice*> fifo;
+    for (int i = 0; i < 64; ++i) fifo.push_back(cache.allocate());
+    for (auto* slice : fifo) cache.deallocate(slice);
+    EXPECT_EQ(cache.slots(), 64u);
+    // Recycle the 10 oldest so the full ring wraps around index 0.
+    for (int i = 0; i < 10; ++i) {
+        auto* slice = cache.allocate();
+        EXPECT_TRUE(slice->from_cache);
+        EXPECT_EQ(slice, fifo[i]);
+        cache.deallocate(slice);
+    }
+    std::rotate(fifo.begin(), fifo.begin() + 10, fifo.end());
+    // Growing the wrapped ring keeps FIFO order up to the capacity.
+    for (int i = 0; i < 64; ++i) {
+        fifo.push_back(new Transport::Slice());
+        cache.deallocate(fifo.back());
+    }
+    EXPECT_EQ(cache.slots(), 128u);
+    cache.deallocate(new Transport::Slice());  // full: deleted, not cached
+    EXPECT_EQ(cache.size(), 128u);
+    for (auto* expected : fifo) EXPECT_EQ(cache.allocate(), expected);
+    for (auto* slice : fifo) cache.deallocate(slice);
+}
+
 TEST_F(TransportTest, WriteSuccess) {
     int fd = CreateTempFile();
     ASSERT_NE(fd, -1) << "Failed to create temporary file";
@@ -2214,6 +2242,81 @@ TEST_F(TransportTest, ScatterSubmitFailurePreservesCompletedFragments) {
     EXPECT_EQ(transport->request_counts, (std::vector<size_t>{2}));
     transport->addExtraSlice();
     EXPECT_EQ(run(), (std::vector<bool>{false, false}));
+}
+
+// Finishes every task inside submit and records its request count.
+class GroupedCountingTransport : public BatchResultTransport {
+   public:
+    Status submitTransferTask(
+        const std::vector<TransferTask*>& tasks) override {
+        for (auto* task : tasks) {
+            request_counts.push_back(task->request_count);
+            task->is_finished = true;
+        }
+        return fail ? Status::InvalidArgument("synthetic submit failure")
+                    : Status::OK();
+    }
+
+    Status getTransferStatus(BatchID, size_t, TransferStatus& status) override {
+        status.s = TransferStatusEnum::COMPLETED;
+        return Status::OK();
+    }
+
+    bool supportsGroupedScatter() const override { return true; }
+
+    std::vector<size_t> request_counts;
+    bool fail = false;
+};
+
+TEST_F(TransportTest, GroupedTransferBuildsOneTaskPerGroup) {
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init(P2PHANDSHAKE, "127.0.0.1:12345"), 0);
+    auto transport = std::make_shared<GroupedCountingTransport>();
+    auto& impl = TransferEngineImplTestPeer::implementation(engine);
+    TransferEngineImplTestPeer::replaceTransports(impl,
+                                                  {{"grouped", transport}});
+    constexpr SegmentID kSegmentId = 21;
+    auto descriptor = std::make_shared<TransferMetadata::SegmentDesc>();
+    descriptor->name = "remote";
+    descriptor->protocol = "grouped";
+    impl.getMetadata()->addLocalSegment(kSegmentId, "remote",
+                                        std::move(descriptor));
+
+    constexpr size_t kRequests = 1000;
+    std::array<char, kRequests> buffer{};
+    std::vector<TransferRequest> requests;
+    for (size_t i = 0; i < kRequests; ++i)
+        requests.push_back({.opcode = TransferRequest::WRITE,
+                            .source = buffer.data() + i,
+                            .target_id = kSegmentId,
+                            .target_offset = i,
+                            .length = 1});
+    // Group ids as batchTransferSync assigns them for MC_TE_PY_TASK_GROUP.
+    auto submit = [&](size_t group, BatchID& batch_id) {
+        for (size_t i = 0; i < kRequests; ++i)
+            requests[i].task_group_id =
+                group > 1 ? 1 + i / group : TransferRequest::kNoTaskGroup;
+        transport->request_counts.clear();
+        return engine.submitGroupedTransfer(requests, batch_id);
+    };
+
+    BatchID batch_id = INVALID_BATCH_ID;
+    ASSERT_TRUE(submit(256, batch_id).ok());
+    EXPECT_EQ(transport->request_counts,
+              (std::vector<size_t>{256, 256, 256, 232}));
+    TransferStatus status;
+    ASSERT_TRUE(engine.getBatchTransferStatus(batch_id, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_TRUE(engine.freeBatchID(batch_id).ok());
+
+    // A failed submit still hands the batch back for the caller to free.
+    transport->fail = true;
+    EXPECT_FALSE(submit(256, batch_id).ok());
+    ASSERT_NE(batch_id, INVALID_BATCH_ID);
+    EXPECT_TRUE(engine.freeBatchID(batch_id).ok());
+    // An empty batch is rejected without allocating one.
+    EXPECT_FALSE(engine.submitGroupedTransfer({}, batch_id).ok());
+    EXPECT_EQ(batch_id, INVALID_BATCH_ID);
 }
 
 // Model the state left by completion events explicitly so these regressions
