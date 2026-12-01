@@ -190,6 +190,9 @@ class FilteredReplay:
             return index % nodes
         if session in self.owner and self.rng.random() < self.sticky:
             return self.owner[session]
+        # A session that misses the sticky roll moves to some other node, so a
+        # non-sticky deployment spreads one conversation over several L2
+        # caches instead of pinning it to the first node it touched.
         if session in self.owner:
             previous = self.owner[session]
             node = (previous + 1 + self.rng.randrange(nodes - 1)) % nodes
@@ -397,6 +400,9 @@ def build_profile(args, stats):
         "keys_per_clone": keys_per_clone,
         "amplify_for_100m": max(1, round(100_000_000 / keys_per_clone)),
         "read_hit_ratio": round(batch_ratio, 4),
+        # A trace records the requests that happened, so it carries no
+        # prefix-probe traffic of its own; the replay puts every batch into the
+        # read or the write branch.
         "prefix_probe_ratio": 0.0,
         "prefix_probe_hit_ratio": 0.0,
         "hot_key_fraction": hot_fraction(stats["read_access"]),

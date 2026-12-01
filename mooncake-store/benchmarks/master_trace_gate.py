@@ -406,6 +406,8 @@ def main():
         "current_read_evicted": current.get("read_evicted", 0),
         "baseline_read_evicted_keys": baseline.get("read_evicted_keys", 0),
         "current_read_evicted_keys": current.get("read_evicted_keys", 0),
+        # Only a pass counts as ok: an inconclusive metric means the delta was
+        # not separated from noise, which is not evidence of health.
         "rps_ok": rps_verdict == PASS,
         "p50_ok": all(
             metric["p50_verdict"] == PASS

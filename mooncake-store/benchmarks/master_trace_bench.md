@@ -262,7 +262,7 @@ python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
   --name fast25-toolagent \
   --out mooncake-store/benchmarks/profiles \
   --trace-block-tokens 512 --page-tokens 64 --global-share 0.5 \
-  --keys-per-clone 1000000 --source FAST25 --expect-req 50:50 --expect-key 52:48
+  --keys-per-clone 1000000 --source FAST25 --expect-req 50:50 --expect-key 45:55
 ```
 
 `--trace-block-tokens` is the trace's own block size (512 for the FAST'25
@@ -295,7 +295,7 @@ block counts as a write only when the L3 also evicted it. That is the traffic
 the L3 Master actually sees. The FAST25 traces carry no session id, so they
 support the gateway replay only.
 
-Every read and every write issues a `BatchExistKey` first, so `Get` is about 27%
+Every read and every write issues a `BatchExistKey` first, so `Get` is about 23%
 of all operations on `fast25-toolagent` and under 3% on the cold-fill profile.
 
 The cold-fill profile encodes empirical distributions extracted offline from real

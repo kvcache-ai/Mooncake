@@ -118,6 +118,10 @@ def validate_capacity(args, profile):
                 "--allow-eviction needs --eviction-high-watermark-ratio below "
                 "1.0; a 1.0 watermark never evicts"
             )
+        # A segment larger than the clone payload is never filled, so the run
+        # would cross no watermark: it measures a resident fill with the
+        # eviction path enabled, which is the comparison this run exists to
+        # avoid.
         if clone_bytes <= headroom:
             fail(
                 f"an eviction run needs --segment-bytes whose high watermark "

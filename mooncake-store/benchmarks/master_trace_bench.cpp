@@ -497,6 +497,9 @@ WorkloadPlan GeneratePlan(const ModelProfile& profile, uint64_t seed) {
     };
 
     while (next_key < profile.keys_per_clone) {
+        // read_hit_ratio is a probability per batch, not a share of keys: the
+        // key split falls out of it once the batch samplers are applied, so a
+        // profile converted from a trace must carry the batch share.
         const double r = unit(rng);
         if (next_key > 0 && r < profile.prefix_probe_ratio) {
             advance_time();
@@ -850,7 +853,7 @@ DEFINE_bool(allow_eviction, true,
             "default)");
 DEFINE_double(
     read_hit_ratio, -1.0,
-    "Override the profile read-hit share; leave unset to keep the profile");
+    "Override the per-batch read probability; leave unset to keep the profile");
 DEFINE_uint64(progress_interval_sec, 30,
               "Progress log interval in seconds; 0 disables progress logs");
 DEFINE_string(result_file, "", "Write the result JSON to this path");
@@ -883,6 +886,8 @@ int main(int argc, char** argv) {
 
     gflags::CommandLineFlagInfo ratio_flag;
     gflags::GetCommandLineFlagInfo("read_hit_ratio", &ratio_flag);
+    // NaN compares false against every bound, so the finiteness check has to
+    // come first or a NaN override would quietly become the profile value.
     if (!ratio_flag.is_default &&
         (!std::isfinite(FLAGS_read_hit_ratio) || FLAGS_read_hit_ratio < 0.0)) {
         LOG(ERROR) << "--read_hit_ratio must be a finite value >= 0";
