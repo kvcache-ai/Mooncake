@@ -3502,7 +3502,6 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
 
                 auto restored_buffer = std::make_unique<AllocatedBuffer>(
                     orphan->keepalive, buffer);
-                restored_buffer->bindSegmentLifetime(orphan->lifetime);
                 replicas.push_back(
                     Replica(desc.id, std::move(restored_buffer), desc.status));
             } else if (desc.is_nof_replica()) {
@@ -3951,9 +3950,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             orphan.charged_bytes = previous->charged_bytes;
             orphan.replicas_by_tenant = previous->replicas_by_tenant;
         } else {
-            orphan.keepalive = std::make_shared<DummyBufferAllocator>(
-                seg.segment_name, seg.transport_endpoint);
             orphan.lifetime = SegmentLifetime::Standby(already_mounted);
+            orphan.keepalive = std::make_shared<DummyBufferAllocator>(
+                seg.segment_name, seg.transport_endpoint, orphan.lifetime);
         }
         orphans.push_back(std::move(orphan));
         orphan_readable.push_back(already_mounted);
@@ -4087,7 +4086,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
 
                     auto restored_buffer = std::make_unique<AllocatedBuffer>(
                         orphan->keepalive, buffer);
-                    restored_buffer->bindSegmentLifetime(orphan->lifetime);
                     replicas.push_back(Replica(
                         desc.id, std::move(restored_buffer), desc.status));
                 } else if (desc.is_nof_replica()) {
