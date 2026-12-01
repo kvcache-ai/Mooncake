@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 ###############################################################################
-# Stage 1: build Mooncake from source and produce a Python wheel
+# Stage 1: download dependencies
 ###############################################################################
 ARG CUDA_VERSION=13.0.3
 ARG UBUNTU_VERSION=22.04
@@ -114,14 +114,14 @@ RUN cd /tmp/etcd && go mod download
 FROM system-deps AS boost-deps
 ARG GH_MIRROR
 COPY cmake/Dependencies.cmake /tmp/Dependencies.cmake
-# Prefetch and verify the pinned Boost archive before copying the source tree.
+# Prefetch and verify the pinned Boost archive.
 RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
     cmake -DGH_MIRROR="${GH_MIRROR}" -DBOOST_ARCHIVE="$BOOST_ARCHIVE" -P /tmp/Dependencies.cmake
 
 FROM system-deps AS ylt-deps
 ARG GH_MIRROR
 COPY mooncake-common/FindYLT.cmake /tmp/FindYLT.cmake
-# Prefetch and verify the pinned YLT archive before copying the source tree.
+# Prefetch and verify the pinned YLT archive.
 RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
     cmake -DGH_MIRROR="${GH_MIRROR}" -DYLT_ARCHIVE="$YLT_ARCHIVE" -P /tmp/FindYLT.cmake
 
@@ -158,9 +158,15 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/runtime" \
         --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
 COPY --from=pybind11-deps ${PYBIND11_DIR} ${PYBIND11_DIR}
+###############################################################################
+# Copy the source tree; all dependency downloads are defined above.
+###############################################################################
 COPY . .
 RUN --network=none mkdir -p extern && rm -rf extern/pybind11 && mv "$PYBIND11_DIR" extern/pybind11
 
+###############################################################################
+# Stage 2: build Mooncake and produce a Python wheel
+###############################################################################
 FROM source AS builder
 
 ARG CMAKE_BUILD_TYPE=Release
@@ -221,7 +227,7 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     python${PYTHON_VERSION} -m mooncake.pg --prebuild
 
 ###############################################################################
-# Stage 2: install the freshly built wheel into a runtime image
+# Stage 3: install runtime dependencies, the wheel, and the prebuilt PG adapter
 ###############################################################################
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
 

@@ -53,8 +53,12 @@ WRAPPER_CASES = (
 def test_go_wrapper_header_copied_to_source_dir(
     tmp_path: Path, subdir: str, target: str, header: str, generator: str
 ) -> None:
-    """Building a Go wrapper target must copy the generated header into the
-    source directory; downstream CMake code includes it from there."""
+    """Verify that each Go wrapper target copies its generated header into the
+    source directory for downstream CMake includes.
+
+    Run the real CMake recipe with a stub Go toolchain under Ninja and Unix
+    Makefiles, then check that the header appears and go.sum remains unchanged.
+    """
     source_dir = tmp_path / subdir
     shutil.copytree(REPOSITORY_ROOT / "mooncake-common" / subdir, source_dir)
     shutil.copyfile(
