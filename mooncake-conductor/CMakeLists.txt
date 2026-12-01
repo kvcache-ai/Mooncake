@@ -14,6 +14,7 @@ endif()
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(CURL REQUIRED)
 option(WITH_CONDUCTOR_GO "build Go bindings for mooncake conductor" OFF)
 option(WITH_CONDUCTOR_C_SHARED
        "build the conductor client C ABI shared library" OFF)
@@ -69,6 +70,7 @@ add_library(
   src/zmq/zmq_client.cpp
   src/kvevent/object_key_parser.cpp
   src/kvevent/config.cpp
+  src/kvevent/engine_version.cpp
   src/kvevent/event_handler.cpp
   src/kvevent/layout_event_handler.cpp
   src/kvevent/conductor_service.cpp
@@ -78,8 +80,7 @@ add_library(
 # mooncake-common headers are consumed directly instead of linking
 # mooncake_common: the helpers conductor needs (ascii_string.h,
 # integer_parser.h) are header-only, so this reuses them without taking on that
-# target's asio/yaml-cpp/yalantinglibs dependencies. Keeps the standalone build
-# resolvable against glog/JsonCpp/Threads alone.
+# target's full dependency set.
 target_include_directories(
   conductor_cpp_core
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -94,7 +95,8 @@ target_link_libraries(
          yalantinglibs::yalantinglibs
          glog::glog
          JsonCpp::JsonCpp
-         Threads::Threads)
+         Threads::Threads
+  PRIVATE CURL::libcurl)
 
 # The top-level build compiles yalantinglibs against its own asio; picking that
 # up keeps this target's coroutine HTTP server ABI-consistent with the parent.

@@ -127,9 +127,9 @@ bool ParseCacheGroup(const Json::Value& raw,
 
 }  // namespace
 
-std::vector<common::ServiceConfig> ParseConfig(int* http_server_port,
-                                               int* rpc_server_port,
-                                               size_t* max_blocks_per_context) {
+std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
+                                             int* rpc_server_port,
+                                             size_t* max_blocks_per_context) {
     const std::string config_path =
         common::LoadEnv("CONDUCTOR_CONFIG_PATH", DefaultConductorConfigPath());
 
@@ -180,7 +180,7 @@ std::vector<common::ServiceConfig> ParseConfig(int* http_server_port,
         *max_blocks_per_context = static_cast<size_t>(parsed);
     }
 
-    std::vector<common::ServiceConfig> services;
+    std::vector<StaticServiceConfig> services;
     const Json::Value& instances = cfg["kvevent_instance"];
     if (instances.isObject()) {
         for (const auto& name : instances.getMemberNames()) {
@@ -248,7 +248,13 @@ std::vector<common::ServiceConfig> ParseConfig(int* http_server_port,
                            << " error=" << profile_error;
                 continue;
             }
-            services.push_back(std::move(svc));
+            std::optional<std::string> engine_http_base_url;
+            if (svc.publisher_kind != common::PublisherKind::kMooncake &&
+                raw.isMember("engine_http_base_url")) {
+                engine_http_base_url = JsonString(raw, "engine_http_base_url");
+            }
+            services.push_back(
+                {std::move(svc), std::move(engine_http_base_url)});
         }
     }
 

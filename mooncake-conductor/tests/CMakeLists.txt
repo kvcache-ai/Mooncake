@@ -21,6 +21,7 @@ add_executable(
   zmq_client_test.cpp
   zmq_transport_test.cpp
   event_manager_test.cpp
+  engine_version_test.cpp
   conductor_service_test.cpp
   wire_types_test.cpp
   client_server_e2e_test.cpp
@@ -33,7 +34,10 @@ target_link_libraries(conductor_test PRIVATE conductor_cpp_core
 # Tests load golden vectors relative to this directory.
 target_compile_definitions(
   conductor_test
-  PRIVATE CONDUCTOR_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+  PRIVATE
+    CONDUCTOR_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+    CONDUCTOR_EXAMPLE_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../conf/conductor_config.example.jsonc"
+)
 
 add_test(NAME conductor_test COMMAND conductor_test)
 
@@ -49,11 +53,4 @@ if(TARGET mooncake_conductor_client)
     COMMAND ${CMAKE_COMMAND} -DPROGRAM=$<TARGET_FILE:conductor_c_header_test>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/repeat_client_lifecycle.cmake)
   set_tests_properties(conductor_c_lifecycle_test PROPERTIES TIMEOUT 30)
-endif()
-
-option(CONDUCTOR_BUILD_QUERY_BENCHMARK "Build the prefix-query microbenchmark"
-       OFF)
-if(CONDUCTOR_BUILD_QUERY_BENCHMARK)
-  add_executable(conductor_query_benchmark query_benchmark.cpp)
-  target_link_libraries(conductor_query_benchmark PRIVATE conductor_cpp_core)
 endif()

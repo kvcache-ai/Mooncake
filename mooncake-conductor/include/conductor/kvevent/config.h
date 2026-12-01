@@ -1,12 +1,21 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "conductor/common/types.h"
 
 namespace mooncake::conductor::kvevent {
+
+// Startup-only configuration. Do not add these fields to the RPC ServiceConfig.
+struct StaticServiceConfig {
+    common::ServiceConfig service;
+    // nullopt means a legacy config; an empty value is a configured but
+    // invalid address. Neither case prevents subscribing to KV events.
+    std::optional<std::string> engine_http_base_url;
+};
 
 // Loads the static service list from CONDUCTOR_CONFIG_PATH (default
 // ~/.mooncake/conductor_config.json).
@@ -22,7 +31,7 @@ namespace mooncake::conductor::kvevent {
 //    max_blocks_per_context field; an absent field keeps the caller's
 //    incoming value, 0 disables capacity eviction, and a negative or
 //    non-integer value logs an error and exits(1).
-std::vector<common::ServiceConfig> ParseConfig(
+std::vector<StaticServiceConfig> ParseConfig(
     int* http_server_port, int* rpc_server_port,
     size_t* max_blocks_per_context = nullptr);
 
