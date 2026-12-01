@@ -9,15 +9,17 @@ on:
     branches:
       - "main"
       - "release/**"
-    # Labels must not restart or cancel in-progress runs. Heavy jobs for
-    # non-maintainer PRs pause at `approve-heavy-ci` (protected `ci-heavy`
-    # GitHub Environment) until a required reviewer approves them, without
-    # re-running `fast-checks`.
-    types: [opened, synchronize, reopened]
+    # Labels must not restart or cancel in-progress runs (or emit skipped
+    # `CI Gate` checks on unrelated triage labels). Heavy CI for non-maintainer
+    # PRs is triggered via `/run-ci` (`ci-run-trigger.yml`), which adds the
+    # `run-ci` label and reruns this workflow on the PR merge commit. Draft PRs
+    # run fast-checks/docs-check only and start heavy CI on `ready_for_review`.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch: {}
 
 permissions:
   contents: read
+  pull-requests: read
 
 # A branch push lets the running build finish: a full run outlasts the gap
 # between merges, so cancelling on every push left main with no completed
@@ -42,6 +44,8 @@ jobs:
       store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
       macos: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.macos }}
       docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
+      run_heavy: ${{ steps.heavy_gate.outputs.run_heavy }}
+      heavy_skip_reason: ${{ steps.heavy_gate.outputs.reason }}
     steps:
     - uses: actions/checkout@v4
       with:
@@ -299,11 +303,64 @@ jobs:
         fi
       shell: bash
 
+    - name: Resolve heavy CI gate
+      id: heavy_gate
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        EVENT_NAME: ${{ github.event_name }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+
+        write_output() {
+          echo "run_heavy=$1" >> "$GITHUB_OUTPUT"
+          echo "reason=$2" >> "$GITHUB_OUTPUT"
+        }
+
+        if [ "${EVENT_NAME}" != "pull_request" ]; then
+          echo "Non-PR event (${EVENT_NAME}): heavy CI enabled."
+          write_output "true" ""
+          exit 0
+        fi
+
+        # Query live PR state as the final step of fast-checks so reruns or
+        # `/run-ci` comments made while fast-checks is running see current
+        # labels and draft status instead of the frozen webhook payload.
+        pr_json=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+        is_draft=$(jq -r '.draft // false' <<< "$pr_json")
+        has_run_ci=$(jq -r 'any((.labels // [])[]; .name == "run-ci")' <<< "$pr_json")
+        author_assoc=$(jq -r '.author_association // ""' <<< "$pr_json")
+
+        if [ "$is_draft" = "true" ]; then
+          echo "PR #${PR_NUMBER} is a draft: skipping heavy CI (fast-checks and docs-check still run)."
+          write_output "false" "draft"
+          exit 0
+        fi
+
+        case "$author_assoc" in
+          OWNER|MEMBER|COLLABORATOR)
+            echo "PR #${PR_NUMBER} author association is ${author_assoc}: heavy CI enabled."
+            write_output "true" ""
+            exit 0
+            ;;
+        esac
+
+        if [ "$has_run_ci" = "true" ]; then
+          echo "PR #${PR_NUMBER} has 'run-ci' label: heavy CI enabled."
+          write_output "true" ""
+          exit 0
+        fi
+
+        echo "PR #${PR_NUMBER} (${author_assoc:-external}) awaits a maintainer '/run-ci' comment (or 'run-ci' label) to run heavy CI."
+        write_output "false" "awaiting-run-ci"
+      shell: bash
+
   # Build the artifact tested below through the exact release wheel path. The
   # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
   build-wheel:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.src == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       python-versions: '["3.10", "3.12"]'
@@ -506,7 +563,7 @@ jobs:
   unit-tests:
     name: CTest unit tests (Python 3.12)
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.src == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.src == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
@@ -673,7 +730,7 @@ jobs:
 
   build-wheel-cu13:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.src == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       variant: cuda13
@@ -690,7 +747,7 @@ jobs:
   # x86_64 (USE_INTRA_NVLINK), so build one here instead of only at release.
   build-wheel-cu13-arm64:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.src == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       variant: cuda13
@@ -701,7 +758,7 @@ jobs:
 
   build-wheel-rocm:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.src == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/ci_rocm.yml
     with:
       # PR CI validates ROCm C++/HIP compilation, wheel repair, and smoke
@@ -711,12 +768,12 @@ jobs:
 
   build-wheel-xpu:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.src == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/ci_xpu.yml
 
   tent-ci:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.tent == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.tent == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -907,7 +964,7 @@ jobs:
   store-rs-ci:
     name: Store-RS Classic TE smoke
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.store_rs == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.store_rs == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -1033,7 +1090,7 @@ jobs:
   build-master-macos:
     name: Build mooncake_master (macOS)
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.macos == 'true'
+    if: needs.fast-checks.outputs.run_heavy == 'true' && needs.fast-checks.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -1121,6 +1178,27 @@ jobs:
           EXPECTED: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
           RESULT: ${{ needs.docs-check.result }}
         run: test "$RESULT" = "$EXPECTED"
+
+      - name: Require heavy CI when heavy paths changed
+        env:
+          RUN_HEAVY: ${{ needs.fast-checks.outputs.run_heavy }}
+          REASON: ${{ needs.fast-checks.outputs.heavy_skip_reason }}
+          NEEDS_HEAVY: >-
+            ${{
+              needs.fast-checks.outputs.src == 'true' ||
+              needs.fast-checks.outputs.tent == 'true' ||
+              needs.fast-checks.outputs.store_rs == 'true' ||
+              needs.fast-checks.outputs.macos == 'true'
+            }}
+        run: |
+          if [ "$NEEDS_HEAVY" = "true" ] && [ "$RUN_HEAVY" != "true" ]; then
+            if [ "$REASON" = "draft" ]; then
+              echo "::error::Fast checks passed. Heavy CI is skipped for draft PRs; mark the PR 'Ready for review' to run full CI."
+            else
+              echo "::error::Fast checks passed. Heavy CI is waiting for a maintainer to comment '/run-ci' (or add the 'run-ci' label and re-run all jobs)."
+            fi
+            exit 1
+          fi
 
       - name: Check source jobs
         env:

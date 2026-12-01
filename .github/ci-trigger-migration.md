@@ -6,7 +6,7 @@ to preserve hardware CI.
 
 | Old entry point | Replacement |
 | --- | --- |
-| `run-ci` label | For external fork PRs, any maintainer with write access clicks GitHub's native **Approve and run workflows** button on the PR to run **Build & Test (Linux)** (including Linux and macOS jobs). Maintainer PRs and new pushes start automatically. |
+| `run-ci` label | **Draft PRs** run `fast-checks` and `docs-check` only; heavy Linux/macOS CI starts automatically when marked **Ready for review**. For non-draft PRs, maintainer pushes (`OWNER`/`MEMBER`/`COLLABORATOR`) start full CI automatically; first-time fork contributors require clicking GitHub's native **Approve and run workflows**; returning outside contributors run `fast-checks` and `docs-check` automatically and any write-access maintainer comments `/run-ci` to add the `run-ci` label and rerun **Build & Test (Linux)** (including macOS) on the PR merge commit. |
 | `run-e2e-ci` label | In the upstream repository, open **E2E CI**, select **Run workflow**, and leave the branch set to `main`. |
 | `run-hygon-ci` label | In the upstream repository, open **Hygon HCU Build & Test**, select **Run workflow**, and leave the branch set to `main`. |
 
