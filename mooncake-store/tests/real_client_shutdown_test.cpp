@@ -295,6 +295,19 @@ TEST_F(RealClientShutdownTest,
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
 }
 
+TEST_F(RealClientShutdownTest,
+       VerifyDiskReplicaUsesOffloadReadPoolAndJoinsOnTeardown) {
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    VerifyDiskReplicaRequest req{"default", {"missing-verify-key"}};
+    auto resp = async_simple::coro::syncAwait(client->verify_disk_replica(req));
+    ASSERT_TRUE(resp.has_value());
+    ASSERT_EQ(resp->states.size(), 1u);
+    EXPECT_EQ(resp->states[0], 2u);
+    EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_EQ(client->tearDownAll(), 0);
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+}
+
 TEST_F(RealClientShutdownTest, ReinitializationAcceptsOffloadCalls) {
     ASSERT_EQ(client->tearDownAll(), 0);
     ASSERT_TRUE(client->setup_internal(config));
@@ -322,7 +335,6 @@ TEST_F(RealClientShutdownTest, LocalStreamingEndToEndAndFallbackSemantics) {
     stream_config.storage_filepath = path.string();
     stream_config.local_buffer_size = 2 * 1024 * 1024;
     stream_config.streaming_read.enabled = true;
-    stream_config.streaming_read.use_uring = false;
     stream_config.streaming_read.slot_bytes = 256 * 1024;
     stream_config.streaming_read.slots = 2;
     stream_config.streaming_read.max_fragments = 16;

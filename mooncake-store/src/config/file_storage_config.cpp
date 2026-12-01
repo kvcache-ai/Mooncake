@@ -262,11 +262,19 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
 
 bool FileStorageConfig::Validate() const {
     if ((streaming_read.enabled || streaming_read.push_enabled) &&
-        storage_backend_type == StorageBackendType::kBucket &&
-        (local_buffer_size <= 0 ||
-         !streaming_read.Validate(local_buffer_size))) {
-        LOG(ERROR) << "Invalid SSD streaming limits or staging arena size";
-        return false;
+        storage_backend_type == StorageBackendType::kBucket) {
+        constexpr uint64_t kAlign = 4096;
+        const uint64_t raw_arena =
+            local_buffer_size > 0 ? static_cast<uint64_t>(local_buffer_size)
+                                  : 0;
+        const bool align_overflow =
+            raw_arena > std::numeric_limits<uint64_t>::max() - (kAlign - 1);
+        const uint64_t aligned_arena =
+            align_overflow ? 0 : ((raw_arena + kAlign - 1) & ~(kAlign - 1));
+        if (aligned_arena == 0 || !streaming_read.Validate(aligned_arena)) {
+            LOG(ERROR) << "Invalid SSD streaming limits or staging arena size";
+            return false;
+        }
     }
     // storage_filepath may be a comma-separated multi-disk list. ValidatePath
     // stats a single path and would reject the raw list string (stat of

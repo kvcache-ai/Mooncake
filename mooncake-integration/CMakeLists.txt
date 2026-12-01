@@ -207,6 +207,28 @@ if(WITH_STORE)
       store PUBLIC transfer_engine glog::glog gflags::gflags mooncake_store
                    cachelib_memory_allocator)
   endif()
+
+  if(BUILD_UNIT_TESTS)
+    find_package(
+      Python3
+      COMPONENTS Development.Embed
+      REQUIRED)
+    add_executable(store_key_py_test tests/store_key_py_test.cpp)
+    target_include_directories(store_key_py_test
+                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # nanobind has no pybind11-style embed target; build a static helper and
+    # initialize the interpreter with the CPython C API in the test.
+    # Target name must end in "-static": nanobind_build_library keys off the
+    # name (a STATIC keyword is ignored) to choose static vs shared. Static
+    # avoids a runtime dependency on libstore_key_py_nanobind.so (CTest
+    # otherwise fails to link/start when that .so is missing or dropped by lld).
+    # The test also registers an empty NB_MODULE and imports it after
+    # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
+    nanobind_build_library(store_key_py_nanobind-static)
+    target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
+                                                     Python3::Python)
+    add_test(NAME store_key_py_test COMMAND store_key_py_test)
+  endif()
 endif()
 
 if(WITH_CONDUCTOR)

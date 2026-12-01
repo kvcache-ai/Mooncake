@@ -471,11 +471,14 @@ TEST_F(FileStorageConfigTest, StreamingReadEnvAndValidation) {
     }
 
     // OffsetAllocator rounds non-exact bin sizes up (1150976 -> 1179648) and
-    // our config helper stays in lockstep with OffsetAllocator itself.
+    // FileStorageConfig::Validate aligns local_buffer_size up to 4 KiB to
+    // match AlignedClientBufferAllocator::create().
     config.streaming_read.slots = 4;
     config.streaming_read.slot_bytes = 1150976;  // 1 MiB + 100 KiB
     config.local_buffer_size = 4 * 1150976;
     EXPECT_FALSE(config.Validate());
+    config.local_buffer_size = 4 * 1179648 - 1024;  // rounds up to 4 * 1179648
+    EXPECT_TRUE(config.Validate());
     config.local_buffer_size = 4 * 1179648;
     EXPECT_TRUE(config.Validate());
 

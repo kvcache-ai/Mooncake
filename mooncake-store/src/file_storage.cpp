@@ -1392,13 +1392,17 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     // parallel while sharing deduplicated bucket file descriptors.
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& loc = acquired->locations[i];
+        const size_t remaining_chunks =
+            config.max_chunks - batch_plan.chunks.size();
+        const size_t remaining_fragments = config.max_fragments - fragments;
+        if (remaining_chunks == 0 || remaining_fragments == 0)
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         auto result = BuildReadPlan(
             {loc.object_bytes, loc.value_file_offset, requests[i].source_offset,
              std::move(request_destinations[i])},
-            {config.slot_bytes, 1, config.max_chunks, config.max_fragments});
+            {config.slot_bytes, 1, remaining_chunks, remaining_fragments});
         if (result.error == Error::kPlanLimit ||
-            result.plan.chunks.size() >
-                config.max_chunks - batch_plan.chunks.size())
+            result.plan.chunks.size() > remaining_chunks)
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         if (result.error != Error::kOk ||
             result.plan.payload_bytes >

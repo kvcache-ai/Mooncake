@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"
 #include "environment_variables.h"
@@ -3002,6 +3003,8 @@ int RealClient::start_http_server(int port) {
     }
 
     http_server_ = std::make_unique<coro_http_server>(/*thread_num=*/1, port);
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
     http_server_->set_http_handler<GET>(
         "/health", [this](coro_http_request &req, coro_http_response &resp) {
@@ -5719,7 +5722,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             file_storage_->SupportsLocalStreamingRead()) {
             RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
             if (!inflight.ok()) {
-                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
             }
             if (CanUseLocalStreamingRestore(file_storage_.get(), local_rpc_addr,
                                             endpoint, objects)) {
@@ -10482,8 +10485,11 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    // Run SSD I/O on a dedicated thread pool so the coro_rpc IO thread is
-    // free to handle ping and other RPCs. Same heap-owned state pattern as
+    // Run blocking SSD I/O on this client's joinable OffloadReadThreadPool
+    // instead of ylt's detached process-wide global block pool, then hop back
+    // to rpc_exec unconditionally so cancellation/unwinding always finishes on
+    // the RPC I/O executor and StopOffloadReadPool() joins cleanly before
+    // FileStorage::Shutdown(). Same heap-owned state pattern as
     // batch_get_into_dummy_helper: the lambda captures only a raw pointer.
     struct CallState {
         std::vector<std::string> keys;
@@ -10615,8 +10621,13 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    if (!file_storage_) {
-        LOG(ERROR) << "verify_disk_replica called but file_storage_ is null";
+    if (!file_storage_ || !client_) {
+        LOG(ERROR) << "verify_disk_replica called but file_storage_ or client_ "
+                      "is null";
+        co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    auto *read_pool = GetOrCreateOffloadReadPool();
+    if (!read_pool) {
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     // The write path scopes offload files by the object's recorded tenant,
@@ -10665,91 +10676,97 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         state->replica_ids = *request.replica_ids;
     }
     auto *s = state.get();
-    auto try_result = co_await coro_io::post([s]() {
-        // 1 = present, 0 = the replica the reader failed on is no longer in
-        // the master's metadata (evicted here, or superseded by a
-        // replacement), 2 = the storage layer could not answer, the reader
-        // shipped no replica id to enforce, or the eviction did not go
-        // through.
-        std::vector<uint8_t> states;
-        states.reserve(s->raw_keys.size());
-        for (size_t i = 0; i < s->raw_keys.size(); ++i) {
-            auto exists = s->file_storage->Exists(s->scoped_keys[i]);
-            if (!exists) {
-                states.push_back(2);
-                continue;
-            }
-            if (*exists) {
-                states.push_back(1);
-                continue;
-            }
-            // A scoped miss is not proof of absence unless the probed scope
-            // is known to be the write scope (exact_scope). Otherwise, when
-            // the probe tenant is not "default", the file may sit under the
-            // default scope instead: with tenant isolation off every write
-            // lands there no matter what tenant the reader configured, and
-            // under isolation a different tenant's object can share the raw
-            // key. Either way the object the reader meant is indistinguishable
-            // from the one we would find, so report undetermined rather than
-            // evict a possibly healthy replica.
-            if (!s->exact_scope &&
-                s->tenant_id != TenantId::Default().value()) {
-                auto default_exists =
-                    s->file_storage->Exists(s->default_scoped_keys[i]);
-                if (!default_exists || *default_exists) {
+    auto *rpc_exec = co_await async_simple::CurrentExecutor{};
+    auto try_result = co_await coro_io::post(
+        [s]() {
+            // 1 = present, 0 = the replica the reader failed on is no longer in
+            // the master's metadata (evicted here, or superseded by a
+            // replacement), 2 = the storage layer could not answer, the reader
+            // shipped no replica id to enforce, or the eviction did not go
+            // through.
+            std::vector<uint8_t> states;
+            states.reserve(s->raw_keys.size());
+            for (size_t i = 0; i < s->raw_keys.size(); ++i) {
+                auto exists = s->file_storage->Exists(s->scoped_keys[i]);
+                if (!exists) {
                     states.push_back(2);
                     continue;
                 }
-            }
-            // The backing file is gone for good. The master scopes LOCAL_DISK
-            // eviction to the owning client, so the eviction has to happen on
-            // this side of the RPC, and it goes out under the probed tenant
-            // scope to hit the same master record the reader saw. The reader's
-            // replica id rides along as the precondition: the master evicts
-            // only if its current record is still that replica, so a
-            // replacement registered between the reader's query and this
-            // verify is left untouched (the reader re-queries and finds it).
-            // A reader that predates the id field gives us nothing to enforce,
-            // and a master that predates the conditional RPC answers with an
-            // unknown-handler error: both report undetermined rather than
-            // evict unconditionally. OBJECT_NOT_FOUND is the goal state too:
-            // the metadata is already gone.
-            if (s->replica_ids.size() <= i) {
-                states.push_back(2);
-                continue;
-            }
-            auto evicted = s->client->EvictDiskReplicaIfCurrent(
-                s->raw_keys[i], s->tenant_id, ReplicaType::LOCAL_DISK,
-                s->replica_ids[i]);
-            if (!evicted) {
-                if (evicted.error() == ErrorCode::OBJECT_NOT_FOUND) {
-                    states.push_back(0);
+                if (*exists) {
+                    states.push_back(1);
                     continue;
                 }
-                LOG(WARNING)
-                    << "Owner-side conditional eviction of dangling "
-                       "LOCAL_DISK replica failed for key="
-                    << s->raw_keys[i] << ": " << toString(evicted.error());
-                states.push_back(2);
-                continue;
+                // A scoped miss is not proof of absence unless the probed scope
+                // is known to be the write scope (exact_scope). Otherwise, when
+                // the probe tenant is not "default", the file may sit under the
+                // default scope instead: with tenant isolation off every write
+                // lands there no matter what tenant the reader configured, and
+                // under isolation a different tenant's object can share the raw
+                // key. Either way the object the reader meant is
+                // indistinguishable from the one we would find, so report
+                // undetermined rather than evict a possibly healthy replica.
+                if (!s->exact_scope &&
+                    s->tenant_id != TenantId::Default().value()) {
+                    auto default_exists =
+                        s->file_storage->Exists(s->default_scoped_keys[i]);
+                    if (!default_exists || *default_exists) {
+                        states.push_back(2);
+                        continue;
+                    }
+                }
+                // The backing file is gone for good. The master scopes
+                // LOCAL_DISK eviction to the owning client, so the eviction has
+                // to happen on this side of the RPC, and it goes out under the
+                // probed tenant scope to hit the same master record the reader
+                // saw. The reader's replica id rides along as the precondition:
+                // the master evicts only if its current record is still that
+                // replica, so a replacement registered between the reader's
+                // query and this verify is left untouched (the reader
+                // re-queries and finds it). A reader that predates the id field
+                // gives us nothing to enforce, and a master that predates the
+                // conditional RPC answers with an unknown-handler error: both
+                // report undetermined rather than evict unconditionally.
+                // OBJECT_NOT_FOUND is the goal state too: the metadata is
+                // already gone.
+                if (s->replica_ids.size() <= i) {
+                    states.push_back(2);
+                    continue;
+                }
+                auto evicted = s->client->EvictDiskReplicaIfCurrent(
+                    s->raw_keys[i], s->tenant_id, ReplicaType::LOCAL_DISK,
+                    s->replica_ids[i]);
+                if (!evicted) {
+                    if (evicted.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                        states.push_back(0);
+                        continue;
+                    }
+                    LOG(WARNING)
+                        << "Owner-side conditional eviction of dangling "
+                           "LOCAL_DISK replica failed for key="
+                        << s->raw_keys[i] << ": " << toString(evicted.error());
+                    states.push_back(2);
+                    continue;
+                }
+                if (*evicted) {
+                    LOG(WARNING)
+                        << "Owner evicted its dangling LOCAL_DISK replica "
+                           "for key="
+                        << s->raw_keys[i]
+                        << " after a reader's verify request found the "
+                           "backing file gone";
+                } else {
+                    LOG(INFO) << "Owner skipped the eviction of its LOCAL_DISK "
+                                 "replica for key="
+                              << s->raw_keys[i]
+                              << ": the master's current record is a different "
+                                 "replica, left untouched";
+                }
+                states.push_back(0);
             }
-            if (*evicted) {
-                LOG(WARNING) << "Owner evicted its dangling LOCAL_DISK replica "
-                                "for key="
-                             << s->raw_keys[i]
-                             << " after a reader's verify request found the "
-                                "backing file gone";
-            } else {
-                LOG(INFO) << "Owner skipped the eviction of its LOCAL_DISK "
-                             "replica for key="
-                          << s->raw_keys[i]
-                          << ": the master's current record is a different "
-                             "replica, left untouched";
-            }
-            states.push_back(0);
-        }
-        return states;
-    });
+            return states;
+        },
+        read_pool->executor());
+    co_await RescheduleOnExecutor{rpc_exec};
     co_return VerifyDiskReplicaResponse(std::move(try_result.value()));
 }
 
@@ -10936,7 +10953,7 @@ RealClient::batch_get_into_offload_object_internal(
         file_storage_->SupportsLocalStreamingRead()) {
         RpcDrainGuard::ScopedCall local_inflight(offload_rpc_drain_);
         if (!local_inflight.ok()) {
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         if (CanUseLocalStreamingRestore(file_storage_.get(), local_rpc_addr,
                                         target_rpc_service_addr, objects)) {
