@@ -28,6 +28,7 @@
 
 #include "allocator.h"
 #include "ha_metric_manager.h"
+#include "http_body_limit.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
 #include "types.h"
@@ -305,7 +306,10 @@ MasterAdminServer::MasterAdminServer(uint16_t http_port,
       enable_metric_reporting_(enable_metric_reporting),
       admin_token_(ReadEnvString(kAdminTokenEnv)),
       allow_insecure_key_inspection_(ReadEnvFlag(kAdminAllowInsecureEnv)),
-      http_server_(4, http_port, http_host_) {}
+      http_server_(4, http_port, http_host_) {
+    // Copied onto each connection at accept time.
+    http_server_.set_max_http_body_size(kMaxHttpBodyBytes);
+}
 
 MasterAdminServer::~MasterAdminServer() { Stop(); }
 
@@ -1144,7 +1148,12 @@ void MasterAdminServer::HandleCancelDrainJob(
         HttpCancelDrainJobResponse payload;
         payload.success = true;
         payload.job_id = UuidToString(job_id_result.value());
-        payload.status = "CANCELED";
+        auto job = service->QueryDrainJob(job_id_result.value());
+        if (job) {
+            std::ostringstream status;
+            status << job->status;
+            payload.status = status.str();
+        }
         WriteJsonResponse(resp, coro_http::status_type::ok, payload);
     });
 }
