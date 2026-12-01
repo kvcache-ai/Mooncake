@@ -220,5 +220,111 @@ TEST(SsdPipelineIo, DestructorWaitsForRunningReadAndPinsSource) {
     EXPECT_TRUE(weak_source.expired());
 }
 
+TEST(SsdExecutor, ShutdownWakesBlockedWaitSubmitWaiter) {
+    BoundedExecutor executor(1, 1);
+    Gate gate;
+    auto entered = gate.entered.get_future();
+    ASSERT_TRUE(executor.WaitSubmit([&] { gate.Wait(); }));
+    ASSERT_EQ(entered.wait_for(10s), std::future_status::ready);
+
+    // With max_outstanding=1, the in-flight task already occupies `pending==1`,
+    // so the next WaitSubmit blocks on `pending < limit` until Shutdown sets
+    // `stopping = true` and wakes it to return false.
+    std::promise<void> about_to_block;
+    auto ready = about_to_block.get_future();
+    auto blocked = std::async(std::launch::async, [&] {
+        about_to_block.set_value();
+        return executor.WaitSubmit([] {});
+    });
+    ASSERT_EQ(ready.wait_for(10s), std::future_status::ready);
+    EXPECT_EQ(blocked.wait_for(20ms), std::future_status::timeout);
+
+    std::thread unblocker([&] {
+        std::this_thread::sleep_for(20ms);
+        gate.release.set_value();
+    });
+    executor.Shutdown();
+    unblocker.join();
+    EXPECT_FALSE(blocked.get());
+}
+
+TEST(SsdPipelineIo, PropagatesReadErrnoWriteErrorAndMultiSourceRouting) {
+    class FailingReadSource final : public ReadSource {
+       public:
+        uint64_t file_bytes() const noexcept override { return 8192; }
+        ReadResult ReadAt(std::span<std::byte>, uint64_t) noexcept override {
+            return {0, Error::kIoError, EIO};
+        }
+    };
+
+    auto good_source = std::make_shared<MemorySource>(4096);
+    auto bad_source = std::make_shared<FailingReadSource>();
+    auto target = std::make_shared<CopyTarget>(8192);
+    BoundedExecutor reads(2, 8);
+    Arena arena;
+
+    auto p0 = BuildReadPlan({4096, 0, 0, {{0, 0, 4096}}}, {4096, 1, 8}).plan;
+    auto p1 = BuildReadPlan({4096, 0, 0, {{0, 4096, 4096}}}, {4096, 1, 8}).plan;
+    ReadPlan combined;
+    combined.slot_bytes = 4096;
+    combined.alignment = 1;
+    combined.payload_bytes = 8192;
+    combined.io_bytes = 8192;
+    combined.chunks.push_back(p0.chunks[0]);
+    combined.chunks.push_back(p1.chunks[0]);
+
+    std::unique_ptr<ReadPipeline> pipeline;
+    auto driver = std::make_unique<ThreadedPipelineDriver>(
+        std::vector<std::shared_ptr<ReadSource>>{good_source, bad_source},
+        std::vector<size_t>{0, 1}, target, reads, nullptr, 2);
+    pipeline = std::make_unique<ReadPipeline>(std::move(combined),
+                                              arena.buffers(), *driver);
+    ASSERT_EQ(pipeline->Start(), Error::kOk);
+
+    bool saw_eio = false;
+    while (pipeline->inflight()) {
+        IoCompletion event;
+        ASSERT_TRUE(driver->WaitForEvent(event, 10s));
+        if (event.stage == SlotStage::kReading) {
+            if (event.result == Error::kIoError && event.sys_errno == EIO) {
+                saw_eio = true;
+            }
+            (void)pipeline->ReadDrained(event.token, event.bytes, event.result);
+        } else {
+            (void)pipeline->WriteDrained(event.token, event.result);
+        }
+    }
+    EXPECT_TRUE(saw_eio);
+    EXPECT_EQ(pipeline->state(), PipelineState::kFailed);
+
+    // Also verify WriteTarget failure propagates cleanly in inline-write mode.
+    auto bad_target = std::make_shared<CopyTarget>(1024);  // too small -> kTransferError
+    auto single_plan = Plan(4096);
+    std::unique_ptr<ReadPipeline> write_fail_pipeline;
+    auto write_fail_driver = std::make_unique<ThreadedPipelineDriver>(
+        std::vector<std::shared_ptr<ReadSource>>{good_source},
+        std::vector<size_t>{0}, bad_target, reads, nullptr, 1);
+    write_fail_pipeline = std::make_unique<ReadPipeline>(
+        std::move(single_plan),
+        std::vector<SlotBuffer>{arena.buffers()[0]}, *write_fail_driver);
+    ASSERT_EQ(write_fail_pipeline->Start(), Error::kOk);
+    while (write_fail_pipeline->inflight()) {
+        IoCompletion event;
+        ASSERT_TRUE(write_fail_driver->WaitForEvent(event, 10s));
+        if (event.stage == SlotStage::kReading) {
+            EXPECT_EQ(write_fail_pipeline->ReadDrained(event.token, event.bytes,
+                                                       event.result),
+                      Error::kOk);
+        } else {
+            EXPECT_EQ(event.result, Error::kTransferError);
+            EXPECT_EQ(
+                write_fail_pipeline->WriteDrained(event.token, event.result),
+                Error::kOk);
+        }
+    }
+    EXPECT_EQ(write_fail_pipeline->state(), PipelineState::kFailed);
+    EXPECT_EQ(write_fail_pipeline->error(), Error::kTransferError);
+}
+
 }  // namespace
 }  // namespace mooncake::ssd_offload
