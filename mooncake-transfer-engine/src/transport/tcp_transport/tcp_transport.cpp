@@ -27,6 +27,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -320,6 +321,7 @@ bool validateTcpAddress(const std::shared_ptr<TransferMetadata>& metadata,
 
 TcpTransport::TcpTransport()
     : context_(nullptr),
+      registration_leases_(std::make_shared<TcpRegistrationLeases>()),
       running_(false),
       lane_state_(std::make_shared<ConnectionLaneState>()) {
     if (getenv("MC_TCP_ENABLE_CONNECTION_POOL") != nullptr) {
@@ -442,7 +444,8 @@ int TcpTransport::install(std::string& local_server_name,
         *io_pool_, tcp_port,
         [metadata = std::move(metadata)](uint64_t addr, uint64_t size) {
             return validateTcpAddress(metadata, addr, size);
-        });
+        },
+        registration_leases_);
     lane_runtime_ = std::make_shared<ConnectionLaneRuntime>(*io_pool_);
     lane_state_->runtime = lane_runtime_;
     running_ = true;
@@ -488,7 +491,11 @@ int TcpTransport::registerLocalMemory(void* addr, size_t length,
 #ifdef ENABLE_MULTI_PROTOCOL
     buffer_desc.protocol = "tcp";
 #endif
-    return metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
+    int rc = metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
+    if (rc == 0) {
+        registration_leases_->add(reinterpret_cast<uint64_t>(addr), length);
+    }
+    return rc;
 }
 
 int TcpTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
@@ -503,6 +510,11 @@ int TcpTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
             return desc.shm_name.empty();
 #endif
         };
+    // Hide the range before dropping the metadata descriptor. In-flight
+    // server copies hold a lease and finish against the original mapping;
+    // a header that was accepted earlier but has not copied yet fails its
+    // lease and must not write a replacement mapping. #6001 / #5253.
+    registration_leases_->retireAndDrain(reinterpret_cast<uint64_t>(addr));
     return metadata_->removeLocalMemoryBuffer(addr, own_desc, update_metadata);
 }
 

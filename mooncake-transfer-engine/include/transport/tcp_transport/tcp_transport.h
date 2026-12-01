@@ -52,6 +52,7 @@ namespace mooncake {
 class TransferMetadata;
 struct ClientSession;
 class TcpContext;
+class TcpRegistrationLeases;
 class TcpTransport;
 
 // A bounded pool of asio::io_context instances, each driven by its own thread.
@@ -212,6 +213,10 @@ class TcpTransport : public Transport {
 
    private:
     TcpContext *context_;
+    // Outlives accepted ServerSessions. A session holds its own shared_ptr so
+    // an in-flight copy can still release its lease after this transport
+    // starts tearing the table down.
+    std::shared_ptr<TcpRegistrationLeases> registration_leases_;
     std::atomic_bool running_;
     std::unique_ptr<TcpIoPool> io_pool_;
     size_t num_io_threads_ = 1;
