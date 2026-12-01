@@ -1,21 +1,23 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use mooncake_store_core::{
     route_reuse_identity, AllocationRouteIdentity, AllocationRouteReference,
-    AllocationRouteReferenceState, CasResult, ClientRuntimeId, ColdBackingState, NamespaceScope,
-    ObjectKey, ObjectRoute, ReplicaRoute, Result, ReuseIdentity, RouteCasRequest, RouteState,
-    RouteVersion, StoreError,
+    AllocationRouteReferenceState, CasResult, ClientRuntimeId, ColdBackingState,
+    CompatibilityDescriptor, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, Result,
+    ReuseIdentity, RouteCasRequest, RouteState, RouteVersion, StoreError,
 };
 
+use super::stored::StoredRoute;
 use crate::metrics::record_cas_outcome;
 use crate::metrics::{record_delete_marker_event, record_delete_marker_state};
 use crate::table::{DeleteMarkerSnapshot, DeleteMarkerStore, RouteGaugeSnapshot};
 use crate::{RouteAuthorityPresence, RouteAuthorityRecord};
 use crate::{RouteOwnerPage, DEFAULT_ROUTE_OWNER_PAGE_SIZE};
 
-fn route_has_materialized_cold_backing(route: &ObjectRoute) -> bool {
+fn route_has_materialized_cold_backing(route: &StoredRoute) -> bool {
     route
         .cold_backing
         .as_ref()
@@ -24,7 +26,9 @@ fn route_has_materialized_cold_backing(route: &ObjectRoute) -> bool {
 
 #[derive(Default)]
 pub(crate) struct LocalRouteTable {
-    routes: HashMap<String, ObjectRoute>,
+    routes: HashMap<String, StoredRoute>,
+    // One bounded template slot; differing descriptors retain their exact values.
+    last_compatibility: Option<Arc<CompatibilityDescriptor>>,
     owner_index: HashMap<ClientRuntimeId, BTreeSet<String>>,
     allocation_start_index: HashMap<AllocationRouteStart, BTreeSet<String>>,
     owner_epochs: HashMap<ClientRuntimeId, u64>,
@@ -76,7 +80,7 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
-        self.routes.get(&key.0).cloned()
+        self.routes.get(&key.0).map(StoredRoute::to_route)
     }
 
     pub(crate) fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
@@ -156,7 +160,7 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn list_routes(&self) -> Vec<ObjectRoute> {
-        self.routes.values().cloned().collect()
+        self.routes.values().map(StoredRoute::to_route).collect()
     }
 
     pub(crate) fn allocation_route_references(
@@ -312,7 +316,7 @@ impl LocalRouteTable {
                     snapshot_epoch: Some(snapshot_epoch),
                 });
             }
-            routes.push(route.clone());
+            routes.push(route.to_route());
         }
         Ok(RouteOwnerPage {
             routes,
@@ -326,7 +330,7 @@ impl LocalRouteTable {
             .get(scope)
             .into_iter()
             .flat_map(|keys| keys.iter())
-            .filter_map(|key| self.routes.get(key).cloned())
+            .filter_map(|key| self.routes.get(key).map(StoredRoute::to_route))
             .collect()
     }
 
@@ -335,7 +339,7 @@ impl LocalRouteTable {
             .get(reuse)
             .into_iter()
             .flat_map(|keys| keys.iter())
-            .filter_map(|key| self.routes.get(key).cloned())
+            .filter_map(|key| self.routes.get(key).map(StoredRoute::to_route))
             .collect()
     }
 
@@ -462,7 +466,7 @@ impl LocalRouteTable {
         next: Option<&ObjectRoute>,
         delete_version: Option<RouteVersion>,
     ) -> Option<RouteVersion> {
-        let old = self.routes.get(&key.0).cloned();
+        let old = self.get(key);
         let next_live =
             next.filter(|route| route.state != mooncake_store_core::RouteState::Tombstone);
         self.gauges.update(key, old.as_ref(), next_live);
@@ -477,7 +481,15 @@ impl LocalRouteTable {
                 return Some(route.version);
             }
             Some(route) => {
-                self.routes.insert(key.0.clone(), route.clone());
+                let compatibility = self
+                    .last_compatibility
+                    .as_ref()
+                    .filter(|existing| existing.as_ref() == &route.compatibility)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(route.compatibility.clone()));
+                self.last_compatibility = Some(compatibility.clone());
+                self.routes
+                    .insert(key.0.clone(), StoredRoute::new(route, compatibility));
                 if self.delete_markers.remove_if_older(key, route.version) {
                     record_delete_marker_event("superseded", 1);
                     self.record_delete_marker_state();
@@ -683,6 +695,82 @@ mod tests {
             cold_backing: None,
             nof_backing: None,
         }
+    }
+
+    #[test]
+    fn stored_routes_share_compatibility_without_sharing_returned_mutations() {
+        let first_key = ObjectKey::new("shared-compat-first");
+        let second_key = ObjectKey::new("shared-compat-second");
+        let first = test_route(&first_key, 1);
+        let second = test_route(&second_key, 2);
+        let mut table = LocalRouteTable::default();
+        table.replace(&first_key, Some(&first));
+        table.replace(&second_key, Some(&second));
+        let stored_first = &table.routes[&first_key.0];
+        let stored_second = &table.routes[&second_key.0];
+        assert!(std::ptr::eq(
+            stored_first
+                .compatibility
+                .capabilities
+                .iter()
+                .next()
+                .unwrap(),
+            stored_second
+                .compatibility
+                .capabilities
+                .iter()
+                .next()
+                .unwrap(),
+        ));
+        let mut returned = table.get(&first_key).unwrap();
+        returned.compatibility.capabilities.clear();
+        assert_eq!(table.get(&first_key), Some(first));
+        assert_eq!(table.get(&second_key), Some(second));
+    }
+
+    #[test]
+    fn stored_route_preserves_custom_compatibility_and_optional_fields() {
+        use mooncake_store_core::{ColdBackingReplica, ColdBackingRoute, NofBackingRoute};
+        let key = ObjectKey::new("custom-route");
+        let mut route = test_route(&key, 3);
+        route.namespace = Some(NamespaceScope::new("tenant", "domain", "set"));
+        route.logical_key = Some("logical".into());
+        route.canonical_key = Some("canonical".into());
+        route.sharing_scope = Some("shared".into());
+        route.qos_tier = Some("gold".into());
+        route.compatibility.store_api_minor_version = 17;
+        route
+            .compatibility
+            .capabilities
+            .insert("future-capability".into());
+        route.cold_backing = Some(ColdBackingRoute {
+            owner: route.replicas[0].owner.clone(),
+            cold_tier_id: "cold-device".into(),
+            object_locator: "opaque-locator".into(),
+            length: 100,
+            checksum: Some(42),
+            state: ColdBackingState::Materialized,
+            replicas: vec![ColdBackingReplica {
+                owner: route.replicas[0].owner.clone(),
+                cold_tier_id: "other-device".into(),
+                object_locator: "other-locator".into(),
+            }],
+        });
+        route.nof_backing = route.cold_backing.as_ref().map(NofBackingRoute::from_cold);
+        let mut table = LocalRouteTable::default();
+        table.replace(&key, Some(&route));
+        let other_key = ObjectKey::new("other-compatibility");
+        table.replace(&other_key, Some(&test_route(&other_key, 1)));
+        assert_eq!(table.get(&key), Some(route.clone()));
+        let mut newer = route.clone();
+        newer.version = RouteVersion(4);
+        newer.compatibility.capabilities.clear();
+        table.replace(&key, Some(&newer));
+        assert_eq!(table.get(&key), Some(newer));
+        table.replace(&key, Some(&route));
+        assert_eq!(table.get(&key).unwrap().version, RouteVersion(4));
+        table.replace(&key, None);
+        assert!(table.get(&key).is_none());
     }
 
     #[test]
