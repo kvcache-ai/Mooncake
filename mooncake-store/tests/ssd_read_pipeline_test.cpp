@@ -209,6 +209,45 @@ TEST(UringReadClassifier, HandlesFullShortEofRetryBudgetAndErrors) {
     EXPECT_EQ(step.error, Error::kIoError);
 }
 
+TEST(SsdReadPipeline, HandlesMixedZeroLengthSlicesAndRefillFailure) {
+    // Zero-length slices interspersed with payload slices do not consume
+    // fragments or break planning.
+    auto mixed = BuildReadPlan(
+        {8192, 0, 100, {{0, 0, 0}, {1, 0, 1024}, {2, 0, 0}, {3, 0, 2048}}},
+        {4096, 1, 8, 2});
+    ASSERT_EQ(mixed.error, Error::kOk);
+    EXPECT_EQ(mixed.plan.payload_bytes, 3072u);
+    ASSERT_EQ(mixed.plan.chunks.size(), 1u);
+    EXPECT_EQ(mixed.plan.chunks[0].fragments.size(), 2u);
+
+    // Cross-stage event (WriteDrained while slot is kReading) is rejected as
+    // kStaleEvent without corrupting state, and SubmitRead failure during
+    // refill transitions cleanly to kDraining -> kFailed.
+    Arena arena;
+    RecordingDriver driver;
+    auto plan = Plan(12000);
+    ASSERT_EQ(plan.error, Error::kOk);
+    ReadPipeline pipeline(std::move(plan.plan), arena.Buffers(), driver);
+    ASSERT_EQ(pipeline.Start(), Error::kOk);
+    ASSERT_EQ(driver.reads.size(), 2u);
+    EXPECT_EQ(pipeline.WriteDrained(driver.reads[0].token), Error::kStaleEvent);
+
+    driver.reject_read_after =
+        2;  // Fail the refill read triggered by WriteDrained
+    EXPECT_EQ(pipeline.ReadDrained(driver.reads[0].token, 4096), Error::kOk);
+    EXPECT_EQ(pipeline.WriteDrained(driver.reads[0].token), Error::kOk);
+    EXPECT_EQ(pipeline.state(), PipelineState::kDraining);
+    EXPECT_EQ(pipeline.error(), Error::kIoError);
+    EXPECT_EQ(pipeline.inflight(), 1u);
+    // Drain remaining in-flight read with explicit kIoError.
+    EXPECT_EQ(
+        pipeline.ReadDrained(driver.reads[1].token, 0, Error::kIoError),
+        Error::kOk);
+    EXPECT_EQ(pipeline.inflight(), 0u);
+    EXPECT_EQ(pipeline.state(), PipelineState::kFailed);
+    EXPECT_EQ(pipeline.error(), Error::kIoError);
+}
+
 TEST(SsdReadPipeline, StreamsRefillsAndRejectsStaleEvents) {
     Arena arena;
     RecordingDriver driver;

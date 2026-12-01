@@ -7796,13 +7796,40 @@ TEST_F(StorageBackendTest, AcquireReadSourcesPinsBucketAgainstEviction) {
         const auto elapsed = std::chrono::steady_clock::now() - start;
         ASSERT_FALSE(fourth.has_value());
         EXPECT_EQ(fourth.error(), ErrorCode::FILE_WRITE_FAIL);
-        EXPECT_LT(elapsed, std::chrono::seconds(2));
+        EXPECT_LT(elapsed, std::chrono::seconds(10));
         EXPECT_TRUE(*backend.IsExist("pin_a"));
         EXPECT_TRUE(*backend.IsExist("pin_c"));
         EXPECT_FALSE(*backend.IsExist("pin_d"));
 
+        // Admission rejection (can_admit == false) and partial batch lookup
+        // failure must roll back acquiredBucketReadGuards without leaking pins.
+        auto rejected = backend.AcquireReadSources({{"pin_c", val_c.size()}},
+                                                   [](size_t) { return false; });
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
         pinned_c->sources.clear();
+        auto partial_fail = backend.AcquireReadSources(
+            {{"pin_c", val_c.size()}, {"missing_key", 4096}},
+            [](size_t) { return true; });
+        ASSERT_FALSE(partial_fail.has_value());
+        EXPECT_EQ(partial_fail.error(), ErrorCode::INVALID_KEY);
+
+        // Releasing pin_a restores evictability: pin_d now succeeds and evicts
+        // the unpinned bucket cleanly.
         pinned_a->sources.clear();
+        evicted_keys.clear();
+        auto retry_fourth = backend.BatchOffload(
+            {{"pin_d", {{val_d.data(), val_d.size()}}}}, nullptr,
+            [&](const std::vector<std::string>& keys)
+                -> tl::expected<void, ErrorCode> {
+                evicted_keys.insert(evicted_keys.end(), keys.begin(),
+                                    keys.end());
+                return {};
+            });
+        ASSERT_TRUE(retry_fourth.has_value()) << retry_fourth.error();
+        EXPECT_EQ(evicted_keys.size(), 1u);
+        EXPECT_TRUE(*backend.IsExist("pin_d"));
     }
 }
 

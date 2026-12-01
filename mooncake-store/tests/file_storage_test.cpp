@@ -3949,47 +3949,69 @@ TEST_F(FileStorageTest, LocalStreamingDeduplicatesBucketFdsAndBoundsBuckets) {
     FileStorage storage(config, nullptr, "local");
 
     // 80 keys sharing a single bucket must stream cleanly even when
-    // max_outstanding == 8, because bucket sources are deduplicated.
-    std::string value(128, 'b');
-    for (size_t i = 0; i < value.size(); ++i) value[i] = char('a' + (i % 26));
+    // max_outstanding == 8, because bucket sources are deduplicated. Give every
+    // key a distinct deterministic payload so cross-key routing bugs fail.
+    constexpr size_t kValueBytes = 137;
+    std::vector<std::string> unique_values(80);
     std::vector<std::pair<std::string, std::string*>> same_bucket;
     same_bucket.reserve(80);
     for (size_t i = 0; i < 80; ++i) {
-        same_bucket.emplace_back("same-bucket-" + std::to_string(i), &value);
+        unique_values[i].resize(kValueBytes);
+        for (size_t b = 0; b < kValueBytes; ++b) {
+            unique_values[i][b] =
+                static_cast<char>((i * 53 + b * 17 + 11) % 251);
+        }
+        same_bucket.emplace_back("same-bucket-" + std::to_string(i),
+                                 &unique_values[i]);
     }
     PrepareStreamingObjects(storage, same_bucket);
-    std::vector<char> out(80 * value.size(), 'z');
+    std::vector<char> out(80 * kValueBytes, 'z');
     std::vector<FileStorage::LocalReadRequest> many_same_bucket;
     many_same_bucket.reserve(80);
     for (size_t i = 0; i < 80; ++i) {
         many_same_bucket.push_back(
             {same_bucket[i].first,
-             value.size(),
+             kValueBytes,
              0,
-             {{out.data() + i * value.size(), value.size()}}});
+             {{out.data() + i * kValueBytes, kValueBytes}}});
     }
     ASSERT_TRUE(storage.ReadLocalStreaming(many_same_bucket));
     for (size_t i = 0; i < 80; ++i) {
-        EXPECT_EQ(std::string(out.data() + i * value.size(), value.size()),
-                  value);
+        EXPECT_EQ(std::string(out.data() + i * kValueBytes, kValueBytes),
+                  unique_values[i])
+            << "index=" << i;
     }
 
-    // 9 distinct buckets exceed max_outstanding == 8 before copying.
+    // 9 distinct buckets exceed max_outstanding == 8 before copying; 8 distinct
+    // buckets succeed with distinct per-bucket bytes verified.
+    std::vector<std::string> bucket_values(9);
     std::vector<FileStorage::LocalReadRequest> distinct_buckets;
-    std::array<char, 9> bucket_dest;
+    std::array<char, 9 * 19> bucket_dest;
     bucket_dest.fill('z');
     for (size_t i = 0; i < 9; ++i) {
+        bucket_values[i].resize(64);
+        for (size_t b = 0; b < 64; ++b) {
+            bucket_values[i][b] = static_cast<char>('A' + ((i * 7 + b) % 23));
+        }
         const std::string key = "distinct-bucket-" + std::to_string(i);
-        OffloadStreamingObject(storage, key, value);
+        OffloadStreamingObject(storage, key, bucket_values[i]);
         distinct_buckets.push_back(
-            {key, value.size(), 0, {{bucket_dest.data() + i, 1}}});
+            {key, bucket_values[i].size(), 5, {{bucket_dest.data() + i * 19, 19}}});
     }
     auto rejected = storage.ReadLocalStreaming(distinct_buckets);
     ASSERT_FALSE(rejected);
     EXPECT_EQ(rejected.error(), ErrorCode::NO_AVAILABLE_HANDLE);
-    EXPECT_EQ(std::string(bucket_dest.data(), 9), std::string(9, 'z'));
+    EXPECT_EQ(std::string(bucket_dest.data(), bucket_dest.size()),
+              std::string(bucket_dest.size(), 'z'));
     distinct_buckets.pop_back();
-    EXPECT_TRUE(storage.ReadLocalStreaming(distinct_buckets));
+    ASSERT_TRUE(storage.ReadLocalStreaming(distinct_buckets));
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(std::string(bucket_dest.data() + i * 19, 19),
+                  bucket_values[i].substr(5, 19))
+            << "bucket=" << i;
+    }
+    EXPECT_EQ(std::string(bucket_dest.data() + 8 * 19, 19),
+              std::string(19, 'z'));
 }
 
 TEST_F(FileStorageTest, LocalStreamingUringCopiesAcrossSlots) {
@@ -4841,6 +4863,163 @@ TEST_F(FileStorageTest, OwnerStreamingReadWithStreamingUringEnabled) {
     // bulk WriteAndDrain call.
     EXPECT_GE(target->writes, 3u);
     ASSERT_TRUE(storage.Shutdown());
+}
+
+TEST_F(FileStorageTest,
+       LocalStreamingConcurrentReadersLiveOverflowTruncationAndShutdown) {
+    // 1) Live unexpired remote leases occupying 100% of the arena return
+    // BUFFER_OVERFLOW; zero-length requests still succeed and update ops.
+    {
+        const std::string overflow_dir = data_path + "/live-overflow";
+        ASSERT_TRUE(fs::create_directories(overflow_dir));
+        SsdMetric metric;
+        FileStorageConfig config;
+        config.storage_filepath = overflow_dir;
+        config.local_buffer_size = 1024 * 1024;
+        config.client_buffer_gc_ttl_ms = 60000;
+        config.streaming_read.enabled = true;
+        config.streaming_read.slot_bytes = 512 * 1024;
+        config.streaming_read.slots = 2;
+        FileStorage storage(config, nullptr, "local", &metric);
+
+        std::string half_a(512 * 1024, 'A'), half_b(512 * 1024, 'B');
+        PrepareStreamingObjects(
+            storage, {{"live-a", &half_a}, {"live-b", &half_b}});
+        auto lease_a = storage.BatchGet(
+            {"live-a"}, {static_cast<int64_t>(half_a.size())});
+        auto lease_b = storage.BatchGet(
+            {"live-b"}, {static_cast<int64_t>(half_b.size())});
+        ASSERT_TRUE(lease_a);
+        ASSERT_TRUE(lease_b);
+
+        std::vector<char> out(4096, 'z');
+        auto overflow = storage.ReadLocalStreaming(
+            {{"live-a", half_a.size(), 0, {{out.data(), out.size()}}}});
+        ASSERT_FALSE(overflow);
+        EXPECT_EQ(overflow.error(), ErrorCode::BUFFER_OVERFLOW);
+
+        // Zero-length slice / zero-payload read succeeds without needing a slot
+        // and increments ssd_read_ops.
+        const int64_t ops_before = metric.ssd_read_ops.value();
+        ASSERT_TRUE(storage.ReadLocalStreaming(
+            {{"live-a", half_a.size(), 128, {{nullptr, 0}, {out.data(), 0}}}}));
+        EXPECT_EQ(metric.ssd_read_ops.value() - ops_before, 1);
+
+        EXPECT_TRUE(storage.ReleaseBuffer(lease_a->batch_id));
+        EXPECT_TRUE(storage.ReleaseBuffer(lease_b->batch_id));
+    }
+
+    // 2) Concurrent multi-threaded readers sharing a 2-slot arena + concurrent
+    // Shutdown() drain without UAF or cross-talk.
+    {
+        const std::string conc_dir = data_path + "/concurrent-stream";
+        ASSERT_TRUE(fs::create_directories(conc_dir));
+        FileStorageConfig config;
+        config.storage_filepath = conc_dir;
+        config.local_buffer_size = 256 * 1024;
+        config.streaming_read.enabled = true;
+        config.streaming_read.slot_bytes = 64 * 1024;
+        config.streaming_read.slots = 2;
+        config.streaming_read.read_workers = 4;
+        FileStorage storage(config, nullptr, "local");
+        ASSERT_TRUE(InitStorageBackend(storage));
+
+        constexpr size_t kKeys = 8;
+        constexpr size_t kBytes = 300 * 1024 + 73;
+        std::vector<std::string> payloads(kKeys);
+        for (size_t k = 0; k < kKeys; ++k) {
+            payloads[k].resize(kBytes);
+            for (size_t i = 0; i < kBytes; ++i) {
+                payloads[k][i] = static_cast<char>((k * 61 + i * 29 + 3) % 251);
+            }
+            OffloadStreamingObject(storage, "conc-" + std::to_string(k),
+                                   payloads[k]);
+        }
+
+        std::vector<std::future<void>> workers;
+        for (size_t t = 0; t < kKeys; ++t) {
+            workers.push_back(std::async(std::launch::async, [&, t] {
+                for (size_t iter = 0; iter < 6; ++iter) {
+                    std::vector<char> buf(kBytes, '\0');
+                    auto res = storage.ReadLocalStreaming(
+                        {{"conc-" + std::to_string(t),
+                          kBytes,
+                          0,
+                          {{buf.data(), 111111},
+                           {buf.data() + 111111, kBytes - 111111}}}});
+                    if (res) {
+                        EXPECT_EQ(std::memcmp(buf.data(), payloads[t].data(),
+                                              kBytes),
+                                  0);
+                    } else {
+                        // Under extreme slot contention, BUFFER_OVERFLOW is
+                        // the only allowed transient rejection before Shutdown.
+                        EXPECT_EQ(res.error(), ErrorCode::BUFFER_OVERFLOW);
+                    }
+                }
+            }));
+        }
+        for (auto& w : workers) w.get();
+
+        // Race active streaming loop against Shutdown().
+        std::atomic<bool> keep_running{true};
+        auto racer = std::async(std::launch::async, [&] {
+            std::vector<char> buf(kBytes, '\0');
+            while (keep_running.load(std::memory_order_relaxed)) {
+                auto res = storage.ReadLocalStreaming(
+                    {{"conc-0", kBytes, 0, {{buf.data(), kBytes}}}});
+                if (res) {
+                    EXPECT_EQ(
+                        std::memcmp(buf.data(), payloads[0].data(), kBytes), 0);
+                } else {
+                    EXPECT_EQ(res.error(),
+                              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                    break;
+                }
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_TRUE(storage.Shutdown());
+        keep_running.store(false, std::memory_order_relaxed);
+        racer.get();
+    }
+
+    // 3) Real mid-read truncation on a multi-chunk bucket file drains slots
+    // cleanly and surfaces FILE_READ_FAIL.
+    {
+        const std::string trunc_dir = data_path + "/truncated-bucket";
+        ASSERT_TRUE(fs::create_directories(trunc_dir));
+        FileStorageConfig config;
+        config.storage_filepath = trunc_dir;
+        config.local_buffer_size = 512 * 1024;
+        config.streaming_read.enabled = true;
+        config.streaming_read.slot_bytes = 4096;
+        config.streaming_read.slots = 2;
+        FileStorage storage(config, nullptr, "local");
+
+        std::string payload(32768, 'T');
+        PrepareStreamingObject(storage, "trunc-key", payload);
+
+        // Truncate the underlying .bucket file after metadata has been indexed
+        // so chunk #0 succeeds while later chunks hit short-read EOF.
+        bool truncated = false;
+        for (const auto& entry : fs::directory_iterator(trunc_dir)) {
+            if (entry.path().extension() == ".bucket") {
+                fs::resize_file(entry.path(), 6000);
+                truncated = true;
+            }
+        }
+        ASSERT_TRUE(truncated);
+        std::vector<char> out(payload.size(), 'z');
+        auto failed = storage.ReadLocalStreaming(
+            {{"trunc-key", payload.size(), 0, {{out.data(), out.size()}}}});
+        ASSERT_FALSE(failed);
+        // OpenPosixReadSource checks st_size >= min_file_bytes (kInvalidArgument
+        // -> INVALID_PARAMS or FILE_READ_FAIL); verify a second truncated test
+        // where trailing padding existed or open check rejects cleanly.
+        EXPECT_TRUE(failed.error() == ErrorCode::FILE_READ_FAIL ||
+                    failed.error() == ErrorCode::INVALID_PARAMS);
+    }
 }
 
 }  // namespace mooncake

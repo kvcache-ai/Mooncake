@@ -436,6 +436,38 @@ TEST_F(FileStorageConfigTest, StreamingReadEnvAndValidation) {
         EXPECT_EQ(minimal.streaming_read.write_workers, 2u);
         EXPECT_TRUE(minimal.Validate());
 
+        // Exhaustive negative boundary checks for streaming_read knobs.
+        auto bad = minimal;
+        bad.local_buffer_size = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slot_bytes = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slot_bytes = 64ULL * 1024 * 1024 + 1;
+        bad.local_buffer_size = 256ULL * 1024 * 1024;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slots = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.slots = 65;
+        bad.streaming_read.max_outstanding = 128;
+        bad.local_buffer_size = 256ULL * 1024 * 1024;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.read_workers = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.max_outstanding = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.max_chunks = 0;
+        EXPECT_FALSE(bad.Validate());
+        bad = minimal;
+        bad.streaming_read.max_fragments = 0;
+        EXPECT_FALSE(bad.Validate());
+
         // Standalone owner-push (enabled=false, push_enabled=true) must still
         // run StreamingReadConfig::Validate() from FileStorageConfig::Validate.
         minimal.streaming_read.enabled = false;
@@ -469,6 +501,16 @@ TEST_F(FileStorageConfigTest, StreamingReadEnvAndValidation) {
                   ssd_offload::StreamingReadConfig::kPushMaxBatchObjects);
         EXPECT_TRUE(push_cfg.Validate());
     }
+
+    // Extreme inputs to OffsetAllocatorSlotBudget fail closed without UB.
+    EXPECT_EQ(ssd_offload::OffsetAllocatorSlotBudget(0, 4096),
+              (std::pair<uint64_t, uint64_t>{0, 0}));
+    EXPECT_EQ(ssd_offload::OffsetAllocatorSlotBudget(4096, 0),
+              (std::pair<uint64_t, uint64_t>{0, 0}));
+    EXPECT_EQ(ssd_offload::OffsetAllocatorSlotBudget(
+                  std::numeric_limits<size_t>::max(),
+                  std::numeric_limits<uint64_t>::max()),
+              (std::pair<uint64_t, uint64_t>{0, 0}));
 
     // OffsetAllocator rounds non-exact bin sizes up (1150976 -> 1179648) and
     // FileStorageConfig::Validate aligns local_buffer_size up to 4 KiB to
