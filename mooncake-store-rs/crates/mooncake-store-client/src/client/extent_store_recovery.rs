@@ -37,6 +37,7 @@ fn recover_extent_store_segments(
         generation: 1,
         segments: BTreeMap::new(),
         free_extents: ExtentStoreFreeExtents::default(),
+        pending_deletes: BTreeMap::new(),
         delete_journal: open_delete_journal(root)?,
     };
     let mut empty_segment_ids = Vec::new();
@@ -663,7 +664,7 @@ fn validate_extent_store_recovery_record_payload(
     Ok(())
 }
 
-fn open_delete_journal(root: &ExtentStorePath) -> Result<ExtentStoreDeleteJournal> {
+fn open_delete_journal(root: &ExtentStorePath) -> Result<Arc<ExtentStoreDeleteJournal>> {
     let meta_dir = root.join("meta");
     std::fs::create_dir_all(&meta_dir).map_err(|error| {
         StoreError::Transport(format!(
@@ -685,7 +686,21 @@ fn open_delete_journal(root: &ExtentStorePath) -> Result<ExtentStoreDeleteJourna
                 path.display()
             ))
         })?;
-    Ok(ExtentStoreDeleteJournal { file })
+    Ok(Arc::new(ExtentStoreDeleteJournal {
+        state: Mutex::new(ExtentStoreDeleteJournalState {
+            file: Some(file),
+            pending: Vec::new(),
+            next_sequence: 1,
+            durable_sequence: 0,
+            failed_through_sequence: 0,
+            last_error: None,
+            flushing: false,
+            commit_delay: EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_DELAY,
+            #[cfg(test)]
+            committed_batch_sizes: Vec::new(),
+        }),
+        commit_cv: Condvar::new(),
+    }))
 }
 
 fn delete_journal_path(root: &ExtentStorePath) -> ExtentStorePathBuf {
@@ -693,17 +708,132 @@ fn delete_journal_path(root: &ExtentStorePath) -> ExtentStorePathBuf {
 }
 
 fn append_delete_journal_record(
-    journal: &mut ExtentStoreDeleteJournal,
+    journal: &ExtentStoreDeleteJournal,
     locator: &ExtentStoreLocator,
 ) -> Result<()> {
-    let record = encode_delete_journal_record(locator);
-    journal.file.write_all(&record).map_err(|error| {
+    journal.append(locator)
+}
+
+impl ExtentStoreDeleteJournal {
+    fn append(&self, locator: &ExtentStoreLocator) -> Result<()> {
+        let record = encode_delete_journal_record(locator);
+        let mut state = self.state.lock();
+        // Bound the in-memory backlog while a batch is being collected or
+        // synced. Producers resume when the leader drains a batch.
+        while state.pending.len() >= EXTENT_STORE_DELETE_JOURNAL_MAX_PENDING_RECORDS {
+            self.commit_cv.wait(&mut state);
+        }
+        let sequence = state.next_sequence;
+        state.next_sequence = sequence.checked_add(1).ok_or_else(|| {
+            StoreError::InvalidState("extent store delete journal sequence overflow".to_string())
+        })?;
+        state.pending.push((sequence, record));
+
+        if state.flushing {
+            while state.durable_sequence < sequence
+                && state.failed_through_sequence < sequence
+            {
+                self.commit_cv.wait(&mut state);
+            }
+            return delete_journal_commit_result(&state, sequence)
+                .expect("delete journal waiter must observe a completed batch");
+        }
+
+        state.flushing = true;
+        let commit_delay = state.commit_delay;
+        drop(state);
+        // Give concurrent deletes a bounded window to join this commit. The
+        // engine lock is not held here, so the journal can collect a batch.
+        std::thread::sleep(commit_delay);
+        state = self.state.lock();
+
+        loop {
+            let batch_len = state
+                .pending
+                .len()
+                .min(EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS);
+            let batch = state.pending.drain(..batch_len).collect::<Vec<_>>();
+            let batch_last_sequence = batch
+                .last()
+                .map(|(sequence, _)| *sequence)
+                .expect("delete journal group commit must have a pending batch");
+            let Some(mut file) = state.file.take() else {
+                let error = StoreError::Transport(
+                    "extent store delete journal file is unavailable".to_string(),
+                );
+                state.failed_through_sequence =
+                    state.failed_through_sequence.max(batch_last_sequence);
+                state.last_error = Some(error.to_string());
+                state.pending.clear();
+                state.flushing = false;
+                self.commit_cv.notify_all();
+                return Err(error);
+            };
+            drop(state);
+
+            let result = persist_delete_journal_batch(&mut file, &batch);
+            state = self.state.lock();
+            state.file = Some(file);
+
+            if let Err(error) = result {
+                let failed_through = state
+                    .pending
+                    .last()
+                    .map(|(sequence, _)| *sequence)
+                    .unwrap_or(batch_last_sequence)
+                    .max(batch_last_sequence);
+                state.failed_through_sequence = state.failed_through_sequence.max(failed_through);
+                state.last_error = Some(error.to_string());
+                state.pending.clear();
+                state.flushing = false;
+                self.commit_cv.notify_all();
+                return Err(error);
+            }
+
+            state.durable_sequence = state.durable_sequence.max(batch_last_sequence);
+            #[cfg(test)]
+            state.committed_batch_sizes.push(batch.len());
+            self.commit_cv.notify_all();
+            if state.pending.is_empty() {
+                state.flushing = false;
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn persist_delete_journal_batch(
+    file: &mut ExtentStoreFile,
+    batch: &[(u64, [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN])],
+) -> Result<()> {
+    let mut bytes = Vec::with_capacity(batch.len() * EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN);
+    for (_, record) in batch {
+        bytes.extend_from_slice(record);
+    }
+    file.write_all(&bytes).map_err(|error| {
         StoreError::Transport(format!("failed to write extent store delete journal: {error}"))
     })?;
-    journal.file.sync_data().map_err(|error| {
+    file.sync_data().map_err(|error| {
         StoreError::Transport(format!("failed to sync extent store delete journal: {error}"))
     })?;
     Ok(())
+}
+
+fn delete_journal_commit_result(
+    state: &ExtentStoreDeleteJournalState,
+    sequence: u64,
+) -> Option<Result<()>> {
+    if state.durable_sequence >= sequence {
+        return Some(Ok(()));
+    }
+    if state.failed_through_sequence >= sequence {
+        let detail = state
+            .last_error
+            .as_deref()
+            .unwrap_or("extent store delete journal commit failed");
+        return Some(Err(StoreError::Transport(detail.to_string())));
+    }
+    None
 }
 
 fn encode_delete_journal_record(locator: &ExtentStoreLocator) -> [u8; EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN] {

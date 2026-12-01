@@ -303,6 +303,88 @@
     }
 
     #[test]
+    fn extent_store_concurrent_deletes_group_commit_and_recover() {
+        let root = test_extent_store_root("delete-group-commit");
+        let payload = vec![0x5au8; 128];
+        let delete_count = 32;
+        let engine = Arc::new(
+            ExtentStoreEngine::new_with_segment_size(
+                root.path(),
+                EXTENT_STORE_ALIGNMENT * (delete_count as u64 + 2),
+            )
+            .expect("extent store should start"),
+        );
+        let locators = (0..delete_count)
+            .map(|index| {
+                engine
+                    .put(&format!("logical/group-delete/{index}"), &payload)
+                    .expect("extent store write should succeed")
+            })
+            .collect::<Vec<_>>();
+        let journal = engine.inner.lock().delete_journal.clone();
+        journal.state.lock().commit_delay = std::time::Duration::from_millis(250);
+
+        let barrier = Arc::new(std::sync::Barrier::new(delete_count));
+        let handles = locators
+            .clone()
+            .into_iter()
+            .map(|locator| {
+                let engine = Arc::clone(&engine);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    engine.delete(&locator)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_pending = false;
+        loop {
+            let pending = journal.state.lock().pending.len();
+            saw_pending |= pending > 0;
+            if pending == delete_count {
+                journal.commit_cv.notify_all();
+            }
+            if saw_pending && pending == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "concurrent deletes did not reach the journal batch"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for handle in handles {
+            assert!(handle.join().expect("delete thread should finish").expect("delete should succeed"));
+        }
+        let batches = journal.state.lock().committed_batch_sizes.clone();
+        assert_eq!(batches.iter().sum::<usize>(), delete_count);
+        assert!(
+            batches.iter().any(|size| *size > 1),
+            "concurrent deletes should share a journal commit"
+        );
+        assert!(
+            engine.inner.lock().pending_deletes.is_empty(),
+            "concurrent deletes should release every pending extent"
+        );
+        drop(journal);
+        drop(engine);
+
+        let recovered = ExtentStoreEngine::new_with_segment_size(
+            root.path(),
+            EXTENT_STORE_ALIGNMENT * (delete_count as u64 + 2),
+        )
+        .expect("extent store should restart after concurrent deletes");
+        for locator in locators {
+            assert!(
+                recovered.get(&locator, payload.len() as u64).is_err(),
+                "recovered delete journal must suppress the object"
+            );
+        }
+    }
+
+    #[test]
     fn extent_store_recovery_removes_fully_dead_sealed_segment() {
         let root = test_extent_store_root("delete-sealed-restart");
         let segment_size = EXTENT_STORE_ALIGNMENT * 2;
