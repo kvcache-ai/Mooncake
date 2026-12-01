@@ -35,16 +35,23 @@ def run_model(args, model, index, extra):
         f"--current-port={base_port + 1}",
         f"--runs={args.runs}",
     ] + extra
+    # A gate.json left by an earlier attempt would be read as this run's verdict.
+    gate_path = result_dir / "gate.json"
+    gate_path.unlink(missing_ok=True)
     print(f"run_suite: {model} on ports {base_port}/{base_port + 1}")
     completed = subprocess.run(command, cwd=args.workdir, check=False)
     gate = {}
-    gate_path = result_dir / "gate.json"
     if gate_path.is_file():
         gate = json.loads(gate_path.read_text(encoding="utf-8"))
+    verdict = gate.get("verdict", "invalid")
+    if completed.returncode not in (0, 1, 3) or not gate:
+        # The runner exits 2 for usage and accounting failures, which is never
+        # a measurement; anything else without a gate file is equally void.
+        verdict = "invalid"
     return {
         "model": model,
         "exit": completed.returncode,
-        "verdict": gate.get("verdict", "invalid"),
+        "verdict": verdict,
         "result_dir": str(result_dir),
         "gate": gate,
     }
@@ -60,12 +67,10 @@ def main():
     parser.add_argument("--base-port", type=int, default=50100)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--workdir", default=str(Path.cwd()))
-    parser.add_argument(
-        "runner_args",
-        nargs=argparse.REMAINDER,
-        help="extra arguments passed to the runner",
-    )
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()
+    # A leading -- is documentation, not a runner argument.
+    if extra and extra[0] == "--":
+        extra = extra[1:]
 
     models = [name.strip() for name in args.models.split(",") if name.strip()]
     if not models:
@@ -75,7 +80,7 @@ def main():
     if not args.runner.is_file():
         fail(f"runner not found: {args.runner}")
 
-    extra = [item for item in args.runner_args if item != "--"]
+    extra = [item for item in extra if item != "--"]
     args.suite_result_dir.mkdir(parents=True, exist_ok=True)
     reports = []
     for index, model in enumerate(models):

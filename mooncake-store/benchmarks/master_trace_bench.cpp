@@ -836,8 +836,8 @@ DEFINE_uint64(object_bytes, 0,
               "Allocated bytes per object; 0 uses the profile default");
 DEFINE_uint64(rpc_timeout_ms, 60000,
               "Per-request Master RPC timeout; 0 leaves the environment value");
-DEFINE_uint64(segment_bytes, 4 * GiB,
-              "Capacity of each clone segment; the default fills past the "
+DEFINE_uint64(segment_bytes, 16 * GiB,
+              "Capacity of each clone segment; the default is filled past the "
               "high watermark so eviction runs");
 DEFINE_string(key_prefix, "tracebench", "Object key prefix");
 DEFINE_string(segment_prefix, "tracebench", "Segment name prefix");
@@ -883,8 +883,9 @@ int main(int argc, char** argv) {
 
     gflags::CommandLineFlagInfo ratio_flag;
     gflags::GetCommandLineFlagInfo("read_hit_ratio", &ratio_flag);
-    if (!ratio_flag.is_default && FLAGS_read_hit_ratio < 0.0) {
-        LOG(ERROR) << "--read_hit_ratio must be >= 0";
+    if (!ratio_flag.is_default &&
+        (!std::isfinite(FLAGS_read_hit_ratio) || FLAGS_read_hit_ratio < 0.0)) {
+        LOG(ERROR) << "--read_hit_ratio must be a finite value >= 0";
         return 2;
     }
 

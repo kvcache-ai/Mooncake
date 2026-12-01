@@ -78,7 +78,7 @@ def latency_stats(report, op, path):
     return p50, p95, p99
 
 
-def spread_pct(values):
+def numeric_samples(values):
     if not isinstance(values, list):
         return None
     samples = [
@@ -88,12 +88,26 @@ def spread_pct(values):
         and not isinstance(value, bool)
         and math.isfinite(float(value))
     ]
-    if len(samples) < 3:
+    return samples if len(samples) >= 3 else None
+
+
+def spread_pct(values):
+    samples = numeric_samples(values)
+    if samples is None:
         return None
     middle = statistics.median(samples)
     if middle <= 0:
         return None
     return (max(samples) - min(samples)) / middle * 100.0
+
+
+def abs_spread(values):
+    # Absolute spread in the metric's own unit: on a small percentage the
+    # relative form inflates run-to-run noise into a wide tolerance.
+    samples = numeric_samples(values)
+    if samples is None:
+        return None
+    return max(samples) - min(samples)
 
 
 def combine_spread(*values):
@@ -331,8 +345,8 @@ def main():
     cur_evicted = read_evicted_pct(current)
     evicted_verdict = PASS
     evicted_spread = combine_spread(
-        spread_pct(baseline.get("runs_read_evicted_pct")),
-        spread_pct(current.get("runs_read_evicted_pct")),
+        abs_spread(baseline.get("runs_read_evicted_pct")),
+        abs_spread(current.get("runs_read_evicted_pct")),
     )
     evicted_delta = abs(cur_evicted - base_evicted)
     if allow_eviction:
@@ -394,12 +408,12 @@ def main():
         "current_read_evicted_keys": current.get("read_evicted_keys", 0),
         "rps_ok": rps_verdict == PASS,
         "p50_ok": all(
-            metric["p50_verdict"] != REGRESSION
+            metric["p50_verdict"] == PASS
             for metric in op_metrics.values()
             if metric["gated"]
         ),
         "p99_ok": all(
-            metric["p99_verdict"] != REGRESSION
+            metric["p99_verdict"] == PASS
             for metric in op_metrics.values()
             if metric["gated"]
         ),

@@ -1,0 +1,314 @@
+{
+  "format": "mooncake-master-profile-v1",
+  "model": "freeinference-agent",
+  "desensitized": true,
+  "source": "FreeInference agentic trace, 2026-08-30",
+  "key_bytes": 64,
+  "object_bytes": 24576,
+  "keys_per_clone": 1000000,
+  "amplify_for_100m": 100,
+  "read_hit_ratio": 0.331,
+  "prefix_probe_ratio": 0.0,
+  "prefix_probe_hit_ratio": 0.0,
+  "hot_key_fraction": 0.563,
+  "hot_access_prob": 0.8,
+  "put_batch_pmf": [
+    {
+      "size": 8,
+      "weight": 24797
+    },
+    {
+      "size": 31,
+      "weight": 2949
+    },
+    {
+      "size": 54,
+      "weight": 977
+    },
+    {
+      "size": 76,
+      "weight": 500
+    },
+    {
+      "size": 98,
+      "weight": 294
+    },
+    {
+      "size": 121,
+      "weight": 176
+    },
+    {
+      "size": 142,
+      "weight": 117
+    },
+    {
+      "size": 167,
+      "weight": 90
+    },
+    {
+      "size": 187,
+      "weight": 84
+    },
+    {
+      "size": 211,
+      "weight": 67
+    },
+    {
+      "size": 236,
+      "weight": 65
+    },
+    {
+      "size": 262,
+      "weight": 43
+    },
+    {
+      "size": 293,
+      "weight": 48
+    },
+    {
+      "size": 324,
+      "weight": 40
+    },
+    {
+      "size": 352,
+      "weight": 34
+    },
+    {
+      "size": 382,
+      "weight": 44
+    },
+    {
+      "size": 423,
+      "weight": 44
+    },
+    {
+      "size": 463,
+      "weight": 38
+    },
+    {
+      "size": 501,
+      "weight": 36
+    },
+    {
+      "size": 530,
+      "weight": 34
+    },
+    {
+      "size": 564,
+      "weight": 33
+    },
+    {
+      "size": 596,
+      "weight": 34
+    },
+    {
+      "size": 639,
+      "weight": 31
+    },
+    {
+      "size": 677,
+      "weight": 37
+    },
+    {
+      "size": 725,
+      "weight": 31
+    },
+    {
+      "size": 768,
+      "weight": 31
+    },
+    {
+      "size": 808,
+      "weight": 30
+    },
+    {
+      "size": 854,
+      "weight": 24
+    },
+    {
+      "size": 907,
+      "weight": 25
+    },
+    {
+      "size": 963,
+      "weight": 27
+    },
+    {
+      "size": 1024,
+      "weight": 1265
+    }
+  ],
+  "get_batch_pmf": [
+    {
+      "size": 15,
+      "weight": 1744
+    },
+    {
+      "size": 48,
+      "weight": 1256
+    },
+    {
+      "size": 80,
+      "weight": 922
+    },
+    {
+      "size": 112,
+      "weight": 809
+    },
+    {
+      "size": 144,
+      "weight": 631
+    },
+    {
+      "size": 176,
+      "weight": 536
+    },
+    {
+      "size": 208,
+      "weight": 443
+    },
+    {
+      "size": 240,
+      "weight": 411
+    },
+    {
+      "size": 272,
+      "weight": 375
+    },
+    {
+      "size": 305,
+      "weight": 320
+    },
+    {
+      "size": 337,
+      "weight": 326
+    },
+    {
+      "size": 368,
+      "weight": 267
+    },
+    {
+      "size": 400,
+      "weight": 244
+    },
+    {
+      "size": 432,
+      "weight": 241
+    },
+    {
+      "size": 464,
+      "weight": 208
+    },
+    {
+      "size": 496,
+      "weight": 195
+    },
+    {
+      "size": 528,
+      "weight": 182
+    },
+    {
+      "size": 561,
+      "weight": 194
+    },
+    {
+      "size": 594,
+      "weight": 156
+    },
+    {
+      "size": 626,
+      "weight": 163
+    },
+    {
+      "size": 657,
+      "weight": 160
+    },
+    {
+      "size": 692,
+      "weight": 133
+    },
+    {
+      "size": 726,
+      "weight": 123
+    },
+    {
+      "size": 759,
+      "weight": 126
+    },
+    {
+      "size": 795,
+      "weight": 97
+    },
+    {
+      "size": 829,
+      "weight": 130
+    },
+    {
+      "size": 863,
+      "weight": 102
+    },
+    {
+      "size": 897,
+      "weight": 114
+    },
+    {
+      "size": 930,
+      "weight": 97
+    },
+    {
+      "size": 961,
+      "weight": 95
+    },
+    {
+      "size": 994,
+      "weight": 93
+    },
+    {
+      "size": 1024,
+      "weight": 4965
+    }
+  ],
+  "prefix_probe_pmf": [
+    {
+      "size": 1,
+      "weight": 1
+    }
+  ],
+  "arrival_us": {
+    "intra_burst_p50": 11665500,
+    "intra_burst_p99": 1136395840,
+    "burst_gap_prob": 0.1477,
+    "burst_gap_us": 1136395840
+  },
+  "block_tokens": 64,
+  "provenance": {
+    "converter": "trace_to_profile.py",
+    "version": "2",
+    "trace": "freeinference-2026-08-30.jsonl.zst",
+    "trace_url": "release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst",
+    "licence": "CC BY 4.0",
+    "trace_sha256": "ed887579fc11e6c983a3b23cd40b8e4688b9209cccfa7c9d2130208c1f81b4cd",
+    "rows": 30816,
+    "format": "freeinference",
+    "timestamp_unit": "ms",
+    "session_limit": null,
+    "max_batch_keys": 1024,
+    "trace_block_tokens": 16,
+    "page_tokens": 64,
+    "page_scale": 0.25,
+    "keys_per_clone": 1000000,
+    "replay_write_keys": 2162653,
+    "read_share_key": 0.786,
+    "read_share_batch": 0.331,
+    "read_share_req": 0.2619,
+    "mean_get_batch": 500.96,
+    "mean_put_batch": 67.49,
+    "session_field": "session_id",
+    "replay": "l3-filter",
+    "nodes": 8,
+    "local_share": 0.03,
+    "sticky": 0.65,
+    "global_share": 0.5,
+    "seed": 42
+  }
+}

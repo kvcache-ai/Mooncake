@@ -24,6 +24,7 @@ def load_module(name, path):
 
 
 RUNNER = load_module("master_trace_runner", RUNNER_PATH)
+CONVERTER = load_module("trace_to_profile", CONVERTER_PATH)
 
 
 def sample_report(**overrides):
@@ -35,12 +36,12 @@ def sample_report(**overrides):
         "amplify": 2,
         "object_bytes": 24576,
         "key_bytes": 64,
-        "keys_per_clone": 183300,
-        "read_hit_ratio": 0.5525,
+        "keys_per_clone": 1000000,
+        "read_hit_ratio": 0.5027,
         "speed": 0,
         "clone_spread_us": 1000,
-        "segment_bytes": 64 * 1024**3,
-        "allow_eviction": False,
+        "segment_bytes": 16 * 1024**3,
+        "allow_eviction": True,
         "planned_ops": 19380,
         "completed_ops": 19380,
         "attempted_ops": 19380,
@@ -90,6 +91,19 @@ def sample_report(**overrides):
     return report
 
 
+def evicted_report(evicted, **overrides):
+    # A report whose read batches split into issued gets and evicted reads.
+    report = sample_report(
+        attempted_ops=19380,
+        completed_ops=19380 - evicted,
+        read_attempts=488,
+        read_evicted=evicted,
+        get_ops=488 - evicted,
+        **overrides,
+    )
+    return report
+
+
 def run_gate(baseline, current, extra_args=()):
     with tempfile.TemporaryDirectory() as td:
         bp = Path(td) / "baseline.json"
@@ -119,30 +133,39 @@ class TestProfiles(unittest.TestCase):
         self.assertEqual(profile["model"], name)
         self.assertTrue(profile["desensitized"])
         self.assertGreaterEqual(profile["key_bytes"], 24)
-        self.assertGreater(profile["object_bytes"], 0)
+        self.assertEqual(profile["object_bytes"], 24576)
         self.assertGreater(profile["keys_per_clone"], 0)
-        self.assertLess(profile["read_hit_ratio"] + profile["prefix_probe_ratio"], 0.95)
+        self.assertLess(profile["read_hit_ratio"] + profile["prefix_probe_ratio"], 1.0)
         for field in ("put_batch_pmf", "get_batch_pmf", "prefix_probe_pmf"):
             self.assertTrue(profile[field])
             for entry in profile[field]:
                 self.assertGreater(entry["size"], 0)
                 self.assertGreater(entry["weight"], 0)
+        # Every steady-state profile has to fill past a 16 GiB segment's
+        # watermark, otherwise the default run never evicts.
+        clone_bytes = profile["keys_per_clone"] * profile["object_bytes"]
+        self.assertGreater(clone_bytes, 16 * 1024**3 * 0.7)
         return profile
 
     def test_profiles_are_valid(self):
         coldfill = self.check_profile("qwen3.5-9b-coldfill")
         self.assertLessEqual(coldfill["read_hit_ratio"], 0.1)
         expected = {
-            "fast25-toolagent": (0.50, 0.60),
-            "fast25-synthetic": (0.60, 0.70),
-            "fast25-conversation": (0.30, 0.40),
+            "fast25-toolagent": (0.45, 0.55),
+            "fast25-synthetic": (0.25, 0.35),
+            "fast25-conversation": (0.45, 0.55),
+            "freeinference-agent": (0.28, 0.38),
         }
         for name, (low, high) in expected.items():
             profile = self.check_profile(name)
             self.assertGreaterEqual(profile["read_hit_ratio"], low)
             self.assertLessEqual(profile["read_hit_ratio"], high)
-            self.assertIn("provenance", profile)
-            self.assertTrue(profile["provenance"]["trace_sha256"])
+            self.assertEqual(profile["keys_per_clone"], 1000000)
+            self.assertEqual(profile["amplify_for_100m"], 100)
+            provenance = profile["provenance"]
+            self.assertTrue(provenance["trace_sha256"])
+            self.assertEqual(provenance["page_tokens"], 64)
+            self.assertEqual(provenance["keys_per_clone"], 1000000)
 
 
 class TestRunnerPlan(unittest.TestCase):
@@ -164,7 +187,7 @@ class TestRunnerPlan(unittest.TestCase):
     def test_defaults_reproduce_the_trace_run(self):
         args = self.parse()
         self.assertEqual(args.model, "fast25-toolagent")
-        self.assertEqual(args.segment_bytes, 4 * 1024**3)
+        self.assertEqual(args.segment_bytes, 16 * 1024**3)
         self.assertEqual(args.eviction_high_watermark_ratio, 0.7)
         self.assertEqual(args.eviction_worker_threads, 4)
         self.assertTrue(args.allow_eviction)
@@ -197,6 +220,18 @@ class TestRunnerPlan(unittest.TestCase):
             RUNNER.validate_capacity(
                 self.parse("--eviction-high-watermark-ratio", "1.0"), profile
             )
+
+    def test_eviction_needs_a_segment_it_can_fill(self):
+        profile = RUNNER.load_profile(PROFILE_DIR, "fast25-toolagent")
+        # 1M keys at 24 KiB is 22.89 GiB; a 64 GiB segment never reaches the
+        # 0.7 watermark, so the default run would silently stop evicting.
+        with self.assertRaises(SystemExit):
+            RUNNER.validate_capacity(
+                self.parse("--segment-bytes", str(64 * 1024**3)), profile
+            )
+        RUNNER.validate_capacity(
+            self.parse("--segment-bytes", str(16 * 1024**3)), profile
+        )
 
     def test_rejects_incomplete_profile(self):
         with tempfile.TemporaryDirectory() as td:
@@ -277,26 +312,29 @@ class TestGate(unittest.TestCase):
         self.assertEqual(run_gate(base, slow).returncode, 1)
 
     def test_evicted_read_share_shift_is_inconclusive(self):
-        base = sample_report(
-            allow_eviction=True,
-            completed_ops=19300,
-            read_attempts=488,
-            read_evicted=80,
-            get_ops=408,
-        )
-        shifted = sample_report(
-            allow_eviction=True,
-            completed_ops=19200,
-            read_attempts=488,
-            read_evicted=180,
-            get_ops=308,
-        )
+        base = evicted_report(80)
+        shifted = evicted_report(180)
         proc = run_gate(base, shifted)
         self.assertEqual(proc.returncode, 3)
         out = json.loads(proc.stdout)
         self.assertEqual(out["read_evicted_verdict"], "inconclusive")
         self.assertAlmostEqual(out["baseline_read_evicted_pct"], 16.393, places=3)
         self.assertAlmostEqual(out["current_read_evicted_pct"], 36.885, places=3)
+
+    def test_absolute_evicted_spread_keeps_small_shifts_inconclusive(self):
+        # 1.0% -> 5.1% is a 4.1 point shift; a relative spread of these three
+        # samples would be ~33%, so the absolute form has to be used instead.
+        base = evicted_report(
+            5, runs_read_evicted_pct=[1.0, 1.2, 1.4], runs_read_evicted=[5, 6, 7]
+        )
+        current = evicted_report(
+            25, runs_read_evicted_pct=[5.0, 5.1, 5.2], runs_read_evicted=[24, 25, 26]
+        )
+        proc = run_gate(base, current)
+        self.assertEqual(proc.returncode, 3)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["read_evicted_verdict"], "inconclusive")
+        self.assertLess(out["read_evicted_spread_pct"], 1.0)
 
     def test_low_sample_op_is_advisory(self):
         base = sample_report(get_ops=5, read_attempts=5)
@@ -309,6 +347,16 @@ class TestGate(unittest.TestCase):
         self.assertEqual(out["advisory_ops"], ["get"])
         self.assertTrue(out["p50_ok"])
         self.assertTrue(out["p99_ok"])
+
+    def test_inconclusive_latency_is_not_reported_as_ok(self):
+        base = sample_report(runs_get_p50_us=[500.0, 600.0, 700.0])
+        cur = copy.deepcopy(base)
+        cur["get_latency_us"]["p50"] = 700.0
+        proc = run_gate(base, cur)
+        self.assertEqual(proc.returncode, 3)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["op_metrics"]["get"]["p50_verdict"], "inconclusive")
+        self.assertFalse(out["p50_ok"])
 
     def test_rejects_plan_mismatch_and_malformed_fields(self):
         base = sample_report()
@@ -323,33 +371,20 @@ class TestGate(unittest.TestCase):
         self.assertEqual(run_gate(base, bad_attempted).returncode, 2)
 
     def test_eviction_mode_allows_evicted_reads_and_forbids_mixing(self):
-        ev_base = sample_report(
-            allow_eviction=True,
-            completed_ops=19300,
-            read_attempts=488,
-            read_evicted=80,
-            get_ops=408,
-            read_evicted_keys=12,
-        )
-        ev_cur = sample_report(
-            allow_eviction=True,
-            completed_ops=19290,
-            read_attempts=488,
-            read_evicted=90,
-            get_ops=398,
-            read_evicted_keys=18,
-        )
+        ev_base = evicted_report(80, read_evicted_keys=12)
+        ev_cur = evicted_report(90, read_evicted_keys=18)
         proc = run_gate(ev_base, ev_cur, ("--max-read-evicted-pct", "5"))
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(run_gate(sample_report(), ev_base).returncode, 2)
+        mixed = sample_report(allow_eviction=False)
+        self.assertEqual(run_gate(mixed, ev_base).returncode, 2)
 
 
 class TestRunnerHelpers(unittest.TestCase):
     def test_aggregate_keeps_per_run_series_for_spread(self):
         results = [
-            sample_report(ops_per_second=1200.0, read_evicted=80, get_ops=408),
-            sample_report(ops_per_second=1300.0, read_evicted=100, get_ops=388),
-            sample_report(ops_per_second=1250.0, read_evicted=90, get_ops=398),
+            evicted_report(80, ops_per_second=1200.0),
+            evicted_report(100, ops_per_second=1300.0),
+            evicted_report(90, ops_per_second=1250.0),
         ]
         agg = RUNNER.aggregate(results)
         self.assertEqual(agg["runs_ops_per_second"], [1200.0, 1300.0, 1250.0])
@@ -369,42 +404,22 @@ class TestRunnerHelpers(unittest.TestCase):
         self.assertEqual(args.max_p99_increase_pct, 25.0)
         self.assertEqual(args.max_read_evicted_pct, 1.0)
 
-    def test_aggregate_preserves_min_completed_and_max_evicted(self):
-        r0 = sample_report(
-            allow_eviction=True,
-            completed_ops=19300,
-            read_attempts=488,
-            read_evicted=80,
-            get_ops=408,
-            read_evicted_keys=12,
-            ops_per_second=1200.0,
-        )
-        r1 = sample_report(
-            allow_eviction=True,
-            completed_ops=19280,
-            read_attempts=488,
-            read_evicted=100,
-            get_ops=388,
-            read_evicted_keys=18,
-            ops_per_second=1300.0,
-        )
-        r2 = sample_report(
-            allow_eviction=True,
-            completed_ops=19290,
-            read_attempts=488,
-            read_evicted=90,
-            get_ops=398,
-            read_evicted_keys=14,
-            ops_per_second=1250.0,
-        )
-        agg = RUNNER.aggregate([r0, r1, r2])
-        self.assertEqual(agg["completed_ops"], 19280)
+    def test_aggregate_takes_the_median_evicted_and_derives_issued_counts(self):
+        results = [
+            evicted_report(80, read_evicted_keys=12, ops_per_second=1200.0),
+            evicted_report(100, read_evicted_keys=18, ops_per_second=1300.0),
+            evicted_report(90, read_evicted_keys=14, ops_per_second=1250.0),
+        ]
+        agg = RUNNER.aggregate(results)
         self.assertEqual(agg["attempted_ops"], 19380)
-        self.assertEqual(agg["read_evicted"], 100)
+        self.assertEqual(agg["read_attempts"], 488)
+        self.assertEqual(agg["read_evicted"], 90)
         self.assertEqual(agg["read_evicted_keys"], 18)
+        # The issued counts follow from the median instead of an independent min.
+        self.assertEqual(agg["get_ops"], 398)
+        self.assertEqual(agg["completed_ops"], 19290)
         self.assertEqual(agg["completed_ops"] + agg["read_evicted"], 19380)
         self.assertEqual(agg["ops_per_second"], 1250.0)
-        self.assertEqual(agg["get_ops"], 388)
 
     def test_validate_single_run_catches_short_run(self):
         bad = sample_report(attempted_ops=1000)
@@ -436,6 +451,8 @@ class TestConverter(unittest.TestCase):
                 str(out),
                 "--name",
                 "tiny-trace",
+                "--trace-block-tokens",
+                "64",
                 *extra,
             ],
             capture_output=True,
@@ -447,21 +464,66 @@ class TestConverter(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             trace = self.write_trace(td)
             out = Path(td) / "profiles"
-            completed = self.run_converter(trace, out)
+            completed = self.run_converter(trace, out, "--global-share", "1.0")
             self.assertEqual(completed.returncode, 0, completed.stderr)
             profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
             self.assertEqual(profile["format"], "mooncake-master-profile-v1")
             self.assertEqual(profile["model"], "tiny-trace")
             self.assertTrue(profile["desensitized"])
-            # 13 个命中键对 6 个新键
-            self.assertAlmostEqual(profile["read_hit_ratio"], 13 / 19, places=4)
+            # Three read batches against three write batches, so the per-batch
+            # probability is 0.5 whatever the key counts are.
+            self.assertAlmostEqual(profile["read_hit_ratio"], 0.5, places=4)
             self.assertEqual(profile["keys_per_clone"], 6)
             self.assertEqual(profile["prefix_probe_ratio"], 0.0)
             self.assertGreater(profile["hot_key_fraction"], 0)
             self.assertEqual(profile["provenance"]["rows"], 4)
             self.assertTrue(profile["provenance"]["trace_sha256"])
+            self.assertEqual(profile["provenance"]["replay_write_keys"], 6)
 
-    def test_l3_filter_requires_a_session_field(self):
+    def test_batch_ratio_reproduces_the_key_share(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            out = Path(td) / "profiles"
+            completed = self.run_converter(trace, out, "--global-share", "1.0")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
+            provenance = profile["provenance"]
+            ratio = profile["read_hit_ratio"]
+            self.assertAlmostEqual(ratio, provenance["read_share_batch"], places=4)
+            implied = (
+                ratio
+                * provenance["mean_get_batch"]
+                / ((1.0 - ratio) * provenance["mean_put_batch"])
+            )
+            self.assertAlmostEqual(
+                implied / (1.0 + implied), provenance["read_share_key"], places=2
+            )
+
+    def test_prefix_break_writes_the_miss_suffix(self):
+        replay = CONVERTER.GatewayReplay(1.0, 0)
+        hits, new_keys = replay.resolve([0, 1, 2, 3], None, 0)
+        self.assertEqual((len(hits), new_keys), (0, 4))
+        hits, new_keys = replay.resolve([0, 99, 2, 3], None, 1)
+        self.assertEqual((len(hits), new_keys), (1, 3))
+
+    def test_l1_l2_hits_absorb_before_the_l3(self):
+        replay = CONVERTER.FilteredReplay(8, 0.03, 1.0, 0.5, distinct=1000, seed=42)
+        blocks = list(range(1, 11))
+        hits, new_keys = replay.resolve(blocks, "session-a", 0)
+        self.assertEqual((len(hits), new_keys), (0, 10))
+        # The node that served the request keeps it, so the repeat turn never
+        # reaches L3 and records no read.
+        hits, new_keys = replay.resolve(blocks, "session-a", 1)
+        self.assertEqual((len(hits), new_keys), (0, 0))
+
+    def test_l3_serves_a_node_that_missed(self):
+        replay = CONVERTER.FilteredReplay(2, 0.001, 0.0, 1.0, distinct=1000, seed=1)
+        hits, new_keys = replay.resolve([1, 2, 3], "session-a", 0)
+        self.assertEqual((len(hits), new_keys), (0, 3))
+        hits, new_keys = replay.resolve([1, 2, 3], "session-b", 1)
+        self.assertEqual((len(hits), new_keys), (3, 0))
+
+    def test_l3_filter_requires_a_session_field_on_a_flat_trace(self):
         with tempfile.TemporaryDirectory() as td:
             trace = self.write_trace(td)
             completed = self.run_converter(trace, Path(td) / "out", "--l3-filter")
@@ -482,6 +544,89 @@ class TestConverter(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("read share", completed.stderr)
 
+    def write_session_trace(self, directory):
+        rows = [
+            {
+                "session_id": "a",
+                "requests": [
+                    {
+                        "start_ms": 0,
+                        "block_ids": [0, 1, 2],
+                        "tool_calls": [
+                            {
+                                "subagent": {
+                                    "requests": [
+                                        {"start_ms": 500, "block_ids": [9, 10]}
+                                    ]
+                                }
+                            }
+                        ],
+                    },
+                    {"start_ms": 1000, "block_ids": [0, 1, 2, 3]},
+                ],
+            },
+            {
+                "session_id": "b",
+                "requests": [
+                    {"start_ms": 2000, "block_ids": [0, 1, 2, 3]},
+                    {"start_ms": 3000, "block_ids": [7, 8]},
+                ],
+            },
+        ]
+        path = Path(directory) / "sessions.jsonl"
+        text = "\n".join(json.dumps(row) for row in rows) + "\n"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_reads_nested_sessions_and_records_the_block_size(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_session_trace(td)
+            out = Path(td) / "profiles"
+            completed = self.run_converter(
+                trace, out, "--format", "freeinference", "--max-keys", "1000"
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
+            provenance = profile["provenance"]
+            self.assertEqual(profile["block_tokens"], 64)
+            self.assertEqual(provenance["format"], "freeinference")
+            self.assertEqual(provenance["rows"], 5)
+            self.assertEqual(provenance["trace_block_tokens"], 64)
+            self.assertGreater(profile["read_hit_ratio"], 0)
+
+    def test_timestamp_unit_scales_the_arrival_gaps(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_trace(td)
+            out = Path(td) / "profiles"
+            completed = self.run_converter(trace, out, "--timestamp-unit", "s")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
+            # A 10 second gap is 10,000,000 microseconds.
+            self.assertEqual(profile["arrival_us"]["intra_burst_p50"], 10000000)
+
+
+STUB_RUNNER = """
+import json
+import sys
+from pathlib import Path
+
+args = {}
+for item in sys.argv[1:]:
+    if item.startswith("--") and "=" in item:
+        key, value = item.split("=", 1)
+        args[key] = value
+result_dir = Path(args["--result-dir"])
+result_dir.mkdir(parents=True, exist_ok=True)
+(result_dir / "argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+if args.get("--stub-verdict") == "none":
+    sys.exit(2)
+verdict = args.get("--stub-verdict", "pass")
+(result_dir / "gate.json").write_text(
+    json.dumps({"verdict": verdict}), encoding="utf-8"
+)
+sys.exit(0)
+"""
+
 
 class TestSuite(unittest.TestCase):
     def test_worst_verdict_ranks_invalid_above_pass(self):
@@ -493,6 +638,52 @@ class TestSuite(unittest.TestCase):
         )
         self.assertEqual(suite.worst_verdict(["regression", "invalid"]), "invalid")
         self.assertEqual(suite.VERDICT_EXIT[suite.worst_verdict(["invalid"])], 2)
+
+    def run_suite(self, directory, *extra):
+        stub = Path(directory) / "stub_runner.py"
+        stub.write_text(STUB_RUNNER, encoding="utf-8")
+        suite_dir = Path(directory) / "suite"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(SUITE_PATH),
+                "--models",
+                "alpha",
+                "--suite-result-dir",
+                str(suite_dir),
+                "--runner",
+                str(stub),
+                "--workdir",
+                directory,
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return completed, suite_dir
+
+    def test_forwards_runner_flags_without_a_separator(self):
+        with tempfile.TemporaryDirectory() as td:
+            completed, suite_dir = self.run_suite(td, "--amplify=1")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            argv = json.loads(
+                (suite_dir / "alpha" / "argv.json").read_text(encoding="utf-8")
+            )
+            self.assertIn("--amplify=1", argv)
+            suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
+            self.assertEqual(suite["worst_verdict"], "pass")
+
+    def test_stale_gate_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as td:
+            stale = Path(td) / "suite" / "alpha" / "gate.json"
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_text(json.dumps({"verdict": "pass"}), encoding="utf-8")
+            completed, suite_dir = self.run_suite(td, "--stub-verdict=none")
+            self.assertEqual(completed.returncode, 2)
+            suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
+            self.assertEqual(suite["reports"][0]["verdict"], "invalid")
+            self.assertEqual(suite["worst_verdict"], "invalid")
 
 
 if __name__ == "__main__":

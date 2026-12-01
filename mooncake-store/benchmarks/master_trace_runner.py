@@ -102,9 +102,9 @@ def validate_read_ratio(args, profile):
     limit = 0.95 - profile["prefix_probe_ratio"]
     if not 0.0 <= args.read_hit_ratio < limit:
         fail(
-            f"--read-hit-ratio must be in [0, {limit:g}); the profile keeps "
-            f"{profile['prefix_probe_ratio']:g} of the batches as prefix probes "
-            f"and reserves the rest of 0.95 for reads and writes"
+            f"--read-hit-ratio must be in [0, {limit:g}); reads and writes "
+            f"share 0.95 of the batches and the profile keeps "
+            f"{profile['prefix_probe_ratio']:g} of them as prefix probes"
         )
 
 
@@ -117,6 +117,12 @@ def validate_capacity(args, profile):
             fail(
                 "--allow-eviction needs --eviction-high-watermark-ratio below "
                 "1.0; a 1.0 watermark never evicts"
+            )
+        if clone_bytes <= headroom:
+            fail(
+                f"an eviction run needs --segment-bytes whose high watermark "
+                f"({headroom:g} bytes) stays below one clone's {clone_bytes} "
+                f"bytes; lower --segment-bytes or lower the watermark"
             )
         return
     if clone_bytes >= headroom:
@@ -343,7 +349,7 @@ def aggregate(results):
     out["completed_ops"] = min(r["completed_ops"] for r in results)
     out["attempted_ops"] = min(r["attempted_ops"] for r in results)
     out["read_attempts"] = min(r["read_attempts"] for r in results)
-    out["read_evicted"] = max(r["read_evicted"] for r in results)
+    out["read_evicted"] = int(median([r["read_evicted"] for r in results]))
     out["keys_total"] = min(r["keys_total"] for r in results)
     out["failed_ops"] = max(r["failed_ops"] for r in results)
     out["errors"] = max(r["errors"] for r in results)
@@ -364,6 +370,11 @@ def aggregate(results):
         for key in LATENCY_FIELDS:
             lat[key] = median([r[f"{op}_latency_us"][key] for r in results])
         out[f"{op}_latency_us"] = lat
+
+    # read_evicted is the median, so the issued counts follow from it; taking
+    # independent minimums would let the two differ between runs.
+    out["get_ops"] = out["read_attempts"] - out["read_evicted"]
+    out["completed_ops"] = out["attempted_ops"] - out["read_evicted"]
 
     out["runs_seconds"] = [round(r["seconds"], 4) for r in results]
     out["runs_ops_per_second"] = [round(r["ops_per_second"], 3) for r in results]
@@ -433,7 +444,7 @@ def build_parser():
         default=None,
         help="Override the profile read-hit share; default keeps the profile",
     )
-    parser.add_argument("--segment-bytes", type=int, default=4 * 1024**3)
+    parser.add_argument("--segment-bytes", type=int, default=16 * 1024**3)
     parser.add_argument("--rpc-timeout-ms", type=int, default=60000)
     parser.add_argument("--rpc-threads", type=int, default=32)
     parser.add_argument("--eviction-worker-threads", type=int, default=4)

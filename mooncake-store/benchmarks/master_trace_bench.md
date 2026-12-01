@@ -6,14 +6,16 @@ inference engine or traffic recorder at runtime, scales linearly to 100M+ keys
 via multi-stream cloning (`--amplify`), and ships with an A/B regression runner
 (`master_trace_runner.py`) and gate (`master_trace_gate.py`).
 
-Four profiles ship with the tool. `fast25-toolagent` (default) replays the
-FAST25 tool-agent trace at gateway level — 50:50 read/write requests and 45:55 on
-keys — with 4 GiB segments, so the Master evicts throughout the run.
-`fast25-synthetic` and `fast25-conversation` are the same conversion of the other
-two FAST25 traces. `qwen3.5-9b-coldfill` is the original single-node HiCache
-capture at about 95:5 `Put`:`Get`, used for the 100M-key fill.
-`tools/trace_to_profile.py` regenerates every trace-derived profile from its
-trace, and `--read_hit_ratio` overrides the share for a single run.
+Five profiles are converted from public traces and one is the original
+single-node capture. `fast25-toolagent` (default) replays the FAST25 tool-agent
+trace at gateway level — 50:50 read/write requests and 48:52 on keys — with
+16 GiB segments, so the Master evicts throughout the run. `fast25-synthetic` and
+`fast25-conversation` are the same conversion of the other two FAST25 traces;
+`qwen-bailian-tob` and `freeinference-agent` replay a Qwen Bailian To-B trace and
+the FreeInference agentic trace. `qwen3.5-9b-coldfill` is the original
+single-node HiCache capture at about 95:5 `Put`:`Get`, used for the 100M-key
+fill. `tools/trace_to_profile.py` regenerates every trace-derived profile from
+its trace, and `--read_hit_ratio` overrides the share for a single run.
 
 ## Scope
 
@@ -83,8 +85,8 @@ comparisons) or paced mode (`--speed=1`, preserves synthesized arrival cadence):
   --seed=42 --amplify=1 --speed=0
 ```
 
-The bench defaults (`--segment_bytes=4294967296`, eviction on) make one clone
-outgrow its 4 GiB segment past the 2.8 GiB watermark, so the Master evicts
+The bench defaults (`--segment_bytes=17179869184`, eviction on) make one clone
+outgrow its 16 GiB segment past the 11.2 GiB watermark, so the Master evicts
 continuously and the run exercises the eviction path. For a fully resident
 single clone, use the cold-fill profile with 64 GiB segments and a watermark of
 `1.0`:
@@ -139,8 +141,8 @@ later causal read of a key written in the first seconds returns
 
 ### 3. Trace-replay A/B regression (default)
 
-The defaults replay `fast25-toolagent`: 55% of read/write batches are reads,
-4 GiB segments force eviction, and the Master runs with watermark `0.7`:
+The defaults replay `fast25-toolagent`: 50% of read/write batches are reads,
+16 GiB segments force eviction, and the Master runs with watermark `0.7`:
 
 ```bash
 python3 mooncake-store/benchmarks/master_trace_runner.py \
@@ -151,7 +153,7 @@ python3 mooncake-store/benchmarks/master_trace_runner.py \
   --amplify 2 --speed 0 --runs 3
 ```
 
-Those are the runner defaults (`--model fast25-toolagent`, 4 GiB segments,
+Those are the runner defaults (`--model fast25-toolagent`, 16 GiB segments,
 watermark `0.7`, eviction on, `--eviction-worker-threads 4` forwarded to the
 Master). For the cold-fill path instead, select the
 captured profile with 64 GiB segments, no eviction and a `1.0` watermark, so the
@@ -184,8 +186,10 @@ When `--allow_eviction` is on:
 
 `--read_hit_ratio` overrides the profile share without editing JSON, which is
 useful for a cache warmed by a preceding run or for a deployment with a
-different hit rate. The value must stay below `0.95 - prefix_probe_ratio`
-(`0.89` for the built-in profiles):
+different hit rate. The value must stay below `0.95 - prefix_probe_ratio`: `0.95`
+for the trace profiles (`prefix_probe_ratio` is `0`, and 0.95 keeps the remaining
+5% of batches as writes) and `0.89` for the cold-fill profile
+(`prefix_probe_ratio` `0.06`):
 
 ```bash
 ./build/mooncake-store/benchmarks/master_trace_bench \
@@ -205,32 +209,48 @@ one command:
 ```bash
 python3 mooncake-store/benchmarks/tools/run_suite.py \
   --suite-result-dir /tmp/trace-suite --runs 3 \
-  --models fast25-toolagent,fast25-synthetic,fast25-conversation,qwen3.5-9b-coldfill \
+  --models fast25-toolagent,fast25-synthetic,fast25-conversation,qwen-bailian-tob,freeinference-agent \
   --base-master ./build-base/mooncake-store/src/mooncake_master \
   --current-master ./build/mooncake-store/src/mooncake_master \
   --bench ./build/mooncake-store/benchmarks/master_trace_bench \
   --amplify 4 --speed 0
 ```
 
-Suite flags go before `--models`; everything after it reaches the runner
-unchanged, and each profile gets its own port pair. The command exits with the
-worst verdict of the suite (`0` pass, `1` regression, `3` inconclusive, `2`
-invalid).
+Suite flags go before `--models`; everything the suite does not recognise is
+forwarded to the runner unchanged (a leading `--` is also accepted, for
+readability), and each profile gets its own port pair. The command exits with
+the worst verdict of the suite (`0` pass, `1` regression, `3` inconclusive, `2`
+invalid, which also covers a profile whose runner crashed or wrote no
+`gate.json`). Every profile in a sweep shares one set of runner flags, so
+`qwen3.5-9b-coldfill` stays out: that fill wants 64 GiB segments at watermark
+`1.0` with eviction off (scenario 2), which no trace profile uses.
 
 ## Built-in Profiles
 
 `--model` names a file in `mooncake-store/benchmarks/profiles/`, and the file
-stem must equal the `model` field. Three profiles are converted from public
+stem must equal the `model` field. Five profiles are converted from public
 traces and one is the original single-node capture:
 
 | Profile | Trace | Read share | Use |
 |---|---|---|---|
-| `fast25-toolagent` (default) | `FAST25-release/traces/toolagent_trace.jsonl` | 55% of read/write batches | agent traffic; eviction regression |
-| `fast25-synthetic` | `FAST25-release/traces/synthetic_trace.jsonl` | 64% | synthetic prefix-reuse traffic |
-| `fast25-conversation` | `FAST25-release/traces/conversation_trace.jsonl` | 37% | multi-turn conversation traffic |
-| `qwen3.5-9b-coldfill` | private HiCache capture | 5% | cold-fill write path; 100M-key fill |
+| `fast25-toolagent` (default) | `FAST25-release/traces/toolagent_trace.jsonl` | 50% of batches, 48% of keys | agent traffic; eviction regression |
+| `fast25-synthetic` | `FAST25-release/traces/synthetic_trace.jsonl` | 30% of batches, 46% of keys | synthetic prefix-reuse traffic |
+| `fast25-conversation` | `FAST25-release/traces/conversation_trace.jsonl` | 50% of batches, 70% of keys | multi-turn conversation traffic |
+| `qwen-bailian-tob` | `qwen_traceB_blksz_16.jsonl` from `alibaba-edu/qwen-bailian-usagetraces-anon` (Apache 2.0) | 51% of batches, 54% of keys | production task-automation traffic |
+| `freeinference-agent` | `release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst` from `harvardMadsys/freeinference_agentic_trace` (CC BY 4.0) | 33% of batches, 79% of keys | read-dominant agent sessions |
+| `qwen3.5-9b-coldfill` | private HiCache capture | 5% of batches | cold-fill write path; 100M-key fill |
 
-The FAST25 traces ship in this repository under `FAST25-release/traces/`, and
+Read share is the per-batch probability the plan uses (`read_hit_ratio`); the
+key share is what that probability produces once the mean batch sizes are
+applied. All trace profiles set `keys_per_clone` to `1000000`, so one clone
+writes `22.89 GiB` of objects and `--amplify=100` reaches 100M keys.
+
+The FAST25 traces ship in this repository under `FAST25-release/traces/`; the
+Bailian and FreeInference traces stay in their own repositories, and
+`--trace-url` in the profile provenance records where they live. The Bailian
+file is a Git LFS pointer in Git, so fetch it from the media host:
+`https://media.githubusercontent.com/media/alibaba-edu/qwen-bailian-usagetraces-anon/main/qwen_traceB_blksz_16.jsonl`
+
 `tools/trace_to_profile.py` replays a trace and writes the profile. The
 `provenance` object in every generated profile records the trace name, its
 sha256, the row count, the replay mode and the seed, so a profile can be
@@ -241,18 +261,39 @@ python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
   --trace FAST25-release/traces/toolagent_trace.jsonl \
   --name fast25-toolagent \
   --out mooncake-store/benchmarks/profiles \
-  --block-tokens 64 --source FAST25 \
-  --trace-url FAST25-release/traces/toolagent_trace.jsonl \
-  --licence "<licence>" --expect-key 45:55
+  --trace-block-tokens 512 --page-tokens 64 --global-share 0.5 \
+  --keys-per-clone 1000000 --source FAST25 --expect-req 50:50 --expect-key 52:48
 ```
 
-`--l3-filter` adds a two-level replay on top of the gateway view: `--nodes`
-node-local LRUs of `--local-share` (3%) of the distinct keys, `--sticky` (0.65)
-session-sticky routing keyed on `--session-field`, and a global L3 LRU of
-`--global-share` (50%). A block counts as a write only when the L3 also evicted
-it, which is the traffic the L3 Master actually sees. The FAST25 traces carry no
-session id, so they support the gateway replay only; a trace with a `session_id`
-or `chat_id` column can be filtered.
+`--trace-block-tokens` is the trace's own block size (512 for the FAST'25
+traces, 16 for Bailian and FreeInference) and `--page-tokens` the page the
+profile targets; every batch is scaled by their ratio, because the plan issues
+one operation per page. `--keys-per-clone` pins the clone so a profile's size
+does not drift with the trace, and `--global-share` sizes the replay cache as a
+share of the distinct keys (`1.0` keeps every key, and then no earlier write is
+ever re-issued). `--timestamp-unit {s,ms,us}` matches the trace's clock,
+`--limit-sessions` caps how much of a session trace is replayed, and
+`--max-batch-keys` splits a request that would otherwise become one enormous
+batch (the FreeInference agent trace has requests with 16,437 blocks):
+
+```bash
+python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
+  --trace freeinference-2026-08-30.jsonl.zst \
+  --format freeinference \
+  --name freeinference-agent --out mooncake-store/benchmarks/profiles \
+  --trace-block-tokens 16 --page-tokens 64 --l3-filter --session-field session_id \
+  --nodes 8 --local-share 0.03 --sticky 0.65 --global-share 0.5 --seed 42 \
+  --keys-per-clone 1000000
+```
+
+`--l3-filter` adds a two-level replay: `--nodes` node-local LRUs of
+`--local-share` (3%) of the distinct keys, `--sticky` (0.65) session-sticky
+routing keyed on `--session-field`, and a global L3 LRU of `--global-share`
+(50%). A request's node-local prefix hits are absorbed by the node and never
+reach L3; only the suffix the node cannot serve is looked up in the L3, and a
+block counts as a write only when the L3 also evicted it. That is the traffic
+the L3 Master actually sees. The FAST25 traces carry no session id, so they
+support the gateway replay only.
 
 Every read and every write issues a `BatchExistKey` first, so `Get` is about 27%
 of all operations on `fast25-toolagent` and under 3% on the cold-fill profile.
@@ -317,7 +358,7 @@ disjoint client UUID, segment UUID/address range, and key prefix
 | `--speed` | `1` | `0` = unpaced max throughput; `1` = synthesized cadence; `>1` = compressed |
 | `--clone_spread_us` | `0` | Deterministic start offset (`clone * spread`) between clones |
 | `--object_bytes` | `0` | Allocated bytes per object (`0` uses profile default) |
-| `--segment_bytes` | `4 GiB` | Virtual capacity per clone Memory Segment |
+| `--segment_bytes` | `16 GiB` | Virtual capacity per clone Memory Segment |
 | `--rpc_timeout_ms` | `60000` | Per-request Master RPC timeout (`0` keeps env default) |
 | `--allow_eviction` | `true` | Allow keys evicted before their causal `Exist` → `Get` |
 | `--read_hit_ratio` | unset | Override the profile read share (`[0, 0.95 - prefix_probe_ratio)`) |
@@ -332,18 +373,20 @@ failure, `2` = invalid flags or profile.
 - **Runner defaults**: `--gate`, `--profile-dir`, and `--workdir` default
   automatically; pass `--bench` when both sides share one benchmark binary (or
   `--base-bench` / `--current-bench` separately). `--runs` defaults to `5` (use
-  `--3` for quick local checks; must be odd). `--rpc-threads` defaults to `32`,
-  `--speed` to `0`, `--clone-spread-us` to `1000`, and `--master-arg` can be
-  repeated to forward extra Master flags. `--model` defaults to
-  `fast25-toolagent`, `--segment-bytes` to `4 GiB`,
+  `--runs 3` for quick local checks; must be odd). `--rpc-threads` defaults to
+  `32`, `--speed` to `0`, `--clone-spread-us` to `1000`, and `--master-arg` can
+  be repeated to forward extra Master flags. `--model` defaults to
+  `fast25-toolagent`, `--segment-bytes` to `16 GiB`,
   `--eviction-high-watermark-ratio` to `0.7`, `--allow-eviction` is on
   (`--no-allow-eviction` turns it off), and `--eviction-worker-threads`
   (default `4`) is forwarded to the Master, so a default sweep replays the
   tool-agent trace against a Master that is evicting.
 - **Prestart checks**: before launching any Master the runner loads
   `profiles/<model>.json` and validates the capacity combination — an eviction
-  run needs a watermark below `1.0`, and a no-eviction run needs
-  `keys_per_clone * object_bytes` to fit under the watermark-scaled segment.
+  run needs a watermark below `1.0` and a segment whose watermark-scaled size
+  stays under one clone's payload, since a segment the clone cannot fill never
+  evicts; a no-eviction run needs `keys_per_clone * object_bytes` to fit under
+  the watermark-scaled segment.
 - **Result directory contents**:
   - `baseline.json`, `current.json`: aggregated median reports (`min` for
     completion counts and `max` for failure counts so a bad run is never masked)
@@ -394,15 +437,20 @@ failure, `2` = invalid flags or profile.
 - **Noise handling**: `spread_pct` is `(max - min) / median * 100` over the
   per-run series and requires at least three runs; with `--runs 1` there is no
   spread and the tolerances apply directly. A metric whose delta sits inside the
-  spread is reported as inconclusive rather than attributed to the change.
+  spread is reported as inconclusive rather than attributed to the change, and
+  `rps_ok`, `p50_ok` and `p99_ok` are true only for a `pass`, never for
+  inconclusive.
 - **Eviction comparability**: when both sides ran with `--allow_eviction`, the
   share of read batches that found their keys already evicted
   (`read_evicted / read_attempts`) must stay within `--max-read-evicted-pct`
   (default `1.0` point, widened to that metric's run-to-run spread when the
-  spread is larger). A wider shift means the two runs served a different key
-  population, so latency and throughput are not comparable. The share is
-  reported on its own rather than folded into a skip count, so it also shows how
-  much of the read path was actually exercised.
+  spread is larger). This dimension uses `abs_spread` (`max - min` in
+  percentage points), because the share is already a percentage and a relative
+  spread would inflate a few tenths of a point into a wide limit. A wider shift
+  means the two runs served a different key population, so latency and
+  throughput are not comparable. The share is reported on its own rather than
+  folded into a skip count, so it also shows how much of the read path was
+  actually exercised.
 
 ## Adding a New Model Profile
 
@@ -415,8 +463,12 @@ python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
 ```
 
 The trace must be JSONL with a `hash_ids` list per row and a `timestamp` in
-milliseconds; add `--l3-filter --session-field <column>` when the trace carries
-a session id and the L3 view is what should be measured. The converter records
+milliseconds (or FreeInference sessions, selected with
+`--format freeinference`, which also accepts `.jsonl.zst`); add
+`--l3-filter --session-field <column>` when the trace carries a session id and
+the L3 view is what should be measured. `--trace-block-tokens` must match the
+trace (`512` for FAST'25, `16` for Bailian and FreeInference) and
+`--page-tokens` the page the plan issues (64 by default). The converter records
 its own invocation in `provenance`, and `--expect-req` / `--expect-key` plus
 `--max-mix-delta` make it fail when the replay does not reproduce a known mix.
 
