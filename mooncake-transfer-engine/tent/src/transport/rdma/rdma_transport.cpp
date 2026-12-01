@@ -604,7 +604,8 @@ Status RdmaTransport::submitTransferTasks(
             max_slice_count = 32;
         } else {
             MemoryType type = MTYPE_UNKNOWN;
-            const uint64_t src_addr = reinterpret_cast<uint64_t>(request.source);
+            const uint64_t src_addr =
+                reinterpret_cast<uint64_t>(request.source);
             if (last_local_buf &&
                 last_local_buf->contains(src_addr, request.length)) {
                 type = last_local_mtype;

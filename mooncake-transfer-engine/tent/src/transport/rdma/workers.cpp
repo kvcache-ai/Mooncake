@@ -1262,13 +1262,12 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
         // entirely until something has actually been excluded.
         if (GdrReachability::hasAnyExclusion()) {
             auto& gdr = GdrReachability::instance();
-            if (slice->source_gpu_ordinal >= 0 &&
-                slice->source_nic_name && slice->source_nic_name[0] != 0)
+            if (slice->source_gpu_ordinal >= 0 && slice->source_nic_name &&
+                slice->source_nic_name[0] != 0)
                 gdr.reportLocalSuccess(slice->source_nic_name,
                                        slice->source_gpu_ordinal);
-            if (slice->target_gpu_ordinal >= 0 &&
-                slice->target_nic_name && slice->target_nic_name[0] != 0 &&
-                slice->target_machine_id)
+            if (slice->target_gpu_ordinal >= 0 && slice->target_nic_name &&
+                slice->target_nic_name[0] != 0 && slice->target_machine_id)
                 gdr.reportRemoteSuccess(slice->target_machine_id,
                                         slice->target_nic_name,
                                         slice->target_gpu_ordinal);
@@ -1897,8 +1896,8 @@ Status Workers::selectOptimalDevice(RouteHint& source, RouteHint& target,
     bool gdr_excluded = false;
     if (GdrReachability::hasAnyExclusion()) {
         gdr_excluded = gdrPairExcluded(source, target, slice->source_dev_id,
-                                       slice->target_dev_id,
-                                       source.gpu_ordinal, target.gpu_ordinal);
+                                       slice->target_dev_id, source.gpu_ordinal,
+                                       target.gpu_ordinal);
     }
 
     uint64_t probe_token = 0;

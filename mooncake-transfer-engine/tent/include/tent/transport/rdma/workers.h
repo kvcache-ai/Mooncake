@@ -260,7 +260,6 @@ class Workers {
     Status generatePostPath(RdmaSlice* slice);
 
    private:
-
     Status getRouteHint(RouteHint& hint, SegmentID segment_id, uint64_t addr,
                         uint64_t length);
 

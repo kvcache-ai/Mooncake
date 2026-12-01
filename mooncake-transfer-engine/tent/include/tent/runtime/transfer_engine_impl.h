@@ -604,8 +604,7 @@ class TransferEngineImpl {
                           bool force_failover);
 
     SelectionResult resolveTransport(
-        const Request& req, int transport_index,
-        bool invalidate_on_fail = true,
+        const Request& req, int transport_index, bool invalidate_on_fail = true,
         const SegmentDescRef* local_segment_hint = nullptr,
         BufferDesc** last_local_buf_hint = nullptr,
         SegmentDescRef* target_segment_hint = nullptr,
