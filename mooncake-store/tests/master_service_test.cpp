@@ -4745,8 +4745,8 @@ TEST_F(MasterServiceTest, DrainJobRetriesCandidateAfterPutEnd) {
     const auto tenant = TenantId::Default();
     ReplicateConfig placement;
     placement.preferred_segments = {"source"};
-    ASSERT_TRUE(
-        service.PutStart(source.client_id, "writing", tenant, 1024, placement));
+    ASSERT_TRUE(PutStartWithGrantForTesting(
+        service, source.client_id, "writing", tenant, 1024, placement));
 
     CreateDrainJobRequest request;
     request.segments = {"source"};
@@ -4759,8 +4759,8 @@ TEST_F(MasterServiceTest, DrainJobRetriesCandidateAfterPutEnd) {
     EXPECT_EQ(job->active_units, 0);
     EXPECT_EQ(job->blocked_units, 1);
 
-    ASSERT_TRUE(service.PutEnd(source.client_id, "writing", tenant,
-                               ReplicaType::MEMORY));
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, source.client_id, "writing",
+                                          tenant, ReplicaType::MEMORY));
     WaitUntil([&] {
         MasterServiceTestPeer::RunDrainRoundForTesting(service);
         return ExecutePendingMoveTasks(service, source.client_id);
