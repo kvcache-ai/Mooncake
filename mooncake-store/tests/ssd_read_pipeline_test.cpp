@@ -240,9 +240,8 @@ TEST(SsdReadPipeline, HandlesMixedZeroLengthSlicesAndRefillFailure) {
     EXPECT_EQ(pipeline.error(), Error::kIoError);
     EXPECT_EQ(pipeline.inflight(), 1u);
     // Drain remaining in-flight read with explicit kIoError.
-    EXPECT_EQ(
-        pipeline.ReadDrained(driver.reads[1].token, 0, Error::kIoError),
-        Error::kOk);
+    EXPECT_EQ(pipeline.ReadDrained(driver.reads[1].token, 0, Error::kIoError),
+              Error::kOk);
     EXPECT_EQ(pipeline.inflight(), 0u);
     EXPECT_EQ(pipeline.state(), PipelineState::kFailed);
     EXPECT_EQ(pipeline.error(), Error::kIoError);

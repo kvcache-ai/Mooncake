@@ -10862,9 +10862,9 @@ RealClient::restore_offload_objects(
         return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
     const bool local_batch =
-        allow_pinned && can_use_pinned_restore_arena(
-                            local_storage.get(), target_rpc_service_addr,
-                            objects);
+        allow_pinned &&
+        can_use_pinned_restore_arena(local_storage.get(),
+                                     target_rpc_service_addr, objects);
     if (!local_batch) {
         local_storage.reset();
         local_inflight.reset();

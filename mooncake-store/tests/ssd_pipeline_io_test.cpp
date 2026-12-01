@@ -276,7 +276,7 @@ TEST(SsdPipelineIo, PropagatesReadErrnoWriteErrorAndMultiSourceRouting) {
     std::unique_ptr<ReadPipeline> pipeline;
     auto driver = std::make_unique<ThreadedPipelineDriver>(
         std::vector<std::shared_ptr<ReadSource>>{good_source, bad_source},
-        std::vector<size_t>{0, 1}, target, reads, 2);
+        std::vector<size_t>{0, 1}, target, reads, nullptr, 2);
     pipeline = std::make_unique<ReadPipeline>(std::move(combined),
                                               arena.buffers(), *driver);
     ASSERT_EQ(pipeline->Start(), Error::kOk);
@@ -298,15 +298,16 @@ TEST(SsdPipelineIo, PropagatesReadErrnoWriteErrorAndMultiSourceRouting) {
     EXPECT_EQ(pipeline->state(), PipelineState::kFailed);
 
     // Also verify WriteTarget failure propagates cleanly in inline-write mode.
-    auto bad_target = std::make_shared<CopyTarget>(1024);  // too small -> kTransferError
+    auto bad_target =
+        std::make_shared<CopyTarget>(1024);  // too small -> kTransferError
     auto single_plan = Plan(4096);
     std::unique_ptr<ReadPipeline> write_fail_pipeline;
     auto write_fail_driver = std::make_unique<ThreadedPipelineDriver>(
         std::vector<std::shared_ptr<ReadSource>>{good_source},
-        std::vector<size_t>{0}, bad_target, reads, 1);
+        std::vector<size_t>{0}, bad_target, reads, nullptr, 1);
     write_fail_pipeline = std::make_unique<ReadPipeline>(
-        std::move(single_plan),
-        std::vector<SlotBuffer>{arena.buffers()[0]}, *write_fail_driver);
+        std::move(single_plan), std::vector<SlotBuffer>{arena.buffers()[0]},
+        *write_fail_driver);
     ASSERT_EQ(write_fail_pipeline->Start(), Error::kOk);
     while (write_fail_pipeline->inflight()) {
         IoCompletion event;

@@ -7803,8 +7803,8 @@ TEST_F(StorageBackendTest, AcquireReadSourcesPinsBucketAgainstEviction) {
 
         // Admission rejection (can_admit == false) and partial batch lookup
         // failure must roll back acquiredBucketReadGuards without leaking pins.
-        auto rejected = backend.AcquireReadSources({{"pin_c", val_c.size()}},
-                                                   [](size_t) { return false; });
+        auto rejected = backend.AcquireReadSources(
+            {{"pin_c", val_c.size()}}, [](size_t) { return false; });
         ASSERT_FALSE(rejected.has_value());
         EXPECT_EQ(rejected.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
