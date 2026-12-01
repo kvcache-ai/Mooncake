@@ -1,0 +1,51 @@
+# Keep this workflow name for the existing E2E wheel-artifact lookup.
+name: 'Build & Test (Linux)'
+
+on:
+  push:
+    branches:
+      - main
+      - release/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    if: github.event.deleted != true
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.select.outputs.sha }}
+      base_sha: ${{ steps.select.outputs.base_sha }}
+      src: ${{ steps.select.outputs.src }}
+      tent: ${{ steps.select.outputs.tent }}
+      store_rs: ${{ steps.select.outputs.store_rs }}
+      macos: ${{ steps.select.outputs.macos }}
+      docs: ${{ steps.select.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select changed paths on the trusted branch
+        id: select
+        run: python3 scripts/ci/comment_ci.py push
+
+  ci:
+    needs: select
+    uses: ./.github/workflows/ci.yml
+    with:
+      checkout_ref: ${{ needs.select.outputs.sha }}
+      base_sha: ${{ needs.select.outputs.base_sha }}
+      run_heavy: true
+      src: ${{ needs.select.outputs.src == 'true' }}
+      tent: ${{ needs.select.outputs.tent == 'true' }}
+      store_rs: ${{ needs.select.outputs.store_rs == 'true' }}
+      macos: ${{ needs.select.outputs.macos == 'true' }}
+      docs: ${{ needs.select.outputs.docs == 'true' }}

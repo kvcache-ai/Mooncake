@@ -1,0 +1,96 @@
+name: PR Comment CI
+run-name: CI request for PR #${{ github.event.issue.number }} by @${{ github.event.comment.user.login }}
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.event.issue.pull_request &&
+      (github.event.comment.body == '/ci' ||
+       github.event.comment.body == '/ci heavy' ||
+       github.event.comment.body == '/ci all')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: write
+    outputs:
+      accepted: ${{ steps.request.outputs.accepted }}
+      number: ${{ steps.request.outputs.number }}
+      sha: ${{ steps.request.outputs.sha }}
+      base_sha: ${{ steps.request.outputs.base_sha }}
+      run_heavy: ${{ steps.request.outputs.run_heavy }}
+      src: ${{ steps.request.outputs.src }}
+      tent: ${{ steps.request.outputs.tent }}
+      store_rs: ${{ steps.request.outputs.store_rs }}
+      macos: ${{ steps.request.outputs.macos }}
+      docs: ${{ steps.request.outputs.docs }}
+    steps:
+      # Never load the command handler or path rules from the PR checkout.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/comment_ci.py
+            .github/ci-paths.json
+          sparse-checkout-cone-mode: false
+      - name: Authorize command and pin source revisions
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/comment_ci.py request
+
+  ci:
+    needs: request
+    if: needs.request.outputs.accepted == 'true'
+    permissions:
+      contents: read
+    # /ci must never cancel an authorized heavy run. Each mode has its own queue.
+    concurrency:
+      group: comment-ci-${{ needs.request.outputs.number }}-${{ needs.request.outputs.sha }}-${{ needs.request.outputs.run_heavy }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/ci.yml
+    with:
+      checkout_ref: ${{ needs.request.outputs.sha }}
+      base_sha: ${{ needs.request.outputs.base_sha }}
+      run_heavy: ${{ needs.request.outputs.run_heavy == 'true' }}
+      src: ${{ needs.request.outputs.src == 'true' }}
+      tent: ${{ needs.request.outputs.tent == 'true' }}
+      store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
+      macos: ${{ needs.request.outputs.macos == 'true' }}
+      docs: ${{ needs.request.outputs.docs == 'true' }}
+
+  report:
+    needs: [request, ci]
+    if: always() && needs.request.outputs.accepted == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      statuses: write
+    steps:
+      # A fresh runner, with trusted code only. Do not download build artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/comment_ci.py
+          sparse-checkout-cone-mode: false
+      - name: Report results on the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.request.outputs.sha }}
+          PR_NUMBER: ${{ needs.request.outputs.number }}
+          RUN_HEAVY: ${{ needs.request.outputs.run_heavy }}
+          ORDINARY_RESULT: ${{ needs.ci.outputs.ordinary_result }}
+          HEAVY_RESULT: ${{ needs.ci.outputs.heavy_result }}
+        run: python3 scripts/ci/comment_ci.py report

@@ -7,6 +7,10 @@ name: _build-wheel
 on:
   workflow_call:
     inputs:
+      checkout_ref:
+        description: Immutable source revision selected by the caller
+        type: string
+        default: ''
       variant:
         # cuda | cuda13 | non-cuda
         type: string
@@ -68,6 +72,9 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          persist-credentials: false
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory '*'

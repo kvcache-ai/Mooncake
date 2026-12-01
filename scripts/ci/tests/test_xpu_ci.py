@@ -296,12 +296,12 @@ class WorkflowTest(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
         jobs = workflow["jobs"]
         self.assertEqual(jobs["build-wheel-xpu"]["if"], jobs["build-wheel"]["if"])
-        self.assertIn("outputs.src == 'true'", jobs["build-wheel-xpu"]["if"])
+        self.assertIn("inputs.run_heavy && inputs.src", jobs["build-wheel-xpu"]["if"])
         gate = jobs["ci-gate"]
         self.assertIn("build-wheel-xpu", gate["needs"])
         step = next(s for s in gate["steps"] if s["name"] == "Check source jobs")
         self.assertIn("needs.build-wheel-xpu.result", step["env"]["RESULTS"])
-        self.assertIn("outputs.src == 'true'", step["env"]["EXPECTED"])
+        self.assertIn("inputs.run_heavy && inputs.src", step["env"]["EXPECTED"])
         for selected, result, passes in (
             (True, "success", True),
             (False, "skipped", True),
