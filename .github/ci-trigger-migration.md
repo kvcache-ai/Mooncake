@@ -6,7 +6,7 @@ to preserve hardware CI.
 
 | Old entry point | Replacement |
 | --- | --- |
-| `run-ci` label | Open the existing **Build & Test (Linux)** run at the desired SHA and select **Re-run jobs**. New PR commits still start Linux CI automatically. |
+| `run-ci` label | For non-maintainer PRs, open the waiting **Build & Test (Linux)** run at the desired SHA, click **Review deployments**, and approve `ci-heavy` to run heavy Linux and macOS CI without re-running fast checks. Maintainer PRs and new pushes start automatically. |
 | `run-e2e-ci` label | In the upstream repository, open **E2E CI**, select **Run workflow**, and leave the branch set to `main`. |
 | `run-hygon-ci` label | In the upstream repository, open **Hygon HCU Build & Test**, select **Run workflow**, and leave the branch set to `main`. |
 
