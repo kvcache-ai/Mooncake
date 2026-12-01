@@ -1135,11 +1135,10 @@ DistributedStorageBackend::BatchReadOnce(
         for (const auto& slice : request.slices)
             iovs.push_back({slice.ptr, slice.size});
         const auto bytes = CalculateSliceBytes(request.slices);
-        ops.push_back(
-            DfsIoOp{i, request.key, request.descriptor, std::move(iovs),
-                    *bytes,
-                    static_cast<int64_t>(request.descriptor.offset +
-                                         request.value_offset)});
+        ops.push_back(DfsIoOp{i, request.key, request.descriptor,
+                              std::move(iovs), *bytes,
+                              static_cast<int64_t>(request.descriptor.offset +
+                                                   request.value_offset)});
     }
 
     if (batch_io) {
