@@ -3995,8 +3995,10 @@ TEST_F(FileStorageTest, LocalStreamingDeduplicatesBucketFdsAndBoundsBuckets) {
         }
         const std::string key = "distinct-bucket-" + std::to_string(i);
         OffloadStreamingObject(storage, key, bucket_values[i]);
-        distinct_buckets.push_back(
-            {key, bucket_values[i].size(), 5, {{bucket_dest.data() + i * 19, 19}}});
+        distinct_buckets.push_back({key,
+                                    bucket_values[i].size(),
+                                    5,
+                                    {{bucket_dest.data() + i * 19, 19}}});
     }
     auto rejected = storage.ReadLocalStreaming(distinct_buckets);
     ASSERT_FALSE(rejected);
@@ -4883,12 +4885,12 @@ TEST_F(FileStorageTest,
         FileStorage storage(config, nullptr, "local", &metric);
 
         std::string half_a(512 * 1024, 'A'), half_b(512 * 1024, 'B');
-        PrepareStreamingObjects(
-            storage, {{"live-a", &half_a}, {"live-b", &half_b}});
-        auto lease_a = storage.BatchGet(
-            {"live-a"}, {static_cast<int64_t>(half_a.size())});
-        auto lease_b = storage.BatchGet(
-            {"live-b"}, {static_cast<int64_t>(half_b.size())});
+        PrepareStreamingObjects(storage,
+                                {{"live-a", &half_a}, {"live-b", &half_b}});
+        auto lease_a =
+            storage.BatchGet({"live-a"}, {static_cast<int64_t>(half_a.size())});
+        auto lease_b =
+            storage.BatchGet({"live-b"}, {static_cast<int64_t>(half_b.size())});
         ASSERT_TRUE(lease_a);
         ASSERT_TRUE(lease_b);
 
@@ -4948,9 +4950,9 @@ TEST_F(FileStorageTest,
                           {{buf.data(), 111111},
                            {buf.data() + 111111, kBytes - 111111}}}});
                     if (res) {
-                        EXPECT_EQ(std::memcmp(buf.data(), payloads[t].data(),
-                                              kBytes),
-                                  0);
+                        EXPECT_EQ(
+                            std::memcmp(buf.data(), payloads[t].data(), kBytes),
+                            0);
                     } else {
                         // Under extreme slot contention, BUFFER_OVERFLOW is
                         // the only allowed transient rejection before Shutdown.
@@ -5014,7 +5016,8 @@ TEST_F(FileStorageTest,
         auto failed = storage.ReadLocalStreaming(
             {{"trunc-key", payload.size(), 0, {{out.data(), out.size()}}}});
         ASSERT_FALSE(failed);
-        // OpenPosixReadSource checks st_size >= min_file_bytes (kInvalidArgument
+        // OpenPosixReadSource checks st_size >= min_file_bytes
+        // (kInvalidArgument
         // -> INVALID_PARAMS or FILE_READ_FAIL); verify a second truncated test
         // where trailing padding existed or open check rejects cleanly.
         EXPECT_TRUE(failed.error() == ErrorCode::FILE_READ_FAIL ||
