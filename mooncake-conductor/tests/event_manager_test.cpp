@@ -494,6 +494,20 @@ TEST(SubscribeToService, InvalidRegistrationCreatesNoState) {
     EXPECT_EQ(manager.GetIndexer()->GetGlobalView().context_count, 0);
 }
 
+TEST(SubscribeToService, SnapshotRegistrationRequiresAValidStoreTenant) {
+    EventManager manager({}, 0);
+    auto pool = MooncakeService(VllmService());
+    pool.replay_endpoint = "http://127.0.0.1:9003";
+    for (const std::string& tenant :
+         {"_internal", "bad\nname", "bad\x7fname"}) {
+        pool.tenant_id = tenant;
+        const auto result = EventManagerTestPeer::Subscribe(manager, pool);
+        EXPECT_FALSE(result.first);
+        EXPECT_NE(result.second.find("tenant_id"), std::string::npos);
+    }
+    EXPECT_EQ(EventManagerTestPeer::SubscriberCount(manager), 0u);
+}
+
 TEST(SubscribeToService, ForgedResolvedProfileCreatesNoState) {
     EventManager manager({}, 0);
     auto service = VllmService();
@@ -3425,6 +3439,97 @@ class RealZmqPublisher {
     transport::Socket pub_;
     uint64_t sequence_ = 0;
 };
+
+TEST(MooncakeIngestToQuery,
+     SnapshotRestoresPreviouslyAndNewlyRegisteredTenants) {
+    const auto tenant_a = VllmService("engine-a", "tenant-a", 0, 4);
+    const auto tenant_b = VllmService("engine-b", "tenant-b", 0, 4);
+    const auto tenant_c = VllmService("engine-c", "tenant-c", 0, 4);
+    const auto engine_only = VllmService("engine-private", "_internal", 0, 4);
+    const auto late_engine_only = VllmService("late-private", "_late", 0, 4);
+    const auto tokens = Sequence(1, 4);
+    coro_http::coro_http_server master(1, 0);
+    master.set_http_handler<coro_http::GET>(
+        "/kv_events/snapshot", [&](coro_http::coro_http_request& req,
+                                   coro_http::coro_http_response& resp) {
+            const std::string tenant(req.get_decode_query_value("tenant_id"));
+            if (tenant.starts_with('_')) {
+                ADD_FAILURE() << "requested an engine-only tenant: " << tenant;
+                resp.set_status_and_content(coro_http::status_type::bad_request,
+                                            "invalid Store tenant");
+                return;
+            }
+            auto engine = tenant_a;
+            engine.tenant_id = tenant;
+            const auto prefix =
+                ProjectedFor(ContextFor(engine), engine.hash_profile, tokens)
+                    .front();
+            Json::Value event;
+            event["event_type"] = "stored";
+            event["event_id"] = 0;
+            event["timestamp"] = 1234;
+            event["backend_id"] = "pool";
+            event["model_name"] = engine.model_name;
+            event["block_size"] = Json::Int64(engine.block_size);
+            event["tenant_id"] = tenant;
+            event["medium"] = "cpu";
+            event["dp_rank"] = 0;
+            event["object_key"] = "object-" + tenant;
+            event["connector_block_hash"] = ConnectorHashFor(prefix.value);
+            event["seq_hashes"] = Json::Value(Json::arrayValue);
+            for (const auto* name :
+                 {"lora_name", "additional_salt", "group_id", "base_block_idx",
+                  "parent_hash", "token_ids"})
+                event[name] = Json::nullValue;
+            Json::Value batch(Json::arrayValue);
+            batch.append(1234);
+            batch[1].append(event);
+            batch.append(0);
+            resp.add_header("Kv-Events-Publisher-Id", "master-1");
+            resp.add_header("Kv-Events-Sequence", "0");
+            resp.set_status_and_content(coro_http::status_type::ok,
+                                        MsgpackDocument(batch));
+        });
+    master.set_http_handler<
+        coro_http::GET>("/kv_events/status", [](coro_http::coro_http_request&,
+                                                coro_http::coro_http_response&
+                                                    resp) {
+        resp.set_status_and_content(
+            coro_http::status_type::ok,
+            R"({"enabled":true,"publisher_id":"master-1","last_sequence":0})");
+    });
+    master.async_start();
+    RealZmqPublisher publisher;
+    auto pool = MooncakeService(tenant_a);
+    pool.endpoint = publisher.Endpoint();
+    pool.replay_endpoint = "http://127.0.0.1:" + std::to_string(master.port());
+    EventManager manager({}, 0);
+    auto wait_for_hit = [&](const ServiceConfig& engine) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto hits =
+                manager.GetIndexer()->Query(ContextFor(engine), tokens);
+            if (hits.at(engine.instance_id).cpu_share == 4) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, tenant_a).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, tenant_b).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, engine_only).first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, pool).first);
+    ASSERT_TRUE(wait_for_hit(tenant_b));
+    ASSERT_TRUE(
+        EventManagerTestPeer::Register(manager, late_engine_only).first);
+    ASSERT_TRUE(EventManagerTestPeer::Unsubscribe(
+                    manager, engine_only.instance_id, engine_only.tenant_id, 0)
+                    .first);
+    ASSERT_TRUE(EventManagerTestPeer::Register(manager, tenant_c).first);
+    ASSERT_TRUE(wait_for_hit(tenant_c));
+    EXPECT_TRUE(wait_for_hit(tenant_a));
+    EXPECT_TRUE(wait_for_hit(tenant_b));
+}
 
 TEST(SglangIngestToQuery, UpstreamMapsPreserveLocalLifecycle) {
     const auto fixture = mooncake::conductor::test::LoadJsonFixture(

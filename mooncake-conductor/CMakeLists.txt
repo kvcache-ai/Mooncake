@@ -84,7 +84,8 @@ target_include_directories(
   conductor_cpp_core
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
          ${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-common/include
-         ${CONDUCTOR_MSGPACK_INCLUDES})
+         ${CONDUCTOR_MSGPACK_INCLUDES}
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-store/include)
 
 target_link_libraries(
   conductor_cpp_core

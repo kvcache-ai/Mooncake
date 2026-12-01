@@ -314,6 +314,14 @@ KVEventHandler::KVEventHandler(EventManager* manager, common::ServiceConfig svc,
                                prefixindex::SourceLayout layout)
     : manager_(manager), service_(std::move(svc)), layout_(std::move(layout)) {}
 
+bool KVEventHandler::ReadyForSnapshot() const {
+    const auto* model = prefixindex::FindModelCacheSpec(service_.model_name);
+    if (!model || !model->RequiresGroupedMatching()) return true;
+    prefixindex::SourceLayout deployment;
+    return manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
+                                                 &deployment);
+}
+
 bool KVEventHandler::AttachDeployment(
     const prefixindex::SourceLayout& binding) {
     // Even if this handler already has the layout, the index must record the
@@ -923,8 +931,12 @@ std::string KVEventHandler::HandleMooncakeBatch(
     const zmq::MessageMetadata& metadata) {
     if (layout_.layout && !layout_.layout->unavailable_reason.empty()) {
         if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
-                                                   &layout_))
+                                                   &layout_)) {
+            if (service_.replay_endpoint.starts_with("http://")) {
+                return "waiting for the engine's cache deployment";
+            }
             return QueuePending(batch, metadata);
+        }
         layout_.source = prefixindex::LayoutSource::kMooncake;
     }
     if (!pending_.empty()) DrainPending();

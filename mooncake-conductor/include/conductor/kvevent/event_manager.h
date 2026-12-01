@@ -51,6 +51,7 @@ class KVEventHandler : public zmq::EventHandler {
 
     std::string HandleBatch(const zmq::DecodedBatch& batch,
                             const zmq::MessageMetadata& metadata) override;
+    bool ReadyForSnapshot() const override;
 
     // The source cannot be recovered to a gap-free sequence, so everything it
     // contributed is retracted: the handler stops admitting batches and

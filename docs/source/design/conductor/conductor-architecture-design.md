@@ -141,14 +141,18 @@ empty.
   range in order. The replay stream ends with sequence `UINT64_MAX` and an empty
   payload. Recovery is bounded to 30 seconds and to a 10000-message / 64 MiB
   buffer.
-- A Mooncake publisher registered with `replay_endpoint` set to the master's
-  admin endpoint (`http://host:port`) is rebuilt from
-  `GET /kv_events/snapshot` instead: when the subscription starts or
-  reconnects, on a gap, when the sequence moves backwards, and when an engine
-  registers the same context. The client retracts the source's entries,
-  applies the snapshot page by page, drops live messages up to the first
-  page's sequence, and continues from there. A failed snapshot request is retried after the
-  reconnect delay, with the source's entries retracted meanwhile.
+- A Mooncake source uses the master's admin endpoint (`http://host:port`) as
+  its `replay_endpoint`. On startup, a gap, or a publisher change, the client
+  retracts that source's entries and reads `GET /kv_events/snapshot` for the
+  tenants it serves. It applies all pages from one publisher, then consumes
+  live messages above the first page's sequence. Queries during the walk see
+  the entries applied so far. A newly registered engine context can use the
+  current walk if its tenant is included and the first page has yet to be
+  applied. Otherwise the client schedules another walk. Grouped models wait
+  for their deployment layout before applying pages. Failed walks are
+  retracted and retried.
+  Periodic reads of `/kv_events/status` detect publisher replacement and a
+  missing final event when the live stream goes quiet.
 - Without a replay endpoint, and for a Mooncake publisher without the master's
   admin endpoint, a gap cannot be recovered.
 

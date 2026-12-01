@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
+#include "tenant_id.h"
 
 namespace mooncake::conductor::kvevent {
 
@@ -31,6 +32,25 @@ using coro_http::status_type;
 constexpr const char* kApplicationMsgpack = "application/msgpack";
 
 using MsgpackPacker = msgpack::packer<msgpack::sbuffer>;
+
+bool CanRestoreEngineContext(const common::ServiceConfig& pool,
+                             const common::ServiceConfig& engine) {
+    if (pool.publisher_kind != common::PublisherKind::kMooncake ||
+        engine.publisher_kind == common::PublisherKind::kMooncake ||
+        pool.hash_profile != engine.hash_profile ||
+        !TenantId(engine.tenant_id).IsValid()) {
+        return false;
+    }
+    if (ContextFromService(pool) == ContextFromService(engine)) return true;
+    // The ordinary vLLM Store handler resolves the context from each event's
+    // envelope. SGLang and grouped Store handlers use the registered context.
+    if (pool.hash_profile.strategy != "vllm_v1") return false;
+    const auto grouped = [](const std::string& model_name) {
+        const auto* model = prefixindex::FindModelCacheSpec(model_name);
+        return model && model->RequiresGroupedMatching();
+    };
+    return !grouped(pool.model_name) && !grouped(engine.model_name);
+}
 
 bool MsgpackInt64(const msgpack::object& value, int64_t* out) {
     if (value.type == msgpack::type::POSITIVE_INTEGER) {
@@ -934,6 +954,16 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     zmq_config.replay_endpoint = replay_endpoint;
     zmq_config.tenant_id = svc.tenant_id;
     zmq_config.publisher_kind = svc.publisher_kind;
+    if (svc.publisher_kind == common::PublisherKind::kMooncake &&
+        replay_endpoint.starts_with("http://")) {
+        std::set<std::string> tenants{svc.tenant_id};
+        for (const auto& [key, active] : active_configs_) {
+            if (CanRestoreEngineContext(svc, active)) {
+                tenants.insert(active.tenant_id);
+            }
+        }
+        zmq_config.snapshot_tenants.assign(tenants.begin(), tenants.end());
+    }
     zmq_config.poll_timeout = std::chrono::milliseconds(100);
     zmq_config.replay_timeout = std::chrono::seconds(5);
     zmq_config.reconnect_delay = std::chrono::seconds(1);
@@ -946,9 +976,16 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     bool new_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
-        new_context = indexer_.ValidateProfileBinding(
-                          ContextFromService(svc), ProfileFromService(svc)) ==
-                      "ContextKey is not registered";
+        new_context = std::none_of(
+            active_configs_.begin(), active_configs_.end(),
+            [&](const auto& entry) {
+                const auto& [key, active] = entry;
+                return active.publisher_kind !=
+                           common::PublisherKind::kMooncake &&
+                       !unregistering_.contains(key) &&
+                       !cleanup_quarantined_.contains(key) &&
+                       ContextFromService(active) == ContextFromService(svc);
+            });
         auto registration = RegistrationFromService(svc);
         registration.layout = layout.layout;
         registration.readable_domains = layout.readable_domains;
@@ -995,14 +1032,11 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     active_endpoints_[svc.endpoint] = svc_key;
 
     if (new_context) {
-        // Store events for a context nobody had registered were rejected, so
-        // rebuild the context's Mooncake sources from the master.
+        // Restore objects whose events arrived before this context's first
+        // engine. A single vLLM Store source can serve several tenants.
         for (const auto& [key, active] : active_configs_) {
-            if (active.publisher_kind == common::PublisherKind::kMooncake &&
-                ContextFromService(active) == ContextFromService(svc)) {
-                subscribers_.at(key)->RequestSnapshot(
-                    "an engine registered the context",
-                    zmq_config.poll_timeout);
+            if (CanRestoreEngineContext(active, svc)) {
+                subscribers_.at(key)->RequestSnapshotForTenant(svc.tenant_id);
             }
         }
     }

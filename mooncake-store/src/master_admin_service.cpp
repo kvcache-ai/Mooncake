@@ -614,10 +614,11 @@ struct HttpKvEventsStatusResponse {
     uint64_t dropped_events{0};
     uint64_t skipped_keyless_events{0};
     uint64_t last_sequence{0};
+    std::string publisher_id;
 };
 YLT_REFL(HttpKvEventsStatusResponse, enabled, published_batches,
          published_events, dropped_events, skipped_keyless_events,
-         last_sequence);
+         last_sequence, publisher_id);
 
 constexpr size_t kKvSnapshotDefaultPageObjects = 50000;
 constexpr size_t kKvSnapshotMaxPageObjects = 200000;
@@ -644,6 +645,7 @@ void MasterAdminServer::HandleKvEventsStatus(
             payload.dropped_events = stats.dropped_events;
             payload.skipped_keyless_events = stats.skipped_keyless_events;
             payload.last_sequence = stats.last_sequence;
+            payload.publisher_id = stats.publisher_id;
             WriteJsonResponse(resp, coro_http::status_type::ok, payload);
         });
 }
@@ -671,6 +673,7 @@ void MasterAdminServer::HandleKvEventsSnapshot(
                 return;
             }
             resp.add_header("Content-Type", "application/msgpack");
+            resp.add_header("Kv-Events-Publisher-Id", result->publisher_id);
             resp.add_header("Kv-Events-Sequence",
                             std::to_string(result->sequence));
             resp.add_header("Kv-Events-Objects",

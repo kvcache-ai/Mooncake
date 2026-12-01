@@ -428,6 +428,7 @@ TEST(KvEventPublisherTest, DisabledObjectKeySkipsObjectEventsButKeepsClear) {
     config.bind_endpoint = MakeIpcEndpoint();
     config.backend_id = "mooncake-test";
     config.emit_object_key = false;
+    config.queue_capacity = 1;
     KvEventPublisher publisher(config);
     ASSERT_TRUE(publisher.enabled());
 
@@ -441,6 +442,7 @@ TEST(KvEventPublisherTest, DisabledObjectKeySkipsObjectEventsButKeepsClear) {
         if (stats.skipped_keyless_events == 2 && stats.published_events == 1) {
             EXPECT_EQ(stats.published_batches, 1u);
             EXPECT_EQ(stats.dropped_events, 0u);
+            EXPECT_EQ(stats.last_sequence, 1u);
             return;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -553,11 +555,9 @@ TEST(KvEventPublisherTest, MemoryEvictionRetractsLastReplica) {
     }
 }
 
-// A snapshot lists the announced media of every object as `stored` events,
-// tagged with the sequence of the last message already sent, so a subscriber
-// that applies it and then the messages after that sequence matches the
-// stream.
-TEST(KvEventPublisherTest, SnapshotListsAnnouncedMediaUpToLastSequence) {
+// The snapshot carries available media as stored events and anchors the
+// handoff to the live stream at the highest reserved sequence.
+TEST(KvEventPublisherTest, SnapshotListsAvailableMediaUpToLastSequence) {
     const std::string endpoint = MakeIpcEndpoint();
     MasterServiceConfig config;
     config.enable_kv_events = true;
@@ -648,6 +648,35 @@ TEST(KvEventPublisherTest, SnapshotIsUnavailableWithoutKvEvents) {
     auto snapshot = service.GetKvEventSnapshot(TenantId::Default());
     ASSERT_FALSE(snapshot.has_value());
     EXPECT_EQ(snapshot.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+}
+
+TEST(KvEventPublisherTest, SnapshotOmitsObjectsWithoutPublishedKeys) {
+    for (bool emit_keys : {true, false}) {
+        SCOPED_TRACE(emit_keys);
+        MasterServiceConfig config;
+        config.enable_kv_events = true;
+        config.kv_events_bind_endpoint = MakeIpcEndpoint();
+        config.kv_events_backend_id = "snapshot-test";
+        config.kv_events_emit_object_key = emit_keys;
+        config.enable_offload = true;
+        MasterService service(config);
+
+        const auto tenant = TenantId::Default();
+        const UUID client = generate_uuid();
+        ASSERT_TRUE(service.MountLocalDiskSegment(client, true));
+        Replica disk(client, 1024, "local://snapshot", ReplicaStatus::COMPLETE);
+        ASSERT_TRUE(
+            service.AddReplica(client, emit_keys ? "" : "key", tenant, disk)
+                .value_or(false));
+
+        auto page = service.GetKvEventSnapshot(tenant, 0, 1);
+        ASSERT_TRUE(page);
+        EXPECT_EQ(
+            EventCount(msgpack::unpack(page->batch.data(), page->batch.size())),
+            0u);
+        EXPECT_EQ(page->object_count, 0u);
+        EXPECT_FALSE(page->next_stripe.has_value());
+    }
 }
 
 TEST(KvEventPublisherTest, SegmentUnmountRetractsOnlyLastCpuReplica) {
@@ -991,6 +1020,16 @@ TEST(KvEventPublisherTest, PendingRemovalOnlyRetainsAlreadyAnnouncedTiers) {
         }
         EXPECT_TRUE(ExpectNoMessage(subscriber.sub));
         ASSERT_EQ(pending_ids.size(), 2u);
+
+        // RemoveAll can already have announced a tenant clear while durable
+        // finalization is pending. Joining the stream must not recreate either
+        // unavailable tier from its retained announcement bit.
+        auto snapshot = service.GetKvEventSnapshot(tenant);
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->object_count, 0u);
+        EXPECT_EQ(EventCount(msgpack::unpack(snapshot->batch.data(),
+                                             snapshot->batch.size())),
+                  0u);
 
         OpLogEntry durable_entry;
         durable_entry.tenant_id = tenant.value();

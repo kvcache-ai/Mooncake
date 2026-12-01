@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,9 @@ class EventHandler {
                                const MessageMetadata& metadata,
                                const std::string& reason) = 0;
 
+    // A grouped source needs the engine's deployment layout to index a page.
+    virtual bool ReadyForSnapshot() const { return true; }
+
     // Called before this source is rebuilt from a snapshot of the publisher's
     // state. Implementations drop the entries attributed to this source and
     // stay available: the snapshot and the live stream after it follow.
@@ -65,6 +69,9 @@ struct ZMQClientConfig {
     size_t max_recovery_buffered_bytes = 64 * 1024 * 1024;
     // SUB receive high-water mark. Zero leaves the ZeroMQ default unchanged.
     int rcv_hwm = 200000;
+    // Includes additional registered tenants served by an ordinary vLLM source.
+    std::vector<std::string> snapshot_tenants;
+    std::chrono::milliseconds snapshot_status_interval{5000};
 };
 
 // Returns empty string when valid, error message otherwise.
@@ -99,10 +106,13 @@ class ZMQClient {
     int64_t GetGapCount() const { return gap_count_.load(); }
     int64_t GetSnapshotRebuilds() const { return snapshot_rebuilds_.load(); }
 
+    // A pending walk covers a newly registered engine if it includes the
+    // tenant and has not started applying pages.
+    void RequestSnapshotForTenant(const std::string& tenant_id);
     // Mooncake source with a master admin endpoint: rebuild it from a fresh
     // snapshot after `delay`. Messages read before then are covered by the
-    // snapshot and dropped. No effect on other sources or while a rebuild is
-    // already pending.
+    // snapshot and dropped. A request made during a walk schedules another
+    // walk.
     void RequestSnapshot(
         const std::string& reason,
         std::chrono::milliseconds delay = std::chrono::milliseconds::zero());
@@ -157,7 +167,17 @@ class ZMQClient {
                                              const char* payload,
                                              size_t payload_size);
     void MaybeRebuildFromSnapshot();
-    std::string RebuildFromSnapshot();
+    void RequestSnapshotLocked(const std::string& reason,
+                               std::chrono::milliseconds delay);
+    struct PublisherStatus {
+        std::string id;
+        int64_t sequence = 0;
+        std::string error;
+    };
+    static PublisherStatus ReadPublisherStatus(
+        const std::string& url, std::chrono::milliseconds timeout);
+    void CheckSnapshotStatus(bool idle);
+    std::string RebuildFromSnapshot(const std::vector<std::string>& tenants);
     void ResetSourceForSnapshot(const std::string& reason);
 
     ZMQClientConfig config_;
@@ -182,7 +202,15 @@ class ZMQClient {
     std::string stale_reason_;
     // Snapshot rebuilds of a Mooncake source.
     bool snapshot_pending_ = false;
+    bool snapshot_waiting_for_first_page_ = false;
+    uint64_t snapshot_request_generation_ = 0;
     std::chrono::steady_clock::time_point next_snapshot_attempt_{};
+    // Only the loop thread reads the publisher identity and status deadline.
+    std::string snapshot_publisher_id_;
+    std::chrono::steady_clock::time_point next_status_check_{};
+    std::future<PublisherStatus> status_probe_;
+    int64_t status_probe_rebuild_ = -1;
+    std::optional<int64_t> idle_watermark_;
     // Loop thread only: the source's entries were retracted and no snapshot
     // page has been applied since.
     bool snapshot_source_reset_ = false;
