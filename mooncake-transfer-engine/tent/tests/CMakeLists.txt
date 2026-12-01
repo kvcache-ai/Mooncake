@@ -225,8 +225,10 @@ if(TARGET asio_shared)
   target_link_libraries(transfer_engine_config_override_test
                         PRIVATE asio_shared)
 endif()
-target_include_directories(transfer_engine_config_override_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_include_directories(
+  transfer_engine_config_override_test
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+          ${TENT_REPOSITORY_ROOT}/mooncake-common/include)
 add_test(NAME transfer_engine_config_override_test
          COMMAND transfer_engine_config_override_test)
 if(TARGET metastore_http)
