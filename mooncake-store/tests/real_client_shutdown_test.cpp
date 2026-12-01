@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <thread>
 
 #include "file_storage.h"
 #include "real_client.h"
@@ -199,6 +200,15 @@ TEST_F(RealClientShutdownTest, CloseDrainsOffloadCallsBeforeStoppingExecutor) {
     EXPECT_EQ(status, std::future_status::timeout);
     EXPECT_FALSE(connected);
     EXPECT_TRUE(response.has_value());
+}
+
+TEST_F(RealClientShutdownTest, GracePeriodKeepsAcceptingOffloadCalls) {
+    client->set_shutdown_grace_period(1);
+    auto closed =
+        std::async(std::launch::async, [&] { return client->tearDownAll(); });
+    std::this_thread::sleep_for(300ms);
+    EXPECT_TRUE(RealClientShutdownTestPeer::Enter(*client)->ok());
+    EXPECT_EQ(closed.get(), 0);
 }
 
 TEST_F(RealClientShutdownTest, ReinitializationAcceptsOffloadCalls) {

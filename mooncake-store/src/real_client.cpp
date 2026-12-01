@@ -1970,16 +1970,13 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
-    // Stop new offload work before draining any pool it can submit to.
-    while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
-        LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
-    }
     while (!mount_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight segment mounts during teardown";
     }
 
     // Runs while Client is still up, so it keeps heartbeating, serving remote
-    // reads and running the drain tasks the master sends it.
+    // reads (offload RPCs included) and running the drain tasks the master
+    // sends it.
     // Used once, so a later setup and teardown start without it.
     const uint64_t grace_period_ms = shutdown_grace_period_ms_.exchange(0);
     // Shared because a callback can also run later, from ~Client.
@@ -1989,6 +1986,11 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
             grace_period_ms, [removed_segment_ids](const UUID &id) {
                 removed_segment_ids->Insert(id);
             });
+    }
+
+    // Stop new offload work before draining any pool it can submit to.
+    while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
+        LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
     }
 
     // Drain the prefetch pool before any resource release below. Pool jobs
