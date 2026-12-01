@@ -100,8 +100,7 @@ bool groupHasDirectAtomicsRoutes(
             if (source == destination) continue;
             if (destination >= routes.size()) return false;
             const auto& route = routes[destination];
-            if (!route.reachable || !route.directly_addressable ||
-                !route.native_atomics) {
+            if (!route.supportsDirectLl()) {
                 return false;
             }
         }
