@@ -17,6 +17,7 @@ const std::unordered_map<std::string_view, DeviceCollectiveAlgorithm>
         {"oneshot", DeviceCollectiveAlgorithm::OneShot},
         {"tree", DeviceCollectiveAlgorithm::Tree},
         {"twoshot", DeviceCollectiveAlgorithm::TwoShot},
+        {"hierarchical_oneshot_ring", DeviceCollectiveAlgorithm::HierarchicalOneShotRing},
         {"pairwise", DeviceCollectiveAlgorithm::Pairwise},
         {"star", DeviceCollectiveAlgorithm::Star},
     };
@@ -43,6 +44,7 @@ bool algorithmSupportsOperation(DeviceCollectiveAlgorithm algorithm,
                    operation == OpType::ReduceScatter;
         case DeviceCollectiveAlgorithm::Tree:
         case DeviceCollectiveAlgorithm::TwoShot:
+        case DeviceCollectiveAlgorithm::HierarchicalOneShotRing:
             return operation == OpType::AllReduce;
         case DeviceCollectiveAlgorithm::Pairwise:
             return operation == OpType::AllToAll;
@@ -314,6 +316,9 @@ parseCollectiveAlgorithmChoices(std::string_view value) {
             "invalid MOONCAKE_PG_COLLECTIVE_ALGORITHM '" +
                 std::string(remaining) + "': algorithm '" +
                 std::string(remaining) + "' does not support 'allreduce'");
+        PG_VALIDATE_ARG(
+            algorithm->second != DeviceCollectiveAlgorithm::HierarchicalOneShotRing,
+            "hierarchical_oneshot_ring requires an explicit bound up to 32 KiB");
         return std::vector<DeviceCollectiveAlgorithmChoice>{
             {OpType::AllReduce, std::numeric_limits<uint64_t>::max(),
              algorithm->second}};
@@ -385,6 +390,10 @@ parseCollectiveAlgorithmChoices(std::string_view value) {
                     error_prefix + "max_bytes overflows uint64_t");
                 choice.max_bytes *= scale;
             }
+            if (choice.algorithm == DeviceCollectiveAlgorithm::HierarchicalOneShotRing) {
+                PG_VALIDATE_ARG(choice.max_bytes > 0 && choice.max_bytes <= 32 * 1024,
+                                "hierarchical_oneshot_ring requires a bound up to 32 KiB");
+            }
             choices.push_back(choice);
             if (comma == std::string_view::npos) break;
             rules.remove_prefix(comma + 1);
@@ -406,6 +415,13 @@ PGResult<std::optional<GpuCollectiveSelection>> selectGpuCollective(
     GpuCollectiveSelection selection{.backend = *backend};
     if (*backend == GpuCollectiveBackend::Legacy) {
         if (algorithm_choices_override) {
+            PG_VALIDATE_STATE(
+                std::none_of(algorithm_choices_override->begin(),
+                             algorithm_choices_override->end(),
+                             [](const auto& choice) {
+                                 return choice.algorithm == DeviceCollectiveAlgorithm::HierarchicalOneShotRing;
+                             }),
+                "hierarchical_oneshot_ring requires the new GPU collective backend");
             LOG(WARNING) << "[PG] Ignoring MOONCAKE_PG_COLLECTIVE_ALGORITHM "
                             "because group selected legacy backend"
                          << " group=" << view.group_id;
