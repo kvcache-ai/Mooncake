@@ -9,6 +9,7 @@ from types import ModuleType
 _CPP_EXPORTS = frozenset(
     {
         "RangedReadSnapshot",
+        "KeyProber",
         "ObjectDataType",
         "SoftPinAction",
         "ReplicateConfig",
@@ -20,6 +21,7 @@ _CPP_EXPORTS = frozenset(
         "GrantLeasePolicy",
         "PutItem",
         "GetItem",
+        "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",

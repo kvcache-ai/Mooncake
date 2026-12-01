@@ -1285,6 +1285,7 @@ class Client {
     // Configuration
     const std::string local_hostname_;
     const std::string host_id_;
+    const std::optional<PhysicalPlacement> physical_placement_;
     const std::string metadata_connstring_;
     const std::string protocol_;
     const bool object_checksum_enabled_;
@@ -1379,11 +1380,11 @@ class Client {
     tl::expected<void, ErrorCode> Move(const std::string& key,
                                        const std::string& source,
                                        const std::string& target);
-    tl::expected<void, ErrorCode> Move(const std::string& key,
-                                       const std::string& tenant_id,
-                                       const std::string& source,
-                                       const std::string& target,
-                                       const UUID* task_id = nullptr);
+    tl::expected<void, ErrorCode> Move(
+        const std::string& key, const std::string& tenant_id,
+        const std::string& source, const std::string& target,
+        const UUID* task_id = nullptr,
+        bool* target_allocation_failed = nullptr);
 
     // Task thread pool for async task execution
     ThreadPool task_thread_pool_;

@@ -66,9 +66,6 @@ std::optional<size_t> GetTransportRegistrationLimit(
     if (protocol == "efa" || protocol == "cxi") {
         return globalConfig().max_mr_size;
     }
-    if (protocol == "ub") {
-        return globalConfig().max_seg_size;
-    }
     return std::nullopt;
 }
 
@@ -119,53 +116,6 @@ std::function<std::shared_ptr<NVMeoFInitiator>()>&
 DefaultNofInitiatorFactoryForTestingSlot() {
     static std::function<std::shared_ptr<NVMeoFInitiator>()> factory;
     return factory;
-}
-
-struct ContiguousSliceRange {
-    void* ptr = nullptr;
-    size_t size = 0;
-};
-
-std::optional<ContiguousSliceRange> GetContiguousSliceRange(
-    std::span<const Slice> slices) {
-    if (slices.empty()) {
-        return std::nullopt;
-    }
-
-    uintptr_t expected_ptr = 0;
-    uintptr_t start_ptr = 0;
-    size_t total_size = 0;
-    for (size_t i = 0; i < slices.size(); ++i) {
-        const auto& slice = slices[i];
-        if (slice.ptr == nullptr) {
-            return std::nullopt;
-        }
-
-        const auto current_ptr = reinterpret_cast<uintptr_t>(slice.ptr);
-        if (i == 0) {
-            start_ptr = current_ptr;
-            expected_ptr = current_ptr;
-        } else if (current_ptr != expected_ptr) {
-            return std::nullopt;
-        }
-
-        if (slice.size > std::numeric_limits<size_t>::max() - total_size) {
-            return std::nullopt;
-        }
-        if (slice.size > std::numeric_limits<uintptr_t>::max() - current_ptr) {
-            return std::nullopt;
-        }
-
-        total_size += slice.size;
-        expected_ptr = current_ptr + slice.size;
-    }
-
-    if (total_size == 0) {
-        return std::nullopt;
-    }
-
-    return ContiguousSliceRange{.ptr = reinterpret_cast<void*>(start_ptr),
-                                .size = total_size};
 }
 
 ErrorCode ScatterFragmentError(const Status& status) {
@@ -471,6 +421,8 @@ Client::Client(const std::string& local_hostname,
       local_hostname_(local_hostname),
       host_id_(
           ClientHostIdentityConfig::FromEnvironment(local_hostname).host_id),
+      physical_placement_(
+          ClientHostIdentityConfig::PhysicalFromEnvironment(local_hostname)),
       metadata_connstring_(metadata_connstring),
       protocol_(protocol),
       object_checksum_enabled_(
@@ -609,6 +561,14 @@ ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     }
     if (!host_id_.empty()) {
         client_cfg.host_id = host_id_;
+    }
+    if (protocol_ == "mnnvl" && physical_placement_) {
+        // A request cannot advertise reachability outside this engine's domain.
+        client_cfg.fabric_domain = physical_placement_->fabric_domain;
+        if (!client_cfg.requester_placement &&
+            (!client_cfg.requester_self_id ||
+             client_cfg.requester_self_id->empty()))
+            client_cfg.requester_placement = *physical_placement_;
     }
     return client_cfg;
 }
@@ -1851,15 +1811,9 @@ void Client::ExecuteBatchGetTransfers(
             dfs_read_replicas.push_back(replica);
             continue;
         } else if (replica.is_nof_replica()) {
-            auto contiguous_range = GetContiguousSliceRange(t.slices);
-            if (!contiguous_range.has_value()) {
-                LOG(ERROR) << "NoF transfer requires contiguous slices";
-                record_error(t.result_index, ErrorCode::INVALID_PARAMS);
-                continue;
-            }
             future = transfer_submitter_->submit(
-                replica, t.slices, TransferRequest::READ, contiguous_range->ptr,
-                contiguous_range->size, TransferIntent::kForegroundGet);
+                replica, t.slices, TransferRequest::READ,
+                TransferIntent::kForegroundGet);
         } else if (group_by_target && replica.is_memory_replica()) {
             auto& group =
                 target_groups[replica.get_memory_descriptor()
@@ -1871,7 +1825,7 @@ void Client::ExecuteBatchGetTransfers(
             continue;
         } else {
             future = transfer_submitter_->submit(
-                replica, t.slices, TransferRequest::READ, nullptr, 0,
+                replica, t.slices, TransferRequest::READ,
                 TransferIntent::kForegroundGet);
         }
 
@@ -2291,7 +2245,9 @@ bool HasOnlyClientLocalDiskReplicas(
 
 Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
     const ObjectKey& key) {
-    auto replicas = master_client_.GetReplicaList(key);
+    // This lookup supports a write-path repair, not a client read. Do not
+    // extend read leases or record read hits while inspecting the old replica.
+    auto replicas = master_client_.GetReplicaListReadOnly(key);
     if (!replicas ||
         !HasOnlyClientLocalDiskReplicas(replicas->replicas, client_id_) ||
         !local_disk_probe_fn_) {
@@ -2651,8 +2607,10 @@ void Client::healDanglingLocalDiskBatchStarts(
     }
     // One round trip for the whole subset: a healthy idempotent batch pays a
     // single batched query and no evictions, and the per-key work left over
-    // is a local filesystem probe.
-    auto replica_lists = master_client_.BatchGetReplicaList(candidate_keys);
+    // is a local filesystem probe. This is write-path bookkeeping, so the
+    // query must not grant read leases or generate read-side follow-ups.
+    auto replica_lists =
+        master_client_.BatchGetReplicaListReadOnly(candidate_keys);
     if (replica_lists.size() != candidate_keys.size()) {
         return;
     }
@@ -3008,28 +2966,10 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto replica_type = replica.is_memory_replica()
                                               ? ReplicaType::MEMORY
                                               : ReplicaType::NOF_SSD;
-                std::optional<TransferFuture> submit_result;
-                if (replica.is_nof_replica()) {
-                    auto contiguous_range = GetContiguousSliceRange(op.slices);
-                    if (!contiguous_range.has_value()) {
-                        std::string failure_context =
-                            "NoF transfer requires contiguous slices for "
-                            "replica " +
-                            std::to_string(replica_idx);
-                        op.transfer_summary.RecordFailure(
-                            replica_type, ErrorCode::INVALID_PARAMS);
-                        op.AppendFailureContext(failure_context);
-                        continue;
-                    }
-                    submit_result = transfer_submitter_->submit(
-                        replica, op.slices, TransferRequest::WRITE,
-                        contiguous_range->ptr, contiguous_range->size,
-                        TransferIntent::kUnspecified);
-                } else {
-                    submit_result = transfer_submitter_->submit(
-                        replica, op.slices, TransferRequest::WRITE, nullptr, 0,
-                        TransferIntent::kUnspecified);
-                }
+                std::optional<TransferFuture> submit_result =
+                    transfer_submitter_->submit(replica, op.slices,
+                                                TransferRequest::WRITE,
+                                                TransferIntent::kUnspecified);
 
                 if (!submit_result) {
                     std::string failure_context =
@@ -4059,6 +3999,16 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     if (!check_result) {
         return tl::unexpected(check_result.error());
     }
+    // The master rejects MNNVL mounts without a valid physical identity.
+    // Fail here before registering memory so the operator sees which
+    // environment variables are missing.
+    if (protocol == "mnnvl" &&
+        (!physical_placement_ || !physical_placement_->Valid())) {
+        LOG(ERROR) << "MNNVL mount requires a valid operator physical identity "
+                      "(MOONCAKE_FABRIC_DOMAIN, MC_RACK, MC_TRAY, "
+                      "MC_PHYSICAL_GPU)";
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     UUID segment_id;
     {
@@ -4094,6 +4044,9 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
         segment.size = size;
         segment.protocol = protocol;
         segment.host_id = host_id_;
+        if (protocol == "mnnvl") {
+            segment.physical_placement = *physical_placement_;
+        }
         if (protocol == "rdma" && StoreHcaAffinityEnabled()) {
             if (auto topology = transfer_engine_->getLocalTopology()) {
                 segment.locality = DiscoverSegmentLocality(*topology, location);
@@ -4798,7 +4751,8 @@ tl::expected<void, ErrorCode> Client::Move(const std::string& key,
                                            const std::string& tenant_id,
                                            const std::string& source,
                                            const std::string& target,
-                                           const UUID* task_id) {
+                                           const UUID* task_id,
+                                           bool* target_allocation_failed) {
     if (IsTaskCancellationRequested(task_id)) {
         return tl::unexpected(ErrorCode::TASK_CANCELED);
     }
@@ -4811,6 +4765,10 @@ tl::expected<void, ErrorCode> Client::Move(const std::string& key,
         master_client_.MoveStart(key, tenant_id, source, target);
     if (!move_start_result.has_value()) {
         ErrorCode error = move_start_result.error();
+        if (target_allocation_failed &&
+            error == ErrorCode::NO_AVAILABLE_HANDLE) {
+            *target_allocation_failed = true;
+        }
         LOG(ERROR) << "action=replica_move_failed" << ", key=" << key
                    << ", error=move_start_failed" << ", error_code=" << error;
         // MoveStart already validated existence, so we just return the error
@@ -5023,20 +4981,8 @@ tl::expected<TransferFuture, ErrorCode> Client::SubmitSingleTransfer(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::optional<TransferFuture> future;
-    if (replica_descriptor.is_nof_replica()) {
-        auto contiguous_range = GetContiguousSliceRange(slices);
-        if (!contiguous_range.has_value()) {
-            LOG(ERROR) << "NoF transfer requires contiguous slices";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        future = transfer_submitter_->submit(replica_descriptor, slices,
-                                             op_code, contiguous_range->ptr,
-                                             contiguous_range->size, intent);
-    } else {
-        future = transfer_submitter_->submit(replica_descriptor, slices,
-                                             op_code, nullptr, 0, intent);
-    }
+    std::optional<TransferFuture> future = transfer_submitter_->submit(
+        replica_descriptor, slices, op_code, intent);
     if (!future) {
         LOG(ERROR) << "Failed to submit transfer operation";
         return tl::unexpected(ErrorCode::TRANSFER_FAIL);
@@ -5990,6 +5936,7 @@ void Client::SubmitTask(const TaskAssignment& assignment) {
 void Client::ExecuteTask(const ClientTask& client_task) {
     const auto& assignment = client_task.assignment;
     ErrorCode result = ErrorCode::OK;
+    bool target_allocation_failed = false;
 
     try {
         switch (assignment.type) {
@@ -6015,7 +5962,10 @@ void Client::ExecuteTask(const ClientTask& client_task) {
                 struct_json::from_json(payload, assignment.payload);
                 auto move_result =
                     Move(payload.key, payload.tenant_id, payload.source,
-                         payload.target, &assignment.id);
+                         payload.target, &assignment.id,
+                         assignment.retry_capacity_on_master.value_or(false)
+                             ? &target_allocation_failed
+                             : nullptr);
                 if (move_result.has_value()) {
                     result = ErrorCode::OK;
                 } else {
@@ -6074,6 +6024,7 @@ void Client::ExecuteTask(const ClientTask& client_task) {
         // Other errors (e.g., OBJECT_NOT_FOUND, REPLICA_NOT_FOUND) should
         // not be retried
         bool should_retry =
+            !target_allocation_failed &&
             (result == ErrorCode::NO_AVAILABLE_HANDLE) &&
             (current_retry_count < assignment.max_retry_attempts);
 
@@ -6104,9 +6055,14 @@ void Client::ExecuteTask(const ClientTask& client_task) {
             TaskCompleteRequest complete_request;
             complete_request.id = assignment.id;
             complete_request.status = TaskStatus::FAILED;
-            complete_request.message =
-                toString(result) + " (max retries reached: " +
-                std::to_string(assignment.max_retry_attempts) + ")";
+            complete_request.message = toString(result);
+            if (target_allocation_failed) {
+                complete_request.target_allocation_failed = true;
+            } else {
+                complete_request.message +=
+                    " (max retries reached: " +
+                    std::to_string(assignment.max_retry_attempts) + ")";
+            }
             report_completion(complete_request);
         }
     }
