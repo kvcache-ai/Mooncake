@@ -774,7 +774,7 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_ResumesBatchCursor) {
     EXPECT_EQ(resume_key, range_begin_keys.front());
 }
 
-// A Start that fails before bootstrap must keep the saved batch cursor for
+// Starts that fail before bootstrap must keep the saved batch cursor for
 // the next Start.
 TEST_F(HotStandbyServiceTest, TestWarmStart_KeepsBatchCursorAfterFailedStart) {
     auto backend = MakeBackendWithBatch(cluster_id_, 1, 1, 2);
@@ -795,12 +795,14 @@ TEST_F(HotStandbyServiceTest, TestWarmStart_KeepsBatchCursorAfterFailedStart) {
     ASSERT_TRUE(WaitForAppliedSequence(*service_, 4));
     service_->Stop();
 
-    // Fail the next Start when it opens the OpLog backend.
+    // Fail the next two Starts when they open the OpLog backend.
     service_->SetCatchUpBatchKvBackendForTesting(nullptr);
     service_->SetOpLogBackendType(ha::HABackendType::UNKNOWN);
-    EXPECT_NE(ErrorCode::OK,
-              service_->Start("primary", oplog_endpoints_, cluster_id_));
-    service_->Stop();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_NE(ErrorCode::OK,
+                  service_->Start("primary", oplog_endpoints_, cluster_id_));
+        service_->Stop();
+    }
     service_->SetOpLogBackendType(ha::HABackendType::ETCD);
     service_->SetCatchUpBatchKvBackendForTesting(backend);
     backend->TakeRangeBeginKeys();
