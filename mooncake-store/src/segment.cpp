@@ -401,13 +401,16 @@ void ScopedSegmentAccess::BindClientSession(
         const bool in_allocator_manager =
             HasAllocatorRegistration(segment_manager_->allocator_manager_,
                                      mounted.segment.name, old_registration);
-        auto next_registration = old_registration->ReplaceClientSession(
+        auto next_registration = old_registration->WithClientSession(
             owner_session, mounted.buf_allocator, in_allocator_manager);
         if (in_allocator_manager) {
             CHECK(segment_manager_->allocator_manager_.replaceRegistrations(
                 {{mounted.segment.name, old_registration, next_registration}}));
         }
         mounted.allocator_registration = std::move(next_registration);
+        // Detached buffers retain the old session. Invalidate them only after
+        // its replacement was successfully published.
+        old_registration->Invalidate();
     }
 }
 
