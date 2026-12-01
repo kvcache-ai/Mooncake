@@ -324,6 +324,7 @@ ErrorCode HotStandbyService::StartOplogFollowingLocked(
     // Withdraw "polled" before the state turns WATCHING, so no reader sees
     // WATCHING with a flag left over from an earlier run.
     polled_once_.store(false, std::memory_order_release);
+    poll_reset_generation_.fetch_add(1, std::memory_order_acq_rel);
     state_machine_.ProcessEvent(StandbyEvent::SYNC_COMPLETE);
     replication_loop_running_.store(true, std::memory_order_release);
     replication_thread_ =
@@ -499,14 +500,23 @@ StandbySyncStatus HotStandbyService::GetSyncStatus() const {
     // Callbacks can query status while mutex_ is held or state is swapped.
     // Load polled_once first: the writer stores the sequence numbers before it
     // releases the flag, so a reader that sees the flag set must read the
-    // sequence numbers after it to see that poll's values.
-    status.polled_once = polled_once_.load(std::memory_order_acquire);
-    status.applied_seq_id = applied_seq_id_.load();
-    status.is_recovering = recovering_.load(std::memory_order_acquire);
-
-    // Primary sequence ID (best-effort): updated by ReplicationLoop via etcd
-    // `/latest`.
-    status.primary_seq_id = primary_seq_id_.load();
+    // sequence numbers after it to see that poll's values. In addition,
+    // poll_reset_generation_ rejects a snapshot taken across a rebootstrap,
+    // which could otherwise pair stale polled_once=true with post-rebootstrap
+    // zero lag and is_recovering=false while the next poll is still unknown.
+    for (;;) {
+        const uint64_t gen_before =
+            poll_reset_generation_.load(std::memory_order_acquire);
+        status.polled_once = polled_once_.load(std::memory_order_acquire);
+        status.applied_seq_id = applied_seq_id_.load(std::memory_order_acquire);
+        status.is_recovering = recovering_.load(std::memory_order_acquire);
+        status.primary_seq_id = primary_seq_id_.load(std::memory_order_acquire);
+        const uint64_t gen_after =
+            poll_reset_generation_.load(std::memory_order_acquire);
+        if (gen_before == gen_after) {
+            break;
+        }
+    }
 
     // Use state machine for connection status
     status.is_connected = IsConnected();
@@ -1196,6 +1206,7 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     // The restored cursor sets applied == primary, so the lag reads 0 until
     // the next poll. Withdraw "polled" so that window counts as unknown.
     polled_once_.store(false, std::memory_order_release);
+    poll_reset_generation_.fetch_add(1, std::memory_order_acq_rel);
     CancelSnapshotCapture();
     {
         std::lock_guard<std::mutex> cursor_lock(batch_snapshot_cursor_mutex_);
@@ -1328,6 +1339,7 @@ ErrorCode HotStandbyService::RebootstrapBatchOpLog(uint64_t floor) {
     }
     applied_seq_id_.store(cursor->last_seq);
     primary_seq_id_.store(cursor->last_seq);
+    poll_reset_generation_.fetch_add(1, std::memory_order_acq_rel);
     HAMetricManager::instance().set_oplog_applied_sequence_id(
         static_cast<int64_t>(cursor->last_seq));
     last_error_.store(ErrorCode::OK);

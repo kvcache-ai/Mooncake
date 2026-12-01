@@ -487,7 +487,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
     // It lives outside the per-pass coordinator so a transient coordinator
     // error does not restart the holdback. Reset when a leader holds the view
     // or this master wins an election.
-    std::optional<std::chrono::steady_clock::time_point> empty_view_since;
+    detail::FarBehindElectionGate far_behind_gate(kFarBehindElectionHoldback);
 
     if (ShutdownObserved(shutdown_requested)) {
         return shutdown_exit("starting", ShutdownLease{});
@@ -536,7 +536,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             UpdateObservedLeader(admin_server, *standby_controller,
                                  current_view.value());
             if (current_view.value().has_value()) {
-                empty_view_since.reset();
+                far_behind_gate.Reset();
             }
             if (!current_view.value().has_value()) {
                 if (ShutdownObserved(shutdown_requested)) {
@@ -547,33 +547,33 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // promotion after about 30 s, while a warm standby that lost by
                 // milliseconds waits. Stay out of the election for a bounded
                 // time so the warm standby takes it.
-                if (standby_controller->IsFarBehind()) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (!empty_view_since.has_value()) {
-                        empty_view_since = now;
+                const auto hold =
+                    far_behind_gate.Evaluate(standby_controller->IsFarBehind(),
+                                             std::chrono::steady_clock::now());
+                if (hold.hold_back) {
+                    if (hold.started_hold) {
                         LOG(INFO) << "Leader view is empty and this standby is "
                                   << "far behind the OpLog; holding back from "
                                   << "the election for up to "
                                   << kFarBehindElectionHoldback.count() << " s";
                     }
-                    if (now - *empty_view_since < kFarBehindElectionHoldback) {
-                        auto held = leader_coordinator.WaitForViewChange(
-                            std::nullopt, kAcquireRetryInterval);
-                        if (!held) {
-                            if (HandleSupervisorError(
-                                    "wait for leader view change", held.error(),
-                                    spec.type)) {
-                                return -1;
-                            }
-                            break;
+                    EnterStandbyMode(admin_server, *standby_controller,
+                                     accept_standby_runtime_updates,
+                                     std::nullopt);
+                    auto held = leader_coordinator.WaitForViewChange(
+                        std::nullopt, kAcquireRetryInterval);
+                    if (!held) {
+                        if (HandleSupervisorError("wait for leader view change",
+                                                  held.error(), spec.type)) {
+                            return -1;
                         }
-                        ApplyCurrentView(admin_server, *standby_controller,
-                                         *held);
-                        if (held->current_view.has_value()) {
-                            empty_view_since.reset();
-                        }
-                        continue;
+                        break;
                     }
+                    ApplyCurrentView(admin_server, *standby_controller, *held);
+                    if (held->current_view.has_value()) {
+                        far_behind_gate.Reset();
+                    }
+                    continue;
                 }
                 auto acquire = leader_coordinator.TryAcquireLeadership(
                     config.local_hostname);
@@ -594,13 +594,13 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 if (acquire->observed_view.has_value()) {
                     UpdateObservedLeader(admin_server, *standby_controller,
                                          acquire->observed_view);
-                    empty_view_since.reset();
+                    far_behind_gate.Reset();
                 }
 
                 if (acquire->status == AcquireLeadershipStatus::ACQUIRED &&
                     acquire->session.has_value()) {
                     leadership_session = *acquire->session;
-                    empty_view_since.reset();
+                    far_behind_gate.Reset();
                     admin_server.SetObservedLeader(leadership_session->view);
                     break;
                 }
@@ -626,7 +626,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 }
                 ApplyCurrentView(admin_server, *standby_controller, *wait);
                 if (wait->current_view.has_value()) {
-                    empty_view_since.reset();
+                    far_behind_gate.Reset();
                 }
                 continue;
             }

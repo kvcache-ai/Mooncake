@@ -318,6 +318,7 @@ class HotStandbyService {
     std::atomic<ErrorCode> last_error_{ErrorCode::OK};
     std::atomic<bool> recovering_{false};
     std::atomic<bool> polled_once_{false};
+    std::atomic<uint64_t> poll_reset_generation_{0};
 
     // State machine for managing service lifecycle
     StandbyStateMachine state_machine_;
