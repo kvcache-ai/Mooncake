@@ -26,14 +26,14 @@ fn route_has_materialized_cold_backing(route: &StoredRoute) -> bool {
 
 #[derive(Default)]
 pub(crate) struct LocalRouteTable {
-    routes: HashMap<String, StoredRoute>,
+    routes: HashMap<Arc<str>, StoredRoute>,
     // One bounded template slot; differing descriptors retain their exact values.
     last_compatibility: Option<Arc<CompatibilityDescriptor>>,
-    owner_index: HashMap<ClientRuntimeId, BTreeSet<String>>,
-    allocation_start_index: HashMap<AllocationRouteStart, BTreeSet<String>>,
+    owner_index: HashMap<ClientRuntimeId, BTreeSet<Arc<str>>>,
+    allocation_start_index: HashMap<AllocationRouteStart, BTreeSet<Arc<str>>>,
     owner_epochs: HashMap<ClientRuntimeId, u64>,
-    scope_index: HashMap<NamespaceScope, HashSet<String>>,
-    reuse_index: HashMap<ReuseIdentity, HashSet<String>>,
+    scope_index: HashMap<NamespaceScope, HashSet<Arc<str>>>,
+    reuse_index: HashMap<ReuseIdentity, HashSet<Arc<str>>>,
     delete_markers: DeleteMarkerStore,
     gauges: RouteGaugeSnapshot,
 }
@@ -80,7 +80,7 @@ impl LocalRouteTable {
     }
 
     pub(crate) fn get(&self, key: &ObjectKey) -> Option<ObjectRoute> {
-        self.routes.get(&key.0).map(StoredRoute::to_route)
+        self.routes.get(key.0.as_str()).map(StoredRoute::to_route)
     }
 
     pub(crate) fn get_many(&self, keys: &[ObjectKey]) -> Vec<Option<ObjectRoute>> {
@@ -100,7 +100,7 @@ impl LocalRouteTable {
 
     pub(crate) fn get_presence(&self, key: &ObjectKey) -> RouteAuthorityPresence {
         RouteAuthorityPresence {
-            live_version: self.routes.get(&key.0).map(|route| route.version),
+            live_version: self.routes.get(key.0.as_str()).map(|route| route.version),
             delete_version: self.delete_marker(key),
         }
     }
@@ -111,7 +111,7 @@ impl LocalRouteTable {
 
     pub(crate) fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
         keys.iter()
-            .map(|key| self.routes.contains_key(&key.0))
+            .map(|key| self.routes.contains_key(key.0.as_str()))
             .collect()
     }
 
@@ -121,7 +121,7 @@ impl LocalRouteTable {
         readable: &BTreeSet<ClientRuntimeId>,
     ) -> Vec<bool> {
         keys.iter()
-            .map(|key| match self.routes.get(&key.0) {
+            .map(|key| match self.routes.get(key.0.as_str()) {
                 None => false,
                 Some(route) => {
                     route.replicas.iter().any(|r| readable.contains(&r.owner))
@@ -137,7 +137,7 @@ impl LocalRouteTable {
         readable: &BTreeSet<ClientRuntimeId>,
     ) {
         for key in keys {
-            let dominated = self.routes.get(&key.0).is_some_and(|route| {
+            let dominated = self.routes.get(key.0.as_str()).is_some_and(|route| {
                 !route.replicas.iter().any(|r| readable.contains(&r.owner))
                     && !route_has_materialized_cold_backing(route)
             });
@@ -255,7 +255,7 @@ impl LocalRouteTable {
                             "allocation reverse index route {key} does not reference the indexed start"
                         )));
                     }
-                    if exact_key.replace(ObjectKey::new(key.clone())).is_some() {
+                    if exact_key.replace(ObjectKey::new(key.to_string())).is_some() {
                         return Ok(AllocationRouteReference::conflict());
                     }
                 }
@@ -429,14 +429,14 @@ impl LocalRouteTable {
                 if route.state == mooncake_store_core::RouteState::Tombstone {
                     return self
                         .routes
-                        .get(&key.0)
+                        .get(key.0.as_str())
                         .is_some_and(|current| current.version > route.version)
                         || self
                             .delete_marker(key)
                             .is_some_and(|marker| marker >= route.version);
                 }
                 self.routes
-                    .get(&key.0)
+                    .get(key.0.as_str())
                     .is_some_and(|current| route.version < current.version)
                     || self
                         .delete_marker(key)
@@ -444,7 +444,7 @@ impl LocalRouteTable {
             }
             None => expected.is_some_and(|version| {
                 self.routes
-                    .get(&key.0)
+                    .get(key.0.as_str())
                     .is_some_and(|current| current.version > version)
             }),
         }
@@ -466,7 +466,9 @@ impl LocalRouteTable {
         next: Option<&ObjectRoute>,
         delete_version: Option<RouteVersion>,
     ) -> Option<RouteVersion> {
-        let old = self.get(key);
+        let previous = self.routes.get_key_value(key.0.as_str());
+        let stored_key = previous.map(|(key, _)| key.clone());
+        let old = previous.map(|(_, route)| route.to_route());
         let next_live =
             next.filter(|route| route.state != mooncake_store_core::RouteState::Tombstone);
         self.gauges.update(key, old.as_ref(), next_live);
@@ -476,7 +478,7 @@ impl LocalRouteTable {
         }
         match next {
             Some(route) if route.state == mooncake_store_core::RouteState::Tombstone => {
-                self.routes.remove(&key.0);
+                self.routes.remove(key.0.as_str());
                 self.record_delete_marker(key, route.version);
                 return Some(route.version);
             }
@@ -488,16 +490,19 @@ impl LocalRouteTable {
                     .cloned()
                     .unwrap_or_else(|| Arc::new(route.compatibility.clone()));
                 self.last_compatibility = Some(compatibility.clone());
-                self.routes
-                    .insert(key.0.clone(), StoredRoute::new(route, compatibility));
+                let stored_key = stored_key.unwrap_or_else(|| Arc::<str>::from(key.0.as_str()));
+                self.routes.insert(
+                    stored_key.clone(),
+                    StoredRoute::new(route, compatibility, stored_key.clone()),
+                );
                 if self.delete_markers.remove_if_older(key, route.version) {
                     record_delete_marker_event("superseded", 1);
                     self.record_delete_marker_state();
                 }
-                self.insert_indexes(key, route);
+                self.insert_indexes(&stored_key, route);
             }
             None => {
-                self.routes.remove(&key.0);
+                self.routes.remove(key.0.as_str());
                 if let Some(version) = old
                     .as_ref()
                     .map(|route| route.version)
@@ -542,7 +547,7 @@ impl LocalRouteTable {
         }
     }
 
-    fn insert_indexes(&mut self, key: &ObjectKey, route: &ObjectRoute) {
+    fn insert_indexes(&mut self, key: &Arc<str>, route: &ObjectRoute) {
         for owner in route
             .replicas
             .iter()
@@ -552,7 +557,7 @@ impl LocalRouteTable {
             self.owner_index
                 .entry(owner)
                 .or_default()
-                .insert(key.0.clone());
+                .insert(key.clone());
         }
         for start in route
             .replicas
@@ -563,19 +568,19 @@ impl LocalRouteTable {
             self.allocation_start_index
                 .entry(start)
                 .or_default()
-                .insert(key.0.clone());
+                .insert(key.clone());
         }
         if let Some(scope) = route.namespace.clone() {
             self.scope_index
                 .entry(scope)
                 .or_default()
-                .insert(key.0.clone());
+                .insert(key.clone());
         }
         if let Ok(reuse) = route_reuse_identity(route) {
             self.reuse_index
                 .entry(reuse)
                 .or_default()
-                .insert(key.0.clone());
+                .insert(key.clone());
         }
     }
 
@@ -606,7 +611,7 @@ impl LocalRouteTable {
 }
 
 fn remove_ordered_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, BTreeSet<String>>,
+    index: &mut HashMap<K, BTreeSet<Arc<str>>>,
     identity: &K,
     key: &str,
 ) {
@@ -620,7 +625,7 @@ fn remove_ordered_index_key<K: Eq + Hash>(
 }
 
 fn remove_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, HashSet<String>>,
+    index: &mut HashMap<K, HashSet<Arc<str>>>,
     identity: &K,
     key: &str,
 ) {
@@ -698,6 +703,162 @@ mod tests {
     }
 
     #[test]
+    fn repeated_owner_scope_and_compatibility_changes_preserve_index_contracts() {
+        let mut table = LocalRouteTable::default();
+        let mut expected = HashMap::<String, ObjectRoute>::new();
+        let scopes = [
+            NamespaceScope::new("tenant", "domain", "a"),
+            NamespaceScope::new("tenant", "domain", "b"),
+        ];
+        let owners: Vec<_> = (0..6)
+            .map(|index| {
+                ClientRuntimeId::new(format!("owner-{}", index % 3), ClientEpoch(index / 3 + 1))
+            })
+            .collect();
+        for round in 0..32 {
+            for slot in 0..32 {
+                let key = ObjectKey::new(format!("tenant::key-{slot:03}"));
+                if round % 4 == 3 {
+                    table.replace(&key, None);
+                    expected.remove(&key.0);
+                } else {
+                    let mut route = test_route(&key, round as u64 + 1);
+                    route.namespace = Some(scopes[(round + slot) % scopes.len()].clone());
+                    route.logical_key = Some(format!("logical-{slot}"));
+                    route.replicas[0].owner = owners[(round + slot) % owners.len()].clone();
+                    route.replicas[0].segment_offset = (slot * 128 + round) as u64;
+                    route.compatibility.store_api_minor_version = (round % 3) as u32;
+                    route
+                        .compatibility
+                        .capabilities
+                        .insert(format!("custom-{}", (round + slot) % 7));
+                    table.replace(&key, Some(&route));
+                    expected.insert(key.0.clone(), route.clone());
+                    let mut returned = table.get(&key).unwrap();
+                    returned.key.0.clear();
+                    returned.compatibility.capabilities.clear();
+                    returned.replicas.clear();
+                    assert_eq!(table.get(&key), Some(route));
+                }
+                table.replace(&key, Some(&test_route(&key, 0)));
+                assert_eq!(table.get(&key).as_ref(), expected.get(&key.0));
+            }
+            assert_eq!(table.list_routes().len(), expected.len());
+            for owner in &owners {
+                let mut found = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = table.list_by_replica_owner_page(owner, cursor.as_deref(), 3);
+                    found.extend(page.routes);
+                    cursor = page.next_cursor;
+                    assert!(found.len() <= expected.len());
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                let mut wanted: Vec<_> = expected
+                    .values()
+                    .filter(|route| route.replicas.iter().any(|replica| &replica.owner == owner))
+                    .cloned()
+                    .collect();
+                wanted.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+                assert_eq!(found, wanted);
+            }
+            for scope in &scopes {
+                let mut found = table.list_in_scope(scope);
+                let mut wanted: Vec<_> = expected
+                    .values()
+                    .filter(|route| route.namespace.as_ref() == Some(scope))
+                    .cloned()
+                    .collect();
+                found.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+                wanted.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+                assert_eq!(found, wanted);
+            }
+            for route in expected.values() {
+                let reuse = route_reuse_identity(route).unwrap();
+                let mut found = table.list_reuse_candidates(&reuse);
+                let mut wanted: Vec<_> = expected
+                    .values()
+                    .filter(|route| {
+                        route_reuse_identity(route).is_ok_and(|identity| identity == reuse)
+                    })
+                    .cloned()
+                    .collect();
+                found.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+                wanted.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+                assert_eq!(found, wanted);
+            }
+        }
+        for slot in 0..32 {
+            table.replace(&ObjectKey::new(format!("tenant::key-{slot:03}")), None);
+        }
+        assert!(table.list_routes().is_empty());
+        assert!(table.owner_index.is_empty() && table.allocation_start_index.is_empty());
+        assert!(table.scope_index.is_empty() && table.reuse_index.is_empty());
+    }
+
+    #[test]
+    fn reverse_indexes_share_one_immutable_key_allocation() {
+        let key = ObjectKey::new("tenant::shared-key");
+        let mut route = test_route(&key, 1);
+        let scope = NamespaceScope::new("tenant", "domain", "set");
+        route.namespace = Some(scope.clone());
+        route.logical_key = Some("shared-key".into());
+        let reuse = route_reuse_identity(&route).unwrap();
+        let owner = route.replicas[0].owner.clone();
+        let start = AllocationRouteStart::from(&route.replicas[0]);
+        let mut table = LocalRouteTable::default();
+        table.replace(&key, Some(&route));
+        route.version = RouteVersion(2);
+        table.replace(&key, Some(&route));
+        let pointer = table
+            .routes
+            .get_key_value(key.0.as_str())
+            .unwrap()
+            .0
+            .as_ptr();
+        assert_eq!(table.routes[key.0.as_str()].key.as_ptr(), pointer);
+        assert_eq!(
+            table.owner_index[&owner].iter().next().unwrap().as_ptr(),
+            pointer
+        );
+        assert_eq!(
+            table.allocation_start_index[&start]
+                .iter()
+                .next()
+                .unwrap()
+                .as_ptr(),
+            pointer
+        );
+        assert_eq!(
+            table.scope_index[&scope].iter().next().unwrap().as_ptr(),
+            pointer
+        );
+        assert_eq!(
+            table.reuse_index[&reuse].iter().next().unwrap().as_ptr(),
+            pointer
+        );
+        table.replace(&key, None);
+        assert!(table.owner_index.is_empty() && table.allocation_start_index.is_empty());
+        assert!(table.scope_index.is_empty() && table.reuse_index.is_empty());
+    }
+
+    #[test]
+    fn stored_route_preserves_payload_key_and_independent_owned_reads() {
+        let key = ObjectKey::new("lookup::key");
+        let mut route = test_route(&key, 1);
+        route.key = ObjectKey::new("payload::different-key");
+        let mut table = LocalRouteTable::default();
+        table.replace(&key, Some(&route));
+        let mut returned = table.get(&key).unwrap();
+        returned.key.0.clear();
+        assert_eq!(table.get(&key), Some(route));
+        table.replace(&key, None);
+        assert!(table.routes.is_empty() && table.owner_index.is_empty());
+    }
+
+    #[test]
     fn stored_routes_share_compatibility_without_sharing_returned_mutations() {
         let first_key = ObjectKey::new("shared-compat-first");
         let second_key = ObjectKey::new("shared-compat-second");
@@ -706,8 +867,8 @@ mod tests {
         let mut table = LocalRouteTable::default();
         table.replace(&first_key, Some(&first));
         table.replace(&second_key, Some(&second));
-        let stored_first = &table.routes[&first_key.0];
-        let stored_second = &table.routes[&second_key.0];
+        let stored_first = &table.routes[first_key.0.as_str()];
+        let stored_second = &table.routes[second_key.0.as_str()];
         assert!(std::ptr::eq(
             stored_first
                 .compatibility
@@ -923,7 +1084,7 @@ mod tests {
             match seed % 8 {
                 0 => table.replace(&key, Some(&route)),
                 1 => {
-                    let expected = table.routes.get(&key.0).map(|old| old.version);
+                    let expected = table.routes.get(key.0.as_str()).map(|old| old.version);
                     assert!(table.compare_and_swap(&key, expected, Some(&route)).applied);
                 }
                 2 => {
