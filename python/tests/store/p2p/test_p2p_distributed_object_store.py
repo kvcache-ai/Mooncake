@@ -10,6 +10,7 @@ import logging
 import os
 import unittest
 import uuid
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -133,6 +134,39 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertEqual(self.store.put(key, value), 0)
         self.assertEqual(self.store.get(key), value)
         self.assertEqual(self.store.get(self.key("missing")), b"")
+
+    def test_put_typed_buffer_stores_all_bytes(self):
+        key = self.key("typed_buffer")
+        batch_keys = [self.key("typed_batch"), self.key("byte_batch")]
+        value = array("f", [1.5] * 1024)
+        expected = value.tobytes()
+        self.assertEqual(len(expected), 4 * len(value))
+
+        self.assertEqual(self.store.put(key, value), 0)
+        self.assertEqual(self.store.get_size(key), len(expected))
+        self.assertEqual(self.store.get(key), expected)
+
+        self.assertEqual(self.store.put_batch(batch_keys, [value, bytearray(expected)]), 0)
+        for batch_key in batch_keys:
+            self.assertEqual(self.store.get_size(batch_key), len(expected))
+            self.assertEqual(self.store.get(batch_key), expected)
+
+        strided_key = self.key("typed_strided")
+        with self.assertRaises(ValueError):
+            self.store.put(strided_key, memoryview(expected)[::2])
+        self.assertEqual(self.store.is_exist(strided_key), 0)
+
+    def test_put_parts_basic(self):
+        key = self.key("put_parts")
+        first, second = b"Hello, ", b"Parts!"
+        expected = first + second
+
+        self.assertEqual(self.store.put_parts(key, first, second), 0)
+
+        handle = self.store.get_buffer(key)
+        self.assertIsNotNone(handle)
+        self.assertEqual(handle.size(), len(expected))
+        self.assertEqual(bytes(handle), expected)
 
     def test_batch_is_exist_preserves_order(self):
         first, second, missing = [self.key(name) for name in ("first", "second", "missing")]

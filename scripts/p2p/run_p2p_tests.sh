@@ -155,7 +155,7 @@ TEST_PID=""
 # Run Tensor tests before stopping a Client that may leave stale segments.
 pip install torch numpy
 echo "Running Tensor and metadata tests..."
-timeout --verbose --kill-after=5s 180s python "$P2P_TEST_DIR/tensor_io_integration.py" -f \
+timeout --verbose --kill-after=5s 180s python "$P2P_TEST_DIR/test_put_get_tensor.py" -f \
     >"$LOG_DIR/put-get-tensor.log" 2>&1 &
 TEST_PID=$!
 wait "$TEST_PID"

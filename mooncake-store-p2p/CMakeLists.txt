@@ -2,14 +2,6 @@ if(NOT TARGET transfer_engine)
     message(FATAL_ERROR "WITH_STORE_P2P=ON requires WITH_TE=ON")
 endif()
 
-# TODO(v6 S2-08): Migrate the P0 pybind11 binding to nanobind's Stable ABI.
-# U0 (8cd2bd5b4, #5664) supports abi3 wheels, while P still uses the
-# version-specific CPython ABI. Remove this guard after ABI auditing and
-# cross-version import and read/write validation of the same P2P wheel.
-if(SKBUILD_SABI_COMPONENT)
-    message(FATAL_ERROR "WITH_STORE_P2P=ON requires a CPython-specific wheel")
-endif()
-
 set(MOONCAKE_STORE_P2P_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set(MOONCAKE_STORE_P2P_GENERATED_INCLUDE_DIR "${CMAKE_CURRENT_BINARY_DIR}/include")
 # Match the RPC protocol version of the legacy P2P build.
@@ -58,10 +50,48 @@ endif()
 
 add_subdirectory(src)
 
-pybind11_add_module(store_p2p python/p2p_store_py.cpp)
+# Match mooncake-integration, which is configured in a later sibling directory.
+set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
+find_package(
+    Python
+    COMPONENTS Interpreter Development.Module
+    OPTIONAL_COMPONENTS Development.SABIModule
+    REQUIRED)
+execute_process(
+    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_VARIABLE _nanobind_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+find_package(nanobind CONFIG QUIET HINTS "${_nanobind_dir}")
+if(NOT nanobind_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+        nanobind
+        GIT_REPOSITORY https://github.com/wjakob/nanobind.git
+        GIT_TAG v3.0.1
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(nanobind)
+endif()
+if(SKBUILD_SABI_COMPONENT)
+    if(SKBUILD_SABI_VERSION VERSION_LESS 3.12)
+        message(
+            FATAL_ERROR
+                "Mooncake's nanobind extensions require CPython 3.12 or newer for abi3"
+        )
+    endif()
+    if(NOT TARGET Python::SABIModule)
+        message(
+            FATAL_ERROR
+                "Building an abi3 wheel requires Python Development.SABIModule")
+    endif()
+    set(MOONCAKE_NANOBIND_ABI STABLE_ABI)
+endif()
+
+nanobind_add_module(store_p2p ${MOONCAKE_NANOBIND_ABI} python/p2p_store_py.cpp)
 set_target_properties(
     store_p2p PROPERTIES OUTPUT_NAME "_store_p2p"
                          INSTALL_RPATH "$ORIGIN")
+target_include_directories(store_p2p PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-integration")
 target_link_libraries(
     store_p2p PRIVATE mooncake_store_p2p JsonCpp::JsonCpp
                       $<$<PLATFORM_ID:Linux>:numa>)

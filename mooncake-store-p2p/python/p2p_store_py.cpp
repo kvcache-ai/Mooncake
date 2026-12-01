@@ -1,5 +1,10 @@
-#include <pybind11/gil.h>  // For GIL management
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 #include <numa.h>
 
 #include "client/p2p_client_config_builder.h"
@@ -9,157 +14,65 @@
 #include "allocator.h"
 #include "client/shm_helper.h"
 #include "common/types.h"
+#include "python_buffer.h"
 
 #include <cstdlib>  // for atexit
 #include <cstdint>
-#include <map>
+#include <limits>
+#include <memory>
 #include <unordered_map>
 
+#include "p2p_store_py_internal.h"
 #include "p2p_tensor_utils.h"
 
-namespace py = pybind11;
+namespace py = nanobind;
 
 namespace mooncake {
 
-using ConfigDict = std::unordered_map<std::string, std::string>;
-
 namespace {
 
-struct PyTensorInfo {
-    uintptr_t data_ptr;
-    size_t tensor_size;
-    TensorMetadata metadata;
+using ConfigDict = std::unordered_map<std::string, std::string>;
 
-    // Check validity
-    bool valid() const {
-        // Basic size check
-        if (tensor_size == 0 || data_ptr == 0) {
-            return false;
-        }
-
-        // Validate metadata
-        // Check dtype is within valid range (0 to TensorDtype::NR_DTYPES,
-        // excluding UNKNOWN=-1)
-        if (metadata.dtype < 0 ||
-            metadata.dtype >= static_cast<int32_t>(TensorDtype::NR_DTYPES)) {
-            return false;
-        }
-
-        // Check ndim is within valid range (0 to shape array size)
-        const int kMaxDims = std::size(metadata.shape);
-        if (metadata.ndim < 0 || metadata.ndim > kMaxDims) {
-            return false;
-        }
-
-        // Validate shape array
-        // For valid dimensions (0 to ndim-1), shape should be >= 0
-        for (int i = 0; i < metadata.ndim; ++i) {
-            if (metadata.shape[i] <= 0) {
-                return false;  // Invalid dimension size
-            }
-        }
-
-        // For padding dimensions (ndim to kMaxDims-1), shape should be -1
-        // (placeholder)
-        for (int i = metadata.ndim; i < kMaxDims; ++i) {
-            if (metadata.shape[i] != -1) {
-                return false;  // Padding dimensions should be -1
-            }
-        }
-
-        return true;
+inline std::span<const char> contiguous_buffer_span(const Py_buffer& info) {
+    if (info.len > 0 && !PyBuffer_IsContiguous(&info, 'C')) {
+        throw py::value_error(
+            "value must be a C-contiguous buffer (bytes, bytearray, "
+            "or a contiguous array); got a strided view");
     }
-};
-
-PyTensorInfo extract_tensor_info(const py::object& tensor,
-                                 const std::string& key_name = "") {
-    PyTensorInfo info = {
-        0,
-        0,
-        {},
-    };
-
-    if (!(tensor.attr("__class__")
-              .attr("__name__")
-              .cast<std::string>()
-              .find("Tensor") != std::string::npos)) {
-        LOG(ERROR) << "Input " << (key_name.empty() ? "" : "for " + key_name)
-                   << " is not a PyTorch tensor";
-        return info;
-    }
-
-    try {
-        info.data_ptr = tensor.attr("data_ptr")().cast<uintptr_t>();
-        size_t numel = tensor.attr("numel")().cast<size_t>();
-        size_t element_size = tensor.attr("element_size")().cast<size_t>();
-        info.tensor_size = numel * element_size;
-
-        pybind11::object shape_obj = tensor.attr("shape");
-        pybind11::object dtype_obj = tensor.attr("dtype");
-
-        TensorDtype dtype_enum = get_tensor_dtype(dtype_obj);
-        if (dtype_enum == TensorDtype::UNKNOWN) {
-            LOG(ERROR) << "Unsupported tensor dtype"
-                       << (key_name.empty() ? "" : " for " + key_name);
-            return {0, 0, {}};
-        }
-
-        pybind11::tuple shape_tuple =
-            pybind11::cast<pybind11::tuple>(shape_obj);
-        int32_t ndim = static_cast<int32_t>(shape_tuple.size());
-
-        if (ndim > 4) {
-            LOG(ERROR) << "Tensor has more than 4 dimensions: " << ndim;
-            return {0, 0, {}};
-        }
-
-        info.metadata.dtype = static_cast<int32_t>(dtype_enum);
-        info.metadata.ndim = ndim;
-
-        for (int i = 0; i < 4; i++) {
-            info.metadata.shape[i] =
-                (i < ndim) ? shape_tuple[i].cast<int64_t>() : -1;
-        }
-    } catch (const std::exception& e) {
-        LOG(ERROR) << "Error extracting tensor info: " << e.what();
-        return {0, 0, {}};
-    }
-
-    return info;
+    return {static_cast<const char*>(info.buf), static_cast<size_t>(info.len)};
 }
 
-pybind11::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
-                                  int64_t data_length) {
-    if (!buffer_handle && !usr_buffer) return pybind11::none();
-    if (buffer_handle && usr_buffer) return pybind11::none();
+// TODO(v6 S1-06C): Use the versioned metadata parser for tensor reads.
+py::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
+                            int64_t data_length) {
+    if (!buffer_handle && !usr_buffer) return py::none();
+    if (buffer_handle && usr_buffer) return py::none();
 
     bool take_ownership = !!buffer_handle;
     size_t total_length;
     char* exported_data;
-    if (take_ownership) {
+    if (buffer_handle) {
         total_length = buffer_handle->size();
         if (total_length <= sizeof(TensorMetadata)) {
             LOG(ERROR) << "Invalid data format: insufficient data for metadata";
-            return pybind11::none();
+            return py::none();
         }
 
-        // Allocate memory to copy data out (array_creators usually take
-        // ownership or we need a clean buffer)
+        // Allocate memory to copy data out.
         exported_data = new char[total_length];
-        if (!exported_data) return pybind11::none();
-
+        if (!exported_data) return py::none();
         memcpy(exported_data, buffer_handle->ptr(), total_length);
     } else {
         exported_data = usr_buffer;
         if (data_length < 0) {
             LOG(ERROR) << "Get tensor into failed with error code: "
                        << data_length;
-            return pybind11::none();
+            return py::none();
         }
         total_length = static_cast<size_t>(data_length);
         if (total_length <= sizeof(TensorMetadata)) {
             LOG(ERROR) << "Invalid data format: insufficient data for metadata";
-            return pybind11::none();
+            return py::none();
         }
     }
     TensorMetadata metadata;
@@ -170,7 +83,7 @@ pybind11::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
             delete[] exported_data;
         }
         LOG(ERROR) << "Invalid tensor metadata: ndim=" << metadata.ndim;
-        return pybind11::none();
+        return py::none();
     }
 
     TensorDtype dtype_enum = static_cast<TensorDtype>(metadata.dtype);
@@ -181,7 +94,7 @@ pybind11::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
             delete[] exported_data;
         }
         LOG(ERROR) << "Invalid tensor data or unknown dtype";
-        return pybind11::none();
+        return py::none();
     }
 
     int dtype_index = static_cast<int>(dtype_enum);
@@ -191,14 +104,15 @@ pybind11::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
             delete[] exported_data;
         }
         LOG(ERROR) << "Unsupported dtype enum: " << dtype_index;
-        return pybind11::none();
+        return py::none();
     }
 
+    std::unique_ptr<char[]> exported_data_guard(take_ownership ? exported_data
+                                                               : nullptr);
     try {
-        // Construct numpy array
-        bool take_ownership = !!buffer_handle;
         py::object np_array = array_creators[dtype_index](
             exported_data, sizeof(TensorMetadata), tensor_size, take_ownership);
+        exported_data_guard.release();
 
         // Reshape
         if (metadata.ndim > 0) {
@@ -206,12 +120,12 @@ pybind11::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
             for (int i = 0; i < metadata.ndim; i++) {
                 shape_vec.push_back(metadata.shape[i]);
             }
-            py::tuple shape_tuple = py::cast(shape_vec);
+            py::tuple shape_tuple(py::cast(shape_vec));
             np_array = np_array.attr("reshape")(shape_tuple);
         }
 
         // Convert to torch tensor
-        pybind11::object tensor = torch_module().attr("from_numpy")(np_array);
+        py::object tensor = torch_module().attr("from_numpy")(np_array);
 
         // Handle BFloat16/Float16 view checks
         if (dtype_enum == TensorDtype::BFLOAT16) {
@@ -227,10 +141,7 @@ pybind11::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
 
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to convert buffer to tensor: " << e.what();
-        if (take_ownership) {
-            delete[] exported_data;
-        }
-        return pybind11::none();
+        return py::none();
     }
 }
 
@@ -254,8 +165,11 @@ std::vector<std::vector<void*>> CastAddrs2Ptrs(
 inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
 }
+
 }  // namespace
-// Python-specific wrapper functions that handle GIL and return pybind11 types
+
+// Python-specific wrapper functions that handle the GIL and return Python
+// types.
 class MooncakeStorePyWrapper {
    public:
     std::shared_ptr<PyClient> store_{nullptr};
@@ -281,15 +195,14 @@ class MooncakeStorePyWrapper {
         return base_key + "_tp_" + std::to_string(rank);
     }
 
-    pybind11::bytes get(
-        const std::string& key,
-        const std::optional<ReadConfig>& config_opt = std::nullopt) {
+    py::bytes get(const std::string& key,
+                  const std::optional<ReadConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client is not initialized";
-            return pybind11::bytes("\\0", 0);
+            return py::bytes("\\0", 0);
         }
 
-        const auto kNullString = pybind11::bytes("\\0", 0);
+        const auto kNullString = py::bytes("\\0", 0);
 
         {
             py::gil_scoped_release release_gil;
@@ -301,8 +214,8 @@ class MooncakeStorePyWrapper {
                     return kNullString;
                 }
                 py::gil_scoped_acquire acquire_gil;
-                return pybind11::bytes(reinterpret_cast<char*>(buffer_base),
-                                       buffer_size);
+                return py::bytes(reinterpret_cast<char*>(buffer_base),
+                                 buffer_size);
             } else {
                 auto buffer_handle = store_->get_buffer(key, config_opt);
                 if (!buffer_handle) {
@@ -311,16 +224,16 @@ class MooncakeStorePyWrapper {
                 }
 
                 py::gil_scoped_acquire acquire_gil;
-                return pybind11::bytes((char*)buffer_handle->ptr(),
-                                       buffer_handle->size());
+                return py::bytes((char*)buffer_handle->ptr(),
+                                 buffer_handle->size());
             }
         }
     }
 
-    std::vector<pybind11::bytes> get_batch(
+    std::vector<py::bytes> get_batch(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
-        const auto kNullString = pybind11::bytes("\\0", 0);
+        const auto kNullString = py::bytes("\\0", 0);
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client is not initialized";
             py::gil_scoped_acquire acquire_gil;
@@ -336,12 +249,12 @@ class MooncakeStorePyWrapper {
             }
 
             py::gil_scoped_acquire acquire_gil;
-            std::vector<pybind11::bytes> results;
+            std::vector<py::bytes> results;
             results.reserve(batch_data.size());
 
             for (const auto& data : batch_data) {
                 results.emplace_back(
-                    data ? pybind11::bytes((char*)data->ptr(), data->size())
+                    data ? py::bytes((char*)data->ptr(), data->size())
                          : kNullString);
             }
 
@@ -349,7 +262,7 @@ class MooncakeStorePyWrapper {
         }
     }
 
-    pybind11::object get_tensor_with_tp(
+    py::object get_tensor_with_tp(
         const std::string& key, int tp_rank = 0, int tp_size = 1,
         int split_dim = 0,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
@@ -357,7 +270,7 @@ class MooncakeStorePyWrapper {
         return get_tensor(get_tp_key_name(key, tp_rank), config_opt);
     }
 
-    pybind11::list batch_get_tensor_with_tp(
+    py::list batch_get_tensor_with_tp(
         const std::vector<std::string>& base_keys, int tp_rank = 0,
         int tp_size = 1,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
@@ -371,13 +284,13 @@ class MooncakeStorePyWrapper {
         return batch_get_tensor(shard_keys, config_opt);
     }
 
-    pybind11::object get_tensor(
+    py::object get_tensor(
         const std::string& key,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized() || use_dummy_client_) {
             LOG(ERROR) << "Client not initialized or Dummy client not "
                           "supported for tensors";
-            return pybind11::none();
+            return py::none();
         }
 
         std::shared_ptr<BufferHandle> buffer_handle;
@@ -389,7 +302,7 @@ class MooncakeStorePyWrapper {
         return buffer_to_tensor(buffer_handle.get(), NULL, 0);
     }
 
-    pybind11::list batch_get_tensor(
+    py::list batch_get_tensor(
         const std::vector<std::string>& keys,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized() || use_dummy_client_) {
@@ -413,18 +326,18 @@ class MooncakeStorePyWrapper {
         return results_list;
     }
 
-    pybind11::object get_tensor_into(
+    py::object get_tensor_into(
         const std::string& key, uintptr_t buffer_ptr, size_t size,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client is not initialized";
-            return pybind11::none();
+            return py::none();
         }
         char* buffer = reinterpret_cast<char*>(buffer_ptr);
 
         if (use_dummy_client_) {
             LOG(ERROR) << "get_tensor is not supported for dummy client now";
-            return pybind11::none();
+            return py::none();
         }
 
         int64_t total_length;
@@ -436,7 +349,7 @@ class MooncakeStorePyWrapper {
         return buffer_to_tensor(NULL, buffer, total_length);
     }
 
-    pybind11::list batch_get_tensor_into(
+    py::list batch_get_tensor_into(
         const std::vector<std::string>& keys,
         const std::vector<uintptr_t>& buffer_ptrs,
         const std::vector<size_t>& sizes,
@@ -494,19 +407,19 @@ class MooncakeStorePyWrapper {
         return results_list;
     }
 
-    pybind11::object get_tensor_with_tp_into(
+    py::object get_tensor_with_tp_into(
         const std::string& key, uintptr_t buffer_ptr, size_t size,
         int tp_rank = 0, int tp_size = 1, int split_dim = 0,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized()) {
             LOG(ERROR) << "Client is not initialized";
-            return pybind11::none();
+            return py::none();
         }
 
         if (use_dummy_client_) {
             LOG(ERROR)
                 << "get_tensor_into is not supported for dummy client now";
-            return pybind11::none();
+            return py::none();
         }
 
         if (tp_size <= 1) {
@@ -520,7 +433,7 @@ class MooncakeStorePyWrapper {
         return get_tensor_into(tp_key, buffer_ptr, size, config_opt);
     }
 
-    pybind11::list batch_get_tensor_with_tp_into(
+    py::list batch_get_tensor_with_tp_into(
         const std::vector<std::string>& base_keys,
         const std::vector<uintptr_t>& buffer_ptrs,
         const std::vector<size_t>& sizes, int tp_rank = 0, int tp_size = 1,
@@ -562,7 +475,7 @@ class MooncakeStorePyWrapper {
                                      config_opt);
     }
 
-    int put_tensor_impl(const std::string& key, pybind11::object tensor,
+    int put_tensor_impl(const std::string& key, py::object tensor,
                         const std::optional<WriteConfig>& config,
                         WriteOperation operation = WriteOperation::Put) {
         // Validation & Metadata extraction (GIL Held)
@@ -586,7 +499,7 @@ class MooncakeStorePyWrapper {
         return ret;
     }
 
-    int put_tensor(const std::string& key, pybind11::object tensor) {
+    int put_tensor(const std::string& key, py::object tensor) {
         if (!is_client_initialized() || use_dummy_client_) {
             LOG(ERROR) << "Client not initialized or Dummy client not "
                           "supported for tensors";
@@ -596,13 +509,13 @@ class MooncakeStorePyWrapper {
     }
 
     int put_tensor_with_tp_impl(
-        const std::string& key, pybind11::object tensor,
+        const std::string& key, py::object tensor,
         const std::optional<WriteConfig>& config_opt = std::nullopt,
         int tp_rank = 0, int tp_size = 1, int split_dim = 0,
         WriteOperation operation = WriteOperation::Put) {
         try {
-            py::tuple chunks =
-                tensor.attr("chunk")(tp_size, split_dim).cast<py::tuple>();
+            auto chunks =
+                py::cast<py::tuple>(tensor.attr("chunk")(tp_size, split_dim));
             if (static_cast<int>(chunks.size()) != tp_size) {
                 LOG(ERROR) << "Chunking failed: got " << chunks.size()
                            << " chunks, expected " << tp_size;
@@ -610,7 +523,7 @@ class MooncakeStorePyWrapper {
             }
 
             for (int rank = 0; rank < tp_size; ++rank) {
-                pybind11::object chunk = chunks[rank].attr("contiguous")();
+                py::object chunk = chunks[rank].attr("contiguous")();
                 std::string tp_key = get_tp_key_name(key, rank);
 
                 int ret = put_tensor_impl(tp_key, chunk, config_opt, operation);
@@ -624,7 +537,7 @@ class MooncakeStorePyWrapper {
         }
     }
 
-    int put_tensor_with_tp(const std::string& key, pybind11::object tensor,
+    int put_tensor_with_tp(const std::string& key, py::object tensor,
                            int tp_rank = 0, int tp_size = 1,
                            int split_dim = 0) {
         if (!is_client_initialized() || use_dummy_client_) {
@@ -639,8 +552,7 @@ class MooncakeStorePyWrapper {
     }
 
     std::vector<int> batch_put_tensor_impl(
-        const std::vector<std::string>& keys,
-        const pybind11::list& tensors_list,
+        const std::vector<std::string>& keys, const py::list& tensors_list,
         const std::optional<WriteConfig>& config_opt = std::nullopt,
         WriteOperation operation = WriteOperation::Put) {
         std::vector<PyTensorInfo> infos(keys.size());
@@ -719,7 +631,7 @@ class MooncakeStorePyWrapper {
     }
 
     std::vector<int> batch_put_tensor(const std::vector<std::string>& keys,
-                                      const pybind11::list& tensors_list) {
+                                      const py::list& tensors_list) {
         if (!is_client_initialized() || use_dummy_client_)
             return std::vector<int>(keys.size(),
                                     to_py_ret(ErrorCode::INVALID_PARAMS));
@@ -734,29 +646,28 @@ class MooncakeStorePyWrapper {
     }
 
     std::vector<int> batch_put_tensor_with_tp_impl(
-        const std::vector<std::string>& base_keys,
-        const pybind11::list& tensors_list,
+        const std::vector<std::string>& base_keys, const py::list& tensors_list,
         const std::optional<WriteConfig>& config_opt = std::nullopt,
         int tp_rank = 0, int tp_size = 1, int split_dim = 0,
         WriteOperation operation = WriteOperation::Put) {
         std::vector<std::string> all_chunk_keys;
         py::list all_chunks_list;
         std::vector<size_t> processed_indices;
-        std::vector<int> final_results(base_keys.size(), 0);
+        std::vector<int> final_results(base_keys.size(),
+                                       to_py_ret(ErrorCode::INVALID_PARAMS));
 
         try {
             // Chunking phase (GIL Held)
             for (size_t i = 0; i < base_keys.size(); ++i) {
                 py::object tensor = tensors_list[i];
-                // Quick validation
                 if (tensor.is_none() ||
-                    !tensor.attr("shape").cast<py::tuple>()) {
+                    !py::cast<py::tuple>(tensor.attr("shape"))) {
                     final_results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
                     continue;
                 }
 
-                py::tuple chunks =
-                    tensor.attr("chunk")(tp_size, split_dim).cast<py::tuple>();
+                py::tuple chunks = py::cast<py::tuple>(
+                    tensor.attr("chunk")(tp_size, split_dim));
                 if (static_cast<int>(chunks.size()) != tp_size) {
                     final_results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
                     continue;
@@ -780,12 +691,17 @@ class MooncakeStorePyWrapper {
             // Aggregate results
             for (size_t i = 0; i < processed_indices.size(); ++i) {
                 size_t original_idx = processed_indices[i];
+                bool all_ok = true;
                 for (int j = 0; j < tp_size; ++j) {
                     int res = chunk_results[i * tp_size + j];
                     if (res != 0) {
-                        final_results[original_idx] = res;  // First error wins
+                        final_results[original_idx] = res;
+                        all_ok = false;
                         break;
                     }
+                }
+                if (all_ok) {
+                    final_results[original_idx] = 0;
                 }
             }
 
@@ -797,9 +713,8 @@ class MooncakeStorePyWrapper {
     }
 
     std::vector<int> batch_put_tensor_with_tp(
-        const std::vector<std::string>& base_keys,
-        const pybind11::list& tensors_list, int tp_rank = 0, int tp_size = 1,
-        int split_dim = 0) {
+        const std::vector<std::string>& base_keys, const py::list& tensors_list,
+        int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
         if (tp_size <= 1) return batch_put_tensor(base_keys, tensors_list);
         if (!is_client_initialized() || use_dummy_client_)
             return std::vector<int>(base_keys.size(),
@@ -815,7 +730,7 @@ class MooncakeStorePyWrapper {
             base_keys, tensors_list, std::nullopt, tp_rank, tp_size, split_dim);
     }
 
-    int pub_tensor(const std::string& key, pybind11::object tensor,
+    int pub_tensor(const std::string& key, py::object tensor,
                    const std::optional<WriteConfig>& config_opt) {
         if (!is_client_initialized() || use_dummy_client_) {
             LOG(ERROR) << "Client not initialized or Dummy client not "
@@ -828,7 +743,7 @@ class MooncakeStorePyWrapper {
     }
 
     int pub_tensor_with_tp(
-        const std::string& key, pybind11::object tensor,
+        const std::string& key, py::object tensor,
         const std::optional<WriteConfig>& config_opt = std::nullopt,
         int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
         if (!is_client_initialized() || use_dummy_client_) {
@@ -845,8 +760,7 @@ class MooncakeStorePyWrapper {
     }
 
     std::vector<int> batch_pub_tensor(
-        const std::vector<std::string>& keys,
-        const pybind11::list& tensors_list,
+        const std::vector<std::string>& keys, const py::list& tensors_list,
         const std::optional<WriteConfig>& config_opt = std::nullopt) {
         if (!is_client_initialized() || use_dummy_client_)
             return std::vector<int>(keys.size(),
@@ -863,8 +777,7 @@ class MooncakeStorePyWrapper {
     }
 
     std::vector<int> batch_pub_tensor_with_tp(
-        const std::vector<std::string>& base_keys,
-        const pybind11::list& tensors_list,
+        const std::vector<std::string>& base_keys, const py::list& tensors_list,
         const std::optional<WriteConfig>& config_opt = std::nullopt,
         int tp_rank = 0, int tp_size = 1, int split_dim = 0) {
         if (!is_client_initialized() || use_dummy_client_)
@@ -896,64 +809,48 @@ class MooncakeHostMemAllocatorPyWrapper {
     ~MooncakeHostMemAllocatorPyWrapper() { shm_helper_ = nullptr; }
 };
 
-namespace {
-
 using StoreBinding = py::class_<MooncakeStorePyWrapper>;
 
-void BindCommonTypes(py::module_& m) {
+static void BindTypes(py::module_& m) {
     py::class_<AllocatedBuffer::Descriptor>(
         m, "Descriptor",
         "Descriptor for allocated buffers. Only memory descriptors are "
         "supported.")
         .def(py::init<>())
-        .def_readwrite("size", &AllocatedBuffer::Descriptor::size_)
-        .def_readwrite("buffer_address",
-                       &AllocatedBuffer::Descriptor::buffer_address_)
-        .def_readwrite("transport_endpoint",
-                       &AllocatedBuffer::Descriptor::transport_endpoint_)
+        .def_rw("size", &AllocatedBuffer::Descriptor::size_)
+        .def_rw("buffer_address", &AllocatedBuffer::Descriptor::buffer_address_)
+        .def_rw("transport_endpoint",
+                &AllocatedBuffer::Descriptor::transport_endpoint_)
         .def("__repr__", [](const AllocatedBuffer::Descriptor& desc) {
             return "<Descriptor size=" + std::to_string(desc.size_) +
                    " buffer_address=" + std::to_string(desc.buffer_address_) +
                    " transport_endpoint=" + desc.transport_endpoint_ + ">";
         });
 
-    // Define the BufferHandle class
-    py::class_<BufferHandle, std::shared_ptr<BufferHandle>>(
-        m, "BufferHandle", py::buffer_protocol())
+    static PyType_Slot buffer_handle_slots[] = {
+        {Py_bf_getbuffer,
+         reinterpret_cast<void*>(
+             +[](PyObject* self, Py_buffer* view, int flags) {
+                 auto* buffer = py::inst_ptr<BufferHandle>(self);
+                 const int status = fill_byte_buffer(self, view, buffer->ptr(),
+                                                     buffer->size(), flags);
+                 if (status == 0 && view->format &&
+                     std::numeric_limits<char>::is_signed) {
+                     static char signed_byte_format[] = "b";
+                     view->format = signed_byte_format;
+                 }
+                 return status;
+             })},
+        {0, nullptr},
+    };
+    py::class_<BufferHandle>(m, "BufferHandle",
+                             py::type_slots(buffer_handle_slots))
         .def("ptr",
              [](const BufferHandle& self) {
-                 // Return the pointer as an integer for Python
                  return reinterpret_cast<uintptr_t>(self.ptr());
              })
         .def("size", &BufferHandle::size)
-        .def("__len__", &BufferHandle::size)
-        .def_buffer([](BufferHandle& self) -> py::buffer_info {
-            // BufferHandle now always contains contiguous memory
-            if (self.size() > 0) {
-                return py::buffer_info(
-                    self.ptr(),   /* Pointer to buffer */
-                    sizeof(char), /* Size of one scalar */
-                    py::format_descriptor<
-                        char>::format(),   /* Python struct-style
-                                              format descriptor */
-                    1,                     /* Number of dimensions */
-                    {(size_t)self.size()}, /* Buffer dimensions */
-                    {sizeof(char)} /* Strides (in bytes) for each index */
-                );
-            } else {
-                // Empty buffer
-                return py::buffer_info(
-                    nullptr,      /* Pointer to buffer */
-                    sizeof(char), /* Size of one scalar */
-                    py::format_descriptor<
-                        char>::format(), /* Python struct-style
-                                            format descriptor */
-                    1,                   /* Number of dimensions */
-                    {0},                 /* Buffer dimensions */
-                    {sizeof(char)}       /* Strides (in bytes) for each index */
-                );
-            }
-        });
+        .def("__len__", &BufferHandle::size);
 
     py::class_<MooncakeHostMemAllocatorPyWrapper>(m, "MooncakeHostMemAllocator")
         .def(py::init<>())
@@ -968,9 +865,48 @@ void BindCommonTypes(py::module_& m) {
                  py::gil_scoped_release release;
                  return self.shm_helper_->free(reinterpret_cast<void*>(ptr));
              });
+
+    py::enum_<P2PClientSelectionStrategy>(m, "P2PClientSelectionStrategy")
+        .value("ORDERED", P2PClientSelectionStrategy::ORDERED)
+        .value("RANDOM", P2PClientSelectionStrategy::RANDOM)
+        .value("CAPACITY_PRIORITY",
+               P2PClientSelectionStrategy::CAPACITY_PRIORITY);
+
+    py::class_<P2PReadRouteConfig>(m, "P2PReadRouteConfig")
+        .def(py::init<>())
+        .def_rw("max_candidates", &P2PReadRouteConfig::max_candidates)
+        .def_rw("tag_filters", &P2PReadRouteConfig::tag_filters)
+        .def_rw("priority_limit", &P2PReadRouteConfig::priority_limit);
+
+    py::enum_<TransferDirectionMode>(m, "TransferDirectionMode")
+        .value("REVERSE", TransferDirectionMode::REVERSE)
+        .value("FORWARD", TransferDirectionMode::FORWARD);
+
+    py::class_<P2PWriteRouteConfig>(m, "P2PWriteRouteConfig")
+        .def(py::init<>())  // Default constructor
+        .def_rw("max_candidates", &P2PWriteRouteConfig::max_candidates)
+        .def_rw("strategy", &P2PWriteRouteConfig::strategy)
+        .def_rw("remote_weight", &P2PWriteRouteConfig::remote_weight)
+        .def_rw("local_write_waterline",
+                &P2PWriteRouteConfig::local_write_waterline)
+        .def_rw("top_tier_only", &P2PWriteRouteConfig::top_tier_only)
+        .def_rw("early_return", &P2PWriteRouteConfig::early_return)
+        .def_rw("tag_filters", &P2PWriteRouteConfig::tag_filters)
+        .def_rw("priority_limit", &P2PWriteRouteConfig::priority_limit)
+        .def("__str__", [](const P2PWriteRouteConfig& config) {
+            std::ostringstream oss;
+            oss << config;
+            return oss.str();
+        });
+    py::class_<P2PRouteDescriptor>(m, "P2PRouteDescriptor")
+        .def_ro("client_id", &P2PRouteDescriptor::client_id)
+        .def_ro("segment_id", &P2PRouteDescriptor::segment_id)
+        .def_ro("ip_address", &P2PRouteDescriptor::ip_address)
+        .def_ro("rpc_port", &P2PRouteDescriptor::rpc_port)
+        .def_ro("object_size", &P2PRouteDescriptor::object_size);
 }
 
-void BindCommonMethods(py::module_& m, StoreBinding& store) {
+static void BindStoreMethods(py::module_& m, StoreBinding& store) {
     store
         .def(
             "setup_dummy",
@@ -1018,22 +954,17 @@ void BindCommonMethods(py::module_& m, StoreBinding& store) {
                 return self.store_->get_buffer(key, config);
             },
             py::arg("key"), py::arg("config") = py::none(),
-            py::return_value_policy::take_ownership)
+            py::rv_policy::take_ownership)
         .def(
             "batch_get_buffer",
             [](MooncakeStorePyWrapper& self,
                const std::vector<std::string>& keys,
                const std::optional<ReadConfig>& config) {
                 py::gil_scoped_release release;
-                if (self.use_dummy_client_) {
-                    LOG(ERROR) << "batch_get_buffer is not supported for dummy "
-                                  "client now";
-                    return std::vector<std::shared_ptr<BufferHandle>>{};
-                }
                 return self.store_->batch_get_buffer(keys, config);
             },
             py::arg("keys"), py::arg("config") = py::none(),
-            py::return_value_policy::take_ownership)
+            py::rv_policy::take_ownership)
         .def(
             "remove",
             [](MooncakeStorePyWrapper& self, const std::string& key,
@@ -1344,14 +1275,12 @@ void BindCommonMethods(py::module_& m, StoreBinding& store) {
         .def(
             "put",
             [](MooncakeStorePyWrapper& self, const std::string& key,
-               py::buffer buf, const std::optional<WriteConfig>& config) {
-                py::buffer_info info = buf.request(/*writable=*/false);
+               py::handle buf, const std::optional<WriteConfig>& config) {
+                PythonBuffer buffer(buf);
+                const auto& info = buffer.view();
+                const auto value = contiguous_buffer_span(info);
                 py::gil_scoped_release release;
-                return self.store_->put(
-                    key,
-                    std::span<const char>(static_cast<char*>(info.ptr),
-                                          static_cast<size_t>(info.size)),
-                    config);
+                return self.store_->put(key, value, config);
             },
             py::arg("key"), py::arg("value"), py::arg("config") = py::none())
         .def(
@@ -1359,45 +1288,42 @@ void BindCommonMethods(py::module_& m, StoreBinding& store) {
             [](MooncakeStorePyWrapper& self, const std::string& key,
                py::args parts, const std::optional<WriteConfig>& config) {
                 // 1) Python buffer → span
-                std::vector<py::buffer_info> infos;
+                std::vector<PythonBuffer> infos;
                 std::vector<std::span<const char>> spans;
                 infos.reserve(parts.size());
                 spans.reserve(parts.size());
 
-                for (auto& obj : parts) {
-                    py::buffer buf = py::reinterpret_borrow<py::buffer>(obj);
-                    infos.emplace_back(buf.request(false));
-                    const auto& info = infos.back();
+                for (auto obj : parts) {
+                    infos.emplace_back(obj);
+                    const auto& info = infos.back().view();
                     if (info.ndim != 1 || info.itemsize != 1)
                         throw std::runtime_error(
                             "parts must be 1-D bytes-like");
 
-                    spans.emplace_back(static_cast<const char*>(info.ptr),
-                                       static_cast<size_t>(info.size));
+                    spans.emplace_back(contiguous_buffer_span(info));
                 }
 
                 // 2) Call C++ function
                 py::gil_scoped_release unlock;
                 return self.store_->put_parts(key, spans, config);
             },
-            py::arg("key"), py::arg("config") = py::none())
+            py::arg("key"), py::arg("parts"), py::arg("config") = py::none())
         .def(
             "put_batch",
             [](MooncakeStorePyWrapper& self,
                const std::vector<std::string>& keys,
-               const std::vector<py::buffer>& buffers,
+               const std::vector<py::object>& buffers,
                const std::optional<WriteConfig>& config) {
                 // Convert pybuffers to spans without copying
-                std::vector<py::buffer_info> infos;
+                std::vector<PythonBuffer> infos;
                 std::vector<std::span<const char>> spans;
                 infos.reserve(buffers.size());
                 spans.reserve(buffers.size());
 
                 for (const auto& buf : buffers) {
-                    infos.emplace_back(buf.request(/*writable=*/false));
-                    const auto& info = infos.back();
-                    spans.emplace_back(static_cast<const char*>(info.ptr),
-                                       static_cast<size_t>(info.size));
+                    infos.emplace_back(buf);
+                    spans.emplace_back(
+                        contiguous_buffer_span(infos.back().view()));
                 }
 
                 py::gil_scoped_release release;
@@ -1502,51 +1428,7 @@ void BindCommonMethods(py::module_& m, StoreBinding& store) {
         py::arg("node"),
         "Bind the current thread and memory allocation preference to the "
         "specified NUMA node");
-}
 
-void BindP2PTypes(py::module_& m) {
-    // P2P Architecture
-    py::enum_<P2PClientSelectionStrategy>(m, "P2PClientSelectionStrategy")
-        .value("ORDERED", P2PClientSelectionStrategy::ORDERED)
-        .value("RANDOM", P2PClientSelectionStrategy::RANDOM)
-        .value("CAPACITY_PRIORITY",
-               P2PClientSelectionStrategy::CAPACITY_PRIORITY);
-
-    py::class_<P2PReadRouteConfig>(m, "P2PReadRouteConfig")
-        .def(py::init<>())
-        .def_readwrite("max_candidates", &P2PReadRouteConfig::max_candidates)
-        .def_readwrite("tag_filters", &P2PReadRouteConfig::tag_filters)
-        .def_readwrite("priority_limit", &P2PReadRouteConfig::priority_limit);
-
-    py::enum_<TransferDirectionMode>(m, "TransferDirectionMode")
-        .value("REVERSE", TransferDirectionMode::REVERSE)
-        .value("FORWARD", TransferDirectionMode::FORWARD);
-
-    py::class_<P2PWriteRouteConfig>(m, "P2PWriteRouteConfig")
-        .def(py::init<>())  // Default constructor
-        .def_readwrite("max_candidates", &P2PWriteRouteConfig::max_candidates)
-        .def_readwrite("strategy", &P2PWriteRouteConfig::strategy)
-        .def_readwrite("remote_weight", &P2PWriteRouteConfig::remote_weight)
-        .def_readwrite("local_write_waterline",
-                       &P2PWriteRouteConfig::local_write_waterline)
-        .def_readwrite("top_tier_only", &P2PWriteRouteConfig::top_tier_only)
-        .def_readwrite("early_return", &P2PWriteRouteConfig::early_return)
-        .def_readwrite("tag_filters", &P2PWriteRouteConfig::tag_filters)
-        .def_readwrite("priority_limit", &P2PWriteRouteConfig::priority_limit)
-        .def("__str__", [](const P2PWriteRouteConfig& config) {
-            std::ostringstream oss;
-            oss << config;
-            return oss.str();
-        });
-    py::class_<P2PRouteDescriptor>(m, "P2PRouteDescriptor")
-        .def_readonly("client_id", &P2PRouteDescriptor::client_id)
-        .def_readonly("segment_id", &P2PRouteDescriptor::segment_id)
-        .def_readonly("ip_address", &P2PRouteDescriptor::ip_address)
-        .def_readonly("rpc_port", &P2PRouteDescriptor::rpc_port)
-        .def_readonly("object_size", &P2PRouteDescriptor::object_size);
-}
-
-void BindP2PMethods(StoreBinding& store) {
     store
         .def(
             "setup_p2p_real_client",
@@ -1580,11 +1462,10 @@ void BindP2PMethods(StoreBinding& store) {
                size_t te_async_poll_worker_num = 32,
                size_t business_coro_worker_num = 32,
                int32_t heartbeat_rpc_timeout_ms = 1000) {
-                std::shared_ptr<mooncake::TransferEngine> transfer_engine =
-                    nullptr;
+                std::shared_ptr<TransferEngine> transfer_engine;
                 if (!engine.is_none()) {
                     transfer_engine =
-                        engine.cast<std::shared_ptr<TransferEngine>>();
+                        py::cast<std::shared_ptr<TransferEngine>>(engine);
                 }
 
                 py::gil_scoped_release release;
@@ -1640,7 +1521,8 @@ void BindP2PMethods(StoreBinding& store) {
             py::arg("p2p_key_lease_duration_ms") = 5000,
             py::arg("p2p_key_lease_scan_interval_ms") = 1000,
             py::arg("p2p_transfer_direction_mode") = "reverse",
-            py::arg("engine") = py::none(), py::arg("runtime_config") = "",
+            py::arg("engine").none() = py::none(),
+            py::arg("runtime_config") = "",
             py::arg("enable_metric_collection") = true,
             py::arg("metric_report_interval_seconds") = 60,
             py::arg("heartbeat_rpc_port") = 0,
@@ -1657,9 +1539,9 @@ void BindP2PMethods(StoreBinding& store) {
                 auto real_client = self.init_real_client();
                 ConfigDict config;
                 for (auto item : config_dict) {
-                    std::string key = py::str(item.first);
-                    std::string value = py::str(item.second);
-                    config[key] = value;
+                    auto key = py::cast<std::string>(py::str(item.first));
+                    auto value = py::cast<std::string>(py::str(item.second));
+                    config[std::move(key)] = std::move(value);
                 }
 
                 py::gil_scoped_release release;
@@ -1738,20 +1620,13 @@ void BindP2PMethods(StoreBinding& store) {
             "timeout in milliseconds (positive, default 1000).");
 }
 
-}  // namespace
-
-PYBIND11_MODULE(_store_p2p, m) {
-    m.attr("_store_architecture") = "p2p";
-
-    BindCommonTypes(m);
+NB_MODULE(_store_p2p, m) {
+    BindTypes(m);
 
     StoreBinding store(m, "MooncakeDistributedStore");
     store.def(py::init<>());
 
-    BindP2PTypes(m);
-    BindP2PMethods(store);
-
-    BindCommonMethods(m, store);
+    BindStoreMethods(m, store);
 }
 
 }  // namespace mooncake
