@@ -87,13 +87,16 @@ class TpuPjrtAdapterTest : public ::testing::Test {
             sym<SetFlagFn>(provider_, "mock_provider_set_enable_dma_map");
         set_fail_dma_map_ =
             sym<SetFlagFn>(provider_, "mock_provider_set_fail_dma_map");
+        set_fail_dma_unmap_count_ =
+            sym<SetFlagFn>(provider_, "mock_provider_set_fail_dma_unmap_count");
         mappings_ = sym<CountFn>(provider_, "mock_provider_dma_mapping_count");
         for (void *fn :
              {(void *)load_, (void *)register_, (void *)unregister_,
               (void *)release_, (void *)init_, (void *)d2h_, (void *)dma_map_,
               (void *)dma_unmap_, (void *)create_, (void *)data_, (void *)live_,
               (void *)released_, (void *)set_enable_dma_map_,
-              (void *)set_fail_dma_map_, (void *)mappings_}) {
+              (void *)set_fail_dma_map_, (void *)set_fail_dma_unmap_count_,
+              (void *)mappings_}) {
             ASSERT_NE(fn, nullptr);
         }
     }
@@ -101,6 +104,7 @@ class TpuPjrtAdapterTest : public ::testing::Test {
     void TearDown() override {
         if (set_enable_dma_map_) set_enable_dma_map_(1);
         if (set_fail_dma_map_) set_fail_dma_map_(0);
+        if (set_fail_dma_unmap_count_) set_fail_dma_unmap_count_(0);
     }
 
     struct Registered {
@@ -133,6 +137,7 @@ class TpuPjrtAdapterTest : public ::testing::Test {
     CountFn released_ = nullptr;
     SetFlagFn set_enable_dma_map_ = nullptr;
     SetFlagFn set_fail_dma_map_ = nullptr;
+    SetFlagFn set_fail_dma_unmap_count_ = nullptr;
     CountFn mappings_ = nullptr;
 };
 
@@ -244,6 +249,16 @@ TEST_F(TpuPjrtAdapterTest, DmaMappingReachesTheProvider) {
     EXPECT_NE(dma_unmap_(host.data), 0);  // No longer mapped.
     set_fail_dma_map_(1);
     EXPECT_NE(dma_map_(host.data, host.size), 0);
+    EXPECT_EQ(mappings_(), before);
+    set_fail_dma_map_(0);
+
+    // A failed dma_unmap leaves the mapping live so a retry can unmap it.
+    ASSERT_EQ(dma_map_(host.data, host.size), 0);
+    EXPECT_EQ(mappings_(), before + 1);
+    set_fail_dma_unmap_count_(1);
+    EXPECT_NE(dma_unmap_(host.data), 0);
+    EXPECT_EQ(mappings_(), before + 1);
+    EXPECT_EQ(dma_unmap_(host.data), 0);
     EXPECT_EQ(mappings_(), before);
 }
 

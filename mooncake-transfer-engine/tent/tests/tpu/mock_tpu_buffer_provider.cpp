@@ -47,6 +47,7 @@ std::atomic<int> g_rejected{0};
 std::map<uintptr_t, size_t> g_dma_mappings;  // host base -> length
 std::atomic<bool> g_enable_dma_map{true};
 std::atomic<bool> g_fail_dma_map{false};
+int g_fail_dma_unmap_count = 0;  // Guarded by g_mutex.
 std::atomic<int> g_unmapped_copies{0};
 
 Buffer *findLocked(mc_tpu_buffer_t handle) {
@@ -141,7 +142,14 @@ int mockDmaMap(void *host, size_t len) {
 
 int mockDmaUnmap(void *host) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_dma_mappings.erase(reinterpret_cast<uintptr_t>(host)) ? 0 : 1;
+    auto it = g_dma_mappings.find(reinterpret_cast<uintptr_t>(host));
+    if (it == g_dma_mappings.end()) return 1;
+    if (g_fail_dma_unmap_count > 0) {
+        --g_fail_dma_unmap_count;
+        return 1;
+    }
+    g_dma_mappings.erase(it);
+    return 0;
 }
 
 }  // namespace
@@ -209,6 +217,13 @@ void mock_provider_set_enable_dma_map(int enable) {
 }
 
 void mock_provider_set_fail_dma_map(int fail) { g_fail_dma_map = fail != 0; }
+
+// Fails the next `count` dma_unmap calls on live mappings without removing
+// them, so callers can verify retry and retention paths.
+void mock_provider_set_fail_dma_unmap_count(int count) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_fail_dma_unmap_count = count > 0 ? count : 0;
+}
 
 int mock_provider_dma_mapping_count(void) {
     std::lock_guard<std::mutex> lock(g_mutex);
