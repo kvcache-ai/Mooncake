@@ -18,8 +18,10 @@ inline std::string NormalizeEgmStoreProtocol(const std::string& protocol) {
 
 struct EgmStorePoolConfig {
     bool enabled = false;
+    // Auto discovery covers every GPU-local host NUMA node that supports
+    // host-NUMA VMM and fabric handles. MC_FABRIC_NUMA (nvlink_host only)
+    // pins the pool to one node by clearing this flag.
     bool auto_numa_nodes = true;
-    bool nearest_numa_node = false;
     std::vector<int> numa_nodes;
 };
 
