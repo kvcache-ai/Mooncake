@@ -11487,8 +11487,11 @@ auto MasterService::PlanDrainMove(
         SelectDrainTargetForKey(segments, object_size, source, request,
                                 candidate.failed_targets.get(), pending_bytes);
     if (!target) {
-        // Every target gets another try after this miss.
-        candidate.failed_targets.reset();
+        // A round in which every target failed spends a retry, so all of them
+        // get another try. Other misses keep the failed targets out.
+        if (target.error() == DrainMoveMiss::kAllocFailed) {
+            candidate.failed_targets.reset();
+        }
         return tl::make_unexpected(target.error());
     }
     return DrainMove{std::move(*target), object_size};

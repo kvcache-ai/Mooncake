@@ -6534,6 +6534,51 @@ TEST_F(MasterServiceTest,
                   .buffer_descriptor.transport_endpoint_,
               "source");
 }
+
+TEST_F(MasterServiceTest, DrainKeepsFailedTargetOutWhileOtherTargetsAreFull) {
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_eviction_ratio(0.0)
+                      .build();
+    MasterService service(config);
+    MasterServiceTestPeer::StopDrainDispatchForTesting(service);
+    constexpr size_t kObjectSize = 64 * 1024;
+    const auto source = PrepareSimpleSegment(service, "source", 0x300000000);
+    PrepareSimpleSegment(service, "target_a", 0x400000000);
+    PrepareSimpleSegment(service, "target_b", 0x500000000, kObjectSize);
+    PutObjectOnSegment(service, source.client_id, "target_b", kObjectSize);
+    ASSERT_EQ(service.QuerySegments("target_b")->first, kObjectSize);
+    PutObjectOnSegment(service, source.client_id, "source", kObjectSize);
+
+    CreateDrainJobRequest request;
+    request.segments = {"source"};
+    request.max_concurrency = 1;
+    const auto job_id = service.CreateDrainJob(request);
+    ASSERT_TRUE(job_id);
+    std::vector<std::string> targets;
+    for (int round = 0; round < 4; ++round) {
+        MasterServiceTestPeer::RunDrainRoundForTesting(service);
+        auto assignments = service.FetchTasks(source.client_id, 1);
+        ASSERT_TRUE(assignments);
+        for (const auto& assignment : *assignments) {
+            ReplicaMovePayload payload;
+            struct_json::from_json(payload, assignment.payload);
+            targets.push_back(payload.target);
+            TaskCompleteRequest completion;
+            completion.id = assignment.id;
+            completion.status = TaskStatus::FAILED;
+            completion.target_allocation_failed = true;
+            EXPECT_TRUE(
+                service.MarkTaskToComplete(source.client_id, completion));
+        }
+    }
+    EXPECT_EQ(targets, std::vector<std::string>{"target_a"});
+    const auto query = service.QueryDrainJob(*job_id);
+    ASSERT_TRUE(query);
+    EXPECT_EQ(query->status, JobStatus::RUNNING);
+    EXPECT_EQ(query->blocked_units, 1u);
+}
+
 TEST_F(MasterServiceTest, SetSegmentStatusStopsAndRestoresAllocation) {
     auto service_config =
         MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
