@@ -345,7 +345,6 @@ In addition to CUDA, Mooncake also supports other accelerator backends, along wi
 - [Build from Source](https://kvcache-ai.github.io/Mooncake/getting_started/build.html)
 - [Deployment Guide](https://kvcache-ai.github.io/Mooncake/deployment/mooncake-store-deployment-guide.html)
 
-
 ### Skills for AI Assistants
 
 Mooncake ships a set of **built-in skills** under [`.claude/skills`](.claude/skills) — reusable, task-focused playbooks that an AI coding assistant (such as Claude Code) invokes automatically when your request matches, or that you can run as a slash command.
@@ -356,7 +355,7 @@ Mooncake ships a set of **built-in skills** under [`.claude/skills`](.claude/ski
 | Skill | Description |
 |-------|-------------|
 | `/mooncake-troubleshoot` | Diagnose Mooncake deployment and runtime issues (services, RDMA, env vars, logs). |
-| `/mooncake-ci-local` | Run pre-PR local validation via `scripts/run_ci_test.sh`. |
+| `/mooncake-ci-local` | Run the local checks from `.github/workflows/ci.yml` before opening a PR. |
 | `/mooncake-api` | Work with the Mooncake Store, Transfer Engine, and EP/Backend Python APIs. |
 
 Install them without cloning the repository via the [Claude Code plugin marketplace](https://code.claude.com/docs/en/plugin-marketplaces):
