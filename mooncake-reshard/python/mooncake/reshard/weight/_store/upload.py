@@ -11,7 +11,6 @@ from uuid import uuid4
 from .._planner.ownership import (
     complete_parallel_source_replicas,
     has_dp_ownership,
-    parallel_tensor_owner,
 )
 from ...contracts import (
     ResourceId,
@@ -125,6 +124,7 @@ def _collect_upload_sources(
         complete_replicas = complete_parallel_source_replicas(
             tensor_by_id,
             [placement_fragment for placement_fragment, _, _ in sources],
+            topology=placement.topology,
         )
     except ValueError as error:
         if str(error) == (
@@ -137,15 +137,11 @@ def _collect_upload_sources(
         raise
 
     generations_by_dp: dict[int, int] = {}
-    for dp_rank, replica_owners in complete_replicas.items():
+    for dp_rank, replica_unit in complete_replicas.items():
         generations = {
             binding_manifest.generation
             for placement_fragment, _, binding_manifest in sources
-            if placement_fragment.rank.dp == dp_rank
-            and parallel_tensor_owner(
-                tensor_by_id[placement_fragment.tensor_id], placement_fragment
-            )
-            == replica_owners[placement_fragment.tensor_id]
+            if placement_fragment.fragment_id in replica_unit
         }
         if len(generations) == 1:
             generations_by_dp[dp_rank] = next(iter(generations))
@@ -159,16 +155,13 @@ def _collect_upload_sources(
         )
 
     selected_dp = min(generations_by_dp)
-    owner_by_tensor = complete_replicas[selected_dp]
+    selected_unit = complete_replicas[selected_dp]
     candidates: dict[UploadGeometryKey, list[UploadSource]] = {}
     for source in sources:
         placement_fragment, _, binding_manifest = source
-        tensor = tensor_by_id[placement_fragment.tensor_id]
         if (
-            placement_fragment.rank.dp != selected_dp
+            placement_fragment.fragment_id not in selected_unit
             or binding_manifest.generation != generations_by_dp[selected_dp]
-            or parallel_tensor_owner(tensor, placement_fragment)
-            != owner_by_tensor[placement_fragment.tensor_id]
         ):
             continue
         candidates.setdefault(_geometry_key(placement_fragment), []).append(source)
