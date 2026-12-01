@@ -490,7 +490,8 @@ LocalHotCacheHandler::~LocalHotCacheHandler() {
 }
 
 bool LocalHotCacheHandler::SubmitPutTask(const std::string& key,
-                                         const Slice& slice) {
+                                         const Slice& slice,
+                                         uint64_t replica_id) {
     if (!hot_cache_) {
         return false;
     }
@@ -542,6 +543,7 @@ bool LocalHotCacheHandler::SubmitPutTask(const std::string& key,
     // This is the only copy operation: Source -> Block
     std::memcpy(block->addr, slice.ptr, slice.size);
     block->size = slice.size;
+    block->replica_id = replica_id;
     block->key_ = key;  // Set key for insertion
 
     HotCachePutTask task(key, slice, block, hot_cache_, token);

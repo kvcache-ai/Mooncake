@@ -132,7 +132,7 @@ class LocalHotCacheTest : public ::testing::Test {
 
     // Helper to put a key-slice pair into cache using the new API
     static bool PutHotKeyHelper(LocalHotCache& cache, const std::string& key,
-                                const Slice& slice) {
+                                const Slice& slice, ReplicaID replica_id = 0) {
         // Parameter validation
         if (key.empty() || slice.ptr == nullptr || slice.size == 0) {
             return false;
@@ -162,6 +162,7 @@ class LocalHotCacheTest : public ::testing::Test {
         std::memcpy(block->addr, slice.ptr, slice.size);
         block->size = slice.size;
         block->key_ = key;
+        block->replica_id = replica_id;
 
         // Publish the new mapping using the existing block-based API
         return cache.PutHotKey(block);
@@ -648,7 +649,7 @@ TEST_F(LocalHotCacheTest, LocalHotCacheHandlerBasic) {
     slice.size = slice_size;
 
     // Submit task
-    EXPECT_TRUE(handler.SubmitPutTask("async_key", slice));
+    EXPECT_TRUE(handler.SubmitPutTask("async_key", slice, 12345));
 
     // Wait a bit for async processing
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -656,7 +657,10 @@ TEST_F(LocalHotCacheTest, LocalHotCacheHandlerBasic) {
     // Verify data was cached
     EXPECT_TRUE(cache->HasHotKey("async_key"));
     HotMemBlock* block = cache->GetHotKey("async_key");
+    ASSERT_NE(block, nullptr);
+    EXPECT_EQ(block->replica_id, 12345u);
     VerifySliceData(block, slice_size, 'Z');
+    cache->ReleaseHotKey("async_key");
 }
 
 // Test LocalHotCacheHandler with null cache
@@ -1033,6 +1037,24 @@ TEST_F(LocalHotCacheTest, GetWithHotCacheEnabled) {
     EXPECT_EQ(
         std::memcmp(get_slices[0].ptr, test_data.data(), test_data.size()), 0)
         << "Retrieved data should match original data";
+
+    // Simulate a cached version left behind by another writer. Same key and
+    // size are insufficient: it must match the descriptor's replica ID.
+    auto query = client->Query(test_key);
+    ASSERT_TRUE(query);
+    auto cache = client->GetHotCache();
+    cache->RemoveHotKey(test_key);
+    auto* stale = cache->GetFreeBlock();
+    ASSERT_NE(stale, nullptr);
+    std::memset(stale->addr, 'X', test_data.size());
+    stale->size = test_data.size();
+    stale->replica_id = query->replicas.front().id + 1;
+    stale->key_ = test_key;
+    ASSERT_TRUE(cache->PutHotKey(stale));
+    std::memset(get_buffer.data(), 0, get_buffer.size());
+    ASSERT_TRUE(client->Get(test_key, *query, get_slices));
+    EXPECT_EQ(
+        std::memcmp(get_buffer.data(), test_data.data(), test_data.size()), 0);
 
     // Cleanup: unmount segment and free memory
     client->UnmountSegment(segment_ptr, segment_size);
@@ -1568,7 +1590,7 @@ TEST_F(LocalHotCacheTest, AdmissionSketchNotIncrementedOnCacheHit) {
     // Pre-fill local hot cache entry.
     Slice cache_slice{const_cast<char*>(cached_data.data()),
                       cached_data.size()};
-    ASSERT_TRUE(PutHotKeyHelper(*client->GetHotCache(), key, cache_slice));
+    ASSERT_TRUE(PutHotKeyHelper(*client->GetHotCache(), key, cache_slice, 1));
     ASSERT_TRUE(client->GetHotCache()->HasHotKey(key));
 
     // Build a synthetic COMPLETE memory replica.

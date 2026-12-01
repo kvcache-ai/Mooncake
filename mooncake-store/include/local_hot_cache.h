@@ -46,6 +46,7 @@ struct HotMemBlock {
     size_t size;
     std::atomic<int> ref_count;
     std::string key_;
+    uint64_t replica_id{0};
     std::atomic<bool> accessed{false};  // Deferred LRU touch flag
     HotMemBlock() : addr(nullptr), size(0), ref_count(0) {}
 };
@@ -322,7 +323,8 @@ class LocalHotCacheHandler {
      * @return true if task was successfully submitted, false otherwise (e.g.,
      * hot_cache_ is null or handler is shutdown).
      */
-    bool SubmitPutTask(const std::string& key, const Slice& slice);
+    bool SubmitPutTask(const std::string& key, const Slice& slice,
+                       uint64_t replica_id = 0);
 
    private:
     void workerThread();

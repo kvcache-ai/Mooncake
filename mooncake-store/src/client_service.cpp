@@ -551,6 +551,7 @@ Client::~Client() {
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
+    client_cfg.require_replica_id_fencing = true;
     if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
         // KVCS is represented by one Mooncake DFS descriptor. The adapter
         // independently handles target placement and provider replicas, so a
@@ -1322,6 +1323,33 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     return client;
 }
 
+ReplicaValidationRequest Client::MakeReplicaValidationRequest(
+    const std::string& key, const QueryResult& query, ReplicaID id) const {
+    return {key, id,
+            query.resolved_tenant_id.value_or(master_client_.tenant_id())};
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchValidateReplicas(
+    const std::vector<ReplicaValidationRequest>& requests) {
+    auto results = master_client_.BatchValidateReplicas(requests);
+    // An unavailable/older master or malformed response cannot prove validity.
+    if (results.size() != requests.size()) {
+        return std::vector<tl::expected<void, ErrorCode>>(
+            requests.size(), tl::unexpected(ErrorCode::LEASE_EXPIRED));
+    }
+    for (auto& result : results) {
+        if (!result) result = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> Client::ValidateReplica(const std::string& key,
+                                                      const QueryResult& query,
+                                                      ReplicaID id) {
+    return BatchValidateReplicas(
+        {MakeReplicaValidationRequest(key, query, id)})[0];
+}
+
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           std::vector<Slice>& slices) {
     auto query_result = Query(object_key);
@@ -1591,7 +1619,8 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
-                                          std::vector<Slice>& slices) {
+                                          std::vector<Slice>& slices,
+                                          ReadLeasePolicy lease_policy) {
     if (query_result.IsLeaseExpired()) {
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
@@ -1651,17 +1680,16 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         return tl::unexpected(checksum_result.error());
     }
 
-    // Frequency admission: only promote frequently accessed keys to hot cache.
-    // Skip when cache_used — data was already served from local cache, no need
-    // to re-promote or increment the CMS counter.
+    if (query_result.IsLeaseExpired()) {
+        if (lease_policy == ReadLeasePolicy::Strict) {
+            return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+        }
+        auto validated = ValidateReplica(object_key, query_result, replica.id);
+        if (!validated) return validated;
+    }
+    // Cache only bytes whose source version has passed the final read check.
     if (ShouldAdmitToHotCache(object_key, cache_used)) {
         ProcessSlicesAsync(object_key, slices, replica);
-    }
-
-    if (query_result.IsLeaseExpired()) {
-        LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                     << object_key;
-        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
     // Log cache hit statistics
     if (hot_cache_ && replica.is_memory_replica()) {
@@ -1782,6 +1810,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::vector<size_t> dfs_read_indices;
     std::vector<Replica::Descriptor> dfs_read_replicas;
     std::vector<tl::expected<void, ErrorCode>> results(object_keys.size());
+    std::vector<ReplicaID> read_replica_ids(object_keys.size(), 0);
     // Record batch get transfer latency (Submit + Wait)
     auto t0_batch_get = std::chrono::steady_clock::now();
 
@@ -1827,6 +1856,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             continue;
         }
 
+        read_replica_ids[i] = replica.id;
         bool cache_used = false;
         if (hot_cache_ && replica.is_memory_replica()) {
             cache_used = RedirectToHotCache(key, replica);
@@ -2018,28 +2048,29 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 continue;
             }
             results[index] = {};
-
-            // Frequency admission: only promote frequently accessed keys.
-            // Skip when cache was used (data served from local cache).
-            if (hot_cache_) {
-                auto slices_it = slices.find(key);
-                if (slices_it != slices.end() &&
-                    ShouldAdmitToHotCache(key, cache_used)) {
-                    ProcessSlicesAsync(key, slices_it->second, stored_replica);
-                }
-            }
         }
     }
 
-    // As lease expired is a rare case, we check all the results with the same
-    // time_point to avoid too many syscalls
-    std::chrono::steady_clock::time_point now =
-        std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<ReplicaValidationRequest> validations;
+    std::vector<size_t> expired_indices;
     for (size_t i = 0; i < object_keys.size(); ++i) {
-        if (results[i].has_value() && query_results[i].IsLeaseExpired(now)) {
-            LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                         << object_keys[i];
-            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+        if (results[i] && now >= query_results[i].lease_timeout) {
+            validations.push_back(MakeReplicaValidationRequest(
+                object_keys[i], query_results[i], read_replica_ids[i]));
+            expired_indices.push_back(i);
+        }
+    }
+    if (!validations.empty()) {
+        auto validated = BatchValidateReplicas(validations);
+        for (size_t i = 0; i < validated.size(); ++i) {
+            results[expired_indices[i]] = validated[i];
+        }
+    }
+    for (const auto& [index, key, future, replica, cache_used] :
+         pending_transfers) {
+        if (results[index] && ShouldAdmitToHotCache(key, cache_used)) {
+            ProcessSlicesAsync(key, slices.at(key), replica);
         }
     }
 
@@ -2072,8 +2103,11 @@ bool Client::RedirectToHotCache(const std::string& key,
         return false;
     }
 
-    if (mem_desc.buffer_descriptor.size_ != blk->size) {
-        LOG(ERROR) << "Cache hit but size mismatch for key: " << key;
+    if (replica.id == 0 || blk->replica_id != replica.id ||
+        mem_desc.buffer_descriptor.size_ != blk->size) {
+        hot_cache_->ReleaseHotKey(key);
+        hot_cache_->RemoveHotKey(key);
+        VLOG(1) << "Hot cache version or size mismatch for key: " << key;
         return false;
     }
 
@@ -2154,7 +2188,7 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
             if (replica.is_disk_replica()) {
                 // Store to local file if storage backend is available
                 auto disk_descriptor = replica.get_disk_descriptor();
-                PutToLocalFile(key, slices, disk_descriptor);
+                PutToLocalFile(key, slices, disk_descriptor, replica.id);
                 break;  // Only one disk replica is needed
             }
         }
@@ -2214,7 +2248,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
 
     if (finalize_decision.end_type.has_value()) {
         auto end_result = master_client_.PutEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+            ObjectMeta::ForWrite(key, object_checksum, *start_result),
+            *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end put operation: " << err;
@@ -2224,7 +2259,11 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
 
     if (finalize_decision.revoke_type.has_value()) {
         auto revoke_result =
-            master_client_.PutRevoke(key, *finalize_decision.revoke_type);
+            master_client_
+                .BatchRevokeWrites(
+                    {ObjectMeta::ForWrite(key, std::nullopt, *start_result)},
+                    *finalize_decision.revoke_type)
+                .front();
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke put operation";
             return tl::unexpected(revoke_result.error());
@@ -2358,7 +2397,7 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
             const auto& replica = *it;
             if (replica.is_disk_replica()) {
                 auto disk_descriptor = replica.get_disk_descriptor();
-                PutToLocalFile(key, slices, disk_descriptor);
+                PutToLocalFile(key, slices, disk_descriptor, replica.id);
                 break;
             }
         }
@@ -2417,7 +2456,8 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         DetermineFinalizeDecision(client_cfg, transfer_summary);
     if (finalize_decision.end_type.has_value()) {
         auto end_result = master_client_.UpsertEnd(
-            ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
+            ObjectMeta::ForWrite(key, object_checksum, *start_result),
+            *finalize_decision.end_type);
         if (!end_result) {
             ErrorCode err = end_result.error();
             LOG(ERROR) << "Failed to end upsert operation: " << err;
@@ -2426,7 +2466,11 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
     }
     if (finalize_decision.revoke_type.has_value()) {
         auto revoke_result =
-            master_client_.UpsertRevoke(key, *finalize_decision.revoke_type);
+            master_client_
+                .BatchRevokeWrites(
+                    {ObjectMeta::ForWrite(key, std::nullopt, *start_result)},
+                    *finalize_decision.revoke_type)
+                .front();
         if (!revoke_result) {
             LOG(ERROR) << "Failed to revoke upsert operation";
             return tl::unexpected(revoke_result.error());
@@ -2960,7 +3004,8 @@ void Client::SubmitTransfers(std::vector<PutOperation>& ops,
                 const auto& replica = *it;
                 if (replica.is_disk_replica()) {
                     auto disk_descriptor = replica.get_disk_descriptor();
-                    PutToLocalFile(op.key, op.slices, disk_descriptor);
+                    PutToLocalFile(op.key, op.slices, disk_descriptor,
+                                   replica.id);
                     break;  // Only one disk replica is needed
                 }
             }
@@ -3366,8 +3411,9 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         std::vector<ObjectMeta> object_metas;
         object_metas.reserve(group.indices.size());
         for (size_t i = 0; i < group.indices.size(); ++i) {
-            object_metas.emplace_back(ObjectMeta{
-                group.keys[i], ops[group.indices[i]].object_checksum});
+            object_metas.emplace_back(ObjectMeta::ForWrite(
+                group.keys[i], ops[group.indices[i]].object_checksum,
+                ops[group.indices[i]].replicas));
         }
         auto responses = master_client_.BatchPutEnd(object_metas, replica_type);
         if (responses.size() != group.keys.size()) {
@@ -3395,8 +3441,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
         if (group.keys.empty()) {
             return;
         }
+        std::vector<ObjectMeta> objects;
+        for (auto index : group.indices)
+            objects.push_back(ObjectMeta::ForWrite(ops[index].key, std::nullopt,
+                                                   ops[index].replicas));
         auto responses =
-            master_client_.BatchPutRevoke(group.keys, replica_type);
+            master_client_.BatchRevokeWrites(objects, replica_type);
         if (responses.size() != group.keys.size()) {
             for (size_t idx : group.indices) {
                 finalize_rpc_errors[idx] = ErrorCode::RPC_FAIL;
@@ -3492,7 +3542,7 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
                                          op.transfer_summary) &&
             AllAllocatedTransfersSucceeded(op.transfer_summary)) {
             successful_object_metas.emplace_back(
-                ObjectMeta{op.key, op.object_checksum});
+                ObjectMeta::ForWrite(op.key, op.object_checksum, op.replicas));
             successful_indices.emplace_back(i);
             continue;
         }
@@ -3556,7 +3606,12 @@ void Client::FinalizeBatchUpsert(std::vector<PutOperation>& ops) {
 
     // Process failed operations that need cleanup
     if (!failed_keys.empty()) {
-        auto revoke_responses = master_client_.BatchUpsertRevoke(failed_keys);
+        std::vector<ObjectMeta> objects;
+        for (auto index : failed_indices)
+            objects.push_back(ObjectMeta::ForWrite(ops[index].key, std::nullopt,
+                                                   ops[index].replicas));
+        auto revoke_responses =
+            master_client_.BatchRevokeWrites(objects, ReplicaType::ALL);
         if (revoke_responses.size() != failed_keys.size()) {
             LOG(ERROR) << "BatchUpsertRevoke response size mismatch: expected "
                        << failed_keys.size() << ", got "
@@ -3798,6 +3853,11 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutEnd(
     const std::vector<ObjectMeta>& object_metas, ReplicaType replica_type) {
     return master_client_.BatchPutEnd(object_metas, replica_type);
+}
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchRevokeWrites(
+    const std::vector<ObjectMeta>& objects, ReplicaType replica_type) {
+    return master_client_.BatchRevokeWrites(objects, replica_type);
 }
 
 std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
@@ -4896,8 +4956,11 @@ ErrorCode Client::PrepareStorageBackend(const std::string& storage_root_dir,
 
 void Client::PutToLocalFile(const std::string& key,
                             const std::vector<Slice>& slices,
-                            const DiskDescriptor& disk_descriptor) {
+                            const DiskDescriptor& disk_descriptor,
+                            ReplicaID replica_id) {
     if (!storage_backend_) return;
+    ObjectMeta object_meta{key, std::nullopt};
+    object_meta.expected_replica_ids = std::vector<ReplicaID>{replica_id};
 
     size_t total_size = 0;
     for (const auto& slice : slices) {
@@ -4928,7 +4991,9 @@ void Client::PutToLocalFile(const std::string& key,
                 pinned_buffer_pool_->Release(std::move(buf));
                 // Must revoke to avoid phantom replica in master
                 auto revoke_result =
-                    master_client_.PutRevoke(key, ReplicaType::DISK);
+                    master_client_
+                        .BatchRevokeWrites({object_meta}, ReplicaType::DISK)
+                        .front();
                 if (!revoke_result) {
                     LOG(ERROR)
                         << "Failed to revoke put operation for key: " << key;
@@ -4944,7 +5009,7 @@ void Client::PutToLocalFile(const std::string& key,
 
     // Async StoreObject + PutEnd (unchanged from original)
     write_thread_pool_.enqueue([this, backend = storage_backend_, key,
-                                value = std::move(value), path] {
+                                value = std::move(value), path, object_meta] {
         ReplicaType replica_type = ReplicaType::DISK;
         // Store the object
         auto store_result = backend->StoreObject(
@@ -4977,7 +5042,9 @@ void Client::PutToLocalFile(const std::string& key,
         if (!store_result) {
             // If storage failed, revoke the put operation
             LOG(ERROR) << "Failed to store object for key: " << key;
-            auto revoke_result = master_client_.PutRevoke(key, replica_type);
+            auto revoke_result =
+                master_client_.BatchRevokeWrites({object_meta}, replica_type)
+                    .front();
             if (!revoke_result) {
                 LOG(ERROR) << "Failed to revoke put operation for key: " << key;
             }
@@ -4985,8 +5052,7 @@ void Client::PutToLocalFile(const std::string& key,
         }
 
         // If storage succeeded, end the put operation
-        auto end_result =
-            master_client_.PutEnd(ObjectMeta{key, std::nullopt}, replica_type);
+        auto end_result = master_client_.PutEnd(object_meta, replica_type);
         if (!end_result) {
             LOG(ERROR) << "Failed to end put operation for key: " << key;
         }
@@ -6154,29 +6220,18 @@ void Client::ProcessSlicesAsync(const std::string& key,
         return;
     }
 
-    // The writeback copies out of the read destination with a host memcpy
-    // (LocalHotCacheHandler::SubmitPutTask), so a slice that landed in device
-    // memory (e.g. batch_get_into into CUDA buffers) would fault the reader.
-    // Device-resident results are not cached through this path.
+    // One cache entry represents the complete object. Never publish one
+    // fragment of a scatter read under the full object's replica ID.
+    if (slices.size() != 1 ||
+        slices.front().size != calculate_total_size(replica)) {
+        return;
+    }
+    // Cache writeback uses host memcpy; device destinations cannot be cached.
     auto runtime_accelerator =
         device::GetAcceleratorRegistry().RuntimeAccelerators();
-    size_t device_dest_slices = 0;
-    // Identify TE transfer slices (non-local) and submit async put tasks
-    for (size_t i = 0; i < slices.size(); ++i) {
-        if (runtime_accelerator.FindDeviceForPointer(slices[i].ptr) !=
-            nullptr) {
-            ++device_dest_slices;
-            continue;
-        }
-        if (!hot_cache_handler_->SubmitPutTask(key, slices[i])) {
-            LOG(ERROR) << "Failed to submit hot cache put task for key=" << key
-                       << " slice_idx=" << i;
-            return;
-        }
-    }
-    if (device_dest_slices > 0) {
-        LOG(INFO) << "Skipped hot-cache writeback for " << device_dest_slices
-                  << " device-resident slice(s), key=" << key;
+    if (runtime_accelerator.FindDeviceForPointer(slices.front().ptr)) return;
+    if (!hot_cache_handler_->SubmitPutTask(key, slices.front(), replica.id)) {
+        VLOG(1) << "Failed to submit hot cache put task for key=" << key;
     }
 }
 

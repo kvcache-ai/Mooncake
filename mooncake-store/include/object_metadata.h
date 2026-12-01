@@ -107,6 +107,9 @@ struct ObjectMetadata {
 
     // Updated by UpsertStart (Case B) to reflect the new writer.
     UUID client_id;
+    // Legacy writes remain usable, but cannot prove content identity to an
+    // expired reader. Restored objects default to the same conservative mode.
+    bool require_replica_id_fencing{false};
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
     const std::string group_id;
@@ -196,6 +199,17 @@ struct ObjectMetadata {
 
     void MarkDynamicReplica(ReplicaID replica_id, DynamicReplicaRecord record) {
         EnsureDynamicReplicaState().replicas[replica_id] = std::move(record);
+    }
+
+    void RekeyDynamicReplica(ReplicaID old_id, ReplicaID new_id) {
+        if (!dynamic_replica_state_) return;
+        auto& replicas = dynamic_replica_state_->replicas;
+        auto node = replicas.extract(old_id);
+        if (!node.empty()) {
+            node.key() = new_id;
+            node.mapped().complete = false;
+            replicas.insert(std::move(node));
+        }
     }
 
     void MarkDynamicReplicasComplete(
