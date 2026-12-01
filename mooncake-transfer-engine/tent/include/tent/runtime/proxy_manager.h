@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 
 #include "tent/common/types.h"
@@ -93,6 +94,9 @@ class ProxyManager {
 
     Status freeStageBuffers(const std::string& location);
 
+    Status cleanupRetainedStageBuffersLocked(
+        const std::string* location = nullptr);
+
     BatchID submitCrossStage(const Request& request,
                              const std::shared_ptr<const StagedRoute>& route,
                              uint64_t local_stage_buffer,
@@ -137,13 +141,23 @@ class ProxyManager {
     // teardown. Read from "staging/shutdown_drain_timeout_ms" so a regression
     // test can exercise the timeout path without the 30s default.
     const std::chrono::milliseconds shutdown_drain_timeout_;
+    struct RetainedStageBuffer {
+        std::string location;
+        void* chunks{nullptr};
+        bool unregistered{false};
+    };
+
     // Guards the map, not the chunk bitmaps in it: those are atomic_flags and
     // stay lock-free under a shared lock. Exclusive only to insert or erase an
     // entry, at most once per location. Reached by the staging workers
     // via StageBufferCache and by the RPC thread via Pin/Unpin.
     mutable std::shared_mutex stage_buffers_mutex_;
     std::unordered_map<std::string, StageBuffers> stage_buffers_;
+    // Arenas detached from stage_buffers_ whose unregisterLocalMemory() or
+    // freeLocalMemory() failed. Guarded by stage_buffers_mutex_.
+    std::vector<RetainedStageBuffer> retained_stage_buffers_;
     std::recursive_mutex stage_buffers_mu_;
+    std::mutex deconstruct_mutex_;
     std::vector<PendingBufferCleanup> pending_cleanups_;
     std::mutex pending_cleanups_mu_;
     std::atomic<bool> has_pending_cleanups_{false};
