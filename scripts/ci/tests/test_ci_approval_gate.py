@@ -48,30 +48,23 @@ class CiApprovalGateTests(unittest.TestCase):
         ):
             self.assertIn(required_path, filters["macos"])
 
-    def test_approve_heavy_ci_uses_ci_heavy_environment_without_deployments(self):
-        approve = CI_WORKFLOW["jobs"]["approve-heavy-ci"]
-        self.assertEqual(approve["needs"], ["fast-checks"])
-        self.assertEqual(
-            approve["environment"],
-            {"name": "ci-heavy", "deployment": False},
-        )
-
-        condition = approve["if"]
-        self.assertIn("github.event_name == 'pull_request'", condition)
-        for association in ("OWNER", "MEMBER", "COLLABORATOR"):
-            self.assertIn(
-                f"github.event.pull_request.author_association != '{association}'",
-                condition,
+    def test_no_custom_approval_or_environment_gate_job_exists(self):
+        jobs = CI_WORKFLOW["jobs"]
+        self.assertNotIn("approve-heavy-ci", jobs)
+        for job_name, job in jobs.items():
+            self.assertNotIn(
+                "environment",
+                job,
+                f"{job_name} should not declare an environment gate",
             )
-        for output in ("src", "tent", "store_rs", "macos"):
-            self.assertIn(f"needs.fast-checks.outputs.{output} == 'true'", condition)
 
-    def test_heavy_jobs_depend_on_approve_heavy_ci_and_docs_does_not(self):
+    def test_downstream_jobs_depend_directly_on_fast_checks(self):
         jobs = CI_WORKFLOW["jobs"]
         self.assertEqual(jobs["docs-check"]["needs"], ["fast-checks"])
         self.assertEqual(jobs["test-wheel-ubuntu"]["needs"], ["build-wheel"])
 
-        heavy_jobs_by_filter = {
+        gated_jobs_by_filter = {
+            "docs-check": "docs",
             "build-wheel": "src",
             "unit-tests": "src",
             "build-wheel-cu13": "src",
@@ -82,19 +75,17 @@ class CiApprovalGateTests(unittest.TestCase):
             "store-rs-ci": "store_rs",
             "build-master-macos": "macos",
         }
-        for job_name, filter_key in heavy_jobs_by_filter.items():
+        for job_name, filter_key in gated_jobs_by_filter.items():
             job = jobs[job_name]
             self.assertEqual(
                 job["needs"],
-                ["fast-checks", "approve-heavy-ci"],
-                f"{job_name} must depend on fast-checks and approve-heavy-ci",
+                ["fast-checks"],
+                f"{job_name} must depend directly on fast-checks",
             )
-            cond = job["if"]
-            self.assertIn("!cancelled()", cond)
-            self.assertIn("needs.fast-checks.result == 'success'", cond)
-            self.assertIn("needs.approve-heavy-ci.result == 'success'", cond)
-            self.assertIn("needs.approve-heavy-ci.result == 'skipped'", cond)
-            self.assertIn(f"needs.fast-checks.outputs.{filter_key} == 'true'", cond)
+            self.assertEqual(
+                job["if"],
+                f"needs.fast-checks.outputs.{filter_key} == 'true'",
+            )
 
     def test_build_master_macos_runs_on_macos_and_smoke_tests_master(self):
         macos_job = CI_WORKFLOW["jobs"]["build-master-macos"]
@@ -103,35 +94,15 @@ class CiApprovalGateTests(unittest.TestCase):
         self.assertIn("--target mooncake_master", run_cmds)
         self.assertIn("mooncake_master --version", run_cmds)
 
-    def test_ci_gate_enforces_approval_and_macos_build(self):
+    def test_ci_gate_enforces_macos_build_without_custom_approval_step(self):
         gate = CI_WORKFLOW["jobs"]["ci-gate"]
-        self.assertIn("approve-heavy-ci", gate["needs"])
+        self.assertNotIn("approve-heavy-ci", gate["needs"])
         self.assertIn("build-master-macos", gate["needs"])
 
         step_names = [step["name"] for step in gate["steps"]]
         self.assertNotIn("Require approval for heavy CI", step_names)
-        self.assertIn("Check heavy CI approval", step_names)
+        self.assertNotIn("Check heavy CI approval", step_names)
         self.assertIn("Check macOS build job", step_names)
-
-        approval_step = next(
-            s for s in gate["steps"] if s["name"] == "Check heavy CI approval"
-        )
-        expected_expr = approval_step["env"]["EXPECTED"]
-        for token in (
-            "github.event_name == 'pull_request'",
-            "author_association != 'OWNER'",
-            "author_association != 'MEMBER'",
-            "author_association != 'COLLABORATOR'",
-            "outputs.src == 'true'",
-            "outputs.tent == 'true'",
-            "outputs.store_rs == 'true'",
-            "outputs.macos == 'true'",
-        ):
-            self.assertIn(token, expected_expr)
-        self.assertEqual(
-            approval_step["env"]["RESULT"],
-            "${{ needs.approve-heavy-ci.result }}",
-        )
 
         macos_step = next(
             s for s in gate["steps"] if s["name"] == "Check macOS build job"
@@ -142,31 +113,30 @@ class CiApprovalGateTests(unittest.TestCase):
             "${{ needs.build-master-macos.result }}",
         )
 
-        for step in (approval_step, macos_step):
-            for expected, result, passes in (
-                ("success", "success", True),
-                ("skipped", "skipped", True),
-                ("success", "skipped", False),
-                ("success", "failure", False),
-                ("success", "cancelled", False),
-                ("skipped", "failure", False),
-            ):
-                proc = subprocess.run(
-                    ["bash", "-ec", step["run"]],
-                    env={
-                        **os.environ,
-                        "EXPECTED": expected,
-                        "RESULT": result,
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(
-                    proc.returncode == 0,
-                    passes,
-                    f"{step['name']} expected={expected} result={result}",
-                )
+        for expected, result, passes in (
+            ("success", "success", True),
+            ("skipped", "skipped", True),
+            ("success", "skipped", False),
+            ("success", "failure", False),
+            ("success", "cancelled", False),
+            ("skipped", "failure", False),
+        ):
+            proc = subprocess.run(
+                ["bash", "-ec", macos_step["run"]],
+                env={
+                    **os.environ,
+                    "EXPECTED": expected,
+                    "RESULT": result,
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(
+                proc.returncode == 0,
+                passes,
+                f"{macos_step['name']} expected={expected} result={result}",
+            )
 
 
 if __name__ == "__main__":

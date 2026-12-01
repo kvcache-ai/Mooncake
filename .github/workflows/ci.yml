@@ -299,43 +299,11 @@ jobs:
         fi
       shell: bash
 
-  # Native GitHub Environment gate for heavy PR CI jobs.
-  # Fork PR security is enforced at the repository level ("Require approval for
-  # all outside collaborators"). Once fast-checks passes, non-maintainer PRs
-  # that touch heavy-CI paths pause here in a native Waiting state until a
-  # required reviewer approves `ci-heavy`, unlocking all Linux & macOS heavy
-  # jobs in one click without re-running `fast-checks`.
-  approve-heavy-ci:
-    name: Approve heavy CI
-    needs: [fast-checks]
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.author_association != 'OWNER' &&
-      github.event.pull_request.author_association != 'MEMBER' &&
-      github.event.pull_request.author_association != 'COLLABORATOR' &&
-      (needs.fast-checks.outputs.src == 'true' ||
-       needs.fast-checks.outputs.tent == 'true' ||
-       needs.fast-checks.outputs.store_rs == 'true' ||
-       needs.fast-checks.outputs.macos == 'true')
-    environment:
-      name: ci-heavy
-      deployment: false
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Heavy CI approved
-        run: echo "Heavy CI approved for ${{ github.sha }}."
-
   # Build the artifact tested below through the exact release wheel path. The
   # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
   build-wheel:
-    needs: [fast-checks, approve-heavy-ci]
-    if: &run-ci-for-source-changes >-
-      !cancelled() &&
-      needs.fast-checks.result == 'success' &&
-      (needs.approve-heavy-ci.result == 'success' ||
-       needs.approve-heavy-ci.result == 'skipped') &&
-      needs.fast-checks.outputs.src == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       python-versions: '["3.10", "3.12"]'
@@ -537,8 +505,8 @@ jobs:
 
   unit-tests:
     name: CTest unit tests (Python 3.12)
-    needs: [fast-checks, approve-heavy-ci]
-    if: *run-ci-for-source-changes
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.src == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
@@ -704,8 +672,8 @@ jobs:
       run: make html SPHINXOPTS=-W
 
   build-wheel-cu13:
-    needs: [fast-checks, approve-heavy-ci]
-    if: *run-ci-for-source-changes
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       variant: cuda13
@@ -721,8 +689,8 @@ jobs:
   # arm64 default wheels use a different transport set (USE_MNNVL) than
   # x86_64 (USE_INTRA_NVLINK), so build one here instead of only at release.
   build-wheel-cu13-arm64:
-    needs: [fast-checks, approve-heavy-ci]
-    if: *run-ci-for-source-changes
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       variant: cuda13
@@ -732,8 +700,8 @@ jobs:
       version-override: 0.0.0.dev0
 
   build-wheel-rocm:
-    needs: [fast-checks, approve-heavy-ci]
-    if: *run-ci-for-source-changes
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/ci_rocm.yml
     with:
       # PR CI validates ROCm C++/HIP compilation, wheel repair, and smoke
@@ -742,18 +710,13 @@ jobs:
     secrets: inherit
 
   build-wheel-xpu:
-    needs: [fast-checks, approve-heavy-ci]
-    if: *run-ci-for-source-changes
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/ci_xpu.yml
 
   tent-ci:
-    needs: [fast-checks, approve-heavy-ci]
-    if: >-
-      !cancelled() &&
-      needs.fast-checks.result == 'success' &&
-      (needs.approve-heavy-ci.result == 'success' ||
-       needs.approve-heavy-ci.result == 'skipped') &&
-      needs.fast-checks.outputs.tent == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.tent == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -943,13 +906,8 @@ jobs:
 
   store-rs-ci:
     name: Store-RS Classic TE smoke
-    needs: [fast-checks, approve-heavy-ci]
-    if: >-
-      !cancelled() &&
-      needs.fast-checks.result == 'success' &&
-      (needs.approve-heavy-ci.result == 'success' ||
-       needs.approve-heavy-ci.result == 'skipped') &&
-      needs.fast-checks.outputs.store_rs == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.store_rs == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -1074,13 +1032,8 @@ jobs:
   # guards that target from Linux-only regressions.
   build-master-macos:
     name: Build mooncake_master (macOS)
-    needs: [fast-checks, approve-heavy-ci]
-    if: >-
-      !cancelled() &&
-      needs.fast-checks.result == 'success' &&
-      (needs.approve-heavy-ci.result == 'success' ||
-       needs.approve-heavy-ci.result == 'skipped') &&
-      needs.fast-checks.outputs.macos == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -1139,7 +1092,6 @@ jobs:
     if: ${{ (github.event_name != 'push' && always()) || !cancelled() }}
     needs:
       - fast-checks
-      - approve-heavy-ci
       - docs-check
       - build-wheel
       - unit-tests
@@ -1163,20 +1115,6 @@ jobs:
         run: |
           echo "$NEEDS_JSON"
           test "$PASSED" = true
-
-      - name: Check heavy CI approval
-        env:
-          EXPECTED: >-
-            ${{ (github.event_name == 'pull_request' &&
-                 github.event.pull_request.author_association != 'OWNER' &&
-                 github.event.pull_request.author_association != 'MEMBER' &&
-                 github.event.pull_request.author_association != 'COLLABORATOR' &&
-                 (needs.fast-checks.outputs.src == 'true' ||
-                  needs.fast-checks.outputs.tent == 'true' ||
-                  needs.fast-checks.outputs.store_rs == 'true' ||
-                  needs.fast-checks.outputs.macos == 'true')) && 'success' || 'skipped' }}
-          RESULT: ${{ needs.approve-heavy-ci.result }}
-        run: test "$RESULT" = "$EXPECTED"
 
       - name: Check documentation job
         env:
