@@ -186,13 +186,38 @@ class NofOperationState : public OperationState {
         return result_.has_value();
     }
 
+    /**
+     * @brief Declare how many NofTask objects will report into this state.
+     *
+     * A local buffer that is not contiguous becomes several independent DMA
+     * chains, one NofTask each. The operation is complete only after every
+     * one of them has reported, which also guarantees the caller cannot reuse
+     * the buffer while a DMA is still in flight.
+     *
+     * Must be called before the tasks are submitted. Defaults to 1.
+     */
+    void set_pending_tasks(int count) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_tasks_ = count > 0 ? count : 1;
+    }
+
     virtual void set_completed(ErrorCode error_code,
                                std::string error_detail = "") {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            assert(!result_.has_value());
-            result_.emplace(error_code);
-            error_detail_ = std::move(error_detail);
+            if (result_.has_value()) {
+                // Already settled; a late report must not resurrect it.
+                return;
+            }
+            if (error_code != ErrorCode::OK && first_error_ == ErrorCode::OK) {
+                // Keep the first failure and its detail.
+                first_error_ = error_code;
+                error_detail_ = std::move(error_detail);
+            }
+            if (--pending_tasks_ > 0) {
+                return;  // other slices are still in flight
+            }
+            result_.emplace(first_error_);
         }
         cv_.notify_all();
     }
@@ -215,6 +240,9 @@ class NofOperationState : public OperationState {
 
    private:
     std::string error_detail_;
+    // NofTasks that still owe a report before the operation settles.
+    int pending_tasks_{1};
+    ErrorCode first_error_{ErrorCode::OK};
 };
 
 class FilereadOperationState : public OperationState {
@@ -611,6 +639,32 @@ struct NofQos {
     }
 };
 
+/**
+ * @brief Merge consecutive slices that describe one contiguous local range.
+ *
+ * Callers may describe a single block-aligned buffer as several adjacent
+ * slices -- batch_put_from_multi_buffers() and batch_get_into_multi_buffers()
+ * keep the caller's slice boundaries verbatim, and a sub-block slice of a
+ * block-aligned buffer is not itself a multiple of the NoF block size.
+ * Validating such slices one at a time would reject a layout the former
+ * GetContiguousSliceRange() path accepted, so coalesce first and validate the
+ * resulting runs.
+ *
+ * Two slices are coalesced when the previous one ends exactly where the next
+ * one starts (prev.ptr + prev.size == next.ptr). Object order is preserved, so
+ * the concatenated bytes -- and therefore the remote offsets derived from them
+ * -- are identical to what submitting each slice separately produced.
+ * Zero-length slices are dropped: a zero-byte NofTask neither advances nor
+ * completes.
+ *
+ * @param slices Caller slices, in object order.
+ * @return The coalesced runs; std::nullopt if a slice has a null pointer or
+ *         the pointer/size arithmetic overflows. An empty vector means every
+ *         slice was zero-length.
+ */
+std::optional<std::vector<Slice>> CoalesceAdjacentSlices(
+    const std::vector<Slice>& slices);
+
 constexpr int kDefaultNofWorkers = 4;
 class NofWorkerPool {
    public:
@@ -726,7 +780,7 @@ class TransferSubmitter {
      */
     std::optional<TransferFuture> submit(
         const Replica::Descriptor& replica, std::vector<Slice>& slices,
-        TransferRequest::OpCode op_code, void* ptr = nullptr, size_t size = 0,
+        TransferRequest::OpCode op_code,
         TransferIntent intent = TransferIntent::kUnspecified);
 
     /**
@@ -827,7 +881,8 @@ class TransferSubmitter {
      * @brief Submit NoF (NVMe-oF) operation asynchronously
      */
     std::optional<TransferFuture> submitNofOperation(
-        const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
+        const AllocatedBuffer::Descriptor& handle,
+        const std::vector<Slice>& slices,
         const TransferRequest::OpCode op_code);
 
     /**

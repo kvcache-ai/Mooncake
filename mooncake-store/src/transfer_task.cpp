@@ -29,6 +29,11 @@
 
 namespace mooncake {
 
+// Granularity at which SPDK registers memory for NoF (see NofPageRegistry) and
+// therefore the finest granularity at which the RDMA memory map can hand out
+// an rkey. NoF sub-IOs must never straddle one of these boundaries.
+static constexpr uint64_t kNofRegisterPageBytes = 2ULL << 20;
+
 static int GetPositiveEnvOrDefault(const char* name, int default_value) {
     const char* raw_value = std::getenv(name);
     if (!raw_value || raw_value[0] == '\0') {
@@ -79,16 +84,23 @@ static int CountNofQueuedTasks(const mooncake::NofTask* head) {
     return count;
 }
 
+// Report into NofOperationState exactly once per NofTask, and destroy the task
+// at the same moment. While a task is on the QoS chain the worker still owns
+// it and pops it later, so reporting from the completion callback would take
+// NofOperationState::pending_tasks_ down twice for one slice -- settling a
+// multi-slice operation before its sibling DMAs have even been submitted. An
+// on-chain task is therefore left untouched until the worker pops it.
 static inline void NofTaskCompletion(mooncake::NofTask* task) {
-    if (task->remaining_bytes == 0 && task->outstanding_sub_io == 0) {
-        task->state->set_completed(task->failed
-                                       ? mooncake::ErrorCode::TRANSFER_FAIL
-                                       : mooncake::ErrorCode::OK,
-                                   std::move(task->error_detail));
-        if (!task->on_chain) {
-            delete task;
-        }
+    if (task->on_chain) {
+        return;
     }
+    if (task->remaining_bytes != 0 || task->outstanding_sub_io != 0) {
+        return;
+    }
+    task->state->set_completed(task->failed ? mooncake::ErrorCode::TRANSFER_FAIL
+                                            : mooncake::ErrorCode::OK,
+                               std::move(task->error_detail));
+    delete task;
 }
 
 static void nof_io_complete(void* ctx, const mooncake::NofIOCompletion& c) {
@@ -569,14 +581,59 @@ void NofWorkerPool::workerThread(int work_idx) {
                             static_cast<uint64_t>(avail_blocks) * block_size;
                         const uint64_t sent_bytes =
                             task->byte_length - task->remaining_bytes;
+                        const uintptr_t submit_addr =
+                            reinterpret_cast<uintptr_t>(task->ptr) + sent_bytes;
+                        // Keep every sub-IO inside one SPDK-registered page.
+                        // spdk_mem_register() is charged in whole 2MB pages,
+                        // and in iova=pa mode the RDMA memory map merges two
+                        // pages into one MR only when their physical addresses
+                        // are adjacent (spdk_mem_map_translate(),
+                        // lib/env_dpdk/memory.c). A fragmented hugepage pool
+                        // therefore yields one MR per 2MB page, and a
+                        // contiguous SGL that crosses a page boundary is
+                        // translated with the first page's rkey while its tail
+                        // lies outside that MR: the target then fails the
+                        // READ/WRITE with REM_ACCESS_ERR. Chunking on page
+                        // boundaries makes every SGL entry self-contained.
+                        // submit_addr is block-aligned whenever the initiator
+                        // demands block-aligned data buffers, and block_size
+                        // divides the page size, so the cap is never 0 there.
+                        // An SGL-capable initiator only guarantees
+                        // dma_alignment, and then the distance to the page
+                        // boundary can round down to zero blocks; no
+                        // block-aligned sub-IO can stay inside the page in
+                        // that case, so fall back to the chunk cap.
+                        const uint64_t to_page_end =
+                            (kNofRegisterPageBytes -
+                             (submit_addr & (kNofRegisterPageBytes - 1))) /
+                            block_size * block_size;
+                        const uint64_t page_cap =
+                            to_page_end != 0 ? to_page_end : chunk_bytes;
                         const uint32_t submit_bytes =
                             static_cast<uint32_t>(std::min<uint64_t>(
                                 {avail_bytes, task->remaining_bytes,
-                                 chunk_bytes}));
+                                 chunk_bytes, page_cap}));
                         const uint64_t submit_off =
                             task->byte_offset + sent_bytes;
                         void* submit_ptr =
                             reinterpret_cast<char*>(task->ptr) + sent_bytes;
+
+                        // A zero-byte sub-IO advances neither remaining_bytes
+                        // nor avail_blocks, so an initiator that accepts it
+                        // would spin this loop allocating sub-tasks forever.
+                        // Every term above is positive in a valid
+                        // configuration, so 0 here is a real failure.
+                        if (submit_bytes == 0) {
+                            LOG(ERROR) << "work " << work_idx << ", seg "
+                                       << task->seg_handle
+                                       << " computed a zero-byte sub-IO, "
+                                          "remaining_bytes="
+                                       << task->remaining_bytes
+                                       << ", avail_blocks=" << avail_blocks;
+                            task->failed = true;
+                            task->remaining_bytes = 0;
+                            break;
+                        }
 
                         if (!CheckSubTaskPool(sub_task_pool, sub_task_chunks,
                                               work_idx)) {
@@ -1121,8 +1178,7 @@ TransferSubmitter::TransferSubmitter(
 
 std::optional<TransferFuture> TransferSubmitter::submit(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
-    TransferRequest::OpCode op_code, void* ptr, size_t size,
-    TransferIntent intent) {
+    TransferRequest::OpCode op_code, TransferIntent intent) {
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -1155,11 +1211,7 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         auto& ssd_desc = replica.get_nof_descriptor();
         auto& handle = ssd_desc.buffer_descriptor;
 
-        if (!ptr || (size == 0)) {
-            return std::nullopt;
-        }
-
-        future = submitNofOperation(handle, ptr, size, op_code);
+        future = submitNofOperation(handle, slices, op_code);
     } else {
         future = submitFileReadOperation(replica, slices, op_code);
     }
@@ -1641,9 +1693,12 @@ TransferSubmitter::submit_batch_get_offload_object(
         return std::nullopt;
     }
 
-    const bool use_local_memcpy =
-        buffer_access == OffloadBufferAccess::kLocalAddress;
-    if (use_local_memcpy && !canUseLocalMemcpy(transfer_engine_addr)) {
+    // Copy with memcpy whenever the source is locally addressable, regardless
+    // of buffer_access. kLocalAddress requires a locally addressable source
+    // and is rejected otherwise.
+    const bool use_local_memcpy = canUseLocalMemcpy(transfer_engine_addr);
+    if (buffer_access == OffloadBufferAccess::kLocalAddress &&
+        !use_local_memcpy) {
         LOG(ERROR) << "Offload source is not locally addressable: "
                    << transfer_engine_addr;
         return std::nullopt;
@@ -1995,8 +2050,48 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
     return future;
 }
 
+std::optional<std::vector<Slice>> CoalesceAdjacentSlices(
+    const std::vector<Slice>& slices) {
+    std::vector<Slice> coalesced;
+    coalesced.reserve(slices.size());
+    for (const auto& slice : slices) {
+        if (slice.ptr == nullptr) {
+            LOG(ERROR) << "NoF slice has a null pointer, slices="
+                       << slices.size();
+            return std::nullopt;
+        }
+        if (slice.size == 0) {
+            // A zero-byte task never makes progress; drop it instead of
+            // handing it to the worker.
+            continue;
+        }
+        const auto ptr = reinterpret_cast<uintptr_t>(slice.ptr);
+        if (slice.size > std::numeric_limits<uintptr_t>::max() - ptr) {
+            LOG(ERROR) << "NoF slice ptr=" << slice.ptr
+                       << " size=" << slice.size
+                       << " overflows, slices=" << slices.size();
+            return std::nullopt;
+        }
+        if (!coalesced.empty()) {
+            auto& prev = coalesced.back();
+            if (reinterpret_cast<uintptr_t>(prev.ptr) + prev.size == ptr) {
+                if (slice.size >
+                    std::numeric_limits<size_t>::max() - prev.size) {
+                    LOG(ERROR) << "NoF coalesced slice size overflows, slices="
+                               << slices.size();
+                    return std::nullopt;
+                }
+                prev.size += slice.size;
+                continue;
+            }
+        }
+        coalesced.push_back(slice);
+    }
+    return coalesced;
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
-    const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
+    const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code) {
     if (!nof_pool_) {
         // Runtime form of the former "NoF transfer requested while USE_NOF
@@ -2005,11 +2100,27 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                       "(no initiator in this process)";
         return std::nullopt;
     }
-    if (handle.transport_endpoint_.empty() || handle.size_ < size) {
+    if (slices.empty() || handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Invalid NoF request endpoint="
                    << handle.transport_endpoint_
-                   << ", buffer_size=" << handle.size_
-                   << ", request_size=" << size;
+                   << ", slices=" << slices.size();
+        return std::nullopt;
+    }
+
+    // Callers keep their slice boundaries verbatim, and a sub-block slice of a
+    // block-aligned buffer is not itself block-aligned. Merge adjacent slices
+    // into maximal runs first so those layouts still validate -- and as a side
+    // effect submit fewer, larger DMAs.
+    const auto coalesced = CoalesceAdjacentSlices(slices);
+    if (!coalesced.has_value()) {
+        LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
+                   << " has unusable slices, slices=" << slices.size();
+        return std::nullopt;
+    }
+    const std::vector<Slice>& runs = *coalesced;
+    if (runs.empty()) {
+        LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
+                   << " has no non-empty slices";
         return std::nullopt;
     }
 
@@ -2028,30 +2139,76 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
         return std::nullopt;
     }
     // Without SGL, ptr must be block-aligned; with SGL (supports_sgl) the
-    // requirement relaxes to dma_alignment.
+    // requirement relaxes to dma_alignment. Each run is its own DMA, so the
+    // requirement applies to every run, not just to the first one. A run whose
+    // ptr does not meet it is staged through a bounce buffer instead.
     const auto caps = nof_initiator_->GetCapabilities();
     const uint64_t ptr_alignment =
         caps.supports_sgl ? caps.dma_alignment : block_size;
+    if (handle.buffer_address_ % block_size != 0) {
+        LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
+                   << " is not aligned to block size " << block_size;
+        return std::nullopt;
+    }
 
     // Upstream callers pass logical object sizes and buffer addresses that
     // need not be block multiples, so pad the I/O up to a block boundary
-    // instead of rejecting the request.
-    NoFIoLayout layout;
-    if (!BuildNoFIoLayout(block_size, handle.buffer_address_,
-                          reinterpret_cast<std::uintptr_t>(ptr), size, layout,
-                          ptr_alignment)) {
-        LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
-                   << ", ptr=" << ptr << ", size=" << size
-                   << " cannot be mapped onto block size " << block_size;
+    // instead of rejecting the request. Runs land back to back from
+    // buffer_address_, so only the last run may end mid-block: an earlier
+    // partial run would start the next run mid-block on disk, and its padded
+    // tail would overwrite the next run's bytes.
+    //
+    // Lay out every run before submitting any of them: rejecting halfway
+    // through would leave the earlier DMAs running against a state that
+    // nothing is waiting for.
+    std::vector<std::pair<char*, NoFIoLayout>> run_layouts;
+    run_layouts.reserve(runs.size());
+    uint64_t byte_offset = handle.buffer_address_;
+    uint64_t total_size = 0;
+    uint64_t io_bytes = 0;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& run = runs[i];
+        if (run.ptr == nullptr ||
+            (i + 1 < runs.size() && run.size % block_size != 0)) {
+            LOG(ERROR) << "NoF run " << i << "/" << runs.size()
+                       << " ptr=" << run.ptr << ", size=" << run.size
+                       << " is not a whole number of blocks of size "
+                       << block_size << " and is not the last run";
+            return std::nullopt;
+        }
+        if (run.size > std::numeric_limits<uint64_t>::max() - byte_offset) {
+            LOG(ERROR) << "NoF run sizes overflow, slices=" << slices.size();
+            return std::nullopt;
+        }
+        NoFIoLayout layout;
+        if (!BuildNoFIoLayout(block_size, byte_offset,
+                              reinterpret_cast<std::uintptr_t>(run.ptr),
+                              run.size, layout, ptr_alignment)) {
+            LOG(ERROR) << "NoF run " << i << "/" << runs.size()
+                       << " offset=" << byte_offset << ", ptr=" << run.ptr
+                       << ", size=" << run.size
+                       << " cannot be mapped onto block size " << block_size;
+            return std::nullopt;
+        }
+        io_bytes += layout.io_bytes(block_size);
+        run_layouts.emplace_back(static_cast<char*>(run.ptr),
+                                 std::move(layout));
+        byte_offset += run.size;
+        total_size += run.size;
+    }
+    if (total_size == 0 || handle.size_ < total_size) {
+        LOG(ERROR) << "Invalid NoF request endpoint="
+                   << handle.transport_endpoint_
+                   << ", buffer_size=" << handle.size_
+                   << ", request_size=" << total_size;
         return std::nullopt;
     }
     // A padded write overwrites the bytes between the logical end of the
     // object and the end of its last block, which is only safe when the
     // allocation reserved them. Reads just discard the padding.
-    const uint64_t io_bytes = layout.io_bytes(block_size);
     if (op_code == TransferRequest::WRITE && io_bytes > handle.size_) {
         LOG(ERROR) << "NoF write offset=" << handle.buffer_address_
-                   << ", size=" << size << " pads to " << io_bytes
+                   << ", size=" << total_size << " pads to " << io_bytes
                    << " bytes, beyond the allocated buffer_size="
                    << handle.size_;
         return std::nullopt;
@@ -2059,18 +2216,42 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
 
     const NofIOOp op =
         (op_code == TransferRequest::READ) ? NofIOOp::kRead : NofIOOp::kWrite;
-    char* buffer = static_cast<char*>(ptr);
-    if (layout.is_direct()) {
-        const auto& segment = layout.segments.front();
-        auto state = std::make_shared<NofOperationState>();
-        NofTask task(seg_handle, buffer + segment.buffer_offset,
-                     segment.lba * block_size,
-                     static_cast<uint64_t>(segment.lba_count) * block_size, op,
-                     state);
-        task.metric = nof_metric_;
-        nof_pool_->submitTask(std::move(task));
+    // One NofTask per segment, across all runs. Run i lands at
+    // buffer_address_ + sum(sizes[0..i-1]), the same remote layout a single
+    // concatenated DMA would have produced, and BuildNoFIoLayout() already
+    // turned that into block addresses.
+    struct NofPart {
+        void* buffer;
+        uint64_t lba;
+        uint32_t lba_count;
+    };
+    std::vector<NofPart> parts;
+    bool all_direct = true;
+    for (const auto& [run_ptr, layout] : run_layouts) {
+        all_direct = all_direct && layout.is_direct();
+        for (const auto& segment : layout.segments) {
+            parts.push_back({run_ptr + segment.buffer_offset, segment.lba,
+                             segment.lba_count});
+        }
+    }
 
-        VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_;
+    auto submit_parts = [&](const std::shared_ptr<NofOperationState>& state) {
+        for (const auto& part : parts) {
+            NofTask task(seg_handle, part.buffer, part.lba * block_size,
+                         static_cast<uint64_t>(part.lba_count) * block_size, op,
+                         state);
+            task.metric = nof_metric_;
+            nof_pool_->submitTask(std::move(task));
+        }
+    };
+
+    if (all_direct) {
+        auto state = std::make_shared<NofOperationState>();
+        state->set_pending_tasks(static_cast<int>(parts.size()));
+        submit_parts(state);
+        VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_
+                << " slices=" << slices.size() << " runs=" << runs.size()
+                << " bytes=" << total_size;
         return TransferFuture(state);
     }
 
@@ -2079,55 +2260,51 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
     // out halfway would leave the shared state waiting forever.
     std::vector<NofStagingBuffer> staging;
     std::vector<NofStagedOperationState::CopyBack> copy_backs;
-    std::vector<void*> segment_buffers(layout.segments.size(), nullptr);
-    for (size_t i = 0; i < layout.segments.size(); ++i) {
-        const auto& segment = layout.segments[i];
-        if (segment.kind == NoFIoSegmentKind::kDirect) {
-            segment_buffers[i] = buffer + segment.buffer_offset;
-            continue;
-        }
+    uint64_t staged_bytes = 0;
+    size_t part_index = 0;
+    for (const auto& [run_ptr, layout] : run_layouts) {
+        for (const auto& segment : layout.segments) {
+            auto& part = parts[part_index++];
+            if (segment.kind == NoFIoSegmentKind::kDirect) {
+                continue;
+            }
 
-        const size_t staging_size =
-            static_cast<size_t>(segment.lba_count) * block_size;
-        // DMA allocator memory, zeroed and page aligned (which covers every
-        // namespace block size the initiator reports).
-        void* staged = hugepage_memory_alloc(staging_size);
-        if (!staged) {
-            LOG(ERROR) << "Failed to allocate " << staging_size
-                       << " bytes of NoF staging memory for endpoint="
-                       << handle.transport_endpoint_;
-            return std::nullopt;
-        }
-        staging.emplace_back(staged);
-        segment_buffers[i] = staged;
+            const size_t staging_size =
+                static_cast<size_t>(segment.lba_count) * block_size;
+            // DMA allocator memory, zeroed and page aligned (which covers
+            // every namespace block size the initiator reports).
+            void* staged = hugepage_memory_alloc(staging_size);
+            if (!staged) {
+                LOG(ERROR) << "Failed to allocate " << staging_size
+                           << " bytes of NoF staging memory for endpoint="
+                           << handle.transport_endpoint_;
+                return std::nullopt;
+            }
+            staging.emplace_back(staged);
+            staged_bytes += staging_size;
 
-        if (op_code == TransferRequest::WRITE) {
-            // The staging memory comes back zeroed, so the padding bytes are
-            // already zero and the caller's buffer is never read past its
-            // logical end.
-            std::memcpy(staged, buffer + segment.buffer_offset,
-                        segment.payload_size);
-        } else {
-            copy_backs.push_back({buffer + segment.buffer_offset, staged,
-                                  static_cast<size_t>(segment.payload_size)});
+            if (op_code == TransferRequest::WRITE) {
+                // The staging memory comes back zeroed, so the padding bytes
+                // are already zero and the caller's buffer is never read past
+                // its logical end.
+                std::memcpy(staged, part.buffer, segment.payload_size);
+            } else {
+                copy_backs.push_back(
+                    {part.buffer, staged,
+                     static_cast<size_t>(segment.payload_size)});
+            }
+            part.buffer = staged;
         }
     }
 
     auto state = std::make_shared<NofStagedOperationState>(
-        static_cast<int>(layout.segments.size()), std::move(staging),
+        static_cast<int>(parts.size()), std::move(staging),
         std::move(copy_backs));
-    for (size_t i = 0; i < layout.segments.size(); ++i) {
-        const auto& segment = layout.segments[i];
-        NofTask task(seg_handle, segment_buffers[i], segment.lba * block_size,
-                     static_cast<uint64_t>(segment.lba_count) * block_size, op,
-                     state);
-        task.metric = nof_metric_;
-        nof_pool_->submitTask(std::move(task));
-    }
+    submit_parts(state);
 
     VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_
-            << " in " << layout.segments.size() << " parts, "
-            << layout.staging_bytes(block_size) << " staged bytes";
+            << " slices=" << slices.size() << " runs=" << runs.size() << " in "
+            << parts.size() << " parts, " << staged_bytes << " staged bytes";
     return TransferFuture(state);
 }
 
