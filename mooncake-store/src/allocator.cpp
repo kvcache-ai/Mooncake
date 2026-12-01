@@ -112,56 +112,42 @@ AllocatedBuffer::AllocatedBuffer(
     std::shared_ptr<BufferAllocatorBase> allocator, void* buffer_ptr,
     std::size_t size,
     std::optional<offset_allocator::OffsetAllocationHandle>&& offset_handle)
-    : allocator_(allocator),
+    : allocator_(std::move(allocator)),
       buffer_ptr_(buffer_ptr),
       size_(size),
-      offset_handle_(std::move(offset_handle)) {
-    auto protocol =
-        allocator ? allocator->getTransportProtocol() : std::string();
-    if (protocol != "tcp") {
-        protocol_ = std::make_unique<ProtocolState>();
-        protocol_->kind =
-            protocol == "cxl" ? BufferProtocol::kCxl : BufferProtocol::kOther;
-        if (protocol_->kind == BufferProtocol::kOther) {
-            protocol_->value = std::move(protocol);
-        }
-    }
-}
+      offset_handle_(std::move(offset_handle)) {}
 
 AllocatedBuffer::AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                                  const AllocatedBuffer::Descriptor& descriptor)
-    : allocator_(std::move(allocator)),
+    : allocator_(allocator),
       buffer_ptr_(reinterpret_cast<void*>(descriptor.buffer_address_)),
       size_(descriptor.size_) {
+    const std::string allocator_protocol =
+        allocator ? allocator->getTransportProtocol() : std::string();
     if (descriptor.protocol_ == "cxl") {
-        protocol_ = std::make_unique<ProtocolState>();
-        protocol_->kind = BufferProtocol::kCxl;
-        protocol_->value = descriptor.transport_endpoint_;
-    } else if (descriptor.protocol_ != "tcp") {
-        // Keep every other protocol so the descriptor still round-trips
-        // through restore unchanged.
-        protocol_ = std::make_unique<ProtocolState>();
-        protocol_->kind = BufferProtocol::kOther;
-        protocol_->value = descriptor.protocol_;
+        protocol_ = std::make_unique<ProtocolState>(ProtocolState{
+            BufferProtocol::kCxl, descriptor.transport_endpoint_});
+    } else if (descriptor.protocol_ != allocator_protocol) {
+        // Keep any restored protocol that differs from the allocator's own
+        // protocol (for example DummyBufferAllocator during standby restore)
+        // so the descriptor round-trips unchanged.
+        protocol_ = std::make_unique<ProtocolState>(
+            ProtocolState{BufferProtocol::kOther, descriptor.protocol_});
     }
 }
 
-std::string_view AllocatedBuffer::protocolName() const noexcept {
-    if (!protocol_) return "tcp";
-    switch (protocol_->kind) {
-        case BufferProtocol::kCxl:
-            return "cxl";
-        case BufferProtocol::kOther:
-            return protocol_->value;
-        case BufferProtocol::kTcp:
-            break;
+std::string AllocatedBuffer::resolveProtocol(
+    const BufferAllocatorBase* alloc) const {
+    if (protocol_) {
+        return protocol_->kind == BufferProtocol::kCxl ? std::string("cxl")
+                                                       : protocol_->value;
     }
-    return "tcp";
+    return alloc ? alloc->getTransportProtocol() : std::string();
 }
 
-std::string AllocatedBuffer::getTransportEndpoint(
+std::string AllocatedBuffer::resolveEndpoint(
+    const std::shared_ptr<BufferAllocatorBase>& alloc,
     std::optional<SegmentLocality>* locality) const {
-    auto alloc = allocator_.lock();
     std::string endpoint;
     if (alloc) {
         endpoint = alloc->getTransportEndpoint();
@@ -177,24 +163,29 @@ std::string AllocatedBuffer::getTransportEndpoint(
             << "allocator=expired_or_null in getTransportEndpoint";
     }
 
-    if (protocolKind() == BufferProtocol::kCxl) {
+    if (isCxlOffset()) {
         endpoint = protocol_->value;
     }
     return endpoint;
 }
 
+std::string AllocatedBuffer::getTransportEndpoint(
+    std::optional<SegmentLocality>* locality) const {
+    return resolveEndpoint(allocator_.lock(), locality);
+}
+
 // Implementation of get_descriptor
 AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor(
     std::optional<SegmentLocality>* locality) const {
+    const auto alloc = allocator_.lock();
     return {static_cast<uint64_t>(size()),
             reinterpret_cast<uintptr_t>(buffer_ptr_),
-            std::string(protocolName()), getTransportEndpoint(locality)};
+            resolveProtocol(alloc.get()), resolveEndpoint(alloc, locality)};
 }
 
 void AllocatedBuffer::change_to_cxl(std::string client_segment_name) {
-    // Reuse the state already created for a non-TCP segment. Only TCP needs
-    // an allocation here; do it before converting the address so unwinding
-    // cannot free an offset as a host address (see
+    // Reuse any existing override state; otherwise allocate before converting
+    // the address so unwinding cannot free an offset as a host address (see
     // CachelibBufferAllocator::deallocate). The remaining steps are noexcept.
     auto state =
         protocol_ ? std::move(protocol_) : std::make_unique<ProtocolState>();
@@ -357,9 +348,8 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
 
 void CachelibBufferAllocator::deallocate(AllocatedBuffer* handle) {
     try {
-        void* buffer = handle->get_descriptor().protocol_ == "cxl"
-                           ? handle->get_vaddr_from_cxl()
-                           : handle->buffer_ptr_;
+        void* buffer = handle->isCxlOffset() ? handle->get_vaddr_from_cxl()
+                                             : handle->buffer_ptr_;
         // Deallocate memory using CacheLib.
         memory_allocator_->free(buffer);
         size_t freed_size =

@@ -19,6 +19,13 @@
 #include "types.h"
 
 namespace mooncake {
+namespace test {
+struct AllocatedBufferTestPeer {
+    static bool HasProtocolOverride(const AllocatedBuffer& buffer) noexcept {
+        return buffer.protocol_ != nullptr;
+    }
+};
+}  // namespace test
 
 namespace {
 
@@ -727,6 +734,82 @@ TEST_F(BufferAllocatorTest, BuffersAdvertiseTheirSegmentsProtocol) {
     ASSERT_TRUE(restored.has_value());
     ASSERT_EQ(restored->buffers.size(), 1u);
     EXPECT_EQ(restored->buffers[0]->get_descriptor().protocol_, "rdma");
+    EXPECT_FALSE(test::AllocatedBufferTestPeer::HasProtocolOverride(
+        *restored->buffers[0]));
+}
+
+TEST(BufferProtocolTest, MountedProtocolsAvoidPerBufferProtocolAllocation) {
+    constexpr uintptr_t kBase = 0x1C0000000ULL;
+    constexpr size_t kCapacity = 16 * 1024 * 1024;
+
+    for (const auto* protocol : {"tcp", "rdma", "nvlink", "cxl"}) {
+        SCOPED_TRACE(protocol);
+        for (auto type :
+             {BufferAllocatorType::CACHELIB, BufferAllocatorType::OFFSET}) {
+            auto allocator = CreateBufferAllocator(
+                type, "seg", kBase, kCapacity, "endpoint", protocol);
+            ASSERT_TRUE(allocator.has_value());
+            auto buffer = (*allocator)->allocate(4096);
+            ASSERT_NE(buffer, nullptr);
+            EXPECT_FALSE(
+                test::AllocatedBufferTestPeer::HasProtocolOverride(*buffer));
+            const auto descriptor = buffer->get_descriptor();
+            EXPECT_EQ(descriptor.protocol_, protocol);
+            EXPECT_EQ(descriptor.transport_endpoint_, "endpoint");
+        }
+    }
+
+    // Restoring a descriptor whose protocol matches the allocator avoids an
+    // override allocation; CXL and mismatched descriptors retain one.
+    auto rdma_allocator =
+        CreateBufferAllocator(BufferAllocatorType::OFFSET, "rdma-seg", kBase,
+                              kCapacity, "rdma-endpoint", "rdma");
+    ASSERT_TRUE(rdma_allocator.has_value());
+    AllocatedBuffer::Descriptor matching{};
+    matching.size_ = 1024;
+    matching.buffer_address_ = kBase;
+    matching.protocol_ = "rdma";
+    matching.transport_endpoint_ = "rdma-endpoint";
+    AllocatedBuffer matching_buf(*rdma_allocator, matching);
+    EXPECT_FALSE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(matching_buf));
+    EXPECT_EQ(matching_buf.get_descriptor().protocol_, "rdma");
+
+    AllocatedBuffer::Descriptor mismatched = matching;
+    mismatched.protocol_ = "nvmeof";
+    AllocatedBuffer mismatched_buf(*rdma_allocator, mismatched);
+    EXPECT_TRUE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(mismatched_buf));
+    EXPECT_EQ(mismatched_buf.get_descriptor().protocol_, "nvmeof");
+
+    auto cxl_cachelib = CreateBufferAllocator(BufferAllocatorType::CACHELIB,
+                                              "cxl-seg", DEFAULT_CXL_BASE,
+                                              kCapacity, "cxl-endpoint", "cxl");
+    ASSERT_TRUE(cxl_cachelib.has_value());
+    auto unconverted = (*cxl_cachelib)->allocate(4096);
+    ASSERT_NE(unconverted, nullptr);
+    EXPECT_FALSE(
+        test::AllocatedBufferTestPeer::HasProtocolOverride(*unconverted));
+    // Releasing an unconverted buffer on a CXL CacheLib segment frees the
+    // original host address rather than adding DEFAULT_CXL_BASE.
+    unconverted.reset();
+
+    auto converted = (*cxl_cachelib)->allocate(4096);
+    ASSERT_NE(converted, nullptr);
+    converted->change_to_cxl("client-binding");
+    EXPECT_TRUE(test::AllocatedBufferTestPeer::HasProtocolOverride(*converted));
+    EXPECT_EQ(converted->get_descriptor().protocol_, "cxl");
+    EXPECT_EQ(converted->get_descriptor().transport_endpoint_,
+              "client-binding");
+    converted.reset();
+}
+
+TEST(BufferProtocolTest, AllocatedBufferLayoutDropsDeadFields) {
+    // Expect weak_ptr (16) + SegmentLifetime (16) + ptr (8) + size (8) +
+    // unique_ptr (8) + optional<OffsetAllocationHandle> (48) = 104 B on LP64.
+    if constexpr (sizeof(void*) == 8) {
+        EXPECT_LE(sizeof(AllocatedBuffer), 104u);
+    }
 }
 
 }  // namespace mooncake
