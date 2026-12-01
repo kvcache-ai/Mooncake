@@ -84,9 +84,26 @@ class Workers {
 
     // Submit-side allocation with pinned peer metadata. An empty result leaves
     // allocation to each worker slice (e.g. a request spans memory locations).
+    struct RouteHint {
+        // Owning reference to the segment snapshot; keeps all raw pointers
+        // below valid for the lifetime of this hint.
+        SegmentDescRef pin;
+        SegmentDesc* segment{nullptr};
+        BufferDesc* buffer{nullptr};
+        const Topology::MemEntry* topo_entry{nullptr};
+        const Topology* topo{nullptr};
+        std::string location;
+        SegmentID segment_id{LOCAL_SEGMENT_ID};
+        int gpu_ordinal{-1};
+        bool has_segment{false};
+        bool uniform_regions{false};
+    };
+
     Status allocateDevices(const Request& request, uint32_t num_slices,
                            uint64_t slice_bytes, uint64_t device_mask,
-                           std::vector<int>& slice_dev_ids);
+                           std::vector<int>& slice_dev_ids,
+                           RouteHint* source_cache = nullptr,
+                           RouteHint* target_cache = nullptr);
 
    private:
     using Task = std::function<void()>;
@@ -243,16 +260,6 @@ class Workers {
     Status generatePostPath(RdmaSlice* slice);
 
    private:
-    struct RouteHint {
-        // Owning reference to the segment snapshot; keeps all raw pointers
-        // below valid for the lifetime of this hint.
-        SegmentDescRef pin;
-        SegmentDesc* segment;
-        BufferDesc* buffer;
-        const Topology::MemEntry* topo_entry;
-        const Topology* topo;
-        std::string location;
-    };
 
     Status getRouteHint(RouteHint& hint, SegmentID segment_id, uint64_t addr,
                         uint64_t length);

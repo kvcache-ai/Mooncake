@@ -450,8 +450,12 @@ class TransferEngineImpl {
 
     Status lazyFreeBatch();
 
-    SelectionResult getTransportType(const Request& request,
-                                     int transport_index = 0);
+    SelectionResult getTransportType(
+        const Request& request, int transport_index = 0,
+        const SegmentDescRef* local_segment_hint = nullptr,
+        BufferDesc** last_local_buf_hint = nullptr,
+        const SegmentDescRef* target_segment_hint = nullptr,
+        BufferDesc** last_target_buf_hint = nullptr);
 
     // One selection pass behind getTransportType(). `allow_device_direct` lets
     // dma-buf-registered XPU or MLU buffers route directly over RDMA (see
@@ -462,9 +466,13 @@ class TransferEngineImpl {
     // pass is redone without IPC if that fails. `device_direct`, if given,
     // reports whether this pass planned the network transports unstaged, so
     // the caller can retry staged when it yields no transport.
-    SelectionResult planTransport(const Request& request, int transport_index,
-                                  bool allow_device_direct,
-                                  bool allow_local_ipc, bool* device_direct);
+    SelectionResult planTransport(
+        const Request& request, int transport_index, bool allow_device_direct,
+        bool allow_local_ipc, bool* device_direct,
+        const SegmentDescRef* local_segment_hint = nullptr,
+        BufferDesc** last_local_buf_hint = nullptr,
+        const SegmentDescRef* target_segment_hint = nullptr,
+        BufferDesc** last_target_buf_hint = nullptr);
 
     std::vector<TransportType> getSupportedTransports(
         TransportType request_type);
@@ -595,8 +603,13 @@ class TransferEngineImpl {
     Status getBatchStatus(BatchID batch_id, TransferStatus& overall_status,
                           bool force_failover);
 
-    SelectionResult resolveTransport(const Request& req, int transport_index,
-                                     bool invalidate_on_fail = true);
+    SelectionResult resolveTransport(
+        const Request& req, int transport_index,
+        bool invalidate_on_fail = true,
+        const SegmentDescRef* local_segment_hint = nullptr,
+        BufferDesc** last_local_buf_hint = nullptr,
+        SegmentDescRef* target_segment_hint = nullptr,
+        BufferDesc** last_target_buf_hint = nullptr);
 
     // Verify that req.transport_hint is usable for this request
     Status validateTransportHint(const Request& req, size_t request_index);
