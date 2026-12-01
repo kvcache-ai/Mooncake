@@ -3,6 +3,7 @@
 #include "conductor/client/types.h"
 #include "conductor/kvevent/conductor_service.h"
 #include "conductor/kvevent/rpc_service.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 #include <msgpack.hpp>
@@ -1328,6 +1329,8 @@ void EventManager::RegisterHttpHandlers() {
 bool EventManager::StartHTTPServer() {
     http_server_ = std::make_unique<coro_http::coro_http_server>(
         /*thread_num=*/4, static_cast<unsigned short>(http_server_port_));
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterHttpHandlers();
 
     LOG(INFO) << "HTTP server listening port=" << http_server_port_;
