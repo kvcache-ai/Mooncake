@@ -114,6 +114,23 @@ function(mooncake_provide_boost)
     endif()
   endif()
 
+  # Docker uses script mode to prefetch the same pinned, verified archive.
+  if(CMAKE_SCRIPT_MODE_FILE)
+    list(GET _boost_urls 0 _boost_download_url)
+    file(
+      DOWNLOAD "${_boost_download_url}" "${BOOST_ARCHIVE}"
+      EXPECTED_HASH SHA256=${_boost_sha256}
+      TLS_VERIFY ON
+      INACTIVITY_TIMEOUT 60
+      TIMEOUT 600)
+    cmake_policy(POP)
+    return()
+  endif()
+
+  if(BOOST_ARCHIVE)
+    set(_boost_urls "${BOOST_ARCHIVE}")
+  endif()
+
   if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.18")
     FetchContent_Declare(
       boost_headers
@@ -146,3 +163,7 @@ function(mooncake_provide_boost)
                INTERFACE_SYSTEM_INCLUDE_DIRECTORIES
                "${boost_headers_SOURCE_DIR}")
 endfunction()
+
+if(CMAKE_SCRIPT_MODE_FILE)
+  mooncake_provide_boost()
+endif()

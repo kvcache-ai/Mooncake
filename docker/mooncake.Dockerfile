@@ -57,6 +57,7 @@ ARG MOONCAKE_DEPS_DIR
 ARG TORCH_WHEEL_DIR
 ARG PYTHON_WHEEL_DIR
 ENV GOMODCACHE=${MOONCAKE_DEPS_DIR}/go-mod-cache \
+    BOOST_ARCHIVE=${MOONCAKE_DEPS_DIR}/boost.tar.xz \
     YLT_ARCHIVE=${MOONCAKE_DEPS_DIR}/yalantinglibs.tar.gz \
     PYBIND11_DIR=${MOONCAKE_DEPS_DIR}/pybind11
 
@@ -96,6 +97,12 @@ FROM system-deps AS go-deps
 COPY mooncake-common/etcd/go.mod mooncake-common/etcd/go.sum /tmp/etcd/
 RUN cd /tmp/etcd && go mod download
 
+FROM system-deps AS boost-deps
+ARG GH_MIRROR
+COPY cmake/Dependencies.cmake /tmp/Dependencies.cmake
+RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
+    cmake -DGH_MIRROR="${GH_MIRROR}" -DBOOST_ARCHIVE="$BOOST_ARCHIVE" -P /tmp/Dependencies.cmake
+
 FROM system-deps AS ylt-deps
 ARG GH_MIRROR
 COPY mooncake-common/FindYLT.cmake /tmp/FindYLT.cmake
@@ -131,6 +138,7 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/runtime" \
         --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
 COPY --from=go-deps ${GOMODCACHE} ${GOMODCACHE}
+COPY --from=boost-deps ${BOOST_ARCHIVE} ${BOOST_ARCHIVE}
 COPY --from=ylt-deps ${YLT_ARCHIVE} ${YLT_ARCHIVE}
 COPY --from=pybind11-deps ${PYBIND11_DIR} ${PYBIND11_DIR}
 COPY . .
@@ -169,6 +177,7 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
         -DWITH_EP=ON \
         -DWITH_CONDUCTOR=ON \
         -DSTORE_USE_ETCD=ON \
+        -DBOOST_ARCHIVE="$BOOST_ARCHIVE" \
         -DYLT_ARCHIVE="$YLT_ARCHIVE" \
         -DPython3_EXECUTABLE=/usr/bin/python${PYTHON_VERSION} \
         -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
