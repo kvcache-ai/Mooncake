@@ -2165,7 +2165,7 @@ class MasterService {
         TenantId tenant_id;
         route::ObjectRef object;
         size_t source_index;
-        // Set by the walk that finds it; that walk sorts ready by it.
+        // Set by the walk that finds it; ready stays sorted by it.
         DrainPriority priority{};
         uint32_t failed_attempts{0};
         std::chrono::steady_clock::time_point retry_at{};
@@ -2253,6 +2253,9 @@ class MasterService {
     bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);
     void DelayDrainCandidate(DrainPlan& plan, DrainCandidate candidate,
                              bool blocked);
+    // Puts the candidate back on ready behind those of equal or higher
+    // priority.
+    void RequeueDrainCandidate(DrainPlan& plan, DrainCandidate candidate);
     void RequestDrainTaskCancellation(DrainJob& job);
     void FinishDrainJobCancellation(DrainJob& job);
     void ScheduleDrainJobTasks(DrainJob& job);
