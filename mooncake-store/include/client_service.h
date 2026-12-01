@@ -517,10 +517,6 @@ class Client {
 
     // Stop Store-owned submissions before removing EGM visibility/backing.
     void StopStoreWorkers();
-    // Tears down every strict (MNNVL) mount before the owner releases the EGM
-    // backing: confirmed state is dropped, unconfirmed cleanup is retried, and
-    // caller-managed mounts are included. Call after StopStoreWorkers().
-    tl::expected<void, ErrorCode> CleanupMnnvlSegments();
     std::shared_ptr<TransferEngine> GetTransferEngine() const {
         return transfer_engine_;
     }

@@ -130,14 +130,15 @@ typedef struct tent_notifi_info tent_notifi_info;
 #define TRANSPORT_MEMFABRIC (18)
 
 /* Zero-initialize before use: fields are appended over releases, so an
- * uninitialized tail would be read as an enabled option. */
+ * uninitialized tail would be read as an enabled option. The struct carries no
+ * size field, so consumers have to be rebuilt against this header. */
 struct tent_memory_options {
     char location[64];
     int permission;     /* PERM_LOCAL_READ_WRITE, etc. */
     int transport_type; /* TRANSPORT_RDMA, etc. */
     char shm_path[256];
     size_t shm_offset;
-    int internal; /* 0 = false, nonzero = true */
+    int internal;              /* 0 = false, nonzero = true */
     int require_remote_export; /* 0 = false; must publish a fabric export */
 };
 

@@ -4016,40 +4016,6 @@ tl::expected<void, ErrorCode> Client::MountSegment(
     return {};
 }
 
-tl::expected<void, ErrorCode> Client::CleanupMnnvlSegments() {
-    if (protocol_ != "mnnvl") return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    ErrorCode first_error = ErrorCode::OK;
-    std::vector<std::pair<UUID, std::function<void(const UUID&)>>> callbacks;
-    {
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
-        auto cleanup = [&](auto& segments) {
-            for (auto it = segments.begin(); it != segments.end();) {
-                auto result = CleanupMnnvlMount(it->second);
-                if (!result) {
-                    if (first_error == ErrorCode::OK)
-                        first_error = result.error();
-                    ++it;
-                    continue;
-                }
-                auto callback =
-                    graceful_unmount_cleanup_callbacks_.find(it->first);
-                if (callback != graceful_unmount_cleanup_callbacks_.end()) {
-                    callbacks.emplace_back(callback->first,
-                                           std::move(callback->second));
-                    graceful_unmount_cleanup_callbacks_.erase(callback);
-                }
-                it = segments.erase(it);
-            }
-        };
-        cleanup(mounted_segments_);
-        cleanup(gracefully_unmounting_segments_);
-    }
-    for (auto& [id, callback] : callbacks)
-        if (callback) callback(id);
-    if (first_error != ErrorCode::OK) return tl::unexpected(first_error);
-    return {};
-}
-
 tl::expected<void, ErrorCode> Client::CleanupMnnvlMount(
     const Segment& segment) {
     auto it = mnnvl_mount_states_.find(segment.id);
@@ -4248,8 +4214,20 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
         if (rc != 0) {
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
-            if (strict)
-                (void)UnmountSegmentImpl(mounted_segments_.find(pending.id));
+            if (strict) {
+                auto rollback =
+                    UnmountSegmentImpl(mounted_segments_.find(pending.id));
+                if (!rollback) {
+                    // The caller only sees the registration error; say out
+                    // loud that the range is still tracked and may still be
+                    // exported instead of implying a clean rollback.
+                    LOG(ERROR)
+                        << "mnnvl_register_rollback_failed base=" << buffer
+                        << ", size=" << size
+                        << ", error=" << toString(rollback.error())
+                        << "; segment state retained";
+                }
+            }
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         // The real engine refuses a registration that published no export, so
@@ -4257,7 +4235,16 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
         // export to verify.
         if (strict && mnnvl_ops_for_test_ &&
             !mnnvl_ops_for_test_->exported((void*)buffer, size)) {
-            (void)UnmountSegmentImpl(mounted_segments_.find(pending.id));
+            LOG(ERROR) << "mnnvl_export_confirmation_failed base=" << buffer
+                       << ", size=" << size;
+            auto rollback =
+                UnmountSegmentImpl(mounted_segments_.find(pending.id));
+            if (!rollback) {
+                LOG(ERROR) << "mnnvl_export_rollback_failed base=" << buffer
+                           << ", size=" << size
+                           << ", error=" << toString(rollback.error())
+                           << "; segment state retained";
+            }
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
 
@@ -4340,8 +4327,19 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
                 gather_service_->removeSource(const_cast<void*>(buffer));
             LOG(ERROR) << "mount_segment_to_master_failed base=" << buffer
                        << " size=" << size << ", error=" << err;
-            if (strict)
-                (void)UnmountSegmentImpl(mounted_segments_.find(segment.id));
+            if (strict) {
+                auto rollback =
+                    UnmountSegmentImpl(mounted_segments_.find(segment.id));
+                if (!rollback) {
+                    // Master still believes this range is mounted or the TE
+                    // registration survives; do not let the plain mount error
+                    // hide that.
+                    LOG(ERROR) << "mnnvl_mount_rollback_failed base=" << buffer
+                               << ", size=" << size
+                               << ", error=" << toString(rollback.error())
+                               << "; segment state retained";
+                }
+            }
             return tl::unexpected(err);
         }
 
@@ -4554,9 +4552,8 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
         }
         LOG(ERROR) << "Graceful unmount cleanup timeout, segment="
                    << UuidToString(segment_id) << ", base=" << base
-                   << "; state retained until close, where "
-                      "CleanupMnnvlSegments retries it before the backing is "
-                      "freed";
+                   << "; state retained until close, where the destructor "
+                      "retries CleanupMnnvlMount before the backing is freed";
     }
 }
 

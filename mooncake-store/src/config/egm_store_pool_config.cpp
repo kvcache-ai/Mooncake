@@ -58,7 +58,8 @@ tl::expected<EgmStorePoolConfig, ErrorCode> ParseEgmStorePoolConfig(
             }
         }
         if (nodes == config.end()) {
-            parsed.nearest_numa_node = true;
+            // No explicit node list: auto discovery spans every GPU-local
+            // host NUMA node that can export fabric memory.
             if (const char* expression = std::getenv("MC_FABRIC_NUMA")) {
                 const auto node = TryParseInteger<int>(
                     expression, {.trim_ascii_whitespace = true});
@@ -67,7 +68,6 @@ tl::expected<EgmStorePoolConfig, ErrorCode> ParseEgmStorePoolConfig(
                     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                 }
                 if (*node >= 0) {
-                    parsed.nearest_numa_node = false;
                     parsed.auto_numa_nodes = false;
                     parsed.numa_nodes = {*node};
                 }
