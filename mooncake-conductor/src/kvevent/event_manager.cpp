@@ -3,6 +3,7 @@
 #include "conductor/client/types.h"
 #include "conductor/kvevent/conductor_service.h"
 #include "conductor/kvevent/rpc_service.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 #include <msgpack.hpp>
@@ -823,6 +824,47 @@ void EventManager::Stop() {
     stop_cv_.notify_all();
 }
 
+void EventManager::PropagateDeployment(
+    const prefixindex::ContextKey& context,
+    const prefixindex::SourceLayout& binding) {
+    std::vector<std::shared_ptr<KVEventHandler>> selected;
+    {
+        std::shared_lock lock(mu_);
+        if (stopped_) return;
+        for (const auto& [key, service] : active_configs_) {
+            // Mooncake publishers are not registered as readers. Their event
+            // handlers load the active layout through the Store refresh path.
+            if (service.publisher_kind == common::PublisherKind::kMooncake)
+                continue;
+            if (ContextFromService(service) == context) {
+                selected.push_back(handlers_.at(key));
+            }
+        }
+    }
+    LOG(INFO) << "Propagating cache deployment model=" << context.model_name
+              << " block_size=" << context.block_size
+              << " tenant=" << context.tenant_id
+              << " instances=" << selected.size();
+    // Do not hold mu_ while calling subscriber handlers.
+    for (const auto& handler : selected) handler->AttachDeployment(binding);
+}
+
+void EventManager::RefreshMooncakeDeployments(
+    const prefixindex::ContextKey& context) {
+    std::vector<std::shared_ptr<KVEventHandler>> selected;
+    {
+        std::shared_lock lock(mu_);
+        if (stopped_) return;
+        for (const auto& [key, service] : active_configs_) {
+            if (service.publisher_kind == common::PublisherKind::kMooncake &&
+                ContextFromService(service) == context)
+                selected.push_back(handlers_.at(key));
+        }
+    }
+    // Never enter a subscriber while holding mu_: its callback may need it.
+    for (const auto& handler : selected) handler->RefreshDeployment();
+}
+
 std::pair<bool, std::string> EventManager::SubscribeToService(
     const common::ServiceConfig& svc) {
     // The caller holds mu_ exclusively, so read stopped_ directly rather
@@ -864,7 +906,27 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     // Use ReplayEndpoint directly, fallback to empty if not provided
     const std::string replay_endpoint = svc.replay_endpoint;
 
-    auto handler = std::make_shared<KVEventHandler>(this, svc);
+    auto layout = prefixindex::ResolveModelLayout(svc);
+    if (layout.layout &&
+        svc.publisher_kind == common::PublisherKind::kMooncake) {
+        // The declaration identifies the engine's Store domain, whereas a
+        // raw object event does not identify its master RPC address. Until
+        // that association is explicit, never attach a second, potentially
+        // unrelated Store publisher to this hybrid deployment.
+        for (const auto& [key, active] : active_configs_) {
+            if (active.publisher_kind == common::PublisherKind::kMooncake &&
+                ContextFromService(active) == ContextFromService(svc))
+                return {false,
+                        "hybrid deployment requires one unambiguous Mooncake "
+                        "publisher per context"};
+        }
+    }
+    if (layout.layout && !layout.layout->unavailable_reason.empty()) {
+        LOG(WARNING) << "Special-KV matching is unavailable model="
+                     << svc.model_name
+                     << " reason=" << layout.layout->unavailable_reason;
+    }
+    auto handler = std::make_shared<KVEventHandler>(this, svc, layout);
 
     // Configure ZMQ Client
     zmq::ZMQClientConfig zmq_config;
@@ -883,16 +945,26 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     bool inserted_registration = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
-        const auto registration_result =
-            indexer_.Register(RegistrationFromService(svc));
+        auto registration = RegistrationFromService(svc);
+        registration.layout = layout.layout;
+        registration.readable_domains = layout.readable_domains;
+        const auto registration_result = indexer_.Register(registration);
         if (!registration_result.error.empty()) {
             return {false, "failed to register prefix context: " +
                                registration_result.error};
         }
         inserted_registration = registration_result.inserted;
     } else {
+        if (layout.layout) {
+            if (auto error =
+                    indexer_.BindLayout(ContextFromService(svc),
+                                        ProfileFromService(svc), layout.layout);
+                !error.empty()) {
+                return {false, "failed to bind cache layout: " + error};
+            }
+        }
         const std::string binding_error = indexer_.ValidateProfileBinding(
-            ContextFromService(svc), ProfileFromService(svc));
+            ContextFromService(svc), ProfileFromService(svc), layout.layout);
         if (!binding_error.empty() &&
             binding_error != "ContextKey is not registered") {
             return {false,
@@ -1373,6 +1445,8 @@ void EventManager::RegisterHttpHandlers() {
 bool EventManager::StartHTTPServer() {
     http_server_ = std::make_unique<coro_http::coro_http_server>(
         /*thread_num=*/4, static_cast<unsigned short>(http_server_port_));
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
     RegisterHttpHandlers();
 
     LOG(INFO) << "HTTP server listening port=" << http_server_port_;
