@@ -3,6 +3,82 @@
 # Usage: ./scripts/build_wheel.sh [python_version] [output_dir]
 # Example: ./scripts/build_wheel.sh 3.10 dist-3.10
 
+cleanup_build_directory() {
+    DEVICE_STAGING_TEMP=""
+    if [ "$FREE_BUILD_DIR" != "0" ] && { [ "$CI" = "true" ] || [ "$FREE_BUILD_DIR" = "1" ]; }; then
+        for device_library in "${DEVICE_LIBRARY_BASENAMES[@]}"; do
+            if [ -f "${DEVICE_STAGING_DIR}/${device_library}" ]; then
+                if [ -z "$DEVICE_STAGING_TEMP" ]; then
+                    DEVICE_STAGING_TEMP=$(mktemp -d)
+                fi
+                cp "${DEVICE_STAGING_DIR}/${device_library}" "$DEVICE_STAGING_TEMP/"
+            fi
+        done
+        if [ -n "$DEVICE_STAGING_TEMP" ]; then
+            echo "Preserved selected EP/PG device libraries to ${DEVICE_STAGING_TEMP} before build-dir cleanup"
+            if [ "$WITH_EP_BUILD" = "1" ] && [ "$USE_XPU_BUILD" != "1" ] && [ -d "$CUDA_EP_JIT_DIR" ]; then
+                cp -r "$CUDA_EP_JIT_DIR" "$DEVICE_STAGING_TEMP/"
+                CUDA_EP_JIT_DIR="${DEVICE_STAGING_TEMP}/mooncake_ep_jit"
+                echo "Preserved EP JIT headers to ${CUDA_EP_JIT_DIR} before build-dir cleanup"
+            fi
+        fi
+        echo "Freeing disk space: removing build directory (artifacts already copied)"
+        rm -rf "${BUILD_DIR}/"
+    fi
+}
+
+# XPU wheels leave the SYCL and Intel compiler runtimes to the user's PyTorch
+# XPU environment (see the auditwheel excludes below). Print the directories
+# $1 resolves them from, so the wheel smoke client can load them without
+# inheriting build-tree library paths.
+intel_runtime_library_path() {
+    ldd "$1" | awk '
+        $2 == "=>" && $3 ~ "^/" && $1 ~ "^lib(sycl|svml|imf|irng|intlc)[.]so" {
+            dir = $3; sub("/[^/]*$", "", dir)
+            if (!seen[dir]++) dirs = dirs (dirs ? ":" : "") dir
+        }
+        END { if (dirs) print dirs }'
+}
+
+cmake_option_enabled() {
+    local option_name="$1"
+    local option_value
+    local option_cache="${2:-${CMAKE_CACHE:-}}"
+    option_value=$(sed -n "s/^${option_name}:[^=]*=//p" "$option_cache" | tail -n 1)
+    # Match CMake's case-insensitive false constants; NOTFOUND suffix matching is case-sensitive.
+    case "${option_value^^}" in
+        ""|0|OFF|NO|FALSE|N|IGNORE) return 1 ;;
+    esac
+    [[ "$option_value" != NOTFOUND && "$option_value" != *-NOTFOUND ]]
+}
+
+# Stage the same Engram sources used by CMake, including runtime JIT inputs.
+stage_engram_backend() {
+    local source_root="$1"
+    local build_root="$2"
+    local package_root="$3"
+    local engram_source="${source_root}/mooncake-store/src/engram"
+    rm -rf "${package_root}/_engram"
+    rm -f "${package_root}"/_engram_cuda.*.so
+    mkdir -p "${package_root}/_engram"
+    cp "${engram_source}/__init__.py" "${package_root}/_engram/"
+    cp -R "${engram_source}/remote" "${package_root}/_engram/remote"
+    if cmake_option_enabled WITH_STORE "${build_root}/CMakeCache.txt" &&
+       cmake_option_enabled USE_CUDA "${build_root}/CMakeCache.txt"; then
+        local cuda_extensions=("${build_root}/mooncake-store/src/engram/local"/_engram_cuda.*.so)
+        if [ "${#cuda_extensions[@]}" -ne 1 ] || [ ! -f "${cuda_extensions[0]}" ]; then
+            echo "Error: expected one Engram CUDA extension; build the _engram_cuda target first" >&2
+            return 1
+        fi
+        cp "${cuda_extensions[0]}" "${package_root}/"
+    fi
+}
+
+# Sourcing exposes the helpers above without starting a wheel build.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
+
 set -e  # Exit immediately if a command exits with a non-zero status
 set -x
 
@@ -13,7 +89,13 @@ OUTPUT_DIR=${OUTPUT_DIR:-${2:-"dist"}}
 # CMake build directory (default: build). EP and PG device extensions share
 # the existing staging directory and are selected from the CMake cache below.
 BUILD_DIR="${BUILD_DIR:-build}"
-BUILD_DIR_ABS="$(pwd)/${BUILD_DIR}"
+BUILD_DIR_ABS="$(cd "$BUILD_DIR" && pwd)"
+# Release wheels expose mooncake.conductor in every supported variant. Fail
+# before touching staging files if the native API was not built.
+if ! compgen -G "${BUILD_DIR}/mooncake-integration/_conductor.*.so" >/dev/null; then
+    echo "Error: missing _conductor extension; configure with -DWITH_CONDUCTOR=ON and build it" >&2
+    exit 1
+fi
 INCLUDE_STORE_RS="${INCLUDE_STORE_RS:-0}"
 BUILD_ROOT="$(pwd)"
 CMAKE_CACHE="${BUILD_DIR_ABS}/CMakeCache.txt"
@@ -22,17 +104,6 @@ if [ ! -f "$CMAKE_CACHE" ]; then
     echo "Error: CMake cache not found at ${CMAKE_CACHE}; configure the build before packaging"
     exit 1
 fi
-
-cmake_option_enabled() {
-    local option_name="$1"
-    local option_value
-    option_value=$(sed -n "s/^${option_name}:[^=]*=//p" "$CMAKE_CACHE" | tail -n 1)
-    # Match CMake's case-insensitive false constants; NOTFOUND suffix matching is case-sensitive.
-    case "${option_value^^}" in
-        ""|0|OFF|NO|FALSE|N|IGNORE) return 1 ;;
-    esac
-    [[ "$option_value" != NOTFOUND && "$option_value" != *-NOTFOUND ]]
-}
 
 if ! grep -q '^WITH_EP:' "$CMAKE_CACHE"; then
     echo "Error: WITH_EP is missing from ${CMAKE_CACHE}; configure with the current CMake files"
@@ -152,6 +223,16 @@ else
     echo "Skipping _store extension (not built - likely WITH_STORE is set to OFF)"
 fi
 
+# Copy _conductor.so to mooncake directory (client API for mooncake.conductor)
+if compgen -G "${BUILD_DIR}/mooncake-integration/_conductor.*.so" >/dev/null; then
+    echo "Copying _conductor.so..."
+    cp ${BUILD_DIR}/mooncake-integration/_conductor.*.so mooncake-wheel/mooncake/
+    CONDUCTOR_CLIENT_LD_LIBRARY_PATH=$(intel_runtime_library_path ${BUILD_DIR}/mooncake-integration/_conductor.*.so)
+else
+    echo "Error: required _conductor extension disappeared during staging" >&2
+    exit 1
+fi
+
 # Copy libmooncake_store.so to mooncake directory (only when BUILD_SHARED_LIBS is set)
 if [ -f ${BUILD_DIR}/mooncake-store/src/libmooncake_store.so ]; then
     echo "Copying libmooncake_store.so..."
@@ -238,33 +319,98 @@ cp ${BUILD_DIR}/mooncake-transfer-engine/example/transfer_engine_bench mooncake-
 # libraries remain in post-repair staging so patchelf never touches CUDA fatbins.
 # Use an absolute path: the script later `cd`s into mooncake-wheel/ and a
 # relative path would silently point to the wrong location.
+# Preserve the Conductor server and its build-local runtime dependency before
+# CI deletes build/. These files are only for the E2E server, not wheel contents.
+CONDUCTOR_SMOKE_DIR=$(mktemp -d)
+cleanup_conductor_smoke() {
+    rm -rf "$CONDUCTOR_SMOKE_DIR"
+}
+trap cleanup_conductor_smoke EXIT
+cp "${BUILD_DIR_ABS}/mooncake-conductor/mooncake_conductor" "$CONDUCTOR_SMOKE_DIR/"
+cp "${BUILD_DIR_ABS}/mooncake-common/libasio.so" "$CONDUCTOR_SMOKE_DIR/"
 # Kernel header tree the CUDA EP JIT compiles against at runtime.
 CUDA_EP_JIT_DIR="${BUILD_DIR_ABS}/mooncake_ep_jit"
 
-# CI only: remove build/ to free disk before python -m build (set FREE_BUILD_DIR=1 to enable locally).
-# Preserve selected component libraries and EP JIT headers if the build
-# directory is removed before auditwheel injection.
-DEVICE_STAGING_TEMP=""
-if [ "$CI" = "true" ] || [ "$FREE_BUILD_DIR" = "1" ]; then
-    for device_library in "${DEVICE_LIBRARY_BASENAMES[@]}"; do
-        if [ -f "${DEVICE_STAGING_DIR}/${device_library}" ]; then
-            if [ -z "$DEVICE_STAGING_TEMP" ]; then
-                DEVICE_STAGING_TEMP=$(mktemp -d)
-            fi
-            cp "${DEVICE_STAGING_DIR}/${device_library}" "$DEVICE_STAGING_TEMP/"
+echo "Building wheel package..."
+# Stage migrated root Python modules and the legacy Reshard package for the
+# combined-wheel builder. Each tracked source remains in its authoritative tree.
+MIGRATED_PYTHON_SOURCE_DIR="python/mooncake"
+MIGRATED_PYTHON_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake"
+STORE_FACADE_SOURCE_DIR="python/mooncake/store"
+STORE_FACADE_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/store"
+MIGRATED_PYTHON_INIT_BACKUP=""
+MIGRATED_PYTHON_MODULES=(
+    __init__.py
+    py.typed
+    engine.pyi
+    engram.py
+    structured_object_store.py
+    _structured_ranges.py
+    _fast_copy.c
+    http_metadata_server.py
+    _launcher.py
+    cli.py
+    cli_bench.py
+    cli_client.py
+    conductor.py
+    transfer_engine_topology_dump.py
+    buffer_pool.py
+    mooncake_config.py
+    ep.py
+    mooncake_ep_buffer.py
+    mooncake_ep_tcpstore.py
+    mooncake_elastic_buffer.py
+    _administration.py
+    mooncake_ssd_register.py
+    mooncake_ssd_unregister.py
+    spdk_tgt_create.py
+)
+RESHARD_SOURCE_DIR="mooncake-reshard/python/mooncake/reshard"
+RESHARD_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake/reshard"
+PG_MODULE_SOURCE="${BUILD_ROOT}/mooncake-wheel/mooncake/pg.py"
+PG_MODULE_BACKUP=""
+cleanup_migrated_python_staging() {
+    for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
+        if [ "${module}" = "__init__.py" ]; then
+            continue
         fi
+        rm -f "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
     done
-    if [ -n "$DEVICE_STAGING_TEMP" ]; then
-        echo "Preserved selected EP/PG device libraries to ${DEVICE_STAGING_TEMP} before build-dir cleanup"
-        if [ "$WITH_EP_BUILD" = "1" ] && [ "$USE_XPU_BUILD" != "1" ] && [ -d "$CUDA_EP_JIT_DIR" ]; then
-            cp -r "$CUDA_EP_JIT_DIR" "$DEVICE_STAGING_TEMP/"
-            CUDA_EP_JIT_DIR="${DEVICE_STAGING_TEMP}/mooncake_ep_jit"
-            echo "Preserved EP JIT headers to ${CUDA_EP_JIT_DIR} before build-dir cleanup"
-        fi
+    if [ -n "${MIGRATED_PYTHON_INIT_BACKUP}" ]; then
+        cp "${MIGRATED_PYTHON_INIT_BACKUP}" "${MIGRATED_PYTHON_STAGING_DIR}/__init__.py"
+        rm -f "${MIGRATED_PYTHON_INIT_BACKUP}"
+        MIGRATED_PYTHON_INIT_BACKUP=""
     fi
-    echo "Freeing disk space: removing build directory (artifacts already copied)"
-    rm -rf "${BUILD_DIR}/"
+    if [ -n "${PG_MODULE_BACKUP}" ] && [ -f "${PG_MODULE_BACKUP}" ]; then
+        mv "${PG_MODULE_BACKUP}" "${PG_MODULE_SOURCE}"
+        PG_MODULE_BACKUP=""
+    fi
+    rm -rf "${STORE_FACADE_STAGING_DIR}"
+    rm -rf "${RESHARD_STAGING_DIR}"
+    rm -rf "${MIGRATED_PYTHON_STAGING_DIR}/_engram"
+    rm -f "${MIGRATED_PYTHON_STAGING_DIR}"/_engram_cuda.*.so
+}
+trap 'cleanup_migrated_python_staging; cleanup_conductor_smoke' EXIT
+cleanup_migrated_python_staging
+if [ "$WITH_PG_BUILD" != "1" ] && [ -f "$PG_MODULE_SOURCE" ]; then
+    PG_MODULE_BACKUP=$(mktemp)
+    mv "$PG_MODULE_SOURCE" "$PG_MODULE_BACKUP"
 fi
+MIGRATED_PYTHON_INIT_BACKUP=$(mktemp)
+cp "${MIGRATED_PYTHON_STAGING_DIR}/__init__.py" "${MIGRATED_PYTHON_INIT_BACKUP}"
+for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
+    cp "${MIGRATED_PYTHON_SOURCE_DIR}/${module}" \
+       "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
+done
+cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
+cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
+stage_engram_backend "$BUILD_ROOT" "$BUILD_DIR_ABS" "$MIGRATED_PYTHON_STAGING_DIR"
+
+# CI only: remove build/ to free disk before python -m build.
+# FREE_BUILD_DIR=1 enables local cleanup; 0 preserves build dependencies and tests.
+# If EP/PG .so files were staged inside the build directory, preserve them in a
+# temporary location so they survive the cleanup.
+cleanup_build_directory
 
 # Release builds still compile with -g (ENABLE_DEBUG_SYMBOLS defaults to ON),
 # and DWARF made up most of each wheel, pushing the CUDA wheels past the
@@ -307,76 +453,6 @@ fi
 # the host extension.  It is explicitly excluded below and injected later.
 export LD_LIBRARY_PATH="${DEVICE_STAGING_DIR}:${DEVICE_STAGING_TEMP}:${LD_LIBRARY_PATH}"
 
-echo "Building wheel package..."
-# Stage migrated root Python modules and the legacy Reshard package for the
-# combined-wheel builder. Each tracked source remains in its authoritative tree.
-MIGRATED_PYTHON_SOURCE_DIR="python/mooncake"
-MIGRATED_PYTHON_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake"
-STORE_FACADE_SOURCE_DIR="python/mooncake/store"
-STORE_FACADE_STAGING_DIR="${MIGRATED_PYTHON_STAGING_DIR}/store"
-MIGRATED_PYTHON_INIT_BACKUP=""
-MIGRATED_PYTHON_MODULES=(
-    __init__.py
-    py.typed
-    engine.pyi
-    structured_object_store.py
-    _structured_ranges.py
-    _fast_copy.c
-    http_metadata_server.py
-    _launcher.py
-    cli.py
-    cli_bench.py
-    cli_client.py
-    transfer_engine_topology_dump.py
-    buffer_pool.py
-    mooncake_config.py
-    ep.py
-    mooncake_ep_buffer.py
-    mooncake_ep_tcpstore.py
-    mooncake_elastic_buffer.py
-    _administration.py
-    mooncake_ssd_register.py
-    mooncake_ssd_unregister.py
-    spdk_tgt_create.py
-)
-RESHARD_SOURCE_DIR="mooncake-reshard/python/mooncake/reshard"
-RESHARD_STAGING_DIR="$(pwd)/mooncake-wheel/mooncake/reshard"
-PG_MODULE_SOURCE="${BUILD_ROOT}/mooncake-wheel/mooncake/pg.py"
-PG_MODULE_BACKUP=""
-cleanup_migrated_python_staging() {
-    for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
-        if [ "${module}" = "__init__.py" ]; then
-            continue
-        fi
-        rm -f "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
-    done
-    if [ -n "${MIGRATED_PYTHON_INIT_BACKUP}" ]; then
-        cp "${MIGRATED_PYTHON_INIT_BACKUP}" "${MIGRATED_PYTHON_STAGING_DIR}/__init__.py"
-        rm -f "${MIGRATED_PYTHON_INIT_BACKUP}"
-        MIGRATED_PYTHON_INIT_BACKUP=""
-    fi
-    if [ -n "${PG_MODULE_BACKUP}" ] && [ -f "${PG_MODULE_BACKUP}" ]; then
-        mv "${PG_MODULE_BACKUP}" "${PG_MODULE_SOURCE}"
-        PG_MODULE_BACKUP=""
-    fi
-    rm -rf "${STORE_FACADE_STAGING_DIR}"
-    rm -rf "${RESHARD_STAGING_DIR}"
-}
-trap cleanup_migrated_python_staging EXIT
-cleanup_migrated_python_staging
-if [ "$WITH_PG_BUILD" != "1" ] && [ -f "$PG_MODULE_SOURCE" ]; then
-    PG_MODULE_BACKUP=$(mktemp)
-    mv "$PG_MODULE_SOURCE" "$PG_MODULE_BACKUP"
-fi
-MIGRATED_PYTHON_INIT_BACKUP=$(mktemp)
-cp "${MIGRATED_PYTHON_STAGING_DIR}/__init__.py" "${MIGRATED_PYTHON_INIT_BACKUP}"
-for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
-    cp "${MIGRATED_PYTHON_SOURCE_DIR}/${module}" \
-       "${MIGRATED_PYTHON_STAGING_DIR}/${module}"
-done
-cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
-cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
-
 # Build the wheel package
 cd mooncake-wheel
 
@@ -391,10 +467,11 @@ cleanup_wheel_metadata_state() {
     [[ -f "${WHEEL_DIR}/pyproject.toml.backup" ]] && mv "${WHEEL_DIR}/pyproject.toml.backup" "${WHEEL_DIR}/pyproject.toml"
     rm -f "${WHEEL_DIR}/README.md"
     cleanup_migrated_python_staging
+    cleanup_conductor_smoke
 }
 trap cleanup_wheel_metadata_state EXIT
 
-BUILD_VARIANTS="NON_CUDA_BUILD CU13_BUILD NPU_BUILD MEMFABRIC_BUILD EFA_BUILD EFA_CU13_BUILD EFA_NON_CUDA_BUILD MUSA_BUILD HIP_BUILD"
+BUILD_VARIANTS="NON_CUDA_BUILD CU13_BUILD NPU_BUILD MEMFABRIC_BUILD MUSA_BUILD HIP_BUILD XPU_BUILD"
 BUILD_VARIANT_COUNT=0
 for build_variant in $BUILD_VARIANTS; do
     if [ "${!build_variant}" = "1" ]; then
@@ -459,34 +536,6 @@ elif [ "${MEMFABRIC_BUILD:-0}" = "1" ]; then
     sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
     sed -i 's|"Programming Language :: Python :: 3.10"|"Programming Language :: Python :: 3.9", "Programming Language :: Python :: 3.10"|' pyproject.toml
     echo "Package name modified to: mooncake-transfer-engine-memfabric"
-elif [ "$EFA_BUILD" = "1" ]; then
-    echo "Modifying package name for AWS EFA build (CUDA)"
-    # Backup original pyproject.toml
-    cp pyproject.toml pyproject.toml.backup
-    # Replace package name and description
-    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-efa"/' pyproject.toml
-    sed -i 's/^description = "\(.*\)"$/description = "\1 (AWS EFA, CUDA version)"/' pyproject.toml
-    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "aws", "efa", "libfabric", "cuda"]/' pyproject.toml
-    echo "Package name modified to: mooncake-transfer-engine-efa"
-elif [ "$EFA_CU13_BUILD" = "1" ]; then
-    echo "Modifying package name for AWS EFA build (CUDA 13)"
-    # Backup original pyproject.toml
-    cp pyproject.toml pyproject.toml.backup
-    # Replace package name and description
-    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-efa-cuda13"/' pyproject.toml
-    sed -i 's/^description = "\(.*\)"$/description = "\1 (AWS EFA, CUDA 13 version)"/' pyproject.toml
-    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "aws", "efa", "libfabric", "cuda13"]/' pyproject.toml
-    echo "Package name modified to: mooncake-transfer-engine-efa-cuda13"
-elif [ "$EFA_NON_CUDA_BUILD" = "1" ]; then
-    echo "Modifying package name for AWS EFA build (non-CUDA)"
-    # Backup original pyproject.toml
-    cp pyproject.toml pyproject.toml.backup
-    # Replace package name and description
-    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-efa-non-cuda"/' pyproject.toml
-    sed -i 's/^description = "\(.*\)"$/description = "\1 (AWS EFA, Non-CUDA version)"/' pyproject.toml
-    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "aws", "efa", "libfabric", "non-cuda"]/' pyproject.toml
-    sed -i 's|"Environment :: GPU :: NVIDIA CUDA", ||' pyproject.toml
-    echo "Package name modified to: mooncake-transfer-engine-efa-non-cuda"
 elif [ "$MUSA_BUILD" = "1" ]; then
     echo "Modifying package name for MUSA build"
     # Backup original pyproject.toml
@@ -509,6 +558,14 @@ elif [ "$HIP_BUILD" = "1" ]; then
     sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "rocm", "amd", "hip"]/' pyproject.toml
     sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
     echo "Package name modified to: mooncake-transfer-engine-rocm"
+elif [ "$XPU_BUILD" = "1" ]; then
+    echo "Modifying package name for Intel XPU build"
+    cp pyproject.toml pyproject.toml.backup
+    sed -i 's/name = "mooncake-transfer-engine"/name = "mooncake-transfer-engine-xpu"/' pyproject.toml
+    sed -i 's/^description = "\(.*\)"$/description = "\1 (Intel XPU version)"/' pyproject.toml
+    sed -i 's/^keywords = \[\(.*\)\]$/keywords = [\1, "intel", "xpu", "sycl"]/' pyproject.toml
+    sed -i 's|"Environment :: GPU :: NVIDIA CUDA"|"Environment :: GPU"|' pyproject.toml
+    echo "Package name modified to: mooncake-transfer-engine-xpu"
 else
     echo "Using standard package name: mooncake-transfer-engine"
 fi
@@ -897,6 +954,13 @@ for wheel in "${wheels[@]}"; do
     fi
 done
 
+WHEEL_OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 cd ..
+
+# Validate the final repaired artifact, not the build tree.
+CONDUCTOR_CLIENT_LD_LIBRARY_PATH="${CONDUCTOR_CLIENT_LD_LIBRARY_PATH}" \
+CONDUCTOR_SERVER_LD_LIBRARY_PATH="${CONDUCTOR_SMOKE_DIR}:${LD_LIBRARY_PATH}" \
+    python${PYTHON_VERSION} scripts/smoke_conductor_wheel.py "${WHEEL_OUTPUT_DIR}"/*.whl \
+    --server "${CONDUCTOR_SMOKE_DIR}/mooncake_conductor"
 
 echo "Wheel package built and repaired successfully!"

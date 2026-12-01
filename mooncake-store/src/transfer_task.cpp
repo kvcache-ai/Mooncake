@@ -27,6 +27,11 @@
 
 namespace mooncake {
 
+// Granularity at which SPDK registers memory for NoF (see NofPageRegistry) and
+// therefore the finest granularity at which the RDMA memory map can hand out
+// an rkey. NoF sub-IOs must never straddle one of these boundaries.
+static constexpr uint64_t kNofRegisterPageBytes = 2ULL << 20;
+
 static int GetPositiveEnvOrDefault(const char* name, int default_value) {
     const char* raw_value = std::getenv(name);
     if (!raw_value || raw_value[0] == '\0') {
@@ -77,16 +82,23 @@ static int CountNofQueuedTasks(const mooncake::NofTask* head) {
     return count;
 }
 
+// Report into NofOperationState exactly once per NofTask, and destroy the task
+// at the same moment. While a task is on the QoS chain the worker still owns
+// it and pops it later, so reporting from the completion callback would take
+// NofOperationState::pending_tasks_ down twice for one slice -- settling a
+// multi-slice operation before its sibling DMAs have even been submitted. An
+// on-chain task is therefore left untouched until the worker pops it.
 static inline void NofTaskCompletion(mooncake::NofTask* task) {
-    if (task->remaining_bytes == 0 && task->outstanding_sub_io == 0) {
-        task->state->set_completed(task->failed
-                                       ? mooncake::ErrorCode::TRANSFER_FAIL
-                                       : mooncake::ErrorCode::OK,
-                                   std::move(task->error_detail));
-        if (!task->on_chain) {
-            delete task;
-        }
+    if (task->on_chain) {
+        return;
     }
+    if (task->remaining_bytes != 0 || task->outstanding_sub_io != 0) {
+        return;
+    }
+    task->state->set_completed(task->failed ? mooncake::ErrorCode::TRANSFER_FAIL
+                                            : mooncake::ErrorCode::OK,
+                               std::move(task->error_detail));
+    delete task;
 }
 
 static void nof_io_complete(void* ctx, const mooncake::NofIOCompletion& c) {
@@ -567,14 +579,59 @@ void NofWorkerPool::workerThread(int work_idx) {
                             static_cast<uint64_t>(avail_blocks) * block_size;
                         const uint64_t sent_bytes =
                             task->byte_length - task->remaining_bytes;
+                        const uintptr_t submit_addr =
+                            reinterpret_cast<uintptr_t>(task->ptr) + sent_bytes;
+                        // Keep every sub-IO inside one SPDK-registered page.
+                        // spdk_mem_register() is charged in whole 2MB pages,
+                        // and in iova=pa mode the RDMA memory map merges two
+                        // pages into one MR only when their physical addresses
+                        // are adjacent (spdk_mem_map_translate(),
+                        // lib/env_dpdk/memory.c). A fragmented hugepage pool
+                        // therefore yields one MR per 2MB page, and a
+                        // contiguous SGL that crosses a page boundary is
+                        // translated with the first page's rkey while its tail
+                        // lies outside that MR: the target then fails the
+                        // READ/WRITE with REM_ACCESS_ERR. Chunking on page
+                        // boundaries makes every SGL entry self-contained.
+                        // submit_addr is block-aligned whenever the initiator
+                        // demands block-aligned data buffers, and block_size
+                        // divides the page size, so the cap is never 0 there.
+                        // An SGL-capable initiator only guarantees
+                        // dma_alignment, and then the distance to the page
+                        // boundary can round down to zero blocks; no
+                        // block-aligned sub-IO can stay inside the page in
+                        // that case, so fall back to the chunk cap.
+                        const uint64_t to_page_end =
+                            (kNofRegisterPageBytes -
+                             (submit_addr & (kNofRegisterPageBytes - 1))) /
+                            block_size * block_size;
+                        const uint64_t page_cap =
+                            to_page_end != 0 ? to_page_end : chunk_bytes;
                         const uint32_t submit_bytes =
                             static_cast<uint32_t>(std::min<uint64_t>(
                                 {avail_bytes, task->remaining_bytes,
-                                 chunk_bytes}));
+                                 chunk_bytes, page_cap}));
                         const uint64_t submit_off =
                             task->byte_offset + sent_bytes;
                         void* submit_ptr =
                             reinterpret_cast<char*>(task->ptr) + sent_bytes;
+
+                        // A zero-byte sub-IO advances neither remaining_bytes
+                        // nor avail_blocks, so an initiator that accepts it
+                        // would spin this loop allocating sub-tasks forever.
+                        // Every term above is positive in a valid
+                        // configuration, so 0 here is a real failure.
+                        if (submit_bytes == 0) {
+                            LOG(ERROR) << "work " << work_idx << ", seg "
+                                       << task->seg_handle
+                                       << " computed a zero-byte sub-IO, "
+                                          "remaining_bytes="
+                                       << task->remaining_bytes
+                                       << ", avail_blocks=" << avail_blocks;
+                            task->failed = true;
+                            task->remaining_bytes = 0;
+                            break;
+                        }
 
                         if (!CheckSubTaskPool(sub_task_pool, sub_task_chunks,
                                               work_idx)) {
@@ -1021,7 +1078,16 @@ void TransferEngineOperationState::wait_for_completion() {
             LOG(ERROR) << "Failed to complete transfers after "
                        << timeout_milliseconds << " milliseconds for batch "
                        << batch_id_;
-            set_result_internal(ErrorCode::TRANSFER_FAIL);
+            {
+                // result_ is shared with concurrent completion paths
+                // (is_completed()/check_task_status() hold mutex_ when they
+                // set it, and the event-driven branch below wraps its
+                // set_result_internal() in the same lock). Lock this path
+                // too, or a late completion racing the timeout is a data
+                // race on result_.
+                std::lock_guard<std::mutex> lock(mutex_);
+                set_result_internal(ErrorCode::TRANSFER_FAIL);
+            }
             return;
         }
 
@@ -1120,8 +1186,7 @@ static TransferFuture RejectedNofOperation() {
 
 std::optional<TransferFuture> TransferSubmitter::submit(
     const Replica::Descriptor& replica, std::vector<Slice>& slices,
-    TransferRequest::OpCode op_code, void* ptr, size_t size,
-    TransferIntent intent) {
+    TransferRequest::OpCode op_code, TransferIntent intent) {
     std::optional<TransferFuture> future;
 
     if (replica.is_memory_replica()) {
@@ -1154,11 +1219,7 @@ std::optional<TransferFuture> TransferSubmitter::submit(
         auto& ssd_desc = replica.get_nof_descriptor();
         auto& handle = ssd_desc.buffer_descriptor;
 
-        if (!ptr || (size == 0)) {
-            return RejectedNofOperation();
-        }
-
-        future = submitNofOperation(handle, ptr, size, op_code);
+        future = submitNofOperation(handle, slices, op_code);
     } else {
         future = submitFileReadOperation(replica, slices, op_code);
     }
@@ -1640,9 +1701,12 @@ TransferSubmitter::submit_batch_get_offload_object(
         return std::nullopt;
     }
 
-    const bool use_local_memcpy =
-        buffer_access == OffloadBufferAccess::kLocalAddress;
-    if (use_local_memcpy && !canUseLocalMemcpy(transfer_engine_addr)) {
+    // Copy with memcpy whenever the source is locally addressable, regardless
+    // of buffer_access. kLocalAddress requires a locally addressable source
+    // and is rejected otherwise.
+    const bool use_local_memcpy = canUseLocalMemcpy(transfer_engine_addr);
+    if (buffer_access == OffloadBufferAccess::kLocalAddress &&
+        !use_local_memcpy) {
         LOG(ERROR) << "Offload source is not locally addressable: "
                    << transfer_engine_addr;
         return std::nullopt;
@@ -1994,8 +2058,48 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
     return future;
 }
 
+std::optional<std::vector<Slice>> CoalesceAdjacentSlices(
+    const std::vector<Slice>& slices) {
+    std::vector<Slice> coalesced;
+    coalesced.reserve(slices.size());
+    for (const auto& slice : slices) {
+        if (slice.ptr == nullptr) {
+            LOG(ERROR) << "NoF slice has a null pointer, slices="
+                       << slices.size();
+            return std::nullopt;
+        }
+        if (slice.size == 0) {
+            // A zero-byte task never makes progress; drop it instead of
+            // handing it to the worker.
+            continue;
+        }
+        const auto ptr = reinterpret_cast<uintptr_t>(slice.ptr);
+        if (slice.size > std::numeric_limits<uintptr_t>::max() - ptr) {
+            LOG(ERROR) << "NoF slice ptr=" << slice.ptr
+                       << " size=" << slice.size
+                       << " overflows, slices=" << slices.size();
+            return std::nullopt;
+        }
+        if (!coalesced.empty()) {
+            auto& prev = coalesced.back();
+            if (reinterpret_cast<uintptr_t>(prev.ptr) + prev.size == ptr) {
+                if (slice.size >
+                    std::numeric_limits<size_t>::max() - prev.size) {
+                    LOG(ERROR) << "NoF coalesced slice size overflows, slices="
+                               << slices.size();
+                    return std::nullopt;
+                }
+                prev.size += slice.size;
+                continue;
+            }
+        }
+        coalesced.push_back(slice);
+    }
+    return coalesced;
+}
+
 std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
-    const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
+    const AllocatedBuffer::Descriptor& handle, const std::vector<Slice>& slices,
     const TransferRequest::OpCode op_code) {
     if (!nof_pool_) {
         // Runtime form of the former "NoF transfer requested while USE_NOF
@@ -2004,11 +2108,27 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
                       "(no initiator in this process)";
         return std::nullopt;
     }
-    if (handle.transport_endpoint_.empty() || handle.size_ < size) {
+    if (slices.empty() || handle.transport_endpoint_.empty()) {
         LOG(ERROR) << "Invalid NoF request endpoint="
                    << handle.transport_endpoint_
-                   << ", buffer_size=" << handle.size_
-                   << ", request_size=" << size;
+                   << ", slices=" << slices.size();
+        return RejectedNofOperation();
+    }
+
+    // Callers keep their slice boundaries verbatim, and a sub-block slice of a
+    // block-aligned buffer is not itself block-aligned. Merge adjacent slices
+    // into maximal runs first so those layouts still validate -- and as a side
+    // effect submit fewer, larger DMAs.
+    const auto coalesced = CoalesceAdjacentSlices(slices);
+    if (!coalesced.has_value()) {
+        LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
+                   << " has unusable slices, slices=" << slices.size();
+        return RejectedNofOperation();
+    }
+    const std::vector<Slice>& runs = *coalesced;
+    if (runs.empty()) {
+        LOG(ERROR) << "NoF request endpoint=" << handle.transport_endpoint_
+                   << " has no non-empty slices";
         return RejectedNofOperation();
     }
 
@@ -2022,27 +2142,70 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
 
     uint32_t block_size = nof_initiator_->GetBlockSize(seg_handle);
     // Without SGL, ptr must be block-aligned; with SGL (supports_sgl) the
-    // requirement relaxes to dma_alignment.
+    // requirement relaxes to dma_alignment. Each run is its own DMA, so the
+    // requirement applies to every run, not just to the first one.
     const auto caps = nof_initiator_->GetCapabilities();
     const uint64_t ptr_alignment =
         caps.supports_sgl ? caps.dma_alignment : block_size;
-    if (block_size == kInvalidBlockSize ||
-        handle.buffer_address_ % block_size != 0 || size % block_size != 0 ||
-        reinterpret_cast<std::uintptr_t>(ptr) % ptr_alignment != 0) {
+    if (block_size == kInvalidBlockSize) {
+        LOG(ERROR) << "NoF segment reports an invalid block size, endpoint="
+                   << handle.transport_endpoint_;
+        return RejectedNofOperation();
+    }
+    if (handle.buffer_address_ % block_size != 0) {
         LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
-                   << ", ptr=" << ptr << ", size=" << size
                    << " is not aligned to block size " << block_size;
+        return RejectedNofOperation();
+    }
+
+    // Validate every run before submitting any of them: rejecting halfway
+    // through would leave the earlier DMAs running against a state that
+    // nothing is waiting for.
+    uint64_t total_size = 0;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const auto& run = runs[i];
+        if (run.ptr == nullptr || run.size % block_size != 0 ||
+            reinterpret_cast<std::uintptr_t>(run.ptr) % ptr_alignment != 0) {
+            LOG(ERROR) << "NoF run " << i << "/" << runs.size()
+                       << " ptr=" << run.ptr << ", size=" << run.size
+                       << " is not aligned to block size " << block_size
+                       << " (ptr_alignment=" << ptr_alignment << ")";
+            return RejectedNofOperation();
+        }
+        if (run.size > std::numeric_limits<uint64_t>::max() - total_size) {
+            LOG(ERROR) << "NoF run sizes overflow, slices=" << slices.size();
+            return RejectedNofOperation();
+        }
+        total_size += run.size;
+    }
+    if (total_size == 0 || handle.size_ < total_size) {
+        LOG(ERROR) << "Invalid NoF request endpoint="
+                   << handle.transport_endpoint_
+                   << ", buffer_size=" << handle.size_
+                   << ", request_size=" << total_size;
         return RejectedNofOperation();
     }
 
     const NofIOOp op =
         (op_code == TransferRequest::READ) ? NofIOOp::kRead : NofIOOp::kWrite;
     auto state = std::make_shared<NofOperationState>();
-    NofTask task(seg_handle, ptr, handle.buffer_address_, size, op, state);
-    task.metric = nof_metric_;
-    nof_pool_->submitTask(std::move(task));
+    state->set_pending_tasks(static_cast<int>(runs.size()));
 
-    VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_;
+    // Runs land back to back from buffer_address_, so run i goes to
+    // buffer_address_ + sum(sizes[0..i-1]) -- the same remote layout a single
+    // concatenated DMA would have produced. Every run size is a multiple of
+    // block_size, so each derived remote offset stays block-aligned.
+    uint64_t byte_offset = handle.buffer_address_;
+    for (const auto& run : runs) {
+        NofTask task(seg_handle, run.ptr, byte_offset, run.size, op, state);
+        task.metric = nof_metric_;
+        nof_pool_->submitTask(std::move(task));
+        byte_offset += run.size;
+    }
+
+    VLOG(1) << "NoF transfer submitted to " << handle.transport_endpoint_
+            << " slices=" << slices.size() << " runs=" << runs.size()
+            << " bytes=" << total_size;
     return TransferFuture(state);
 }
 

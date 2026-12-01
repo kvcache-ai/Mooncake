@@ -133,6 +133,8 @@ class TransferEngineImpl {
 
     int removeLocalSegment(const std::string& segment_name);
 
+    int enableMemoryRegistrationReuse();
+
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
@@ -155,6 +157,14 @@ class TransferEngineImpl {
                                     TransferMetadata::NotifyDesc notify_msg) {
         if (entries.empty()) {
             return Status::InvalidArgument("entries must not be empty");
+        }
+        // The notify is stored after submit and sent only from
+        // getBatchTransferStatus. An event-enabled batch can be drained and
+        // freed before it is stored and is not polled, so reject it.
+        if (Transport::toBatchDesc(batch_id).event_enabled) {
+            return Status::InvalidArgument(
+                "submitTransferWithNotify is not supported on an "
+                "event-enabled batch; send the notify after draining");
         }
         auto target_id = entries[0].target_id;
         Status s = multi_transports_->submitTransfer(batch_id, entries);
@@ -234,6 +244,18 @@ class TransferEngineImpl {
                          TransferMetadata::NotifyDesc notify_msg);
 
     int probePeerAliveByID(SegmentID target_id);
+
+    Status getTaskCongestionState(BatchID batch_id, size_t task_id,
+                                  TaskCongestionState& state) const {
+        return multi_transports_->getTaskCongestionState(batch_id, task_id,
+                                                         state);
+    }
+
+    Status getTaskCongestionDetail(BatchID batch_id, size_t task_id,
+                                   TaskCongestionDetail& detail) const {
+        return multi_transports_->getTaskCongestionDetail(batch_id, task_id,
+                                                          detail);
+    }
 
     Status getTransferStatus(BatchID batch_id, size_t task_id,
                              TransferStatus& status) {
@@ -335,6 +357,8 @@ class TransferEngineImpl {
         }
 #endif
         if (result.ok() && status.s == TransferStatusEnum::COMPLETED) {
+            // Post a pending submitTransferWithNotify message once. Not
+            // invoked from the eventfd / CQ completion path (RFC #5164).
             std::pair<SegmentID, TransferMetadata::NotifyDesc> value;
             {
                 RWSpinlock::WriteGuard guard(send_notifies_lock_);
@@ -350,6 +374,28 @@ class TransferEngineImpl {
             }
         }
         return result;
+    }
+
+    int completionFd() const {
+        if (!multi_transports_) return -1;
+        return multi_transports_->completionFd();
+    }
+
+    Status enableBatchCompletionNotification(BatchID batch_id) {
+        if (!multi_transports_) {
+            return Status::NotSupportedTransport(
+                "transfer engine is not initialized");
+        }
+        return multi_transports_->enableBatchCompletionNotification(batch_id);
+    }
+
+    Status drainCompletions(std::vector<BatchCompletion>& out) {
+        if (!multi_transports_) {
+            out.clear();
+            return Status::NotSupportedTransport(
+                "transfer engine is not initialized");
+        }
+        return multi_transports_->drainCompletions(out);
     }
 
     Transport* getTransport(const std::string& proto) {
@@ -429,15 +475,36 @@ class TransferEngineImpl {
         return local_topology_;
     }
 
+    bool supportsParallelBatchSubmit(Transport::SegmentID peer) const {
+        return multi_transports_ &&
+               multi_transports_->supportsParallelBatchSubmit(peer);
+    }
+
    private:
     struct MemoryRegion {
         void* addr;
         uint64_t length;
         std::string location;
         bool remote_accessible;
+        size_t users = 0;
+        bool releasing = false;
     };
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
+
+    int registerReusableMemory(const std::vector<BufferEntry>& buffers,
+                               const std::string& location);
+    int unregisterReusableMemory(const std::vector<void*>& addresses);
+    int releaseReusableRegions(const std::vector<void*>& regions);
+    void retryFailedRollbacks();
+    int registerLocalMemoryBatchImpl(const std::vector<BufferEntry>& buffers,
+                                     const std::string& location);
+    int unregisterLocalMemoryBatchImpl(const std::vector<void*>& addresses);
+
+    std::atomic<bool> memory_registration_reuse_{false};
+    std::mutex registration_reuse_mutex_;
+    std::map<uintptr_t, size_t> registration_users_;
+    std::vector<void*> failed_rollbacks_;
 
     bool hasOverlapLocked(uintptr_t addr, uint64_t length) const;
 
@@ -453,6 +520,8 @@ class TransferEngineImpl {
     void insertMemoryRegionLocked(const MemoryRegion& region);
 
     void eraseMemoryRegionLocked(void* addr);
+
+    void clearSkipRegistrationLocked(void* addr);
 
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
