@@ -351,9 +351,6 @@ endif()
 set(MOONCAKE_HAVE_NVME_URING_CMD OFF)
 if(TARGET Mooncake::liburing)
   list(APPEND MOONCAKE_STORE_CLIENT_SOURCES uring_file.cpp)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND MOONCAKE_STORE_CLIENT_SOURCES ssd_uring_pipeline.cpp)
-  endif()
 
   include(CheckCXXSourceCompiles)
   get_target_property(MOONCAKE_LIBURING_INCLUDE_DIRS Mooncake::liburing

@@ -188,12 +188,6 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     streaming_bucket_ready_ = config_.streaming_read.enabled &&
                               std::dynamic_pointer_cast<BucketStorageBackend>(
                                   storage_backend_) != nullptr;
-#if !(defined(__linux__) && defined(USE_URING))
-    if (streaming_bucket_ready_ && config_.streaming_read.use_uring) {
-        LOG(WARNING) << "MOONCAKE_OFFLOAD_STREAM_USE_URING is set, but "
-                        "io_uring support is not built in; using pread";
-    }
-#endif
     if (auto distributed_backend =
             std::dynamic_pointer_cast<DistributedStorageBackend>(
                 storage_backend_)) {
@@ -260,10 +254,6 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     {
         std::unique_lock lock(streaming_mutex_);
         streaming_stopped_ = true;
-#if defined(__linux__) && defined(USE_URING)
-        streaming_uring_reads_.reset();
-        streaming_uring_init_attempted_ = true;
-#endif
         streaming_reads_.reset();
     }
     heartbeat_running_ = false;
@@ -760,32 +750,6 @@ ssd_offload::BoundedExecutor* FileStorage::GetOrCreateStreamingReadsLocked() {
     return streaming_reads_.get();
 }
 
-#if defined(__linux__) && defined(USE_URING)
-std::shared_ptr<ssd_offload::UringReadExecutor>
-FileStorage::GetOrCreateStreamingUringReadsLocked() {
-    std::shared_ptr<ssd_offload::UringReadExecutor> retired;
-    std::shared_ptr<ssd_offload::UringReadExecutor> active;
-    {
-        std::lock_guard init_lock(streaming_init_mutex_);
-        if (!streaming_uring_init_attempted_) {
-            streaming_uring_init_attempted_ = true;
-            const auto& stream = config_.streaming_read;
-            streaming_uring_reads_ = ssd_offload::UringReadExecutor::Create(
-                stream.read_workers, stream.max_outstanding);
-        } else if (streaming_uring_reads_ &&
-                   !streaming_uring_reads_->healthy()) {
-            // Drop an unhealthy executor promptly outside streaming_init_mutex_
-            // so exited workers and ring/eventfd fds do not linger until
-            // Shutdown().
-            retired = std::move(streaming_uring_reads_);
-        }
-        active = streaming_uring_reads_;
-    }
-    retired.reset();
-    return active;
-}
-#endif
-
 void FileStorage::ReapExpiredClientBuffers() {
     auto gc_now = std::chrono::steady_clock::now();
     for (auto& shard : client_buffer_shards_) {
@@ -899,13 +863,17 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     // parallel while sharing deduplicated bucket file descriptors.
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto& loc = acquired->locations[i];
+        const size_t remaining_chunks =
+            config.max_chunks - batch_plan.chunks.size();
+        const size_t remaining_fragments = config.max_fragments - fragments;
+        if (remaining_chunks == 0 || remaining_fragments == 0)
+            return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         auto result = BuildReadPlan(
             {loc.object_bytes, loc.value_file_offset, requests[i].source_offset,
              std::move(request_destinations[i])},
-            {config.slot_bytes, 1, config.max_chunks, config.max_fragments});
+            {config.slot_bytes, 1, remaining_chunks, remaining_fragments});
         if (result.error == Error::kPlanLimit ||
-            result.plan.chunks.size() >
-                config.max_chunks - batch_plan.chunks.size())
+            result.plan.chunks.size() > remaining_chunks)
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         if (result.error != Error::kOk ||
             result.plan.payload_bytes >
@@ -959,33 +927,14 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
         std::make_shared<CpuStreamingTarget>(std::move(all_destinations));
     // Declare ownership before the driver so exceptional unwinding drains the
     // driver while its ReadChunk pointers still refer to a live plan.
-    // Local CPU memcpy runs inline on this scheduler thread (writes == nullptr)
-    // to avoid spawning a separate write thread pool for local restores.
+    // Local CPU memcpy runs inline on this scheduler thread without spawning a
+    // separate write thread pool.
+    auto* reads = GetOrCreateStreamingReadsLocked();
+    if (!reads) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     std::unique_ptr<ReadPipeline> pipeline;
-    std::unique_ptr<PipelineDriver> driver;
-#if defined(__linux__) && defined(USE_URING)
-    if (config.use_uring) {
-        auto uring_reads = GetOrCreateStreamingUringReadsLocked();
-        if (uring_reads) {
-            auto native = UringPipelineDriver::Create(
-                acquired->sources, chunk_sources, target,
-                std::move(uring_reads), nullptr, buffers);
-            driver = std::move(native.driver);
-        }
-    }
-#endif
-    if (!driver) {
-        if (config.use_uring) {
-            LOG_FIRST_N(WARNING, 5)
-                << "Local streaming io_uring driver unavailable; falling back "
-                   "to pread executor";
-        }
-        auto* reads = GetOrCreateStreamingReadsLocked();
-        if (!reads) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-        driver = std::make_unique<ThreadedPipelineDriver>(
-            std::move(acquired->sources), std::move(chunk_sources), target,
-            *reads, nullptr, buffers.size());
-    }
+    auto driver = std::make_unique<ThreadedPipelineDriver>(
+        std::move(acquired->sources), std::move(chunk_sources), target, *reads,
+        buffers.size());
     pipeline =
         std::make_unique<ReadPipeline>(std::move(batch_plan), buffers, *driver);
     const auto start_err = pipeline->Start();

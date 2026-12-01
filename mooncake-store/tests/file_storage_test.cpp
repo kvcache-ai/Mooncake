@@ -1500,17 +1500,6 @@ class FileStorageTest : public ::testing::Test {
         return storage.streaming_reads_ != nullptr;
     }
 
-    static bool HasStreamingUringReadPool(const FileStorage& storage) {
-#if defined(__linux__) && defined(USE_URING)
-        std::shared_lock lock(storage.streaming_mutex_);
-        std::lock_guard init_lock(storage.streaming_init_mutex_);
-        return storage.streaming_uring_reads_ != nullptr;
-#else
-        (void)storage;
-        return false;
-#endif
-    }
-
     void AssertHeartbeatEvictsAllKeys(
         FileStorage& fileStorage, const std::vector<std::string>& expected_keys,
         const std::unordered_map<std::string, std::vector<Slice>>&
@@ -3814,39 +3803,6 @@ TEST_F(FileStorageTest, LocalStreamingDeduplicatesBucketFdsAndBoundsBuckets) {
     EXPECT_TRUE(storage.ReadLocalStreaming(distinct_buckets));
 }
 
-TEST_F(FileStorageTest, LocalStreamingUringCopiesAcrossSlots) {
-    FileStorageConfig config;
-    config.storage_filepath = data_path;
-    config.local_buffer_size = 8 * 1024 * 1024;
-    config.streaming_read.enabled = true;
-    config.streaming_read.use_uring = true;
-    config.streaming_read.slot_bytes = 4096;
-    config.streaming_read.slots = 2;
-    FileStorage storage(config, nullptr, "local");
-    std::string value(20017, 'x');
-    for (size_t i = 0; i < value.size(); ++i) value[i] = char(i % 251);
-    const std::string key = "uring-ordinary";
-    PrepareStreamingObject(storage, key, value);
-    std::vector<char> destination(17000 + 32, 'z');
-    ASSERT_TRUE(storage.ReadLocalStreaming(
-        {{key, value.size(), 113, {{destination.data() + 16, 17000}}}}));
-    EXPECT_EQ(std::string(destination.data() + 16, 17000),
-              value.substr(113, 17000));
-    EXPECT_EQ(std::string(destination.data(), 16), std::string(16, 'z'));
-    EXPECT_EQ(std::string(destination.end() - 16, destination.end()),
-              std::string(16, 'z'));
-    std::vector<char> multi_a(4096, 'z'), multi_b(4096, 'z');
-    ASSERT_TRUE(storage.ReadLocalStreaming(
-        {{key, value.size(), 100, {{multi_a.data(), multi_a.size()}}},
-         {key, value.size(), 5000, {{multi_b.data(), multi_b.size()}}}}));
-    EXPECT_EQ(std::string(multi_a.data(), multi_a.size()),
-              value.substr(100, multi_a.size()));
-    EXPECT_EQ(std::string(multi_b.data(), multi_b.size()),
-              value.substr(5000, multi_b.size()));
-    ASSERT_TRUE(storage.Shutdown());
-    EXPECT_FALSE(storage.SupportsLocalStreamingRead());
-}
-
 TEST_F(FileStorageTest, LocalStreamingRejectsWhenDiskFenced) {
     FileStorageConfig config;
     config.storage_filepath = data_path;
@@ -3994,62 +3950,31 @@ TEST_F(FileStorageTest, LocalStreamingOverlapBeatsPlanLimitAndSmallBatchSlots) {
     }
 }
 
-TEST_F(FileStorageTest, LocalStreamingDefersFallbackReadPoolUntilNeeded) {
+TEST_F(FileStorageTest, LocalStreamingDefersReadPoolUntilNeeded) {
     const std::string posix_dir = data_path + "/lazy-posix";
-    const std::string uring_dir = data_path + "/lazy-uring";
     ASSERT_TRUE(fs::create_directories(posix_dir));
-    ASSERT_TRUE(fs::create_directories(uring_dir));
     std::string value(4096, 'l');
 
-    {
-        FileStorageConfig config;
-        config.storage_filepath = posix_dir;
-        config.local_buffer_size = 8 * 1024 * 1024;
-        config.streaming_read.enabled = true;
-        config.streaming_read.use_uring = false;
-        FileStorage storage(config, nullptr, "local");
-        EXPECT_TRUE(storage.SupportsLocalStreamingRead());
-        EXPECT_FALSE(HasStreamingReadPool(storage));
-        PrepareStreamingObject(storage, "lazy-posix-key", value);
-        std::vector<char> out(value.size(), 'z');
-        ASSERT_TRUE(storage.ReadLocalStreaming(
-            {{"lazy-posix-key", value.size(), 0, {{out.data(), out.size()}}}}));
-        EXPECT_EQ(std::string(out.data(), out.size()), value);
-        EXPECT_TRUE(HasStreamingReadPool(storage));
-        ASSERT_TRUE(storage.Shutdown());
-        EXPECT_FALSE(HasStreamingReadPool(storage));
-        EXPECT_FALSE(storage.SupportsLocalStreamingRead());
-        auto after_shutdown = storage.ReadLocalStreaming(
-            {{"lazy-posix-key", value.size(), 0, {{out.data(), out.size()}}}});
-        ASSERT_FALSE(after_shutdown);
-        EXPECT_EQ(after_shutdown.error(),
-                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-
-    {
-        FileStorageConfig config;
-        config.storage_filepath = uring_dir;
-        config.local_buffer_size = 8 * 1024 * 1024;
-        config.streaming_read.enabled = true;
-        config.streaming_read.use_uring = true;
-        FileStorage storage(config, nullptr, "local");
-        EXPECT_TRUE(storage.SupportsLocalStreamingRead());
-        EXPECT_FALSE(HasStreamingReadPool(storage));
-        EXPECT_FALSE(HasStreamingUringReadPool(storage));
-        PrepareStreamingObject(storage, "lazy-uring-key", value);
-        std::vector<char> out(value.size(), 'z');
-        ASSERT_TRUE(storage.ReadLocalStreaming(
-            {{"lazy-uring-key", value.size(), 0, {{out.data(), out.size()}}}}));
-        EXPECT_EQ(std::string(out.data(), out.size()), value);
-        if (HasStreamingUringReadPool(storage)) {
-            EXPECT_FALSE(HasStreamingReadPool(storage));
-        } else {
-            EXPECT_TRUE(HasStreamingReadPool(storage));
-        }
-        ASSERT_TRUE(storage.Shutdown());
-        EXPECT_FALSE(HasStreamingUringReadPool(storage));
-        EXPECT_FALSE(HasStreamingReadPool(storage));
-    }
+    FileStorageConfig config;
+    config.storage_filepath = posix_dir;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.streaming_read.enabled = true;
+    FileStorage storage(config, nullptr, "local");
+    EXPECT_TRUE(storage.SupportsLocalStreamingRead());
+    EXPECT_FALSE(HasStreamingReadPool(storage));
+    PrepareStreamingObject(storage, "lazy-posix-key", value);
+    std::vector<char> out(value.size(), 'z');
+    ASSERT_TRUE(storage.ReadLocalStreaming(
+        {{"lazy-posix-key", value.size(), 0, {{out.data(), out.size()}}}}));
+    EXPECT_EQ(std::string(out.data(), out.size()), value);
+    EXPECT_TRUE(HasStreamingReadPool(storage));
+    ASSERT_TRUE(storage.Shutdown());
+    EXPECT_FALSE(HasStreamingReadPool(storage));
+    EXPECT_FALSE(storage.SupportsLocalStreamingRead());
+    auto after_shutdown = storage.ReadLocalStreaming(
+        {{"lazy-posix-key", value.size(), 0, {{out.data(), out.size()}}}});
+    ASSERT_FALSE(after_shutdown);
+    EXPECT_EQ(after_shutdown.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 
 }  // namespace mooncake

@@ -136,26 +136,37 @@ Step by step:
 `MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` enables a CPU restore path for
 objects owned by the same Store client. The bucket backend pins each source
 file while a bounded set of staging slots reads and copies chunks into the
-caller's destinations. Whole objects and ranges can exceed the staging arena.
-The default is disabled.
+caller's destinations, bypassing loopback offload RPCs and TransferEngine
+copies. Whole objects and ranges can exceed the staging arena. The default is
+disabled.
 
-`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client restore RPC read
-thread pool size (default 8, valid range 1–128), initialized lazily on first
-offload read call and joined on teardown to keep blocking legacy SSD reads off
-the `coro_rpc` I/O event loop.
+`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client offload RPC
+worker pool size (default 8, valid range 1–128), initialized lazily on first
+offload read/verify RPC (`batch_get_offload_object`,
+`batch_get_offload_object_ranges`, `verify_disk_replica`). It replaces the
+detached, process-wide `coro_io` global block pool with a work-stealing,
+per-client `asio::thread_pool` that is drained and joined before
+`FileStorage::Shutdown()`, keeping teardown lifecycle isolated and avoiding
+thread explosion in multi-client processes.
 
-`MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES` defaults to 1 MiB and
-`MOONCAKE_OFFLOAD_STREAM_SLOTS` defaults to four. Read executors are created
-lazily on first streaming read and default to four workers
-(`MOONCAKE_OFFLOAD_STREAM_READ_THREADS`). Local CPU restores copy chunks inline
-on the calling thread without spawning a separate write thread pool
-(`MOONCAKE_OFFLOAD_STREAM_WRITE_THREADS` defaults to two and is validated for
-asynchronous write targets).
-`MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING` (default 64) bounds accepted tasks
-and unique open bucket leases (keys in the same bucket share one open file
-descriptor and `BucketReadGuard`, and eviction skips read-pinned buckets). Full
-executors apply backpressure. Shutdown waits for accepted local reads before
-releasing their staging memory.
+Streaming read tuning knobs (validated when
+`MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` on `BucketStorageBackend`):
+
+- `MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES`: per-slot staging size (default `1 MiB`,
+  valid range `1 B–64 MiB`).
+- `MOONCAKE_OFFLOAD_STREAM_SLOTS`: reusable slot count (default `4`, valid
+  range `1–64`; `slots * normalized_slot_bytes` must fit in the staging arena).
+- `MOONCAKE_OFFLOAD_STREAM_READ_THREADS`: lazily created `pread` worker threads
+  (default `4`, valid range `1–64`, must be `<= max_outstanding`). Local CPU
+  restores copy chunks inline on the calling thread without spawning a separate
+  write thread pool.
+- `MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING`: upper bound on accepted read tasks
+  and unique open bucket leases (default `64`, valid range `slots–65536`; keys
+  in the same bucket share one open file descriptor and `BucketReadGuard`, and
+  eviction skips read-pinned buckets). Full executors apply backpressure.
+- Plan limits: each batch is bounded to at most `65536` chunks and `65536`
+  destination fragments. Shutdown waits for accepted local reads before
+  releasing their staging memory.
 
 Destinations, limits, and destination overlaps are checked before opening files
 and planning ranges. Overlapping destinations and preflight capacity limits fall
@@ -164,24 +175,6 @@ destinations, exhausted staging arenas (`BUFFER_OVERFLOW`), shut-down storage
 (`UNAVAILABLE_IN_CURRENT_STATUS`), and post-preflight I/O errors fail directly.
 An I/O failure after copying starts reports failure after accepted work has
 drained. Publish the destination data only after the read succeeds.
-
-### Optional streaming io_uring
-
-Set `MOONCAKE_OFFLOAD_STREAM_USE_URING=true` together with local streaming
-to use persistent ordinary-READ `io_uring` workers (lazily created on first
-streaming read; idle workers block in `poll()` without periodic wakeups). Each
-worker owns one ring and retains every source and staging slot until its CQE is
-consumed. Partial reads continue from the completed offset, and transient
-`-EINTR`/`-EAGAIN` completions have a finite retry budget. Submission
-backpressure keeps accepted work within the configured limit.
-
-If `io_uring` is unavailable at build or runtime, or if a previous batch left
-the persistent `io_uring` read executor in a failed state, a warning is logged
-and subsequent local streaming batches fall back to the portable `pread` driver
-(queued or unsubmitted operations on a failed worker complete with
-`FILE_READ_FAIL`, and a broken ring tears down cleanly so shutdown never hangs).
-Both drivers drain accepted work before releasing source leases or staging
-slots.
 
 ## Storage Backends
 

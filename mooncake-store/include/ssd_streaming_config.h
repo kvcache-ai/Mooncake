@@ -20,11 +20,9 @@ inline std::pair<uint64_t, uint64_t> OffsetAllocatorSlotBudget(
 
 struct StreamingReadConfig {
     bool enabled{false};
-    bool use_uring{false};
     size_t slot_bytes{1024 * 1024};
     size_t slots{4};
     size_t read_workers{4};
-    size_t write_workers{2};
     size_t max_outstanding{64};
     size_t max_chunks{65536};
     size_t max_fragments{65536};
@@ -33,7 +31,6 @@ struct StreamingReadConfig {
         if (!enabled) return true;
         if (slot_bytes == 0 || slot_bytes > 64ULL * 1024 * 1024 || slots == 0 ||
             slots > 64 || read_workers == 0 || read_workers > 64 ||
-            write_workers == 0 || write_workers > 64 ||
             max_outstanding < slots || max_outstanding > 65536 ||
             read_workers > max_outstanding || max_chunks == 0 ||
             max_fragments == 0) {

@@ -98,12 +98,11 @@ struct ThreadedPipelineDriver::Impl {
     };
     Impl(std::vector<std::shared_ptr<ReadSource>> sources,
          std::vector<size_t> chunk_sources, std::shared_ptr<WriteTarget> target,
-         BoundedExecutor& reads, BoundedExecutor* writes, size_t count)
+         BoundedExecutor& reads, size_t count)
         : sources(std::move(sources)),
           chunk_sources(std::move(chunk_sources)),
           target(std::move(target)),
           reads(reads),
-          writes(writes),
           records(count) {
         if (this->sources.empty() ||
             std::any_of(this->sources.begin(), this->sources.end(),
@@ -130,7 +129,7 @@ struct ThreadedPipelineDriver::Impl {
             chunk.read_bytes > buffer.capacity ||
             token.chunk_index >= chunk_sources.size())
             return false;
-        if (stage == SlotStage::kWriting && writes == nullptr) {
+        if (stage == SlotStage::kWriting) {
             {
                 std::lock_guard lock(mutex);
                 auto& record = records[token.slot_index];
@@ -147,9 +146,7 @@ struct ThreadedPipelineDriver::Impl {
             changed.notify_all();
             return true;
         }
-        std::shared_ptr<ReadSource> source;
-        if (stage == SlotStage::kReading)
-            source = sources[chunk_sources[token.chunk_index]];
+        auto source = sources[chunk_sources[token.chunk_index]];
         {
             std::lock_guard lock(mutex);
             auto& record = records[token.slot_index];
@@ -163,21 +160,13 @@ struct ThreadedPipelineDriver::Impl {
             const size_t read_bytes = chunk.read_bytes;
             const uint64_t file_offset = chunk.file_offset;
             auto task = [this, token, stage, buffer, read_bytes, file_offset,
-                         chunk_ptr = &chunk,
                          source = std::move(source)]() mutable {
                 IoCompletion event{token, stage, 0, Error::kOk};
-                if (stage == SlotStage::kReading) {
-                    const auto result =
-                        source->ReadAt({buffer.data, read_bytes}, file_offset);
-                    event.bytes = result.bytes;
-                    event.result = result.error;
-                    event.sys_errno = result.sys_errno;
-                } else {
-                    event.result = target->Write(*chunk_ptr, buffer);
-                    event.bytes = event.result == Error::kOk
-                                      ? chunk_ptr->payload_bytes
-                                      : 0;
-                }
+                const auto result =
+                    source->ReadAt({buffer.data, read_bytes}, file_offset);
+                event.bytes = result.bytes;
+                event.result = result.error;
+                event.sys_errno = result.sys_errno;
                 source.reset();
                 // Notify under mutex so destructor drain cannot race a late
                 // notify().
@@ -188,8 +177,7 @@ struct ThreadedPipelineDriver::Impl {
                 --running;
                 changed.notify_all();
             };
-            accepted = (stage == SlotStage::kReading ? reads : *writes)
-                           .WaitSubmit(std::move(task));
+            accepted = reads.WaitSubmit(std::move(task));
         } catch (...) {
         }
         if (!accepted) {
@@ -231,7 +219,6 @@ struct ThreadedPipelineDriver::Impl {
     const std::vector<size_t> chunk_sources;
     std::shared_ptr<WriteTarget> target;
     BoundedExecutor& reads;
-    BoundedExecutor* writes;
     std::vector<Record> records;
     std::mutex mutex;
     std::condition_variable changed;
@@ -242,10 +229,9 @@ struct ThreadedPipelineDriver::Impl {
 ThreadedPipelineDriver::ThreadedPipelineDriver(
     std::vector<std::shared_ptr<ReadSource>> sources,
     std::vector<size_t> chunk_sources, std::shared_ptr<WriteTarget> target,
-    BoundedExecutor& reads, BoundedExecutor* writes, size_t slot_count)
+    BoundedExecutor& reads, size_t slot_count)
     : impl_(std::make_unique<Impl>(std::move(sources), std::move(chunk_sources),
-                                   std::move(target), reads, writes,
-                                   slot_count)) {}
+                                   std::move(target), reads, slot_count)) {}
 ThreadedPipelineDriver::~ThreadedPipelineDriver() = default;
 bool ThreadedPipelineDriver::SubmitRead(const SlotToken& token,
                                         const ReadChunk& chunk,

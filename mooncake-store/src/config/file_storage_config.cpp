@@ -172,8 +172,6 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.use_uring = ParseStrictBoolOr(use_uring, false);
 
     auto& stream = config.streaming_read;
-    stream.use_uring =
-        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_USE_URING, false);
     stream.enabled = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ, stream.enabled);
     const uint64_t slot_bytes =
@@ -187,9 +185,6 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     stream.read_workers =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_READ_THREADS,
                         uint32_t(stream.read_workers));
-    stream.write_workers =
-        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_WRITE_THREADS,
-                        uint32_t(stream.write_workers));
     stream.max_outstanding =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING,
                         uint32_t(stream.max_outstanding));
@@ -260,11 +255,19 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
 
 bool FileStorageConfig::Validate() const {
     if (streaming_read.enabled &&
-        storage_backend_type == StorageBackendType::kBucket &&
-        (local_buffer_size <= 0 ||
-         !streaming_read.Validate(local_buffer_size))) {
-        LOG(ERROR) << "Invalid SSD streaming limits or staging arena size";
-        return false;
+        storage_backend_type == StorageBackendType::kBucket) {
+        constexpr uint64_t kAlign = 4096;
+        const uint64_t raw_arena =
+            local_buffer_size > 0 ? static_cast<uint64_t>(local_buffer_size)
+                                  : 0;
+        const bool align_overflow =
+            raw_arena > std::numeric_limits<uint64_t>::max() - (kAlign - 1);
+        const uint64_t aligned_arena =
+            align_overflow ? 0 : ((raw_arena + kAlign - 1) & ~(kAlign - 1));
+        if (aligned_arena == 0 || !streaming_read.Validate(aligned_arena)) {
+            LOG(ERROR) << "Invalid SSD streaming limits or staging arena size";
+            return false;
+        }
     }
     // storage_filepath may be a comma-separated multi-disk list. ValidatePath
     // stats a single path and would reject the raw list string (stat of

@@ -106,14 +106,14 @@ ReadPlan Plan(size_t bytes) {
 TEST(SsdPipelineIo, CopiesThroughRealWorkerCompletions) {
     auto source = std::make_shared<MemorySource>(12000);
     auto target = std::make_shared<CopyTarget>(12000);
-    BoundedExecutor reads(2, 8), writes(2, 8);
+    BoundedExecutor reads(2, 8);
     Arena arena;
     auto plan = Plan(12000);
     std::vector<size_t> chunk_sources(plan.chunks.size(), 0);
     std::unique_ptr<ReadPipeline> pipeline;
     auto driver = std::make_unique<ThreadedPipelineDriver>(
         std::vector<std::shared_ptr<ReadSource>>{source},
-        std::move(chunk_sources), target, reads, writes, 2);
+        std::move(chunk_sources), target, reads, 2);
     pipeline = std::make_unique<ReadPipeline>(std::move(plan), arena.buffers(),
                                               *driver);
     ASSERT_EQ(pipeline->Start(), Error::kOk);
@@ -138,10 +138,10 @@ TEST(SsdPipelineIo, CopiesThroughRealWorkerCompletions) {
 TEST(SsdPipelineIo, ReadyEventCannotBeOverwrittenBeforeConsumption) {
     auto source = std::make_shared<MemorySource>(4096);
     auto target = std::make_shared<CopyTarget>(4096);
-    BoundedExecutor reads(1, 4), writes(1, 4);
+    BoundedExecutor reads(1, 4);
     Arena arena;
     auto chunk = Plan(4096).chunks[0];
-    ThreadedPipelineDriver driver({source}, {0}, target, reads, writes, 1);
+    ThreadedPipelineDriver driver({source}, {0}, target, reads, 1);
     SlotToken token{0, 1, 0};
     ASSERT_TRUE(driver.SubmitRead(token, chunk, arena.buffers()[0]));
     // Drain the single-worker read executor with a barrier task so the first
@@ -162,38 +162,6 @@ TEST(SsdPipelineIo, ReadyEventCannotBeOverwrittenBeforeConsumption) {
     EXPECT_EQ(event.token.generation, 2u);
 }
 
-TEST(SsdPipelineIo, InlineWriteModeCopiesWithoutWriteThreadPool) {
-    auto source = std::make_shared<MemorySource>(12000);
-    auto target = std::make_shared<CopyTarget>(12000);
-    BoundedExecutor reads(2, 8);
-    Arena arena;
-    auto plan = Plan(12000);
-    std::vector<size_t> chunk_sources(plan.chunks.size(), 0);
-    std::unique_ptr<ReadPipeline> pipeline;
-    auto driver = std::make_unique<ThreadedPipelineDriver>(
-        std::vector<std::shared_ptr<ReadSource>>{source},
-        std::move(chunk_sources), target, reads, nullptr, 2);
-    pipeline = std::make_unique<ReadPipeline>(std::move(plan), arena.buffers(),
-                                              *driver);
-    ASSERT_EQ(pipeline->Start(), Error::kOk);
-    for (size_t count = 0; count < 6 && pipeline->inflight(); ++count) {
-        IoCompletion event;
-        ASSERT_TRUE(driver->WaitForEvent(event, 10s));
-        if (event.stage == SlotStage::kReading) {
-            EXPECT_EQ(
-                pipeline->ReadDrained(event.token, event.bytes, event.result),
-                Error::kOk);
-        } else {
-            EXPECT_EQ(pipeline->WriteDrained(event.token, event.result),
-                      Error::kOk);
-        }
-    }
-    EXPECT_EQ(pipeline->state(), PipelineState::kSucceeded);
-    EXPECT_EQ(target->bytes, source->bytes);
-    EXPECT_EQ(source->reads.load(), 3u);
-    EXPECT_EQ(target->writes.load(), 3u);
-}
-
 TEST(SsdPipelineIo, DestructorWaitsForRunningReadAndPinsSource) {
     Gate gate;
     auto entered = gate.entered.get_future();
@@ -201,12 +169,12 @@ TEST(SsdPipelineIo, DestructorWaitsForRunningReadAndPinsSource) {
     source->gate = &gate;
     std::weak_ptr<ReadSource> weak_source = source;
     auto target = std::make_shared<CopyTarget>(4096);
-    BoundedExecutor reads(1, 4), writes(1, 4);
+    BoundedExecutor reads(1, 4);
     Arena arena;
     auto chunk = Plan(4096).chunks[0];
     auto driver = std::make_unique<ThreadedPipelineDriver>(
         std::vector<std::shared_ptr<ReadSource>>{source},
-        std::vector<size_t>{0}, target, reads, writes, 1);
+        std::vector<size_t>{0}, target, reads, 1);
     EXPECT_TRUE(driver->SubmitRead({0, 1, 0}, chunk, arena.buffers()[0]));
     ASSERT_EQ(entered.wait_for(10s), std::future_status::ready);
     source.reset();
