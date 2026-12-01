@@ -12254,14 +12254,14 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
                     std::make_unique<std::unordered_set<std::string>>();
             }
             candidate.failed_targets->insert(std::move(active_task.target));
-            job.plan->ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(*job.plan, std::move(candidate));
             continue;
         }
         const bool failed =
             (status == TaskStatus::FAILED && !target_allocation_failed) ||
             (status == TaskStatus::CANCELED && !DrainJobStopRequested(job));
         if (failed && RecordDrainFailure(job, candidate)) {
-            job.plan->ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(*job.plan, std::move(candidate));
         } else if (job.plan) {
             --job.plan->sources[candidate.source_index].outstanding;
         }
@@ -12300,6 +12300,16 @@ void MasterService::DelayDrainCandidate(DrainPlan& plan,
     candidate.blocked = blocked;
     plan.blocked_units += blocked;
     plan.delayed.push_back(std::move(candidate));
+}
+
+void MasterService::RequeueDrainCandidate(DrainPlan& plan,
+                                          DrainCandidate candidate) {
+    auto pos = std::upper_bound(
+        plan.ready.begin(), plan.ready.end(), candidate.priority,
+        [](const DrainPriority& priority, const DrainCandidate& queued) {
+            return priority > queued.priority;
+        });
+    plan.ready.insert(pos, std::move(candidate));
 }
 
 MasterService::DrainPriority MasterService::GetDrainPriority(
@@ -12415,7 +12425,7 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         const auto error = task_id.error();
         if (error == ErrorCode::OBJECT_NOT_FOUND) {
             // The key changed after planning. Revalidate it on the ready queue.
-            plan.ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(plan, std::move(candidate));
             continue;
         }
         const bool blocked =
