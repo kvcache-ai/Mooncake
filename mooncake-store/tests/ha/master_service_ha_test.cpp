@@ -8389,6 +8389,139 @@ TEST_F(MasterServiceHATest,
     verify_restored(*pending);
 }
 
+// A PUT_END payload must not carry a completed memory replica whose allocator
+// is gone: it has an empty transport endpoint (see #5526 for the stale-handle
+// producer). These cover the timed discard and the retained-client add.
+TEST_F(MasterServiceHATest,
+       DiscardExpiredProcessingKeepsDeadAllocatorReplicaOutOfPutEnd) {
+    for (bool dead : {false, true}) {
+        const std::string cluster_id =
+            std::string("discard_dead_alloc_") + (dead ? "dead" : "live");
+        auto backend = std::make_shared<FakeBatchHaKvBackend>();
+        auto service_config = MasterServiceConfig::builder()
+                                  .set_default_kv_lease_ttl(50)
+                                  .set_enable_ha(true)
+                                  .set_enable_oplog(true)
+                                  .set_cluster_id(cluster_id)
+                                  .set_oplog_batch_max_entries(1)
+                                  .set_put_start_discard_timeout_sec(1)
+                                  .set_put_start_release_timeout_sec(2)
+                                  .build();
+        MasterService service(service_config);
+        ASSERT_EQ(ErrorCode::OK,
+                  MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
+                      backend));
+        auto src = PrepareSimpleSegment(service, "discard_src");
+        OpLogBatchStorage storage(cluster_id, *backend);
+        OpLogBatchRecord batch;
+        ReadBatchEventually(storage, 1, batch);
+        const std::string key = "discard_key";
+        PutObjectOnSegment(service, src.client_id, key, "discard_src");
+        ReadBatchEventually(storage, 2, batch);
+        PrepareSimpleSegment(service, "discard_target",
+                             kDefaultSegmentBase + kDefaultSegmentSize);
+        ReadBatchEventually(storage, 3, batch);
+        ASSERT_TRUE(service
+                        .MoveStart(src.client_id, key, kDefaultTenant,
+                                   "discard_src", "discard_target")
+                        .has_value());
+        if (dead) {
+            PrepareUnmountSegmentForTesting(service, src.segment_id);
+            ASSERT_TRUE(
+                HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));
+        }
+        MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
+            kDefaultTenant,
+            std::chrono::system_clock::now() + std::chrono::hours(2));
+        ReadBatchEventually(storage, 4, batch);
+        ASSERT_EQ(1u, batch.entries.size());
+        const auto& entry = batch.entries.front();
+        ASSERT_EQ(OpType::PUT_END, entry.op_type);
+        MetadataPayload payload;
+        ASSERT_EQ(struct_pack::errc::ok,
+                  struct_pack::deserialize_to(payload, entry.payload));
+        size_t memory = 0;
+        for (const auto& replica : payload.replicas) {
+            if (!replica.is_memory_replica()) continue;
+            ++memory;
+            EXPECT_FALSE(replica.get_memory_descriptor()
+                             .buffer_descriptor.transport_endpoint_.empty())
+                << "PUT_END advertises a memory replica whose allocator is "
+                   "dead";
+        }
+        EXPECT_EQ(dead ? 0u : 1u, memory);
+    }
+}
+
+TEST_F(MasterServiceHATest,
+       RetainedDiskAddKeepsDeadAllocatorReplicaOutOfPutEnd) {
+    for (bool dead : {false, true}) {
+        const std::string cluster_id =
+            dead ? "retained_disk_dead" : "retained_disk_live";
+        auto backend = std::make_shared<FakeBatchHaKvBackend>();
+        auto config = MasterServiceConfig::builder()
+                          .set_enable_ha(true)
+                          .set_enable_oplog(true)
+                          .set_enable_offload(true)
+                          .set_cluster_id(cluster_id)
+                          .set_oplog_batch_max_entries(1)
+                          .build();
+        config.offload_config.offload_on_evict = true;
+        MasterService service(config);
+        ASSERT_EQ(ErrorCode::OK,
+                  MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
+                      backend));
+        auto source = PrepareSimpleSegment(service, "retained_memory_src");
+        OpLogBatchStorage storage(cluster_id, *backend);
+        OpLogBatchRecord batch;
+        ReadBatchEventually(storage, 1, batch);
+        const std::string key = "retained_disk_key";
+        PutObjectOnSegment(service, source.client_id, key,
+                           "retained_memory_src");
+        ReadBatchEventually(storage, 2, batch);
+        auto disk =
+            PrepareSimpleSegment(service, "retained_disk_client",
+                                 kDefaultSegmentBase + kDefaultSegmentSize);
+        ReadBatchEventually(storage, 3, batch);
+        ASSERT_TRUE(service
+                        .MountLocalDiskSegment(disk.client_id,
+                                               /*enable_offloading=*/false)
+                        .has_value());
+        if (dead) {
+            PrepareUnmountSegmentForTesting(service, source.segment_id);
+            ASSERT_TRUE(
+                HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));
+        }
+        OffloadTaskItem task{
+            .tenant_id = kDefaultTenant.value(), .key = key, .size = 1024};
+        StorageObjectMetadata reported;
+        reported.data_size = 1024;
+        reported.transport_endpoint = "retained_disk_endpoint";
+        auto added =
+            service.NotifyOffloadSuccess(disk.client_id, {task}, {reported});
+        ASSERT_TRUE(added.has_value()) << toString(added.error());
+        ReadBatchEventually(storage, 4, batch);
+        ASSERT_EQ(1u, batch.entries.size());
+        ASSERT_EQ(OpType::PUT_END, batch.entries.front().op_type);
+        MetadataPayload payload;
+        ASSERT_EQ(struct_pack::errc::ok,
+                  struct_pack::deserialize_to(payload,
+                                              batch.entries.front().payload));
+        size_t memory = 0, local_disk = 0;
+        for (const auto& replica : payload.replicas) {
+            if (replica.is_local_disk_replica()) ++local_disk;
+            if (!replica.is_memory_replica()) continue;
+            ++memory;
+            EXPECT_FALSE(replica.get_memory_descriptor()
+                             .buffer_descriptor.transport_endpoint_.empty())
+                << "PUT_END advertises a memory replica whose allocator is "
+                   "dead";
+        }
+        EXPECT_EQ(dead ? 0u : 1u, memory);
+        EXPECT_EQ(1u, local_disk);
+    }
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

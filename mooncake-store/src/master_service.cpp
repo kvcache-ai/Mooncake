@@ -154,6 +154,13 @@ tl::expected<std::string, ErrorCode> GetResidencyAffinityIdForKey(
     return config.residency_affinity_ids->at(key_index);
 }
 
+// A completed memory replica whose allocator is gone has no transport endpoint,
+// so it stays out of a PUT_END payload until the stale-handle sweep removes it
+// (the rule PersistStaleHandleCleanupForHA applies).
+bool IsDeadAllocatorReplica(const Replica& replica) {
+    return replica.is_memory_replica() && replica.has_invalid_mem_handle();
+}
+
 }  // namespace
 
 // Defined unconditionally (CreateNofRuntime() exists in every build and
@@ -5673,6 +5680,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
             if (existing.status() != ReplicaStatus::COMPLETE) continue;
+            if (IsDeadAllocatorReplica(existing)) continue;
             if (replacing_existing &&
                 existing.type() == ReplicaType::LOCAL_DISK &&
                 existing.get_descriptor()
@@ -9717,6 +9725,11 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             auto post_descriptors = BuildRemainingReplicaDescriptors(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
+            auto oplog_descriptors = BuildRemainingReplicaDescriptors(
+                metadata, [](const Replica& replica) {
+                    return Replica::fn_is_processing(replica) ||
+                           IsDeadAllocatorReplica(replica);
+                });
 
             if (had_complete_replica && enable_oplog_ &&
                 ordered_oplog_writer_) {
@@ -9727,7 +9740,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                     would_invalidate
                         ? std::string{}
                         : SerializeMetadataForOpLogFromReplicaDescriptors(
-                              metadata, post_descriptors),
+                              metadata, oplog_descriptors),
                     [this, object, ttl](const OpLogEntry& durable_entry) {
                         FinalizeExpiredProcessingReplicasAfterDurable(
                             object, durable_entry, ttl);
@@ -9787,6 +9800,10 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         auto post_descriptors =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
+        auto oplog_descriptors = BuildRemainingReplicaDescriptors(
+            metadata, [&target_pred](const Replica& replica) {
+                return target_pred(replica) || IsDeadAllocatorReplica(replica);
+            });
 
         if (had_complete_replica && enable_oplog_ && ordered_oplog_writer_) {
             // The discard is applied once it is durable.
@@ -9797,7 +9814,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                 would_invalidate
                     ? std::string{}
                     : SerializeMetadataForOpLogFromReplicaDescriptors(
-                          metadata, post_descriptors),
+                          metadata, oplog_descriptors),
                 [this, source_id = task->source_id, target_ids = replica_ids,
                  dynamic_lease_id = task->dynamic_replication_lease_id,
                  dynamic_version_epoch =
