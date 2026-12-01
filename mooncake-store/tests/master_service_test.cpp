@@ -1177,6 +1177,80 @@ TEST_F(MasterServiceTest, PutStartOnePlusOneAllowsSingleAllocatedReplica) {
 }
 #endif
 
+// A successful read must observe the committed replica. PutRevoke used to
+// return the buffer immediately, so a writer that finished its transfer after
+// the revoke could overwrite the next object allocated at the same address
+// while that object was already readable.
+TEST_F(MasterServiceTest, RevokedWriteDoesNotCorruptALaterReadableReplica) {
+    // The arena holds one object. A second PutStart can succeed only by
+    // recycling the revoked writer's buffer.
+    constexpr size_t kObjectSize = 1024 * 1024;
+    void* raw = nullptr;
+    ASSERT_EQ(::posix_memalign(&raw, 4096, kObjectSize), 0);
+    std::unique_ptr<void, void (*)(void*)> arena(raw, std::free);
+
+    MasterService service;
+    const auto context = PrepareSimpleSegment(
+        service, "revoke_hold", reinterpret_cast<size_t>(arena.get()),
+        kObjectSize);
+    ReplicateConfig config;
+    config.replica_num = 1;
+
+    auto first = service.PutStart(context.client_id, "revoked_key",
+                                  TenantId::Default(), kObjectSize, config);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), 1u);
+    const auto old_address =
+        (*first)[0].get_memory_descriptor().buffer_descriptor.buffer_address_;
+    const auto arena_base = reinterpret_cast<uintptr_t>(arena.get());
+    ASSERT_GE(old_address, arena_base);
+    ASSERT_LE(old_address + kObjectSize, arena_base + kObjectSize);
+    auto* old_bytes = reinterpret_cast<char*>(old_address);
+    std::fill(old_bytes, old_bytes + kObjectSize, static_cast<char>(0x11));
+
+    ASSERT_TRUE(service
+                    .PutRevoke(context.client_id, "revoked_key",
+                               TenantId::Default(), ReplicaType::MEMORY)
+                    .has_value());
+
+    auto second = service.PutStart(context.client_id, "revoked_key",
+                                   TenantId::Default(), kObjectSize, config);
+    if (!second.has_value()) {
+        // The revoked buffer is still reserved, so the late transfer is not
+        // the payload of any readable replica.
+        std::fill(old_bytes, old_bytes + kObjectSize, static_cast<char>(0x33));
+        EXPECT_FALSE(
+            service.GetReplicaList("revoked_key", TenantId::Default()));
+        return;
+    }
+
+    ASSERT_EQ(second->size(), 1u);
+    const auto new_address =
+        (*second)[0].get_memory_descriptor().buffer_descriptor.buffer_address_;
+    auto* new_bytes = reinterpret_cast<char*>(new_address);
+    std::fill(new_bytes, new_bytes + kObjectSize, static_cast<char>(0x22));
+    ASSERT_TRUE(service
+                    .PutEnd(context.client_id, "revoked_key",
+                            TenantId::Default(), ReplicaType::MEMORY)
+                    .has_value());
+
+    // The revoked writer delivers its payload after the new replica is
+    // complete and readable.
+    std::fill(old_bytes, old_bytes + kObjectSize, static_cast<char>(0x33));
+
+    auto listed = service.GetReplicaList("revoked_key", TenantId::Default());
+    ASSERT_TRUE(listed.has_value());
+    ASSERT_EQ(listed->replicas.size(), 1u);
+    EXPECT_EQ(listed->replicas[0].status, ReplicaStatus::COMPLETE);
+    const auto readable = listed->replicas[0]
+                              .get_memory_descriptor()
+                              .buffer_descriptor.buffer_address_;
+    auto* readable_bytes = reinterpret_cast<char*>(readable);
+    EXPECT_TRUE(std::all_of(readable_bytes, readable_bytes + kObjectSize,
+                            [](char byte) { return byte == 0x22; }))
+        << "successful read observed bytes written by the revoked writer";
+}
+
 TEST_F(MasterServiceTest, DfsPutEndAllAndUpsertTopologyAreAtomic) {
     const auto dfs_root = (std::filesystem::temp_directory_path() /
                            ("master_dfs_sync_" + std::to_string(::getpid())))

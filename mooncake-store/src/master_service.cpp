@@ -1916,6 +1916,95 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     }
 }
 
+void MasterService::HoldRevokedReplicaBuffers(std::vector<Replica> replicas) {
+    HoldRevokedReplicaBuffers(
+        std::move(replicas),
+        std::chrono::system_clock::now() + put_start_release_timeout_sec_);
+}
+
+void MasterService::HoldRevokedReplicaBuffers(
+    std::vector<Replica> replicas,
+    std::chrono::system_clock::time_point release_at) {
+    if (replicas.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(discarded_replicas_mutex_);
+    discarded_replicas_.emplace_back(std::move(replicas), release_at);
+}
+
+uint64_t MasterService::ParkRevokedReplicasUntilDurable(
+    std::vector<Replica> replicas,
+    std::chrono::system_clock::time_point release_at) {
+    if (replicas.empty()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(pending_durable_revoke_mutex_);
+    const uint64_t hold_id = next_pending_durable_revoke_id_++;
+    pending_durable_revokes_.emplace(
+        hold_id, PendingDurableRevoke{std::move(replicas), release_at});
+    return hold_id;
+}
+
+void MasterService::ReleaseParkedRevokedReplicas(uint64_t hold_id) {
+    if (hold_id == 0) {
+        return;
+    }
+    PendingDurableRevoke parked;
+    {
+        std::lock_guard<std::mutex> lock(pending_durable_revoke_mutex_);
+        auto it = pending_durable_revokes_.find(hold_id);
+        if (it == pending_durable_revokes_.end()) {
+            return;
+        }
+        parked = std::move(it->second);
+        pending_durable_revokes_.erase(it);
+    }
+    // Durability is this call. The grace period started at revoke time, so an
+    // already-elapsed release_at becomes eligible for the next sweep.
+    HoldRevokedReplicaBuffers(std::move(parked.replicas), parked.release_at);
+}
+
+uint64_t MasterService::DetachRevokedReplicasUntilDurable(
+    MetadataAccessorRW& accessor, const std::vector<ReplicaID>& removed_ids) {
+    if (removed_ids.empty()) {
+        return 0;
+    }
+    std::unordered_set<ReplicaID> ids(removed_ids.begin(), removed_ids.end());
+    auto& metadata = accessor.Get();
+    // Drop the promotion task while the source replica is still reachable.
+    CancelPromotionTaskForRemovedReplicas(metadata, accessor.GetState(),
+                                          removed_ids);
+    auto revoked = PopReplicasWithCacheTotalAccounting(
+        metadata, [&ids](const Replica& replica) {
+            return replica.status() == ReplicaStatus::REMOVED &&
+                   ids.contains(replica.id());
+        });
+    if (revoked.empty()) {
+        return 0;
+    }
+    std::vector<ReplicaID> revoked_ids;
+    revoked_ids.reserve(revoked.size());
+    for (const auto& replica : revoked) {
+        revoked_ids.push_back(replica.id());
+    }
+    dynamic_replication_.RecordReplicaRemoval(metadata, revoked_ids);
+    ReleaseLocalDiskUsage(revoked);
+    FreeDfsReplicas(metadata.user_key, revoked);
+    const auto release_at =
+        std::chrono::system_clock::now() + put_start_release_timeout_sec_;
+    const uint64_t hold_id =
+        ParkRevokedReplicasUntilDurable(std::move(revoked), release_at);
+    metadata.ClearPendingSoftPinIfNoViableReplica();
+    metadata.ClearSessionTagIfNoViableReplica();
+    if (!metadata.IsValid()) {
+        accessor.Erase();
+    } else if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+               accessor.InProcessing()) {
+        accessor.EraseFromProcessing();
+    }
+    return hold_id;
+}
+
 void MasterService::FinalizeMetadataEraseAfterDurable(
     route::ObjectRef object, const TenantId& tenant_id) {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -5798,35 +5887,78 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         metadata.ClearPendingSoftPinIfNoViableReplica();
         metadata.ClearSessionTagIfNoViableReplica();
 
+        // The durable callback can run as soon as Commit queues the entry,
+        // and it must not touch object metadata: an UpsertStart on this key
+        // may already have erased it. Publish the park id before the callback
+        // proceeds, including when persist fails and there is nothing to park.
+        struct RevokeHoldPublication {
+            std::mutex mutex;
+            std::condition_variable cv;
+            uint64_t hold_id{0};
+            bool ready{false};
+        };
+        auto publication = std::make_shared<RevokeHoldPublication>();
+        struct PublishOnExit {
+            explicit PublishOnExit(
+                std::shared_ptr<RevokeHoldPublication> publication_in)
+                : publication(std::move(publication_in)) {}
+            std::shared_ptr<RevokeHoldPublication> publication;
+            uint64_t hold_id{0};
+            ~PublishOnExit() {
+                std::lock_guard<std::mutex> lock(publication->mutex);
+                publication->hold_id = hold_id;
+                publication->ready = true;
+                publication->cv.notify_all();
+            }
+        } publish(publication);
+        DurableFinalizeCallback callback = [this,
+                                            publication](const OpLogEntry&) {
+            uint64_t hold_id = 0;
+            {
+                std::unique_lock<std::mutex> lock(publication->mutex);
+                publication->cv.wait(lock, [&] { return publication->ready; });
+                hold_id = publication->hold_id;
+            }
+            ReleaseParkedRevokedReplicas(hold_id);
+        };
+
         tl::expected<OpLogEntry, ErrorCode> persist_result;
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
-                tenant_id.value(), key, {},
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
+                tenant_id.value(), key, {}, callback);
         } else {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::PUT_END,
                 tenant_id.value(), key,
                 SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
                                                                 remaining),
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
+                callback);
         }
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        // Still holding the key lock. Move the buffers out of metadata before
+        // returning, so a same-key upsert cannot destroy them while this
+        // callback is waiting to become durable.
+        publish.hold_id =
+            DetachRevokedReplicasUntilDurable(accessor, removed_ids);
         return {};
     }
 
-    EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+    // Do not return the buffer to the allocator yet. The revoked client can
+    // still complete a one-sided write into it, and the next allocation may
+    // hand that address to a replica that readers are allowed to trust.
+    auto revoked = PopReplicasWithCacheTotalAccounting(metadata, target_pred);
+    std::vector<ReplicaID> revoked_ids;
+    revoked_ids.reserve(revoked.size());
+    for (const auto& replica : revoked) {
+        revoked_ids.push_back(replica.id());
+    }
+    dynamic_replication_.RecordReplicaRemoval(metadata, revoked_ids);
+    ReleaseLocalDiskUsage(revoked);
+    FreeDfsReplicas(metadata.user_key, revoked);
+    HoldRevokedReplicaBuffers(std::move(revoked));
     metadata.ClearPendingSoftPinIfNoViableReplica();
     metadata.ClearSessionTagIfNoViableReplica();
     if (!metadata.IsValid()) {

@@ -1377,6 +1377,23 @@ class MasterService {
     void FinalizeRemovedReplicasAfterDurable(
         const OpLogEntry& durable_entry,
         const std::vector<ReplicaID>& replica_ids);
+    // Keep a revoked writer's buffers out of the allocator until
+    // put_start_release_timeout_sec_ elapses. A one-sided transfer already
+    // in flight can still land after PutRevoke returns, and handing the same
+    // address to a newer replica would make a successful read observe those
+    // bytes. This is the same grace UpsertStart uses when it preempts a
+    // processing replica.
+    void HoldRevokedReplicaBuffers(std::vector<Replica> replicas);
+    void HoldRevokedReplicaBuffers(
+        std::vector<Replica> replicas,
+        std::chrono::system_clock::time_point release_at);
+    // Park buffers whose oplog record is not durable yet. The callback later
+    // moves them into the grace-period list; they return to the allocator
+    // only after both the log is durable and release_at has passed.
+    uint64_t ParkRevokedReplicasUntilDurable(
+        std::vector<Replica> replicas,
+        std::chrono::system_clock::time_point release_at);
+    void ReleaseParkedRevokedReplicas(uint64_t hold_id);
     // The durable finalizers of a decision taken under a key's lock that was
     // let go of before the OpLog entry became durable. Those that name the
     // object by `ObjectRef` act only on that same publication, so a same-key
@@ -1476,6 +1493,12 @@ class MasterService {
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     class MetadataAccessorRW;
+    // Pop replicas whose removal has already been committed to the oplog and
+    // park their buffers. The park survives an UpsertStart that erases the
+    // key before the durable callback runs.
+    uint64_t DetachRevokedReplicasUntilDurable(
+        MetadataAccessorRW& accessor,
+        const std::vector<ReplicaID>& removed_ids);
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
@@ -2146,6 +2169,19 @@ class MasterService {
     std::mutex discarded_replicas_mutex_;
     std::list<DiscardedReplicas> discarded_replicas_
         GUARDED_BY(discarded_replicas_mutex_);
+    // Revoked buffers whose oplog record is not durable yet. They are not in
+    // discarded_replicas_, so the grace-period sweep cannot free them early,
+    // and they are not owned by object metadata, so a same-key upsert cannot
+    // destroy them either.
+    struct PendingDurableRevoke {
+        std::vector<Replica> replicas;
+        std::chrono::system_clock::time_point release_at{};
+    };
+    std::mutex pending_durable_revoke_mutex_;
+    std::unordered_map<uint64_t, PendingDurableRevoke> pending_durable_revokes_
+        GUARDED_BY(pending_durable_revoke_mutex_);
+    uint64_t next_pending_durable_revoke_id_
+        GUARDED_BY(pending_durable_revoke_mutex_){1};
 
     // Task manager
     ClientTaskManager task_manager_;
