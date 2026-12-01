@@ -131,8 +131,6 @@ void *AllocateFabricMemory(ssize_t size, int device, cudaStream_t stream) {
         cuMemRelease(handle);
         return nullptr;
     }
-    // The mapping keeps the allocation alive until FreeFabricMemory().
-    cuMemRelease(handle);
     return ptr;
 }
 

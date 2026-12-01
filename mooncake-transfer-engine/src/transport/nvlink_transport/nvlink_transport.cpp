@@ -1113,9 +1113,6 @@ int NvlinkTransport::registerLocalMemory(void *addr, size_t length,
         CUmemFabricHandle export_handle;
         result = cuMemExportToShareableHandle(&export_handle, handle,
                                               CU_MEM_HANDLE_TYPE_FABRIC, 0);
-        // Drop the reference retained above, or the owner's free never
-        // releases the allocation.
-        cuMemRelease(handle);
         if (result != CUDA_SUCCESS) {
             LOG(ERROR)
                 << "NvlinkTransport: cuMemExportToShareableHandle failed: "
@@ -1444,18 +1441,13 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                         LOG(ERROR)
                             << "NvlinkTransport: cuMemAddressReserve failed: "
                             << result;
-                        cuMemRelease(handle);
                         return -1;
                     }
                     result = cuMemMap((CUdeviceptr)shm_addr, entry.length, 0,
                                       handle, 0);
-                    // A mapping holds its own reference to the allocation, so
-                    // unmapping alone releases the peer's memory.
-                    cuMemRelease(handle);
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR)
                             << "NvlinkTransport: cuMemMap failed: " << result;
-                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
                         return -1;
                     }
 
@@ -1475,8 +1467,6 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     if (result != CUDA_SUCCESS) {
                         LOG(ERROR) << "NvlinkTransport: cuMemSetAccess failed: "
                                    << result;
-                        cuMemUnmap((CUdeviceptr)shm_addr, entry.length);
-                        cuMemAddressFree((CUdeviceptr)shm_addr, entry.length);
                         return -1;
                     }
                     OpenedShmEntry shm_entry;
@@ -1614,8 +1604,6 @@ void *NvlinkTransport::allocatePinnedLocalMemory(size_t size) {
         cuMemRelease(handle);
         return nullptr;
     }
-    // The mapping keeps the allocation alive until freePinnedLocalMemory().
-    cuMemRelease(handle);
     return ptr;
 }
 
