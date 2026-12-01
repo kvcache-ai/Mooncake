@@ -279,3 +279,11 @@ if(BUILD_UNIT_TESTS)
       bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tebench_multinode_test.sh"
       "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_tebench_multinode.sh")
 endif()
+
+if(USE_CUDA
+   AND USE_MNNVL
+   AND USE_INTRA_NVLINK)
+  add_executable(nvlink_completion_bench standalone/nvlink_completion.cpp)
+  target_link_libraries(nvlink_completion_bench PRIVATE transfer_engine
+                                                        CUDA::cudart)
+endif()

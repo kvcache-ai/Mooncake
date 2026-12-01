@@ -33,6 +33,8 @@
 
 // Set by a test to make the caller-sync cudaEventSynchronize fail.
 static cudaError_t g_event_sync_result = cudaSuccess;
+static bool g_fail_completion_record = false;
+static int g_stream_drains = 0;
 
 extern "C" {
 
@@ -48,7 +50,16 @@ cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int) {
     return cudaSuccess;
 }
 
-cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t) {
+cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t stream) {
+    if (g_fail_completion_record && stream != cudaStreamPerThread)
+        return cudaErrorInvalidResourceHandle;
+    return cudaSuccess;
+}
+
+cudaError_t __wrap_cudaEventQuery(cudaEvent_t) { return cudaSuccess; }
+
+cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) {
+    ++g_stream_drains;
     return cudaSuccess;
 }
 
@@ -160,7 +171,11 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         batches_ = std::make_unique<MultiTransport>(metadata_, server_name_);
     }
 
-    void TearDown() override { g_event_sync_result = cudaSuccess; }
+    void TearDown() override {
+        g_event_sync_result = cudaSuccess;
+        g_fail_completion_record = false;
+        g_stream_drains = 0;
+    }
 
     static TransferRequest localRequest(uint64_t target_offset = 0x200000) {
         TransferRequest request;
@@ -373,6 +388,19 @@ TEST_F(NvlinkSubmitAtomicityTest,
     ASSERT_TRUE(transport_->submitTransferTask(tasks).ok());
 
     expectOneSlicePerTask(batch_id, tasks);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, FailedCompletionMarkerDrainsAcceptedCopies) {
+    auto requests = resolvableRequests();
+    auto batch_id = batches_->allocateBatchID(requests.size());
+    auto tasks = prepareTasks(batch_id, requests);
+    g_fail_completion_record = true;
+
+    ASSERT_TRUE(transport_->submitTransferTask(tasks).ok());
+
+    EXPECT_EQ(policy_->copied_dsts, expectedDestinations());
+    EXPECT_EQ(g_stream_drains, 1);
+    expectEveryTaskFailed(batch_id, tasks);
 }
 
 }  // namespace

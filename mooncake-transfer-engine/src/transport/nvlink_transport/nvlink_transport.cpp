@@ -34,6 +34,7 @@
 
 #include "common.h"
 #include "cuda_memcpy_batch_compat.h"
+#include "transport/cuda_copy_completion.h"
 #include "common/serialization.h"
 #include "config.h"
 #include "transfer_engine.h"
@@ -486,10 +487,16 @@ static bool submitBatchMemcpyByDevice(
                 }
                 submitBatchMemcpy(group_slices, group_srcs, group_dsts,
                                   group_sizes, policy.get(), stream, device);
+#ifdef USE_CUDA
+                cuda_completion::record(group_slices, stream, device);
+#endif
                 return true;
             }
             submitBatchMemcpy(group_slices, group_srcs, group_dsts, group_sizes,
                               policy.get(), stream, device);
+#ifdef USE_CUDA
+            cuda_completion::record(group_slices, stream, device);
+#endif
             return true;
         };
 
@@ -831,6 +838,9 @@ Status NvlinkTransport::submitTransfer(
         uint64_t dest_addr = resolved_targets[index];
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
         slice->length = request.length;
@@ -875,6 +885,12 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
             std::to_string(batch_id));
     }
     auto &task = batch_desc.task_list[task_id];
+#ifdef USE_CUDA
+    for (auto *slice : task.slice_list) {
+        if (slice && slice->status == Slice::POSTED)
+            cuda_completion::poll(slice);
+    }
+#else
     // Poll POSTED slices for async completion via cudaStreamQuery.  MUSA's
     // destination-owned stream may differ from the caller's current device;
     // its policy switches context for the query while CUDA keeps the legacy
@@ -910,6 +926,7 @@ Status NvlinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
             }
         }
     }
+#endif
     uint64_t success_slice_count =
         __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
     uint64_t failed_slice_count =
@@ -940,6 +957,9 @@ Status NvlinkTransport::submitTransferTask(
         for (auto *task : task_list) {
             assert(task);
             Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+            cuda_completion::init(slice);
+#endif
             slice->source_addr = nullptr;
             slice->length = 0;
             slice->task = task;
@@ -1000,6 +1020,9 @@ Status NvlinkTransport::submitTransferTask(
         uint64_t dest_addr = resolved_targets[index];
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
+#ifdef USE_CUDA
+        cuda_completion::init(slice);
+#endif
         slice->source_addr = (char *)request.source;
         slice->local.dest_addr = (char *)dest_addr;
         slice->length = request.length;
