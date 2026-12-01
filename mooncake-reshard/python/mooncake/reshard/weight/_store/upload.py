@@ -8,6 +8,7 @@ from ..._typing import TypeAlias
 from urllib.parse import quote
 from uuid import uuid4
 
+from .._planner.contracts import RuntimeTensorOwner
 from .._planner.ownership import (
     complete_parallel_source_replicas,
     has_dp_ownership,
@@ -136,7 +137,7 @@ def _collect_upload_sources(
             ) from error
         raise
 
-    generations_by_dp: dict[int, int] = {}
+    generations_by_dp: dict[tuple[RuntimeTensorOwner, ...], int] = {}
     for dp_rank, replica_unit in complete_replicas.items():
         generations = {
             binding_manifest.generation
@@ -156,12 +157,13 @@ def _collect_upload_sources(
 
     selected_dp = min(generations_by_dp)
     selected_unit = complete_replicas[selected_dp]
+    selected_generation = generations_by_dp[selected_dp]
     candidates: dict[UploadGeometryKey, list[UploadSource]] = {}
     for source in sources:
         placement_fragment, _, binding_manifest = source
         if (
             placement_fragment.fragment_id not in selected_unit
-            or binding_manifest.generation != generations_by_dp[selected_dp]
+            or binding_manifest.generation != selected_generation
         ):
             continue
         candidates.setdefault(_geometry_key(placement_fragment), []).append(source)

@@ -22,6 +22,7 @@ from mooncake.reshard.weight import (
     weight_placement_to_json,
     flat_interval_fragments,
     plan_placement_transfer,
+    plan_placement_transfer_to_local_target,
     plan_weight_upload,
     plan_stored_transfer_to_target_placement,
 )
@@ -474,3 +475,103 @@ def test_hsdp_replica_geometry_allows_different_fragment_tiling():
     ]
     source = placement(t, fragments, ranks)
     assert plan_placement_transfer(source, full_target((4, 5))).total_bytes == 80
+
+
+@pytest.mark.parametrize(
+    "source_sizes,target_sizes", [((2, 2), (2, 2)), ((2, 3), (3, 2)), ((1, 2), (2, 3))]
+)
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("local", [False, True])
+def test_multiaxis_replica_coordinates(source_sizes, target_sizes, missing, local):
+    t = tensor((ReplicatedAxis("pp"), ReplicatedAxis("ep")), (2, 2))
+
+    def manifest(sizes, name):
+        ranks = [
+            ParallelRank(pp=p, ep=e) for p in range(sizes[0]) for e in range(sizes[1])
+        ]
+        if missing and name == "source":
+            ranks = [r for r in ranks if (r.pp, r.ep) != (0, 0)]
+        fragments = [PlacementFragment("w", (0, 0), (2, 2), 16, r) for r in ranks]
+        return placement(t, fragments, ranks, name)
+
+    source = manifest(source_sizes, "source")
+    target = manifest(target_sizes, "target")
+    plans = (
+        [
+            plan_placement_transfer_to_local_target(source, target, p.participant_id)
+            for p in target.topology.participants
+        ]
+        if local
+        else [plan_placement_transfer(source, target)]
+    )
+    available = {(p.rank.pp, p.rank.ep) for p in source.topology.participants}
+    for op in (op for plan in plans for op in plan.operations):
+        expected = (
+            op.target.rank.pp % source_sizes[0],
+            op.target.rank.ep % source_sizes[1],
+        )
+        if expected not in available:
+            expected = min(available, key=lambda pair: (pair[1], pair[0]))
+        assert (op.source.rank.pp, op.source.rank.ep) == expected
+    assert (
+        sum(plan.total_bytes for plan in plans)
+        == 16 * target_sizes[0] * target_sizes[1]
+    )
+
+
+@pytest.mark.parametrize(
+    "axis", [SplitAxis("dp", 0, replicas=2), FlatSplitAxis("dp", replicas=2)]
+)
+@pytest.mark.parametrize("order", ["shard_major", "replica_major"])
+def test_multiaxis_hsdp_replica_selection(axis, order):
+    axis = replace(axis, replica_order=order)
+    t = tensor((axis, ReplicatedAxis("pp"), ReplicatedAxis("ep")), (4, 2))
+    ranks = [
+        ParallelRank(dp=d, pp=p, ep=e)
+        for d in range(4)
+        for p in range(2)
+        for e in range(2)
+    ]
+    fragments = [
+        PlacementFragment(
+            "w",
+            ((r.dp // 2 if order == "shard_major" else r.dp % 2) * 2, 0),
+            (2, 2),
+            16,
+            r,
+        )
+        for r in ranks
+    ]
+    source = placement(t, fragments, ranks)
+    target = placement(t, fragments, ranks, "target")
+    logical = plan_placement_transfer(source, target)
+    for op in logical.operations:
+        assert (
+            (
+                op.source.rank.dp % 2
+                if order == "shard_major"
+                else op.source.rank.dp // 2
+            ),
+            op.source.rank.pp,
+            op.source.rank.ep,
+        ) == (
+            (
+                op.target.rank.dp % 2
+                if order == "shard_major"
+                else op.target.rank.dp // 2
+            ),
+            op.target.rank.pp,
+            op.target.rank.ep,
+        )
+    source_inputs, owners = cpu_inputs(source, initialize=True)
+    target_inputs, target_owners = cpu_inputs(target)
+    executable = bind_logical_transfer_plan(
+        logical,
+        source_bindings=source_inputs.bindings,
+        target_bindings=target_inputs.bindings,
+    )
+    for op in executable.operations:
+        for src, dst, size in op.iter_segments(max_segments=1000):
+            ctypes.memmove(op.target.address + dst, op.source.address + src, size)
+    assert_cpu_bytes(target_inputs, target_owners)
+    assert owners

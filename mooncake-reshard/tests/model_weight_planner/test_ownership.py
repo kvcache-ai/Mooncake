@@ -414,7 +414,7 @@ def test_source_replica_validation_indexes_fragments_by_tensor_once() -> None:
         ).placement.topology,
     )
 
-    assert set(replicas) == {0}
+    assert set(replicas) == {((),) * tensor_count}
     assert accesses[0] <= tensor_count * 3
 
 

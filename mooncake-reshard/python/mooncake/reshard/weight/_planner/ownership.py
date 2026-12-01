@@ -101,7 +101,7 @@ def complete_parallel_source_replicas(
     source_fragments: Sequence[PlacementFragment],
     *,
     topology: ParallelTopology,
-) -> dict[int, frozenset[str]]:
+) -> dict[tuple[RuntimeTensorOwner, ...], frozenset[str]]:
     """Return fragment IDs for complete replicas, without mixing partial ones."""
     tensors = tuple(
         sorted(
@@ -140,8 +140,8 @@ def complete_parallel_source_replicas(
             for p in topology.participants
         }
     )
-    replicas: dict[int, frozenset[str]] = {}
-    for index, candidate in enumerate(candidates):
+    replicas: dict[tuple[RuntimeTensorOwner, ...], frozenset[str]] = {}
+    for candidate in candidates:
         selected: set[str] = set()
         for tensor, replica in zip(tensors, candidate):
             unit = complete_units.get(tensor.tensor_id, {}).get(replica)
@@ -149,7 +149,7 @@ def complete_parallel_source_replicas(
                 break
             selected.update(unit)
         else:
-            replicas[index] = frozenset(selected)
+            replicas[candidate] = frozenset(selected)
     if not replicas:
         raise ValueError(
             "source manifests have no complete DP replica; tensors are not fully covered"

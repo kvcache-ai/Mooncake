@@ -106,7 +106,10 @@ own a rectangular region. Automatic framework buffer extraction, reordered
 flat elements, and arbitrary composite views remain adapter responsibilities.
 
 Direct planning chooses one complete source replica for all shards of a
-target replica. Store uploads use the same complete source units, exclude
+target replica. Replica coordinates are matched by axis name, with each target
+coordinate reduced modulo the source axis replica count. If that combination
+is unavailable, planning selects the first complete source unit in coordinate
+order. Store uploads use the same complete source units, exclude
 internally mixed lease generations, and reject otherwise complete units at
 different generations. Stored snapshots retain the original N-D descriptors
 and can load into rectangular, flat, or HSDP placements. Default split fields

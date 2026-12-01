@@ -30,6 +30,7 @@ from .contracts import (
     LogicalTransferOperation,
     PlacementExecutorPlan,
     PlanningLimits,
+    RuntimeTensorOwner,
     TransferRegion,
 )
 from .fragments import LogicalSourceFragment, LogicalTargetFragment
@@ -202,7 +203,16 @@ def _plan_transfer(
         if parallel_sources
         else {}
     )
-    source_dp_ranks = sorted(source_replicas)
+    replica_sources: dict[TensorId, dict[RuntimeTensorOwner, frozenset[str]]] = {}
+    replicated_tensors = sorted(
+        (t for t in source_tensors.values() if not has_dp_ownership(t)),
+        key=lambda t: t.tensor_id,
+    )
+    for coordinates, fragment_ids in sorted(source_replicas.items()):
+        for tensor, coordinate in zip(replicated_tensors, coordinates):
+            replica_sources.setdefault(tensor.tensor_id, {}).setdefault(
+                coordinate, fragment_ids
+            )
     candidates: dict[
         TensorId,
         dict[geometry.GeometryKey, list[LogicalSourceFragment]],
@@ -235,17 +245,21 @@ def _plan_transfer(
             target_replica = dict(
                 _replica_coordinates(target_tensor, target.rank, target_topology)
             )
-            replica_index = 0
-            for axis in target_tensor.parallel_axes:
+            source_coordinates: list[tuple[str, int]] = []
+            for axis in source_tensor.parallel_axes:
                 if isinstance(axis, ReplicatedAxis):
-                    count = getattr(target_topology, f"{axis.kind}_size")
+                    count = getattr(source_topology, f"{axis.kind}_size")
                 elif isinstance(axis, (SplitAxis, FlatSplitAxis)) and axis.replicas > 1:
                     count = axis.replicas
                 else:
                     continue
-                replica_index = replica_index * count + target_replica[axis.kind]
-            source_dp = source_dp_ranks[replica_index % len(source_dp_ranks)]
-            source_fragment_ids = source_replicas[source_dp]
+                source_coordinates.append(
+                    (axis.kind, target_replica.get(axis.kind, 0) % count)
+                )
+            available = replica_sources[target.tensor_id]
+            source_fragment_ids = available.get(
+                tuple(sorted(source_coordinates)), next(iter(available.values()))
+            )
 
         overlaps: list[
             tuple[tuple[int, ...], tuple[int, ...], LogicalSourceFragment]
