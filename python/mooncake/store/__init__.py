@@ -10,10 +10,12 @@ _CPP_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
         "RangedReadSnapshot",
+        "KeyProber",
         "ObjectDataType",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
+        "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",
