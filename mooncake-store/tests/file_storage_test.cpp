@@ -3,17 +3,24 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cerrno>
 #include <chrono>
-#include <cstring>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <unordered_set>
+#include <variant>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "allocator.h"
 #include "client_metric.h"
@@ -26,6 +33,18 @@
 #include "utils/common.h"
 
 namespace mooncake {
+
+int64_t SerializedCounterValue(const std::string& name) {
+    std::istringstream metrics(
+        MasterMetricManager::instance().serialize_metrics());
+    std::string line;
+    while (std::getline(metrics, line)) {
+        if (line.starts_with(name + " ")) {
+            return std::stoll(line.substr(name.size() + 1));
+        }
+    }
+    return 0;
+}
 
 void SetEnv(const std::string& key, const std::string& value) {
     setenv(key.c_str(), value.c_str(), 1);
@@ -121,6 +140,31 @@ class FailingReadBackend : public BucketStorageBackend {
     DiskErrorObserver observer_;
 };
 
+class DelayedReadBackend : public BucketStorageBackend {
+   public:
+    using BucketStorageBackend::BucketStorageBackend;
+
+    tl::expected<void, ErrorCode> BatchLoad(
+        std::unordered_map<std::string, Slice>& slices) override {
+        ++loads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return BucketStorageBackend::BatchLoad(slices);
+    }
+
+    std::atomic<size_t> loads{0};
+};
+
+enum class ReclaimCase {
+    kRemoved,
+    kRePut,
+    kRetriedTask,
+    kSegmentLost,
+    kSegmentRemounted,
+    kQueryFails,
+    kExistingData,
+    kOffloadFails
+};
+
 class FileStorageTest : public ::testing::Test {
    protected:
     std::string data_path;
@@ -134,6 +178,288 @@ class FileStorageTest : public ::testing::Test {
             bytes += static_cast<uintmax_t>(info.st_blocks) * 512;
         }
         return bytes;
+    }
+
+    // Fails every write while `fail` is set, like a full disk.
+    class FailingWriteBackend : public BucketStorageBackend {
+       public:
+        using BucketStorageBackend::BucketStorageBackend;
+        tl::expected<int64_t, ErrorCode> BatchOffload(
+            const std::unordered_map<std::string, std::vector<Slice>>& batch,
+            std::function<ErrorCode(const std::vector<std::string>&,
+                                    std::vector<StorageObjectMetadata>&)>
+                complete,
+            EvictionHandler eviction = nullptr) override {
+            if (fail.load()) {
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            }
+            return BucketStorageBackend::BatchOffload(
+                batch, std::move(complete), std::move(eviction));
+        }
+        std::atomic<bool> fail{false};
+    };
+
+    void RunReclaimScenario(ReclaimCase reclaim_case) {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(0)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "reclaim-key";
+        const auto storage_key = TenantId::Default().MakeScopedKey(key);
+        auto put = [&](char fill, const std::string& put_key = "reclaim-key") {
+            auto* buffer = allocator.allocate(kSize);
+            ASSERT_NE(buffer, nullptr);
+            std::memset(buffer, fill, kSize);
+            ReplicateConfig replicate;
+            replicate.replica_num = 1;
+            std::vector<Slice> slices{{buffer, kSize}};
+            ASSERT_TRUE(client->Put(put_key, slices, replicate));
+            allocator.deallocate(buffer, kSize);
+        };
+        auto drain_tasks = [&] {
+            std::vector<OffloadTaskItem> tasks;
+            EXPECT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+            return tasks;
+        };
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/reclaim";
+        config.local_buffer_size = 1024 * 1024;
+        config.reclaim_interval_seconds = 1;
+        config.reclaim_cycle_seconds = 1;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<FailingWriteBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+        const auto baseline = StoredFileBytes(config.storage_filepath);
+
+        auto bucket_of = [&]() -> std::optional<int64_t> {
+            std::unordered_map<std::string, StorageObjectMetadata> metadata;
+            if (!backend->GetObjectDataSize(storage_key) ||
+                !backend->BatchQuery({storage_key}, metadata)) {
+                return std::nullopt;
+            }
+            return metadata.at(storage_key).bucket_id;
+        };
+        auto local_value = [&]() -> std::string {
+            std::string actual(kSize, '\0');
+            std::unordered_map<std::string, Slice> read{
+                {storage_key, {actual.data(), actual.size()}}};
+            return backend->BatchLoad(read) ? actual : std::string();
+        };
+        auto master_has_our_replica = [&] {
+            auto query = client->Query(key);
+            if (!query) return false;
+            return std::any_of(query->replicas.begin(), query->replicas.end(),
+                               [&](const Replica::Descriptor& replica) {
+                                   const auto* disk =
+                                       std::get_if<LocalDiskDescriptor>(
+                                           &replica.descriptor_variant);
+                                   return disk != nullptr &&
+                                          disk->transport_endpoint == endpoint;
+                               });
+        };
+        auto reclaim_twice = [&] {
+            for (int i = 0; i < 2; ++i) {
+                storage.next_reclaim_at_ = {};
+                storage.ReclaimRemovedObjects();
+            }
+        };
+
+        put('o');
+        auto tasks = drain_tasks();
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        const auto first_bucket = bucket_of();
+        ASSERT_TRUE(first_bucket);
+        ASSERT_TRUE(master_has_our_replica());
+        const auto populated = StoredFileBytes(config.storage_filepath);
+        ASSERT_GT(populated, baseline);
+
+        switch (reclaim_case) {
+            case ReclaimCase::kRemoved:
+                ASSERT_TRUE(client->Remove(key, true));
+                // The first tick records the verdict, the next one acts.
+                ASSERT_TRUE(storage.Heartbeat());
+                EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                storage.next_reclaim_at_ = {};
+                ASSERT_TRUE(storage.Heartbeat());
+                EXPECT_FALSE(bucket_of());
+                EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
+                break;
+            case ReclaimCase::kRePut: {
+                ASSERT_TRUE(client->Remove(key, true));
+                put('n');
+                tasks = drain_tasks();
+                ASSERT_EQ(1, tasks.size());
+                ASSERT_TRUE(storage.OffloadObjects(tasks));
+                const auto second_bucket = bucket_of();
+                ASSERT_TRUE(second_bucket);
+                EXPECT_NE(*first_bucket, *second_bucket);
+                EXPECT_EQ(std::string(kSize, 'n'), local_value());
+                EXPECT_TRUE(master_has_our_replica());
+                // The stale bucket goes like any bucket with no live key.
+                reclaim_twice();
+                EXPECT_EQ(second_bucket, bucket_of());
+                EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                break;
+            }
+            case ReclaimCase::kRetriedTask:
+                std::ignore = storage.OffloadObjects(tasks);
+                EXPECT_EQ(first_bucket, bucket_of());
+                EXPECT_EQ(std::string(kSize, 'o'), local_value());
+                EXPECT_TRUE(master_has_our_replica());
+                EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                break;
+            case ReclaimCase::kSegmentLost:
+                ASSERT_TRUE(client->Remove(key, true));
+                storage.segment_lost_epoch_.fetch_add(1);
+                reclaim_twice();
+                EXPECT_EQ(first_bucket, bucket_of());
+                storage.rescanned_epoch_.store(
+                    storage.segment_lost_epoch_.load());
+                reclaim_twice();
+                EXPECT_FALSE(bucket_of());
+                EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
+                break;
+            case ReclaimCase::kSegmentRemounted:
+                storage.enable_offloading_ = true;
+                ASSERT_TRUE(client->UnmountLocalDiskSegment());
+                ASSERT_FALSE(master_has_our_replica());
+                ASSERT_TRUE(storage.Heartbeat());
+                EXPECT_EQ(1, storage.segment_lost_epoch_.load());
+                EXPECT_FALSE(storage.MasterKnowsOurObjects());
+                ASSERT_TRUE(storage.rescan_future_.valid());
+                storage.rescan_future_.wait();
+                ASSERT_TRUE(storage.Heartbeat());
+                EXPECT_TRUE(storage.MasterKnowsOurObjects());
+                EXPECT_TRUE(master_has_our_replica());
+                EXPECT_EQ(first_bucket, bucket_of());
+                break;
+            case ReclaimCase::kQueryFails:
+                ASSERT_TRUE(client->Remove(key, true));
+                storage.ReclaimRemovedObjects();
+                ASSERT_EQ(1,
+                          storage.reclaim_dead_keys_.at(*first_bucket).size());
+                master.Stop();
+                storage.next_reclaim_at_ = {};
+                storage.ReclaimRemovedObjects();
+                EXPECT_EQ(first_bucket, bucket_of());
+                EXPECT_TRUE(storage.reclaim_dead_keys_.empty());
+                return;
+            case ReclaimCase::kExistingData: {
+                storage.storage_backend_.reset();
+                backend.reset();
+                FileStorage restarted(config, client, endpoint);
+                ASSERT_TRUE(restarted.Init());
+                ASSERT_TRUE(restarted.Shutdown());
+                EXPECT_TRUE(restarted.reclaim_disabled_);
+                ASSERT_TRUE(client->Remove(key, true));
+                for (int i = 0; i < 2; ++i) {
+                    restarted.next_reclaim_at_ = {};
+                    restarted.ReclaimRemovedObjects();
+                }
+                EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+                break;
+            }
+            case ReclaimCase::kOffloadFails:
+                storage.enable_offloading_ = true;
+                ASSERT_TRUE(client->Remove(key, true));
+                ASSERT_TRUE(storage.Heartbeat());
+                put('x', "other-key");
+                backend->fail.store(true);
+                storage.next_reclaim_at_ = {};
+                EXPECT_FALSE(storage.Heartbeat());
+                EXPECT_FALSE(bucket_of());
+                EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
+                break;
+        }
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    // Offloading an object must not lease it: a leased object cannot be
+    // evicted, so with SSD offload on, DRAM fills with leased objects and
+    // puts fail.
+    void RunOffloadLeaseScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(60 * 1000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "offload-lease-key";
+        auto* buffer = allocator.allocate(kSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kSize);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<Slice> slices{{buffer, kSize}};
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        allocator.deallocate(buffer, kSize);
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/offload_lease";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+
+        std::vector<OffloadTaskItem> tasks;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        ASSERT_TRUE(
+            backend->GetObjectDataSize(TenantId::Default().MakeScopedKey(key)));
+
+        // A non-forced remove is refused while the object holds a lease.
+        EXPECT_TRUE(client->Remove(key));
+
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
     void RunOrdinaryRemoveAllReclaimScenario(StorageBackendType backend_type) {
@@ -502,6 +828,7 @@ class FileStorageTest : public ::testing::Test {
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = 2;
         bucket_config.flush_partial_buckets = false;
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
         std::shared_ptr<BucketStorageBackend> backend;
         if (capacity_limit) {
             backend =
@@ -737,10 +1064,69 @@ class FileStorageTest : public ::testing::Test {
                                          *fileStorage.client_buffer_allocator_);
     }
 
+    size_t ClientBufferBatchCount(FileStorage& fileStorage) {
+        size_t total = 0;
+        for (auto& shard : fileStorage.client_buffer_shards_) {
+            MutexLocker locker(&shard.mutex);
+            total += shard.batches.size();
+        }
+        return total;
+    }
+
+    std::shared_ptr<FileStorage::AllocatedBatch> ClientBufferBatch(
+        FileStorage& fileStorage, uint64_t batch_id) {
+        auto& shard = fileStorage.ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        auto it = shard.batches.find(batch_id);
+        return it == shard.batches.end() ? nullptr : it->second.batch;
+    }
+
+    bool ExpireClientBufferBatch(FileStorage& fileStorage, uint64_t batch_id) {
+        auto& shard = fileStorage.ShardFor(batch_id);
+        MutexLocker locker(&shard.mutex);
+        auto it = shard.batches.find(batch_id);
+        if (it == shard.batches.end()) return false;
+        it->second.lease_timeout = std::chrono::steady_clock::now();
+        return true;
+    }
+
+    size_t ClientBufferShardIndex(uint64_t batch_id) {
+        return batch_id % FileStorage::kClientBufferShards;
+    }
+
+    FileStorage::BatchGetResult FileStorageShareStagingBuffer(
+        FileStorage& fileStorage,
+        const std::shared_ptr<FileStorage::AllocatedBatch>& staging) {
+        return fileStorage.ShareStagingBuffer(staging, staging->pointers);
+    }
+
     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
                                size_t size) {
         fileStorage.pinned_restore_arena_allocator_ =
             ClientBufferAllocator::create(address, size);
+    }
+
+    std::shared_ptr<DelayedReadBackend> InstallDelayedReadBackend(
+        FileStorage& storage, const FileStorageConfig& config) {
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 10;
+        auto backend =
+            std::make_shared<DelayedReadBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        return backend;
+    }
+
+    // Keeps the first reader inside the flight until the other readers of the
+    // same batch have joined. A start barrier is not enough: a small object
+    // can finish before those threads are scheduled into BatchGet.
+    static void RequireColdReadWaiters(FileStorage& storage, int waiters) {
+        storage.cold_read_waiters_required_for_test_.store(
+            waiters, std::memory_order_release);
+    }
+
+    static void ClearColdReadWaiters(FileStorage& storage) {
+        storage.cold_read_waiters_required_for_test_.store(
+            0, std::memory_order_release);
     }
 
     tl::expected<void, ErrorCode> FileStorageBatchLoad(
@@ -894,6 +1280,90 @@ class FileStorageTest : public ::testing::Test {
     static tl::expected<void, ErrorCode> InitStorageBackend(
         FileStorage& fileStorage) {
         return fileStorage.storage_backend_->Init();
+    }
+
+    // Reads values of several sizes back from the offset allocator backend
+    // through FileStorage, whole and in windows, into the staging buffers
+    // FileStorage allocates for them.
+    void RunOffsetBackendLocalReadScenario(bool use_uring) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+        config.storage_filepath = data_path;
+        config.total_size_limit = 64 * 1024 * 1024;
+        config.local_buffer_size = 128 * 1024 * 1024;
+        config.use_uring = use_uring;
+        FileStorage fileStorage(config, nullptr, "localhost:9003");
+        ASSERT_TRUE(InitStorageBackend(fileStorage));
+
+        // 200 bytes is about what BatchOffloadUtil writes per key, 56960 is
+        // the KV page size reported in issue #5272 and 131072 the default of
+        // storage_backend_bench. The extents of the small values are not
+        // multiples of 4 KiB, so the records after them do not start on a
+        // page boundary.
+        constexpr size_t kSizes[] = {200,  131072, 1000, 56960,
+                                     1500, 11000,  777};
+        constexpr size_t kKeyCount = 28;
+        std::vector<std::string> keys;
+        std::vector<std::string> values;
+        std::vector<int64_t> sizes;
+        for (size_t i = 0; i < kKeyCount; ++i) {
+            std::string value(kSizes[i % std::size(kSizes)], '\0');
+            for (size_t j = 0; j < value.size(); ++j) {
+                value[j] =
+                    static_cast<char>((j * 31 + (j >> 12) + i * 131) & 0xff);
+            }
+            keys.push_back("fs_offset_key_" + std::to_string(i));
+            sizes.push_back(static_cast<int64_t>(value.size()));
+            values.push_back(std::move(value));
+
+            std::unordered_map<std::string, std::vector<Slice>> batch;
+            batch.emplace(keys.back(),
+                          std::vector<Slice>{Slice{values.back().data(),
+                                                   values.back().size()}});
+            auto stored = fileStorage.storage_backend_->BatchOffload(
+                batch, [](const std::vector<std::string>&,
+                          std::vector<StorageObjectMetadata>&) {
+                    return ErrorCode::OK;
+                });
+            ASSERT_TRUE(stored.has_value()) << stored.error();
+            ASSERT_EQ(stored.value(), 1);
+        }
+
+        // Both results stay alive, so the second batch gets other staging
+        // buffers than the first.
+        std::vector<FileStorage::LocalBatchResult> alive;
+        for (int pass = 0; pass < 2; ++pass) {
+            auto result = fileStorage.BatchGetLocal(keys, sizes);
+            ASSERT_TRUE(result) << result.error();
+            ASSERT_EQ(result->pointers.size(), keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                EXPECT_EQ(std::memcmp(reinterpret_cast<const char*>(
+                                          result->pointers[i]),
+                                      values[i].data(), values[i].size()),
+                          0)
+                    << "pass " << pass << " key " << keys[i];
+            }
+            alive.push_back(std::move(result.value()));
+        }
+
+        std::vector<int64_t> offsets;
+        std::vector<int64_t> lengths;
+        for (const auto size : sizes) {
+            offsets.push_back(size / 3);
+            lengths.push_back(std::min<int64_t>(size - size / 3, 5000));
+        }
+        auto ranges =
+            fileStorage.BatchGetLocalRanges(keys, offsets, lengths, sizes);
+        ASSERT_TRUE(ranges) << ranges.error();
+        ASSERT_EQ(ranges->pointers.size(), keys.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(
+                std::memcmp(reinterpret_cast<const char*>(ranges->pointers[i]),
+                            values[i].data() + offsets[i],
+                            static_cast<size_t>(lengths[i])),
+                0)
+                << "range of key " << keys[i];
+        }
     }
 
     struct DiskFenceOutcome {
@@ -1230,6 +1700,14 @@ class FileStorageTest : public ::testing::Test {
 
         // Put the same key again: the dangling replica must be evicted and the
         // Put must really store new data.
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         void* buf = allocator.allocate(512);
         ASSERT_NE(buf, nullptr);
         std::string updated(512, 'y');
@@ -1241,6 +1719,14 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(put.has_value())
             << "Put over a dangling replica failed: " << toString(put.error());
         allocator.deallocate(buf, 512);
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // The new data is readable through the normal Get path.
         void* read_buf = allocator.allocate(512);
@@ -1367,6 +1853,14 @@ class FileStorageTest : public ::testing::Test {
                 std::vector<std::vector<std::string>>{
                     {"mlx5_0"}, {}, {"mlx5_1"}};
         }
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         auto results = client.value()->BatchPut(keys, batched_slices, cfg);
         ASSERT_EQ(results.size(), keys.size());
         for (size_t i = 0; i < results.size(); ++i) {
@@ -1374,6 +1868,14 @@ class FileStorageTest : public ::testing::Test {
                 << "BatchPut over a dangling replica failed for " << keys[i]
                 << ": " << toString(results[i].error());
         }
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // Every key, healed or fresh, reads the new data back.
         for (const auto& key : keys) {
@@ -1419,6 +1921,10 @@ TEST_F(FileStorageTest, SkippedOffloadAllFileWritesFailReleasesSourceTasks) {
 
 TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
     RunSkippedOffloadScenario(1, true);
+}
+
+TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
+    RunOffloadLeaseScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {
@@ -1490,7 +1996,15 @@ TEST_F(FileStorageTest, UringStagingBufferUnpinnedOnDestruction) {
     }
     EXPECT_LE(PinnedKib(), pinned_before);
 }
+
+TEST_F(FileStorageTest, OffsetBackendLocalReadsWithUring) {
+    RunOffsetBackendLocalReadScenario(/*use_uring=*/true);
+}
 #endif
+
+TEST_F(FileStorageTest, OffsetBackendLocalReads) {
+    RunOffsetBackendLocalReadScenario(/*use_uring=*/false);
+}
 
 TEST_F(FileStorageTest, DistributedBackendSelectsControlPlaneFromStorageMode) {
     SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
@@ -2672,5 +3186,557 @@ TEST_F(FileStorageTest, DrainUnmountFailureKeepsLatchAndRetries) {
     ASSERT_FALSE(heartbeat_rpc.has_value());
     EXPECT_EQ(ErrorCode::SEGMENT_NOT_FOUND, heartbeat_rpc.error());
 }
+
+TEST_F(FileStorageTest, BatchGetRanges_RegistersReleasableStaging) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 128 * 1024 * 1024;
+    config.total_keys_limit = 1000;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+    ASSERT_GT(sizes.front(), 2);
+
+    const int64_t offset = 1;
+    const int64_t length = sizes.front() - 2;
+    auto result = storage.BatchGetRanges({keys.front()}, {offset}, {length},
+                                         {sizes.front()});
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->pointers.size(), 1u);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(result->pointers[0]), length),
+        batch_data.at(keys.front()).substr(offset, length));
+    EXPECT_EQ(ClientBufferBatchCount(storage), 1u);
+    EXPECT_NE(ClientBufferBatch(storage, result->batch_id), nullptr);
+    EXPECT_TRUE(ExpireClientBufferBatch(storage, result->batch_id));
+    EXPECT_TRUE(storage.ReleaseBuffer(result->batch_id));
+    EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_SerializesSameKey) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 128 * 1024 * 1024;
+    file_storage_config.total_keys_limit = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+
+    const std::string target_key = keys.front();
+    const int64_t target_size = sizes.front();
+    constexpr int kConcurrency = 8;
+
+    std::atomic<int> success_count{0};
+    std::atomic<int> started{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kConcurrency);
+
+    for (int i = 0; i < kConcurrency; ++i) {
+        threads.emplace_back([&] {
+            started.fetch_add(1);
+            while (started.load() < kConcurrency) {
+                std::this_thread::yield();
+            }
+            auto result = fileStorage.BatchGet({target_key}, {target_size});
+            if (result) {
+                fileStorage.ReleaseBuffer(result->batch_id);
+                success_count.fetch_add(1);
+            }
+        });
+    }
+
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    EXPECT_EQ(success_count.load(), kConcurrency)
+        << "All concurrent BatchGet calls should succeed";
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_DifferentKeysRunConcurrently) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 128 * 1024 * 1024;
+    file_storage_config.total_keys_limit = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_GE(keys.size(), 2u) << "Need at least 2 keys for this test";
+
+    std::atomic<int> success_count{0};
+    std::vector<std::thread> threads;
+
+    for (size_t i = 0; i < std::min(keys.size(), size_t(4)); ++i) {
+        threads.emplace_back([&, i] {
+            auto result = fileStorage.BatchGet({keys[i]}, {sizes[i]});
+            if (result) {
+                fileStorage.ReleaseBuffer(result->batch_id);
+                success_count.fetch_add(1);
+            }
+        });
+    }
+
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    EXPECT_EQ(success_count.load(),
+              static_cast<int>(std::min(keys.size(), size_t(4))))
+        << "All different-key BatchGet calls should succeed";
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_MultiKeyBatchSucceeds) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 128 * 1024 * 1024;
+    file_storage_config.total_keys_limit = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_GE(keys.size(), 2u);
+
+    auto result = fileStorage.BatchGet(keys, sizes);
+    ASSERT_TRUE(result) << "Multi-key BatchGet should succeed";
+    fileStorage.ReleaseBuffer(result->batch_id);
+}
+
+TEST_F(FileStorageTest, BatchGetLocalSharesOwnerAndPreservesPointerOrder) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.use_uring = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto backend = InstallDelayedReadBackend(storage, config);
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> data;
+    ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, data));
+    ASSERT_GE(keys.size(), 3u);
+    keys.resize(3);
+    sizes.resize(3);
+
+    constexpr size_t kReaders = 8;
+    RequireColdReadWaiters(storage, static_cast<int>(kReaders - 1));
+    std::barrier start(static_cast<std::ptrdiff_t>(kReaders));
+    std::vector<std::optional<FileStorage::LocalBatchResult>> results(kReaders);
+    std::vector<std::thread> readers;
+    for (size_t i = 0; i < kReaders; ++i) {
+        readers.emplace_back([&, i] {
+            auto requested_keys = keys;
+            auto requested_sizes = sizes;
+            if (i % 2) {
+                std::reverse(requested_keys.begin(), requested_keys.end());
+                std::reverse(requested_sizes.begin(), requested_sizes.end());
+            }
+            start.arrive_and_wait();
+            auto result =
+                storage.BatchGetLocal(requested_keys, requested_sizes);
+            if (result) results[i] = std::move(*result);
+        });
+    }
+    for (auto& reader : readers) reader.join();
+
+    // The follow-up read is a single reader. Clear the rendezvous first so
+    // its leader does not wait for waiters that will never arrive.
+    ClearColdReadWaiters(storage);
+    EXPECT_EQ(backend->loads.load(), 1u);
+    ASSERT_TRUE(results[0]);
+    for (size_t reader = 0; reader < kReaders; ++reader) {
+        ASSERT_TRUE(results[reader]);
+        ASSERT_EQ(results[reader]->pointers.size(), keys.size());
+        for (size_t index = 0; index < keys.size(); ++index) {
+            const size_t key_index =
+                reader % 2 ? keys.size() - index - 1 : index;
+            const auto pointer = results[reader]->pointers[index];
+            EXPECT_EQ(pointer, results[0]->pointers[key_index]);
+            EXPECT_EQ(std::string(reinterpret_cast<const char*>(pointer),
+                                  sizes[key_index]),
+                      data.at(keys[key_index]));
+        }
+    }
+    // Retaining consumers keeps their bytes alive, but does not cache reads.
+    auto later = storage.BatchGetLocal(keys, sizes);
+    ASSERT_TRUE(later);
+    EXPECT_EQ(backend->loads.load(), 2u);
+    EXPECT_NE(later->pointers.front(), results[0]->pointers.front());
+}
+
+TEST_F(FileStorageTest, LocalAndRpcReadsKeepSeparateStagingContracts) {
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 8 * 1024 * 1024;
+    config.use_uring = false;
+    std::vector<char> arena(64 * 1024 + 4096);
+    const auto arena_begin =
+        (reinterpret_cast<uintptr_t>(arena.data()) + 4095) & ~4095ULL;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto backend = InstallDelayedReadBackend(storage, config);
+    SetPinnedRestoreArena(storage, reinterpret_cast<void*>(arena_begin),
+                          64 * 1024);
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> data;
+    ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, data));
+    ASSERT_GE(keys.size(), 3u);
+    keys.resize(3);
+    sizes.resize(3);
+    std::optional<FileStorage::LocalBatchResult> local;
+    std::optional<FileStorage::BatchGetResult> rpc;
+    std::barrier start(2);
+    std::thread local_reader([&] {
+        start.arrive_and_wait();
+        auto result = storage.BatchGetLocal(keys, sizes);
+        if (result) local = std::move(*result);
+    });
+    std::thread rpc_reader([&] {
+        start.arrive_and_wait();
+        auto result = storage.BatchGet(keys, sizes);
+        if (result) rpc = std::move(*result);
+    });
+    local_reader.join();
+    rpc_reader.join();
+    ASSERT_TRUE(local);
+    ASSERT_TRUE(rpc);
+    EXPECT_EQ(backend->loads.load(), 2u);
+    ASSERT_EQ(local->pointers.size(), keys.size());
+    ASSERT_EQ(rpc->pointers.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        EXPECT_GE(local->pointers[i], arena_begin);
+        EXPECT_LT(local->pointers[i], arena_begin + 64 * 1024);
+        EXPECT_TRUE(rpc->pointers[i] < arena_begin ||
+                    rpc->pointers[i] >= arena_begin + 64 * 1024);
+        for (const auto pointer : {local->pointers[i], rpc->pointers[i]}) {
+            EXPECT_EQ(
+                std::string(reinterpret_cast<const char*>(pointer), sizes[i]),
+                data.at(keys[i]));
+        }
+    }
+    EXPECT_TRUE(storage.ReleaseBuffer(rpc->batch_id));
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_SameMultiKeyBatchShared) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 128 * 1024 * 1024;
+    file_storage_config.total_keys_limit = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_GE(keys.size(), 3u);
+
+    keys.resize(3);
+    sizes.resize(3);
+    constexpr int kConcurrency = 16;
+    RequireColdReadWaiters(fileStorage, kConcurrency - 1);
+    std::atomic<int> started{0};
+    std::atomic<int> success_count{0};
+    std::vector<uint64_t> first_key_pointers(kConcurrency, 0);
+    std::vector<std::thread> threads;
+    threads.reserve(kConcurrency);
+
+    for (int reader = 0; reader < kConcurrency; ++reader) {
+        threads.emplace_back([&, reader] {
+            std::vector<std::string> reader_keys;
+            std::vector<int64_t> reader_sizes;
+            for (size_t offset = 0; offset < keys.size(); ++offset) {
+                const size_t index = (reader + offset) % keys.size();
+                reader_keys.push_back(keys[index]);
+                reader_sizes.push_back(sizes[index]);
+            }
+
+            started.fetch_add(1);
+            while (started.load() < kConcurrency) {
+                std::this_thread::yield();
+            }
+            auto result = fileStorage.BatchGet(reader_keys, reader_sizes);
+            if (!result) return;
+            ASSERT_EQ(result->pointers.size(), reader_keys.size());
+            for (size_t i = 0; i < reader_keys.size(); ++i) {
+                const auto* data =
+                    reinterpret_cast<const char*>(result->pointers[i]);
+                EXPECT_EQ(std::string(data, reader_sizes[i]),
+                          batch_data.at(reader_keys[i]));
+                if (reader_keys[i] == keys.front()) {
+                    first_key_pointers[reader] = result->pointers[i];
+                }
+            }
+            fileStorage.ReleaseBuffer(result->batch_id);
+            success_count.fetch_add(1);
+        });
+    }
+
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    ASSERT_EQ(success_count.load(), kConcurrency);
+    size_t largest_shared_group = 0;
+    for (int i = 0; i < kConcurrency; ++i) {
+        size_t shared_group = 0;
+        for (int j = 0; j < kConcurrency; ++j) {
+            if (first_key_pointers[j] == first_key_pointers[i]) {
+                ++shared_group;
+            }
+        }
+        largest_shared_group = std::max(largest_shared_group, shared_group);
+    }
+    EXPECT_GT(largest_shared_group, 1u)
+        << "At least 2 reordered readers should share one staging batch";
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_StagingSharingVerification) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = 128 * 1024 * 1024;
+    file_storage_config.total_keys_limit = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+
+    const std::string target_key = keys.front();
+    const int64_t target_size = sizes.front();
+    const std::string& expected_data = batch_data.at(target_key);
+    constexpr int kConcurrency = 16;
+    RequireColdReadWaiters(fileStorage, kConcurrency - 1);
+
+    std::atomic<int> success_count{0};
+    std::atomic<int> started{0};
+    std::vector<uint64_t> batch_ids(kConcurrency, 0);
+    std::vector<uint64_t> staging_ptrs(kConcurrency, 0);
+    std::vector<std::thread> threads;
+    threads.reserve(kConcurrency);
+
+    for (int i = 0; i < kConcurrency; ++i) {
+        threads.emplace_back([&, i] {
+            started.fetch_add(1);
+            while (started.load() < kConcurrency) {
+                std::this_thread::yield();
+            }
+            auto result = fileStorage.BatchGet({target_key}, {target_size});
+            if (!result) return;
+            ASSERT_EQ(result->pointers.size(), 1u);
+            batch_ids[i] = result->batch_id;
+            staging_ptrs[i] = result->pointers[0];
+
+            // Verify data correctness: read from staging pointer. The reader
+            // still holds its own batch id here, so the staging buffer cannot
+            // be recycled underneath it even if the other readers are done.
+            auto* data_ptr = reinterpret_cast<const char*>(result->pointers[0]);
+            std::string actual(data_ptr, target_size);
+            EXPECT_EQ(actual, expected_data)
+                << "Data mismatch for batch_id=" << result->batch_id;
+
+            fileStorage.ReleaseBuffer(result->batch_id);
+            success_count.fetch_add(1);
+        });
+    }
+
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    EXPECT_EQ(success_count.load(), kConcurrency)
+        << "All concurrent BatchGet calls should succeed";
+
+    // Staging sharing now shows up as several batch ids backed by one staging
+    // buffer: every reader releases its own id, and the memory returns to the
+    // pool when the last id goes away.
+    std::unordered_set<uint64_t> distinct_ids(batch_ids.begin(),
+                                              batch_ids.end());
+    EXPECT_EQ(distinct_ids.size(), static_cast<size_t>(kConcurrency))
+        << "Every reader should get its own batch id";
+
+    size_t largest_group = 0;
+    for (int i = 0; i < kConcurrency; ++i) {
+        size_t group = 0;
+        for (int j = 0; j < kConcurrency; ++j) {
+            if (staging_ptrs[j] == staging_ptrs[i]) group++;
+        }
+        largest_group = std::max(largest_group, group);
+    }
+    LOG(INFO) << "Staging sharing results: " << kConcurrency << " readers used "
+              << distinct_ids.size() << " batch ids, " << largest_group
+              << " of them shared one staging buffer";
+    EXPECT_GT(largest_group, 1u)
+        << "At least 2 readers should share the same staging buffer";
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_LastReleaseFreesSharedStaging) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    constexpr int64_t kBufferSize = 1024 * 1024;
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = kBufferSize;
+    config.total_keys_limit = 1000;
+    config.use_uring = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+
+    const auto& key = keys.front();
+    const auto size = sizes.front();
+    auto first = storage.BatchGet({key}, {size});
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->pointers.size(), 1u);
+    auto staging = ClientBufferBatch(storage, first->batch_id);
+    ASSERT_NE(staging, nullptr);
+
+    // Register a second lease on the same staging buffer, then let the
+    // registered batch IDs own the buffer for the rest of the test.
+    auto last = FileStorageShareStagingBuffer(storage, staging);
+    staging.reset();
+    ASSERT_NE(first->batch_id, last.batch_id);
+    ASSERT_EQ(first->pointers, last.pointers);
+    ASSERT_EQ(ClientBufferBatchCount(storage), 2u);
+
+    ASSERT_TRUE(storage.ReleaseBuffer(first->batch_id));
+    EXPECT_EQ(ClientBufferBatchCount(storage), 1u);
+
+    const std::vector<std::string> probe_keys = {key};
+    const std::vector<int64_t> probe_sizes = {kBufferSize};
+    auto probe = FileStorageAllocateBatch(storage, probe_keys, probe_sizes);
+    ASSERT_FALSE(probe);
+    EXPECT_EQ(probe.error(), ErrorCode::BUFFER_OVERFLOW);
+    const auto* data = reinterpret_cast<const char*>(last.pointers.front());
+    EXPECT_EQ(std::string(data, size), batch_data.at(key));
+
+    ASSERT_TRUE(storage.ReleaseBuffer(last.batch_id));
+    EXPECT_FALSE(storage.ReleaseBuffer(last.batch_id));
+    EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+    EXPECT_TRUE(FileStorageAllocateBatch(storage, probe_keys, probe_sizes))
+        << "The last release should return staging memory to the pool";
+}
+
+TEST_F(FileStorageTest, BatchGetSingleflight_AliasLeasesAreIndependent) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    constexpr int64_t kBufferSize = 1024 * 1024;
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.local_buffer_size = kBufferSize;
+    file_storage_config.total_keys_limit = 1000;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(fileStorage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+
+    auto leader = fileStorage.BatchGet({keys.front()}, {sizes.front()});
+    ASSERT_TRUE(leader);
+    auto staging = ClientBufferBatch(fileStorage, leader->batch_id);
+    ASSERT_NE(staging, nullptr);
+
+    auto alias = FileStorageShareStagingBuffer(fileStorage, staging);
+    ASSERT_NE(ClientBufferShardIndex(leader->batch_id),
+              ClientBufferShardIndex(alias.batch_id));
+    ASSERT_EQ(ClientBufferBatchCount(fileStorage), 2u);
+    staging.reset();
+
+    // Expiring the leader must not expire an alias in another shard. The
+    // alias started its own lease window when it joined the shared staging
+    // buffer, and its shard mutex cannot protect a deadline stored on the
+    // shared AllocatedBatch.
+    ASSERT_TRUE(ExpireClientBufferBatch(fileStorage, leader->batch_id));
+    const std::vector<std::string> probe_key = {keys.front()};
+    const std::vector<int64_t> probe_size = {kBufferSize};
+    auto probe = FileStorageAllocateBatch(fileStorage, probe_key, probe_size);
+    ASSERT_FALSE(probe);
+    EXPECT_EQ(probe.error(), ErrorCode::BUFFER_OVERFLOW);
+
+    EXPECT_FALSE(fileStorage.ReleaseBuffer(leader->batch_id))
+        << "The expired leader entry should have been collected";
+    EXPECT_TRUE(fileStorage.ReleaseBuffer(alias.batch_id))
+        << "The alias has an independent, unexpired lease";
+    EXPECT_EQ(ClientBufferBatchCount(fileStorage), 0u);
+}
+
+TEST_F(FileStorageTest,
+       BatchGetSingleflight_AbandonedReaderDoesNotLeakStaging) {
+    std::vector<std::string> keys;
+    std::vector<int64_t> sizes;
+    std::unordered_map<std::string, std::string> batch_data;
+
+    constexpr int64_t kBufferSize = 1024 * 1024;
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = kBufferSize;
+    config.total_keys_limit = 1000;
+    config.use_uring = false;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    ASSERT_TRUE(FileStorageBatchOffload(storage, keys, sizes, batch_data));
+    ASSERT_FALSE(keys.empty());
+
+    const auto& key = keys.front();
+    auto first = storage.BatchGet({key}, {sizes.front()});
+    ASSERT_TRUE(first);
+    auto staging = ClientBufferBatch(storage, first->batch_id);
+    ASSERT_NE(staging, nullptr);
+    auto second = FileStorageShareStagingBuffer(storage, staging);
+    staging.reset();
+    ASSERT_NE(first->batch_id, second.batch_id);
+    ASSERT_EQ(first->pointers, second.pointers);
+    ASSERT_EQ(ClientBufferBatchCount(storage), 2u);
+
+    // A whole-pool allocation drives eager GC while the abandoned leases
+    // still own the shared staging buffer.
+    const std::vector<std::string> probe_keys = {key};
+    const std::vector<int64_t> probe_sizes = {kBufferSize};
+    auto probe = FileStorageAllocateBatch(storage, probe_keys, probe_sizes);
+    ASSERT_FALSE(probe);
+    EXPECT_EQ(probe.error(), ErrorCode::BUFFER_OVERFLOW);
+    EXPECT_EQ(ClientBufferBatchCount(storage), 2u);
+
+    ASSERT_TRUE(ExpireClientBufferBatch(storage, first->batch_id));
+    ASSERT_TRUE(ExpireClientBufferBatch(storage, second.batch_id));
+    EXPECT_TRUE(FileStorageAllocateBatch(storage, probe_keys, probe_sizes))
+        << "Expired leases should return staging memory to the pool";
+    EXPECT_EQ(ClientBufferBatchCount(storage), 0u);
+}
+
+class FileStorageReclaimTest
+    : public FileStorageTest,
+      public ::testing::WithParamInterface<ReclaimCase> {};
+
+TEST_P(FileStorageReclaimTest, Scenario) { RunReclaimScenario(GetParam()); }
+
+std::string ReclaimCaseName(const ::testing::TestParamInfo<ReclaimCase>& info) {
+    constexpr const char* kNames[] = {
+        "DeletesBucketOfRemovedObject", "OffloadsRePutKeyAfresh",
+        "KeepsLiveCopyOnRetriedTask",   "WaitsForRescanAfterSegmentLoss",
+        "ReopensAfterRemountRescan",    "PassFailsWhenQueryFails",
+        "DisabledOnNonEmptyDirectory",  "RunsWhenOffloadFails"};
+    return kNames[static_cast<int>(info.param)];
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Reclaim, FileStorageReclaimTest,
+    ::testing::Values(ReclaimCase::kRemoved, ReclaimCase::kRePut,
+                      ReclaimCase::kRetriedTask, ReclaimCase::kSegmentLost,
+                      ReclaimCase::kSegmentRemounted, ReclaimCase::kQueryFails,
+                      ReclaimCase::kExistingData, ReclaimCase::kOffloadFails),
+    ReclaimCaseName);
 
 }  // namespace mooncake
