@@ -113,6 +113,10 @@ def format_pct(value):
     return None if value is None else round(value, 3)
 
 
+def describe_spread(spread):
+    return "unknown" if spread is None else f"{spread:.2f}%"
+
+
 def pct_increase(base, cur):
     if base <= 0:
         return None
@@ -281,13 +285,13 @@ def main():
                 reasons.append(
                     f"{op} p50 moved {p50_inc:.2f}% "
                     f"(limit {args.max_p50_increase_pct:.2f}%, "
-                    f"spread {format_pct(p50_spread)})"
+                    f"spread {describe_spread(p50_spread)})"
                 )
             if p99_verdict != PASS:
                 reasons.append(
                     f"{op} p99 moved {p99_inc:.2f}% "
                     f"(limit {args.max_p99_increase_pct:.2f}%, "
-                    f"spread {format_pct(p99_spread)})"
+                    f"spread {describe_spread(p99_spread)})"
                 )
         else:
             advisory_ops.append(op)
@@ -362,8 +366,16 @@ def main():
         "baseline_skipped_ops": baseline.get("skipped_ops", 0),
         "current_skipped_ops": current.get("skipped_ops", 0),
         "rps_ok": rps_verdict == PASS,
-        "p50_ok": all(m["p50_verdict"] != REGRESSION for m in op_metrics.values()),
-        "p99_ok": all(m["p99_verdict"] != REGRESSION for m in op_metrics.values()),
+        "p50_ok": all(
+            metric["p50_verdict"] != REGRESSION
+            for metric in op_metrics.values()
+            if metric["gated"]
+        ),
+        "p99_ok": all(
+            metric["p99_verdict"] != REGRESSION
+            for metric in op_metrics.values()
+            if metric["gated"]
+        ),
     }
     print(json.dumps(result, indent=2))
     return {

@@ -289,6 +289,8 @@ class TestGate(unittest.TestCase):
         out = json.loads(proc.stdout)
         self.assertEqual(out["gated_ops"], ["put", "exist"])
         self.assertEqual(out["advisory_ops"], ["get"])
+        self.assertTrue(out["p50_ok"])
+        self.assertTrue(out["p99_ok"])
 
     def test_rejects_plan_mismatch_and_malformed_fields(self):
         base = sample_report()
