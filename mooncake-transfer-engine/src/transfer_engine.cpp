@@ -214,7 +214,9 @@ int TransferEngine::enableMemoryRegistrationReuse() {
 int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
-                                        bool update_metadata) {
+                                        bool update_metadata,
+                                        bool require_remote_export) {
+    if (require_remote_export) return ERR_NOT_IMPLEMENTED;
     return impl_->registerLocalMemory(addr, length, location, remote_accessible,
                                       update_metadata);
 }
