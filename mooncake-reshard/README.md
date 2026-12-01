@@ -28,11 +28,11 @@ placement of a model-weight generation. It contains:
 
 - a `ParallelTopology` with TP, PP, EP, and DP sizes plus the selected
   participants;
-- per-tensor `SplitAxis(kind, dim)`, `ReplicatedAxis(kind)`, and
+- per-tensor `SplitAxis(kind, dim)`, `FlatSplitAxis("dp")`, `ReplicatedAxis(kind)`, and
   `OwnershipAxis(kind)` entries that distinguish logical sharding, complete
   replicas, and ownership;
-- canonical `TensorDescriptor` values whose only shard representation is
-  `shard_dims`;
+- canonical `TensorDescriptor` values whose `shard_dims` records rectangular
+  split dimensions, with flat element sharding declared by `FlatSplitAxis`;
 - one `WeightPlacementPart` for every selected participant;
 - canonical global tensor descriptors and N-D logical fragments;
 - a placement ID and digest computed after the complete part set validates.
@@ -48,6 +48,69 @@ Framework adapters first construct address-free `WeightPlacementPart` values.
 A collection barrier assembles the complete participant set and validates
 logical tensor coverage. The logical planner does not consume GPU addresses or
 allocation metadata.
+
+### HSDP and flat DP shards
+
+`SplitAxis("dp", dim=0)` declares rectangular DP sharding. A split axis may
+also declare `replicas` and `replica_order`, for example:
+
+```python
+SplitAxis("dp", dim=0, replicas=2, replica_order="replica_major")
+```
+
+For an axis of size `N`, `R = replicas` must divide `N`, and `S = N // R`
+is the shard count. `shard_major` maps rank to `(rank // R, rank % R)`;
+`replica_major` maps rank to `(rank % S, rank // S)`. The pair is
+`(shard, replica)`. Every logical replica must cover the full tensor, and
+corresponding shards must have identical logical coverage. Fragment tiling
+may differ. The complete topology inventory must include all declared split
+ranks, including ranks whose local interval for a particular parameter is
+empty. Selecting a subset of HSDP replicas requires declaring a new topology
+and matching replica count; omitting participants does not reduce `replicas`.
+
+Use `FlatSplitAxis("dp", replicas=..., replica_order=...)` when a framework
+partitions C-order elements rather than a logical dimension. Keep the original
+N-D `global_shape`, tensor ID, dtype, and layout fingerprint. Flat axes do not
+add a dimension to `shard_dims`; that tuple contains only rectangular split
+dimensions. The SDK lowers flat intervals into ordinary placement boxes:
+
+```python
+from mooncake.reshard.weight import FlatSplitAxis, flat_interval_fragments
+
+# tensor.global_shape == (3, 5), tensor.parallel_axes == (FlatSplitAxis("dp"),)
+boxes_and_offsets = flat_interval_fragments(
+    tensor, rank=rank, start=0, end=8,
+    storage_offset_bytes=16, storage_nbytes=16 + 8 * tensor.itemsize + 32,
+)
+# Boxes: offset (0, 0), shape (1, 5); offset (1, 0), shape (1, 3).
+# Returned byte offsets start at 16 and 16 + 5 * tensor.itemsize.
+```
+
+Each returned pair contains a `PlacementFragment` and its allocation-relative
+byte offset. Bind it to `storage_address + offset` with canonical strides for
+that box, retaining the backing allocation's address and size. The helper
+copies no payload and excludes padding from logical coverage. Empty intervals
+return no fragments; retain their participants in `ParallelTopology`.
+If an executor has no fragments for any parameter, skip its local transfer
+invocation. `plan_placement_transfer_to_local_target` requires a nonempty local
+inventory; the complete global plan and Store upload/load can include empty
+participants. A participant with other parameters can simply omit this
+parameter's empty shard.
+
+For ZeRO-style flat shards within TP or EP, supply `region_offset` and
+`region_shape` for the local rectangular region. `start` and `end` refer to
+that region's C-order element sequence; the first local element is bound at
+`storage_offset_bytes`. Declare the other axis with the existing `SplitAxis`.
+One DP flat axis is supported per tensor; each other split coordinate must
+own a rectangular region. Automatic framework buffer extraction, reordered
+flat elements, and arbitrary composite views remain adapter responsibilities.
+
+Direct planning chooses one complete source replica for all shards of a
+target replica. Store uploads use the same complete source units, exclude
+internally mixed lease generations, and reject otherwise complete units at
+different generations. Stored snapshots retain the original N-D descriptors
+and can load into rectangular, flat, or HSDP placements. Default split fields
+are omitted from canonical JSON and identity, preserving existing manifests.
 
 An alias group may span placement parts. `WeightPlacementManifest` performs the
 global check after collection: every alias member must be in the complete
