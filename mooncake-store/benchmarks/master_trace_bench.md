@@ -233,11 +233,11 @@ traces and one is the original single-node capture:
 
 | Profile | Trace | Read share | Use |
 |---|---|---|---|
-| `fast25-toolagent` (default) | `FAST25-release/traces/toolagent_trace.jsonl` | 50% of batches, 48% of keys | agent traffic; eviction regression |
-| `fast25-synthetic` | `FAST25-release/traces/synthetic_trace.jsonl` | 30% of batches, 46% of keys | synthetic prefix-reuse traffic |
-| `fast25-conversation` | `FAST25-release/traces/conversation_trace.jsonl` | 50% of batches, 70% of keys | multi-turn conversation traffic |
+| `fast25-toolagent` (default) | `FAST25-release/traces/toolagent_trace.jsonl` | 50% of batches, 55% of keys | agent traffic; eviction regression |
+| `fast25-synthetic` | `FAST25-release/traces/synthetic_trace.jsonl` | 30% of batches, 59% of keys | synthetic prefix-reuse traffic |
+| `fast25-conversation` | `FAST25-release/traces/conversation_trace.jsonl` | 50% of batches, 36% of keys | multi-turn conversation traffic |
 | `qwen-bailian-tob` | `qwen_traceB_blksz_16.jsonl` from `alibaba-edu/qwen-bailian-usagetraces-anon` (Apache 2.0) | 51% of batches, 54% of keys | production task-automation traffic |
-| `freeinference-agent` | `release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst` from `harvardMadsys/freeinference_agentic_trace` (CC BY 4.0) | 33% of batches, 79% of keys | read-dominant agent sessions |
+| `freeinference-agent` | `release/2026-08-30_2026-09-05/traces/2026-08-30.jsonl.zst` from `harvardMadsys/freeinference_agentic_trace` (CC BY 4.0) | 35% of batches, 82% of keys | read-dominant agent sessions |
 | `qwen3.5-9b-coldfill` | private HiCache capture | 5% of batches | cold-fill write path; 100M-key fill |
 
 Read share is the per-batch probability the plan uses (`read_hit_ratio`); the
@@ -271,10 +271,12 @@ profile targets; every batch is scaled by their ratio, because the plan issues
 one operation per page. `--keys-per-clone` pins the clone so a profile's size
 does not drift with the trace, and `--global-share` sizes the replay cache as a
 share of the distinct keys (`1.0` keeps every key, and then no earlier write is
-ever re-issued). `--timestamp-unit {s,ms,us}` matches the trace's clock,
-`--limit-sessions` caps how much of a session trace is replayed, and
-`--max-batch-keys` splits a request that would otherwise become one enormous
-batch (the FreeInference agent trace has requests with 16,437 blocks):
+ever re-issued). `--timestamp-unit {s,ms,us}` matches the trace's clock
+(Bailian's clock is in seconds; FAST'25 and FreeInference are in
+milliseconds), `--limit-sessions` caps how much of a session trace is
+replayed, and `--max-batch-keys` splits a request that would otherwise become
+one enormous batch (the FreeInference agent trace has requests with 16,437
+blocks):
 
 ```bash
 python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
@@ -292,8 +294,20 @@ routing keyed on `--session-field`, and a global L3 LRU of `--global-share`
 (50%). A request's node-local prefix hits are absorbed by the node and never
 reach L3; only the suffix the node cannot serve is looked up in the L3, and a
 block counts as a write only when the L3 also evicted it. That is the traffic
-the L3 Master actually sees. The FAST25 traces carry no session id, so they
-support the gateway replay only.
+the L3 Master actually sees. A session trace is merged across sessions by
+`start_ms` before any gap is measured, so `arrival_us` is the cluster
+inter-arrival rather than one conversation's turn think time. The FAST25 traces
+carry no session id, so they support the gateway replay only.
+
+The Bailian trace is a flat `hash_ids` file whose clock is in seconds:
+
+```bash
+python3 mooncake-store/benchmarks/tools/trace_to_profile.py \
+  --trace qwen_traceB_blksz_16.jsonl \
+  --name qwen-bailian-tob --out mooncake-store/benchmarks/profiles \
+  --trace-block-tokens 16 --page-tokens 64 --global-share 0.5 \
+  --keys-per-clone 1000000 --timestamp-unit s
+```
 
 Every read and every write issues a `BatchExistKey` first, so `Get` is about 23%
 of all operations on `fast25-toolagent` and under 3% on the cold-fill profile.

@@ -154,6 +154,7 @@ class TestProfiles(unittest.TestCase):
             "fast25-toolagent": (0.45, 0.55),
             "fast25-synthetic": (0.25, 0.35),
             "fast25-conversation": (0.45, 0.55),
+            "qwen-bailian-tob": (0.45, 0.65),
             "freeinference-agent": (0.28, 0.38),
         }
         for name, (low, high) in expected.items():
@@ -593,6 +594,38 @@ class TestConverter(unittest.TestCase):
             self.assertEqual(provenance["rows"], 5)
             self.assertEqual(provenance["trace_block_tokens"], 64)
             self.assertGreater(profile["read_hit_ratio"], 0)
+
+    def test_freeinference_requests_are_sorted_across_sessions(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_session_trace(td)
+            rows = CONVERTER.read_rows(trace, "freeinference", None, 0)
+            stamps = [row["timestamp"] for row, _ in rows]
+            # Sessions are interleaved on the block-level replay and on the
+            # arrival gaps, so one session's turns must not stay grouped.
+            self.assertEqual(stamps, [0, 500, 1000, 2000, 3000])
+
+    def test_global_share_one_still_sizes_the_l3(self):
+        with tempfile.TemporaryDirectory() as td:
+            trace = self.write_session_trace(td)
+            out = Path(td) / "profiles"
+            completed = self.run_converter(
+                trace,
+                out,
+                "--format",
+                "freeinference",
+                "--l3-filter",
+                "--sticky",
+                "1.0",
+                "--global-share",
+                "1.0",
+                "--max-keys",
+                "1000",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            profile = json.loads((out / "tiny-trace.json").read_text(encoding="utf-8"))
+            # Every block of the fixture is written once; a capacity clamped to
+            # one key would count the repeated turns as writes again.
+            self.assertEqual(profile["provenance"]["replay_write_keys"], 8)
 
     def test_timestamp_unit_scales_the_arrival_gaps(self):
         with tempfile.TemporaryDirectory() as td:

@@ -259,10 +259,10 @@
     }
   ],
   "arrival_us": {
-    "intra_burst_p50": 29,
-    "intra_burst_p99": 204,
+    "intra_burst_p50": 29000,
+    "intra_burst_p99": 204000,
     "burst_gap_prob": 0.0665,
-    "burst_gap_us": 204
+    "burst_gap_us": 204000
   },
   "block_tokens": 64,
   "provenance": {
@@ -274,7 +274,7 @@
     "trace_sha256": "68e3f98e2d601d60d0abf4b89bc8a3654372abab7b1cde6373a13d0054379d59",
     "rows": 172800,
     "format": "flat",
-    "timestamp_unit": "ms",
+    "timestamp_unit": "s",
     "session_limit": null,
     "max_batch_keys": null,
     "trace_block_tokens": 16,
@@ -282,6 +282,8 @@
     "page_scale": 0.25,
     "keys_per_clone": 1000000,
     "replay_write_keys": 1161563,
+    "read_batches": 170425,
+    "write_batches": 165453,
     "read_share_key": 0.5412,
     "read_share_batch": 0.5074,
     "read_share_req": 0.5074,

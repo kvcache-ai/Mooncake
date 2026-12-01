@@ -286,6 +286,8 @@
     "page_scale": 8.0,
     "keys_per_clone": 1000000,
     "replay_write_keys": 400912,
+    "read_batches": 1647,
+    "write_batches": 3809,
     "read_share_key": 0.5888,
     "read_share_batch": 0.3019,
     "read_share_req": 0.3019,

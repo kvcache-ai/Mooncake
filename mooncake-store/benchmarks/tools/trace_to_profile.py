@@ -76,7 +76,32 @@ def collect_requests(node, session_id, out):
 def read_rows(path, input_format, session_field, limit):
     # Yields (row, blocks): one request per row, blocks in trace-block units.
     with open_trace(path) as handle:
-        sessions = 0
+        if input_format == "freeinference":
+            # Inter-arrival is a property of the cluster, so the requests of
+            # every session are merged before any gap is measured: sorting one
+            # session at a time reports turn think time instead.
+            collected = []
+            sessions = 0
+            for number, line in enumerate(handle, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as error:
+                    fail(f"{path}:{number}: invalid JSON: {error}")
+                requests = []
+                collect_requests(row, row.get("session_id"), requests)
+                if not requests:
+                    fail(f"{path}:{number}: session has no requests")
+                collected.extend(requests)
+                sessions += 1
+                if limit and sessions >= limit:
+                    break
+            collected.sort(key=lambda entry: (entry[0] is None, entry[0] or 0))
+            for stamp, session_id, blocks in collected:
+                yield {"timestamp": stamp, "session": session_id}, blocks
+            return
         for number, line in enumerate(handle, 1):
             line = line.strip()
             if not line:
@@ -85,18 +110,6 @@ def read_rows(path, input_format, session_field, limit):
                 row = json.loads(line)
             except json.JSONDecodeError as error:
                 fail(f"{path}:{number}: invalid JSON: {error}")
-            if input_format == "freeinference":
-                requests = []
-                collect_requests(row, row.get("session_id"), requests)
-                if not requests:
-                    fail(f"{path}:{number}: session has no requests")
-                sessions += 1
-                requests.sort(key=lambda entry: (entry[0] is None, entry[0]))
-                for stamp, session_id, blocks in requests:
-                    yield {"timestamp": stamp, "session": session_id}, blocks
-                if limit and sessions >= limit:
-                    return
-                continue
             blocks = row.get("hash_ids")
             if not isinstance(blocks, list) or not blocks:
                 fail(f"{path}:{number}: hash_ids must be a non-empty list")
@@ -429,6 +442,8 @@ def build_profile(args, stats):
             "page_scale": round(args.page_scale, 4),
             "keys_per_clone": args.keys_per_clone or None,
             "replay_write_keys": write_keys,
+            "read_batches": read_batches,
+            "write_batches": write_batches,
             "read_share_key": round(read_keys / total_keys, 4) if total_keys else 0.0,
             "read_share_batch": round(batch_ratio, 4),
             "read_share_req": round(
@@ -462,7 +477,7 @@ def describe(args, profile):
     provenance = profile["provenance"]
     fit = {
         "requests": provenance["rows"],
-        "read_batches": None,
+        "read_batches": provenance["read_batches"],
         "read_share_req": provenance["read_share_req"],
         "read_share_key": provenance["read_share_key"],
         "read_hit_ratio": profile["read_hit_ratio"],
@@ -607,7 +622,9 @@ def main():
     if args.trace_block_tokens == 0:
         args.trace_block_tokens = measure_trace_block_tokens(args)
     args.page_scale = args.trace_block_tokens / args.page_tokens
-    if args.global_share < 1.0 and not args.l3_capacity:
+    # The L3 filter needs a capacity for its LRUs even at --global-share 1.0,
+    # where the gateway view would be unbounded.
+    if (args.l3_filter or args.global_share < 1.0) and not args.l3_capacity:
         args.l3_capacity = count_distinct(
             read_rows(args.trace, args.format, args.session_field, 0)
         )
