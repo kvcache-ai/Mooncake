@@ -1600,7 +1600,7 @@ void* MultiTransport::getBaseAddr() {
 
 void MultiTransport::trackLiveBatch(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
-    std::lock_guard<std::mutex> guard(shard.mu);
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
     // Bump before the insert so a concurrent memoryBusy that already
     // scanned this shard observes the epoch change under the confirm locks.
     live_batch_epoch_.fetch_add(1, std::memory_order_release);
@@ -1609,14 +1609,14 @@ void MultiTransport::trackLiveBatch(BatchID batch_id) {
 
 void MultiTransport::untrackLiveBatch(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
-    std::lock_guard<std::mutex> guard(shard.mu);
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
     live_batch_epoch_.fetch_add(1, std::memory_order_release);
     shard.batches.erase(batch_id);
 }
 
 void MultiTransport::beginQuiescePublish(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
-    std::lock_guard<std::mutex> guard(shard.mu);
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     batch_desc.quiesce_publishing = true;
 }
@@ -1625,13 +1625,40 @@ void MultiTransport::commitQuiesceSpans(BatchID batch_id,
                                         const BatchDesc::QuiesceSpan* spans,
                                         size_t span_count) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
-    std::lock_guard<std::mutex> guard(shard.mu);
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
     auto& batch_desc = *((BatchDesc*)(batch_id));
+    pruneSettledQuiesceSpans(batch_desc);
     if (span_count > 0) {
         auto& dst = batch_desc.quiesce_spans;
         dst.insert(dst.end(), spans, spans + span_count);
     }
     batch_desc.quiesce_publishing = false;
+}
+
+void MultiTransport::pruneSettledQuiesceSpans(BatchDesc& batch_desc) {
+    auto& spans = batch_desc.quiesce_spans;
+    size_t keep = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto span = spans[i];
+        if (span.task_index >= batch_desc.task_list.size()) continue;
+        const auto& task = batch_desc.task_list[span.task_index];
+        const uint64_t posted =
+            __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
+        bool on_wire = true;
+        if (posted == 0) {
+            on_wire =
+                __atomic_load_n(&task.quiesce_settled, __ATOMIC_ACQUIRE) == 0;
+        } else {
+            const uint64_t ok =
+                __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
+            const uint64_t bad =
+                __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+            on_wire = ok + bad < posted;
+        }
+        if (!on_wire) continue;
+        spans[keep++] = span;
+    }
+    if (keep != spans.size()) spans.resize(keep);
 }
 
 void MultiTransport::settleQuiesceTasks(BatchID batch_id, size_t task_base) {
@@ -1644,26 +1671,23 @@ void MultiTransport::settleQuiesceTasks(BatchID batch_id, size_t task_base) {
 
 void MultiTransport::cancelQuiescePublish(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
-    std::lock_guard<std::mutex> guard(shard.mu);
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     batch_desc.quiesce_publishing = false;
 }
 
 bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
-                                             size_t length) {
+                                             size_t length, bool prune) {
     if (!batch_id || batch_id == (BatchID)ERR_MEMORY) return false;
     auto& batch_desc = *((BatchDesc*)(batch_id));
     // Caller holds this batch's shard lock. A submit in progress has not
     // installed spans yet; treat it as busy so we never read a growing
     // task_list or a caller-owned TransferRequest.
     if (batch_desc.quiesce_publishing) return true;
+    if (prune) pruneSettledQuiesceSpans(batch_desc);
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(addr);
     const uintptr_t a1 = length ? (a0 + length) : (a0 + 1);
-    auto& spans = batch_desc.quiesce_spans;
-    size_t keep = 0;
-    bool hit = false;
-    for (size_t i = 0; i < spans.size(); ++i) {
-        const auto span = spans[i];
+    for (const auto& span : batch_desc.quiesce_spans) {
         if (span.task_index >= batch_desc.task_list.size()) continue;
         const auto& task = batch_desc.task_list[span.task_index];
         // Slice counters and quiesce_settled are only published with atomic
@@ -1683,38 +1707,51 @@ bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
             on_wire = ok + bad < posted;
         }
         if (!on_wire) continue;
-        spans[keep++] = span;
         const uintptr_t s1 = span.addr + (span.length ? span.length : 1);
-        if (span.addr < a1 && a0 < s1) hit = true;
+        if (span.addr < a1 && a0 < s1) return true;
     }
-    if (keep != spans.size()) spans.resize(keep);
-    return hit;
+    return false;
 }
 
 bool MultiTransport::memoryBusy(void* addr, size_t length) {
     const uint64_t epoch_before =
         live_batch_epoch_.load(std::memory_order_acquire);
-    auto shard_hits = [&](LiveBatchShard& shard) {
+    auto shard_hits_shared = [&](LiveBatchShard& shard) {
         for (BatchID batch_id : shard.batches) {
-            if (memoryReferencedByBatch(batch_id, addr, length)) return true;
+            if (memoryReferencedByBatch(batch_id, addr, length,
+                                        /*prune=*/false))
+                return true;
+        }
+        return false;
+    };
+    auto shard_hits_unique = [&](LiveBatchShard& shard) {
+        for (BatchID batch_id : shard.batches) {
+            if (memoryReferencedByBatch(batch_id, addr, length,
+                                        /*prune=*/true))
+                return true;
         }
         return false;
     };
     for (auto& shard : live_batch_shards_) {
-        std::lock_guard<std::mutex> guard(shard.mu);
-        if (shard_hits(shard)) return true;
+        std::shared_lock<std::shared_mutex> guard(shard.mu);
+        if (shard_hits_shared(shard)) return true;
     }
-    // Hold every shard so track/untrack cannot race the epoch check. An
-    // unchanged epoch means the first pass already saw every live batch.
-    std::unique_lock<std::mutex> locks[kLiveBatchShards];
+    // Unique locks so track/untrack cannot race the epoch check, and so
+    // prune is allowed. Unchanged epoch => first pass already saw every
+    // live batch; still prune settled spans while we hold the locks.
+    std::unique_lock<std::shared_mutex> locks[kLiveBatchShards];
     for (size_t i = 0; i < kLiveBatchShards; ++i) {
-        locks[i] = std::unique_lock<std::mutex>(live_batch_shards_[i].mu);
+        locks[i] =
+            std::unique_lock<std::shared_mutex>(live_batch_shards_[i].mu);
     }
     if (live_batch_epoch_.load(std::memory_order_relaxed) == epoch_before) {
+        for (auto& shard : live_batch_shards_) {
+            (void)shard_hits_unique(shard);
+        }
         return false;
     }
     for (auto& shard : live_batch_shards_) {
-        if (shard_hits(shard)) return true;
+        if (shard_hits_unique(shard)) return true;
     }
     return false;
 }
@@ -1732,8 +1769,9 @@ Status MultiTransport::waitMemoryIdle(void* addr, size_t length,
             std::lock_guard<std::mutex> def_guard(deferred_cleanup_mutex_);
             for (const auto& entry : deferred_cleanup_batches_) {
                 auto& shard = live_batch_shards_[liveBatchShard(entry.first)];
-                std::lock_guard<std::mutex> live_guard(shard.mu);
-                if (memoryReferencedByBatch(entry.first, addr, length)) {
+                std::unique_lock<std::shared_mutex> live_guard(shard.mu);
+                if (memoryReferencedByBatch(entry.first, addr, length,
+                                            /*prune=*/true)) {
                     busy = true;
                     break;
                 }

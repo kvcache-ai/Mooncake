@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -184,11 +185,13 @@ class MultiTransport {
 
     void trackLiveBatch(BatchID batch_id);
     void untrackLiveBatch(BatchID batch_id);
-    // Caller holds this batch's shard lock. Settled spans are dropped here
-    // so later unregister scans do not walk finished transfers.
-    bool memoryReferencedByBatch(BatchID batch_id, void *addr, size_t length);
-    // Scans live batches. After a clean first pass, takes every shard lock
-    // and skips the second walk when live_batch_epoch_ is unchanged.
+    // Caller holds this batch's shard lock. With prune=true the caller must
+    // hold a unique lock so settled spans can be dropped.
+    bool memoryReferencedByBatch(BatchID batch_id, void *addr, size_t length,
+                                 bool prune);
+    // First pass shares shard locks with other scanners; confirm takes
+    // unique locks and can prune. Skips the second walk when the epoch is
+    // unchanged under those unique locks.
     bool memoryBusy(void *addr, size_t length);
 
     // Stop a future or already-published event record from being delivered.
@@ -219,12 +222,13 @@ class MultiTransport {
     // waitMemoryIdle (unregister) is the only full scan.
     static constexpr size_t kLiveBatchShards = 64;
     struct LiveBatchShard {
-        mutable std::mutex mu;
+        // shared: unregister scanners; unique: track/untrack/publish/prune.
+        mutable std::shared_mutex mu;
         std::unordered_set<BatchID> batches;
     };
     std::array<LiveBatchShard, kLiveBatchShards> live_batch_shards_{};
     // Bumped on track/untrack before membership changes. memoryBusy uses
-    // it under the all-shard confirm locks to skip a second walk.
+    // it under the all-shard unique confirm locks to skip a second walk.
     std::atomic<uint64_t> live_batch_epoch_{0};
     // BatchID is a BatchDesc address. Drop alignment bits and mix the
     // rest so 16-byte allocation does not collapse onto 4 of 64 shards.
@@ -240,6 +244,8 @@ class MultiTransport {
     void commitQuiesceSpans(BatchID batch_id,
                             const BatchDesc::QuiesceSpan *spans,
                             size_t span_count);
+    // Caller holds a unique shard lock. Drops spans whose tasks are off-wire.
+    void pruneSettledQuiesceSpans(BatchDesc &batch_desc);
     // Marks tasks whose submit has returned. One release store per task,
     // on the submit thread, after post. Not on the completion path.
     void settleQuiesceTasks(BatchID batch_id, size_t task_base);

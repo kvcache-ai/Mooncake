@@ -41,7 +41,8 @@ class UnregisterQuiesceTestPeer {
 
     static bool referenced(MultiTransport& mt, Transport::BatchID batch_id,
                            void* addr, size_t length) {
-        return mt.memoryReferencedByBatch(batch_id, addr, length);
+        return mt.memoryReferencedByBatch(batch_id, addr, length,
+                                          /*prune=*/true);
     }
 
     static bool busy(MultiTransport& mt, void* addr, size_t length) {
