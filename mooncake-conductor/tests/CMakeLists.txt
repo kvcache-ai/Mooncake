@@ -15,6 +15,7 @@ add_executable(
   model_context_test.cpp
   compute_hash_test.cpp
   prefix_indexer_test.cpp
+  special_kv_test.cpp
   msgpack_reader_test.cpp
   msg_decoder_test.cpp
   zmq_client_test.cpp
@@ -48,4 +49,11 @@ if(TARGET mooncake_conductor_client)
     COMMAND ${CMAKE_COMMAND} -DPROGRAM=$<TARGET_FILE:conductor_c_header_test>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/repeat_client_lifecycle.cmake)
   set_tests_properties(conductor_c_lifecycle_test PROPERTIES TIMEOUT 30)
+endif()
+
+option(CONDUCTOR_BUILD_QUERY_BENCHMARK "Build the prefix-query microbenchmark"
+       OFF)
+if(CONDUCTOR_BUILD_QUERY_BENCHMARK)
+  add_executable(conductor_query_benchmark query_benchmark.cpp)
+  target_link_libraries(conductor_query_benchmark PRIVATE conductor_cpp_core)
 endif()

@@ -3,6 +3,7 @@
     "python/mooncake/reshard/weight/tiled_coo.py",
     "python/mooncake/reshard/contracts",
     "python/mooncake/reshard/weight/types.py",
+    "python/mooncake/reshard/weight/flat.py",
     "python/mooncake/reshard/weight/topology.py",
     "python/mooncake/reshard/weight/part.py",
     "python/mooncake/reshard/weight/placement.py",

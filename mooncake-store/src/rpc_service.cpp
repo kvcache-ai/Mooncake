@@ -2002,6 +2002,16 @@ WrappedMasterService::ListWeightRevisions(
         });
 }
 
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WrappedMasterService::UpdateWeightPolicy(
+    const UpdateWeightPolicyRequest& request, const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.UpdateWeightPolicy(bound);
+        });
+}
+
 WeightMetadataStore::Result<WeightRevisionLease>
 WrappedMasterService::AcquireWeightRevisionLease(
     const AcquireWeightRevisionLeaseRequest& request,
@@ -2115,6 +2125,11 @@ void RegisterPooledHandlers(coro_rpc::coro_rpc_server& server,
 
 }  // namespace
 
+EngramControlResponse WrappedMasterService::EngramControl(
+    const EngramControlRequest& request) {
+    return engram_coordinator_.Handle(request);
+}
+
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                         WrappedMasterService& wrapped_master_service,
                         RpcWorkerPool* worker_pool) {
@@ -2125,8 +2140,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                             &WrappedMasterService::ServiceReady>(
         &wrapped_master_service);
     RegisterPooledHandlers<
-        &WrappedMasterService::ExistKey, &WrappedMasterService::ProbeKey,
-        &WrappedMasterService::BatchQueryIp,
+        &WrappedMasterService::EngramControl, &WrappedMasterService::ExistKey,
+        &WrappedMasterService::ProbeKey, &WrappedMasterService::BatchQueryIp,
         &WrappedMasterService::BatchReplicaClear,
         &WrappedMasterService::GetReplicaListByRegex,
         &WrappedMasterService::GetReplicaList,
@@ -2193,6 +2208,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::AbortWeightImport,
         &WrappedMasterService::GetWeightRevision,
         &WrappedMasterService::ListWeightRevisions,
+        &WrappedMasterService::UpdateWeightPolicy,
         &WrappedMasterService::AcquireWeightRevisionLease,
         &WrappedMasterService::RenewWeightRevisionLease,
         &WrappedMasterService::ReleaseWeightRevisionLease,
