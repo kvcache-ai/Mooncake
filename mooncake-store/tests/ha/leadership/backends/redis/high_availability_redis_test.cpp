@@ -191,7 +191,8 @@ TEST_F(RedisLeaderPolicyTest,
 
 std::vector<std::string> PersistentStartupReplies() {
     return {"$21\r\nredis_version:7.2.0\r\n\r\n",
-            "$15\r\naof_enabled:1\r\n\r\n", "*2\r\n:0\r\n:0\r\n"};
+            "$15\r\naof_enabled:1\r\n\r\n", "*2\r\n:0\r\n:0\r\n",
+            "$33\r\nrole:master\r\nconnected_slaves:0\r\n\r\n"};
 }
 
 TEST_F(RedisLeaderPolicyTest,
@@ -211,12 +212,12 @@ TEST_F(RedisLeaderPolicyTest,
         EXPECT_EQ(Coordinator::OwnershipReconciliation::MatchingUnconfirmed,
                   coordinator.LastOwnershipReconciliation());
         peer.Join();
-        ASSERT_EQ(7u, peer.commands().size());
-        EXPECT_EQ("EVAL", peer.commands()[3][0]);
-        EXPECT_EQ("WAIT", peer.commands()[4][0]);
+        ASSERT_EQ(8u, peer.commands().size());
+        EXPECT_EQ("EVAL", peer.commands()[4][0]);
+        EXPECT_EQ("WAIT", peer.commands()[5][0]);
         EXPECT_EQ((std::vector<std::string>{"WAITAOF", "1", "1", "123"}),
-                  peer.commands()[5]);
-        EXPECT_EQ("HGET", peer.commands()[6][0]);
+                  peer.commands()[6]);
+        EXPECT_EQ("HGET", peer.commands()[7][0]);
     }
 }
 
@@ -251,9 +252,9 @@ TEST_F(RedisLeaderPolicyTest, PersistentWaitShortfallNeverAttemptsFsync) {
     ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
     EXPECT_FALSE(coordinator.TryAcquireLeadership("leader"));
     peer.Join();
-    ASSERT_EQ(6u, peer.commands().size());
-    EXPECT_EQ("WAIT", peer.commands()[4][0]);
-    EXPECT_EQ("HGET", peer.commands()[5][0]);
+    ASSERT_EQ(7u, peer.commands().size());
+    EXPECT_EQ("WAIT", peer.commands()[5][0]);
+    EXPECT_EQ("HGET", peer.commands()[6][0]);
 }
 
 TEST_F(RedisLeaderPolicyTest, PersistentReleaseConfirmsBothAcknowledgements) {
@@ -271,8 +272,8 @@ TEST_F(RedisLeaderPolicyTest, PersistentReleaseConfirmsBothAcknowledgements) {
     ASSERT_TRUE(acquired->session);
     EXPECT_EQ(ErrorCode::OK, coordinator.ReleaseLeadership(*acquired->session));
     peer.Join();
-    ASSERT_EQ(9u, peer.commands().size());
-    for (size_t base : {3u, 6u}) {
+    ASSERT_EQ(10u, peer.commands().size());
+    for (size_t base : {4u, 7u}) {
         EXPECT_EQ("EVAL", peer.commands()[base][0]);
         EXPECT_EQ("WAIT", peer.commands()[base + 1][0]);
         EXPECT_EQ("WAITAOF", peer.commands()[base + 2][0]);
