@@ -257,10 +257,13 @@ int TransferExecutorBase::initEngines() {
         return -1;
     }
     local_copy_engines_.reserve(local_engine_contexts_.size());
-    for (const auto& context : local_engine_contexts_) {
+    for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
         auto engine = std::make_unique<LocalCopyEngine>();
-        int ret = engine->Initialize(context, params_.transfer_timeout,
-                                     local_engine_contexts_.size());
+        adxl::AdxlEngine* adxl_engine =
+            (i < adxl_engines_.size()) ? adxl_engines_[i].get() : nullptr;
+        int ret = engine->Initialize(local_engine_contexts_[i],
+                                     params_.transfer_timeout,
+                                     local_engine_contexts_.size(), adxl_engine);
         if (ret != 0) {
             LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
             return ret;
@@ -430,17 +433,18 @@ int TransferExecutorBase::initEngines() {
 }
 
 void TransferExecutorBase::finalizeEngines() {
-    for (auto& engine : adxl_engines_) {
-        if (engine != nullptr) {
-            engine->Finalize();
-        }
-    }
     for (auto& engine : local_copy_engines_) {
         if (engine) {
             engine->Finalize();
         }
     }
     local_copy_engines_.clear();
+    for (auto& engine : adxl_engines_) {
+        if (engine != nullptr) {
+            engine->Finalize();
+        }
+    }
+    adxl_engines_.clear();
     // Released after the copy engine, so no copy can still be reading through
     // one of the imported mappings when it is unmapped.
     shared_host_mapper_.reset();

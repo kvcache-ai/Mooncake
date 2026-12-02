@@ -649,8 +649,32 @@ static std::string g_last_connect_target;
 static std::vector<std::string> g_connect_targets;
 static adxl::Status g_get_capability_result = adxl::SUCCESS;
 static int32_t g_get_capability_value = 0;
+static adxl::Status g_local_copy_capability_result = adxl::SUCCESS;
+static int32_t g_local_copy_capability_value = 0;
+static adxl::Status g_local_copy_sync_result = adxl::SUCCESS;
+static adxl::Status g_local_copy_async_result = adxl::SUCCESS;
+static int g_local_copy_sync_count = 0;
+static int g_local_copy_async_count = 0;
+static adxl::TransferOp g_last_local_copy_op = adxl::WRITE;
+static std::vector<adxl::TransferOpDesc> g_last_local_copy_descs;
 static std::map<std::string, std::string> g_last_init_options;
 static std::map<void*, size_t> g_adxl_malloc_sizes;
+
+void ApplyLocalCopy(adxl::TransferOp operation,
+                    const std::vector<adxl::TransferOpDesc>& op_descs) {
+    for (const auto& desc : op_descs) {
+        if (desc.len == 0 || desc.local_addr == 0 || desc.remote_addr == 0) {
+            continue;
+        }
+        auto* local = reinterpret_cast<void*>(desc.local_addr);
+        auto* remote = reinterpret_cast<void*>(desc.remote_addr);
+        if (operation == adxl::WRITE) {
+            std::memcpy(remote, local, desc.len);
+        } else {
+            std::memcpy(local, remote, desc.len);
+        }
+    }
+}
 
 namespace adxl_mock {
 void reset() {
@@ -693,6 +717,14 @@ void reset() {
     g_connect_targets.clear();
     g_get_capability_result = adxl::SUCCESS;
     g_get_capability_value = 0;
+    g_local_copy_capability_result = adxl::SUCCESS;
+    g_local_copy_capability_value = 0;
+    g_local_copy_sync_result = adxl::SUCCESS;
+    g_local_copy_async_result = adxl::SUCCESS;
+    g_local_copy_sync_count = 0;
+    g_local_copy_async_count = 0;
+    g_last_local_copy_op = adxl::WRITE;
+    g_last_local_copy_descs.clear();
     g_last_init_options.clear();
     g_adxl_malloc_sizes.clear();
 }
@@ -701,6 +733,42 @@ void set_capability_result(adxl::Status status, int32_t value) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_get_capability_result = status;
     g_get_capability_value = value;
+}
+
+void set_local_copy_capability(adxl::Status status, int32_t value) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_local_copy_capability_result = status;
+    g_local_copy_capability_value = value;
+}
+
+void set_local_copy_sync_result(adxl::Status status) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_local_copy_sync_result = status;
+}
+
+void set_local_copy_async_result(adxl::Status status) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_local_copy_async_result = status;
+}
+
+int get_local_copy_sync_count() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_local_copy_sync_count;
+}
+
+int get_local_copy_async_count() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_local_copy_async_count;
+}
+
+adxl::TransferOp get_last_local_copy_op() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_last_local_copy_op;
+}
+
+std::vector<adxl::TransferOpDesc> get_last_local_copy_descs() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_last_local_copy_descs;
 }
 
 void set_connect_result(adxl::Status status) {
@@ -1037,10 +1105,56 @@ Status AdxlEngine::DeregisterMem(MemHandle mem_handle) {
 }
 
 Status AdxlEngine::GetCapability(FeatureType feature_type, int32_t& value) {
-    (void)feature_type;
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (feature_type == LOCAL_COPY) {
+        value = g_local_copy_capability_value;
+        return g_local_copy_capability_result;
+    }
     value = g_get_capability_value;
     return g_get_capability_result;
+}
+
+Status AdxlEngine::LocalCopySync(TransferOp operation,
+                                 const std::vector<TransferOpDesc>& op_descs,
+                                 int32_t timeout_in_millis) {
+    (void)timeout_in_millis;
+    adxl::Status result;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_local_copy_sync_count++;
+        g_last_local_copy_op = operation;
+        g_last_local_copy_descs = op_descs;
+        result = g_local_copy_sync_result;
+    }
+    if (result == SUCCESS) {
+        ApplyLocalCopy(operation, op_descs);
+    }
+    return result;
+}
+
+Status AdxlEngine::LocalCopyAsync(TransferOp operation,
+                                  const std::vector<TransferOpDesc>& op_descs,
+                                  const TransferArgs& optional_args,
+                                  TransferReq& req) {
+    (void)optional_args;
+    adxl::Status result;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_local_copy_async_count++;
+        g_last_local_copy_op = operation;
+        g_last_local_copy_descs = op_descs;
+        result = g_local_copy_async_result;
+        if (result == SUCCESS) {
+            req = reinterpret_cast<TransferReq>(
+                static_cast<uintptr_t>(g_next_handle++));
+        } else {
+            req = nullptr;
+        }
+    }
+    if (result == SUCCESS) {
+        ApplyLocalCopy(operation, op_descs);
+    }
+    return result;
 }
 
 Status AdxlEngine::MallocMem(MemType type, size_t size, void** ptr) {
@@ -2781,7 +2895,10 @@ class LocalCopyEngineTest : public ::testing::Test {
         std::vector<void*> dest_addrs;
     };
 
-    void SetUp() override { mock_acl::reset(); }
+    void SetUp() override {
+        mock_acl::reset();
+        adxl_mock::reset();
+    }
 
     void TearDown() override {
         mock_acl::set_detect_stream_overlap(false);
@@ -3045,6 +3162,179 @@ TEST_F(LocalCopyEngineTest, MultiEngineDefersStreamCreationUntilFirstCopy) {
     engine.Finalize();
     EXPECT_EQ(mock_acl::stream_destroy_count(),
               static_cast<int>(kCopyStreamCount));
+}
+
+// ADXL LocalCopy is selected only for same-device D2D. These cases pass an
+// AdxlEngine whose LOCAL_COPY capability is on, so the strong LocalCopyAsync
+// stub is the path under test. Other capabilities stay off, which keeps the
+// client-server tests on the stream path.
+TEST_F(LocalCopyEngineTest, DeviceToDeviceUsesAdxlLocalCopyAsync) {
+    adxl::AdxlEngine adxl_engine;
+    adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+    const int streams_before = mock_acl::stream_create_count();
+    const int async_memcpy_before = mock_acl::memcpy_async_call_count();
+
+    auto group = BuildCopyGroup(kTransferBufSize, 2);
+    mock_acl::set_pointer_location(group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    auto slice_ptrs = Pointers(group);
+    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs,
+                group.dest_addrs);
+    engine.Poll();
+
+    EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(group.slices[1]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(group.destination, group.source);
+    EXPECT_EQ(adxl_mock::get_local_copy_async_count(), 1);
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 0);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::WRITE);
+    ASSERT_EQ(adxl_mock::get_last_local_copy_descs().size(), 1U)
+        << "two contiguous slices must coalesce into one ADXL op";
+    EXPECT_EQ(adxl_mock::get_last_local_copy_descs()[0].len, kTransferBufSize);
+    EXPECT_EQ(mock_acl::stream_create_count(), streams_before);
+    EXPECT_EQ(mock_acl::memcpy_async_call_count(), async_memcpy_before);
+    engine.Finalize();
+}
+
+TEST_F(LocalCopyEngineTest, GappedDeviceSlicesStaySeparateAdxlOps) {
+    adxl::AdxlEngine adxl_engine;
+    adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+
+    CopyGroup group;
+    group.source.assign(64, 0);
+    group.destination.assign(96, static_cast<char>(0x3c));
+    mock_acl::set_pointer_location(group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    mock_acl::set_pointer_location(group.destination.data(),
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    for (size_t i = 0; i < 2; ++i) {
+        auto slice = std::make_unique<Transport::Slice>();
+        slice->status = Transport::Slice::PENDING;
+        slice->source_addr = group.source.data() + i * 32;
+        slice->length = 32;
+        slice->opcode = Transport::TransferRequest::READ;
+        slice->task = &task_;
+        group.dest_addrs.push_back(group.destination.data() + i * 64);
+        group.slices.push_back(std::move(slice));
+    }
+
+    auto slice_ptrs = Pointers(group);
+    engine.Copy(Transport::TransferRequest::READ, slice_ptrs, group.dest_addrs);
+    engine.Poll();
+
+    EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(group.slices[1]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::READ);
+    const auto descs = adxl_mock::get_last_local_copy_descs();
+    ASSERT_EQ(descs.size(), 2U);
+    EXPECT_EQ(descs[0].len, 32U);
+    EXPECT_EQ(descs[1].len, 32U);
+    EXPECT_NE(descs[0].remote_addr + descs[0].len, descs[1].remote_addr);
+    EXPECT_EQ(std::memcmp(group.source.data(), group.destination.data(), 32),
+              0);
+    EXPECT_EQ(std::memcmp(group.source.data() + 32, group.destination.data() + 64,
+                          32),
+              0);
+    EXPECT_EQ(mock_acl::stream_create_count(), 0);
+    engine.Finalize();
+}
+
+TEST_F(LocalCopyEngineTest, AdxlAsyncFailureFallsBackToStreams) {
+    adxl::AdxlEngine adxl_engine;
+    adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
+    adxl_mock::set_local_copy_async_result(adxl::FAILED);
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+    EXPECT_EQ(mock_acl::stream_create_count(), 0);
+
+    auto group = BuildCopyGroup(kTransferBufSize);
+    mock_acl::set_pointer_location(group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    auto slice_ptrs = Pointers(group);
+    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs,
+                group.dest_addrs);
+    engine.Poll();
+
+    EXPECT_EQ(adxl_mock::get_local_copy_async_count(), 1);
+    EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(group.destination, group.source);
+    EXPECT_EQ(mock_acl::stream_create_count(),
+              static_cast<int>(kCopyStreamCount));
+    EXPECT_GT(mock_acl::memcpy_async_call_count(), 0);
+    engine.Finalize();
+}
+
+TEST_F(LocalCopyEngineTest, AdxlWaitingStatusTimesOutWithoutStreamAbort) {
+    adxl::AdxlEngine adxl_engine;
+    adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
+    adxl_mock::set_transfer_status_enum(adxl::TransferStatus::WAITING);
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 20, 1, &adxl_engine), 0);
+
+    auto group = BuildCopyGroup(kTransferBufSize);
+    mock_acl::set_pointer_location(group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    auto slice_ptrs = Pointers(group);
+    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs,
+                group.dest_addrs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const int aborts_before = mock_acl::stream_abort_count();
+    engine.Poll();
+
+    EXPECT_EQ(group.slices[0]->status, Transport::Slice::FAILED);
+    EXPECT_EQ(mock_acl::stream_abort_count(), aborts_before);
+    EXPECT_EQ(mock_acl::stream_create_count(), 0);
+    engine.Finalize();
+}
+
+TEST_F(LocalCopyEngineTest, HostToDeviceIgnoresAdxlLocalCopy) {
+    adxl::AdxlEngine adxl_engine;
+    adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
+    LocalCopyEngine engine;
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+
+    auto group = BuildCopyGroup(kTransferBufSize);
+    auto slice_ptrs = Pointers(group);
+    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs,
+                group.dest_addrs);
+    engine.Poll();
+
+    EXPECT_EQ(adxl_mock::get_local_copy_async_count(), 0);
+    EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(group.destination, group.source);
+    EXPECT_EQ(mock_acl::stream_create_count(),
+              static_cast<int>(kCopyStreamCount));
+    engine.Finalize();
+}
+
+TEST_F(LocalCopyEngineTest, LocalCopySyncStrongSymbolCopiesBytes) {
+    adxl::AdxlEngine adxl_engine;
+    std::vector<char> src(32, static_cast<char>(0x5a));
+    std::vector<char> dst(32, 0);
+    adxl::TransferOpDesc desc{};
+    desc.local_addr = reinterpret_cast<uintptr_t>(src.data());
+    desc.remote_addr = reinterpret_cast<uintptr_t>(dst.data());
+    desc.len = src.size();
+    ASSERT_EQ(adxl_engine.LocalCopySync(adxl::WRITE, {desc}, 1000),
+              adxl::SUCCESS);
+    EXPECT_EQ(dst, src);
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 1);
+    EXPECT_EQ(adxl_mock::get_local_copy_async_count(), 0);
+
+    src.assign(32, 0);
+    ASSERT_EQ(adxl_engine.LocalCopySync(adxl::READ, {desc}, 1000),
+              adxl::SUCCESS);
+    EXPECT_EQ(src, dst);
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 2);
+    adxl_mock::set_local_copy_sync_result(adxl::FAILED);
+    dst.assign(32, 0);
+    EXPECT_EQ(adxl_engine.LocalCopySync(adxl::WRITE, {desc}, 1000),
+              adxl::FAILED);
+    EXPECT_EQ(dst[0], static_cast<char>(0));
 }
 
 // -----------------------------------------------------------------------------

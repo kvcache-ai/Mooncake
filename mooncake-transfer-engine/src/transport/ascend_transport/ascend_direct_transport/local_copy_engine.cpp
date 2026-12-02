@@ -171,15 +171,18 @@ void LocalCopyEngine::FailAndRecreateLocked() {
 }
 
 int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
-                                size_t local_engine_count) {
+                                size_t local_engine_count,
+                                adxl::AdxlEngine* adxl_engine) {
     std::lock_guard<std::mutex> lock(mutex_);
     context_ = context;
+    adxl_engine_ = adxl_engine;
     transfer_timeout_ = transfer_timeout;
-    // One engine keeps its streams ready for the first copy. A process with
-    // several engines copies locally only on the devices it serves, so each of
-    // those engines creates its six streams on the first copy instead of
-    // leaving them unused from install on.
-    const bool lazy_streams = local_engine_count > 1;
+    use_adxl_local_copy_ =
+        (adxl_engine_ != nullptr && adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY));
+    // One engine keeps its streams ready for the first copy unless ADXL
+    // LocalCopy handles device copies. A process with several engines creates
+    // its six streams lazily on the first copy that needs them.
+    const bool lazy_streams = (local_engine_count > 1) || use_adxl_local_copy_;
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return -1;
@@ -215,6 +218,8 @@ void LocalCopyEngine::Finalize() {
     std::lock_guard<std::mutex> lock(mutex_);
     ContextGuard guard(context_);
     task_runner_ = nullptr;
+    adxl_engine_ = nullptr;
+    use_adxl_local_copy_ = false;
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
@@ -247,6 +252,36 @@ void LocalCopyEngine::Poll() {
     bool expired = false;
     for (auto it = groups_.begin(); it != groups_.end();) {
         Group& group = *it->second;
+        if (group.adxl_req != nullptr) {
+            adxl::TransferStatus xfer_status = adxl::TransferStatus::WAITING;
+            adxl::Status query_ret = adxl::FAILED;
+            if (adxl_engine_ != nullptr) {
+                query_ret = adxl_engine_->GetTransferStatus(group.adxl_req, xfer_status);
+            }
+            if (query_ret != adxl::SUCCESS ||
+                xfer_status == adxl::TransferStatus::FAILED ||
+                xfer_status == adxl::TransferStatus::TIMEOUT) {
+                void* handle = it->first;
+                ReleaseGroupLocked(handle, false);
+                it = groups_.begin();
+                continue;
+            }
+            if (xfer_status == adxl::TransferStatus::COMPLETED) {
+                void* handle = it->first;
+                ReleaseGroupLocked(handle, true);
+                it = groups_.begin();
+                continue;
+            }
+            if (now >= group.deadline) {
+                LOG(ERROR) << "ADXL LocalCopy timed out after " << transfer_timeout_ << " ms";
+                void* handle = it->first;
+                ReleaseGroupLocked(handle, false);
+                it = groups_.begin();
+                continue;
+            }
+            ++it;
+            continue;
+        }
         bool done = true;
         for (size_t i = 0; i < group.stream_count; ++i) {
             if (*FlagAt(group.host_flags, i) != kDoneFlag) {
@@ -464,6 +499,41 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 << " src_type=" << src_attrs.location.type
                 << " dst_type=" << dst_attrs.location.type
                 << " opcode=" << static_cast<int>(opcode);
+    }
+
+    if (use_adxl_local_copy_ && kind == ACL_MEMCPY_DEVICE_TO_DEVICE) {
+        std::vector<adxl::TransferOpDesc> op_descs;
+        op_descs.reserve(merged_ops.size());
+        for (const auto& op : merged_ops) {
+            op_descs.push_back(adxl::TransferOpDesc{
+                reinterpret_cast<uintptr_t>(op.local),
+                reinterpret_cast<uintptr_t>(op.remote),
+                op.length,
+            });
+        }
+        const auto adxl_op =
+            (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
+        adxl::TransferReq req = nullptr;
+        adxl::Status status = adxl_engine_->LocalCopyAsync(
+            adxl_op, op_descs, adxl::TransferArgs{}, req);
+        if (status == adxl::SUCCESS && req != nullptr) {
+            auto group = std::make_unique<Group>();
+            group->adxl_req = req;
+            group->slices = slice_list;
+            group->deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(transfer_timeout_);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!initialized_) {
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
+            }
+            groups_.emplace(req, std::move(group));
+            return;
+        }
+        LOG(WARNING) << "ADXL LocalCopyAsync failed with status=" << status
+                     << ", falling back to stream aclrtMemcpyAsync";
     }
     if (kind == ACL_MEMCPY_HOST_TO_HOST || kind == ACL_MEMCPY_DEFAULT) {
         CopyWithSync(opcode, slice_list, dest_addrs, kind);

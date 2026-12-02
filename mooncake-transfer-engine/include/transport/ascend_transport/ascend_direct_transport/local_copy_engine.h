@@ -28,6 +28,7 @@
 
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
+#include "transport/ascend_transport/ascend_direct_transport/adxl_compat.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -72,7 +73,8 @@ class LocalCopyEngine {
     // serves, so creating six streams for every engine at install would leave
     // most of them unused.
     int Initialize(aclrtContext context, int32_t transfer_timeout,
-                   size_t local_engine_count);
+                   size_t local_engine_count,
+                   adxl::AdxlEngine* adxl_engine = nullptr);
     void Finalize();
     void SetTaskRunner(TaskRunner runner);
 
@@ -102,6 +104,7 @@ class LocalCopyEngine {
         // One flag per stream this group used, padded apart so two streams
         // never land their completion write in the same cache line.
         void* host_flags = nullptr;
+        adxl::TransferReq adxl_req = nullptr;
         size_t stream_count = 0;
         std::vector<Slice*> slices;
         std::chrono::steady_clock::time_point deadline;
@@ -155,6 +158,8 @@ class LocalCopyEngine {
 
     std::mutex mutex_;
     aclrtContext context_{nullptr};
+    adxl::AdxlEngine* adxl_engine_{nullptr};
+    bool use_adxl_local_copy_{false};
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;

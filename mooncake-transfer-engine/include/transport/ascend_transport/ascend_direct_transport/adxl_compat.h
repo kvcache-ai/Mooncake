@@ -81,6 +81,7 @@ struct TransferArgs {
 enum FeatureType : int32_t {
     AUTO_CONNECT = 0,
     CLIENT_SERVER_COMM = 1,
+    LOCAL_COPY = 2,
 };
 
 using ShareableHandle = aclrtMemFabricHandle;
@@ -173,6 +174,24 @@ class ASCEND_FUNC_VISIBILITY AdxlEngine {
     TransferAsync(const AscendString& remote_engine, TransferOp operation,
                   const std::vector<TransferOpDesc>& op_descs,
                   const TransferArgs& optional_args, TransferReq& req);
+
+    /**
+     * @brief Synchronously copies memory locally without connecting to a remote
+     * engine.
+     */
+    __attribute__((weak)) Status
+    LocalCopySync(TransferOp operation,
+                  const std::vector<TransferOpDesc>& op_descs,
+                  int32_t timeout_in_millis = 1000);
+
+    /**
+     * @brief Asynchronously copies memory locally without connecting to a
+     * remote engine.
+     */
+    __attribute__((weak)) Status
+    LocalCopyAsync(TransferOp operation,
+                   const std::vector<TransferOpDesc>& op_descs,
+                   const TransferArgs& optional_args, TransferReq& req);
 
     /**
      * @brief Gets the status of an asynchronous transfer request.
