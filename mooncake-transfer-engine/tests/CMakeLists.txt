@@ -456,6 +456,7 @@ if(USE_MNNVL)
         cuda_symbol
         cudaGetDevice
         cudaSetDevice
+        cudaPointerGetAttributes
         cudaEventCreateWithFlags
         cudaEventRecord
         cudaEventSynchronize
@@ -481,6 +482,27 @@ if(USE_CUDA
   target_link_libraries(nvlink_completion_test PUBLIC transfer_engine gtest
                                                       gtest_main)
   add_test(NAME nvlink_completion_test COMMAND nvlink_completion_test)
+endif()
+
+# IntraNode NVLink has its own build switch; do not tie this GPU-free regression
+# to classic NvlinkTransport's USE_MNNVL setting.
+if(USE_INTRA_NVLINK
+   AND USE_CUDA
+   AND NOT USE_HIP
+   AND UNIX
+   AND NOT APPLE
+   AND NOT BUILD_SHARED_LIBS)
+  add_executable(intranode_nvlink_remap_test
+                 ${WORKSPACE}/intranode_nvlink_remap_test.cpp)
+  target_link_libraries(intranode_nvlink_remap_test
+                        PUBLIC transfer_engine gtest gtest_main)
+  foreach(cuda_symbol cudaGetDevice cudaSetDevice cudaIpcOpenMemHandle
+                     cudaIpcCloseMemHandle)
+    target_link_options(intranode_nvlink_remap_test PRIVATE
+                        "-Wl,--wrap=${cuda_symbol}")
+  endforeach()
+  add_test(NAME intranode_nvlink_remap_test
+           COMMAND intranode_nvlink_remap_test)
 endif()
 
 if(USE_HIP)

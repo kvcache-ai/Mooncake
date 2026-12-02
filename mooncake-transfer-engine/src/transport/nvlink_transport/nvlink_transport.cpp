@@ -699,22 +699,26 @@ NvlinkTransport::NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
 // }
 
 NvlinkTransport::~NvlinkTransport() {
-    if (use_fabric_mem_) {
-        for (auto &entry : remap_entries_) {
-            freePinnedLocalMemory(entry.second.shm_addr);
+    auto close_mapping = [this](void *address, int device) {
+        if (use_fabric_mem_) {
+            freePinnedLocalMemory(address);
+            return;
         }
-    } else {
-        for (auto &entry : remap_entries_) {
-            cudaError_t close_err = policy_->closeIpcMemHandle(
-                entry.second.shm_addr, entry.second.device_id);
-            if (close_err != cudaSuccess) {
-                LOG(ERROR) << policy_->displayName()
-                           << ": cudaIpcCloseMemHandle failed: "
-                           << cudaGetErrorString(close_err);
-            }
+        cudaError_t close_err = policy_->closeIpcMemHandle(address, device);
+        if (close_err != cudaSuccess) {
+            LOG(ERROR) << policy_->displayName()
+                       << ": cudaIpcCloseMemHandle failed: "
+                       << cudaGetErrorString(close_err);
         }
+    };
+    for (auto &[key, mapping] : remap_entries_) {
+        for (auto &[device, entry] : mapping.by_device)
+            close_mapping(entry.shm_addr, entry.device_id);
     }
+    for (auto &entry : retired_remap_entries_)
+        close_mapping(entry.shm_addr, entry.device_id);
     remap_entries_.clear();
+    retired_remap_entries_.clear();
 #if MOONCAKE_NVLINK_HOST_NUMA_ENABLED
     std::lock_guard<std::mutex> lock(register_mutex_);
     for (auto it = host_numa_registration_handles_.begin();
@@ -816,8 +820,10 @@ Status NvlinkTransport::submitTransfer(
     for (const auto &request : entries) {
         uint64_t dest_addr = request.target_offset;
         if (request.target_id != LOCAL_SEGMENT_ID) {
+            int src_device = getDeviceForPointer(request.source);
+            if (src_device < 0) cudaGetDevice(&src_device);
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id);
+                                                 request.target_id, src_device);
             if (rc) return Status::Memory("device memory not registered");
         }
         resolved_targets.push_back(dest_addr);
@@ -999,8 +1005,10 @@ Status NvlinkTransport::submitTransferTask(
         const auto &request = *task->request;
         uint64_t dest_addr = request.target_offset;
         if (request.target_id != LOCAL_SEGMENT_ID) {
+            int src_device = getDeviceForPointer(request.source);
+            if (src_device < 0) cudaGetDevice(&src_device);
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id);
+                                                 request.target_id, src_device);
             if (rc) {
                 fail_rejected_tasks();
                 return Status::Memory("device memory not registered");
@@ -1400,28 +1408,59 @@ int NvlinkTransport::unregisterLocalMemory(void *addr, bool update_metadata) {
 
 int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                                                  uint64_t length,
-                                                 uint64_t target_id) {
+                                                 uint64_t target_id,
+                                                 int src_device) {
     auto desc = metadata_->getSegmentDescByID(target_id);
     if (!desc) {
         LOG(ERROR) << "NvlinkTransport: unknown target segment " << target_id;
         return ERR_INVALID_ARGUMENT;
     }
+    const bool source_device_mapping =
+        !use_fabric_mem_ && policy_->useSourceDeviceForIpcOpen();
+    if (source_device_mapping && src_device < 0 &&
+        cudaGetDevice(&src_device) != cudaSuccess)
+        return ERR_DEVICE_NOT_FOUND;
+    const int mapping_device = source_device_mapping ? src_device : -1;
     int index = 0;
     for (auto &entry : desc->buffers) {
         if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
             dest_addr + length <= entry.addr + entry.length) {
-            remap_lock_.lockShared();
-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                auto shm_addr =
-                    remap_entries_[std::make_pair(target_id, entry.addr)]
-                        .shm_addr;
-                remap_lock_.unlockShared();
-                dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
-                return 0;
+            const auto key = std::make_pair(target_id, entry.addr);
+            auto find_cached = [&]() -> void * {
+                auto mapping_it = remap_entries_.find(key);
+                if (mapping_it == remap_entries_.end() ||
+                    mapping_it->second.shm_name != entry.shm_name ||
+                    mapping_it->second.length != entry.length)
+                    return nullptr;
+                auto device_it =
+                    mapping_it->second.by_device.find(mapping_device);
+                if (device_it == mapping_it->second.by_device.end())
+                    return nullptr;
+                return device_it->second.shm_addr;
+            };
+            {
+                RWSpinlock::ReadGuard guard(remap_lock_);
+                if (void *cached = find_cached()) {
+                    dest_addr = dest_addr - entry.addr + (uint64_t)cached;
+                    return 0;
+                }
             }
-            remap_lock_.unlockShared();
             RWSpinlock::WriteGuard lock_guard(remap_lock_);
-            if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
+            auto &mapping = remap_entries_[key];
+            if (mapping.shm_name != entry.shm_name ||
+                mapping.length != entry.length) {
+                // A new allocation or extent now occupies this published base.
+                // Retire every device mapping without synchronously unmapping
+                // addresses that in-flight copies may still be using.
+                for (auto &[device, opened] : mapping.by_device) {
+                    retired_remap_entries_.push_back(
+                        {target_id, opened.shm_addr, opened.device_id});
+                }
+                mapping.by_device.clear();
+                mapping.shm_name = entry.shm_name;
+                mapping.length = entry.length;
+            }
+            if (!mapping.by_device.contains(mapping_device)) {
                 std::vector<unsigned char> output_buffer;
                 deserializeBinaryData(entry.shm_name, output_buffer);
                 if (output_buffer.size() == sizeof(cudaIpcMemHandle_t) &&
@@ -1430,8 +1469,18 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     memcpy(&handle, output_buffer.data(), sizeof(handle));
                     void *shm_addr = nullptr;
                     int ipc_device = -1;
-                    cudaError_t err = policy_->openIpcMemHandle(
-                        &shm_addr, handle, entry.name, ipc_device);
+                    auto open = [&]() {
+                        return policy_->openIpcMemHandle(
+                            &shm_addr, handle, entry.name, ipc_device);
+                    };
+                    cudaError_t err;
+                    if (policy_->useSourceDeviceForIpcOpen()) {
+                        ScopedCudaDevice device_guard(src_device);
+                        if (!device_guard.ok()) return ERR_DEVICE_NOT_FOUND;
+                        err = open();
+                    } else {
+                        err = open();
+                    }
                     if (err != cudaSuccess) {
                         LOG(ERROR) << policy_->displayName()
                                    << ": cudaIpcOpenMemHandle failed: "
@@ -1441,11 +1490,8 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     OpenedShmEntry shm_entry;
                     shm_entry.shm_addr = shm_addr;
                     shm_entry.length = entry.length;
-#ifdef USE_MUSA
                     shm_entry.device_id = ipc_device;
-#endif
-                    remap_entries_[std::make_pair(target_id, entry.addr)] =
-                        shm_entry;
+                    mapping.by_device.emplace(mapping_device, shm_entry);
                 } else if (output_buffer.size() == sizeof(CUmemFabricHandle) &&
                            use_fabric_mem_) {
                     CUmemFabricHandle export_handle;
@@ -1505,15 +1551,13 @@ int NvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     OpenedShmEntry shm_entry;
                     shm_entry.shm_addr = shm_addr;
                     shm_entry.length = entry.length;
-                    remap_entries_[std::make_pair(target_id, entry.addr)] =
-                        shm_entry;
+                    mapping.by_device.emplace(mapping_device, shm_entry);
                 } else {
                     LOG(ERROR) << "Mismatched NVLink data transfer method";
                     return -1;
                 }
             }
-            auto shm_addr =
-                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
+            auto shm_addr = mapping.by_device.at(mapping_device).shm_addr;
             dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
             return 0;
         }
