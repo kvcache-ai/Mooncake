@@ -4473,6 +4473,19 @@ void Client::OnGracefulUnmountTimer(const UUID& segment_id, int retry_left) {
     }
 }
 
+std::function<tl::expected<void, ErrorCode>()> Client::WeightMemoryRelease(
+    void* address) const {
+    // Quarantine retains transport registration, not Client worker threads.
+    return [engine = transfer_engine_,
+            address]() -> tl::expected<void, ErrorCode> {
+        const int result = engine->unregisterLocalMemory(address, true);
+        if (result != 0 && result != ERR_ADDRESS_NOT_REGISTERED) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        return {};
+    };
+}
+
 tl::expected<void, ErrorCode> Client::RegisterLocalMemory(
     void* addr, size_t length, const std::string& location,
     bool remote_accessible, bool update_metadata) {
@@ -4612,9 +4625,9 @@ WeightRpcResult<WeightRevisionMetadata> Client::DeleteWeightRevision(
 void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }
 
 tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
-    bool enable_offloading) {
-    auto response =
-        master_client_.MountLocalDiskSegment(client_id_, enable_offloading);
+    bool enable_offloading, const std::string& write_endpoint) {
+    auto response = master_client_.MountLocalDiskSegment(
+        client_id_, enable_offloading, write_endpoint);
 
     if (!response) {
         LOG(ERROR) << "MountLocalDiskSegment failed, error code is "
