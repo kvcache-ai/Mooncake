@@ -1,7 +1,12 @@
 #include "client_wrapper.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
+
+#include <glog/logging.h>
 
 #include "common/client_buffer_allocation.h"
 
@@ -240,6 +245,95 @@ ErrorCode ClientTestWrapper::BatchSmoke(const std::string& key_prefix) {
     for (const auto& result : exist_results) {
         if (!result || *result) return ErrorCode::INTERNAL_ERROR;
     }
+    return ErrorCode::OK;
+}
+
+tl::expected<size_t, ErrorCode> ClientTestWrapper::PerfPutBig(
+    const std::string& prefix, size_t count, size_t size) {
+    std::string value(size, '\0');
+    uint64_t state = 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < size; ++i) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        value[i] = static_cast<char>(state >> 56);
+    }
+    size_t bytes = 0;
+    for (size_t i = 0; i < count; ++i) {
+        // Vary the first bytes per key so replicas are not identical.
+        value[0] = static_cast<char>(i & 0xff);
+        value[1] = static_cast<char>((i >> 8) & 0xff);
+        auto ec = Put(prefix + std::to_string(i), value);
+        if (ec != ErrorCode::OK) return tl::make_unexpected(ec);
+        bytes += size;
+        if (i % 500 == 0) {
+            LOG(INFO) << "[perf] put " << i << "/" << count;
+        }
+    }
+    LOG(INFO) << "[perf] put done bytes=" << bytes;
+    return bytes;
+}
+
+ErrorCode ClientTestWrapper::PerfBatchGet(
+    const std::string& prefix, size_t count, size_t value_size,
+    size_t threads, size_t batch, size_t secs, BatchGetStats& stats) {
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> loads{0}, keys_n{0}, bytes_n{0}, errs{0};
+    std::vector<std::thread> workers;
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t t = 0; t < threads; ++t) {
+        workers.emplace_back([&, t] {
+            uint64_t seed = 0x9e3779b97f4a7c15ULL * (t + 1);
+            auto next = [&]() {
+                seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                return (seed >> 33) % count;
+            };
+            std::vector<std::string> keys(batch);
+            std::unordered_map<std::string, std::vector<Slice>> slices;
+            slices.reserve(batch);
+            while (!stop.load(std::memory_order_relaxed)) {
+                for (size_t j = 0; j < batch; ++j) {
+                    keys[j] = prefix + std::to_string(next());
+                }
+                slices.clear();
+                std::vector<std::unique_ptr<SliceGuard>> guards;
+                guards.reserve(batch);
+                try {
+                    for (size_t j = 0; j < batch; ++j) {
+                        auto guard =
+                            std::make_unique<SliceGuard>(value_size, allocator_);
+                        slices.emplace(keys[j], guard->slices_);
+                        guards.push_back(std::move(guard));
+                    }
+                } catch (const std::exception&) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                auto results = client_->BatchGet(keys, slices);
+                for (const auto& result : results) {
+                    if (!result) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                loads.fetch_add(1, std::memory_order_relaxed);
+                keys_n.fetch_add(batch, std::memory_order_relaxed);
+                bytes_n.fetch_add(batch * value_size,
+                                  std::memory_order_relaxed);
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(secs));
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& worker : workers) worker.join();
+    const double seconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    stats.loads = loads.load();
+    stats.keys = keys_n.load();
+    stats.bytes = bytes_n.load();
+    stats.errors = errs.load();
+    stats.seconds = seconds;
+    stats.gb_s = static_cast<double>(stats.bytes) / 1e9 / seconds;
+    stats.kv_s = static_cast<double>(stats.keys) / seconds;
     return ErrorCode::OK;
 }
 
