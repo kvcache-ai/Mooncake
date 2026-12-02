@@ -281,10 +281,15 @@ endif()
 add_executable(mooncake_p2p_client client/p2p_real_client_main.cpp)
 target_link_libraries(mooncake_p2p_client PRIVATE mooncake_store_p2p gflags::gflags)
 
+set(P2P_CLI_INSTALL_RPATH "$ORIGIN/../lib")
+if(SKBUILD)
+  set(P2P_CLI_INSTALL_RPATH "$ORIGIN")
+endif()
 foreach(target mooncake_p2p_master mooncake_p2p_client)
   target_compile_options(${target} PRIVATE -Os)
   target_link_options(${target} PRIVATE -Os -s)
-  set_target_properties(${target} PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+  set_target_properties(${target} PROPERTIES
+                        INSTALL_RPATH "${P2P_CLI_INSTALL_RPATH}")
 endforeach()
 
 if(BUILD_SHARED_LIBS)
@@ -292,3 +297,10 @@ if(BUILD_SHARED_LIBS)
   install(TARGETS mooncake_store_p2p DESTINATION lib)
 endif()
 install(TARGETS mooncake_p2p_master mooncake_p2p_client DESTINATION bin)
+
+install(TARGETS mooncake_p2p_master mooncake_p2p_client
+        RUNTIME DESTINATION mooncake COMPONENT python EXCLUDE_FROM_ALL)
+if(BUILD_SHARED_LIBS)
+  install(TARGETS mooncake_store_p2p
+          LIBRARY DESTINATION mooncake COMPONENT python EXCLUDE_FROM_ALL)
+endif()

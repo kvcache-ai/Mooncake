@@ -53,7 +53,21 @@ if(STORE_USE_ETCD)
         PROPERTIES IMPORTED_LOCATION "${ETCD_WRAPPER_INCLUDE}/libetcd_wrapper.so"
                    IMPORTED_NO_SONAME TRUE)
     set(ETCD_WRAPPER_LIB mooncake_store_p2p_etcd_wrapper)
+    # With Go-based TE etcd, mooncake-integration installs this same wrapper.
+    if(SKBUILD AND (NOT USE_ETCD OR USE_ETCD_LEGACY))
+        install(FILES "${ETCD_WRAPPER_INCLUDE}/libetcd_wrapper.so"
+                DESTINATION mooncake COMPONENT python)
+    endif()
 endif()
+
+set(P2P_CONFIG_SAMPLES
+    conf/datamanager_v2_full_example.json
+    conf/p2p_master.json
+    conf/p2p_master.yaml
+    conf/p2p_runtime_config.json
+    conf/tiered_backend.json
+    conf/tiered_backend_dram_ssd.json)
+install(FILES ${P2P_CONFIG_SAMPLES} DESTINATION share/mooncake/p2p/conf)
 
 add_subdirectory(src)
 
@@ -104,6 +118,8 @@ target_link_libraries(
                       $<$<PLATFORM_ID:Linux>:numa>)
 
 install(TARGETS store_p2p LIBRARY DESTINATION mooncake COMPONENT python)
+install(FILES ${P2P_CONFIG_SAMPLES} DESTINATION mooncake/store/p2p/conf
+        COMPONENT python EXCLUDE_FROM_ALL)
 
 add_custom_target(build_store_p2p)
 add_dependencies(build_store_p2p mooncake_store_p2p mooncake_p2p_master
