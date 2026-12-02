@@ -60,6 +60,7 @@ def parse_args() -> argparse.Namespace:
         "--role", default="local", choices=["local", "prefill", "decode"]
     )
     parser.add_argument("--model", required=True, help="HF model id or local path")
+    parser.add_argument("--revision", default=None, help="HF model revision or commit")
     parser.add_argument(
         "--master", default="127.0.0.1:50051", help="mooncake_master address"
     )
@@ -141,6 +142,7 @@ def build_llm(args: argparse.Namespace, kv_role: str):
 
     return LLM(
         model=args.model,
+        revision=args.revision,
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enable_prefix_caching=False,

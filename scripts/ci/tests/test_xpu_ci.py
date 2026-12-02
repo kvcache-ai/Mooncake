@@ -1203,6 +1203,31 @@ class ShellLifecycleTest(unittest.TestCase):
                 hardware_step(name).strip(),
                 f"bash xpu-control/scripts/xpu/run_core.sh {command}",
             )
+        core_step = next(
+            step
+            for step in INTEGRATION["jobs"]["core"]["steps"]
+            if step.get("name") == "Execute isolated two-B60 core"
+        )
+        self.assertEqual(
+            core_step["env"]["RUN_MODEL_TESTS"], "${{ inputs.run_model_tests }}"
+        )
+        self.assertNotIn(
+            "Run XPU Store pytest on device",
+            {step.get("name") for step in INTEGRATION["jobs"]["core"]["steps"]},
+        )
+        core_script = CORE_SCRIPT.read_text()
+        self.assertIn("run_model_tests()", core_script)
+        self.assertIn("vllm_store_smoke.py", core_script)
+        self.assertIn("vllm_store_pd_smoke.py", core_script)
+        self.assertIn("--network bridge", core_script)
+        self.assertIn("dst=/cache", core_script)
+        self.assertIn("dst=/control,readonly", core_script)
+        self.assertNotIn("/source/scripts/xpu", core_script)
+        self.assertIn('revision=7ae557604adf67be50417f59c2c2f167def9a775', core_script)
+        self.assertNotIn("HF_HUB_OFFLINE=1", core_script)
+        build_workflow = (ROOT / ".github/workflows/ci_xpu.yml").read_text()
+        self.assertNotIn("include_application_model", build_workflow)
+        self.assertNotIn("model-provenance.json", build_workflow)
         cleanup_step = next(
             step
             for step in INTEGRATION["jobs"]["core"]["steps"]

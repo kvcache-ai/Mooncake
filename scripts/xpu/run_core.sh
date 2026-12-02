@@ -32,6 +32,73 @@ cleanup() {
     exit "$status"
 }
 
+run_model_tests() {
+        [ "${RUN_MODEL_TESTS:-false}" = true ] || return 0
+        : "${XPU_APP_IMAGE:?Missing pinned XPU application image}"
+    : "${RUNNER_TOOL_CACHE:?Missing persistent runner tool cache}"
+        [[ "$XPU_APP_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]] || \
+                fail "Application image must be digest-pinned"
+
+    local model_cache_directory
+    model_cache_directory="$RUNNER_TOOL_CACHE/mooncake-xpu-model-cache"
+    mkdir -p "$model_cache_directory"
+    model_cache_directory=$(realpath "$model_cache_directory")
+        echo "Running optional XPU model smoke tests with $XPU_APP_IMAGE"
+        docker pull "$XPU_APP_IMAGE"
+        docker image inspect "$XPU_APP_IMAGE" > "$run_directory/output/xpu-app-image.json"
+        timeout --signal=TERM --kill-after=30s 145m docker run --rm \
+                --label "mooncake.xpu.run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+                --user "$(id -u):$(id -g)" --cap-drop ALL \
+                --security-opt no-new-privileges \
+                --security-opt "seccomp=$run_directory/output/seccomp.json" \
+                --network bridge --ipc private --shm-size 8g \
+                --pids-limit 4096 --ulimit core=0 \
+                "${device_args[@]}" \
+                --mount "type=bind,src=$run_directory/bundle,dst=/bundle,readonly" \
+                --mount "type=bind,src=$control_directory,dst=/control,readonly" \
+                --mount "type=bind,src=$model_cache_directory,dst=/cache" \
+                --mount "type=bind,src=$run_directory/output,dst=/output" \
+                --env "ZE_AFFINITY_MASK=$ZE_AFFINITY_MASK" \
+                --env ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
+                --env ZE_FLAT_DEVICE_HIERARCHY=FLAT \
+                --env MC_USE_TENT=1 --env MOONCAKE_STORE_BACKEND=cpp \
+                --env PROTOCOL=tcp --env MC_METADATA_SERVER=P2PHANDSHAKE \
+                --env LOCAL_HOSTNAME=127.0.0.1 --env MASTER_SERVER=127.0.0.1:50051 \
+                --env MOONCAKE_LOCAL_HOSTNAME=127.0.0.1 \
+                --env CCL_KVS_IFACE=lo --env GLOO_SOCKET_IFNAME=lo \
+                --env MC_FORCE_TCP=1 \
+                --env 'MC_TENT_CONF={"transports":{"xpu":{"disable_ipc":true}}}' \
+                --env HF_HOME=/cache/huggingface --env VLLM_CACHE_ROOT=/cache/vllm \
+                --env OMP_NUM_THREADS=2 --env MKL_NUM_THREADS=2 \
+                --env OPENBLAS_NUM_THREADS=2 --env NUMEXPR_NUM_THREADS=2 --env RAYON_NUM_THREADS=2 \
+                --env HOME=/tmp/home --workdir /tmp \
+                --entrypoint /bin/bash "$XPU_APP_IMAGE" -c '
+                    set -euo pipefail
+                    mkdir -p "$HOME" /tmp/native
+                    tar -xzf /bundle/native-tests.tar.gz -C /tmp/native
+                    native=/tmp/native/native-tests
+                      model=Qwen/Qwen2.5-0.5B-Instruct
+                      revision=7ae557604adf67be50417f59c2c2f167def9a775
+                    python_prefix=$(python3 -c "import sys; print(sys.prefix)")
+                    export LD_LIBRARY_PATH="$native/lib:$python_prefix/lib:/usr/local/lib:${LD_LIBRARY_PATH:-}"
+                    python3 -m pip install --no-index --ignore-installed \
+                        --find-links "$native/python-deps" --target /tmp/xpu-installed \
+                        /bundle/*.whl
+                      export PYTHONPATH="/control/xpu:/tmp/xpu-installed"
+                    master=$(find /tmp/xpu-installed/mooncake -maxdepth 1 -name mooncake_master -type f -print -quit)
+                    test -x "$master"
+                      python3 /control/xpu/vllm_store_smoke.py \
+                        --model "$model" --revision "$revision" --master-bin "$master" --protocol tcp \
+                        2>&1 | tee /output/xpu-model-store.log
+                    grep -Fx "PASS: vLLM-XPU prefill -> Mooncake Store -> decode" /output/xpu-model-store.log
+                      python3 /control/xpu/vllm_store_pd_smoke.py \
+                        --model "$model" --revision "$revision" --master-bin "$master" --protocol tcp \
+                        --prefill-xpu 0 --decode-xpu 1 \
+                        2>&1 | tee /output/xpu-model-pd.log
+                    grep -Fx "PASS: vLLM-XPU prefill (XPU A) -> Mooncake Store -> decode (XPU B)" /output/xpu-model-pd.log
+                '
+}
+
 run() {
     [ "$(git -C xpu-tested-source rev-parse HEAD)" = "$CHECKOUT_SHA" ] || \
         fail "Checked out source differs from requested SHA"
@@ -128,6 +195,7 @@ run() {
           python3 /control/e2e/python/verify_xpu_ci.py run /bundle /source /output
         ')
     timeout --signal=TERM --kill-after=30s 70m docker start --attach "$container_id"
+    run_model_tests
 }
 
 recheck_cleanup() {

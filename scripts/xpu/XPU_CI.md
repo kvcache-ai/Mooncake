@@ -155,8 +155,13 @@ pass their expected case identities to the same validator. Shared CTest and
 TENT CI retain their existing report and exit-code behavior.
 
 Host GPU preflight, Docker launch, device mapping, traps and cleanup live in
-`scripts/xpu/run_core.sh`, with `run` and `cleanup` subcommands. The workflow
-invokes both from `xpu-control`, checked out at `github.workflow_sha`, never
+`scripts/xpu/run_core.sh`, with `run` and `cleanup` subcommands. The `run`
+subcommand also runs the pinned vLLM Store and PD model smoke tests when
+`RUN_MODEL_TESTS=true`. Only that optional application container has bridge
+network access; vLLM downloads the pinned model revision into a cache under
+`RUNNER_TOOL_CACHE/mooncake-xpu-model-cache`, which later nightly runs reuse.
+The core container remains network-isolated. The workflow invokes both from `xpu-control`, checked out at
+`github.workflow_sha`, never
 from `xpu-tested-source`. The `run` exit trap cleans its container; the separate
 `always()` workflow step calls `cleanup` to recheck containers labeled for the
 current run/attempt. No temporary cleanup script is generated. CPU-only
