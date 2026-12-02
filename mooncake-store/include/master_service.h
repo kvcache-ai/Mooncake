@@ -1269,13 +1269,21 @@ class MasterService {
     KvRouteObserver kv_route_observer_{*this};
 
     // One namespace per tenant id written to, each owning that tenant's object
-    // route; a namespace stays put once created (see NamespaceTable).
+    // route; a namespace stays put once created (see NamespaceTable). When
+    // soft-pinned objects may not be evicted, its eviction index files a
+    // soft-pinned key no earlier than its soft pin runs out. A namespace is
+    // created only as a key is, after every member is set, so the setting
+    // (declared below) is in by then.
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
                                : policy_->OnNamespaceCreated(tenant_id),
-            nullptr, &kv_route_observer_);
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                metadata::LeaseEvictionIndex::Options{
+                    .defer_until_soft_pin_expiry =
+                        !allow_evict_soft_pinned_objects_}),
+            &kv_route_observer_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,

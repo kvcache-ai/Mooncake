@@ -551,7 +551,7 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
             !EntryIdentity::MatchesSlot(entry.identity, guard)) {
             return false;
         }
-        return RankOf(guard.metadata()) <= entry.rank;
+        return index_.RankOf(guard.metadata()) <= entry.rank;
     }
 
     size_t Total() const override { return total_; }
@@ -792,8 +792,11 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
 
 std::atomic<uint64_t> LeaseEvictionIndex::next_index_id_{1};
 
-LeaseEvictionIndex::LeaseEvictionIndex()
+LeaseEvictionIndex::LeaseEvictionIndex() : LeaseEvictionIndex(Options{}) {}
+
+LeaseEvictionIndex::LeaseEvictionIndex(Options options)
     : EvictionIndex(/*observes_reads=*/false),
+      options_(options),
       id_(next_index_id_.fetch_add(1, std::memory_order_relaxed)),
       shards_(std::make_unique<Shard[]>(kShards)) {
     assert(reinterpret_cast<uintptr_t>(shards_.get()) % alignof(Shard) == 0);
@@ -802,9 +805,13 @@ LeaseEvictionIndex::LeaseEvictionIndex()
 LeaseEvictionIndex::~LeaseEvictionIndex() = default;
 
 bool LeaseEvictionIndex::Qualifies(const ObjectMetadata& metadata) {
+    // Only what changes under the key's write lock: whether a replica's
+    // client serves it changes without one, and a key that left the index
+    // over it would not come back.
     return !metadata.IsHardPinned() &&
            metadata.HasReplica([](const Replica& replica) {
-               return replica.is_memory_replica() && replica.is_completed();
+               return replica.is_memory_replica() && replica.is_completed() &&
+                      !replica.is_busy();
            });
 }
 
@@ -917,8 +924,16 @@ uint16_t LeaseEvictionIndex::ShardForGroupLease(const Lease* group_lease) {
                                  (64 - kShardBits));
 }
 
-Rank LeaseEvictionIndex::RankOf(const ObjectMetadata& metadata) {
-    return BucketOf(metadata.EvictionDeadline());
+Rank LeaseEvictionIndex::RankOf(const ObjectMetadata& metadata) const {
+    Clock::time_point deadline = metadata.EvictionDeadline();
+    if (options_.defer_until_soft_pin_expiry && !metadata.IsGrouped()) {
+        // One that ran out may not be cleared yet; it is in the past then,
+        // so it delays nothing past the walk at `now` that meets the key.
+        if (const auto soft_pin = metadata.GetCommittedSoftPinTimeout()) {
+            deadline = std::max(deadline, *soft_pin);
+        }
+    }
+    return BucketOf(deadline);
 }
 
 Rank LeaseEvictionIndex::BucketOf(Clock::time_point deadline) {

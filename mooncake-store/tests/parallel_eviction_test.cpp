@@ -6,6 +6,7 @@
 #include <chrono>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -765,6 +766,85 @@ TEST_F(ParallelEvictorNativeTest,
     EXPECT_EQ(report.visited, 0u);
     EXPECT_EQ(report.evicted_objects, 0u);
     EXPECT_LE(report.scan_waves, 1u);
+}
+
+// On the range walk too, a key whose memory is held, and a soft-pinned key
+// when soft pins stay (an index that defers them), are left out: the workers
+// neither lock nor judge them. The soft-pinned keys stay counted among the
+// filed keys, the held ones do not; letting go of one and unpinning another,
+// each under its write lock, hands both to the next run.
+TEST_F(ParallelEvictorNativeTest, HeldAndSoftPinnedKeysAreLeftOutOfTheRange) {
+    metadata::NamespaceTable namespaces{[](const TenantId& id) {
+        return std::make_unique<metadata::Namespace>(
+            id, nullptr, nullptr,
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                metadata::LeaseEvictionIndex::Options{
+                    .defer_until_soft_pin_expiry = true}));
+    }};
+    auto& ns = namespaces.GetOrCreate(TenantId{});
+    constexpr size_t kPlain = 2000;
+    constexpr size_t kEach = 100;
+    const auto soft_pin = [&](const std::string& key, SoftPinAction action) {
+        auto guard = ns.objects.Write(key);
+        ASSERT_TRUE(guard);
+        (void)guard->metadata().ApplySoftPin(
+            ResolvedSoftPinRequest{.action = action,
+                                   .ttl = std::chrono::hours(1)},
+            Clock::now());
+    };
+    std::map<std::string, ReplicaPin> pins;
+    const auto refcount = [&](const std::string& key, bool hold) {
+        auto guard = ns.objects.Write(key);
+        ASSERT_TRUE(guard);
+        Replica* replica = guard->metadata().GetReplicaByID(
+            guard->metadata().GetAllReplicas()[0].id());
+        if (hold) {
+            pins[key] = replica->Pin();
+        } else {
+            pins.erase(key);  // under the guard, whose release refiles the key
+        }
+    };
+    const auto publish = [&](const std::string& key) {
+        auto guard = ns.objects.WriteKey(key);
+        std::vector<Replica> replicas;
+        replicas.emplace_back(allocator_->allocate(128),
+                              ReplicaStatus::COMPLETE);
+        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                            std::move(replicas), std::nullopt, false,
+                            ObjectDataType::UNKNOWN, "");
+        SpinLocker locker(&guard.metadata().lock);
+        guard.metadata().lease_->SetDeadline(Clock::time_point{});
+    };
+    for (size_t i = 0; i < kPlain; ++i) {
+        publish(std::to_string(i));
+    }
+    for (size_t i = 0; i < kEach; ++i) {
+        publish("pinned" + std::to_string(i));
+        soft_pin("pinned" + std::to_string(i), SoftPinAction::ENABLE);
+        publish("held" + std::to_string(i));
+        refcount("held" + std::to_string(i), /*hold=*/true);
+    }
+    eviction::Evictor evictor(namespaces, policy_, reclaimer_, {}, 4);
+    const eviction::ObjectGoal all{.target_ratio = 1.0, .min_ratio = 1.0};
+
+    auto report = evictor.Run(eviction::Scope::All(), all);
+    EXPECT_EQ(report.workers, 4u);
+    EXPECT_EQ(report.filed, kPlain + kEach);
+    EXPECT_EQ(report.visited, kPlain);
+    EXPECT_EQ(report.evicted_objects, kPlain);
+
+    soft_pin("pinned0", SoftPinAction::DISABLE);
+    refcount("held0", /*hold=*/false);
+    report = evictor.Run(eviction::Scope::All(), all);
+    EXPECT_EQ(report.filed, kEach + 1);
+    EXPECT_EQ(report.visited, 2u);
+    EXPECT_EQ(report.evicted_objects, 2u);
+    EXPECT_FALSE(ns.objects.Read("pinned0").has_value());
+    EXPECT_FALSE(ns.objects.Read("held0").has_value());
+    for (size_t i = 1; i < kEach; ++i) {
+        EXPECT_TRUE(ns.objects.Read("pinned" + std::to_string(i)).has_value());
+        EXPECT_TRUE(ns.objects.Read("held" + std::to_string(i)).has_value());
+    }
 }
 
 TEST_F(ParallelEvictorNativeTest, ReclaimFailureCancelsWorkers) {

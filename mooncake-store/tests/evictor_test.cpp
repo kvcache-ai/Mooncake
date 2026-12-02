@@ -534,6 +534,41 @@ TEST_F(EvictorTest, AKeyWhoseLeaseWasExtendedIsRefiledNotEvicted) {
     EXPECT_FALSE(ns.eviction_index().Scan(Clock::now())->Next().has_value());
 }
 
+// A key whose only memory replica a task holds (an offload in flight, say)
+// has nothing to release. Its index leaves it out while it is held, so a run
+// neither visits nor counts it, rather than locking and skipping it every run;
+// once let go, under the key's write lock, the next run takes it.
+TEST_F(EvictorTest, AKeyWhoseMemoryIsHeldIsLeftOutUntilLetGo) {
+    Publish("a", "held", seconds(10));
+    Publish("a", "free", seconds(10));
+    metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
+    ReplicaPin pin;
+    const auto refcount = [&](bool hold) {
+        auto guard = ns.objects.Write("held");
+        ASSERT_TRUE(guard.has_value());
+        Replica* replica = guard->metadata().GetReplicaByID(
+            guard->metadata().GetAllReplicas()[0].id());
+        if (hold) {
+            pin = replica->Pin();
+        } else {
+            pin.Reset();  // under the guard, whose release refiles the key
+        }
+    };
+    const ObjectGoal all{.target_ratio = 1.0, .min_ratio = 1.0};
+
+    refcount(/*hold=*/true);
+    auto report = Run(all);
+    EXPECT_EQ(report.filed, 1u);
+    EXPECT_EQ(report.visited, 1u);
+    EXPECT_TRUE(observer_.skipped.empty());
+    EXPECT_EQ(reclaimer_.applied, std::vector<std::string>{"free"});
+
+    refcount(/*hold=*/false);
+    report = Run(all);
+    EXPECT_EQ(report.filed, 1u);
+    EXPECT_EQ(reclaimer_.applied, (std::vector<std::string>{"free", "held"}));
+}
+
 TEST_F(EvictorTest, ObserversHearOfEachObjectAndTheRun) {
     Publish("a", "k1", seconds(10));
     Publish("b", "k2", seconds(8));
