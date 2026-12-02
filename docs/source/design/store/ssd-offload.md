@@ -106,27 +106,29 @@ The heartbeat loop also coordinates two additional lifecycle paths:
 The default load path involves three parties: the **requesting client**, the **target client** that holds the SSD data, and the **Transfer Engine** for data movement.
 
 ```
-Requesting Client                 Target Client                    Master
-       │                                    │                         │
-       │─ BatchGet(keys) ──────────────────────────────────────────▶│
-       │◀─ QueryResult {replicas: [LOCAL_DISK(rpc_addr)]} ──────────│
-       │                                    │                         │
-       │  (no memory replica available)     │                         │
-       │─ batch_get_offload_object(keys, sizes) ───────────────────▶│
-       │                                    │                         │
-       │                    FileStorage::BatchGet                     │
-       │                    → StorageBackend::BatchLoad               │
-       │                    → read from SSD into ClientBuffer         │
-       │                                    │                         │
-       │◀─ BatchGetOffloadObjectResponse ───│                         │
-       │   {batch_id, pointers[], transfer_engine_addr, gc_ttl_ms}   │
-       │                                    │                         │
-       │─ Transfer Engine: BatchGetOffloadObject ──────────────────▶│
-       │  (RDMA/TCP: pull data from ClientBuffer into app memory)     │
-       │◀─ done ────────────────────────────│                         │
-       │                                    │                         │
-       │─ release_offload_buffer(batch_id) ────────────────────────▶│
-       │                                    │ (free ClientBuffer slot)│
+Requesting Client                                   Target Client                 Master
+        │                                                 │                          │
+        │─ BatchGet(keys) ──────────────────────────────────────────────────────────▶│
+        │◀─ QueryResult {replicas: [LOCAL_DISK(rpc_addr)]} ──────────────────────────│
+        │                                                 │                          │
+        │  (no memory replica available)                  │                          │
+        │─ batch_get_offload_object(keys, sizes) ────────▶│                          │
+        │                                                 │                          │
+        │                                       FileStorage::BatchGet                │
+        │                                       → StorageBackend::BatchLoad          │
+        │                                       → read from SSD into ClientBuffer    │
+        │                                                 │                          │
+        │◀─ BatchGetOffloadObjectResponse ────────────────│                          │
+        │   {batch_id, pointers[], transfer_engine_addr,  │                          │
+        │    gc_ttl_ms}                                   │                          │
+        │                                                 │                          │
+        │─ Transfer Engine: BatchGetOffloadObject ───────▶│                          │
+        │   (RDMA/TCP: pull data from ClientBuffer        │                          │
+        │    into app memory)                             │                          │
+        │◀─ done ─────────────────────────────────────────│                          │
+        │                                                 │                          │
+        │─ release_offload_buffer(batch_id) ─────────────▶│                          │
+        │                                                 │ (free ClientBuffer slot) │
 ```
 
 For a same-process GPU destination, `FileStorage` reads into a quota-bounded pinned restore arena and submits H2D copies to the caller's GPU slices. Tensor ranges use a source offset, avoiding another CPU staging allocation. This path requires local memcpy and a pinned quota; CPU and remote restores are unchanged.
@@ -197,15 +199,15 @@ A single pre-allocated file (`kv_cache.data`) is shared by all objects. Space wi
 
 #### BucketStorageBackend
 
-At runtime, `BucketBackendConfig::FromEnvironment()` defaults `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` to **`fifo`** (even though the C++ struct member defaults to `BucketEvictionPolicy::NONE`). Supported values are `fifo`, `lru`, and `none`.
+`BucketBackendConfig` and `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY` default to **`lru`**. Supported values are `lru`, `fifo`, and `none`.
 
-- **Per-disk logical quota**: Each configured disk has its own `DiskState::max_total_size`, set from `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` (one entry per disk) or falling back to scalar `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE`. When the effective policy is `fifo` or `lru` and a disk's configured quota is `<= 0`, `Init()` automatically sets that disk's quota to **90% of its filesystem capacity**. Setting `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none` disables write-time eviction and skips this 90% auto-quota.
+- **Per-disk logical quota**: Each configured disk has its own `DiskState::max_total_size`, set from `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` (one entry per disk) or falling back to scalar `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE`. When the effective policy is `lru` or `fifo` and a disk's configured quota is `<= 0`, `Init()` automatically sets that disk's quota to **90% of its filesystem capacity**. Setting `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none` disables write-time eviction and skips this 90% auto-quota.
 - **Per-disk candidate selection**: Eviction runs at **whole-bucket** granularity against the target disk's index, skipping buckets whose master notification is still pending (`offload_notification_pending_`):
 
 | Policy | Candidate selection (per disk) |
 |--------|--------------------------------|
-| `FIFO` (runtime default) | `disk.fifo_index.begin()` — oldest bucket ID on that disk |
-| `LRU` | `disk.lru_index`, ordered by `{last_access_ns_, bucket_id}` on that disk |
+| `FIFO` | `disk.fifo_index.begin()` — oldest bucket ID on that disk |
+| `LRU` (default) | `disk.lru_index`, ordered by `{last_access_ns_, bucket_id}` on that disk |
 
 `last_access_ns_` is an atomic `int64_t` initialized to `steady_clock::now()` when a new bucket is committed and updated on every `BatchLoad` with relaxed ordering. Buckets recovered from disk on startup start with `last_access_ns_ == 0`, so unread recovered buckets are evicted before newly written or recently read buckets under LRU.
 
@@ -217,7 +219,7 @@ At runtime, `BucketBackendConfig::FromEnvironment()` defaults `MOONCAKE_OFFLOAD_
 
 #### OffsetAllocatorStorageBackend
 
-`OffsetAllocatorStorageBackend` supports opt-in write-time FIFO eviction when `MOONCAKE_OFFSET_EVICTION_POLICY=fifo` (default `none`, under which writes fail once capacity is full). When byte or key usage crosses `MOONCAKE_OFFSET_HIGH_RATIO` (default `0.90`), it evicts oldest records in FIFO order down toward `MOONCAKE_OFFSET_LOW_RATIO` (default `0.80`), bounded by `MOONCAKE_OFFSET_MAX_EVICT_PER_OFFLOAD` (default `4096`) and `MOONCAKE_OFFSET_MAX_CAPACITY_NODES`. Like `BucketStorageBackend`, it notifies the master via `BatchEvictDiskReplica` before freeing the evicted extents. This path is separate from proactive disk-watermark eviction, which is a no-op for `OffsetAllocatorStorageBackend`.
+`OffsetAllocatorStorageBackend` supports opt-in write-time FIFO eviction when `MOONCAKE_OFFSET_EVICTION_POLICY=fifo` (default `none`, under which writes fail once capacity is full). When byte or key usage crosses `MOONCAKE_OFFSET_HIGH_RATIO` (default `0.90`), it evicts oldest records in FIFO order down toward `MOONCAKE_OFFSET_LOW_RATIO` (default `0.80`). Even when usage is below the high watermarks, a failed allocation (for example, due to fragmentation) can trigger fallback FIFO eviction and a retry. `MOONCAKE_OFFSET_MAX_EVICT_PER_OFFLOAD` (default `4096`) limits the number of records selected per eviction pass. Like `BucketStorageBackend`, it notifies the master via `BatchEvictDiskReplica` before freeing the evicted extents. This path is separate from proactive disk-watermark eviction, which is a no-op for `OffsetAllocatorStorageBackend`.
 
 ### Proactive disk-watermark eviction
 
