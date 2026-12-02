@@ -695,6 +695,8 @@ class RealClient : public PyClient {
     // Internal versions that return tl::expected
     tl::expected<void, ErrorCode> service_ready_internal() { return {}; }
 
+    tl::expected<std::string, ErrorCode> get_hostname_internal();
+
     tl::expected<void, ErrorCode> setup_internal(
         const std::string &local_hostname, const std::string &metadata_server,
         size_t global_segment_size = 1024 * 1024 * 16,
