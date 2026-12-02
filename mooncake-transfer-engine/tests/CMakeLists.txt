@@ -440,6 +440,35 @@ if(USE_MNNVL)
              COMMAND nvlink_host_numa_allocation_test)
     set_tests_properties(nvlink_host_numa_allocation_test
                          PROPERTIES LABELS "nvlink_vmm_unit")
+
+    # --wrap only rewrites references linked into the executable, so the test
+    # needs a static transfer_engine.
+    if(UNIX
+       AND NOT APPLE
+       AND NOT BUILD_SHARED_LIBS)
+      # GPU-free: the CUDA calls on the submit path are wrapped at link time
+      # and IPC opens and batch copies go through a fake policy.
+      add_executable(nvlink_submit_atomicity_test
+                     ${WORKSPACE}/nvlink_submit_atomicity_test.cpp)
+      target_link_libraries(nvlink_submit_atomicity_test
+                            PUBLIC transfer_engine gtest gtest_main)
+      foreach(
+        cuda_symbol
+        cudaGetDevice
+        cudaSetDevice
+        cudaEventCreateWithFlags
+        cudaEventRecord
+        cudaEventSynchronize
+        cudaEventDestroy
+        cudaStreamCreateWithFlags
+        cudaStreamDestroy
+        cudaStreamQuery)
+        target_link_options(nvlink_submit_atomicity_test PRIVATE
+                            "-Wl,--wrap=${cuda_symbol}")
+      endforeach()
+      add_test(NAME nvlink_submit_atomicity_test
+               COMMAND nvlink_submit_atomicity_test)
+    endif()
   endif()
 endif()
 
@@ -591,6 +620,15 @@ if(USE_UB)
   # conditions and other stability issues, so keep it out of CI for now. Run
   # manually with ./ub_transport_test. add_test(NAME ub_transport_test COMMAND
   # ub_transport_test)
+
+  # Hardware-free unit tests for #3503 (auto-chunking registrations larger than
+  # max_seg_size and splitting cross-BufferDesc transfers).
+  add_executable(ub_large_seg_unit_test ${WORKSPACE}/ub_large_seg_unit_test.cpp)
+  target_link_libraries(
+    ub_large_seg_unit_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                  pthread)
+  target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
+  add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
 endif()
 
 if(USE_SUNRISE)
