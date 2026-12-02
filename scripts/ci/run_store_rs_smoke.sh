@@ -136,7 +136,7 @@ import mooncake.store as store
 import mooncake._store as native
 
 assert Path(mooncake.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-assert store._BACKEND == "cpp"
+assert store._BACKEND == "centralized"
 assert store.MooncakeDistributedStore is native.MooncakeDistributedStore
 print("default facade selects the installed C++ Store extension")
 PY

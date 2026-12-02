@@ -127,7 +127,7 @@ repository_path = Path({str(REPOSITORY_ROOT)!r}).resolve()
 assert not package_path.is_relative_to(repository_path), (package_path, repository_path)
 assert metadata.version("mooncake-transfer-engine") == {_project_version(project_file)!r}
 assert "administration" in metadata.metadata("mooncake-transfer-engine").get_all("Provides-Extra", [])
-assert mooncake.store._BACKEND == "cpp"
+assert mooncake.store._BACKEND == "centralized"
 assert mooncake.store.MooncakeDistributedStore is private_store.MooncakeDistributedStore
 assert mooncake.BufferPool is mooncake.store.BufferPool
 assert mooncake.RegisteredBufferPool is mooncake.store.RegisteredBufferPool
@@ -210,7 +210,7 @@ assert any(
 )
 
     """
-    for backend in (None, "cpp"):
+    for backend in (None, "centralized"):
         if backend is None:
             clean_environment.pop("MOONCAKE_STORE_BACKEND", None)
         else:
@@ -498,7 +498,7 @@ assert not {
         check=True,
     )
 
-    for backend in ("cpp", "rs"):
+    for backend in ("centralized", "rs"):
         command_environment = clean_environment.copy()
         command_environment["MOONCAKE_STORE_BACKEND"] = backend
         for name in (
@@ -517,7 +517,7 @@ assert not {
             )
             assert "Usage:" in result.stdout or "Usage:" in result.stderr
 
-    for backend in ("", "other"):
+    for backend in ("", "other", "cpp"):
         invalid_environment = clean_environment.copy()
         invalid_environment["MOONCAKE_STORE_BACKEND"] = backend
         result = subprocess.run(
@@ -528,7 +528,7 @@ assert not {
             text=True,
         )
         assert result.returncode != 0
-        assert "must be exactly 'cpp', 'p2p', or 'rs'" in result.stderr
+        assert "must be exactly 'centralized', 'p2p', or 'rs'" in result.stderr
 
     engine_environment = clean_environment.copy()
     result = subprocess.run(

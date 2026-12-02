@@ -145,7 +145,7 @@ jobs:
           source /usr/local/Ascend/cann/set_env.sh
           export PYTHONPATH=""
           export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:/usr/local/lib"
-          export MOONCAKE_STORE_BACKEND=cpp
+          export MOONCAKE_STORE_BACKEND=centralized
           export WHEEL_DIR="${GITHUB_WORKSPACE}/mooncake-wheel/dist-memfabric-py${{ steps.generate_tag_release.outputs.python_version_tag }}"
           smoke_dir=$(mktemp -d)
           trap 'rm -rf "$smoke_dir"' EXIT

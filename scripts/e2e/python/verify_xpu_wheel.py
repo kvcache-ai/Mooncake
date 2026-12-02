@@ -13,7 +13,7 @@ from verify_rocm_wheel import find_extension_record, record_digest
 
 def main() -> None:
     os.environ["MC_USE_TENT"] = "1"
-    os.environ["MOONCAKE_STORE_BACKEND"] = "cpp"
+    os.environ["MOONCAKE_STORE_BACKEND"] = "centralized"
     distribution = metadata.distribution("mooncake-transfer-engine-xpu")
     package = importlib.import_module("mooncake")
     package_dir = Path(package.__file__).resolve().parent
@@ -44,7 +44,7 @@ def main() -> None:
     store = importlib.import_module("mooncake.store")
     private_store = importlib.import_module("mooncake._store")
     if (
-        store._BACKEND != "cpp"
+        store._BACKEND != "centralized"
         or store.MooncakeDistributedStore is not private_store.MooncakeDistributedStore
     ):
         raise RuntimeError("Store facade did not select the installed C++ extension")

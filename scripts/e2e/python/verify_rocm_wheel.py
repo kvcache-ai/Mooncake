@@ -72,7 +72,7 @@ def find_extension_record(records: dict[str, object], module_stem: str) -> str:
 
 def main() -> None:
     distribution = metadata.distribution("mooncake-transfer-engine-rocm")
-    os.environ["MOONCAKE_STORE_BACKEND"] = "cpp"
+    os.environ["MOONCAKE_STORE_BACKEND"] = "centralized"
     package = importlib.import_module("mooncake")
     package_dir = Path(package.__file__).resolve().parent
     records = {str(item): item for item in distribution.files or ()}
@@ -115,7 +115,7 @@ def main() -> None:
     store = importlib.import_module("mooncake.store")
     private_store = importlib.import_module("mooncake._store")
     if (
-        store._BACKEND != "cpp"
+        store._BACKEND != "centralized"
         or store.MooncakeDistributedStore is not private_store.MooncakeDistributedStore
     ):
         raise RuntimeError(

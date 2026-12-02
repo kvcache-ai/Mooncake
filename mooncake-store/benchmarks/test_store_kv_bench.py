@@ -526,7 +526,7 @@ class StoreBackendTest(unittest.TestCase):
     def test_cpp_setup_uses_master_and_metadata_server(self):
         store = Mock()
         store.setup.return_value = 0
-        args = self._args(["--store-backend=cpp"])
+        args = self._args(["--store-backend=centralized"])
         with patch.object(
             bench, "load_store_module", return_value=self._fake_module(store)
         ):
@@ -546,7 +546,7 @@ class StoreBackendTest(unittest.TestCase):
         )
         self.assertEqual(call.kwargs, {"enable_ssd_offload": False})
         summary = bench.summarize_backend(args)
-        self.assertEqual(summary["store"], "cpp")
+        self.assertEqual(summary["store"], "centralized")
         self.assertEqual(summary["routing"], "master")
 
     def test_rs_setup_uses_store_rs_arguments(self):

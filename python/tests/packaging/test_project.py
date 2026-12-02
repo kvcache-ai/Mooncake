@@ -359,7 +359,7 @@ def test_python_package_init_keeps_store_import_lazy() -> None:
     assert "from .store import BufferPool" in init
 
     facade = (REPOSITORY_ROOT / "python/mooncake/store/__init__.py").read_text()
-    assert 'os.environ.get("MOONCAKE_STORE_BACKEND", "cpp")' in facade
+    assert 'os.environ.get("MOONCAKE_STORE_BACKEND", "centralized")' in facade
     assert "sys.meta_path" not in facade
 
 

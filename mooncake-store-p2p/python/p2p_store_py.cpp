@@ -18,12 +18,12 @@
 
 #include <cstdlib>  // for atexit
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <unordered_map>
 
 #include "p2p_store_py_internal.h"
-#include "p2p_tensor_utils.h"
 
 namespace py = nanobind;
 
@@ -42,7 +42,15 @@ inline std::span<const char> contiguous_buffer_span(const Py_buffer& info) {
     return {static_cast<const char*>(info.buf), static_cast<size_t>(info.len)};
 }
 
-// TODO(v6 S1-06C): Use the versioned metadata parser for tensor reads.
+py::tuple tensor_shape_tuple(const TensorMetadata& metadata) {
+    std::vector<int64_t> shape_vec;
+    shape_vec.reserve(metadata.header.ndim);
+    for (int i = 0; i < metadata.header.ndim; i++) {
+        shape_vec.push_back(metadata.layout.local_shape.dims[i]);
+    }
+    return py::tuple(py::cast(shape_vec));
+}
+
 py::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
                             int64_t data_length) {
     if (!buffer_handle && !usr_buffer) return py::none();
@@ -53,14 +61,16 @@ py::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
     char* exported_data;
     if (buffer_handle) {
         total_length = buffer_handle->size();
-        if (total_length <= sizeof(TensorMetadata)) {
+        if (total_length < sizeof(TensorMetadata)) {
             LOG(ERROR) << "Invalid data format: insufficient data for metadata";
             return py::none();
         }
 
-        // Allocate memory to copy data out.
+        // Allocate memory to copy data out (array_creators usually take
+        // ownership or we need a clean buffer)
         exported_data = new char[total_length];
         if (!exported_data) return py::none();
+
         memcpy(exported_data, buffer_handle->ptr(), total_length);
     } else {
         exported_data = usr_buffer;
@@ -70,7 +80,7 @@ py::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
             return py::none();
         }
         total_length = static_cast<size_t>(data_length);
-        if (total_length <= sizeof(TensorMetadata)) {
+        if (total_length < sizeof(TensorMetadata)) {
             LOG(ERROR) << "Invalid data format: insufficient data for metadata";
             return py::none();
         }
@@ -78,18 +88,30 @@ py::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
     TensorMetadata metadata;
     memcpy(&metadata, exported_data, sizeof(TensorMetadata));
 
-    if (metadata.ndim < 0 || metadata.ndim > 4) {
+    auto parsed = ParseTensorMetadata(exported_data, total_length);
+    if (!parsed.has_value()) {
         if (take_ownership) {
             delete[] exported_data;
         }
-        LOG(ERROR) << "Invalid tensor metadata: ndim=" << metadata.ndim;
+        LOG(ERROR) << "Invalid tensor metadata";
         return py::none();
     }
 
-    TensorDtype dtype_enum = static_cast<TensorDtype>(metadata.dtype);
-    size_t tensor_size = total_length - sizeof(TensorMetadata);
+    int ndim = metadata.header.ndim;
+    if (ndim < 0 || ndim > static_cast<int>(kMaxTensorDims)) {
+        if (take_ownership) {
+            delete[] exported_data;
+        }
+        LOG(ERROR) << "Invalid tensor metadata: ndim=" << ndim
+                   << ", max supported=" << kMaxTensorDims;
+        return py::none();
+    }
 
-    if (tensor_size == 0 || dtype_enum == TensorDtype::UNKNOWN) {
+    TensorDtype dtype_enum = static_cast<TensorDtype>(metadata.header.dtype);
+    size_t tensor_size = parsed->data_bytes;
+    size_t data_offset = parsed->data_offset;
+
+    if (dtype_enum == TensorDtype::UNKNOWN) {
         if (take_ownership) {
             delete[] exported_data;
         }
@@ -110,18 +132,25 @@ py::object buffer_to_tensor(BufferHandle* buffer_handle, char* usr_buffer,
     std::unique_ptr<char[]> exported_data_guard(take_ownership ? exported_data
                                                                : nullptr);
     try {
+        if (tensor_size == 0) {
+            py::object dtype = tensor_dtype_to_torch_dtype(dtype_enum);
+            if (dtype.is_none()) {
+                LOG(ERROR) << "Unsupported dtype enum: " << dtype_index;
+                return py::none();
+            }
+            py::object tensor = torch_module().attr("empty")(
+                tensor_shape_tuple(metadata), py::arg("dtype") = dtype);
+            return tensor;
+        }
+
+        // Construct numpy array
         py::object np_array = array_creators[dtype_index](
-            exported_data, sizeof(TensorMetadata), tensor_size, take_ownership);
+            exported_data, data_offset, tensor_size, take_ownership);
         exported_data_guard.release();
 
         // Reshape
-        if (metadata.ndim > 0) {
-            std::vector<uint64_t> shape_vec;
-            for (int i = 0; i < metadata.ndim; i++) {
-                shape_vec.push_back(metadata.shape[i]);
-            }
-            py::tuple shape_tuple(py::cast(shape_vec));
-            np_array = np_array.attr("reshape")(shape_tuple);
+        if (ndim > 0) {
+            np_array = np_array.attr("reshape")(tensor_shape_tuple(metadata));
         }
 
         // Convert to torch tensor
@@ -164,6 +193,21 @@ std::vector<std::vector<void*>> CastAddrs2Ptrs(
 // ErrorCode values are already negative, so just cast to int
 inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
+}
+
+void apply_tensor_batch_results(std::vector<int>& results,
+                                const std::vector<size_t>& original_indices,
+                                const std::vector<int>& op_results,
+                                const char* operation_name) {
+    if (op_results.size() != original_indices.size()) {
+        LOG(ERROR) << operation_name << " returned unexpected result count";
+        for (size_t index : original_indices) {
+            results[index] = to_py_ret(ErrorCode::INTERNAL_ERROR);
+        }
+        return;
+    }
+    for (size_t i = 0; i < op_results.size(); ++i)
+        results[original_indices[i]] = op_results[i];
 }
 
 }  // namespace
@@ -333,12 +377,17 @@ class MooncakeStorePyWrapper {
             LOG(ERROR) << "Client is not initialized";
             return py::none();
         }
-        char* buffer = reinterpret_cast<char*>(buffer_ptr);
-
         if (use_dummy_client_) {
             LOG(ERROR) << "get_tensor is not supported for dummy client now";
             return py::none();
         }
+
+        if (buffer_ptr == 0) {
+            LOG(ERROR) << "Buffer pointer cannot be null";
+            return py::none();
+        }
+
+        char* buffer = reinterpret_cast<char*>(buffer_ptr);
 
         int64_t total_length;
         {
@@ -354,28 +403,39 @@ class MooncakeStorePyWrapper {
         const std::vector<uintptr_t>& buffer_ptrs,
         const std::vector<size_t>& sizes,
         const std::optional<ReadConfig>& config_opt = std::nullopt) {
-        if (!is_client_initialized()) {
-            LOG(ERROR) << "Client is not initialized";
+        auto invalid_params = [&keys]() {
             py::list empty_list;
             for (size_t i = 0; i < keys.size(); ++i) {
                 empty_list.append(to_py_ret(ErrorCode::INVALID_PARAMS));
             }
             return empty_list;
+        };
+
+        if (!is_client_initialized()) {
+            LOG(ERROR) << "Client is not initialized";
+            return invalid_params();
         }
+        if (use_dummy_client_) {
+            LOG(ERROR) << "batch_get_tensor is not supported for dummy client "
+                          "now";
+            return invalid_params();
+        }
+        if (keys.size() != buffer_ptrs.size() || keys.size() != sizes.size()) {
+            LOG(ERROR) << "Size mismatch: keys, buffer_ptrs, and sizes must "
+                          "have the same length";
+            return invalid_params();
+        }
+        for (uintptr_t ptr : buffer_ptrs) {
+            if (ptr == 0) {
+                LOG(ERROR) << "Buffer pointer cannot be null";
+                return invalid_params();
+            }
+        }
+
         std::vector<void*> buffers;
         buffers.reserve(buffer_ptrs.size());
         for (uintptr_t ptr : buffer_ptrs) {
             buffers.push_back(reinterpret_cast<void*>(ptr));
-        }
-
-        if (use_dummy_client_) {
-            LOG(ERROR) << "batch_get_tensor is not supported for dummy client "
-                          "now";
-            py::list empty_list;
-            for (size_t i = 0; i < keys.size(); ++i) {
-                empty_list.append(to_py_ret(ErrorCode::INVALID_PARAMS));
-            }
-            return empty_list;
         }
 
         // Phase 1: Batch Get Buffers (GIL Released)
@@ -387,20 +447,16 @@ class MooncakeStorePyWrapper {
                 store_->batch_get_into(keys, buffers, sizes, config_opt);
         }
 
-        if (keys.size() != buffer_ptrs.size() || keys.size() != sizes.size()) {
-            LOG(ERROR) << "Size mismatch: keys, buffer_ptrs, and sizes must "
-                          "have the same length";
-            py::list empty_list;
-            for (size_t i = 0; i < keys.size(); ++i) {
-                empty_list.append(to_py_ret(ErrorCode::INVALID_PARAMS));
-            }
-            return empty_list;
+        if (total_lengths.size() != keys.size()) {
+            LOG(ERROR) << "Unexpected batch_get_into result count "
+                       << total_lengths.size() << ", expected " << keys.size();
+            return invalid_params();
         }
 
         py::list results_list;
         for (size_t i = 0; i < total_lengths.size(); i++) {
-            const auto total_length = total_lengths[i];
             const auto& buffer = buffers[i];
+            const auto total_length = total_lengths[i];
             results_list.append(buffer_to_tensor(
                 NULL, static_cast<char*>(buffer), total_length));
         }
@@ -481,22 +537,22 @@ class MooncakeStorePyWrapper {
         // Validation & Metadata extraction (GIL Held)
         auto info = extract_tensor_info(tensor, key);
         if (!info.valid()) return to_py_ret(ErrorCode::INVALID_PARAMS);
+        return put_tensor_info_impl(key, info, config, operation);
+    }
 
-        // Prepare spans
-        std::vector<std::span<const char>> values;
-        values.emplace_back(reinterpret_cast<const char*>(&info.metadata),
-                            sizeof(TensorMetadata));
-        values.emplace_back(reinterpret_cast<const char*>(info.data_ptr),
-                            info.tensor_size);
-
-        // Store (GIL Released)
-        py::gil_scoped_release release_gil;
-        int ret = store_->put_parts(key, values, config, operation);
-        if (ret != 0) {
-            LOG(ERROR) << "Tensor write failed for key " << key << " with code "
-                       << ret;
+    int put_tensor_info_impl(const std::string& key, const PyTensorInfo& info,
+                             const std::optional<WriteConfig>& config,
+                             WriteOperation operation) {
+        if (!info.valid()) return to_py_ret(ErrorCode::INVALID_PARAMS);
+        auto results = batch_put_tensor_infos_impl(
+            std::vector<std::string>{key}, std::vector<PyTensorInfo>{info},
+            config, operation);
+        if (results.size() != 1) {
+            LOG(ERROR) << "put returned unexpected result count for key "
+                       << key;
+            return to_py_ret(ErrorCode::RPC_FAIL);
         }
-        return ret;
+        return results[0];
     }
 
     int put_tensor(const std::string& key, py::object tensor) {
@@ -514,19 +570,20 @@ class MooncakeStorePyWrapper {
         int tp_rank = 0, int tp_size = 1, int split_dim = 0,
         WriteOperation operation = WriteOperation::Put) {
         try {
-            auto chunks =
-                py::cast<py::tuple>(tensor.attr("chunk")(tp_size, split_dim));
-            if (static_cast<int>(chunks.size()) != tp_size) {
-                LOG(ERROR) << "Chunking failed: got " << chunks.size()
-                           << " chunks, expected " << tp_size;
+            std::vector<std::string> tp_keys;
+            tp_keys.reserve(tp_size);
+            for (int rank = 0; rank < tp_size; ++rank) {
+                tp_keys.push_back(get_tp_key_name(key, rank));
+            }
+            auto infos = build_tp_shard_infos(
+                tensor, tp_size, split_dim,
+                [this, &key](int rank) { return get_tp_key_name(key, rank); });
+            if (!infos.has_value()) {
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
             }
-
-            for (int rank = 0; rank < tp_size; ++rank) {
-                py::object chunk = chunks[rank].attr("contiguous")();
-                std::string tp_key = get_tp_key_name(key, rank);
-
-                int ret = put_tensor_impl(tp_key, chunk, config_opt, operation);
+            auto results = batch_put_tensor_infos_impl(tp_keys, *infos,
+                                                       config_opt, operation);
+            for (int ret : results) {
                 if (ret != 0) return ret;
             }
             return 0;
@@ -555,17 +612,44 @@ class MooncakeStorePyWrapper {
         const std::vector<std::string>& keys, const py::list& tensors_list,
         const std::optional<WriteConfig>& config_opt = std::nullopt,
         WriteOperation operation = WriteOperation::Put) {
+        if (py::len(tensors_list) != keys.size()) {
+            LOG(ERROR) << "batch_put_tensor keys and tensors size mismatch";
+            return std::vector<int>(keys.size(),
+                                    to_py_ret(ErrorCode::INVALID_PARAMS));
+        }
         std::vector<PyTensorInfo> infos(keys.size());
-        std::vector<int> results(keys.size(), 0);
-
-        // 1. Extract Metadata (GIL Held)
         for (size_t i = 0; i < keys.size(); ++i) {
             infos[i] = extract_tensor_info(tensors_list[i], keys[i]);
-            if (!infos[i].valid())
-                results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+        }
+        return batch_put_tensor_infos_impl(keys, infos, config_opt, operation);
+    }
+
+    std::vector<int> batch_put_tensor_infos_impl(
+        const std::vector<std::string>& keys,
+        const std::vector<PyTensorInfo>& infos,
+        const std::optional<WriteConfig>& config_opt,
+        WriteOperation operation) {
+        if (keys.size() != infos.size()) {
+            LOG(ERROR)
+                << "put: keys and tensor infos must have the same length";
+            return std::vector<int>(keys.size(),
+                                    to_py_ret(ErrorCode::INVALID_PARAMS));
         }
 
-        // 2. Prepare Buffers and Execute (GIL Released)
+        std::vector<int> results(keys.size(), 0);
+
+        // The P2P writer copies payloads from host memory.
+        for (size_t i = 0; i < infos.size(); ++i) {
+            const auto& info = infos[i];
+            if (info.tensor_size != 0 &&
+                py::cast<std::string>(info.owner.attr("device").attr("type")) !=
+                    "cpu") {
+                LOG(ERROR) << "Tensor for " << keys[i] << " must be on the CPU";
+                results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+            }
+        }
+
+        // Prepare buffers and execute with the GIL released.
         {
             py::gil_scoped_release release_gil;
 
@@ -586,25 +670,32 @@ class MooncakeStorePyWrapper {
                                         to_py_ret(ErrorCode::INVALID_PARAMS));
             }
             for (size_t i = 0; i < infos.size(); ++i) {
-                if (!infos[i].valid()) continue;
+                if (results[i] != 0) continue;
+                if (!infos[i].valid()) {
+                    results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+                    continue;
+                }
 
-                size_t total_size =
-                    sizeof(TensorMetadata) + infos[i].tensor_size;
+                const size_t data_offset = infos[i].metadata.header.data_offset;
+                const size_t total_size = data_offset + infos[i].tensor_size;
                 auto alloc_result = allocator->allocate(total_size);
 
                 if (!alloc_result) {
                     LOG(ERROR)
                         << "Failed to allocate buffer for key: " << keys[i];
-                    results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
+                    results[i] = to_py_ret(ErrorCode::NO_AVAILABLE_HANDLE);
                     continue;
                 }
 
                 // Copy Metadata & Data
                 char* dst = static_cast<char*>(alloc_result->ptr());
-                memcpy(dst, &infos[i].metadata, sizeof(TensorMetadata));
-                memcpy(dst + sizeof(TensorMetadata),
-                       reinterpret_cast<void*>(infos[i].data_ptr),
-                       infos[i].tensor_size);
+                std::memcpy(dst, &infos[i].metadata, data_offset);
+                if (infos[i].tensor_size != 0) {
+                    std::memcpy(
+                        dst + data_offset,
+                        reinterpret_cast<const void*>(infos[i].data_ptr),
+                        infos[i].tensor_size);
+                }
 
                 valid_keys.push_back(keys[i]);
                 buffer_ptrs.push_back(alloc_result->ptr());
@@ -621,9 +712,8 @@ class MooncakeStorePyWrapper {
                 std::vector<int> op_results =
                     store_->batch_put_from(valid_keys, buffer_ptrs,
                                            buffer_sizes, config_opt, operation);
-                for (size_t i = 0; i < op_results.size(); ++i) {
-                    results[original_indices[i]] = op_results[i];
-                }
+                apply_tensor_batch_results(results, original_indices,
+                                           op_results, "put");
             }
         }
 
@@ -651,13 +741,11 @@ class MooncakeStorePyWrapper {
         int tp_rank = 0, int tp_size = 1, int split_dim = 0,
         WriteOperation operation = WriteOperation::Put) {
         std::vector<std::string> all_chunk_keys;
-        py::list all_chunks_list;
+        std::vector<PyTensorInfo> all_chunk_infos;
         std::vector<size_t> processed_indices;
         std::vector<int> final_results(base_keys.size(),
                                        to_py_ret(ErrorCode::INVALID_PARAMS));
-
         try {
-            // Chunking phase (GIL Held)
             for (size_t i = 0; i < base_keys.size(); ++i) {
                 py::object tensor = tensors_list[i];
                 if (tensor.is_none() ||
@@ -666,9 +754,12 @@ class MooncakeStorePyWrapper {
                     continue;
                 }
 
-                py::tuple chunks = py::cast<py::tuple>(
-                    tensor.attr("chunk")(tp_size, split_dim));
-                if (static_cast<int>(chunks.size()) != tp_size) {
+                auto infos = build_tp_shard_infos(
+                    tensor, tp_size, split_dim,
+                    [this, &base_keys, i](int rank) {
+                        return get_tp_key_name(base_keys[i], rank);
+                    });
+                if (!infos.has_value()) {
                     final_results[i] = to_py_ret(ErrorCode::INVALID_PARAMS);
                     continue;
                 }
@@ -677,18 +768,24 @@ class MooncakeStorePyWrapper {
                 for (int rank = 0; rank < tp_size; ++rank) {
                     all_chunk_keys.push_back(
                         get_tp_key_name(base_keys[i], rank));
-                    all_chunks_list.append(chunks[rank].attr(
-                        "contiguous")());  // Ensure contiguous here
+                    all_chunk_infos.push_back((*infos)[rank]);
                 }
             }
 
             if (all_chunk_keys.empty()) return final_results;
 
-            // Reuse tensor preparation while preserving the public operation.
-            std::vector<int> chunk_results = batch_put_tensor_impl(
-                all_chunk_keys, all_chunks_list, config_opt, operation);
+            std::vector<int> chunk_results = batch_put_tensor_infos_impl(
+                all_chunk_keys, all_chunk_infos, config_opt, operation);
+            if (chunk_results.size() != all_chunk_keys.size()) {
+                LOG(ERROR) << "Batch put with TP returned "
+                           << chunk_results.size() << " results, expected "
+                           << all_chunk_keys.size();
+                for (size_t index : processed_indices) {
+                    final_results[index] = to_py_ret(ErrorCode::INTERNAL_ERROR);
+                }
+                return final_results;
+            }
 
-            // Aggregate results
             for (size_t i = 0; i < processed_indices.size(); ++i) {
                 size_t original_idx = processed_indices[i];
                 bool all_ok = true;

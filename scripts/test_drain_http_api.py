@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
-os.environ["MOONCAKE_STORE_BACKEND"] = "cpp"
+os.environ["MOONCAKE_STORE_BACKEND"] = "centralized"
 
 
 def _find_store_extension() -> Path:
