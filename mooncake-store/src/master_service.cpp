@@ -36,6 +36,7 @@
 #include "config/dfs_enablement_config.h"
 #include "config/master_metadata_config.h"
 #include "environ.h"
+#include "environment_variables.h"
 #include "segment.h"
 #include "segment/region_driver.h"
 // nof_runtime.h is compiled unconditionally (returns a null initiator in
@@ -377,10 +378,20 @@ struct MasterService::MemoryEviction {
         explicit OffloadQueue(MasterService& service) : service_(service) {}
 
         bool Push(const TenantId& tenant_id, const std::string& key,
-                  Replica& source, std::vector<UUID>* mirror_clients) override {
+                  Replica& source, ObjectIncarnation& incarnation,
+                  UUID& attempt_id,
+                  std::vector<UUID>* mirror_clients) override {
+            if (service_.versioned_local_disk_) {
+                if (incarnation.IsZero()) {
+                    incarnation = GenerateObjectIncarnation();
+                }
+                if (attempt_id == UUID{}) {
+                    attempt_id = generate_uuid();
+                }
+            }
             return service_
                 .PushOffloadingQueue(ObjectIdentity{tenant_id, key}, source,
-                                     mirror_clients)
+                                     incarnation, attempt_id, mirror_clients)
                 .has_value();
         }
 
@@ -532,6 +543,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_heartbeat_failures_threshold_(
           config.nof_heartbeat_failures_threshold),
       enable_ha_(config.enable_ha),
+      versioned_local_disk_(
+          config.offload_config.enable_offload &&
+          Environ::ReadOr(MasterMetadataEnvironmentVariables::
+                              MOONCAKE_LOCAL_DISK_INCARNATIONS,
+                          false)),
       dynamic_replication_(config.dynamic_replication_mode,
                            config.dynamic_replication_heat_window_seconds,
                            config.dynamic_replication_admission_qps_threshold,
@@ -1724,6 +1740,11 @@ bool MasterService::QueueManagedWeightMemberOffload(
     }
     ReplicaPin source_pin;
     std::vector<UUID> mirror_clients;
+    const UUID attempt_id =
+        versioned_local_disk_ ? generate_uuid() : UUID{};
+    if (versioned_local_disk_ && metadata.incarnation.IsZero()) {
+        metadata.incarnation = GenerateObjectIncarnation();
+    }
     metadata.VisitReplicas(
         [this](const Replica& replica) {
             return replica.is_memory_replica() && IsReplicaReadable(replica);
@@ -1733,9 +1754,9 @@ bool MasterService::QueueManagedWeightMemberOffload(
                 return;
             }
             std::vector<UUID> replica_mirror_clients;
-            auto queued =
-                PushOffloadingQueue(MakeObjectIdentity(member_key, tenant_id),
-                                    replica, &replica_mirror_clients);
+            auto queued = PushOffloadingQueue(
+                MakeObjectIdentity(member_key, tenant_id), replica,
+                metadata.incarnation, attempt_id, &replica_mirror_clients);
             if (queued) {
                 source_pin = replica.Pin();
                 mirror_clients = std::move(replica_mirror_clients);
@@ -1749,6 +1770,7 @@ bool MasterService::QueueManagedWeightMemberOffload(
             .mirror_clients = std::move(mirror_clients),
             .source_pin = std::move(source_pin),
             .weight_operation_id = revision.operation_id,
+            .attempt_id = attempt_id,
         };
         return true;
     }
@@ -3631,6 +3653,8 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
+        metadata.incarnation =
+            standby_meta.object_incarnation.value_or(ObjectIncarnation{});
         const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
         accessor.GetState().announced_kv_media = live_media;
         accessor.GetState().live_kv_media = live_media;
@@ -5235,6 +5259,9 @@ auto MasterService::InsertMetadata(
                      residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
+    if (versioned_local_disk_) {
+        metadata.incarnation = GenerateObjectIncarnation();
+    }
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5668,7 +5695,8 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS &&
+    if (!accessor.GetState().offloading_task &&
+        replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
         !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
@@ -5678,13 +5706,20 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         // collected before the marker is recorded.
         ReplicaPin source_pin;
         std::vector<UUID> mirror_clients;
+        const UUID attempt_id =
+            versioned_local_disk_ ? generate_uuid() : UUID{};
+        if (versioned_local_disk_ && metadata.incarnation.IsZero()) {
+            metadata.incarnation = GenerateObjectIncarnation();
+        }
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
             },
-            [this, &object_id, &source_pin, &mirror_clients](Replica& replica) {
-                auto result =
-                    PushOffloadingQueue(object_id, replica, &mirror_clients);
+            [this, &object_id, &source_pin, &mirror_clients, &metadata,
+             &attempt_id](Replica& replica) {
+                auto result = PushOffloadingQueue(
+                    object_id, replica, metadata.incarnation, attempt_id,
+                    &mirror_clients);
                 if (result && !source_pin.Active()) {
                     source_pin = replica.Pin();
                 }
@@ -5692,8 +5727,13 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         if (source_pin.Active() && !state.offloading_task) {
             const ReplicaID source_id = source_pin.replica_id();
             state.offloading_task = OffloadingTask{
-                source_id, std::chrono::system_clock::now(),
-                std::move(mirror_clients), std::move(source_pin)};
+                .source_id = source_id,
+                .start_time = std::chrono::system_clock::now(),
+                .mirror_clients = std::move(mirror_clients),
+                .source_pin = std::move(source_pin),
+                .weight_operation_id = std::nullopt,
+                .attempt_id = attempt_id,
+            };
         }
     }
 
@@ -5735,10 +5775,9 @@ auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
     return AddReplicaForRetainedClient(client_id, key, tenant_id, replica);
 }
 
-auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
-                                                const std::string& key,
-                                                const TenantId& tenant_id,
-                                                Replica& replica)
+auto MasterService::AddReplicaForRetainedClient(
+    const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+    Replica& replica, std::optional<ObjectIncarnation> scanned_incarnation)
     -> tl::expected<bool, ErrorCode> {
     assert(tenant_id.IsValid());
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
@@ -5766,9 +5805,22 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         !HasMountedLocalDiskSegment(client_id)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
+    if (replica.type() != ReplicaType::LOCAL_DISK) {
+        LOG(ERROR) << "Invalid replica type: " << replica.type()
+                   << ". Expected ReplicaType::LOCAL_DISK.";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const ObjectIdentity object_id{normalized_tenant, key};
     MetadataAccessorRW accessor(this, object_id,
                                 MetadataAccessorRW::CreateKey{});
+    if (scanned_incarnation &&
+        (scanned_incarnation->IsZero() || !accessor.IsPublished() ||
+         accessor.Get().incarnation != *scanned_incarnation ||
+         accessor.Get().TotalLength() !=
+             replica.get_descriptor().get_local_disk_descriptor().object_size ||
+         accessor.InProcessing())) {
+        return false;
+    }
     if (!accessor.IsPublished()) {
         accessor.Publish(
             client_id, std::chrono::system_clock::now(),
@@ -5777,12 +5829,6 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
             ObjectDataType::UNKNOWN, std::string{});
     }
     auto& metadata = accessor.Get();
-    if (replica.type() != ReplicaType::LOCAL_DISK) {
-        LOG(ERROR) << "Invalid replica type: " << replica.type()
-                   << ". Expected ReplicaType::LOCAL_DISK.";
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
     const bool replacing_existing =
         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
@@ -6324,8 +6370,21 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 const bool has_bucket_dfs_replica =
                     bucket_allocator_ != nullptr &&
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
+                // The upsert client writes memory, NOF and DFS. A LOCAL_DISK
+                // replica cannot be carried into the replacement version.
+                const bool has_local_disk_replica =
+                    versioned_local_disk_ &&
+                    metadata.HasReplica(&Replica::fn_is_local_disk_replica);
+                const bool needs_writable_replica =
+                    has_local_disk_replica &&
+                    !metadata.HasReplica([](const Replica& replica) {
+                        return replica.is_completed() &&
+                               (replica.is_memory_replica() ||
+                                replica.is_nof_replica());
+                    });
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
-                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
+                    !has_bucket_dfs_replica && !restore_missing_bucket_dfs &&
+                    !needs_writable_replica) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
                     if (metadata.data_type == ObjectDataType::KVCACHE ||
@@ -6335,6 +6394,13 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                     metadata.kv_cache_kind =
                         allocation_config.KVCacheKindForKey(0);
+                    metadata.incarnation = versioned_local_disk_
+                                               ? GenerateObjectIncarnation()
+                                               : ObjectIncarnation{};
+                    if (has_local_disk_replica) {
+                        EraseReplicasWithCacheTotalAccounting(
+                            accessor, &Replica::fn_is_local_disk_replica);
+                    }
 
                     // Mark COMPLETE → PROCESSING so readers won't see stale
                     // data mid-transfer.  The key becomes unreadable until
@@ -6400,7 +6466,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // old metadata so an allocation failure leaves the old object
                 // readable instead of turning it into OBJECT_NOT_FOUND.
                 std::optional<std::vector<Replica>> replacement_replicas;
-                if (has_read_lease) {
+                if (has_read_lease || needs_writable_replica) {
                     auto grown = accessor.Grow(SaturatingMultiply(
                         slice_length, allocation_config.replica_num));
                     if (!grown) {
@@ -8456,7 +8522,8 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
             MakeObjectIdentity(task.key, TenantId(task.tenant_id));
         MetadataAccessorRW accessor(this, object_id);
         if (accessor.Exists()) {
-            accessor.GetState().offloading_task.reset();
+            FailOffloadMirror(accessor.Get(), accessor.GetState(), client_id,
+                              task);
         }
     }
     return std::vector<OffloadTaskItem>{};
@@ -8541,13 +8608,14 @@ auto MasterService::NotifyOffloadSuccess(
                 master_state_mutex_);
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
-                auto& offloading_task = accessor.GetState().offloading_task;
-                if (offloading_task) {
-                    if (offloading_task->weight_operation_id.has_value()) {
-                        failed_weight_operation_ids.push_back(
-                            *offloading_task->weight_operation_id);
-                    }
-                    offloading_task.reset();
+                auto& state = accessor.GetState();
+                if (state.offloading_task &&
+                    state.offloading_task->weight_operation_id.has_value()) {
+                    failed_weight_operation_ids.push_back(
+                        *state.offloading_task->weight_operation_id);
+                }
+                if (FailOffloadMirror(accessor.Get(), state, client_id,
+                                      task)) {
                     MasterMetricManager::instance().inc_offload_failed(
                         UuidToString(client_id));
                 }
@@ -8560,7 +8628,8 @@ auto MasterService::NotifyOffloadSuccess(
                         owner_session);
         bool handled_existing_object = false;
         bool added_new_local_disk_replica = false;
-        {
+        const bool realtime = !versioned_local_disk_ || task.attempt_id;
+        if (realtime) {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             // A disk replica may only be registered for a client whose
@@ -8596,6 +8665,36 @@ auto MasterService::NotifyOffloadSuccess(
                 // for a master-admitted offload completion. Without this task
                 // marker, fall through to the regular registration check.
                 if (offloading_task) {
+                    if (versioned_local_disk_ &&
+                        (!task.attempt_id ||
+                         offloading_task->attempt_id != *task.attempt_id ||
+                         obj_metadata.incarnation !=
+                             task.GetObjectIncarnation() ||
+                         std::ranges::find(offloading_task->mirror_clients,
+                                           client_id) ==
+                             offloading_task->mirror_clients.end())) {
+                        // An expired report must not roll back other items
+                        // in the holder's committed bucket.
+                        continue;
+                    }
+                    if (versioned_local_disk_ &&
+                        (metadata.GetObjectIncarnation() !=
+                             obj_metadata.incarnation ||
+                         metadata.data_size != task.size ||
+                         static_cast<uint64_t>(metadata.data_size) !=
+                             obj_metadata.TotalLength())) {
+                        LOG(WARNING) << "Offload result lacks valid disk "
+                                        "metadata for its attempt";
+                        FailOffloadMirror(obj_metadata, accessor.GetState(),
+                                          client_id, task);
+                        continue;
+                    }
+                    if (versioned_local_disk_ && !segment_mounted) {
+                        FailOffloadMirror(obj_metadata, accessor.GetState(),
+                                          client_id, task);
+                        refused_unmounted = true;
+                        continue;
+                    }
                     offloading_task.reset();
 
                     if (!segment_mounted) {
@@ -8640,6 +8739,11 @@ auto MasterService::NotifyOffloadSuccess(
         }
 
         if (!handled_existing_object) {
+            if (versioned_local_disk_ &&
+                (realtime || metadata.GetObjectIncarnation() !=
+                                 task.GetObjectIncarnation())) {
+                continue;
+            }
             auto normalized_tenant_result =
                 ResolveTenantIdForWrite(request_object_id.tenant_id);
             if (!normalized_tenant_result) {
@@ -8651,7 +8755,10 @@ auto MasterService::NotifyOffloadSuccess(
                 request_object_id.user_key};
 
             auto res = AddReplicaForRetainedClient(
-                client_id, object_id.user_key, object_id.tenant_id, replica);
+                client_id, object_id.user_key, object_id.tenant_id, replica,
+                versioned_local_disk_
+                    ? std::make_optional(task.GetObjectIncarnation())
+                    : std::nullopt);
             if (!res) {
                 if (res.error() == ErrorCode::OBJECT_NOT_FOUND) {
                     continue;
@@ -8701,6 +8808,7 @@ auto MasterService::NotifyOffloadSuccess(
 
 tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     const ObjectIdentity& object_id, Replica& replica,
+    const ObjectIncarnation& incarnation, const UUID& attempt_id,
     std::vector<UUID>* mirror_clients) {
     const auto& segment_names = replica.get_segment_names();
     // No source segment names means there is no usable source segment to
@@ -8754,11 +8862,15 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
         }
         const int64_t size =
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
+        OffloadTaskItem task{.tenant_id = object_id.tenant_id.value(),
+                             .key = object_id.user_key,
+                             .size = size};
+        if (versioned_local_disk_) {
+            task.object_incarnation = incarnation;
+            task.attempt_id = attempt_id;
+        }
         auto err = local_ssd_manager_.EnqueueOffload(
-            *client_id,
-            OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
-                            .key = object_id.user_key,
-                            .size = size},
+            *client_id, std::move(task),
             offload_config_.offloading_queue_limit);
         if (err == ErrorCode::SEGMENT_NOT_FOUND) {
             return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
@@ -8784,6 +8896,29 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     }
     MasterMetricManager::instance().inc_offload_enqueued(client_id_str);
     return {};
+}
+
+bool MasterService::FailOffloadMirror(ObjectMetadata& metadata,
+                                      route::ObjectState& state,
+                                      const UUID& client_id,
+                                      const OffloadTaskItem& report) {
+    auto& task = state.offloading_task;
+    if (!task) {
+        return false;
+    }
+    if (versioned_local_disk_) {
+        if (!report.attempt_id || task->attempt_id != *report.attempt_id ||
+            metadata.incarnation != report.GetObjectIncarnation() ||
+            std::erase(task->mirror_clients, client_id) == 0) {
+            return false;
+        }
+        if (!task->mirror_clients.empty()) {
+            return true;
+        }
+    }
+    // Releasing the task drops its ReplicaPin.
+    task.reset();
+    return true;
 }
 
 bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
@@ -12033,6 +12168,9 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.object_checksum = metadata.GetPart(0).checksum();
     payload.residency_affinity_id = metadata.residency_affinity_id;
     payload.kv_cache_kind = metadata.kv_cache_kind;
+    if (!metadata.incarnation.IsZero()) {
+        payload.object_incarnation = metadata.incarnation;
+    }
     auto result = struct_pack::serialize(payload);
     return std::string(result.begin(), result.end());
 }
