@@ -621,6 +621,13 @@ class MasterServiceTestPeer {
         return service_.TryPushPromotionQueue(object_id, record_candidate);
     }
 
+    // Drives ReMountSegment's Phase 1 (shared prepare), Phase 2 (lock-free
+    // import), optional callback, and Phase 3 (exclusive commit) synchronously
+    // so tests can deterministically interleave work between import and commit.
+    tl::expected<void, ErrorCode> RunTwoPhaseRemountForTesting(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        const std::function<void()>& after_import_before_commit);
+
    private:
     MasterService& service_;
 };

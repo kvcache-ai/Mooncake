@@ -8,6 +8,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
@@ -1036,6 +1037,39 @@ TEST_F(RealClientTest, AllocateAndMountSegmentAlignsAndUnmounts) {
     EXPECT_EQ(py_client_->unmountAndFreeSegment(segment_ids), 0);
 }
 
+TEST_F(RealClientTest, MountBufferSegmentLeavesTheBufferToItsOwner) {
+    StartMasterAndSetupClient();
+
+    const size_t size = 2 * facebook::cachelib::Slab::kSize;
+    void* buffer = std::aligned_alloc(facebook::cachelib::Slab::kSize, size);
+    ASSERT_NE(buffer, nullptr);
+    std::memset(buffer, 0x5a, size);
+
+    std::vector<std::string> segment_ids;
+    ASSERT_EQ(
+        py_client_->mountSegment(buffer, size, FLAGS_protocol, "", segment_ids),
+        0);
+    ASSERT_EQ(segment_ids.size(), 1u);
+
+    {
+        // The buffer belongs to the caller, so the freeing unmount rejects it,
+        // and so does a graceful unmount the caller could not wait for.
+        GLogMuter muter;
+        EXPECT_NE(py_client_->unmountAndFreeSegment(segment_ids), 0);
+        EXPECT_NE(py_client_->unmountSegment(segment_ids, 1), 0);
+    }
+    EXPECT_EQ(py_client_->unmountSegment(segment_ids), 0);
+    {
+        GLogMuter muter;
+        EXPECT_NE(py_client_->unmountSegment(segment_ids), 0);
+    }
+
+    // Still mapped and owned by the caller after the unmount.
+    EXPECT_EQ(static_cast<unsigned char*>(buffer)[size - 1], 0x5a);
+    std::memset(buffer, 0, size);
+    std::free(buffer);
+}
+
 TEST_F(RealClientTest, TcpSetupDoesNotSplitAtMaxMrSize) {
     const size_t slab_size = facebook::cachelib::Slab::kSize;
     ScopedMaxMrSize limit(2 * slab_size);
@@ -1077,15 +1111,25 @@ TEST_F(RealClientTest, DynamicMountApisBalanceLimitedSegments) {
               0);
     ASSERT_EQ(mounted_ids.size(), 2u);
 
+    void* buffer = std::aligned_alloc(slab_size, 6 * slab_size);
+    ASSERT_NE(buffer, nullptr);
+    std::vector<std::string> buffer_ids;
+    ASSERT_EQ(
+        py_client_->mountSegment(buffer, 6 * slab_size, "efa", "", buffer_ids),
+        0);
+    ASSERT_EQ(buffer_ids.size(), 2u);
+
     auto details = master_.service()->GetSegmentsDetailForAdmin();
     ASSERT_TRUE(details.has_value());
-    ASSERT_EQ(details->size(), 4u);
+    ASSERT_EQ(details->size(), 6u);
     for (const auto& detail : *details) {
         EXPECT_EQ(detail.size_bytes, 3 * slab_size);
     }
 
     EXPECT_EQ(py_client_->unmountAndFreeSegment(allocated_ids), 0);
     EXPECT_EQ(py_client_->unmountSegment(mounted_ids), 0);
+    EXPECT_EQ(py_client_->unmountSegment(buffer_ids), 0);
+    std::free(buffer);
     EXPECT_EQ(std::remove(path.c_str()), 0);
 }
 
@@ -1113,15 +1157,25 @@ TEST_F(RealClientTest, DynamicMountApisDoNotSplitRdma) {
               0);
     ASSERT_EQ(mounted_ids.size(), 1u);
 
+    void* buffer = std::aligned_alloc(slab_size, 6 * slab_size);
+    ASSERT_NE(buffer, nullptr);
+    std::vector<std::string> buffer_ids;
+    ASSERT_EQ(
+        py_client_->mountSegment(buffer, 6 * slab_size, "rdma", "", buffer_ids),
+        0);
+    ASSERT_EQ(buffer_ids.size(), 1u);
+
     auto details = master_.service()->GetSegmentsDetailForAdmin();
     ASSERT_TRUE(details.has_value());
-    ASSERT_EQ(details->size(), 2u);
+    ASSERT_EQ(details->size(), 3u);
     for (const auto& detail : *details) {
         EXPECT_EQ(detail.size_bytes, 6 * slab_size);
     }
 
     EXPECT_EQ(py_client_->unmountAndFreeSegment(allocated_ids), 0);
     EXPECT_EQ(py_client_->unmountSegment(mounted_ids), 0);
+    EXPECT_EQ(py_client_->unmountSegment(buffer_ids), 0);
+    std::free(buffer);
     EXPECT_EQ(std::remove(path.c_str()), 0);
 }
 
