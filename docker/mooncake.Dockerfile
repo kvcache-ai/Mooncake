@@ -21,6 +21,7 @@ ARG TORCH_CUDA_ARCH_LIST="8.0;9.0;10.3"
 ARG CLEAN_BUILD_ARTIFACTS=0
 # Bound both CMake/Ninja and the PyTorch JIT build on small CI runners.
 ARG BUILD_JOBS=2
+ARG WITH_STORE_P2P=OFF
 
 ENV PYTHON_VERSION=${PYTHON_VERSION} \
     TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
@@ -67,6 +68,7 @@ RUN mkdir -p build && \
         -DUSE_CUDA=ON \
         -DWITH_EP=ON \
         -DWITH_CONDUCTOR=ON \
+        -DWITH_STORE_P2P="${WITH_STORE_P2P}" \
         -DSTORE_USE_ETCD=ON \
         -DPython3_EXECUTABLE=/usr/bin/python${PYTHON_VERSION} \
         -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} && \

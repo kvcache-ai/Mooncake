@@ -40,6 +40,10 @@ on:
         # callers keep the default false and continue through build_wheel.sh.
         type: boolean
         default: false
+      use-store-p2p:
+        # Include the native P2P Store in this combined wheel.
+        type: boolean
+        default: false
 
 env:
   SCCACHE_GHA_ENABLED: "true"
@@ -136,6 +140,9 @@ jobs:
           # their existing CMake profile.
           if [ "${{ inputs.use-store-rs }}" = "true" ]; then
             cmake_args="$cmake_args -DUSE_TENT=ON -DTENT_METRICS_ENABLED=ON -DUSE_REDIS=ON -DWITH_STORE_RS=ON -DWITH_STORE_RUST=OFF -DBUILD_SHARED_LIBS=ON"
+          fi
+          if [ "${{ inputs.use-store-p2p }}" = "true" ]; then
+            cmake_args="$cmake_args -DWITH_STORE_P2P=ON"
           fi
 
           {
