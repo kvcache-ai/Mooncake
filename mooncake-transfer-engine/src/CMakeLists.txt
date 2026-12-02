@@ -276,3 +276,7 @@ if(USE_UB)
     PUBLIC ub_transport
     PRIVATE ub_allocator)
 endif()
+
+if(WITH_TOKENSPEED_C_API)
+  add_subdirectory(tokenspeed)
+endif()
