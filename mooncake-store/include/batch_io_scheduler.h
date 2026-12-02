@@ -43,6 +43,35 @@ class BatchIoScheduler {
     // Initialize one file lazily and return the inode used for worker affinity.
     using PrepareWriteFile = std::function<tl::expected<uint64_t, ErrorCode>()>;
 
+    struct ReadRequest {
+        int fd;
+        void* buf;
+        size_t length;
+        int64_t offset;
+    };
+    // One read chunk's pages. The scheduler walks indices below page_count:
+    // `request(index)` hands out one page per call, returning empty for
+    // pages it finished synchronously, until the chunk is exhausted. Pages
+    // beyond the ring depth wait in the chunk (the queue) and flow in as
+    // CQEs free slots. `retire(index, status)` runs outside scheduler locks
+    // when the page's CQE is collected; `status` is bytes read or -errno,
+    // and an optional error fails the chunk. A chunk belongs to one worker
+    // from its first queued page to its last retire, so both callbacks see
+    // a single thread.
+    struct ReadChunkState {
+        size_t page_count = 0;
+        std::function<tl::expected<std::optional<ReadRequest>, ErrorCode>(
+            size_t index)>
+            request;
+        std::function<std::optional<ErrorCode>(size_t index, int status)>
+            retire;
+    };
+    // Initialize one chunk lazily on the worker that pops its task. The
+    // state must outlive every page retire; the scheduler keeps its
+    // reference until the last CQE of the chunk.
+    using PrepareReadChunk = std::function<
+        tl::expected<std::shared_ptr<ReadChunkState>, ErrorCode>()>;
+
     // Create a scheduler with workers > 0 concurrent workers.
     // Returns INVALID_PARAMS for zero workers, INTERNAL_ERROR on startup
     // failure.
@@ -101,6 +130,16 @@ class BatchIoScheduler {
         PendingBatch& batch, size_t task_count,
         const PrepareWriteFile& prepare_file, const PrepareWrite& prepare,
         const Complete& complete);
+    // Queue one read chunk per task as one completion group. `route` pins
+    // every task to one worker (one io_uring), so reads of one file stay in
+    // a single ring while each ring mixes the files routed to its worker.
+    // The first worker lazily initializes each chunk, then its pages fill
+    // the ring; the ring refills on every CQE, so chunk initialization and
+    // page post-processing overlap in-flight reads instead of draining the
+    // ring between chunks.
+    tl::expected<void, ErrorCode> PrepareReadTasks(
+        PendingBatch& batch, uint64_t route, size_t task_count,
+        const PrepareReadChunk& prepare_chunk, const Complete& complete);
     // With complete, each nonempty preparation is an independent failure group.
     // Its callback runs once, after all group tasks terminate (including
     // skipped tasks), outside scheduler locks. A group failure does not cancel

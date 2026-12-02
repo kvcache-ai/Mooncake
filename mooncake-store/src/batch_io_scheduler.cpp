@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <new>
@@ -48,11 +49,29 @@ class BatchIoScheduler::Impl {
         bool queued = false;
         bool initialized = false;
     };
+    struct ReadChunk;
     struct Task {
         std::shared_ptr<Batch> batch;
         SubBatch sub_batch;
         std::shared_ptr<Group> group;
         std::shared_ptr<WriteFile> write_file;
+        std::shared_ptr<ReadChunk> read_chunk;
+    };
+    // One read chunk (one file's pages of one load) on its way through a
+    // worker's ring. Exclusive to the worker from its first queued page to
+    // its last retire; the scheduler lock guards only FinishTask.
+    struct ReadChunk {
+        PrepareReadChunk prepare;
+        std::shared_ptr<ReadChunkState> state;
+        std::optional<Task> task;
+        size_t next_index = 0;
+        size_t pending_pages = 0;
+        uint64_t route = 0;
+        size_t queue = 0;
+        bool queued = false;
+        std::optional<ErrorCode> error;
+        bool exhausted = false;
+        bool finished = false;
     };
     tl::expected<void, ErrorCode> Init(size_t workers, Ready ready,
                                        std::chrono::milliseconds backoff,
@@ -62,6 +81,7 @@ class BatchIoScheduler::Impl {
         try {
             workers_.resize(workers);
             write_queues_.resize(workers);
+            read_queues_.resize(workers);
             for (size_t i = 0; i < workers; ++i) {
                 auto name = std::string(worker_name_prefix) + std::to_string(i);
                 // Linux thread names include a terminating NUL in 16 bytes.
@@ -118,6 +138,14 @@ class BatchIoScheduler::Impl {
                 }
                 write_queues_[file.queue].splice(
                     write_queues_[file.queue].end(), tasks, task);
+            } else if (task->read_chunk) {
+                auto& chunk = *task->read_chunk;
+                if (!chunk.queued) {
+                    chunk.queue = chunk.route % workers_.size();
+                    chunk.queued = true;
+                }
+                read_queues_[chunk.queue].splice(
+                    read_queues_[chunk.queue].end(), tasks, task);
             } else {
                 queue_.splice(queue_.end(), tasks, task);
             }
@@ -238,6 +266,60 @@ class BatchIoScheduler::Impl {
                                                             &std::free};
     };
 
+    // Mirror of WriteRing for read pages: the ring stays full while chunks
+    // have pages left, and every CQE frees one slot for the next page. One
+    // slot holds one page; chunk completion rides on the chunk, not the
+    // slot, because a chunk outlives any single SQE.
+    struct ReadRing {
+        static constexpr size_t kDepth = 32;
+
+        struct Slot {
+            std::shared_ptr<ReadChunk> chunk;
+            size_t index = 0;
+            std::optional<ReadRequest> request;
+        };
+
+        ~ReadRing() { Reset(); }
+
+        bool Init() {
+            if (initialized) return true;
+            const int ret = io_uring_queue_init(kDepth, &ring, 0);
+            if (ret < 0) {
+                LOG(ERROR) << "Failed to initialize async read ring: "
+                           << strerror(-ret);
+                return false;
+            }
+            initialized = true;
+            return true;
+        }
+
+        void Reset() {
+            if (initialized) io_uring_queue_exit(&ring);
+            initialized = false;
+        }
+
+        size_t FreeSlot() const {
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (!slots[i].request) return i;
+            }
+            return slots.size();
+        }
+
+        int Wait(io_uring_cqe** cqe) {
+            unsigned retries = 0;
+            int ret;
+            do {
+                ret = io_uring_wait_cqe(&ring, cqe);
+            } while ((ret == -EINTR || ret == -EAGAIN) && retries++ < 64);
+            return ret;
+        }
+
+        io_uring ring{};
+        std::array<Slot, kDepth> slots;
+        size_t active = 0;
+        bool initialized = false;
+    };
+
     void RetireWrite(WriteRing& writer, io_uring_cqe* cqe,
                      std::unique_lock<std::mutex>& lock) {
         auto& slot = *static_cast<WriteRing::Slot*>(io_uring_cqe_get_data(cqe));
@@ -326,11 +408,240 @@ class BatchIoScheduler::Impl {
     }
 #endif
 
+#ifdef USE_URING
+    // A chunk is exclusive to one worker from its first queued page to its
+    // last retire, so only FinishTask needs the scheduler lock here.
+    void FinishReadChunk(const std::shared_ptr<ReadChunk>& chunk,
+                         std::unique_lock<std::mutex>& lock) {
+        if (chunk->finished) return;
+        chunk->finished = true;
+        tl::expected<void, ErrorCode> result;
+        if (chunk->error) result = tl::make_unexpected(*chunk->error);
+        FinishTask(*chunk->task, result, lock);
+        chunk->task.reset();
+    }
+
+    // Called from ReapRead with the scheduler lock already released; returns
+    // with it re-acquired (FinishTask's convention).
+    void RetireRead(ReadRing& reader,
+                    std::deque<std::shared_ptr<ReadChunk>>& read_pending,
+                    io_uring_cqe* cqe, std::unique_lock<std::mutex>& lock) {
+        auto& slot = *static_cast<ReadRing::Slot*>(io_uring_cqe_get_data(cqe));
+        const int status = cqe->res;
+        io_uring_cqe_seen(&reader.ring, cqe);
+        auto chunk = slot.chunk;
+        const size_t index = slot.index;
+        slot.request.reset();
+        slot.chunk.reset();
+        --reader.active;
+        auto page_error = chunk->state->retire(index, status);
+        lock.lock();
+        --chunk->pending_pages;
+        if (page_error && !chunk->error) chunk->error = *page_error;
+        if (chunk->exhausted && chunk->pending_pages == 0) {
+            FinishReadChunk(chunk, lock);
+        }
+    }
+
+    void ReapRead(ReadRing& reader,
+                  std::deque<std::shared_ptr<ReadChunk>>& read_pending,
+                  std::unique_lock<std::mutex>& lock) {
+        lock.unlock();
+        const auto submit = detail::submit_all_pending(
+            [&] { return io_uring_sq_ready(&reader.ring); },
+            [&](unsigned) { return io_uring_submit(&reader.ring); },
+            [] { std::this_thread::yield(); });
+        io_uring_cqe* cqe = nullptr;
+        if (submit.error == 0 && reader.Wait(&cqe) == 0) {
+            RetireRead(reader, read_pending, cqe, lock);
+            return;
+        }
+        LOG(ERROR) << "Async read ring submission or completion failed: "
+                   << "pending=" << submit.pending << " error=" << submit.error;
+        // Collect the pages the kernel accepted before the ring reset; their
+        // results are discarded because every local chunk fails below.
+        size_t collected =
+            reader.active - std::min<size_t>(reader.active, submit.pending);
+        while (collected != 0 && reader.Wait(&cqe) == 0) {
+            auto& slot =
+                *static_cast<ReadRing::Slot*>(io_uring_cqe_get_data(cqe));
+            io_uring_cqe_seen(&reader.ring, cqe);
+            slot.request.reset();
+            slot.chunk.reset();
+            --collected;
+        }
+        reader.Reset();
+        reader.active = 0;
+        lock.lock();
+        for (auto& chunk : read_pending) {
+            if (!chunk->error) chunk->error = ErrorCode::FILE_READ_FAIL;
+            chunk->exhausted = true;
+            FinishReadChunk(chunk, lock);
+        }
+        read_pending.clear();
+    }
+
+    // Hand a chunk's pages out to the worker's read ring until the ring is
+    // full or every chunk is exhausted. The chunk walk, page requests (which
+    // allocate scratch and may block on synchronous fallback reads), and the
+    // private ring all stay outside the scheduler lock; only FinishTask
+    // takes it, after re-locking. Excess pages stay in their chunks (the
+    // queue) and flow in as CQEs free slots. Returns whether any progress
+    // was made (pages queued or a chunk finished); false means the caller
+    // must reap to make room or collect completions.
+    bool RefillRead(ReadRing& reader, std::list<Task>& read_queue,
+                    std::deque<std::shared_ptr<ReadChunk>>& read_pending,
+                    std::unique_lock<std::mutex>& lock) {
+        // Pull queued chunks while the window has room, so the ring keeps
+        // filling across chunks instead of draining to zero between them.
+        // Errors and shutdown resolve the task immediately under the lock.
+        while (!read_queue.empty() &&
+               read_pending.size() < kReadChunkWindow) {
+            auto task = std::move(read_queue.front());
+            read_queue.pop_front();
+            if (stopping_) {
+                FinishTask(task,
+                           tl::make_unexpected(
+                               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS),
+                           lock);
+                continue;
+            }
+            if (task.group && task.group->error) {
+                FinishTask(task, tl::make_unexpected(*task.group->error),
+                           lock);
+                continue;
+            }
+            if (task.batch->error) {
+                FinishTask(task, tl::make_unexpected(*task.batch->error),
+                           lock);
+                continue;
+            }
+            auto chunk = std::move(task.read_chunk);
+            chunk->task.emplace(std::move(task));
+            read_pending.push_back(std::move(chunk));
+        }
+        if (read_pending.empty() && reader.active == 0) return false;
+        if (stopping_) {
+            for (auto& chunk : read_pending) {
+                if (!chunk->error) {
+                    chunk->error = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+                }
+                FinishReadChunk(chunk, lock);
+            }
+            read_pending.clear();
+            return false;
+        }
+        std::vector<std::shared_ptr<ReadChunk>> finished;
+        if (!reader.Init()) {
+            LOG(ERROR) << "Failed to initialize async read ring";
+            for (auto& chunk : read_pending) {
+                if (!chunk->error) chunk->error = ErrorCode::INTERNAL_ERROR;
+                FinishReadChunk(chunk, lock);
+            }
+            read_pending.clear();
+            return false;
+        }
+        bool progressed = false;
+        lock.unlock();
+        size_t inited = 0;
+        for (const auto& chunk : read_pending) {
+            if (chunk->state) ++inited;
+        }
+        for (auto it = read_pending.begin(); it != read_pending.end();) {
+            auto& chunk = *it;
+            if (chunk->finished) {
+                // Retired and finished while this walk ran.
+                it = read_pending.erase(it);
+                continue;
+            }
+            if (reader.active == ReadRing::kDepth) break;
+            if (chunk->exhausted && chunk->pending_pages == 0) {
+                // Fully handed out and its pages all retired (for example a
+                // synchronous-only chunk retired during ReapRead).
+                finished.push_back(chunk);
+                progressed = true;
+                it = read_pending.erase(it);
+                continue;
+            }
+            if (!chunk->state) {
+                // Keep the number of chunks holding page buffers bounded.
+                if (inited >= kReadChunkWindow) break;
+                tl::expected<std::shared_ptr<ReadChunkState>, ErrorCode>
+                    prepared{tl::make_unexpected(ErrorCode::INTERNAL_ERROR)};
+                try {
+                    if (chunk->prepare) prepared = chunk->prepare();
+                } catch (...) {
+                }
+                if (!prepared) {
+                    chunk->error = prepared.error();
+                    finished.push_back(chunk);
+                    progressed = true;
+                    it = read_pending.erase(it);
+                    continue;
+                }
+                chunk->state = *prepared;
+                ++inited;
+            }
+            while (!chunk->exhausted &&
+                   reader.FreeSlot() != ReadRing::kDepth) {
+                if (chunk->next_index >= chunk->state->page_count) {
+                    chunk->exhausted = true;
+                    break;
+                }
+                const size_t index = chunk->next_index++;
+                auto page = chunk->state->request(index);
+                if (!page) {
+                    chunk->error = page.error();
+                    chunk->exhausted = true;
+                    break;
+                }
+                if (!*page) {
+                    // Synchronous page: request() already read and posted
+                    // it; no SQE and no retire follow.
+                    continue;
+                }
+                const size_t slot_index = reader.FreeSlot();
+                auto* sqe = io_uring_get_sqe(&reader.ring);
+                if (!sqe) {
+                    LOG(ERROR) << "Async read ring SQ full (refill)";
+                    chunk->error = ErrorCode::INTERNAL_ERROR;
+                    chunk->exhausted = true;
+                    break;
+                }
+                io_uring_prep_read(sqe, (*page)->fd, (*page)->buf,
+                                   (*page)->length, (*page)->offset);
+                io_uring_sqe_set_data(sqe, &reader.slots[slot_index]);
+                reader.slots[slot_index].chunk = chunk;
+                reader.slots[slot_index].index = index;
+                reader.slots[slot_index].request = **page;
+                ++chunk->pending_pages;
+                ++reader.active;
+                progressed = true;
+            }
+            if (chunk->exhausted && chunk->pending_pages == 0) {
+                finished.push_back(chunk);
+                progressed = true;
+                it = read_pending.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        lock.lock();
+        for (auto& chunk : finished) {
+            FinishReadChunk(chunk, lock);
+        }
+        return progressed;
+    }
+#endif
+
     void Work(size_t worker_index) {
 #ifdef USE_URING
         WriteRing writer;
+        ReadRing reader;
+        std::deque<std::shared_ptr<ReadChunk>> read_pending;
 #endif
         auto& write_queue = write_queues_[worker_index];
+        auto& read_queue = read_queues_[worker_index];
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
 #ifdef USE_URING
@@ -342,11 +653,35 @@ class BatchIoScheduler::Impl {
                 ReapWrite(writer, lock);
                 continue;
             }
+            // Reads: pull queued chunks and refill first; when nothing
+            // progressed and pages are in flight, block on the ring's
+            // completions instead of spinning. A draining chunk stays in
+            // read_pending until its last CQE, so read_pending.empty()
+            // would deadlock the submission of its own pages. Read chunks
+            // skip the write readiness gate: a read must never wait out
+            // the write backoff while keeping reads active on its own
+            // account.
+            const bool read_progressed =
+                RefillRead(reader, read_queue, read_pending, lock);
+            if (reader.active != 0 && !read_progressed) {
+                ReapRead(reader, read_pending, lock);
+                continue;
+            }
+            if (reader.active != 0 || read_progressed) continue;
 #endif
             changed_.wait(lock, [&] {
-                return stopping_ || !queue_.empty() || !write_queue.empty();
+                return stopping_ || !queue_.empty() || !write_queue.empty() ||
+                       !read_queue.empty();
             });
-            if (queue_.empty() && write_queue.empty()) return;
+            if (queue_.empty() && write_queue.empty() && read_queue.empty()) {
+                return;
+            }
+#ifdef USE_URING
+            // Queued read chunks go back through the loop top, where
+            // RefillRead pulls them into the window; never fall through to
+            // the write flow with a possibly empty queue_.
+            if (!read_queue.empty()) continue;
+#endif
             bool from_write_queue = !write_queue.empty();
             auto* front =
                 from_write_queue ? &write_queue.front() : &queue_.front();
@@ -467,8 +802,14 @@ class BatchIoScheduler::Impl {
     bool stopping_ = false;
     Ready ready_;
     std::chrono::milliseconds backoff_{300};
+    // Upper bound on chunks initialized per worker. Zero-copy reads hold no
+    // per-page buffers at init (page state is small), so the window can stay
+    // high enough to keep a 32-deep ring full even when chunks are tiny
+    // (random keys spread a load across many buckets).
+    static constexpr size_t kReadChunkWindow = 64;
     std::list<Task> queue_;
     std::vector<std::list<Task>> write_queues_;
+    std::vector<std::list<Task>> read_queues_;
     size_t next_write_queue_ = 0;
     std::vector<std::thread> workers_;
 };
@@ -624,6 +965,45 @@ tl::expected<void, ErrorCode> BatchIoScheduler::PrepareWriteTasks(
 #ifdef USE_URING
     return PrepareIndexedTasks(batch, task_count, {}, prepare_file, prepare,
                                complete);
+#else
+    batch.error_ = ErrorCode::INVALID_PARAMS;
+    return tl::make_unexpected(*batch.error_);
+#endif
+}
+
+tl::expected<void, ErrorCode> BatchIoScheduler::PrepareReadTasks(
+    PendingBatch& batch, uint64_t route, size_t task_count,
+    const PrepareReadChunk& prepare_chunk, const Complete& complete) {
+#ifdef USE_URING
+    if (batch.error_) return tl::make_unexpected(*batch.error_);
+    if (!prepare_chunk) {
+        batch.error_ = ErrorCode::INVALID_PARAMS;
+        return tl::make_unexpected(*batch.error_);
+    }
+    try {
+        auto group = complete ? std::make_shared<Impl::Group>() : nullptr;
+        if (group) group->complete = complete;
+        for (size_t index = 0; index < task_count; ++index) {
+            if (!batch.state_)
+                batch.state_ = std::make_unique<PendingBatch::State>();
+            batch.state_->tasks.push_back(Impl::Task{
+                batch.state_->batch, SubBatch{index, index + 1}, {}});
+            auto& task = batch.state_->tasks.back();
+            task.read_chunk = std::make_shared<Impl::ReadChunk>();
+            task.read_chunk->prepare = prepare_chunk;
+            task.read_chunk->route = route;
+            if (group) {
+                task.group = group;
+                ++group->remaining;
+            }
+        }
+        return {};
+    } catch (const std::bad_alloc&) {
+        batch.error_ = ErrorCode::NO_AVAILABLE_HANDLE;
+    } catch (...) {
+        batch.error_ = ErrorCode::INTERNAL_ERROR;
+    }
+    return tl::make_unexpected(*batch.error_);
 #else
     batch.error_ = ErrorCode::INVALID_PARAMS;
     return tl::make_unexpected(*batch.error_);

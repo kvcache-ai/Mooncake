@@ -2830,30 +2830,201 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         return {};
     };
 
-    if (read_io_scheduler_) {
+#ifdef USE_URING
+    if (read_io_scheduler_ && file_storage_config_.use_uring) {
+        // Sliding-window reads, planned globally per load: one chunk per
+        // bucket holds ALL of the load's pages for that file, routed by
+        // bucket id to one worker's ring. Pages beyond the ring depth wait
+        // in the chunk and flow in as CQEs free slots, so the ring never
+        // drains between buckets; a ring mixes the files routed to its
+        // worker. The bucket file opens lazily on the first queued page and
+        // bounce scratch allocates per queued page, freeing at its retire,
+        // so memory tracks the in-flight depth. Bucket guards and
+        // destination spans stay alive until SubmitAndWait returns.
+        struct BucketReadContext {
+            std::shared_ptr<StorageFile> file;
+            int fd = -1;
+            std::string path;
+        };
+        struct ChunkPost {
+            std::shared_ptr<BucketReadContext> bucket;
+            int64_t bucket_id = 0;
+            std::vector<UringFile::ReadDesc> descs;
+            struct Page {
+                const ReadPlan* plan;
+                size_t offset_in_buffer;
+                size_t min_required;
+            };
+            std::vector<Page> pages;
+        };
         BatchIoScheduler::PendingBatch pending;
-        const size_t max_iovecs =
-            bucket_backend_config_.read_sub_batch_max_iovecs;
         for (const auto& [bucket_id, read_plans] : bucket_read_plans) {
-            auto plans = std::span<const ReadPlan>(read_plans);
-            while (!plans.empty()) {
-                // Prepare each chunk separately to keep the read cap strict.
-                const auto chunk =
-                    plans.first(std::min(plans.size(), max_iovecs));
-                auto prepared = read_io_scheduler_->PrepareSubBatches(
-                    pending, chunk.size(), max_iovecs,
-                    [&read_bucket, bucket_id, chunk](size_t begin, size_t end) {
-                        return read_bucket(bucket_id,
-                                           chunk.subspan(begin, end - begin));
-                    });
-                if (!prepared) return prepared;
-                plans = plans.subspan(chunk.size());
+            auto post = std::make_shared<ChunkPost>();
+            post->bucket = std::make_shared<BucketReadContext>();
+            post->bucket_id = bucket_id;
+            auto filepath_res =
+                GetBucketDataPath(bucket_id, read_plans.front().disk_index);
+            if (!filepath_res) {
+                LOG(ERROR) << "Failed to get bucket data path, bucket_id="
+                           << bucket_id;
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
+            post->bucket->path = filepath_res.value();
+
+            // Zero-copy: every destination is 4 KiB aligned (client buffer
+            // allocator / bench posix_memalign), so the block-grid window is
+            // read straight into the destination; the value lands at
+            // destination + offset_in_buffer and retire() just republishes
+            // that pointer — no bounce, no copy. The caller's buffer needs
+            // < 4 KiB slack on both sides of the value (bench allocates
+            // value_size + 8192).
+            post->descs.reserve(read_plans.size());
+            post->pages.reserve(read_plans.size());
+            for (const auto& plan : read_plans) {
+                int64_t actual_offset =
+                    plan.offset + plan.key_size + plan.value_offset;
+                int64_t data_end =
+                    actual_offset + static_cast<int64_t>(plan.dest_slice.size);
+                char* const dest = static_cast<char*>(plan.dest_slice.ptr);
+                const bool dest_aligned =
+                    reinterpret_cast<uintptr_t>(dest) % kDirectIOAlignment ==
+                    0;
+                if (!dest_aligned) continue;  // buffered fallback below
+
+                int64_t aligned_offset =
+                    align_down(actual_offset, kDirectIOAlignment);
+                int64_t aligned_end = static_cast<int64_t>(align_up(
+                    static_cast<size_t>(data_end), kDirectIOAlignment));
+                size_t offset_in_buffer =
+                    static_cast<size_t>(actual_offset - aligned_offset);
+                post->descs.push_back(UringFile::ReadDesc{
+                    dest, static_cast<size_t>(aligned_end - aligned_offset),
+                    aligned_offset});
+                post->pages.push_back({&plan, offset_in_buffer,
+                                       offset_in_buffer +
+                                           plan.dest_slice.size});
+            }
+
+            auto state = std::make_shared<BatchIoScheduler::ReadChunkState>();
+            state->page_count = post->descs.size();
+            state->request =
+                [this, post](size_t index)
+                -> tl::expected<
+                    std::optional<BatchIoScheduler::ReadRequest>, ErrorCode> {
+                if (index >= post->descs.size()) return std::nullopt;
+                // Lazily open the bucket file on the first queued page.
+                if (!post->bucket->file) {
+                    auto file_res =
+                        OpenFile(post->bucket->path, FileMode::Read);
+                    if (!file_res) {
+                        LOG(ERROR) << "Failed to open bucket file: "
+                                   << post->bucket->path;
+                        return tl::make_unexpected(file_res.error());
+                    }
+                    auto* uring =
+                        dynamic_cast<UringFile*>(file_res.value().get());
+                    if (uring == nullptr) {
+                        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                    }
+                    post->bucket->fd = uring->fd_for_async_write();
+                    post->bucket->file = std::move(*file_res);
+                }
+                auto& desc = post->descs[index];
+                return BatchIoScheduler::ReadRequest{
+                    post->bucket->fd, desc.buf, desc.len, desc.off};
+            };
+            state->retire = [this, post](size_t index,
+                                         int status) -> std::optional<ErrorCode> {
+                auto& desc = post->descs[index];
+                const auto& page = post->pages[index];
+                const auto& plan = *page.plan;
+                if (status < 0) {
+                    desc.error = ErrorCode::FILE_READ_FAIL;
+                    NotifyDiskError(-status, "read");
+                    LOG(ERROR) << "async page read failed for key: "
+                               << plan.key << ", bucket_id=" << post->bucket_id
+                               << ", errno=" << -status;
+                    return ErrorCode::FILE_READ_FAIL;
+                }
+                desc.completed = true;
+                desc.bytes_read = static_cast<size_t>(status);
+                // The last object of a bucket may short-read at EOF inside
+                // its tail neighbor: only the object's own bytes are needed.
+                if (desc.bytes_read < page.min_required) {
+                    LOG(ERROR) << "async page short read for key: " << plan.key
+                               << ", bucket_id=" << post->bucket_id
+                               << ", expected at least: " << page.min_required
+                               << " (aligned_size=" << desc.len
+                               << ", data_size=" << plan.dest_slice.size
+                               << "), got: " << desc.bytes_read;
+                    desc.error = ErrorCode::FILE_READ_FAIL;
+                    return ErrorCode::FILE_READ_FAIL;
+                }
+                // Zero-copy: the block-grid window was read straight into
+                // the caller's buffer; republish the value pointer with the
+                // in-block offset.
+                plan.destination->slice.ptr =
+                    static_cast<char*>(desc.buf) + page.offset_in_buffer;
+                return std::nullopt;
+            };
+
+            // Synchronous buffered fallback for unaligned destinations:
+            // exact-range preads straight into the destination, no ring.
+            for (const auto& plan : read_plans) {
+                char* const dest = static_cast<char*>(plan.dest_slice.ptr);
+                if (reinterpret_cast<uintptr_t>(dest) % kDirectIOAlignment ==
+                    0) {
+                    continue;
+                }
+                int64_t actual_offset =
+                    plan.offset + plan.key_size + plan.value_offset;
+                const int buffered_fd =
+                    ::open(post->bucket->path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (buffered_fd < 0) {
+                    const int err = errno;
+                    NotifyDiskError(err, "open");
+                    LOG(ERROR) << "Failed to open buffered handle for "
+                                  "hybrid reads: "
+                               << post->bucket->path << ", errno=" << err
+                               << " (" << strerror(err) << ")";
+                    return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+                }
+                FdGuard buffered_guard(buffered_fd);
+                size_t done = 0;
+                while (done < plan.dest_slice.size) {
+                    const ssize_t n = ::pread(
+                        buffered_fd, dest + done, plan.dest_slice.size - done,
+                        actual_offset + static_cast<off_t>(done));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        const int err = errno;
+                        NotifyDiskError(err, "pread");
+                        LOG(ERROR) << "hybrid buffered read failed, errno="
+                                   << err << " (" << strerror(err) << ")";
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                    if (n == 0) {
+                        LOG(ERROR) << "hybrid buffered read hit EOF at "
+                                   << actual_offset + static_cast<off_t>(done);
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                    done += static_cast<size_t>(n);
+                }
+            }
+
+            auto prepared = read_io_scheduler_->PrepareReadTasks(
+                pending, static_cast<uint64_t>(bucket_id), 1,
+                [state] {
+                    return tl::expected<
+                        std::shared_ptr<BatchIoScheduler::ReadChunkState>,
+                        ErrorCode>(state);
+                },
+                {});
+            if (!prepared) return prepared;
         }
-        // Publish the entire request together. Keep the bucket guards and
-        // destination spans alive until every running task has finished.
         return read_io_scheduler_->SubmitAndWait(pending);
     }
+#endif
     for (const auto& [bucket_id, read_plans] : bucket_read_plans) {
         auto result = read_bucket(bucket_id, read_plans);
         if (!result) return result;
