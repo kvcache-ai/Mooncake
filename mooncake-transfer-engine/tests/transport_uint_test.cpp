@@ -15,7 +15,9 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <unistd.h>
 #ifdef USE_TENT
 #include <infiniband/verbs.h>
 #endif
@@ -52,6 +54,33 @@
 #endif
 
 using namespace mooncake;
+
+namespace {
+std::atomic<int64_t> realtime_step_ns{0};
+
+class ScopedWallClockStep {
+   public:
+    explicit ScopedWallClockStep(int64_t step_ns)
+        : previous_(realtime_step_ns.exchange(step_ns)) {}
+    ~ScopedWallClockStep() { realtime_step_ns.store(previous_); }
+
+   private:
+    int64_t previous_;
+};
+}  // namespace
+
+// Shift only this process's wall-clock readings; leave the host clock and
+// monotonic deadlines untouched.
+extern "C" int clock_gettime(clockid_t clock, struct timespec* ts) noexcept {
+    const int rc = static_cast<int>(syscall(SYS_clock_gettime, clock, ts));
+    if (rc == 0 && clock == CLOCK_REALTIME) {
+        const int64_t ns = int64_t{ts->tv_sec} * 1000000000LL + ts->tv_nsec +
+                           realtime_step_ns.load();
+        ts->tv_sec = ns / 1000000000LL;
+        ts->tv_nsec = ns % 1000000000LL;
+    }
+    return rc;
+}
 
 namespace mooncake {
 
@@ -1246,6 +1275,44 @@ TEST_F(TransportTest, parseHostNameWithPortTest) {
     res = parseHostNameWithPort(local_server_name);
     ASSERT_EQ(res.first, "1.2.3.4");
     ASSERT_EQ(res.second, 12001);
+}
+
+TEST(ClassicClockTest, TimestampsComeFromMonotonicClock) {
+    timespec before{}, after{};
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+    const int64_t now = getCurrentTimeInNano();
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &after), 0);
+    EXPECT_GE(now, int64_t{before.tv_sec} * 1000000000LL + before.tv_nsec);
+    EXPECT_LE(now, int64_t{after.tv_sec} * 1000000000LL + after.tv_nsec);
+}
+
+TEST_F(TransportTest, SliceTimeoutIgnoresWallClockSteps) {
+    ScopedSliceTimeout timeout(/*timeout_sec=*/1);
+    std::string server_name = "unit-test-server:1234";
+    MultiTransport multi_transport(nullptr, server_name);
+    auto batch_id = multi_transport.allocateBatchID(1);
+    auto* slice = TransferEngineImplTestPeer::prepareAgedSliceBatch(
+        multi_transport, batch_id, /*slice_age_ns=*/0);
+
+    Transport::TransferStatus status{};
+    for (const int64_t step_ns : {-2'000'000'000LL, 2'000'000'000LL}) {
+        SCOPED_TRACE(step_ns);
+        ScopedWallClockStep step(step_ns);
+        EXPECT_EQ(multi_transport.getTransferStatus(batch_id, 0, status),
+                  Status::OK());
+        EXPECT_EQ(status.s, Transport::TransferStatusEnum::WAITING);
+    }
+
+    // Actual elapsed time must still expire the slice after the clock is reset.
+    slice->ts = getCurrentTimeInNano() - 2'000'000'000LL;
+    EXPECT_EQ(multi_transport.getTransferStatus(batch_id, 0, status),
+              Status::OK());
+    EXPECT_EQ(status.s, Transport::TransferStatusEnum::TIMEOUT);
+
+    slice->markSuccess();
+    EXPECT_EQ(multi_transport.getTransferStatus(batch_id, 0, status),
+              Status::OK());
+    EXPECT_EQ(multi_transport.freeBatchID(batch_id), Status::OK());
 }
 
 TEST_F(TransportTest, RealSliceTimeoutDefersBatchCleanup) {

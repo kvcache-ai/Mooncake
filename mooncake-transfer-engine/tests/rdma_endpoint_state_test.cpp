@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 #include <dlfcn.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -62,6 +64,30 @@ using namespace mooncake;
 
 namespace {
 ibv_context *auto_gid_test_context = nullptr;
+std::atomic<int64_t> realtime_step_ns{0};
+
+class ScopedWallClockStep {
+   public:
+    explicit ScopedWallClockStep(int64_t step_ns)
+        : previous_(realtime_step_ns.exchange(step_ns)) {}
+    ~ScopedWallClockStep() { realtime_step_ns.store(previous_); }
+
+   private:
+    int64_t previous_;
+};
+}  // namespace
+
+// Shift only this process's wall-clock readings; leave the host clock and
+// monotonic deadlines untouched.
+extern "C" int clock_gettime(clockid_t clock, struct timespec *ts) noexcept {
+    const int rc = static_cast<int>(syscall(SYS_clock_gettime, clock, ts));
+    if (rc == 0 && clock == CLOCK_REALTIME) {
+        const int64_t ns = int64_t{ts->tv_sec} * 1000000000LL + ts->tv_nsec +
+                           realtime_step_ns.load();
+        ts->tv_sec = ns / 1000000000LL;
+        ts->tv_nsec = ns % 1000000000LL;
+    }
+    return rc;
 }
 
 namespace mooncake {
@@ -646,6 +672,25 @@ TEST_F(RdmaEndPointStateTest, LimitedSubmitLeavesDeferredSuffixQueued) {
     EXPECT_EQ(queued.front(), &deferred);
 }
 #endif
+
+TEST_F(RdmaEndPointStateTest, ReadyAckIgnoresWallClockSteps) {
+    RdmaEndPointTestPeer::setReadyWaitStartTs(
+        *endpoint_, static_cast<uint64_t>(getCurrentTimeInNano()));
+    RdmaEndPointTestPeer::setStatus(*endpoint_,
+                                    RdmaEndPoint::CONNECTED_WAIT_READY_ACK);
+
+    for (const int64_t step_ns : {-20'000'000'000LL, 20'000'000'000LL}) {
+        SCOPED_TRACE(step_ns);
+        ScopedWallClockStep step(step_ns);
+        EXPECT_FALSE(endpoint_->readyAckTimedOut());
+    }
+
+    // The ten-second deadline must still apply to genuinely old handshakes.
+    RdmaEndPointTestPeer::setReadyWaitStartTs(
+        *endpoint_,
+        static_cast<uint64_t>(getCurrentTimeInNano() - 11'000'000'000LL));
+    EXPECT_TRUE(endpoint_->readyAckTimedOut());
+}
 
 TEST_F(RdmaEndPointStateTest, ReadyAckTimeoutOnlyAppliesToWaitingState) {
     RdmaEndPointTestPeer::setReadyWaitStartTs(*endpoint_, 1);
