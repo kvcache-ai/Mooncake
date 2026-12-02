@@ -194,13 +194,13 @@ struct MasterService::MemoryEviction {
         tl::expected<eviction::Plan, eviction::SkipReason> Decide(
             const eviction::Candidate& candidate) const override {
             // A managed weight leaves memory only through its manager.
-            if (candidate.metadata.IsGrouped() &&
-                service_.weight_manager_.IsManagedGroup(
-                    candidate.metadata.group_id)) {
+            const ObjectMetadata& metadata = candidate.metadata();
+            if (metadata.IsGrouped() &&
+                service_.weight_manager_.IsManagedGroup(metadata.group_id)) {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
             }
-            if (service_.IsSoftPinActive(candidate.metadata, candidate.now)) {
+            if (service_.IsSoftPinActive(candidate.object, candidate.now)) {
                 if (!allow_soft_pinned_) {
                     return tl::make_unexpected(
                         eviction::SkipReason::kSoftPinned);
@@ -210,7 +210,7 @@ struct MasterService::MemoryEviction {
                 }
             }
             eviction::Plan plan;
-            for (const Replica& replica : candidate.metadata.GetAllReplicas()) {
+            for (const Replica& replica : metadata.GetAllReplicas()) {
                 const bool evictable =
                     kind_ == ReplicaKind::kMemory
                         ? service_.IsEvictableMemoryReplica(replica)
@@ -460,7 +460,10 @@ struct MasterService::KvcsDfsEviction {
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : graceful_unmount_scheduler_(
+    : weight_manager_(weight_backend_,
+                      config.weight_migration_max_members_per_round,
+                      config.weight_migration_max_bytes_per_round),
+      graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =
                   this->UnmountSegment(record.segment_id, record.client_id);
@@ -1074,14 +1077,12 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         // Standby-restored memory is not mounted yet, so it has no allocator
         // in the segment manager. Account for it from the restore bookkeeping
         // until ReMountSegment folds it into the mounted allocators.
-        for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
-            if (bytes == 0) {
-                continue;
-            }
-            const auto used = static_cast<size_t>(bytes);
-            snapshot.memory.used_bytes += used;
-            snapshot.memory.segments[segment].used_bytes += used;
-        }
+        orphaned_segments_.ForEachChargedSegment(
+            [&](const std::string& segment, uint64_t bytes) {
+                const auto used = static_cast<size_t>(bytes);
+                snapshot.memory.used_bytes += used;
+                snapshot.memory.segments[segment].used_bytes += used;
+            });
     }
     snapshot.nof = nof_segment_manager_.GetUsageSnapshot();
     if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
@@ -1180,27 +1181,232 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
 #endif
 }
 
-ErrorCode MasterService::ValidateStandbyRemountSegment(
-    const Segment& segment) const {
-    const StandbySegmentInfo* match = nullptr;
-    for (const auto& standby : standby_memory_segments_) {
-        if (standby.transport_endpoint == segment.te_endpoint ||
-            standby.segment_name == segment.name) {
-            if (match != nullptr && match != &standby) {
-                return ErrorCode::INVALID_PARAMS;
+ErrorCode MasterService::ImportRemountAllocator(
+    RemountSegmentPlan& plan, BufferAllocatorType allocator_type) {
+    if (plan.descriptors.empty()) {
+        return ErrorCode::OK;
+    }
+    const RegionResourceSpec spec{plan.segment.id, plan.segment.name,
+                                  plan.segment.base, plan.segment.size,
+                                  plan.segment.te_endpoint};
+    auto allocations = BuildRegionLiveAllocations(spec, plan.descriptors);
+    if (!allocations) {
+        return allocations.error();
+    }
+    auto imported = ImportBufferAllocator(
+        allocator_type, plan.segment.name, plan.segment.base, plan.segment.size,
+        plan.segment.te_endpoint, plan.segment.protocol, *allocations);
+    if (!imported) {
+        return imported.error();
+    }
+    if (imported->buffers.size() != plan.targets.size() ||
+        std::any_of(imported->buffers.begin(), imported->buffers.end(),
+                    [](const auto& buffer) { return !buffer; })) {
+        return ErrorCode::INTERNAL_ERROR;
+    }
+    plan.restored_allocator = std::move(imported->allocator);
+    plan.buffers = std::move(imported->buffers);
+    return ErrorCode::OK;
+}
+
+tl::expected<MasterService::RemountPrepareStatus, ErrorCode>
+MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
+                                   const UUID& client_id,
+                                   ClientSessionRegistry::Registration& remount,
+                                   std::vector<RemountSegmentPlan>& plans) {
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    std::unordered_map<const OrphanedSegment*, std::vector<size_t>>
+        orphan_groups;
+    {
+        auto segment_access = segment_manager_.getSegmentAccess();
+        for (const auto& segment : segments) {
+            auto standby_err = orphaned_segments_.Validate(segment);
+            if (standby_err != ErrorCode::OK) {
+                return tl::make_unexpected(standby_err);
             }
-            match = &standby;
+            auto seg_err =
+                segment_access.ValidateRemountSegment(segment, client_id);
+            if (seg_err != ErrorCode::OK) {
+                return tl::make_unexpected(seg_err);
+            }
+        }
+        if (!remount.NeedsRemount()) {
+            LOG(WARNING) << "client_id=" << client_id
+                         << ", warn=client_already_remounted";
+            remount.Commit();
+            return RemountPrepareStatus::kAlreadyRemounted;
+        }
+
+        plans.reserve(segments.size());
+        for (size_t i = 0; i < segments.size(); ++i) {
+            RemountSegmentPlan plan;
+            Segment authoritative;
+            if (segment_access.GetSegment(segments[i].id, authoritative)) {
+                plan.segment = std::move(authoritative);
+                plan.old_allocator =
+                    segment_access.GetAllocator(segments[i].id);
+            } else {
+                plan.segment = segments[i];
+            }
+            if (const auto* orphan = orphaned_segments_.Find(plan.segment)) {
+                // Re-adopting an orphan mounts its imported allocator directly;
+                // replacing an already-mounted live allocator would risk
+                // dropping concurrent allocations made against it.
+                if (plan.old_allocator != nullptr) {
+                    LOG(ERROR) << "segment_name=" << plan.segment.name
+                               << ", error=orphan_segment_already_mounted";
+                    return tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                }
+                plan.expects_orphan = true;
+                orphan_groups[orphan].push_back(i);
+            }
+            plans.push_back(std::move(plan));
+        }
+
+        // Fast path: no segment re-adopts a standby orphan, so mount directly
+        // under shared master_state_mutex_ without ever taking unique_lock.
+        if (orphan_groups.empty()) {
+            std::vector<ScopedSegmentAccess::RemountSegmentSpec> specs;
+            specs.reserve(segments.size());
+            for (const auto& segment : segments) {
+                specs.push_back({&segment, nullptr, nullptr});
+            }
+            auto err =
+                segment_access.ApplyRemountSegments(specs, remount.Session());
+            if (err != ErrorCode::OK) {
+                return tl::make_unexpected(err);
+            }
+            remount.Commit();
+            return RemountPrepareStatus::kCommittedFastPath;
         }
     }
-    if (match != nullptr && segment.protocol == "cxl") {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+
+    // Collect surviving descriptors from each matched orphan's per-tenant
+    // index using read-only key guards (no WriteGuard / observer side effects).
+    for (const auto& [orphan, plan_indices] : orphan_groups) {
+        for (const auto& [tenant_id, replicas] : orphan->replicas_by_tenant) {
+            const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
+            if (ns == nullptr) {
+                continue;
+            }
+            for (const auto& restored : replicas) {
+                auto guard = ns->objects.Read(restored.object);
+                if (!guard || !guard->has_object()) {
+                    continue;
+                }
+                const Replica* replica = nullptr;
+                for (const Replica& candidate :
+                     guard->metadata().GetAllReplicas()) {
+                    if (candidate.id() == restored.replica_id &&
+                        candidate.is_live_memory_replica()) {
+                        replica = &candidate;
+                        break;
+                    }
+                }
+                if (replica == nullptr) {
+                    continue;
+                }
+                auto descriptor = replica->get_descriptor()
+                                      .get_memory_descriptor()
+                                      .buffer_descriptor;
+                if (descriptor.protocol_ == "cxl") {
+                    return tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
+                }
+                size_t match_idx = std::string::npos;
+                for (const size_t idx : plan_indices) {
+                    const Segment& seg = plans[idx].segment;
+                    if (descriptor.buffer_address_ >= seg.base &&
+                        descriptor.buffer_address_ - seg.base < seg.size) {
+                        if (match_idx != std::string::npos) {
+                            return tl::make_unexpected(
+                                ErrorCode::INVALID_PARAMS);
+                        }
+                        match_idx = idx;
+                    }
+                }
+                if (match_idx == std::string::npos) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                descriptor.transport_endpoint_ =
+                    plans[match_idx].segment.te_endpoint;
+                plans[match_idx].targets.push_back(
+                    {tenant_id, restored.object, restored.replica_id});
+                plans[match_idx].descriptors.push_back(std::move(descriptor));
+            }
+        }
     }
-    if (match != nullptr && (match->segment_name != segment.name ||
-                             match->transport_endpoint != segment.te_endpoint ||
-                             match->capacity != segment.size)) {
-        return ErrorCode::INVALID_PARAMS;
+    return RemountPrepareStatus::kNeedsImport;
+}
+
+tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
+    const std::vector<Segment>& segments,
+    ClientSessionRegistry::Registration& remount,
+    std::vector<RemountSegmentPlan>& plans) {
+    std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+    // BeginRemount holds a shared lifecycle lock (excluding Restore/Reset) and
+    // an exclusive client operation lock, so orphans can only be removed via
+    // concurrent Adopt between Phase 1 and Phase 3, never inserted or replaced.
+    for (const auto& plan : plans) {
+        if (plan.expects_orphan &&
+            orphaned_segments_.Find(plan.segment) == nullptr) {
+            return false;  // concurrently adopted; retry from Phase 1
+        }
     }
-    return ErrorCode::OK;
+
+    {
+        ScopedSegmentAccess segment_access =
+            segment_manager_.getSegmentAccess();
+        std::vector<ScopedSegmentAccess::RemountSegmentSpec> specs;
+        specs.reserve(plans.size());
+        for (size_t i = 0; i < plans.size(); ++i) {
+            if (segment_access.GetAllocator(segments[i].id) !=
+                plans[i].old_allocator) {
+                return false;  // segment mounted/unmounted concurrently; retry
+            }
+            specs.push_back(
+                {&segments[i], plans[i].restored_allocator, &plans[i].buffers});
+        }
+        auto err =
+            segment_access.ApplyRemountSegments(specs, remount.Session());
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+
+    // Rebind every surviving replica and refresh its lease under a single
+    // write guard. Any replica deleted between Phase 1 and Phase 3 drops its
+    // imported buffer, returning the region and its metrics cleanly.
+    for (auto& plan : plans) {
+        for (size_t i = 0; i < plan.targets.size(); ++i) {
+            const auto& entry = plan.targets[i];
+            MetadataAccessorRW accessor(this, entry.tenant_id, entry.object);
+            if (!accessor.IsPublished()) {
+                plan.buffers[i].reset();
+                continue;
+            }
+            Replica* replica =
+                accessor.Get().GetFirstReplica([&](const Replica& candidate) {
+                    return candidate.id() == entry.replica_id &&
+                           candidate.is_live_memory_replica();
+                });
+            if (replica == nullptr) {
+                plan.buffers[i].reset();
+                continue;
+            }
+            (void)replica->replace_memory_buffer(std::move(plan.buffers[i]));
+            accessor.Get().GrantReadLease(
+                std::chrono::milliseconds(default_kv_lease_ttl_));
+        }
+    }
+    // End adopted orphans only after every shared-endpoint segment has swapped
+    // its buffers off the placeholder keepalive.
+    for (const auto& plan : plans) {
+        orphaned_segments_.Adopt(plan.segment);
+    }
+    remount.Commit();
+    return true;
 }
 
 auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
@@ -1211,7 +1417,6 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     std::optional<OrderedOpLogWriter::Reservation> reservation;
     std::vector<OpLogEntry> entries;
     if (enable_oplog_ && ordered_oplog_writer_ && !segments.empty()) {
-        // Validate the whole group before changing any segment or client state.
         entries.reserve(segments.size());
         for (const auto& segment : segments) {
             auto prepared = BuildSegmentMountOpLogEntry(segment, segment.name);
@@ -1222,6 +1427,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
+
     {
         auto remount = client_sessions_.BeginRemount(client_id);
         if (!remount) {
@@ -1234,290 +1440,34 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 break;
             }
         }
-        const auto owner_session = remount->Session();
-        std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-        {
-            auto segment_access = segment_manager_.getSegmentAccess();
-            for (const auto& segment : segments) {
-                auto standby_validation =
-                    ValidateStandbyRemountSegment(segment);
-                if (standby_validation != ErrorCode::OK) {
-                    return tl::make_unexpected(standby_validation);
-                }
-                auto validation =
-                    segment_access.ValidateRemountSegment(segment, client_id);
-                if (validation != ErrorCode::OK) {
-                    return tl::make_unexpected(validation);
+        for (;;) {
+            std::vector<RemountSegmentPlan> plans;
+            auto status =
+                PrepareRemountPlans(segments, client_id, *remount, plans);
+            if (!status) {
+                return tl::make_unexpected(status.error());
+            }
+            if (*status == RemountPrepareStatus::kAlreadyRemounted) {
+                return {};
+            }
+            if (*status == RemountPrepareStatus::kCommittedFastPath) {
+                break;
+            }
+            // Phase 2: build imported allocators outside master_state_mutex_.
+            for (auto& plan : plans) {
+                auto err = ImportRemountAllocator(plan, memory_allocator_type_);
+                if (err != ErrorCode::OK) {
+                    return tl::make_unexpected(err);
                 }
             }
-        }
-        if (!remount->NeedsRemount()) {
-            LOG(WARNING) << "client_id=" << client_id
-                         << ", warn=client_already_remounted";
-            // Return OK because this is an idempotent operation
-            remount->Commit();
-            return {};
-        }
-
-        struct SegmentRestore {
-            Segment segment;
-            std::shared_ptr<BufferAllocatorBase> old_allocator;
-            std::shared_ptr<BufferAllocatorBase> restored_allocator;
-            std::vector<Replica*> replicas;
-            std::vector<AllocatedBuffer::Descriptor> descriptors;
-            std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
-            uint64_t imported_size{0};
-        };
-        std::vector<SegmentRestore> restores;
-        restores.reserve(segments.size());
-        std::vector<bool> segment_existed(segments.size());
-        auto rollback_new_segments = [&] {
-            ScopedSegmentAccess segment_access =
-                segment_manager_.getSegmentAccess();
-            for (size_t i = 0; i < segments.size(); ++i) {
-                if (segment_existed[i] ||
-                    !segment_access.GetAllocator(segments[i].id)) {
-                    continue;
-                }
-                size_t capacity = 0;
-                if (segment_access.PrepareUnmountSegment(
-                        segments[i].id, capacity) != ErrorCode::OK) {
-                    LOG(ERROR) << "segment_name=" << segments[i].name
-                               << ", error=remount_rollback_prepare_failed";
-                    continue;
-                }
-                if (segment_access.CommitUnmountSegment(
-                        segments[i].id, client_id, capacity) != ErrorCode::OK) {
-                    LOG(ERROR) << "segment_name=" << segments[i].name
-                               << ", error=remount_rollback_commit_failed";
-                }
+            auto committed = CommitRemountPlans(segments, *remount, plans);
+            if (!committed) {
+                return tl::make_unexpected(committed.error());
             }
-        };
-        auto fail_remount =
-            [&](ErrorCode error) -> tl::expected<void, ErrorCode> {
-            rollback_new_segments();
-            return tl::make_unexpected(error);
-        };
-
-        ErrorCode remount_error = ErrorCode::OK;
-        {
-            ScopedSegmentAccess segment_access =
-                segment_manager_.getSegmentAccess();
-            for (size_t i = 0; i < segments.size(); ++i) {
-                segment_existed[i] =
-                    segment_access.GetAllocator(segments[i].id) != nullptr;
-            }
-
-            remount_error =
-                segment_access.ReMountSegment(segments, owner_session);
-            if (remount_error == ErrorCode::OK) {
-                for (const auto& segment : segments) {
-                    auto allocator = segment_access.GetAllocator(segment.id);
-                    Segment authoritative;
-                    if (!allocator ||
-                        !segment_access.GetSegment(segment.id, authoritative)) {
-                        remount_error = ErrorCode::INTERNAL_ERROR;
-                        break;
-                    }
-                    restores.push_back({std::move(authoritative),
-                                        std::move(allocator),
-                                        nullptr,
-                                        {},
-                                        {},
-                                        {},
-                                        0});
-                }
+            if (*committed) {
+                break;
             }
         }
-        if (remount_error != ErrorCode::OK) {
-            return fail_remount(remount_error);
-        }
-
-        bool ambiguous_endpoint = false;
-        bool unsupported_cxl = false;
-        // master_state_mutex_ is held exclusively, so no object operation runs
-        // until the repair below: the replicas this walk collects stay put,
-        // and each object it touched is locked again there by its publication.
-        std::vector<std::pair<TenantId, route::ObjectRef>> affected_objects;
-        bool any_standby_kept_alive = std::any_of(
-            segments.begin(), segments.end(), [this](const Segment& segment) {
-                return standby_accounted_memory_bytes_.contains(segment.name);
-            });
-        if (any_standby_kept_alive) {
-            VisitNamespaces([&](const TenantId& tenant_id,
-                                metadata::Namespace& ns) {
-                for (auto object : ns.objects.WriteCursor()) {
-                    bool affected = false;
-                    object.metadata().VisitReplicas(
-                        [](const Replica& replica) {
-                            return replica.is_memory_replica() &&
-                                   replica.status() != ReplicaStatus::REMOVED &&
-                                   replica.status() != ReplicaStatus::FAILED;
-                        },
-                        [&](Replica& replica) {
-                            auto descriptor = replica.get_descriptor()
-                                                  .get_memory_descriptor()
-                                                  .buffer_descriptor;
-                            SegmentRestore* match = nullptr;
-                            bool endpoint_match = false;
-                            for (auto& restore : restores) {
-                                if (descriptor.transport_endpoint_ ==
-                                        restore.segment.te_endpoint ||
-                                    descriptor.transport_endpoint_ ==
-                                        restore.segment.name) {
-                                    endpoint_match = true;
-                                    // Reject CXL via the existing check below.
-                                    if (descriptor.protocol_ != "cxl" &&
-                                        (descriptor.buffer_address_ <
-                                             restore.segment.base ||
-                                         descriptor.buffer_address_ -
-                                                 restore.segment.base >=
-                                             restore.segment.size))
-                                        continue;
-                                    if (match != nullptr) {
-                                        ambiguous_endpoint = true;
-                                        return;
-                                    }
-                                    match = &restore;
-                                }
-                            }
-                            if (endpoint_match && match == nullptr) {
-                                ambiguous_endpoint = true;
-                                return;
-                            }
-                            if (match != nullptr) {
-                                if (descriptor.protocol_ == "cxl") {
-                                    unsupported_cxl = true;
-                                    return;
-                                }
-                                descriptor.transport_endpoint_ =
-                                    match->segment.te_endpoint;
-                                match->replicas.push_back(&replica);
-                                match->descriptors.push_back(descriptor);
-                                affected = true;
-                            }
-                        });
-                    if (affected) {
-                        affected_objects.emplace_back(tenant_id, object.ref());
-                    }
-                }
-            });
-        }
-        if (ambiguous_endpoint) {
-            return fail_remount(ErrorCode::INVALID_PARAMS);
-        }
-        if (unsupported_cxl) {
-            return fail_remount(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-        }
-
-        for (auto& restore : restores) {
-            if (restore.descriptors.empty()) {
-                continue;
-            }
-            const RegionResourceSpec spec{
-                restore.segment.id, restore.segment.name, restore.segment.base,
-                restore.segment.size, restore.segment.te_endpoint};
-            auto allocations =
-                BuildRegionLiveAllocations(spec, restore.descriptors);
-            if (!allocations) {
-                return fail_remount(allocations.error());
-            }
-            if (std::dynamic_pointer_cast<OffsetBufferAllocator>(
-                    restore.old_allocator)) {
-                auto imported = ImportOffsetBufferAllocator(
-                    restore.segment.name, restore.segment.base,
-                    restore.segment.size, restore.segment.te_endpoint,
-                    restore.segment.protocol, *allocations);
-                if (!imported) {
-                    return fail_remount(ErrorCode::INVALID_PARAMS);
-                }
-                restore.restored_allocator = std::move(imported->allocator);
-                restore.buffers = std::move(imported->buffers);
-            } else if (std::dynamic_pointer_cast<CachelibBufferAllocator>(
-                           restore.old_allocator)) {
-                auto imported = ImportCachelibBufferAllocator(
-                    restore.segment.name, restore.segment.base,
-                    restore.segment.size, restore.segment.te_endpoint,
-                    restore.segment.protocol, *allocations);
-                if (!imported) {
-                    return fail_remount(ErrorCode::INVALID_PARAMS);
-                }
-                restore.restored_allocator = std::move(imported->allocator);
-                restore.buffers = std::move(imported->buffers);
-            } else {
-                return fail_remount(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
-            }
-        }
-
-        std::vector<ScopedSegmentAccess::AllocatorReplacement>
-            allocator_replacements;
-        for (auto& restore : restores) {
-            if (restore.restored_allocator) {
-                if (restore.buffers.size() != restore.replicas.size() ||
-                    std::any_of(restore.buffers.begin(), restore.buffers.end(),
-                                [](const auto& buffer) { return !buffer; })) {
-                    return fail_remount(ErrorCode::INTERNAL_ERROR);
-                }
-                restore.imported_size = std::accumulate(
-                    restore.descriptors.begin(), restore.descriptors.end(),
-                    uint64_t{0}, [](uint64_t sum, const auto& descriptor) {
-                        return sum + descriptor.size_;
-                    });
-                auto accounted =
-                    standby_accounted_memory_bytes_.find(restore.segment.name);
-                if (accounted == standby_accounted_memory_bytes_.end() ||
-                    accounted->second < restore.imported_size) {
-                    return fail_remount(ErrorCode::INTERNAL_ERROR);
-                }
-                allocator_replacements.push_back({restore.segment.id,
-                                                  restore.old_allocator,
-                                                  restore.restored_allocator});
-            }
-        }
-        bool allocators_replaced = false;
-        {
-            ScopedSegmentAccess segment_access =
-                segment_manager_.getSegmentAccess();
-            allocators_replaced =
-                segment_access.ReplaceAllocators(allocator_replacements);
-            if (allocators_replaced) {
-                segment_access.BindClientSession(owner_session);
-                for (auto& restore : restores) {
-                    for (auto& buffer : restore.buffers) {
-                        segment_access.BindBufferToSegment(restore.segment.id,
-                                                           *buffer);
-                    }
-                }
-            }
-        }
-        if (!allocators_replaced) {
-            return fail_remount(ErrorCode::INTERNAL_ERROR);
-        }
-        for (auto& restore : restores) {
-            // Once a segment is remounted, its mounted allocator becomes the
-            // sole source of truth for that segment's used bytes. Erase the
-            // entire standby entry (rather than subtracting imported_size) so
-            // objects deleted or evicted before remount do not leave orphaned
-            // standby bytes that would be double-counted alongside the mounted
-            // allocator in GetStorageUsageSnapshot().
-            standby_accounted_memory_bytes_.erase(restore.segment.name);
-            for (size_t i = 0; i < restore.replicas.size(); ++i) {
-                (void)restore.replicas[i]->replace_memory_buffer(
-                    std::move(restore.buffers[i]));
-            }
-            invalid_replica_endpoints_.erase(restore.segment.te_endpoint);
-            invalid_replica_endpoints_.erase(restore.segment.name);
-            standby_allocator_keepalive_.erase(restore.segment.te_endpoint);
-            standby_allocator_keepalive_.erase(restore.segment.name);
-        }
-        for (const auto& [tenant_id, object] : affected_objects) {
-            MetadataAccessorRW accessor(this, tenant_id, object);
-            if (accessor.IsPublished()) {
-                accessor.Get().GrantReadLease(
-                    std::chrono::milliseconds(default_kv_lease_ttl_));
-            }
-        }
-        remount->Commit();
     }
 
     if (reservation) {
@@ -1700,6 +1650,10 @@ MasterService::DeleteWeightRevision(
     return weight_manager_.DeleteWeightRevision(request);
 }
 
+WeightMetadataStore::Result<WeightRevisionMetadata>
+MasterService::UpdateWeightPolicy(const UpdateWeightPolicyRequest& request) {
+    return weight_manager_.UpdateWeightPolicy(request);
+}
 std::vector<std::string> MasterService::GetGroupMemberKeys(
     const TenantId& tenant_id, const std::string& group_id) const {
     const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
@@ -1707,6 +1661,67 @@ std::vector<std::string> MasterService::GetGroupMemberKeys(
         return {};
     }
     return ns->objects.GroupMembers(group_id);
+}
+
+bool MasterService::QueueManagedWeightMemberOffload(
+    const WeightRevisionMetadata& revision, const std::string& member_key) {
+    const TenantId tenant_id(revision.identity.tenant_id);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    MetadataAccessorRW accessor(this,
+                                MakeObjectIdentity(member_key, tenant_id));
+    if (!accessor.Exists()) {
+        return false;
+    }
+    if (accessor.InProcessing() || accessor.HasReplicationTask()) {
+        return false;
+    }
+    auto& metadata = accessor.Get();
+    if (metadata.group_id != revision.manifest.payload_group_id ||
+        metadata.data_type != ObjectDataType::WEIGHT ||
+        metadata.HasReplica([this](const Replica& replica) {
+            return !replica.is_memory_replica() && IsReplicaReadable(replica);
+        })) {
+        return metadata.group_id == revision.manifest.payload_group_id &&
+               metadata.data_type == ObjectDataType::WEIGHT;
+    }
+    auto& offloading_task = accessor.GetState().offloading_task;
+    if (offloading_task) {
+        if (offloading_task->weight_operation_id.has_value() &&
+            offloading_task->weight_operation_id != revision.operation_id) {
+            return false;
+        }
+        if (!offloading_task->weight_operation_id.has_value() &&
+            revision.operation_id.has_value()) {
+            offloading_task->weight_operation_id = revision.operation_id;
+        }
+        return true;
+    }
+    std::optional<ReplicaID> source_id;
+    std::vector<UUID> mirror_clients;
+    metadata.VisitReplicas(
+        [this](const Replica& replica) {
+            return replica.is_memory_replica() && IsReplicaReadable(replica);
+        },
+        [&, this](Replica& replica) {
+            if (source_id.has_value()) {
+                return;
+            }
+            std::vector<UUID> replica_mirror_clients;
+            auto queued =
+                PushOffloadingQueue(MakeObjectIdentity(member_key, tenant_id),
+                                    replica, &replica_mirror_clients);
+            if (queued) {
+                replica.inc_refcnt();
+                source_id = replica.id();
+                mirror_clients = std::move(replica_mirror_clients);
+            }
+        });
+    if (source_id.has_value()) {
+        offloading_task =
+            OffloadingTask{*source_id, std::chrono::system_clock::now(),
+                           std::move(mirror_clients), revision.operation_id};
+    }
+    return source_id.has_value();
 }
 
 void MasterService::EvictManagedWeightMembersToCold(
@@ -1759,7 +1774,7 @@ void MasterService::EvictManagedWeightMembersToCold(
                        IsReplicaReadable(replica);
             });
         if (!has_cold || !metadata.IsLeaseExpired(now) ||
-            IsSoftPinActive(metadata, now)) {
+            IsSoftPinActive(ns->View(*hold), now)) {
             continue;
         }
         eviction::Plan plan;
@@ -1847,9 +1862,10 @@ std::vector<Replica> MasterService::PopReplicasWithCacheTotalAccounting(
 }
 
 size_t MasterService::EraseReplicasWithCacheTotalAccounting(
-    ObjectMetadata& metadata,
+    MetadataAccessorRW& accessor,
     const std::function<bool(const Replica&)>& pred_fn,
     std::vector<ReplicaID>* erased_replica_ids) {
+    ObjectMetadata& metadata = accessor.Get();
     auto erased_replicas =
         PopReplicasWithCacheTotalAccounting(metadata, pred_fn);
     if (erased_replica_ids != nullptr) {
@@ -1868,7 +1884,7 @@ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
     // Release SSD/local-disk usage for any local-disk replicas being removed.
     // No-op for memory/noF replicas, so it is safe to call unconditionally.
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(metadata.user_key, erased_replicas);
+    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
     return erased_replicas.size();
 }
 
@@ -1906,9 +1922,8 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     }
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(metadata.user_key, erased_replicas);
-    CancelPromotionTaskForRemovedReplicas(metadata, accessor.GetState(),
-                                          erased_replica_ids);
+    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
+    CancelPromotionTaskForRemovedReplicas(accessor, erased_replica_ids);
     if (!metadata.IsValid()) {
         accessor.Erase();
     } else if (metadata.AllReplicas(&Replica::fn_is_completed)) {
@@ -1947,7 +1962,7 @@ void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
     auto replicas = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_processing);
     if (!replicas.empty()) {
-        FreeDfsReplicas(metadata.user_key, replicas);
+        FreeDfsReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2002,7 +2017,7 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
                               dynamic_replication_version_epoch != 0;
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     if (!replicas.empty()) {
-        FreeDfsReplicas(metadata.user_key, replicas);
+        FreeDfsReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2140,11 +2155,10 @@ void MasterService::CleanupInvalidMemoryReplicas(MetadataAccessorRW& accessor) {
     // Erase invalid memory replicas (those with unmounted segments).
     std::vector<ReplicaID> removed_replica_ids;
     EraseReplicasWithCacheTotalAccounting(
-        metadata,
+        accessor,
         [](const Replica& replica) { return replica.has_invalid_mem_handle(); },
         &removed_replica_ids);
-    CancelPromotionTaskForRemovedReplicas(metadata, accessor.GetState(),
-                                          removed_replica_ids);
+    CancelPromotionTaskForRemovedReplicas(accessor, removed_replica_ids);
     // If no valid replicas remain, delete the whole object, and with it every
     // task in flight for it.
     if (!metadata.IsValid()) {
@@ -2374,7 +2388,7 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
             continue;
         }
         ApplySoftPinEvaluation(
-            metadata,
+            accessor.View(),
             metadata.ApplySoftPin(*request, std::chrono::system_clock::now()));
         results.emplace_back();
     }
@@ -2390,14 +2404,14 @@ void MasterService::ApplySoftPinMetricDelta(int metric_delta) {
 }
 
 void MasterService::ApplySoftPinEvaluation(
-    const ObjectMetadata& metadata,
+    const metadata::ObjectView& object,
     const ObjectMetadata::SoftPinEvaluation& result) const {
     if (!result.deadline_to_index && !result.removed_deadline) {
         ApplySoftPinMetricDelta(result.metric_delta);
         return;
     }
 
-    const auto scoped_key = metadata.tenant_id.MakeScopedKey(metadata.user_key);
+    const auto scoped_key = object.tenant_id().MakeScopedKey(object.key());
     if (result.deadline_to_index) {
         soft_pin_deadline_index_.Upsert(scoped_key, *result.deadline_to_index);
     } else if (result.removed_deadline) {
@@ -2408,10 +2422,10 @@ void MasterService::ApplySoftPinEvaluation(
 }
 
 bool MasterService::IsSoftPinActive(
-    const ObjectMetadata& metadata,
+    const metadata::ObjectView& object,
     const std::chrono::system_clock::time_point& now) const {
-    const auto evaluation = metadata.EvaluateSoftPin(now);
-    ApplySoftPinEvaluation(metadata, evaluation);
+    const auto evaluation = object.metadata().EvaluateSoftPin(now);
+    ApplySoftPinEvaluation(object, evaluation);
     return evaluation.active;
 }
 
@@ -2474,6 +2488,7 @@ void MasterService::ClearInvalidHandlesLocked() {
 }
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
+    std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     (void)ClearStaleHandles([&owner](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
                replica.get_local_disk_client_id() == owner;
@@ -2517,8 +2532,7 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
                     }
                     continue;
                 }
-                if (!CleanupStaleHandles(object.key, tenant_id, metadata,
-                                         accessor.GetState(), is_stale)) {
+                if (!CleanupStaleHandles(accessor, is_stale)) {
                     continue;
                 }
             } else if (metadata.IsValid()) {
@@ -2773,6 +2787,9 @@ void MasterService::WeightReconciliationThreadFunc() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
+        // This shared tick budget bounds all revisions together, independently
+        // of the per-revision member/byte caps. Explicit reconciliation rounds
+        // use the configured per-revision caps without this background bound.
         weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
     }
     LOG(INFO) << "Weight reconciliation thread stopped";
@@ -2965,20 +2982,29 @@ auto MasterService::ExistKeyImpl(const std::string& key,
         return false;
     }
 
-    return ReadExistence(accessor.Get(), grant_lease);
+    return ReadExistence(accessor.Get(), MakeReadLeaseDeadline(grant_lease));
 }
 
-bool MasterService::ReadExistence(const ObjectMetadata& metadata,
-                                  bool grant_lease) const {
-    if (!HasReadableReplica(metadata)) {
+std::optional<std::chrono::system_clock::time_point>
+MasterService::MakeReadLeaseDeadline(bool grant_lease) const {
+    if (!grant_lease) {
+        return std::nullopt;
+    }
+    return std::chrono::system_clock::now() +
+           std::chrono::milliseconds(default_kv_lease_ttl_);
+}
+
+bool MasterService::ReadExistence(
+    const ObjectMetadata& metadata,
+    std::optional<std::chrono::system_clock::time_point> lease_deadline) const {
+    if (metadata.GetPart(0).length() == 0 || !HasReadableReplica(metadata)) {
         return false;
     }
 
-    if (grant_lease) {
+    if (lease_deadline.has_value()) {
         // Protect the live object for a follow-up read. The boolean response
         // carries no descriptor or client-side deadline.
-        metadata.GrantReadLease(
-            std::chrono::milliseconds(default_kv_lease_ttl_));
+        metadata.ExtendReadLeaseTo(*lease_deadline);
     }
     return true;
 }
@@ -3044,22 +3070,24 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKeyImpl(
     const std::vector<std::string>& keys, const TenantId& tenant_id,
     bool grant_lease) {
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
-    std::vector<tl::expected<bool, ErrorCode>> results(keys.size());
+    std::vector<tl::expected<bool, ErrorCode>> results(
+        keys.size(), tl::expected<bool, ErrorCode>(false));
     if (keys.empty()) {
         return results;
     }
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-        MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
-        if (!accessor.Exists()) {
-            VLOG(1) << "key=" << keys[i] << ", tenant_id=" << normalized_tenant
-                    << ", info=object_not_found";
-            results[i] = false;
-            continue;
-        }
-        results[i] = ReadExistence(accessor.Get(), grant_lease);
+    const metadata::Namespace* ns = namespaces_.Lookup(normalized_tenant);
+    if (ns == nullptr) {
+        return results;
     }
+
+    const auto lease_deadline = MakeReadLeaseDeadline(grant_lease);
+    ns->objects.BatchRead(keys, [&](size_t i, const ObjectMetadata& metadata) {
+        if (ReadExistence(metadata, lease_deadline)) {
+            results[i] = true;
+        }
+    });
     return results;
 }
 
@@ -3077,8 +3105,7 @@ auto MasterService::GetAllKeys(const TenantId& tenant_id)
         if (!HasReadableReplica(metadata)) {
             continue;
         }
-        all_keys.push_back(metadata.user_key.empty() ? object.key()
-                                                     : metadata.user_key);
+        all_keys.push_back(object.key());
     }
     return all_keys;
 }
@@ -3218,10 +3245,9 @@ struct MasterService::PreparedObject {
 // would break the bounded-memory shape.
 struct MasterService::LegacyRestoreContext {
     const std::vector<StandbyObjectEntry>& objects;
-    const std::unordered_map<std::string, const StandbySegmentInfo*>&
-        segments_by_alias;
+    const std::unordered_map<std::string, OrphanedSegment*>& orphan_by_alias;
     std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>&
-        allocators;
+        nof_allocators;
     std::unordered_map<std::string, uint64_t>& accounted_bytes;
     size_t& rejected_count;
     size_t& already_existing_count;
@@ -3290,9 +3316,9 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
                 continue;
             }
             const auto& buffer = desc.get_memory_descriptor().buffer_descriptor;
-            auto segment_it =
-                ctx.segments_by_alias.find(buffer.transport_endpoint_);
-            if (segment_it == ctx.segments_by_alias.end()) {
+            auto orphan_it =
+                ctx.orphan_by_alias.find(buffer.transport_endpoint_);
+            if (orphan_it == ctx.orphan_by_alias.end()) {
                 NoteLegacyStandbyRejection(ctx, entry, "unknown_endpoint");
                 valid = false;
                 break;
@@ -3307,7 +3333,7 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
             }
             if (desc.status != ReplicaStatus::REMOVED &&
                 desc.status != ReplicaStatus::FAILED) {
-                object_ranges.emplace_back(segment_it->second,
+                object_ranges.emplace_back(&orphan_it->second->info,
                                            buffer.buffer_address_, buffer.size_,
                                            desc_idx);
             }
@@ -3431,27 +3457,29 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
             if (desc.is_memory_replica()) {
                 const auto& buffer =
                     desc.get_memory_descriptor().buffer_descriptor;
-                auto alloc = ctx.allocators.at(buffer.transport_endpoint_);
-                const auto* segment =
-                    ctx.segments_by_alias.at(buffer.transport_endpoint_);
+                OrphanedSegment* orphan =
+                    ctx.orphan_by_alias.at(buffer.transport_endpoint_);
+                const StandbySegmentInfo& segment = orphan->info;
                 if (desc.status != ReplicaStatus::REMOVED &&
                     desc.status != ReplicaStatus::FAILED) {
                     const uint64_t used =
-                        ctx.accounted_bytes[segment->segment_name] +
-                        object_bytes[segment->segment_name];
-                    if (used > segment->capacity ||
-                        buffer.size_ > segment->capacity - used) {
+                        ctx.accounted_bytes[segment.segment_name] +
+                        object_bytes[segment.segment_name];
+                    if (used > segment.capacity ||
+                        buffer.size_ > segment.capacity - used) {
                         NoteLegacyStandbyRejection(ctx, entry,
                                                    "capacity_overflow");
                         construction_ok = false;
                         break;
                     }
-                    object_bytes[segment->segment_name] += buffer.size_;
+                    object_bytes[segment.segment_name] += buffer.size_;
                 }
 
-                replicas.push_back(Replica(
-                    desc.id, std::make_unique<AllocatedBuffer>(alloc, buffer),
-                    desc.status));
+                auto restored_buffer = std::make_unique<AllocatedBuffer>(
+                    orphan->keepalive, buffer);
+                restored_buffer->bindSegmentLifetime(orphan->lifetime);
+                replicas.push_back(
+                    Replica(desc.id, std::move(restored_buffer), desc.status));
             } else if (desc.is_nof_replica()) {
                 const auto& buffer =
                     desc.get_nof_descriptor().buffer_descriptor;
@@ -3461,7 +3489,7 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     construction_ok = false;
                     break;
                 }
-                auto& alloc = ctx.allocators[buffer.transport_endpoint_];
+                auto& alloc = ctx.nof_allocators[buffer.transport_endpoint_];
                 if (!alloc) {
                     alloc = std::make_shared<DummyBufferAllocator>(
                         buffer.transport_endpoint_, buffer.transport_endpoint_);
@@ -3539,7 +3567,8 @@ tl::expected<size_t, ErrorCode> MasterService::InstallLegacyStandbyObjects(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    if (auto published = PublishRestoredObjects(ctx.prepared, ctx.installed);
+    if (auto published = PublishRestoredObjects(ctx.prepared, ctx.installed,
+                                                ctx.orphan_by_alias);
         !published) {
         return tl::make_unexpected(published.error());
     }
@@ -3548,7 +3577,8 @@ tl::expected<size_t, ErrorCode> MasterService::InstallLegacyStandbyObjects(
 
 tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
     std::vector<PreparedObject>& objects,
-    std::vector<std::pair<TenantId, route::ObjectRef>>& installed) {
+    std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
+    const std::unordered_map<std::string, OrphanedSegment*>& orphan_by_alias) {
     for (const auto& object : objects) {
         if (MetadataAccessorRO(this, {object.tenant_id, object.user_key})
                 .IsPublished()) {
@@ -3566,20 +3596,38 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
             // writer held off, so this is a key the objects name twice.
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
-        const route::Generation generation = accessor.Publish(
-            standby_meta.client_id, now, standby_meta.size,
-            std::move(object.replicas), std::nullopt,
-            standby_meta.hard_pinned.value_or(false), standby_meta.data_type,
-            standby_meta.group_id, object.tenant_id, object.user_key,
-            standby_meta.residency_affinity_id.value_or(""));
+        const route::Generation generation =
+            accessor.Publish(standby_meta.client_id, now, standby_meta.size,
+                             std::move(object.replicas), std::nullopt,
+                             standby_meta.hard_pinned.value_or(false),
+                             standby_meta.data_type, standby_meta.group_id,
+                             standby_meta.residency_affinity_id.value_or(""));
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
         const uint8_t live_media = KvMediaMasksForMetadata(metadata).live;
         accessor.GetState().announced_kv_media = live_media;
         accessor.GetState().live_kv_media = live_media;
-        installed.emplace_back(object.tenant_id,
-                               route::ObjectRef{object.user_key, generation});
+        route::ObjectRef ref{object.user_key, generation};
+        // Record each live memory replica on its orphaned segment while the
+        // object is already held, avoiding a second pass over installed keys.
+        if (!orphan_by_alias.empty()) {
+            for (const Replica& replica : metadata.GetAllReplicas()) {
+                if (!replica.is_live_memory_replica()) {
+                    continue;
+                }
+                const auto endpoint = replica.transport_endpoint();
+                if (!endpoint) {
+                    continue;
+                }
+                auto orphan_it = orphan_by_alias.find(*endpoint);
+                if (orphan_it != orphan_by_alias.end()) {
+                    orphan_it->second->replicas_by_tenant[object.tenant_id]
+                        .push_back({ref, replica.id()});
+                }
+            }
+        }
+        installed.emplace_back(object.tenant_id, std::move(ref));
     }
     return {};
 }
@@ -3827,12 +3875,15 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
     }
 
-    std::vector<StandbySegmentInfo> restored_memory_segments;
-    std::unordered_map<std::string, const StandbySegmentInfo*>
-        memory_segments_by_alias;
+    std::vector<OrphanedSegment> orphans;
+    orphans.reserve(segments.size());
+    std::vector<bool> orphan_readable;
+    orphan_readable.reserve(segments.size());
+    // Maps both transport_endpoint and segment_name to the entry in `orphans`
+    // (whose addresses stay stable because of the reserve above).
+    std::unordered_map<std::string, OrphanedSegment*> orphan_by_alias;
     std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>
-        restored_allocators;
-    std::unordered_set<std::string> restored_invalid_endpoints;
+        restored_nof_allocators_map;
     for (const auto& seg : segments) {
         if (!seg.is_memory_segment) {
             continue;
@@ -3845,12 +3896,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                        << ", capacity=" << seg.capacity;
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        const auto add_alias = [&](const std::string& alias) {
-            return memory_segments_by_alias.emplace(alias, &seg).second;
-        };
-        if (!add_alias(seg.transport_endpoint) ||
+        if (orphan_by_alias.contains(seg.transport_endpoint) ||
             (seg.segment_name != seg.transport_endpoint &&
-             !add_alias(seg.segment_name))) {
+             orphan_by_alias.contains(seg.segment_name))) {
             LOG(ERROR)
                 << "RestoreFromStandbySnapshot: ambiguous memory segment "
                 << "name=" << seg.segment_name
@@ -3858,33 +3906,35 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        restored_memory_segments.push_back(seg);
-        // Reuse the live standby allocator only on an exact endpoint
-        // match. Restored buffers hold their allocator by weak_ptr, so a
-        // later snapshot that swaps the keepalive must not expire the
-        // buffers an earlier snapshot restored onto the same endpoint. A
-        // name match with a changed endpoint is a different physical
-        // segment: reusing its allocator would make the replica report
-        // the stale endpoint and look readable before the new endpoint
-        // remounts.
-        std::shared_ptr<BufferAllocatorBase> allocator;
-        if (auto keepalive =
-                standby_allocator_keepalive_.find(seg.transport_endpoint);
-            keepalive != standby_allocator_keepalive_.end()) {
-            allocator = keepalive->second;
+        // Take over the live orphan only on an exact endpoint match.
+        // Restored buffers hold their allocator by weak_ptr, so a later
+        // snapshot that replaces the orphan must not expire the buffers an
+        // earlier snapshot restored onto the same endpoint, and the remount
+        // still has to find those replicas. A name match with a changed
+        // endpoint is a different physical segment: reusing its allocator
+        // would make the replica report the stale endpoint and look readable
+        // before the new endpoint remounts.
+        const bool already_mounted =
+            segment_manager_.HasSegmentByEndpoint(seg.transport_endpoint);
+        OrphanedSegment orphan;
+        orphan.info = seg;
+        if (const auto* previous =
+                orphaned_segments_.FindAtEndpoint(seg.transport_endpoint)) {
+            orphan.keepalive = previous->keepalive;
+            orphan.lifetime = previous->lifetime;
+            orphan.charged_bytes = previous->charged_bytes;
+            orphan.replicas_by_tenant = previous->replicas_by_tenant;
         } else {
-            allocator = std::make_shared<DummyBufferAllocator>(
+            orphan.keepalive = std::make_shared<DummyBufferAllocator>(
                 seg.segment_name, seg.transport_endpoint);
+            orphan.lifetime = SegmentLifetime::Standby(already_mounted);
         }
-        restored_allocators[seg.transport_endpoint] = allocator;
-        if (seg.segment_name != seg.transport_endpoint) {
-            restored_allocators[seg.segment_name] = allocator;
-        }
-        if (!segment_manager_.HasSegmentByEndpoint(seg.transport_endpoint)) {
-            restored_invalid_endpoints.insert(seg.transport_endpoint);
-            if (seg.segment_name != seg.transport_endpoint) {
-                restored_invalid_endpoints.insert(seg.segment_name);
-            }
+        orphans.push_back(std::move(orphan));
+        orphan_readable.push_back(already_mounted);
+        OrphanedSegment* slot = &orphans.back();
+        orphan_by_alias.emplace(slot->info.transport_endpoint, slot);
+        if (slot->info.segment_name != slot->info.transport_endpoint) {
+            orphan_by_alias.emplace(slot->info.segment_name, slot);
         }
     }
 
@@ -3945,9 +3995,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                 if (desc.is_memory_replica()) {
                     const auto& buffer =
                         desc.get_memory_descriptor().buffer_descriptor;
-                    auto segment_it = memory_segments_by_alias.find(
-                        buffer.transport_endpoint_);
-                    if (segment_it == memory_segments_by_alias.end()) {
+                    auto orphan_it =
+                        orphan_by_alias.find(buffer.transport_endpoint_);
+                    if (orphan_it == orphan_by_alias.end()) {
                         // The snapshot can still carry replicas on segments
                         // that were unloaded before the handoff. Those are
                         // gone for good, so drop just these replicas instead
@@ -3974,7 +4024,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                     }
 
-                    const auto* segment = segment_it->second;
+                    OrphanedSegment* orphan = orphan_it->second;
+                    const auto* segment = &orphan->info;
                     if (desc.status != ReplicaStatus::REMOVED &&
                         desc.status != ReplicaStatus::FAILED) {
                         auto& bytes =
@@ -4008,10 +4059,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         bytes += buffer.size_;
                     }
 
-                    auto alloc =
-                        restored_allocators.at(buffer.transport_endpoint_);
-                    auto restored_buffer =
-                        std::make_unique<AllocatedBuffer>(alloc, buffer);
+                    auto restored_buffer = std::make_unique<AllocatedBuffer>(
+                        orphan->keepalive, buffer);
+                    restored_buffer->bindSegmentLifetime(orphan->lifetime);
                     replicas.push_back(Replica(
                         desc.id, std::move(restored_buffer), desc.status));
                 } else if (desc.is_nof_replica()) {
@@ -4025,7 +4075,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                     }
                     auto& alloc =
-                        restored_allocators[buffer.transport_endpoint_];
+                        restored_nof_allocators_map[buffer.transport_endpoint_];
                     if (!alloc) {
                         alloc = std::make_shared<DummyBufferAllocator>(
                             buffer.transport_endpoint_,
@@ -4096,7 +4146,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                                 std::move(user_key), std::move(replicas)});
         }
 
-        if (auto published = PublishRestoredObjects(prepared, installed);
+        if (auto published =
+                PublishRestoredObjects(prepared, installed, orphan_by_alias);
             !published) {
             return tl::make_unexpected(published.error());
         }
@@ -4106,12 +4157,16 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     };
 
     if (legacy_objects) {
-        LegacyRestoreContext legacy_ctx{
-            *legacy_objects,     memory_segments_by_alias,
-            restored_allocators, restored_accounted_memory_bytes,
-            rejected_count,      already_existing_count,
-            repair_remove_keys,  repair_canonical_keys,
-            installed,           restore};
+        LegacyRestoreContext legacy_ctx{*legacy_objects,
+                                        orphan_by_alias,
+                                        restored_nof_allocators_map,
+                                        restored_accounted_memory_bytes,
+                                        rejected_count,
+                                        already_existing_count,
+                                        repair_remove_keys,
+                                        repair_canonical_keys,
+                                        installed,
+                                        restore};
         if (auto r = ValidateLegacyStandbyEntries(legacy_ctx); !r) {
             return tl::make_unexpected(r.error());
         }
@@ -4144,17 +4199,11 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
     }
 
-    const auto prev_standby_accounted_memory_bytes =
-        standby_accounted_memory_bytes_;
-    const auto prev_standby_memory_segments = standby_memory_segments_;
-    const auto prev_standby_allocator_keepalive = standby_allocator_keepalive_;
-    const auto prev_invalid_replica_endpoints = invalid_replica_endpoints_;
-
     // A failed restore leaves nothing behind: installed keys go back out
-    // through the canonical removal, bookkeeping returns to its pre-restore
-    // snapshots, and staged owner sessions in `restore` are discarded on scope
-    // exit. The standby accounting map is only replaced once the restore can
-    // no longer fail, so rollback never has to republish a gauge delta.
+    // through the canonical removal, and staged orphans, NoF allocators, and
+    // owner sessions in `restore` are simply discarded on scope exit without
+    // touching `orphaned_segments_`. The orphan table is swapped in only once
+    // the restore can no longer fail.
     const auto rollback_restored_state = [&]() {
         for (const auto& [tenant, ref] : installed) {
             MetadataAccessorRW accessor(this, tenant, ref);
@@ -4163,18 +4212,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                 accessor.Erase();
             }
         }
-        standby_accounted_memory_bytes_ = prev_standby_accounted_memory_bytes;
-        standby_memory_segments_ = prev_standby_memory_segments;
-        standby_allocator_keepalive_ = prev_standby_allocator_keepalive;
-        invalid_replica_endpoints_ = prev_invalid_replica_endpoints;
         NotifyPolicyRestored();
     };
-
-    standby_accounted_memory_bytes_ =
-        std::move(restored_accounted_memory_bytes);
-    standby_memory_segments_ = std::move(restored_memory_segments);
-    standby_allocator_keepalive_ = std::move(restored_allocators);
-    invalid_replica_endpoints_ = std::move(restored_invalid_endpoints);
 
     if (max_live_id != 0) {
         const ReplicaID desired_next_id = max_live_id + 1;
@@ -4295,10 +4334,32 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                   << total;
     }
 
+    // Commit the orphan table and NoF keepalives only after nothing can fail
+    // anymore: the fail-closed paths above leave prior orphans untouched, and
+    // the client/snapshot mutexes held here prevent any reader from observing
+    // a partial swap.
+    size_t unreadable_segments = 0;
+    for (size_t i = 0; i < orphans.size(); ++i) {
+        auto charged =
+            restored_accounted_memory_bytes.find(orphans[i].info.segment_name);
+        if (charged != restored_accounted_memory_bytes.end()) {
+            orphans[i].charged_bytes += charged->second;
+        }
+        if (!orphan_readable[i]) {
+            ++unreadable_segments;
+        }
+        orphans[i].lifetime.SetServing(orphan_readable[i]);
+    }
+    orphaned_segments_.Reset(std::move(orphans));
+    restored_nof_allocators_.clear();
+    for (auto& [endpoint, allocator] : restored_nof_allocators_map) {
+        restored_nof_allocators_.push_back(std::move(allocator));
+    }
+
     LOG(INFO) << "Restored from standby: " << restored_object_count
               << " objects, " << segments.size()
               << " segments, initial_seq_id=" << initial_oplog_sequence_id
-              << ", invalid_endpoints=" << invalid_replica_endpoints_.size()
+              << ", unreadable_segments=" << unreadable_segments
               << ", rejected_objects=" << rejected_count;
     if (dropped_stale_replica_count > 0) {
         LOG(WARNING) << "Restored from standby dropped "
@@ -4538,7 +4599,7 @@ auto MasterService::BatchReplicaClear(
                 }
             }
 
-            EraseReplicasWithCacheTotalAccounting(metadata,
+            EraseReplicasWithCacheTotalAccounting(accessor,
                                                   match_replica_on_segment);
 
             // If no valid replicas remain, erase the entire metadata
@@ -4555,16 +4616,6 @@ auto MasterService::BatchReplicaClear(
     }
 
     return cleared_keys;
-}
-
-bool MasterService::IsAwaitingRemount(const Replica& replica) const {
-    // The set is empty outside the window between a standby restore and the
-    // owners' remounts, so the endpoint is looked up only inside it.
-    if (invalid_replica_endpoints_.empty()) {
-        return false;
-    }
-    const auto endpoint = replica.transport_endpoint();
-    return endpoint && invalid_replica_endpoints_.contains(*endpoint);
 }
 
 bool MasterService::TryGetReadableReplicaDescriptor(
@@ -4589,8 +4640,7 @@ std::vector<Replica::Descriptor> MasterService::GetReadableReplicaDescriptors(
 }
 
 bool MasterService::IsReplicaReadable(const Replica& replica) const {
-    return replica.is_completed() && replica.is_available() &&
-           !IsAwaitingRemount(replica);
+    return replica.is_completed() && replica.is_available();
 }
 
 bool MasterService::HasReadableReplica(const ObjectMetadata& metadata) const {
@@ -5137,7 +5187,7 @@ auto MasterService::InsertMetadata(
     accessor.Publish(client_id, now, value_length, std::move(replicas),
                      std::move(committed_soft_pin_timeout),
                      config.with_hard_pin, config.data_type, group_id,
-                     tenant_id, key, residency_affinity_id);
+                     residency_affinity_id);
     auto& metadata = accessor.Get();
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
@@ -5302,8 +5352,7 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
     if (enable_oplog_) {
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
-    if (CleanupStaleHandles(key, tenant_id, accessor.Get(),
-                            accessor.GetState())) {
+    if (CleanupStaleHandles(accessor)) {
         // EraseMetadata gives back what the object's tasks hold before they
         // go with it.
         accessor.Erase();
@@ -5540,7 +5589,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.HasReplica(&Replica::fn_is_completed)) {
         const auto soft_pin_result =
             metadata.CommitPendingSoftPin(std::chrono::system_clock::now());
-        ApplySoftPinEvaluation(metadata, soft_pin_result);
+        ApplySoftPinEvaluation(accessor.View(), soft_pin_result);
     }
 
     if (object_meta.object_checksum.has_value() ||
@@ -5656,7 +5705,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
             client_id, std::chrono::system_clock::now(),
             replica.get_descriptor().get_local_disk_descriptor().object_size,
             std::vector<Replica>{}, std::nullopt, false,
-            ObjectDataType::UNKNOWN, std::string{}, object_id.tenant_id, key);
+            ObjectDataType::UNKNOWN, std::string{});
     }
     auto& metadata = accessor.Get();
     if (replica.type() != ReplicaType::LOCAL_DISK) {
@@ -5784,49 +5833,48 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
     };
 
     if (enable_oplog_ && ordered_oplog_writer_) {
+        // DISK here is an unwritten file reservation. Once the OpLog update
+        // has been queued, remove it under the key lock so a subsequent
+        // PutEnd(MEMORY) and Remove see no outstanding DISK replica.
+        const bool defer_removal = replica_type != ReplicaType::DISK;
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
-        std::vector<ReplicaID> removed_ids;
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
         }
-        metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
-            removed_ids.push_back(r.id());
-            r.mark_removed();
-        });
-        metadata.ClearPendingSoftPinIfNoViableReplica();
-        metadata.ClearSessionTagIfNoViableReplica();
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
-        if (remaining.empty()) {
-            persist_result = AppendReservedOpLogWithDurableFinalize(
-                std::move(reservation.value()), OpType::REMOVE,
-                tenant_id.value(), key, {},
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
-        } else {
-            persist_result = AppendReservedOpLogWithDurableFinalize(
-                std::move(reservation.value()), OpType::PUT_END,
-                tenant_id.value(), key,
-                SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
-                                                                remaining),
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
+        DurableFinalizeCallback finalize;
+        if (defer_removal) {
+            std::vector<ReplicaID> removed_ids;
+            metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
+                removed_ids.push_back(r.id());
+                r.mark_removed();
+            });
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
+            finalize = [this, removed_ids = std::move(removed_ids)](
+                           const OpLogEntry& durable_entry) {
+                FinalizeRemovedReplicasAfterDurable(durable_entry, removed_ids);
+            };
         }
+        auto persist_result = AppendReservedOpLogWithDurableFinalize(
+            std::move(reservation.value()),
+            remaining.empty() ? OpType::REMOVE : OpType::PUT_END,
+            object_id.tenant_id.value(), key,
+            remaining.empty() ? std::string{}
+                              : SerializeMetadataForOpLogFromReplicaDescriptors(
+                                    metadata, remaining),
+            std::move(finalize));
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
-        return {};
+        if (defer_removal) {
+            return {};
+        }
     }
 
-    EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+    EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     metadata.ClearPendingSoftPinIfNoViableReplica();
     metadata.ClearSessionTagIfNoViableReplica();
     if (!metadata.IsValid()) {
@@ -6463,7 +6511,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
-                metadata.tenant_id.value(), key, {},
+                accessor.GetTenantId().value(), key, {},
                 [this, removed_ids = std::move(removed_ids)](
                     const OpLogEntry& durable_entry) {
                     FinalizeRemovedReplicasAfterDurable(durable_entry,
@@ -6472,7 +6520,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         } else {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::PUT_END,
-                metadata.tenant_id.value(), key,
+                accessor.GetTenantId().value(), key,
                 SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
                                                                 remaining),
                 [this, removed_ids = std::move(removed_ids)](
@@ -6488,9 +6536,9 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
     }
 
     if (replica_type == ReplicaType::DISK || replica_type == ReplicaType::DFS) {
-        EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+        EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     } else if (replica_type == ReplicaType::LOCAL_DISK) {
-        EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+        EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     }
 
     if (!metadata.IsValid()) {
@@ -6787,7 +6835,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         }
         // Discard target replicas and clear the replication task.
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&task](const Replica& replica) {
+            accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
                                  task.replica_ids.end(),
                                  replica.id()) != task.replica_ids.end();
@@ -6845,7 +6893,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         std::unordered_set<ReplicaID> failed_ids(failed_target_ids.begin(),
                                                  failed_target_ids.end());
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&failed_ids](const Replica& replica) {
+            accessor, [&failed_ids](const Replica& replica) {
                 return failed_ids.contains(replica.id());
             });
     }
@@ -6949,7 +6997,7 @@ tl::expected<void, ErrorCode> MasterService::CopyRevoke(
     // Erase all replica_ids
     for (const auto& replica_id : replica_ids) {
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&replica_id](const Replica& replica) {
+            accessor, [&replica_id](const Replica& replica) {
                 return replica.id() == replica_id;
             });
     }
@@ -7146,7 +7194,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
         // Discard target replica and clear the replication task.
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&task](const Replica& replica) {
+            accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
                                  task.replica_ids.end(),
                                  replica.id()) != task.replica_ids.end();
@@ -7198,7 +7246,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             source->dec_refcnt();
             // Discard target replica and clear the replication task.
             EraseReplicasWithCacheTotalAccounting(
-                metadata, [&task](const Replica& replica) {
+                accessor, [&task](const Replica& replica) {
                     return std::find(task.replica_ids.begin(),
                                      task.replica_ids.end(),
                                      replica.id()) != task.replica_ids.end();
@@ -7234,7 +7282,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
         persist_result = AppendReservedOpLogWithDurableFinalize(
             std::move(reservation.value()), OpType::PUT_END,
-            metadata.tenant_id.value(), key,
+            accessor.GetTenantId().value(), key,
             SerializeMetadataForOpLogFromReplicaDescriptors(metadata, post),
             [this, removed_ids = std::vector<ReplicaID>{source_id}](
                 const OpLogEntry& durable_entry) {
@@ -7323,7 +7371,7 @@ tl::expected<void, ErrorCode> MasterService::MoveRevoke(
     // Erase all replica_ids (in MOVE operation, there should be at most one)
     for (const auto& replica_id : task.replica_ids) {
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&replica_id](const Replica& replica) {
+            accessor, [&replica_id](const Replica& replica) {
                 return replica.id() == replica_id;
             });
     }
@@ -7662,9 +7710,7 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
                                             ? ErrorCode::OBJECT_NOT_FOUND
                                             : ErrorCode::OBJECT_ALREADY_EXISTS);
                 continue;
-            } else if (CleanupStaleHandles(key, normalized_tenant,
-                                           accessor.Get(),
-                                           accessor.GetState())) {
+            } else if (CleanupStaleHandles(accessor)) {
                 accessor.Erase();
                 results[original_idx] =
                     tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -7699,12 +7745,13 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
 }
 
 void MasterService::CancelPromotionTaskForRemovedReplicas(
-    ObjectMetadata& metadata, route::ObjectState& state,
+    MetadataAccessorRW& accessor,
     const std::vector<ReplicaID>& removed_replica_ids) {
     if (removed_replica_ids.empty()) {
         return;
     }
 
+    auto& state = accessor.GetState();
     const auto& task = state.promotion_task;
     if (!task || task->alloc_id == 0 ||
         std::find(removed_replica_ids.begin(), removed_replica_ids.end(),
@@ -7712,7 +7759,7 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
         return;
     }
 
-    if (auto* source = metadata.GetReplicaByID(task->source_id);
+    if (auto* source = accessor.Get().GetReplicaByID(task->source_id);
         source != nullptr) {
         source->dec_refcnt();
     }
@@ -7720,40 +7767,35 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
     ErasePromotionTaskIfPresent(state);
 
     // Best-effort cleanup of a task that may still be queued on the holder.
-    local_ssd_manager_.RemovePromotion(holder_id, metadata.tenant_id,
-                                       metadata.user_key);
+    local_ssd_manager_.RemovePromotion(holder_id, accessor.GetTenantId(),
+                                       accessor.GetKey());
 }
 
-bool MasterService::CleanupStaleHandles(const std::string& key,
-                                        const TenantId& tenant_id,
-                                        ObjectMetadata& metadata,
-                                        route::ObjectState& state) {
+bool MasterService::CleanupStaleHandles(MetadataAccessorRW& accessor) {
     // Removes replicas with invalid allocators (memory replicas on unmounted
     // segments) and local_disk replicas whose owner no longer retains
     // resources.
     // Kept as a thin wrapper over the predicate form so the owner-targeted
     // LOCAL_DISK sweep (ClearLocalDiskHandlesOwnedBy) shares this accounting
     // rather than duplicating it.
-    return CleanupStaleHandles(
-        key, tenant_id, metadata, state, [](const Replica& replica) {
-            return (replica.has_invalid_mem_handle() ||
-                    replica.has_invalid_nof_handle() ||
-                    replica.has_stale_local_disk_client()) &&
-                   replica.is_completed();
-        });
+    return CleanupStaleHandles(accessor, [](const Replica& replica) {
+        return (replica.has_invalid_mem_handle() ||
+                replica.has_invalid_nof_handle() ||
+                replica.has_stale_local_disk_client()) &&
+               replica.is_completed();
+    });
 }
 
 bool MasterService::CleanupStaleHandles(
-    const std::string& /*key*/, const TenantId& /*tenant_id*/,
-    ObjectMetadata& metadata, route::ObjectState& state,
+    MetadataAccessorRW& accessor,
     const std::function<bool(const Replica&)>& is_stale) {
     std::vector<ReplicaID> removed_replica_ids;
-    EraseReplicasWithCacheTotalAccounting(metadata, is_stale,
+    EraseReplicasWithCacheTotalAccounting(accessor, is_stale,
                                           &removed_replica_ids);
-    CancelPromotionTaskForRemovedReplicas(metadata, state, removed_replica_ids);
+    CancelPromotionTaskForRemovedReplicas(accessor, removed_replica_ids);
 
     // Return true if no valid replicas remain after cleanup
-    return !metadata.IsValid();
+    return !accessor.Get().IsValid();
 }
 
 void MasterService::FreeDfsReplicas(const std::string& key,
@@ -7851,7 +7893,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
                     });
                 if (processing || accessor.InProcessing() ||
                     metadata.IsHardPinned() || !metadata.IsLeaseExpired(now) ||
-                    (IsSoftPinActive(metadata, now) &&
+                    (IsSoftPinActive(accessor.View(), now) &&
                      !allow_evict_soft_pinned_objects_)) {
                     all_accepted = false;
                     break;
@@ -8091,7 +8133,7 @@ void MasterService::RunShardDfsEviction() {
                               !accessor.InProcessing() &&
                               !metadata.IsHardPinned() &&
                               metadata.IsLeaseExpired(now) &&
-                              (!IsSoftPinActive(metadata, now) ||
+                              (!IsSoftPinActive(accessor.View(), now) ||
                                allow_evict_soft_pinned_objects_);
                 if (!accepted[i]) continue;
 
@@ -8345,6 +8387,8 @@ auto MasterService::NotifyOffloadSuccess(
     // below). NACK cleanups still run for the rest of the batch; the caller
     // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
     bool refused_unmounted = false;
+    std::vector<uint64_t> failed_weight_operation_ids;
+    std::optional<ErrorCode> batch_error;
 
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
@@ -8364,6 +8408,10 @@ auto MasterService::NotifyOffloadSuccess(
             if (accessor.Exists()) {
                 auto& offloading_task = accessor.GetState().offloading_task;
                 if (offloading_task) {
+                    if (offloading_task->weight_operation_id.has_value()) {
+                        failed_weight_operation_ids.push_back(
+                            *offloading_task->weight_operation_id);
+                    }
                     auto source = accessor.Get().GetReplicaByID(
                         offloading_task->source_id);
                     if (source != nullptr) {
@@ -8410,7 +8458,8 @@ auto MasterService::NotifyOffloadSuccess(
                     replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
                                << ". Expected ReplicaType::LOCAL_DISK.";
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    batch_error = ErrorCode::INVALID_PARAMS;
+                    break;
                 }
 
                 // Existing orphan objects can only bypass tenant registration
@@ -8469,7 +8518,8 @@ auto MasterService::NotifyOffloadSuccess(
             auto normalized_tenant_result =
                 ResolveTenantIdForWrite(request_object_id.tenant_id);
             if (!normalized_tenant_result) {
-                return tl::make_unexpected(normalized_tenant_result.error());
+                batch_error = normalized_tenant_result.error();
+                break;
             }
             const ObjectIdentity object_id{
                 std::move(normalized_tenant_result.value()),
@@ -8492,7 +8542,8 @@ auto MasterService::NotifyOffloadSuccess(
                            << ", client_id=" << client_id
                            << ", tenant_id=" << object_id.tenant_id.value()
                            << ", key=" << object_id.user_key;
-                return tl::make_unexpected(res.error());
+                batch_error = res.error();
+                break;
             }
             added_new_local_disk_replica = res.value();
         }
@@ -8501,11 +8552,24 @@ auto MasterService::NotifyOffloadSuccess(
         }
     }
 
+    // Release both object locks and the client session before persisting NACKs,
+    // including those preceding an invalid later entry in the same batch.
+    retaining_guard.reset();
+    const bool operation_error_persist_failed =
+        !weight_manager_.RecordOffloadFailures(
+            std::move(failed_weight_operation_ids));
+
+    if (batch_error) {
+        return tl::make_unexpected(*batch_error);
+    }
     if (refused_unmounted) {
         LOG(WARNING) << "client_id=" << client_id
                      << ", action=notify_offload_success_refused"
                      << ", error=no_local_disk_segment";
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    if (operation_error_persist_failed) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return {};
 }
@@ -8873,7 +8937,7 @@ MasterService::SubmitReplicaActionProposalLocked(
         ScopedSegmentAccess segment_access =
             segment_manager_.getSegmentAccess();
         plan = dynamic_replication_.SelectPlan(
-            segment_access, metadata,
+            segment_access, accessor.View(),
             [this](const Replica& replica) {
                 return IsReplicaReadable(replica);
             },
@@ -9481,7 +9545,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     if (promotion_task->alloc_id != 0) {
         const ReplicaID alloc_id = promotion_task->alloc_id;
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [alloc_id](const Replica& replica) {
+            accessor, [alloc_id](const Replica& replica) {
                 return replica.id() == alloc_id;
             });
     }
@@ -9898,7 +9962,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             const bool was_memory =
                 alloc != nullptr && alloc->is_memory_replica();
             const size_t erased = EraseReplicasWithCacheTotalAccounting(
-                metadata, [alloc_id](const Replica& replica) {
+                accessor, [alloc_id](const Replica& replica) {
                     return replica.id() == alloc_id;
                 });
             if (was_memory && erased > 0) {
@@ -10016,10 +10080,11 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         return replica.is_nof_replica() && replica.is_completed() &&
                replica.get_refcnt() == 0;
     };
-    auto may_evict = [&](const ObjectMetadata& metadata) {
+    auto may_evict = [&](const metadata::ObjectView& object) {
+        const auto& metadata = object.metadata();
         return !weight_manager_.IsManagedGroup(metadata.group_id) &&
                !metadata.IsHardPinned() && metadata.IsLeaseExpired(now) &&
-               !IsSoftPinActive(metadata, now) &&
+               !IsSoftPinActive(object, now) &&
                metadata.HasReplica(is_evictable_nof_replica);
     };
 
@@ -10033,7 +10098,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         DiscardExpiredProcessingReplicas(ns, now);
         for (auto object : ns.objects.ReadCursor()) {
             object_count++;
-            if (may_evict(object.metadata())) {
+            if (may_evict(ns.View(object))) {
                 candidates.emplace_back(tenant_id, object.ref());
             }
         }
@@ -10056,7 +10121,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             continue;
         }
         auto& metadata = accessor.Get();
-        if (!may_evict(metadata)) {
+        if (!may_evict(accessor.View())) {
             continue;
         }
 
