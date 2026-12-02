@@ -19,8 +19,9 @@ struct StaticServiceConfig {
 
 // Loads the static service list from CONDUCTOR_CONFIG_PATH (default
 // ~/.mooncake/conductor_config.json).
+//  - .yaml and .yml use YAML, other paths use JSON/JSONC;
 //  - file missing/unreadable: warn, return empty list (do not exit);
-//  - JSON parse failure: log error and exit(1);
+//  - config parse failure: log error and exit(1);
 //  - unknown service type: log error, skip the entry;
 //  - *http_server_port is set from the file's http_server_port field;
 //    an absent field leaves the port as 0.

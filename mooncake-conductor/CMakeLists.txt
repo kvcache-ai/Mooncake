@@ -15,6 +15,14 @@ endif()
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(CURL REQUIRED)
+if(NOT TARGET yaml-cpp AND NOT TARGET yaml-cpp::yaml-cpp)
+  find_package(yaml-cpp REQUIRED)
+endif()
+if(TARGET yaml-cpp::yaml-cpp)
+  set(CONDUCTOR_YAML_LIB yaml-cpp::yaml-cpp)
+else()
+  set(CONDUCTOR_YAML_LIB yaml-cpp)
+endif()
 option(WITH_CONDUCTOR_GO "build Go bindings for mooncake conductor" OFF)
 option(WITH_CONDUCTOR_C_SHARED
        "build the conductor client C ABI shared library" OFF)
@@ -96,7 +104,7 @@ target_link_libraries(
          glog::glog
          JsonCpp::JsonCpp
          Threads::Threads
-  PRIVATE CURL::libcurl)
+  PRIVATE CURL::libcurl ${CONDUCTOR_YAML_LIB})
 
 # The top-level build compiles yalantinglibs against its own asio; picking that
 # up keeps this target's coroutine HTTP server ABI-consistent with the parent.

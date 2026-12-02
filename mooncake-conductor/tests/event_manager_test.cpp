@@ -3041,13 +3041,18 @@ class ConfigEnvGuard {
 
 TEST(ParseConfig, MissingFileReturnsEmptyList) {
     ConfigEnvGuard guard;
-    guard.SetPath("/nonexistent/conductor_config.json");
-    int port = 13333;
-    int rpc_port = 0;
-    const auto services =
-        mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
-    EXPECT_TRUE(services.empty());
-    EXPECT_EQ(port, 13333);
+    for (const char* path : {"/nonexistent/conductor_config.json",
+                             "/nonexistent/conductor_config.yaml"}) {
+        SCOPED_TRACE(path);
+        guard.SetPath(path);
+        int port = 13333;
+        int rpc_port = 13334;
+        const auto services =
+            mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+        EXPECT_TRUE(services.empty());
+        EXPECT_EQ(port, 13333);
+        EXPECT_EQ(rpc_port, 13334);
+    }
 }
 
 TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
@@ -3309,11 +3314,13 @@ TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
 
 TEST(ParseConfig, ExampleConfiguresEnginesAndMooncakeStore) {
     ConfigEnvGuard guard;
-    guard.SetPath(CONDUCTOR_EXAMPLE_CONFIG_PATH);
+    guard.SetPath(CONDUCTOR_EXAMPLE_CONFIG_DIR
+                  "/conductor_config.example.jsonc");
     int port = 0;
     int rpc_port = 0;
-    const auto services =
-        mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+    size_t max_blocks = 0;
+    const auto services = mooncake::conductor::kvevent::ParseConfig(
+        &port, &rpc_port, &max_blocks);
     ASSERT_EQ(services.size(), 3u);
     const auto& store = services[0];
     const auto& sglang = services[1];
@@ -3326,6 +3333,75 @@ TEST(ParseConfig, ExampleConfiguresEnginesAndMooncakeStore) {
     EXPECT_EQ(sglang.engine_http_base_url, "http://127.0.0.1:30000");
     EXPECT_EQ(vllm.service.publisher_kind, PublisherKind::kVllm);
     EXPECT_EQ(vllm.engine_http_base_url, "http://127.0.0.1:8000");
+
+    guard.SetPath(CONDUCTOR_EXAMPLE_CONFIG_DIR
+                  "/conductor_config.example.yaml");
+    int yaml_port = 0;
+    int yaml_rpc_port = 0;
+    size_t yaml_max_blocks = 0;
+    const auto yaml_services = mooncake::conductor::kvevent::ParseConfig(
+        &yaml_port, &yaml_rpc_port, &yaml_max_blocks);
+    EXPECT_EQ(yaml_port, port);
+    EXPECT_EQ(yaml_rpc_port, rpc_port);
+    EXPECT_EQ(yaml_max_blocks, max_blocks);
+    ASSERT_EQ(yaml_services.size(), services.size());
+    for (size_t i = 0; i < services.size(); ++i) {
+        SCOPED_TRACE(services[i].service.instance_id);
+        EXPECT_EQ(yaml_services[i].service, services[i].service);
+        EXPECT_EQ(yaml_services[i].engine_http_base_url,
+                  services[i].engine_http_base_url);
+    }
+}
+
+TEST(ParseConfig, YmlPreservesQuotedSeedsAndRejectsWrongFieldTypes) {
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_scalars.yml";
+    {
+        std::ofstream out(path);
+        out << R"(kvevent_instance:
+  valid:
+    type: vLLM
+    endpoint: tcp://127.0.0.1:5551
+    modelname: m1
+    block_size: 16
+    dp_rank: 0
+    cache_group: null
+    engine_http_base_url: false
+    hash_profile: {strategy: vllm_v1, algorithm: sha256_cbor,
+                   python_hash_seed: "00", index_projection: low64_be}
+  numeric-seed:
+    type: vLLM
+    endpoint: tcp://127.0.0.1:5552
+    modelname: m1
+    block_size: 16
+    dp_rank: 0
+    hash_profile: {strategy: vllm_v1, algorithm: sha256_cbor,
+                   python_hash_seed: 00, index_projection: low64_be}
+  quoted-block-size:
+    type: vLLM
+    endpoint: tcp://127.0.0.1:5553
+    modelname: m1
+    block_size: "16"
+    dp_rank: 0
+    hash_profile: {strategy: vllm_v1, algorithm: sha256_cbor,
+                   python_hash_seed: "0", index_projection: low64_be}
+)";
+    }
+    guard.SetPath(path);
+    int port = 13333;
+    int rpc_port = 13334;
+    const auto services =
+        mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+    std::remove(path.c_str());
+    EXPECT_EQ(port, 0);
+    EXPECT_EQ(rpc_port, 13334);
+    ASSERT_EQ(services.size(), 1u);
+    const auto& engine = services.front();
+    EXPECT_EQ(engine.service.instance_id, "valid");
+    EXPECT_FALSE(engine.service.cache_group.has_value());
+    EXPECT_EQ(engine.service.hash_profile, TestProfile("00"));
+    EXPECT_NE(engine.service.hash_profile.root_digest, kRootDigest);
+    EXPECT_EQ(engine.engine_http_base_url, std::optional<std::string>(""));
 }
 
 TEST(ParseConfig, MissingPortFieldZeroesPort) {
@@ -3356,6 +3432,29 @@ TEST(ParseConfigDeathTest, MalformedJsonExits) {
     int rpc_port = 0;
     EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
                 ::testing::ExitedWithCode(1), "");
+    std::remove(path.c_str());
+}
+
+TEST(ParseConfigDeathTest, InvalidYamlExits) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ConfigEnvGuard guard;
+    const std::string path = ::testing::TempDir() + "conductor_cfg_bad.yaml";
+    guard.SetPath(path);
+    int port = 0;
+    int rpc_port = 0;
+    for (const char* yaml : {"kvevent_instance: [", "- not-a-mapping",
+                             "kvevent_instance: {}\n---\nkvevent_instance: {}",
+                             "rpc_server_port: 0\nrpc_server_port: 13334",
+                             "kvevent_instance: &loop {loop: *loop}"}) {
+        SCOPED_TRACE(yaml);
+        {
+            std::ofstream out(path);
+            out << yaml;
+        }
+        EXPECT_EXIT(mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port),
+                    ::testing::ExitedWithCode(1),
+                    "Failed to parse YAML config");
+    }
     std::remove(path.c_str());
 }
 

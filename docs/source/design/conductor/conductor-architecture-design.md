@@ -167,6 +167,10 @@ the last applied sequence.
 
 ## Configuration
 
+Set `CONDUCTOR_CONFIG_PATH` to the configuration file. Files ending in
+`.yaml` or `.yml` use YAML. Other paths use the JSON parser, which also
+accepts JSONC comments. The default path is `$HOME/.mooncake/conductor_config.json`.
+
 Static configuration lists services under `kvevent_instance`. The subscription
 fields match `POST /register`; `engine_http_base_url` is a static configuration
 field only. When `instance_id` is omitted, the entry key is used. Entries with
@@ -211,8 +215,11 @@ vLLM, vLLM-Ascend, and SGLang entry. Set it to the engine's reachable
 `http://host:port` or `https://host:port` origin, without a path, query, or
 credentials. This is distinct from the ZMQ `endpoint`. vLLM-Ascend uses the
 same `type: "vLLM"` as vLLM. Do not set this field on Mooncake Store entries.
-See `mooncake-conductor/conf/conductor_config.example.jsonc` for a commented
-example.
+The `mooncake-conductor/conf/` directory contains equivalent examples in
+`conductor_config.example.jsonc` and `conductor_config.example.yaml`.
+In YAML, write integer fields such as `block_size` as unquoted decimal
+numbers. Quote numeric `python_hash_seed` values to preserve the exact string.
+For example, `"00"` and `"0"` produce different root digests.
 
 At startup, Conductor reads the JSON `version` field from `GET /version` for
 vLLM and vLLM-Ascend and from `GET /server_info` for SGLang. For vLLM-Ascend,

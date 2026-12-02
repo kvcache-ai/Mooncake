@@ -3,7 +3,9 @@
 
 #include <glog/logging.h>
 #include <json/json.h>
+#include <yaml-cpp/yaml.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -11,6 +13,7 @@
 
 #include "conductor/common/utils.h"
 #include "conductor/prefixindex/hash_strategy.h"
+#include "integer_parser.h"
 
 namespace mooncake::conductor::kvevent {
 
@@ -22,6 +25,111 @@ std::string DefaultConductorConfigPath() {
         return "~/.mooncake/conductor_config.json";
     }
     return std::string(home) + "/.mooncake/conductor_config.json";
+}
+
+Json::Value YamlScalarToJson(const YAML::Node& node) {
+    const auto& scalar = node.Scalar();
+    const auto& tag = node.Tag();
+    // yaml-cpp marks quoted and block scalars with the non-specific "!" tag.
+    if (tag == "!" || tag == "tag:yaml.org,2002:str") return scalar;
+
+    const bool implicit = tag == "?";
+    if (implicit || tag == "tag:yaml.org,2002:int") {
+        constexpr IntegerParseOptions options{.allow_leading_plus = true};
+        if (auto value = TryParseInteger<Json::Int64>(scalar, options)) {
+            return *value;
+        }
+        if (auto value = TryParseInteger<Json::UInt64>(scalar, options)) {
+            return *value;
+        }
+    }
+    if (implicit || tag == "tag:yaml.org,2002:bool") {
+        if (scalar == "true" || scalar == "True" || scalar == "TRUE") {
+            return true;
+        }
+        if (scalar == "false" || scalar == "False" || scalar == "FALSE") {
+            return false;
+        }
+    }
+    if (implicit || tag == "tag:yaml.org,2002:float") {
+        double value = 0;
+        if (YAML::convert<double>::decode(node, value) &&
+            std::isfinite(value)) {
+            return value;
+        }
+    }
+    if (tag == "tag:yaml.org,2002:null" &&
+        (scalar.empty() || scalar == "~" || scalar == "null" ||
+         scalar == "Null" || scalar == "NULL")) {
+        return {};
+    }
+    if (implicit) return scalar;
+
+    throw YAML::RepresentationException(node.Mark(),
+                                        "unsupported or invalid scalar tag");
+}
+
+Json::Value YamlToJson(const YAML::Node& node, size_t& remaining_nodes,
+                       size_t depth = 0) {
+    // Conversion expands YAML aliases. Bound both depth and total expansion.
+    if (depth > 64 || remaining_nodes == 0) {
+        throw YAML::RepresentationException(node.Mark(),
+                                            "YAML config is too complex");
+    }
+    --remaining_nodes;
+
+    if (node.IsNull()) return {};
+    if (node.IsScalar()) return YamlScalarToJson(node);
+    if (node.IsSequence()) {
+        Json::Value array(Json::arrayValue);
+        for (const auto& item : node) {
+            array.append(YamlToJson(item, remaining_nodes, depth + 1));
+        }
+        return array;
+    }
+
+    Json::Value object(Json::objectValue);
+    for (const auto& item : node) {
+        if (!item.first.IsScalar()) {
+            throw YAML::RepresentationException(item.first.Mark(),
+                                                "expected a scalar map key");
+        }
+        const auto& key = item.first.Scalar();
+        if (object.isMember(key)) {
+            throw YAML::RepresentationException(item.first.Mark(),
+                                                "duplicate key: " + key);
+        }
+        object[key] = YamlToJson(item.second, remaining_nodes, depth + 1);
+    }
+    return object;
+}
+
+Json::Value ReadConfigDocument(std::istream& in, const std::string& path) {
+    const bool yaml = path.ends_with(".yaml") || path.ends_with(".yml");
+    std::string error;
+    if (yaml) {
+        try {
+            const auto documents = YAML::LoadAll(in);
+            if (documents.size() == 1 && documents.front().IsMap()) {
+                size_t remaining_nodes = 1 << 20;
+                return YamlToJson(documents.front(), remaining_nodes);
+            }
+            error = "expected a single YAML mapping";
+        } catch (const YAML::Exception& exception) {
+            error = exception.what();
+        }
+    } else {
+        Json::CharReaderBuilder builder;
+        Json::Value config;
+        if (Json::parseFromStream(builder, in, &config, &error)) {
+            if (config.isObject()) return config;
+            error = "expected a JSON object";
+        }
+    }
+
+    LOG(ERROR) << "Failed to parse " << (yaml ? "YAML" : "JSON")
+               << " config path=" << path << " error=" << error;
+    std::exit(1);
 }
 
 std::string JsonString(const Json::Value& obj, const char* key) {
@@ -142,15 +250,7 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
         return {};
     }
 
-    Json::Value cfg;
-    {
-        Json::CharReaderBuilder rb;
-        std::string errs;
-        if (!Json::parseFromStream(rb, in, &cfg, &errs) || !cfg.isObject()) {
-            LOG(ERROR) << "Failed to parse JSON config error=" << errs;
-            std::exit(1);
-        }
-    }
+    const Json::Value cfg = ReadConfigDocument(in, config_path);
 
     // An absent http_server_port field leaves the port as 0.
     *http_server_port =
