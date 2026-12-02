@@ -148,6 +148,19 @@ jobs:
       use-tent: true
       use-store-rs: true
 
+  # Keep this combined wheel outside the standard TestPyPI artifact pattern.
+  build-wheel-store-p2p:
+    needs: version-stamp
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      variant: cuda13
+      architecture: x86_64
+      python-versions: '["3.12"]'
+      artifact-prefix: store-p2p-wheel
+      version-override: ${{ needs.version-stamp.outputs.nightly_version }}
+      use-tent: true
+      use-store-p2p: true
+
   build-wheel-rocm:
     needs: version-stamp
     uses: ./.github/workflows/ci_rocm.yml

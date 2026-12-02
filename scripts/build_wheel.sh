@@ -63,6 +63,7 @@ if ! compgen -G "${BUILD_DIR}/mooncake-integration/_conductor.*.so" >/dev/null; 
     exit 1
 fi
 INCLUDE_STORE_RS="${INCLUDE_STORE_RS:-0}"
+INCLUDE_STORE_P2P="${INCLUDE_STORE_P2P:-0}"
 BUILD_ROOT="$(pwd)"
 CMAKE_CACHE="${BUILD_DIR_ABS}/CMakeCache.txt"
 
@@ -147,6 +148,34 @@ if [ "$INCLUDE_STORE_RS" = "1" ]; then
             exit 1
         fi
         cp -a "$artifact" mooncake-wheel/mooncake/
+    done
+fi
+
+if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    STORE_P2P_PYTHON_PREFIX=${STORE_P2P_PYTHON_PREFIX:?STORE_P2P_PYTHON_PREFIX must name the P2P CMake install prefix}
+    STORE_P2P_PACKAGE_DIR="${STORE_P2P_PYTHON_PREFIX}/mooncake"
+    store_p2p_extensions=("${STORE_P2P_PACKAGE_DIR}"/_store_p2p.*.so)
+    if [ "${#store_p2p_extensions[@]}" -ne 1 ] || [ ! -f "${store_p2p_extensions[0]}" ]; then
+        echo "Error: expected one P2P extension under ${STORE_P2P_PACKAGE_DIR}" >&2
+        exit 1
+    fi
+    STORE_P2P_EXPECTED_EXTENSION="_store_p2p$("python${PYTHON_VERSION}" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+    if [ "$(basename "${store_p2p_extensions[0]}")" != "${STORE_P2P_EXPECTED_EXTENSION}" ]; then
+        echo "Error: P2P extension was built for a different Python ABI: ${store_p2p_extensions[0]}" >&2
+        exit 1
+    fi
+    for command in mooncake_p2p_master mooncake_p2p_client; do
+        if [ ! -x "${STORE_P2P_PACKAGE_DIR}/${command}" ]; then
+            echo "Error: expected executable ${STORE_P2P_PACKAGE_DIR}/${command}" >&2
+            exit 1
+        fi
+    done
+    cp -a "${store_p2p_extensions[0]}" \
+        "${STORE_P2P_PACKAGE_DIR}"/mooncake_p2p_{master,client} mooncake-wheel/mooncake/
+    for library in libmooncake_store_p2p.so libtent_metrics.so; do
+        if [ -f "${STORE_P2P_PACKAGE_DIR}/${library}" ]; then
+            cp -a "${STORE_P2P_PACKAGE_DIR}/${library}" mooncake-wheel/mooncake/
+        fi
     done
 fi
 
@@ -425,6 +454,9 @@ for module in "${MIGRATED_PYTHON_MODULES[@]}"; do
 done
 cp -R "${STORE_FACADE_SOURCE_DIR}" "${STORE_FACADE_STAGING_DIR}"
 cp -R "${RESHARD_SOURCE_DIR}" "${RESHARD_STAGING_DIR}"
+if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    cp -R "${STORE_P2P_PACKAGE_DIR}/store/p2p/conf" "${STORE_FACADE_STAGING_DIR}/p2p/"
+fi
 
 # Build the wheel package
 cd mooncake-wheel
@@ -557,6 +589,20 @@ if [ "$INCLUDE_STORE_RS" = "1" ]; then
     if ! grep -q '^mooncake-store-rs-client = ' pyproject.toml || \
        ! grep -q '"mooncake-store-rs-client"' pyproject.toml; then
         echo "Error: failed to add Store-RS metadata to the legacy wheel"
+        exit 1
+    fi
+fi
+
+if [ "$INCLUDE_STORE_P2P" = "1" ]; then
+    if [ ! -f pyproject.toml.backup ]; then
+        cp pyproject.toml pyproject.toml.backup
+    fi
+    sed -i '/^transfer_engine_bench = /a\mooncake_p2p_master = "mooncake._launcher:store_p2p_master"\nmooncake_p2p_client = "mooncake._launcher:store_p2p_client"' pyproject.toml
+    sed -i 's|"transfer_engine_bench",|"transfer_engine_bench", "mooncake_p2p_master", "mooncake_p2p_client", "store/p2p/conf/*.json", "store/p2p/conf/*.yaml",|' pyproject.toml
+    if ! grep -q '^mooncake_p2p_master = ' pyproject.toml ||
+       ! grep -q '^mooncake_p2p_client = ' pyproject.toml ||
+       ! grep -Fq '"store/p2p/conf/*.yaml"' pyproject.toml; then
+        echo "Error: failed to add P2P metadata to the legacy wheel" >&2
         exit 1
     fi
 fi

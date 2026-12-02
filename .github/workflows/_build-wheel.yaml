@@ -255,7 +255,9 @@ jobs:
           variant=()
           [ -n "$VARIANT_FLAG" ] && variant=("$VARIANT_FLAG=1")
           wheel_builder=./scripts/build_wheel.sh
-          if [ "${{ inputs.use-store-rs }}" = "true" ]; then
+          if [ "${{ inputs.use-store-p2p }}" = "true" ]; then
+            wheel_builder=./scripts/build_store_p2p_wheel.sh
+          elif [ "${{ inputs.use-store-rs }}" = "true" ]; then
             wheel_builder=./scripts/build_store_rs_wheel.sh
           fi
           env "${variant[@]}" \
