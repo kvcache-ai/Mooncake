@@ -8678,8 +8678,19 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     std::vector<std::vector<Slice>> hot_slices;
     std::vector<std::vector<uint64_t>> hot_offsets;
     std::vector<size_t> hot_indices;
+    std::vector<size_t> cold_indices;
     for (size_t i = 0; i < cold_requests.size(); ++i) {
         if (cold_requests[i]) {
+            cold_indices.push_back(i);
+        } else {
+            hot_replicas.push_back(std::move(replicas_per_entry[i]));
+            hot_slices.push_back(std::move(slices[i]));
+            hot_offsets.push_back(std::move(dst_offsets[i]));
+            hot_indices.push_back(idx_map[i]);
+        }
+    }
+    auto transfer_cold = [&] {
+        for (const auto i : cold_indices) {
             const auto &disk =
                 replicas_per_entry[i].front().get_local_disk_descriptor();
             auto result =
@@ -8692,19 +8703,22 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
                 for (const auto &slice : slices[i]) bytes += slice.size;
                 results[idx_map[i]] = bytes;
             }
-        } else {
-            hot_replicas.push_back(std::move(replicas_per_entry[i]));
-            hot_slices.push_back(std::move(slices[i]));
-            hot_offsets.push_back(std::move(dst_offsets[i]));
-            hot_indices.push_back(idx_map[i]);
         }
-    }
+    };
+    // Only MIXED batches need another task. Its future drains before the
+    // session inflight guard can release either arm's buffers or reservation.
+    std::future<void> cold_transfer;
+    if (!cold_indices.empty() && !hot_indices.empty())
+        cold_transfer = std::async(std::launch::async, transfer_cold);
+    else
+        transfer_cold();
     if (!hot_indices.empty()) {
         auto transfer = client_->BatchTransferWriteRanges(
             hot_replicas, hot_slices, hot_offsets);
         for (size_t i = 0; i < transfer.size(); ++i)
             results[hot_indices[i]] = std::move(transfer[i]);
     }
+    if (cold_transfer.valid()) cold_transfer.get();
     return ToPyResults(results);
 }
 

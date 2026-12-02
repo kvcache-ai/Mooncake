@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cerrno>
 #include <chrono>
@@ -16,14 +17,28 @@
 #include "master_client.h"
 #include "test_server_helpers.h"
 #include "weight_residency_planner.h"
+#include "transfer_engine_metrics.h"
 
 namespace {
 thread_local bool fail_cold_source_allocation = false;
-}
+std::atomic<bool> block_cold_source_allocation{false};
+std::atomic<bool> cold_source_allocation_entered{false};
+std::atomic<bool> release_cold_source_allocation{false};
+std::atomic<bool> fail_blocked_cold_source_allocation{false};
+}  // namespace
 
 extern "C" int __real_posix_memalign(void**, size_t, size_t);
 extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment,
                                      size_t size) {
+    if (size == 4 * 1024 * 1024 && block_cold_source_allocation.load()) {
+        cold_source_allocation_entered.store(true);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!release_cold_source_allocation.load() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (fail_blocked_cold_source_allocation.load()) return ENOMEM;
+    }
     if (fail_cold_source_allocation && size == 4 * 1024 * 1024) {
         fail_cold_source_allocation = false;
         return ENOMEM;
@@ -403,7 +418,155 @@ class WeightColdImportE2ETest : public ::testing::Test {
     std::filesystem::path directory_;
     std::vector<std::string> payloads_;
     std::vector<void*> registered_;
+
+    void MixedOverlap(bool ranged, bool fail_cold, bool revoke) {
+        const char* previous_memcpy = std::getenv("MC_STORE_MEMCPY");
+        const auto saved_memcpy =
+            previous_memcpy ? std::optional<std::string>(previous_memcpy)
+                            : std::nullopt;
+        // Observe physical TE completion rather than same-process memcpy.
+        ASSERT_EQ(::setenv("MC_STORE_MEMCPY", "0", 1), 0);
+        Start(16 * kMiB);
+        if (saved_memcpy)
+            ASSERT_EQ(::setenv("MC_STORE_MEMCPY", saved_memcpy->c_str(), 1), 0);
+        else
+            ASSERT_EQ(::unsetenv("MC_STORE_MEMCPY"), 0);
+        const std::vector<std::string> keys{"cold-overlap", "hot-overlap"};
+        const std::vector<size_t> sizes{24 * kMiB, 8 * kMiB};
+        const std::vector<std::string> affinities{"tensor-1", "tensor-0"};
+        auto plan = PlanMixedWeightResidency(
+            {{affinities[0], sizes[0]}, {affinities[1], sizes[1]}}, 0.5);
+        ASSERT_TRUE(plan);
+        ASSERT_EQ(plan->hot_affinity_ids,
+                  (std::vector<std::string>{affinities[1]}));
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {keys[0], sizes[0], affinities[0]},
+            {keys[1], sizes[1], affinities[1]}};
+        WeightRevisionIdentity identity{
+            .tenant_id = "default",
+            .name_space = "mixed-overlap",
+            .resource_id = "weights",
+            .revision =
+                ::testing::UnitTest::GetInstance()->current_test_info()->name(),
+            .weight_generation = 1};
+        auto begun = source_->begin_weight_import(
+            {.identity = identity,
+             .expected_payload_count = keys.size(),
+             .expected_logical_bytes = sizes[0] + sizes[1],
+             .policy = WeightStoragePolicy{.preferred_residency =
+                                               WeightResidencyState::MIXED},
+             .affinity_summary = {.affinity_count = 2,
+                                  .affinity_digest =
+                                      ComputeWeightAffinityMappingSha256(
+                                          layout)},
+             .payload_layout = layout});
+        ASSERT_TRUE(begun && *begun);
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids =
+            std::vector<std::string>(2, (*begun)->manifest.payload_group_id);
+        config.residency_affinity_ids = affinities;
+        payloads_ = {std::string(sizes[0], 'c'), std::string(sizes[1], 'h')};
+        std::vector<void*> addresses{payloads_[0].data(), payloads_[1].data()};
+        for (size_t i = 0; i < keys.size(); ++i) {
+            ASSERT_EQ(source_->register_buffer(addresses[i], sizes[i]), 0);
+            registered_.push_back(addresses[i]);
+        }
+        if (ranged) {
+            auto starts = source_->batch_put_session_start(keys, sizes, config);
+            ASSERT_EQ(starts, (std::vector<int>{0, 0}));
+        }
+        TransferEngineMetrics::enable();
+        auto& write_bytes =
+            TransferEngineMetrics::instance()
+                .forDirection(TransferEngineMetrics::Direction::Write)
+                .bytes_total;
+        const auto before = write_bytes.value();
+        cold_source_allocation_entered.store(false);
+        release_cold_source_allocation.store(false);
+        fail_blocked_cold_source_allocation.store(fail_cold);
+        block_cold_source_allocation.store(true);
+        auto writing = std::async(std::launch::async, [&] {
+            if (ranged) {
+                return source_->batch_put_from_multi_buffer_ranges(
+                    keys, {{addresses[0]}, {addresses[1]}},
+                    {{sizes[0]}, {sizes[1]}}, {{0}, {0}});
+            }
+            return source_->batch_put_from(keys, addresses, sizes, config);
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while ((!cold_source_allocation_entered.load() ||
+                write_bytes.value() < before + sizes[1]) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT_TRUE(cold_source_allocation_entered.load());
+        // COLD is blocked before its first chunk; completed WRITE bytes can
+        // only come from the HOT arm of this public batch call.
+        EXPECT_GE(write_bytes.value(), before + sizes[1]);
+        EXPECT_EQ(writing.wait_for(std::chrono::milliseconds(0)),
+                  std::future_status::timeout);
+        std::future<std::vector<int>> revoking;
+        if (revoke) {
+            revoking = std::async(std::launch::async, [&] {
+                return source_->batch_put_session_revoke(keys);
+            });
+            EXPECT_EQ(revoking.wait_for(std::chrono::milliseconds(100)),
+                      std::future_status::timeout);
+        }
+        release_cold_source_allocation.store(true);
+        auto results = writing.get();
+        block_cold_source_allocation.store(false);
+        fail_blocked_cold_source_allocation.store(false);
+        ASSERT_EQ(results.size(), 2u);
+        EXPECT_EQ(results[1], ranged ? static_cast<int64_t>(sizes[1]) : 0);
+        if (fail_cold)
+            EXPECT_LT(results[0], 0);
+        else
+            EXPECT_EQ(results[0], ranged ? static_cast<int64_t>(sizes[0]) : 0);
+        if (revoke) {
+            EXPECT_EQ(revoking.get(), (std::vector<int>{0, 0}));
+            auto late = source_->batch_put_from_multi_buffer_ranges(
+                keys, {{addresses[0]}, {addresses[1]}}, {{1}, {1}}, {{0}, {0}});
+            for (auto result : late) EXPECT_LT(result, 0);
+        } else if (ranged) {
+            auto ended = source_->batch_put_session_end(keys);
+            EXPECT_EQ(ended, (std::vector<int>{0, 0}));
+        }
+        if (!revoke) {
+            for (size_t i = fail_cold ? 1 : 0; i < keys.size(); ++i) {
+                std::string actual(sizes[i], '\0');
+                ASSERT_EQ(
+                    source_->register_buffer(actual.data(), actual.size()), 0);
+                EXPECT_EQ(
+                    source_->get_into(keys[i], actual.data(), actual.size()),
+                    static_cast<int64_t>(sizes[i]));
+                EXPECT_EQ(actual, payloads_[i]);
+                EXPECT_EQ(source_->unregister_buffer(actual.data()), 0);
+            }
+        }
+    }
 };
+
+TEST_F(WeightColdImportE2ETest, MixedRangedOverlapsHotWhileColdBlocked) {
+    MixedOverlap(true, false, false);
+}
+
+TEST_F(WeightColdImportE2ETest, MixedRangedColdFailureDrainsBeforeRevoke) {
+    MixedOverlap(true, true, true);
+}
+
+TEST_F(WeightColdImportE2ETest, MixedRangedRevokeDrainsBothArms) {
+    MixedOverlap(true, false, true);
+}
+
+TEST_F(WeightColdImportE2ETest, MixedBatchOverlapsHotWhileColdBlocked) {
+    MixedOverlap(false, false, false);
+}
+
+TEST_F(WeightColdImportE2ETest, MixedBatchColdFailureKeepsHotResult) {
+    MixedOverlap(false, true, false);
+}
 
 TEST_F(WeightColdImportE2ETest, ColdTokenSurvivesHotColdMigrationRoundTrip) {
     Start(16 * kMiB);
