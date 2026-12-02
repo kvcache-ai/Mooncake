@@ -647,6 +647,83 @@ TEST(SpecialKVEvents, VllmCheckpointEmptyTokensAndStaleRetraction) {
     EXPECT_EQ(Query(*manager.GetIndexer()).device, 0);
 }
 
+TEST(ConductorMetrics, GroupedVllmCpuEventsDoNotCountAsApplications) {
+    for (bool replay : {false, true}) {
+        SCOPED_TRACE(replay);
+        const auto service = Service();
+        const auto binding = Binding();
+        EventManager manager({}, 0);
+        ASSERT_TRUE(manager.GetIndexer()
+                        ->Register(Registration(binding.layout))
+                        .error.empty());
+        KVEventHandler handler(&manager, service, binding);
+        auto metadata = Metadata(service);
+        metadata.from_replay = replay;
+        metadata.sequence = 1;
+        const auto origin = replay ? "replay" : "live";
+        auto samples = [&] {
+            return handler.RenderMetrics("instance_id=\"p0\"");
+        };
+        auto timestamp = [&] {
+            const auto text = samples();
+            const auto start = text.find(
+                "mooncake_conductor_last_applied_event_timestamp_seconds{");
+            return start == std::string::npos
+                       ? std::string{}
+                       : text.substr(start, text.find('\n', start) - start);
+        };
+
+        zmq::VllmStoredEvent stored;
+        stored.block_size = 16;
+        stored.medium = "cPu";
+        stored.group_idx = 0;
+        stored.kv_cache_spec_kind = "full_attention";
+        for (const auto& hash : Hashes())
+            stored.block_hashes.emplace_back(hash.projected.value);
+        zmq::VllmRemovedEvent removed;
+        removed.block_hashes = stored.block_hashes;
+        removed.medium = "CPU";
+        removed.group_idx = 0;
+        auto ignored = Batch(stored);
+        ignored.events.push_back({.event = zmq::VllmEvent(removed)});
+        ASSERT_EQ(handler.HandleBatch(ignored, metadata), "");
+        EXPECT_EQ(Query(*manager.GetIndexer()).device, 0);
+        EXPECT_TRUE(timestamp().empty());
+        for (const char* type : {"stored", "removed"}) {
+            const auto labels =
+                std::string("origin=\"") + origin + "\",event_type=\"" + type;
+            EXPECT_NE(samples().find(labels + "\",result=\"ignored\"} 1\n"),
+                      std::string::npos);
+            EXPECT_NE(samples().find(labels + "\",result=\"applied\"} 0\n"),
+                      std::string::npos);
+            EXPECT_NE(samples().find(labels + "\"} 0\n"), std::string::npos);
+        }
+
+        // Real GPU residency still counts and produces a complete hybrid hit.
+        stored.medium = "GPU";
+        ASSERT_EQ(handler.HandleBatch(Batch(stored), metadata), "");
+        stored.group_idx = 1;
+        stored.kv_cache_spec_kind = "mamba";
+        stored.block_hashes = {Hashes().back().projected.value};
+        ASSERT_EQ(handler.HandleBatch(Batch(stored), metadata), "");
+        EXPECT_EQ(Query(*manager.GetIndexer()).device, 160);
+        const auto applied_timestamp = timestamp();
+        ASSERT_FALSE(applied_timestamp.empty());
+        ASSERT_EQ(handler.HandleBatch(ignored, metadata), "");
+        EXPECT_EQ(Query(*manager.GetIndexer()).device, 160);
+        EXPECT_EQ(timestamp(), applied_timestamp);
+        const auto labels = std::string("origin=\"") + origin;
+        EXPECT_NE(
+            samples().find(labels +
+                           "\",event_type=\"stored\",result=\"applied\"} 2\n"),
+            std::string::npos);
+        EXPECT_NE(samples().find(labels + "\",event_type=\"stored\"} 11\n"),
+                  std::string::npos);
+        EXPECT_NE(samples().find(labels + "\",event_type=\"removed\"} 0\n"),
+                  std::string::npos);
+    }
+}
+
 TEST(SpecialKVEvents, PlaceholderAndUnknownGroupCannotContributeHits) {
     const auto service = Service();
     const auto binding = Binding();
