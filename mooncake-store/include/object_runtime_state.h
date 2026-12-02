@@ -50,6 +50,7 @@ struct OffloadingTask {
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
     std::optional<uint64_t> weight_operation_id;
+    UUID attempt_id{};
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
