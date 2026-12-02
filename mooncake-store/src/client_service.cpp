@@ -3958,30 +3958,52 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
         }
     }
     StartBatchPut(ops, client_cfg);
-    for (auto& op : ops) {
+    std::vector<size_t> cold_indices;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        auto& op = ops[i];
         if (op.IsResolved()) continue;
         auto cold = std::find_if(op.replicas.begin(), op.replicas.end(),
                                  [](const auto& replica) {
                                      return replica.is_local_disk_replica();
                                  });
         if (cold == op.replicas.end()) continue;
-        auto result = cold_write_handler_
-                          ? cold_write_handler_(op.key, *cold, op.slices,
-                                                op.object_checksum)
-                          : tl::expected<void, ErrorCode>(
-                                tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD));
-        if (result)
-            op.SetSuccess();
-        else {
-            op.SetTerminalError(result.error(),
-                                PutOperationState::TRANSFER_FAILED,
-                                "Cold write did not confirm completion");
-            op.replicas.clear();
-        }
+        cold_indices.push_back(i);
+        // Exclude COLD from HOT staging/submission. The actual result is set
+        // below before any operation can be finalized or published.
+        op.SetSuccess();
     }
 
     StageWriteBuffersForRemoteReplicas(ops, stager);
 
+    auto transfer_cold = [&] {
+        std::vector<tl::expected<void, ErrorCode>> results;
+        results.reserve(cold_indices.size());
+        for (const auto i : cold_indices) {
+            const auto& op = ops[i];
+            auto cold = std::find_if(op.replicas.begin(), op.replicas.end(),
+                                     [](const auto& replica) {
+                                         return replica.is_local_disk_replica();
+                                     });
+            results.push_back(
+                cold_write_handler_
+                    ? cold_write_handler_(op.key, *cold, op.slices,
+                                          op.object_checksum)
+                    : tl::expected<void, ErrorCode>(
+                          tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD)));
+        }
+        return results;
+    };
+    const bool has_hot =
+        std::any_of(ops.begin(), ops.end(),
+                    [](const auto& op) { return !op.IsResolved(); });
+    // Keep HOT submission on the caller's device context. One MIXED-only task
+    // streams all COLD objects; it never mutates ops while HOT scans them.
+    std::future<std::vector<tl::expected<void, ErrorCode>>> cold_transfer;
+    std::vector<tl::expected<void, ErrorCode>> cold_results;
+    if (!cold_indices.empty() && has_hot)
+        cold_transfer = std::async(std::launch::async, transfer_cold);
+    else
+        cold_results = transfer_cold();
     auto t0 = std::chrono::steady_clock::now();
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
@@ -3993,6 +4015,15 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
                   .count();
     if (metrics_) {
         metrics_->transfer_metric.batch_put_latency_us.observe(us);
+    }
+    if (cold_transfer.valid()) cold_results = cold_transfer.get();
+    for (size_t i = 0; i < cold_indices.size(); ++i) {
+        if (cold_results[i]) continue;
+        auto& op = ops[cold_indices[i]];
+        op.SetTerminalError(cold_results[i].error(),
+                            PutOperationState::TRANSFER_FAILED,
+                            "Cold write did not confirm completion");
+        op.replicas.clear();
     }
 
     FinalizeBatchPut(ops);
