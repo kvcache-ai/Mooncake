@@ -1,3 +1,10 @@
+if(NOT TARGET Mooncake::xxhash)
+    mooncake_provide_xxhash()
+endif()
+if(STORE_USE_REDIS AND NOT TARGET Mooncake::hiredis)
+    mooncake_provide_hiredis(REQUIRED)
+endif()
+
 if(NOT TARGET transfer_engine)
     message(FATAL_ERROR "WITH_STORE_P2P=ON requires WITH_TE=ON")
 endif()
