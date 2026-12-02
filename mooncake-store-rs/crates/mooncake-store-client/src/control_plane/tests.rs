@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::runtime::Builder as RuntimeBuilder;
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::wrappers::ReceiverStream;
 
+use super::server::control_plane_incoming;
 use super::{
     control_address, control_address_label, control_plane_server_threads_from_env, decode_error,
     ensure_batch_len, fail_stream_session, handle_control_stream_request, normalize_control_uri,
@@ -36,6 +37,41 @@ use mooncake_store_core::{
 use mooncake_store_route::RouteOwnerPageQuery;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
+
+#[test]
+fn control_plane_incoming_disables_nagle_on_each_accepted_socket() {
+    use tokio_stream::StreamExt;
+
+    RuntimeBuilder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime should start")
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener should bind");
+                let address = listener.local_addr().expect("listener should have address");
+                let mut incoming =
+                    control_plane_incoming(listener).expect("incoming stream should start");
+                for _ in 0..3 {
+                    let _peer = tokio::net::TcpStream::connect(address)
+                        .await
+                        .expect("peer should connect");
+                    let accepted = incoming
+                        .next()
+                        .await
+                        .expect("incoming stream should stay open")
+                        .expect("connection should be accepted");
+                    assert!(accepted
+                        .nodelay()
+                        .expect("socket option should be readable"));
+                }
+            })
+            .await
+            .expect("socket acceptance should finish");
+        });
+}
 
 #[derive(Default)]
 struct TestAuthority {
@@ -81,6 +117,22 @@ impl mooncake_store_route::RouteAuthorityService for TestAuthority {
     ) -> Vec<mooncake_store_core::Result<mooncake_store_route::RouteAuthorityRecord>> {
         keys.iter()
             .map(|key| self.get_route_record(namespace, authority, key))
+            .collect()
+    }
+
+    fn batch_get_route_presence(
+        &self,
+        _namespace: &str,
+        _authority: &ClientStableId,
+        keys: &[ObjectKey],
+    ) -> Vec<mooncake_store_core::Result<mooncake_store_route::RouteAuthorityPresence>> {
+        keys.iter()
+            .map(|key| {
+                Ok(mooncake_store_route::RouteAuthorityPresence {
+                    live_version: self.routes.lock().get(&key.0).map(|route| route.version),
+                    delete_version: self.delete_versions.lock().get(&key.0).copied(),
+                })
+            })
             .collect()
     }
 
@@ -577,19 +629,17 @@ impl ClosingStreamHandle {
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)
                         .expect("listener conversion should succeed");
+                    let incoming =
+                        control_plane_incoming(listener).expect("incoming stream should start");
                     Server::builder()
-                        .tcp_nodelay(true)
                         .add_service(
                             pb::control_plane_service_server::ControlPlaneServiceServer::new(
                                 service,
                             ),
                         )
-                        .serve_with_incoming_shutdown(
-                            TcpListenerStream::new(listener),
-                            async move {
-                                let _ = shutdown_rx.await;
-                            },
-                        )
+                        .serve_with_incoming_shutdown(incoming, async move {
+                            let _ = shutdown_rx.await;
+                        })
                         .await
                         .expect("closing stream server should run");
                 });
@@ -898,19 +948,17 @@ impl DelayedUnaryHandle {
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)
                         .expect("listener conversion should succeed");
+                    let incoming =
+                        control_plane_incoming(listener).expect("incoming stream should start");
                     Server::builder()
-                        .tcp_nodelay(true)
                         .add_service(
                             pb::control_plane_service_server::ControlPlaneServiceServer::new(
                                 service,
                             ),
                         )
-                        .serve_with_incoming_shutdown(
-                            TcpListenerStream::new(listener),
-                            async move {
-                                let _ = shutdown_rx.await;
-                            },
-                        )
+                        .serve_with_incoming_shutdown(incoming, async move {
+                            let _ = shutdown_rx.await;
+                        })
                         .await
                         .expect("delayed unary server should run");
                 });
@@ -1225,19 +1273,17 @@ impl InvalidMigrationStatusHandle {
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)
                         .expect("listener conversion should succeed");
+                    let incoming =
+                        control_plane_incoming(listener).expect("incoming stream should start");
                     Server::builder()
-                        .tcp_nodelay(true)
                         .add_service(
                             pb::control_plane_service_server::ControlPlaneServiceServer::new(
                                 service,
                             ),
                         )
-                        .serve_with_incoming_shutdown(
-                            TcpListenerStream::new(listener),
-                            async move {
-                                let _ = shutdown_rx.await;
-                            },
-                        )
+                        .serve_with_incoming_shutdown(incoming, async move {
+                            let _ = shutdown_rx.await;
+                        })
                         .await
                         .expect("invalid status server should run");
                 });
@@ -2404,9 +2450,52 @@ fn route_get_preserves_delete_marker_over_control_plane_transport() {
 }
 
 #[test]
+fn legacy_contains_stream_reply_is_unsupported_for_presence() {
+    let authority = Arc::new(TestAuthority::default());
+    authority.insert(sample_route("legacy-live", 6, &sample_owner()));
+    let mut handle = ControlPlaneHandle::spawn_legacy_contains(
+        "127.0.0.1",
+        authority,
+        Arc::new(TestAllocator::default()),
+        Arc::new(TestEviction::default()),
+    )
+    .expect("legacy control plane server should start");
+    let client = ControlPlaneClient::new().expect("control plane client should start");
+    let response = mooncake_store_route::RouteControlTransport::send_route_control(
+        &client,
+        &sample_lease(handle.address()),
+        mooncake_store_route::RouteControlRequest::BatchContains {
+            namespace: "ns-a".to_string(),
+            authority: ClientStableId::new("authority"),
+            keys: vec![ObjectKey::new("legacy-live")],
+            include_presence: true,
+        },
+    )
+    .expect("legacy contains reply should cross the control stream");
+    let mooncake_store_route::RouteControlResponse::BatchGetPresence(mut records) = response else {
+        panic!("expected presence response");
+    };
+    assert_eq!(records.len(), 1);
+    let error = records
+        .pop()
+        .expect("legacy presence item")
+        .expect_err("legacy boolean must not decode as presence");
+    assert!(matches!(error, StoreError::Unsupported(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("legacy contains reply without presence"),
+        "unexpected legacy presence error: {error}"
+    );
+    handle.shutdown();
+}
+
+#[test]
 fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
     use mooncake_store_core::MetadataBackend;
-    use mooncake_store_route::{RouteControlRequest, RouteControlResponse, RouteControlTransport};
+    use mooncake_store_route::{
+        RouteAuthorityPresence, RouteControlRequest, RouteControlResponse, RouteControlTransport,
+    };
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
     use mooncake_store_test_utils::transport::TestTransport;
 
@@ -2461,6 +2550,29 @@ fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
             .map(|record| record.expect("record should decode"))
             .collect::<Vec<_>>()
     };
+    let read_presence = || {
+        let response = client
+            .send_route_control(
+                &lease,
+                RouteControlRequest::BatchContains {
+                    namespace: namespace.clone(),
+                    authority: authority.clone(),
+                    keys: keys.to_vec(),
+                    include_presence: true,
+                },
+            )
+            .expect("presence should cross the control plane");
+        let RouteControlResponse::BatchGetPresence(records) = response else {
+            panic!("expected authority presence records");
+        };
+        records
+            .into_iter()
+            .map(|record| record.expect("presence should decode"))
+            .collect::<Vec<_>>()
+    };
+    for presence in read_presence() {
+        assert_eq!(presence, RouteAuthorityPresence::default());
+    }
     replace(vec![RouteCasRequest {
         key: keys[1].clone(),
         expected: None,
@@ -2478,6 +2590,10 @@ fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
     for record in read() {
         assert!(record.route.is_none());
         assert_eq!(record.delete_version, Some(RouteVersion(43)));
+    }
+    for presence in read_presence() {
+        assert_eq!(presence.live_version, None);
+        assert_eq!(presence.delete_version, Some(RouteVersion(43)));
     }
     for version in [42, 43] {
         replace(
@@ -2512,6 +2628,10 @@ fn versioned_delete_markers_cross_control_plane_without_tombstone_routes() {
         assert_eq!(route.version, RouteVersion(44));
         assert_eq!(route.replicas[0].allocation_id, Some(71));
         assert_eq!(record.delete_version, None);
+    }
+    for presence in read_presence() {
+        assert_eq!(presence.live_version, Some(RouteVersion(44)));
+        assert_eq!(presence.delete_version, None);
     }
 }
 
