@@ -227,8 +227,9 @@ class MultiTransport {
         std::unordered_set<BatchID> batches;
     };
     std::array<LiveBatchShard, kLiveBatchShards> live_batch_shards_{};
-    // Bumped on track/untrack before membership changes. memoryBusy uses
-    // it under the all-shard unique confirm locks to skip a second walk.
+    // Bumped on track/untrack/publish before membership or span changes.
+    // memoryBusy uses it under the all-shard unique confirm locks to skip
+    // a second walk after a clean shared first pass.
     std::atomic<uint64_t> live_batch_epoch_{0};
     // BatchID is a BatchDesc address. Drop alignment bits and mix the
     // rest so 16-byte allocation does not collapse onto 4 of 64 shards.
