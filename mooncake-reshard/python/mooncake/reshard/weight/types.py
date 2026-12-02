@@ -18,7 +18,8 @@ RuntimeBindingFragment = _RuntimeBindingFragment
 
 _MAX_U64 = (1 << 64) - 1
 ParallelAxisKind = Literal["dp", "pp", "ep", "tp"]
-SplitAxisKind = Literal["ep", "tp"]
+SplitAxisKind = Literal["dp", "ep", "tp"]
+ReplicaOrder = Literal["shard_major", "replica_major"]
 _PARALLEL_AXIS_ORDER: dict[ParallelAxisKind, int] = {
     "dp": 0,
     "pp": 1,
@@ -53,14 +54,54 @@ class SplitAxis:
 
     kind: SplitAxisKind
     dim: int
+    replicas: int = 1
+    replica_order: ReplicaOrder = "shard_major"
 
     def __post_init__(self) -> None:
         _validate_parallel_axis_kind(self.kind)
-        if self.kind not in {"ep", "tp"}:
+        if self.kind not in {"dp", "ep", "tp"}:
             raise ValueError(f"{self.kind} cannot use split semantics")
         _require_integer(self.dim, "split axis dim", minimum=0)
         if self.kind == "ep" and self.dim != 0:
             raise ValueError("EP must split the leading logical expert dimension")
+        _validate_replica_fields(self.replicas, self.replica_order)
+
+
+@dataclass(frozen=True)
+class FlatSplitAxis:
+    """Partition C-order elements within each rectangular split coordinate.
+
+    Empty shards have no placement fragments. Padding is never logical data.
+    """
+
+    kind: SplitAxisKind
+    replicas: int = 1
+    replica_order: ReplicaOrder = "shard_major"
+
+    def __post_init__(self) -> None:
+        _validate_parallel_axis_kind(self.kind)
+        if self.kind != "dp":
+            raise ValueError(f"{self.kind} cannot use flat split semantics")
+        _validate_replica_fields(self.replicas, self.replica_order)
+
+
+def _validate_replica_fields(replicas: int, order: ReplicaOrder) -> None:
+    _require_integer(replicas, "split axis replicas", minimum=1)
+    _require_nonempty_string(order, "split axis replica_order")
+    if order not in {"shard_major", "replica_major"}:
+        raise ValueError("unsupported split axis replica_order")
+
+
+def split_rank_coordinates(
+    axis: Union[SplitAxis, FlatSplitAxis], rank: int, axis_size: int
+) -> tuple[int, int]:
+    """Return (shard, replica) using the authoritative topology axis size."""
+    if axis_size % axis.replicas:
+        raise ValueError("split axis replicas must divide topology axis size")
+    shards = axis_size // axis.replicas
+    if axis.replica_order == "shard_major":
+        return rank // axis.replicas, rank % axis.replicas
+    return rank % shards, rank // shards
 
 
 @dataclass(frozen=True)
@@ -83,7 +124,7 @@ class OwnershipAxis:
         _validate_parallel_axis_kind(self.kind)
 
 
-ParallelAxis = Union[SplitAxis, ReplicatedAxis, OwnershipAxis]
+ParallelAxis = Union[SplitAxis, FlatSplitAxis, ReplicatedAxis, OwnershipAxis]
 
 
 @dataclass(frozen=True)
@@ -121,7 +162,7 @@ class TensorDescriptor:
             "TensorDescriptor parallel_axes",
         )
         if not all(
-            isinstance(axis, (SplitAxis, ReplicatedAxis, OwnershipAxis))
+            isinstance(axis, (SplitAxis, FlatSplitAxis, ReplicatedAxis, OwnershipAxis))
             for axis in raw_axes
         ):
             raise ValueError(
@@ -145,6 +186,8 @@ class TensorDescriptor:
             raise ValueError("split axis dimension is out of range")
         if tuple(sorted(split_dims)) != shard_dims:
             raise ValueError("parallel axis split dimensions conflict with shard_dims")
+        if sum(isinstance(axis, FlatSplitAxis) for axis in parallel_axes) > 1:
+            raise ValueError("a tensor supports at most one flat split axis")
         object.__setattr__(self, "parallel_axes", parallel_axes)
         for name in ("layer_id", "expert_id"):
             value = getattr(self, name)
