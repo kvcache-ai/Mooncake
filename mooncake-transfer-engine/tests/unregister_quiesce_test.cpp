@@ -1,20 +1,27 @@
 // Copyright 2026 KVCache.AI
 // Licensed under the Apache License, Version 2.0.
 //
-// The four checks alogfans reproduced against the unregister scanner on
-// 2026-11-16: a one-byte probe misses an interior in-flight range, a scan
-// must not read the caller's TransferRequest after submit returns, publish
-// and scan share the shard lock, and aligned BatchDesc addresses must not
-// collapse onto a handful of shards.
+// Unit coverage for #5482 / #5481 unregister quiesce:
+// - full registered length (not a one-byte probe) must see interior WRs
+// - scan reads owned QuiesceSpan, never a freed caller TransferRequest
+// - publish and scan share the shard lock; publishing batches are busy
+// - settled / completed tasks prune and stop blocking unregister
+// - waitMemoryIdle returns OK when idle, BatchBusy on timeout, and
+//   succeeds once in-flight work settles
+// - shared-lock first pass + publish epoch bumps must not report idle
+//   while a live span remains on the wire
+// - aligned BatchDesc addresses spread across the 64 live-batch shards
 
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <set>
 #include <thread>
 #include <vector>
 
+#include "common/base/status.h"
 #include "multi_transport.h"
 
 namespace mooncake {
@@ -29,6 +36,10 @@ class UnregisterQuiesceTestPeer {
         mt.trackLiveBatch(batch_id);
     }
 
+    static void untrack(MultiTransport& mt, Transport::BatchID batch_id) {
+        mt.untrackLiveBatch(batch_id);
+    }
+
     static void begin(MultiTransport& mt, Transport::BatchID batch_id) {
         mt.beginQuiescePublish(batch_id);
     }
@@ -37,6 +48,15 @@ class UnregisterQuiesceTestPeer {
                        const Transport::BatchDesc::QuiesceSpan* spans,
                        size_t count) {
         mt.commitQuiesceSpans(batch_id, spans, count);
+    }
+
+    static void cancel(MultiTransport& mt, Transport::BatchID batch_id) {
+        mt.cancelQuiescePublish(batch_id);
+    }
+
+    static void settle(MultiTransport& mt, Transport::BatchID batch_id,
+                       size_t task_base) {
+        mt.settleQuiesceTasks(batch_id, task_base);
     }
 
     static bool referenced(MultiTransport& mt, Transport::BatchID batch_id,
@@ -48,17 +68,45 @@ class UnregisterQuiesceTestPeer {
     static bool busy(MultiTransport& mt, void* addr, size_t length) {
         return mt.memoryBusy(addr, length);
     }
+
+    static Status waitIdle(MultiTransport& mt, void* addr, size_t length,
+                           int64_t timeout_ms) {
+        return mt.waitMemoryIdle(addr, length, timeout_ms);
+    }
 };
 
 namespace {
 
-Transport::BatchDesc* newBatch() {
+Transport::BatchDesc* newBatch(size_t tasks = 1) {
     auto* batch = new Transport::BatchDesc;
     batch->id = reinterpret_cast<Transport::BatchID>(batch);
-    batch->batch_size = 1;
-    batch->task_list.resize(1);
-    batch->task_list[0].slice_count = 1;
+    batch->batch_size = tasks;
+    batch->task_list.resize(tasks);
     return batch;
+}
+
+void markPosted(Transport::BatchDesc* batch, size_t task_index,
+                uint64_t slices) {
+    __atomic_store_n(&batch->task_list[task_index].slice_count, slices,
+                     __ATOMIC_RELEASE);
+}
+
+void markCompleted(Transport::BatchDesc* batch, size_t task_index, uint64_t ok,
+                   uint64_t bad = 0) {
+    __atomic_store_n(&batch->task_list[task_index].success_slice_count, ok,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&batch->task_list[task_index].failed_slice_count, bad,
+                     __ATOMIC_RELEASE);
+}
+
+void markSettled(Transport::BatchDesc* batch, size_t task_index = 0) {
+    __atomic_store_n(&batch->task_list[task_index].quiesce_settled,
+                     static_cast<uint64_t>(1), __ATOMIC_RELEASE);
+}
+
+void destroyBatch(MultiTransport& mt, Transport::BatchDesc* batch) {
+    UnregisterQuiesceTestPeer::untrack(mt, batch->id);
+    delete batch;
 }
 
 TEST(UnregisterQuiesce, OneByteProbeMissesInteriorInFlightRange) {
@@ -70,16 +118,18 @@ TEST(UnregisterQuiesce, OneByteProbeMissesInteriorInFlightRange) {
     alignas(4096) unsigned char region[4096];
     const auto base = reinterpret_cast<uintptr_t>(region);
     Transport::BatchDesc::QuiesceSpan span{base + 1024, 128, 0};
+    markPosted(batch, 0, 1);
     UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
 
+    // length==0 only matches [addr, addr+1). Interior WR must not be seen.
     EXPECT_FALSE(UnregisterQuiesceTestPeer::referenced(mt, batch->id, region,
                                                        /*length=*/0));
+    // Full registered length (unregister path) must see the interior WR.
     EXPECT_TRUE(UnregisterQuiesceTestPeer::referenced(mt, batch->id, region,
                                                       /*length=*/4096));
     EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
 
-    UnregisterQuiesceTestPeer::track(mt, batch->id);
-    delete batch;
+    destroyBatch(mt, batch);
 }
 
 TEST(UnregisterQuiesce, ScanReadsOwnedSpanAfterCallerRequestIsFreed) {
@@ -99,13 +149,14 @@ TEST(UnregisterQuiesce, ScanReadsOwnedSpanAfterCallerRequestIsFreed) {
         span.length = (*requests)[0].length;
         span.task_index = 0;
         batch->task_list[0].request = &(*requests)[0];
+        markPosted(batch, 0, 1);
         UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
     }
     batch->task_list[0].request = nullptr;
 
     EXPECT_TRUE(
         UnregisterQuiesceTestPeer::referenced(mt, batch->id, region, 4096));
-    delete batch;
+    destroyBatch(mt, batch);
 }
 
 TEST(UnregisterQuiesce, PublishAndScanShareTheShardLock) {
@@ -141,8 +192,9 @@ TEST(UnregisterQuiesce, PublishAndScanShareTheShardLock) {
     reader.join();
 
     EXPECT_EQ(publishes.load(), 200);
+    markPosted(batch, 0, 1);
     EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
-    delete batch;
+    destroyBatch(mt, batch);
 }
 
 TEST(UnregisterQuiesce, AlignedBatchAddressesSpreadAcrossShards) {
@@ -159,6 +211,31 @@ TEST(UnregisterQuiesce, AlignedBatchAddressesSpreadAcrossShards) {
     EXPECT_GT(buckets.size(), 4u);
 }
 
+TEST(UnregisterQuiesce, PublishingBatchIsBusyUntilCommitOrCancel) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    UnregisterQuiesceTestPeer::begin(mt, batch->id);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    UnregisterQuiesceTestPeer::cancel(mt, batch->id);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    UnregisterQuiesceTestPeer::begin(mt, batch->id);
+    Transport::BatchDesc::QuiesceSpan span{
+        reinterpret_cast<uintptr_t>(region + 8), 16, 0};
+    markPosted(batch, 0, 1);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    destroyBatch(mt, batch);
+}
+
 TEST(UnregisterQuiesce, SettledSpansArePrunedAndNoLongerBusy) {
     std::string name = "unregister-quiesce";
     MultiTransport mt(nullptr, name);
@@ -168,17 +245,290 @@ TEST(UnregisterQuiesce, SettledSpansArePrunedAndNoLongerBusy) {
     alignas(4096) unsigned char region[4096];
     const auto base = reinterpret_cast<uintptr_t>(region);
     Transport::BatchDesc::QuiesceSpan span{base + 16, 32, 0};
+    // Submit returned with no slices posted: settled and idle.
     UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
     ASSERT_EQ(batch->quiesce_spans.size(), 1u);
     EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
 
-    // Submit returned with no slices posted: settled and idle.
-    __atomic_store_n(&batch->task_list[0].quiesce_settled,
-                     static_cast<uint64_t>(1), __ATOMIC_RELEASE);
+    markSettled(batch, 0);
     EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
     EXPECT_TRUE(batch->quiesce_spans.empty());
 
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, CompletedSlicesPruneAndClearBusy) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    Transport::BatchDesc::QuiesceSpan span{
+        reinterpret_cast<uintptr_t>(region + 64), 128, 0};
+    markPosted(batch, 0, 2);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    // One of two slices done: still on the wire.
+    markCompleted(batch, 0, /*ok=*/1, /*bad=*/0);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    markCompleted(batch, 0, /*ok=*/1, /*bad=*/1);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+    EXPECT_TRUE(batch->quiesce_spans.empty());
+
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, PartialOverlapKeepsRegionBusy) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    const auto base = reinterpret_cast<uintptr_t>(region);
+    // Span occupies [2048, 2048+64). Unregister left half overlaps it.
+    Transport::BatchDesc::QuiesceSpan span{base + 2048, 64, 0};
+    markPosted(batch, 0, 1);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 2048 + 1));
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region + 2048, 64));
+    // Adjacent, non-overlapping left side is idle.
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 2048));
+    // Adjacent right side is idle.
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region + 2048 + 64, 64));
+
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, UntrackRemovesBatchFromBusyScan) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    Transport::BatchDesc::QuiesceSpan span{reinterpret_cast<uintptr_t>(region),
+                                           64, 0};
+    markPosted(batch, 0, 1);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+    ASSERT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    UnregisterQuiesceTestPeer::untrack(mt, batch->id);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
     delete batch;
+}
+
+TEST(UnregisterQuiesce, MultiTaskBatchBusyUntilEveryTaskSettles) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch(/*tasks=*/2);
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    const auto base = reinterpret_cast<uintptr_t>(region);
+    Transport::BatchDesc::QuiesceSpan spans[2] = {
+        {base + 16, 32, 0},
+        {base + 256, 32, 1},
+    };
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, spans, 2);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    markSettled(batch, 0);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    markSettled(batch, 1);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+    EXPECT_TRUE(batch->quiesce_spans.empty());
+
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, WaitMemoryIdleTimesOutWhileInFlight) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    Transport::BatchDesc::QuiesceSpan span{
+        reinterpret_cast<uintptr_t>(region + 100), 50, 0};
+    markPosted(batch, 0, 1);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+
+    const auto st = UnregisterQuiesceTestPeer::waitIdle(mt, region, 4096,
+                                                        /*timeout_ms=*/20);
+    EXPECT_TRUE(st.IsBatchBusy());
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, WaitMemoryIdleSucceedsAfterInFlightSettles) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    Transport::BatchDesc::QuiesceSpan span{
+        reinterpret_cast<uintptr_t>(region + 100), 50, 0};
+    markPosted(batch, 0, 1);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+
+    std::atomic<bool> started{false};
+    std::thread settler([&] {
+        while (!started.load(std::memory_order_acquire)) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        markCompleted(batch, 0, /*ok=*/1, /*bad=*/0);
+    });
+
+    started.store(true, std::memory_order_release);
+    const auto st = UnregisterQuiesceTestPeer::waitIdle(mt, region, 4096,
+                                                        /*timeout_ms=*/2000);
+    settler.join();
+    EXPECT_TRUE(st.ok());
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, WaitMemoryIdleOkWhenAlreadyIdle) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    alignas(4096) unsigned char region[4096];
+    const auto st =
+        UnregisterQuiesceTestPeer::waitIdle(mt, region, 4096, /*timeout_ms=*/0);
+    EXPECT_TRUE(st.ok());
+}
+
+TEST(UnregisterQuiesce, ConcurrentScansNeverMissLivePostedSpan) {
+    // After commit with slices still on the wire, shared-lock scanners plus
+    // the unique confirm path must never observe idle. This is the Type-2
+    // contract: unregister must not race past an in-flight WR.
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    const auto base = reinterpret_cast<uintptr_t>(region);
+    Transport::BatchDesc::QuiesceSpan span{base + 512, 256, 0};
+    markPosted(batch, 0, 1);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+
+    std::atomic<bool> start{false};
+    std::atomic<uint64_t> false_idle{0};
+    std::atomic<uint64_t> scans{0};
+    constexpr int kReaders = 4;
+    constexpr int kIters = 5000;
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int r = 0; r < kReaders; ++r) {
+        readers.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire)) {
+            }
+            for (int i = 0; i < kIters; ++i) {
+                if (!UnregisterQuiesceTestPeer::busy(mt, region, 4096)) {
+                    false_idle.fetch_add(1, std::memory_order_relaxed);
+                }
+                scans.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    start.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+
+    EXPECT_EQ(false_idle.load(), 0u);
+    EXPECT_EQ(scans.load(), static_cast<uint64_t>(kReaders * kIters));
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, PublishWindowsAreVisibleToConcurrentScanners) {
+    // Odd generation => begin..commit/cancel critical section is live.
+    // A scanner that samples the same odd generation must observe busy;
+    // otherwise shared-lock first pass + epoch confirm missed the publish.
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    const auto base = reinterpret_cast<uintptr_t>(region);
+    std::atomic<uint64_t> generation{0};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> false_idle{0};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint64_t g = generation.load(std::memory_order_acquire);
+                if ((g & 1ULL) == 0) continue;
+                const bool busy =
+                    UnregisterQuiesceTestPeer::busy(mt, region, 4096);
+                if (!busy && generation.load(std::memory_order_acquire) == g) {
+                    false_idle.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    for (int i = 0; i < 150; ++i) {
+        UnregisterQuiesceTestPeer::begin(mt, batch->id);
+        generation.store(static_cast<uint64_t>(i) * 2 + 1,
+                         std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+        Transport::BatchDesc::QuiesceSpan span{base + 64, 128, 0};
+        markPosted(batch, 0, 1);
+        UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+        // Close the "must be busy" window before completing the WR so
+        // concurrent scanners cannot sample odd+idle.
+        generation.store(static_cast<uint64_t>(i) * 2 + 2,
+                         std::memory_order_release);
+        markCompleted(batch, 0, /*ok=*/1, /*bad=*/0);
+        (void)UnregisterQuiesceTestPeer::busy(mt, region, 4096);
+        markPosted(batch, 0, 0);
+        markCompleted(batch, 0, 0, 0);
+        __atomic_store_n(&batch->task_list[0].quiesce_settled,
+                         static_cast<uint64_t>(0), __ATOMIC_RELEASE);
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+    EXPECT_EQ(false_idle.load(), 0u);
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, SettleHelperMarksTasksOffWire) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch(/*tasks=*/2);
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    const auto base = reinterpret_cast<uintptr_t>(region);
+    Transport::BatchDesc::QuiesceSpan spans[2] = {
+        {base, 16, 0},
+        {base + 32, 16, 1},
+    };
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, spans, 2);
+    ASSERT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    UnregisterQuiesceTestPeer::settle(mt, batch->id, /*task_base=*/0);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+    EXPECT_TRUE(batch->quiesce_spans.empty());
+
+    destroyBatch(mt, batch);
 }
 
 }  // namespace
