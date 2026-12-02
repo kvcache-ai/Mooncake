@@ -4,6 +4,7 @@ import errno
 import gc
 import os
 import sys
+import threading
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -94,6 +95,75 @@ def test_auto_and_manual_config_have_distinct_placement_contracts():
         replace(manual, shard_id=2)
     with pytest.raises(ValueError):
         replace(manual, group_id=None)
+
+
+def test_memfabric_gva_config_and_symmetric_layout(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
+    )
+    from engram.remote.memfabric_gva.layout import ShmLayout
+
+    config = remote_config(
+        backend="memfabric_gva",
+        memfabric_store_url="tcp://host:8570",
+        memfabric_shm_id=3,
+        memfabric_arch="a5",
+    )
+    assert config.memfabric_shm_id == 3
+    for change in (
+        {"memfabric_shm_id": 64},
+        {"memfabric_shm_id": True},
+        {"memfabric_arch": "a2"},
+        {"memfabric_store_url": ""},
+    ):
+        with pytest.raises(ValueError):
+            replace(config, **change)
+    with pytest.raises(ValueError):
+        replace(remote_config(), memfabric_shm_id=3)
+
+    tables = {name: {"num_rows": 3, "row_bytes": 264} for name in "abc"}
+    layout = ShmLayout(tables, {"a": 0, "b": 0, "c": 1}, 2, 2)
+    assert layout.world == 4
+    assert [layout.rank[name] for name in "abc"] == [0, 1, 2]
+    assert layout.local_size == 2 << 20
+    assert layout.stride == 1 << 30
+    assert layout.offset == {"a": 0, "b": 0, "c": 0}
+    assert layout.identity == ShmLayout(tables, {"c": 1, "a": 0, "b": 0}, 2, 2).identity
+    uneven = ShmLayout(
+        {
+            "a": {"num_rows": 2000, "row_bytes": 264},
+            "b": {"num_rows": 1, "row_bytes": 264},
+            "c": {"num_rows": 1000, "row_bytes": 264},
+        },
+        {"a": 0, "b": 0, "c": 0},
+        1,
+        2,
+    )
+    assert uneven.rank == {"a": 0, "b": 1, "c": 1}
+    with pytest.raises(ValueError, match="at most 1024"):
+        ShmLayout(tables, {"a": 0, "b": 0, "c": 1}, 64, 17)
+    with pytest.raises(ValueError, match="8192"):
+        ShmLayout({"a": {"num_rows": 1, "row_bytes": 8193}}, {"a": 0}, 1, 1)
+
+
+def test_remote_close_keeps_resources_when_peer_barrier_fails():
+    store = object.__new__(EngramStore)
+    store._lock = threading.RLock()
+    store._closed = False
+    store._cuda_lookups = {}
+    store._cuda_tables = {}
+    store._mappings = {}
+    backend = SimpleNamespace(close=lambda: (_ for _ in ()).throw(RuntimeError("peer")))
+    assignment = SimpleNamespace(close=lambda: None)
+    store._remote = backend
+    store._assignment = assignment
+    with pytest.raises(RuntimeError, match="peer"):
+        store.close()
+    assert store._remote is backend and store._assignment is assignment
+    assert not store._closed
+    backend.close = lambda: None
+    store.close()
+    assert store._closed
 
 
 @pytest.mark.parametrize("nic_filter", [None, "=mlx5_0", "=mlx5_0,mlx5_1"])
