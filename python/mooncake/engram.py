@@ -47,7 +47,6 @@ class EngramStoreConfig:
     timeout: float = 300
     memfabric_store_url: str | None = None
     memfabric_shm_id: int | None = None
-    memfabric_arch: str | None = None
     memfabric_start_store: bool = False
 
     def __post_init__(self):
@@ -67,15 +66,12 @@ class EngramStoreConfig:
                 or not 0 <= self.memfabric_shm_id < 64
             ):
                 raise ValueError("memfabric_shm_id must be in [0,64)")
-            if self.memfabric_arch not in ("a3", "a5"):
-                raise ValueError("memfabric_arch must be 'a3' or 'a5'")
         elif (
             any(
                 getattr(self, name) is not None
                 for name in (
                     "memfabric_store_url",
                     "memfabric_shm_id",
-                    "memfabric_arch",
                 )
             )
             or self.memfabric_start_store

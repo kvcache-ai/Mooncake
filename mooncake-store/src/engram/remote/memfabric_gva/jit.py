@@ -11,6 +11,26 @@ import tempfile
 from pathlib import Path
 
 
+def architecture_for_soc(soc_name):
+    """Map the SoC names recognized by MemFabric to AscendC targets."""
+    if "Ascend910_93" in soc_name:
+        return "a3"
+    if "Ascend910_95" in soc_name or "Ascend950" in soc_name:
+        return "a5"
+    raise RuntimeError(f"Unsupported MemFabric Engram SoC: {soc_name!r}")
+
+
+def detect_architecture():
+    """Read the current NPU's SoC after the caller selects its device."""
+    library = ctypes.CDLL("libascendcl.so")
+    library.aclrtGetSocName.argtypes = ()
+    library.aclrtGetSocName.restype = ctypes.c_char_p
+    name = library.aclrtGetSocName()
+    if not name:
+        raise RuntimeError("Cannot detect the current Ascend NPU SoC")
+    return architecture_for_soc(name.decode("ascii"))
+
+
 class Kernel:
     def __init__(self, path):
         library = self._library = ctypes.CDLL(str(path))

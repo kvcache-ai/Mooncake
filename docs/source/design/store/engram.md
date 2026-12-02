@@ -237,10 +237,11 @@ These checks validate functionality under the tested configurations.
 
 `backend="memfabric_gva"` uses MemFabric SHM's AICore MTE path to read
 immutable byte rows directly from the global HBM address. It targets A3
-supernodes and A5 nodes, and requires `memfabric_hybrid`, `torch_npu`, CANN's `bisheng` compiler, the
-MemFabric SHM device headers (`MEMFABRIC_HYBRID_HOME_PATH`), and a running
-MemFabric config store. The backend is compiled on first use for the selected
-architecture. It does not use TENT's host-initiated MemFabric GVA copy path.
+supernodes and A5 single nodes, and requires `memfabric_hybrid`, `torch_npu`,
+CANN's `bisheng` compiler, the MemFabric SHM device headers
+(`MEMFABRIC_HYBRID_HOME_PATH`), and a running MemFabric config store. The
+backend detects the current NPU SoC and compiles for its AscendC target on
+first use. It does not use TENT's host-initiated MemFabric GVA copy path.
 
 ```python
 config = EngramStoreConfig(
@@ -249,7 +250,7 @@ config = EngramStoreConfig(
     caller_id=local_caller_id, num_callers=local_caller_count,
     max_lookup_rows=maximum_submitted_ids,
     memfabric_store_url="tcp://config-store:8570",
-    memfabric_shm_id=layer_unique_id, memfabric_arch="a3",  # or "a5"
+    memfabric_shm_id=layer_unique_id,
 )
 store = EngramStore(tables=all_head_specs, namespace=layer_namespace, config=config)
 store.populate_and_sync(local_tables, table_owners=head_owners)
@@ -277,7 +278,8 @@ return the reachability bitmask from `topology_can_reach`, so the current
 backend does not verify MTE reachability at startup. See the
 [design RFC](https://github.com/kvcache-ai/Mooncake/issues/6038) for the
 provider choice and validation gates.
+
 On a configured A3/A5 node, run the opt-in smoke test with
-`MOONCAKE_TEST_ENGRAM_GVA=1`, `MOONCAKE_TEST_ENGRAM_GVA_STORE_URL`,
-`MOONCAKE_TEST_ENGRAM_GVA_ARCH`, and `MOONCAKE_MASTER` set:
+`MOONCAKE_TEST_ENGRAM_GVA=1`, `MOONCAKE_TEST_ENGRAM_GVA_STORE_URL`, and
+`MOONCAKE_MASTER` set:
 `pytest -q scripts/test_engram_memfabric_gva.py`.

@@ -102,24 +102,28 @@ def test_memfabric_gva_config_and_symmetric_layout(monkeypatch):
         str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
     )
     from engram.remote.memfabric_gva.layout import ShmLayout
+    from engram.remote.memfabric_gva.jit import architecture_for_soc
 
     config = remote_config(
         backend="memfabric_gva",
         memfabric_store_url="tcp://host:8570",
         memfabric_shm_id=3,
-        memfabric_arch="a5",
     )
     assert config.memfabric_shm_id == 3
     for change in (
         {"memfabric_shm_id": 64},
         {"memfabric_shm_id": True},
-        {"memfabric_arch": "a2"},
         {"memfabric_store_url": ""},
     ):
         with pytest.raises(ValueError):
             replace(config, **change)
     with pytest.raises(ValueError):
         replace(remote_config(), memfabric_shm_id=3)
+    assert architecture_for_soc("Ascend910_93") == "a3"
+    assert architecture_for_soc("Ascend910_95") == "a5"
+    assert architecture_for_soc("Ascend950") == "a5"
+    with pytest.raises(RuntimeError, match="Unsupported"):
+        architecture_for_soc("Ascend910B")
 
     tables = {name: {"num_rows": 3, "row_bytes": 264} for name in "abc"}
     layout = ShmLayout(tables, {"a": 0, "b": 0, "c": 1}, 2, 2)

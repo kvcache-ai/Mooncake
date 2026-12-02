@@ -19,7 +19,6 @@ def test_memfabric_gva_byte_rows_and_mask():
 
     assert os.environ.get("MOONCAKE_MASTER")
     store_url = os.environ["MOONCAKE_TEST_ENGRAM_GVA_STORE_URL"]
-    architecture = os.environ["MOONCAKE_TEST_ENGRAM_GVA_ARCH"]
     torch.npu.set_device(0)
     rows = np.arange(3 * 264, dtype=np.uint8).reshape(3, 264)
     config = EngramStoreConfig(
@@ -35,7 +34,6 @@ def test_memfabric_gva_byte_rows_and_mask():
         max_lookup_rows=3,
         memfabric_store_url=store_url,
         memfabric_shm_id=int(os.environ.get("MOONCAKE_TEST_ENGRAM_GVA_SHM_ID", "0")),
-        memfabric_arch=architecture,
         memfabric_start_store=os.environ.get("MOONCAKE_TEST_ENGRAM_GVA_START_STORE")
         == "1",
     )

@@ -58,14 +58,15 @@ class MemFabricGvaBackend:
     def _initialize(self, local_tables, config, namespace, timeout):
         import torch
 
-        from .jit import load_kernel
+        from .jit import detect_architecture, load_kernel
 
-        self.kernel = load_kernel(config.memfabric_arch)
+        architecture = detect_architecture()
+        self.kernel = load_kernel(architecture)
         rendezvous = self.assignment.rendezvous(namespace, "memfabric_gva", timeout)
         identity = [
             self.layout.identity,
             config.memfabric_shm_id,
-            config.memfabric_arch,
+            architecture,
         ]
         rendezvous.publish(f"layout/{self.rank}", identity)
         for rank in range(self.layout.world):
