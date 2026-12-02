@@ -93,6 +93,12 @@ struct GlobalConfig {
     int retry_cnt = 9;
     int auto_gid_max_retries = 2;
     int handshake_listen_backlog = 128;
+    // Threads that serve accepted handshake connections. Each passive
+    // handshake occupies a thread while it reads the request, runs the
+    // callback (QP setup for RDMA) and waits for the peer to close, so a
+    // single thread serializes connection bursts. Override via
+    // MC_HANDSHAKE_WORKER_THREADS (1 to 256; 1 serves connections serially).
+    int handshake_worker_threads = 8;
     // Connect timeout (seconds) for outbound handshake-port RPCs (QP
     // handshake, probe, notify, metadata exchange). A plain blocking
     // connect() has no deadline: to an unroutable address (e.g. a
