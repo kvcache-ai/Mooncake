@@ -1601,12 +1601,16 @@ void* MultiTransport::getBaseAddr() {
 void MultiTransport::trackLiveBatch(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::lock_guard<std::mutex> guard(shard.mu);
+    // Bump before the insert so a concurrent memoryBusy that already
+    // scanned this shard observes the epoch change under the confirm locks.
+    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     shard.batches.insert(batch_id);
 }
 
 void MultiTransport::untrackLiveBatch(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::lock_guard<std::mutex> guard(shard.mu);
+    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     shard.batches.erase(batch_id);
 }
 
@@ -1646,7 +1650,7 @@ void MultiTransport::cancelQuiescePublish(BatchID batch_id) {
 }
 
 bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
-                                             size_t length) const {
+                                             size_t length) {
     if (!batch_id || batch_id == (BatchID)ERR_MEMORY) return false;
     auto& batch_desc = *((BatchDesc*)(batch_id));
     // Caller holds this batch's shard lock. A submit in progress has not
@@ -1655,7 +1659,11 @@ bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
     if (batch_desc.quiesce_publishing) return true;
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(addr);
     const uintptr_t a1 = length ? (a0 + length) : (a0 + 1);
-    for (const auto& span : batch_desc.quiesce_spans) {
+    auto& spans = batch_desc.quiesce_spans;
+    size_t keep = 0;
+    bool hit = false;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto span = spans[i];
         if (span.task_index >= batch_desc.task_list.size()) continue;
         const auto& task = batch_desc.task_list[span.task_index];
         // Slice counters and quiesce_settled are only published with atomic
@@ -1675,30 +1683,37 @@ bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
             on_wire = ok + bad < posted;
         }
         if (!on_wire) continue;
+        spans[keep++] = span;
         const uintptr_t s1 = span.addr + (span.length ? span.length : 1);
-        if (span.addr < a1 && a0 < s1) return true;
+        if (span.addr < a1 && a0 < s1) hit = true;
     }
-    return false;
+    if (keep != spans.size()) spans.resize(keep);
+    return hit;
 }
 
-bool MultiTransport::memoryBusy(void* addr, size_t length) const {
-    auto shard_hits = [&](const LiveBatchShard& shard) {
+bool MultiTransport::memoryBusy(void* addr, size_t length) {
+    const uint64_t epoch_before =
+        live_batch_epoch_.load(std::memory_order_acquire);
+    auto shard_hits = [&](LiveBatchShard& shard) {
         for (BatchID batch_id : shard.batches) {
             if (memoryReferencedByBatch(batch_id, addr, length)) return true;
         }
         return false;
     };
-    for (const auto& shard : live_batch_shards_) {
+    for (auto& shard : live_batch_shards_) {
         std::lock_guard<std::mutex> guard(shard.mu);
         if (shard_hits(shard)) return true;
     }
-    // A batch can land in a shard we already released. Confirm once while
-    // holding every shard in index order (same order as any other full scan).
+    // Hold every shard so track/untrack cannot race the epoch check. An
+    // unchanged epoch means the first pass already saw every live batch.
     std::unique_lock<std::mutex> locks[kLiveBatchShards];
     for (size_t i = 0; i < kLiveBatchShards; ++i) {
         locks[i] = std::unique_lock<std::mutex>(live_batch_shards_[i].mu);
     }
-    for (const auto& shard : live_batch_shards_) {
+    if (live_batch_epoch_.load(std::memory_order_relaxed) == epoch_before) {
+        return false;
+    }
+    for (auto& shard : live_batch_shards_) {
         if (shard_hits(shard)) return true;
     }
     return false;

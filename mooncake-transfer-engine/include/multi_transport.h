@@ -184,11 +184,12 @@ class MultiTransport {
 
     void trackLiveBatch(BatchID batch_id);
     void untrackLiveBatch(BatchID batch_id);
-    bool memoryReferencedByBatch(BatchID batch_id, void *addr,
-                                 size_t length) const;
-    // Scans live batches. A clean result is confirmed under every shard
-    // lock so a batch inserted into an already-scanned shard is not missed.
-    bool memoryBusy(void *addr, size_t length) const;
+    // Caller holds this batch's shard lock. Settled spans are dropped here
+    // so later unregister scans do not walk finished transfers.
+    bool memoryReferencedByBatch(BatchID batch_id, void *addr, size_t length);
+    // Scans live batches. After a clean first pass, takes every shard lock
+    // and skips the second walk when live_batch_epoch_ is unchanged.
+    bool memoryBusy(void *addr, size_t length);
 
     // Stop a future or already-published event record from being delivered.
     // Does not delete the batch.
@@ -222,6 +223,9 @@ class MultiTransport {
         std::unordered_set<BatchID> batches;
     };
     std::array<LiveBatchShard, kLiveBatchShards> live_batch_shards_{};
+    // Bumped on track/untrack before membership changes. memoryBusy uses
+    // it under the all-shard confirm locks to skip a second walk.
+    std::atomic<uint64_t> live_batch_epoch_{0};
     // BatchID is a BatchDesc address. Drop alignment bits and mix the
     // rest so 16-byte allocation does not collapse onto 4 of 64 shards.
     static size_t liveBatchShard(BatchID batch_id) {

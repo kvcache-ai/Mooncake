@@ -44,7 +44,7 @@ class UnregisterQuiesceTestPeer {
         return mt.memoryReferencedByBatch(batch_id, addr, length);
     }
 
-    static bool busy(const MultiTransport& mt, void* addr, size_t length) {
+    static bool busy(MultiTransport& mt, void* addr, size_t length) {
         return mt.memoryBusy(addr, length);
     }
 };
@@ -156,6 +156,28 @@ TEST(UnregisterQuiesce, AlignedBatchAddressesSpreadAcrossShards) {
     }
     for (auto* batch : batches) delete batch;
     EXPECT_GT(buckets.size(), 4u);
+}
+
+TEST(UnregisterQuiesce, SettledSpansArePrunedAndNoLongerBusy) {
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    const auto base = reinterpret_cast<uintptr_t>(region);
+    Transport::BatchDesc::QuiesceSpan span{base + 16, 32, 0};
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+    ASSERT_EQ(batch->quiesce_spans.size(), 1u);
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    // Submit returned with no slices posted: settled and idle.
+    __atomic_store_n(&batch->task_list[0].quiesce_settled,
+                     static_cast<uint64_t>(1), __ATOMIC_RELEASE);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+    EXPECT_TRUE(batch->quiesce_spans.empty());
+
+    delete batch;
 }
 
 }  // namespace
