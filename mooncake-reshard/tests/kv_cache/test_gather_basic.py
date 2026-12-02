@@ -164,3 +164,55 @@ def test_bounded_caches_evict_and_reread_fingerprints():
             )
         assert decode.call_count == plan.call_count == 66
         assert len(reader._cache) == len(reader._plans) == 64
+
+
+def test_gather_encoding_stops_at_its_body_limit(monkeypatch):
+    from mooncake.reshard.kv_cache._store import serde
+
+    geo = ObjectGeometry((1,), 1, (1,), (ByteSlice((0,), (1,), 0, (1,)),))
+    canonical = serde.encode_geometry(geo)
+    monkeypatch.setattr(serde, "_MAX_BODY", len(canonical))
+    header = encode_gather_object_header(geo)
+    assert (
+        header[gather._PREFIX.size : gather._PREFIX.size + len(canonical)] == canonical
+    )
+    monkeypatch.setattr(serde, "_MAX_BODY", len(canonical) - 1)
+    with pytest.raises(ValueError, match="encoding exceeds"):
+        encode_gather_object_header(geo)
+    assert serde.encode_geometry(geo) == canonical
+
+
+def test_recommended_scratch_reads_max_manifest_in_one_body_request():
+    import hashlib
+
+    from mooncake.reshard.kv_cache import GATHER_HEADER_BYTES, encode_geometry
+    from mooncake.reshard.kv_cache._store import serde
+
+    geo = ObjectGeometry((1,), 1, (1,), (ByteSlice((0,), (1,), 0, (1,)),))
+    # JSON permits trailing whitespace. Exercise the real wire ceiling while
+    # keeping the test geometry small and the expected payload unambiguous.
+    body = encode_geometry(geo).ljust(serde._MAX_BODY, b" ")
+    prefix = gather._PREFIX.pack(b"MCOB", len(body), hashlib.sha256(body).digest())
+    key = "large"
+    store = Store({key: prefix + body + b"x"})
+    pool = bytearray(1)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(pool))
+    binding = StoreReadTarget(geo, ptr)
+    with pytest.raises(ValueError, match="insufficient"):
+        GatherPageReader(store, binding, bytearray(GATHER_HEADER_BYTES - 1))
+    assert GatherPageReader.scratch_bytes(30000) == 30000 * gather._PREFIX.size
+    reader = GatherPageReader(
+        store, binding, bytearray(GatherPageReader.scratch_bytes(1))
+    )
+    with patch.object(
+        store,
+        "get_into_ranges_from_snapshot",
+        wraps=store.get_into_ranges_from_snapshot,
+    ) as read:
+        assert reader.batch_get_into([key], [ptr], [1]) == [1]
+        assert [call.args[5] for call in read.call_args_list] == [
+            [[[len(prefix)]]],
+            [[[len(body)]]],
+            [[[1]], [[len(prefix)]]],
+        ]
+    assert pool == b"x"

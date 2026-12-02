@@ -367,10 +367,8 @@ remain untouched. One operation covers one resource, so a hybrid request with
 K/V, convolution and recurrent state needs a framework-level completion barrier
 across those resources.
 
-These extensions apply to runtime-to-runtime transfers. Store reshard currently
-accepts only `(KEY, VALUE)` with an `NHD` descriptor and rejects state resources
-and `NHD_STRIDED` descriptors. Existing K/V model-domain keys, Store layout and
-manifest identities, and JSON encodings are preserved.
+These component and layout contracts apply to runtime-to-runtime transfers.
+For ordinary Store objects, see [Gather restore](#gather-restore-from-an-ordinary-store-object).
 
 The KV-cache implementation is split by responsibility:
 
@@ -393,6 +391,108 @@ maps target DP ranks round-robin over the source placement's available DP ranks.
 public JSON APIs. Their wire format contains only canonical fields, and
 deserialization rejects alternate field names rather than translating
 framework-specific input.
+
+## Gather restore from an ordinary Store object
+
+A writer can publish a logical KV page under one ordinary Store key. The
+framework chooses the key and gathers its source ranks' bytes in the declared
+extent order. The value contains a 40-byte prefix (magic, manifest length and
+SHA-256 of the manifest), a JSON source manifest, padding to an 8-byte boundary,
+and the concatenated payload. Separate K and V keys can use the same layout.
+
+This is an alternative write path for deployments with ordinary Store put and
+snapshot range reads. It trades writer-side assembly and a manifest in every
+page for self-contained restore: a consumer can discover the layout from the
+page alone after the writer exits. The writer publishes only after assembling
+all contributions. RFC #4719 proposes independent per-rank Part writes, a
+shared content-addressed manifest referenced by each page of that layout, and
+visibility after every required Part completes. Its multipart dependency and
+publication protocol are separate from this Gather API.
+[Store KV reshard RFC](https://github.com/kvcache-ai/Mooncake/issues/4719) ·
+[Multipart RFC](https://github.com/kvcache-ai/Mooncake/issues/4366)
+
+### Describe, publish and restore
+
+The adapters must agree on logical axis order, global shape, element width and
+byte representation. Each `ByteSlice` maps a logical box to an extent, a byte
+offset and byte strides. The source must cover the complete logical object.
+The target may select just the portion owned by its rank.
+
+For example, consider a logical tensor with rows `abcd` and `efgh`. Two source
+ranks own two columns each, and export `abef` and `cdgh`. A target wants the
+middle two columns in column-major order.
+
+```python
+from contextlib import ExitStack
+import ctypes
+
+from mooncake.reshard.kv_cache import (
+    ByteSlice, GatherPageReader, ObjectGeometry, StoreReadTarget,
+    encode_gather_object_header, plan_byte_ranges,
+)
+
+source = ObjectGeometry(
+    shape=(2, 4), element_bytes=1, part_sizes=(4, 4),
+    slices=(
+        ByteSlice(origin=(0, 0), shape=(2, 2), offset=0, strides=(2, 1), extent=0),
+        ByteSlice(origin=(0, 2), shape=(2, 2), offset=0, strides=(2, 1), extent=1),
+    ),
+)
+target = ObjectGeometry(
+    shape=(2, 4), element_bytes=1, part_sizes=(4,),
+    slices=(ByteSlice(origin=(0, 1), shape=(2, 2), offset=0, strides=(1, 2)),),
+)
+# Optional: inspect the per-extent transfers before serialization.
+ranges = plan_byte_ranges(source, target)
+key = "example/columns/page-0"
+value = encode_gather_object_header(source) + b"abef" + b"cdgh"
+assert store.put(key, value) == 0  # store is an initialized Store client
+
+slot = bytearray(4)
+scratch = bytearray(GatherPageReader.scratch_bytes(1))
+with ExitStack() as registrations:
+    for buf in (slot, scratch):
+        address = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        if store.register_buffer(address, len(buf)) != 0:
+            raise RuntimeError("buffer registration failed")
+        registrations.callback(store.unregister_buffer, address)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(slot))
+    binding = StoreReadTarget(target, ptr)
+    reader = GatherPageReader(store, binding, scratch)
+    assert reader.batch_get_into([key], [ptr], [len(slot)]) == [4]
+    assert slot == b"bfcg"
+```
+
+Each `StoreReadTarget` covers exactly one registered extent. Each
+`batch_get_into` call selects one binding; use separate calls for a target
+spread across several registrations. Keep the target and writable scratch
+registered through the synchronous call. `scratch_bytes(batch_pages)`
+reserves room for the batch prefixes or a maximum-size manifest (1 MiB),
+whichever is larger. A smaller caller-provided buffer is supported down to
+the hard minimum of 4 KiB. Such a buffer, or a smaller transfer byte budget,
+may require multiple reads for a cold manifest.
+
+The reader looks up the page prefix in a snapshot, caches verified manifests
+by fingerprint and range plans by fingerprint plus binding. It confirms each
+page against its prefix and actual completed lengths, returning useful bytes
+for each complete page and `-1` for the first incomplete page and the remaining
+suffix. `GatherPageReader` understands the serialized page format. The Store
+mechanism in `mooncake-store/include/gather_read.h` operates below the range API
+and can optimize the physical transfer independently.
+
+### Migration from PR #4762
+
+This is a breaking change for the Store-specific exports from
+`mooncake.reshard.kv_cache`. Runtime-to-runtime APIs keep their existing
+interfaces.
+
+| Previous Store API | Migration |
+|---|---|
+| `KVCacheStoreFormat`, `KVCacheStoreShard`, `KVCacheStoreFragment`, `KVCacheStoreLayout`, `KVCacheStoreManifest` | Supply the axis convention in the adapter and express the source with `ByteSlice` and `ObjectGeometry`. |
+| `KVCacheStoreRuntimeBinding` | Use `StoreReadTarget` with the target geometry and registered base address. |
+| `KVCacheStoreLoadPlan`, `KVCacheStoreLoadRange`, `plan_kv_cache_store_load` | Inspect `plan_byte_ranges()` or restore directly with `GatherPageReader.batch_get_into()`. |
+| `KVCacheStoreUploadPlan`, `plan_kv_cache_store_upload`, `KVCacheStorePlanningLimits` | The framework assembles and publishes the page; `plan_byte_ranges(max_ranges=...)` and the reader's batch budgets bound read planning and submission. |
+| `kv_cache_store_layout_to_json`, `kv_cache_store_layout_from_json`, `kv_cache_store_manifest_to_json`, `kv_cache_store_manifest_from_json` | Use `encode_geometry` / `decode_geometry` for standalone geometry and `encode_gather_object_header` for a Gather value. Use distinct keys when migrating existing caches to the new wire format. |
 
 ## Weight reshard CPU overhead
 

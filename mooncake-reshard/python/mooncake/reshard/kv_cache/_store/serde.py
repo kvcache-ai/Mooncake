@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 from itertools import accumulate, groupby
 from typing import cast
 
 from .manifest import _MAX_SLICES, ByteSlice, ObjectGeometry, integer
 
 _MAX_ENCODING = 16 << 20
+_PREFIX = struct.Struct("!4sI32s")
+_MAGIC = b"MCOB"
+_MAX_BODY = 1 << 20
+
+
+def _payload_start(length: int) -> int:
+    return (_PREFIX.size + length + 7) // 8 * 8
 
 
 def encode_geometry(layout: ObjectGeometry, *, flatten: bool = False) -> bytes:
@@ -27,12 +36,29 @@ def encode_geometry(layout: ObjectGeometry, *, flatten: bool = False) -> bytes:
             for s in pieces
         ]
         groups.append([shape, strides, rows])
-    body = json.dumps(
-        [layout.shape, layout.element_bytes, n, groups], separators=(",", ":")
-    ).encode()
-    if len(body) > _MAX_ENCODING:
-        raise ValueError("geometry encoding exceeds size limit")
-    return body
+    # Only integers and arrays are emitted, so each JSON character is one byte.
+    limit = _MAX_BODY if flatten else _MAX_ENCODING
+    body = bytearray()
+    encoder = json.JSONEncoder(separators=(",", ":"))
+    for chunk in encoder.iterencode([layout.shape, layout.element_bytes, n, groups]):
+        if len(chunk) > limit - len(body):
+            raise ValueError("geometry encoding exceeds size limit")
+        body.extend(chunk.encode("ascii"))
+    return bytes(body)
+
+
+def encode_gather_object_header(layout: ObjectGeometry) -> bytes:
+    """Encode the flattened geometry and pad the header to the payload boundary."""
+    body = encode_geometry(layout, flatten=True)
+    prefix = _PREFIX.pack(_MAGIC, len(body), hashlib.sha256(body).digest())
+    return (prefix + body).ljust(_payload_start(len(body)), b"\0")
+
+
+def unpack_gather_prefix(prefix: bytes) -> tuple[int, bytes]:
+    magic, length, fingerprint = _PREFIX.unpack(prefix)
+    if magic != _MAGIC or not 0 < length <= _MAX_BODY:
+        raise ValueError("invalid Gather object prefix")
+    return length, fingerprint
 
 
 def _array(v: object, limit: int = _MAX_SLICES) -> list[object]:

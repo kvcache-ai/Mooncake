@@ -63,8 +63,10 @@ def test_separate_plane_and_interleaved_cell(order, reverse):
             data = [bytearray([211]) * n for n in geometry.part_sizes]
             for tile in geometry.slices:
                 for rel in product(*map(range, tile.shape)):
-                    l, t, h, d = (a + b for a, b in zip(tile.origin, rel, strict=True))
-                    word = (1000 * plane + 100 * l + 20 * t + 3 * h + d).to_bytes(
+                    layer, t, h, d = (
+                        a + b for a, b in zip(tile.origin, rel, strict=True)
+                    )
+                    word = (1000 * plane + 100 * layer + 20 * t + 3 * h + d).to_bytes(
                         2, "little"
                     )
                     off = tile.offset + sum(

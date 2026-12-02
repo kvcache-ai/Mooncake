@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
-import struct
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,25 +14,15 @@ from typing import NamedTuple, Protocol
 
 from .manifest import ObjectGeometry, disjoint, integer
 from .planner import plan_byte_ranges
-from .serde import decode_geometry, encode_geometry
+from .serde import (
+    _MAX_BODY,
+    _PREFIX,
+    _payload_start,
+    decode_geometry,
+    unpack_gather_prefix,
+)
 
-GATHER_HEADER_BYTES = 4096  # Scratch recommendation, independent of the on-wire header.
-_PREFIX = struct.Struct("!4sI32s")
-_MAGIC = b"MCOB"
-_MAX_BODY = 1 << 20
-
-
-def _payload_start(length: int) -> int:
-    return (_PREFIX.size + length + 7) // 8 * 8
-
-
-def encode_gather_object_header(layout: ObjectGeometry) -> bytes:
-    """Flatten the rank contributions into one ordinary object with anonymous tensor planes."""
-    body = encode_geometry(layout, flatten=True)
-    if len(body) > _MAX_BODY:
-        raise ValueError("Gather manifest exceeds header limit")
-    prefix = _PREFIX.pack(_MAGIC, len(body), hashlib.sha256(body).digest())
-    return (prefix + body).ljust(_payload_start(len(body)), b"\0")
+GATHER_HEADER_BYTES = 4096  # Minimum registered scratch size, in bytes.
 
 
 @dataclass(frozen=True, eq=False)
@@ -90,8 +79,9 @@ class GatherPageReader:
 
     @staticmethod
     def scratch_bytes(batch_pages: int) -> int:
+        """Size a registered workspace for all prefixes or one maximum-size manifest."""
         return max(
-            GATHER_HEADER_BYTES,
+            _MAX_BODY,
             integer(batch_pages, "batch pages", minimum=1) * _PREFIX.size,
         )
 
@@ -131,9 +121,7 @@ class GatherPageReader:
         if cached is not None:
             self._cache.move_to_end(prefix)
             return cached
-        magic, n, fingerprint = _PREFIX.unpack(prefix)
-        if magic != _MAGIC or not 0 < n <= _MAX_BODY:
-            raise ValueError("invalid Gather object prefix")
+        n, fingerprint = unpack_gather_prefix(prefix)
         body = bytearray()
         while len(body) < n:
             length = min(n - len(body), len(self._scratch), self._max_batch_bytes)

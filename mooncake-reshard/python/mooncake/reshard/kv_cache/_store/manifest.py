@@ -9,6 +9,7 @@ from itertools import product
 from math import prod
 
 from ...geometry import box_contains, boxes_overlap
+from ..types import require_integer
 
 _MAX_SLICES = 100_000
 _MAX_RUNS = 1_000_000
@@ -16,9 +17,10 @@ _MAX_BYTES = 1 << 40
 
 
 def integer(value: object, name: str, minimum: int = 0) -> int:
-    if type(value) is not int or not minimum <= value <= (1 << 63) - 1:
+    result = require_integer(value, name, minimum=minimum)
+    if result > (1 << 63) - 1:
         raise ValueError(f"invalid {name}")
-    return value
+    return result
 
 
 def _axis_tuple(value: Sequence[int], name: str, minimum: int) -> tuple[int, ...]:

@@ -19,8 +19,8 @@ def packed_steps(shape, order):
 
 
 def value(coord):
-    l, t, h, d = coord
-    return (1000 * l + 100 * t + 10 * h + d).to_bytes(2, "little")
+    layer, t, h, d = coord
+    return (1000 * layer + 100 * t + 10 * h + d).to_bytes(2, "little")
 
 
 def build(order, boxes, *, pad=0, fill=True):
@@ -43,4 +43,4 @@ def build(order, boxes, *, pad=0, fill=True):
 SOURCE = [
     ((start, 0, 0, 0), (count, 4, 4, 2)) for start, count in ((0, 1), (1, 2), (3, 1))
 ]
-TARGET = [((l, 0, h, 0), (2, 4, 2, 2)) for l in (0, 2) for h in (0, 2)]
+TARGET = [((layer, 0, h, 0), (2, 4, 2, 2)) for layer in (0, 2) for h in (0, 2)]
