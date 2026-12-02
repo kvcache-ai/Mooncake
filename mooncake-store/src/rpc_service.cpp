@@ -76,6 +76,19 @@ auto WithWriteTenant(std::string_view raw, bool enable_multi_tenants, Fn&& fn) {
     return std::invoke(std::forward<Fn>(fn), tenant_id.value());
 }
 
+template <typename Fn>
+auto WithWriteTenantBatch(std::string_view raw, bool enable_multi_tenants,
+                          size_t result_count, Fn&& fn) {
+    using Results = std::invoke_result_t<Fn, const TenantId&>;
+    auto tenant_id = ResolveTenantIdForWrite(raw, enable_multi_tenants);
+    if (!tenant_id) {
+        using Result = typename Results::value_type;
+        return Results(result_count,
+                       Result(tl::make_unexpected(tenant_id.error())));
+    }
+    return std::invoke(std::forward<Fn>(fn), tenant_id.value());
+}
+
 template <typename Request>
 void BindWeightRequestTenant(Request& request, const TenantId& tenant_id) {
     if constexpr (requires { request.identity.tenant_id; }) {
@@ -241,45 +254,15 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchProbeKey(
     const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchProbeKey");
-    const size_t total_keys = keys.size();
-    timer.LogRequest("keys_count=", total_keys);
-    const bool record_exist_metrics =
-        (policy.lease_mode == ProbeLeaseMode::AllHits);
-    if (record_exist_metrics) {
-        MasterMetricManager::instance().inc_batch_exist_key_requests(
-            total_keys);
-    }
+    timer.LogRequest("keys_count=", keys.size());
 
-    auto result = WithRequestTenantBatch(
+    return WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
             return master_service_.BatchProbeKey(policy, keys,
                                                  resolved_tenant_id);
         });
-
-    if (record_exist_metrics) {
-        size_t failure_count = 0;
-        for (size_t i = 0; i < result.size(); ++i) {
-            if (!result[i].has_value()) {
-                failure_count++;
-                LOG(ERROR) << "BatchProbeKey(AllHits) failed for key[" << i
-                           << "] '" << keys[i]
-                           << "': " << toString(result[i].error());
-            }
-        }
-        if (failure_count == total_keys) {
-            MasterMetricManager::instance().inc_batch_exist_key_failures(
-                failure_count);
-        } else if (failure_count != 0) {
-            MasterMetricManager::instance().inc_batch_exist_key_partial_success(
-                failure_count);
-        }
-        timer.LogResponse("total=", result.size(),
-                          ", success=", result.size() - failure_count,
-                          ", failures=", failure_count);
-    }
-    return result;
 }
 
 tl::expected<
@@ -510,183 +493,93 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
 }
 
-std::vector<tl::expected<GetReplicaResponse, ErrorCode>>
-WrappedMasterService::BatchGetReplicaListV2(
-    const std::string& tenant_id,
-    const std::vector<GetReplicaRequest>& requests) {
-    ScopedVLogTimer timer(1, "BatchGetReplicaListV2");
-    const size_t total_requests = requests.size();
-    timer.LogRequest("requests_count=", total_requests);
-    MasterMetricManager::instance().inc_batch_get_replica_list_requests(
-        total_requests);
-
-    auto results = WithRequestTenantBatch(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        requests.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchGetReplicaList(resolved_tenant_id,
-                                                       requests);
-        });
-
-    size_t failure_count = 0;
-    for (size_t i = 0; i < results.size(); ++i) {
-        if (!results[i].has_value()) {
-            failure_count++;
-            auto error = results[i].error();
-            if (error == ErrorCode::OBJECT_NOT_FOUND ||
-                error == ErrorCode::REPLICA_IS_NOT_READY) {
-                VLOG(1) << "BatchGetReplicaListV2 failed for key[" << i << "] '"
-                        << requests[i].key << "': " << toString(error);
-            } else {
-                LOG(ERROR) << "BatchGetReplicaListV2 failed for key[" << i
-                           << "] '" << requests[i].key
-                           << "': " << toString(error);
-            }
-        }
-    }
-
-    if (failure_count == total_requests) {
-        MasterMetricManager::instance().inc_batch_get_replica_list_failures(
-            failure_count);
-    } else if (failure_count != 0) {
-        MasterMetricManager::instance()
-            .inc_batch_get_replica_list_partial_success(failure_count);
-    }
-
-    timer.LogResponse("total=", results.size(),
-                      ", success=", results.size() - failure_count,
-                      ", failures=", failure_count);
-    return results;
-}
-
-std::vector<tl::expected<PutStartResponse, ErrorCode>>
-WrappedMasterService::BatchPutStartV2(const UUID& client_id,
-                                      const std::string& tenant_id,
-                                      const std::vector<PutStartItem>& items,
-                                      const ReplicateConfig& config) {
-    ScopedVLogTimer timer(1, "BatchPutStartV2");
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+WrappedMasterService::BatchPiecePutStart(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutStartItem>& items,
+    const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "BatchPiecePutStart");
     const size_t total_items = items.size();
     timer.LogRequest("client_id=", client_id, ", items_count=", total_items);
-    MasterMetricManager::instance().inc_batch_put_start_requests(total_items);
 
-    std::vector<tl::expected<PutStartResponse, ErrorCode>> results;
-    auto resolved = ResolveTenantIdForWrite(
-        tenant_id, master_service_.IsTenantQuotaEnabled());
-    if (!resolved) {
-        results.assign(items.size(), tl::make_unexpected(resolved.error()));
-    } else {
-        results =
-            master_service_.BatchPutStart(client_id, *resolved, items, config);
-    }
+    auto results = WithWriteTenantBatch(
+        tenant_id, master_service_.IsTenantQuotaEnabled(), items.size(),
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPiecePutStart(
+                client_id, resolved_tenant_id, items, config);
+        });
 
-    size_t failure_count = 0;
-    int64_t already_exists_count = 0;
+    MasterMetricManager::BatchPutStartOutcome outcome{
+        .total_items = total_items,
+    };
     int no_available_handle_count = 0;
     for (size_t i = 0; i < results.size(); ++i) {
         if (!results[i].has_value()) {
-            failure_count++;
-            auto error = results[i].error();
+            ++outcome.failed_items;
+            const auto error = results[i].error();
             if (error == ErrorCode::OBJECT_ALREADY_EXISTS) {
-                ++already_exists_count;
+                ++outcome.already_exists_items;
             } else if (error == ErrorCode::NO_AVAILABLE_HANDLE) {
-                no_available_handle_count++;
+                ++no_available_handle_count;
             } else {
-                LOG(ERROR) << "BatchPutStartV2 failed for key[" << i << "] '"
+                LOG(ERROR) << "BatchPiecePutStart failed for key[" << i << "] '"
                            << items[i].key << "': " << toString(error);
             }
         }
     }
 
-    MasterMetricManager::instance().inc_batch_put_start_object_already_exists(
-        already_exists_count);
+    MasterMetricManager::instance().record_batch_put_start(outcome);
     if (no_available_handle_count > 0) {
-        LOG(WARNING) << "BatchPutStartV2 failed for "
+        LOG(WARNING) << "BatchPiecePutStart failed for "
                      << no_available_handle_count << " keys"
                      << PUT_NO_SPACE_HELPER_STR;
     }
-    if (failure_count == total_items) {
-        MasterMetricManager::instance().inc_batch_put_start_failures(
-            failure_count);
-    } else if (failure_count != 0) {
-        MasterMetricManager::instance().inc_batch_put_start_partial_success(
-            failure_count);
-    }
 
     timer.LogResponse("total=", results.size(),
-                      ", success=", results.size() - failure_count,
-                      ", failures=", failure_count);
+                      ", success=", results.size() - outcome.failed_items,
+                      ", failures=", outcome.failed_items);
     return results;
 }
 
-std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutFinish(
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchPiecePutFinish(
     const UUID& client_id, const std::string& tenant_id,
-    const std::vector<PutFinishRequest>& requests) {
-    ScopedVLogTimer timer(1, "BatchPutFinish");
-    size_t commit_total = 0;
-    size_t abort_total = 0;
-    for (const auto& req : requests) {
-        if (req.commit) {
-            ++commit_total;
-        } else {
-            ++abort_total;
-        }
-    }
-    timer.LogRequest("client_id=", client_id,
-                     ", requests_count=", requests.size(),
-                     ", commits=", commit_total, ", aborts=", abort_total);
-    if (commit_total > 0) {
-        MasterMetricManager::instance().inc_batch_put_end_requests(
-            commit_total);
-    }
-    if (abort_total > 0) {
-        MasterMetricManager::instance().inc_batch_put_revoke_requests(
-            abort_total);
-    }
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "BatchPiecePutFinish");
+    timer.LogRequest("client_id=", client_id, ", items_count=", items.size());
 
     auto results = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
-        requests.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchPutFinish(client_id, resolved_tenant_id,
-                                                  requests);
+        items.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchPiecePutFinish(
+                client_id, resolved_tenant_id, items);
         });
 
-    size_t commit_failures = 0;
-    size_t abort_failures = 0;
+    MasterMetricManager::BatchPutFinishOutcome outcome{};
     for (size_t i = 0; i < results.size(); ++i) {
+        if (items[i].commit) {
+            ++outcome.commit_items;
+        } else {
+            ++outcome.abort_items;
+        }
         if (!results[i].has_value()) {
-            if (requests[i].commit) {
-                ++commit_failures;
+            if (items[i].commit) {
+                ++outcome.commit_failed_items;
             } else {
-                ++abort_failures;
+                ++outcome.abort_failed_items;
             }
-            LOG(ERROR) << "BatchPutFinish("
-                       << (requests[i].commit ? "commit" : "abort")
+            LOG(ERROR) << "BatchPiecePutFinish("
+                       << (items[i].commit ? "commit" : "abort")
                        << ") failed for key[" << i << "] '"
-                       << requests[i].token.key
+                       << items[i].token.key
                        << "': " << toString(results[i].error());
         }
     }
-    if (commit_total > 0) {
-        if (commit_failures == commit_total) {
-            MasterMetricManager::instance().inc_batch_put_end_failures(
-                commit_failures);
-        } else if (commit_failures != 0) {
-            MasterMetricManager::instance().inc_batch_put_end_partial_success(
-                commit_failures);
-        }
-    }
-    if (abort_total > 0) {
-        if (abort_failures == abort_total) {
-            MasterMetricManager::instance().inc_batch_put_revoke_failures(
-                abort_failures);
-        } else if (abort_failures != 0) {
-            MasterMetricManager::instance()
-                .inc_batch_put_revoke_partial_success(abort_failures);
-        }
-    }
+    MasterMetricManager::instance().record_batch_put_finish(outcome);
 
-    const size_t failure_count = commit_failures + abort_failures;
+    const size_t failure_count =
+        outcome.commit_failed_items + outcome.abort_failed_items;
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
@@ -2349,11 +2242,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetReplicaListByRegex,
         &WrappedMasterService::GetReplicaList,
         &WrappedMasterService::BatchGetReplicaList,
-        &WrappedMasterService::BatchGetReplicaListV2,
-        &WrappedMasterService::BatchPutStartV2,
-        &WrappedMasterService::BatchPutFinish, &WrappedMasterService::PutStart,
-        &WrappedMasterService::PutEnd, &WrappedMasterService::PutRevoke,
-        &WrappedMasterService::BatchPutStart,
+        &WrappedMasterService::BatchPiecePutStart,
+        &WrappedMasterService::BatchPiecePutFinish,
+        &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
+        &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
         &WrappedMasterService::BatchPutRevoke,
         &WrappedMasterService::UpsertStart, &WrappedMasterService::UpsertEnd,

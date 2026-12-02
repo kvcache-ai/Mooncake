@@ -433,16 +433,13 @@ size_t sum_successful_nested_sizes(
     return total;
 }
 
-template <typename Item>
 size_t sum_successful_item_sizes(
-    const std::vector<tl::expected<void, ErrorCode>>& results,
-    std::span<const Item> items) {
+    const std::vector<tl::expected<void, ErrorCode>> &results,
+    std::span<const Client::PutItem> items) {
     size_t total = 0;
     for (size_t i = 0; i < results.size() && i < items.size(); ++i) {
         if (results[i].has_value()) {
-            for (const auto& slice : items[i].slices) {
-                total += slice.size;
-            }
+            total += static_cast<size_t>(items[i].buffer.TotalBytes());
         }
     }
     return total;
@@ -6622,39 +6619,95 @@ RealClient::batch_get_into_dummy_helper(
     co_return try_result.value();
 }
 
+template <typename ResultT, typename Fn>
+std::vector<tl::expected<ResultT, ErrorCode>>
+RealClient::WithMappedDummyMultiBuffers(
+    const UUID& client_id, int32_t device_id,
+    const std::vector<std::string>& keys,
+    const std::vector<std::vector<uint64_t>>& dummy_all_buffers,
+    const std::vector<std::vector<size_t>>& all_sizes, Fn&& fn) {
+#ifdef USE_ASCEND_DIRECT
+    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
+            device_id)) {
+        LOG(ERROR) << "Failed to set context for physical device " << device_id;
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+#else
+    (void)device_id;
+#endif
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
+    auto it = shm_contexts_.find(client_id);
+    if (it == shm_contexts_.end()) {
+        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
+
+    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
+        it->second, dummy_all_buffers, all_sizes, keys, client_id);
+    if (!real_buffers_result) {
+        return std::vector<tl::expected<ResultT, ErrorCode>>(
+            keys.size(), tl::unexpected(real_buffers_result.error()));
+    }
+
+    return std::forward<Fn>(fn)(real_buffers_result.value());
+}
+
 std::vector<tl::expected<void, ErrorCode>>
 RealClient::batch_put_from_multi_buffers_dummy_helper(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void*>>& real_buffers) {
+            return batch_put_from_multi_buffers_internal(keys, real_buffers,
+                                                         all_sizes, config);
+        });
+}
+
+std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
+    const std::vector<std::string>& keys,
+    const std::vector<std::vector<uint64_t>>& dummy_all_buffers,
+    const std::vector<std::vector<size_t>>& all_sizes,
+    const std::vector<PieceTarget>& targets, const ReplicateConfig& config,
+    int32_t device_id, const UUID& client_id) {
+    if (keys.size() != dummy_all_buffers.size() ||
+        keys.size() != all_sizes.size() || keys.size() != targets.size()) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    if (keys.empty()) {
+        return {};
     }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_put_from_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes, config);
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void*>>& real_buffers) {
+            std::vector<Client::PutItem> put_items;
+            put_items.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                SliceBuffer buffer;
+                buffer.slices.reserve(real_buffers[i].size());
+                for (size_t j = 0; j < real_buffers[i].size(); ++j) {
+                    buffer.slices.push_back(
+                        Slice{real_buffers[i][j], all_sizes[i][j]});
+                }
+                put_items.push_back(Client::PutItem{
+                    .key = keys[i],
+                    .buffer = std::move(buffer),
+                    .target = targets[i],
+                });
+            }
+            return client_->BatchPut(put_items, config);
+        });
 }
 
 std::vector<tl::expected<void, ErrorCode>>
@@ -6786,33 +6839,12 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_upsert_from_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes, config);
+    return WithMappedDummyMultiBuffers<void>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void*>>& real_buffers) {
+            return batch_upsert_from_multi_buffers_internal(keys, real_buffers,
+                                                            all_sizes, config);
+        });
 }
 
 std::vector<tl::expected<int64_t, ErrorCode>>
@@ -6821,34 +6853,12 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
-#ifdef USE_ASCEND_DIRECT
-    if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
-            device_id)) {
-        LOG(ERROR) << "Failed to set context for physical device " << device_id;
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-#endif
-
-    std::shared_lock<std::shared_mutex> lock(dummy_client_mutex_);
-    auto it = shm_contexts_.find(client_id);
-    if (it == shm_contexts_.end()) {
-        LOG(ERROR) << "client_id=" << client_id << ", error=shm_not_mapped";
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-    auto &context = it->second;
-
-    auto real_buffers_result = map_dummy_nested_addrs_to_real_ptrs(
-        context, dummy_all_buffers, all_sizes, keys, client_id);
-    if (!real_buffers_result) {
-        return std::vector<tl::expected<int64_t, ErrorCode>>(
-            keys.size(), tl::unexpected(real_buffers_result.error()));
-    }
-
-    return batch_get_into_multi_buffers_internal(
-        keys, real_buffers_result.value(), all_sizes,
-        prefer_alloc_in_same_node);
+    return WithMappedDummyMultiBuffers<int64_t>(
+        client_id, device_id, keys, dummy_all_buffers, all_sizes,
+        [&](const std::vector<std::vector<void*>>& real_buffers) {
+            return batch_get_into_multi_buffers_internal(
+                keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
+        });
 }
 
 tl::expected<int64_t, ErrorCode> RealClient::get_into_range_shm_helper(
@@ -7527,48 +7537,13 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() { return client_->BatchPut(items, config); },
-            [this](const auto&) { return client_ != nullptr; },
+            [](const auto&) { return true; },
             [&](uint64_t latency_us, const auto& ret) {
                 client_->ObserveTransferOperation(
                     TransferOperationKind::kWrite, "batch_put",
                     sum_successful_item_sizes(ret, items), latency_us);
             });
     return ToPyResults(internal_results);
-}
-
-std::vector<int> RealClient::batch_get(std::span<const Client::GetItem> items,
-                                       bool group_by_target) {
-    if (items.empty()) {
-        return {};
-    }
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
-        return std::vector<int>(
-            items.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
-    auto internal_results =
-        execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
-            [&]() { return client_->BatchGet(items, group_by_target); },
-            [this](const auto&) { return client_ != nullptr; },
-            [&](uint64_t latency_us, const auto& ret) {
-                client_->ObserveTransferOperation(
-                    TransferOperationKind::kRead, "batch_get",
-                    sum_successful_item_sizes(ret, items), latency_us);
-            });
-    return ToPyResults(internal_results);
-}
-
-std::vector<int> RealClient::batch_exist(std::span<const std::string> keys,
-                                         const GrantLeasePolicy& lease_policy) {
-    if (keys.empty()) {
-        return {};
-    }
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
-        return std::vector<int>(
-            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    }
-    return ToPyResults(client_->BatchExist(keys, lease_policy));
 }
 
 std::vector<int> RealClient::batch_get_session_start(

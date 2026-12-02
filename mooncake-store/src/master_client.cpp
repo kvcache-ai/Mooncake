@@ -92,18 +92,13 @@ struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaList> {
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchGetReplicaListV2> {
-    static constexpr const char* value = "BatchGetReplicaListV2";
+struct RpcNameTraits<&WrappedMasterService::BatchPiecePutStart> {
+    static constexpr const char* value = "BatchPiecePutStart";
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::BatchPutStartV2> {
-    static constexpr const char* value = "BatchPutStartV2";
-};
-
-template <>
-struct RpcNameTraits<&WrappedMasterService::BatchPutFinish> {
-    static constexpr const char* value = "BatchPutFinish";
+struct RpcNameTraits<&WrappedMasterService::BatchPiecePutFinish> {
+    static constexpr const char* value = "BatchPiecePutFinish";
 };
 
 template <>
@@ -851,39 +846,27 @@ MasterClient::BatchGetReplicaListReadOnly(
     return result;
 }
 
-std::vector<tl::expected<GetReplicaResponse, ErrorCode>>
-MasterClient::BatchGetReplicaList(
-    const std::vector<GetReplicaRequest>& requests) {
-    ScopedVLogTimer timer(1, "MasterClient::BatchGetReplicaList(unified)");
-    timer.LogRequest("requests_count=", requests.size());
-
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchGetReplicaListV2,
-                                   GetReplicaResponse>(
-        requests.size(), tenant_id_.value(), requests);
-    timer.LogResponse("result=", result.size(), " operations");
-    return result;
-}
-
-std::vector<tl::expected<PutStartResponse, ErrorCode>>
-MasterClient::BatchPutStart(const std::vector<PutStartItem>& items,
-                            const ReplicateConfig& config) {
-    ScopedVLogTimer timer(1, "MasterClient::BatchPutStart(unified)");
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+MasterClient::BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                                 const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutStart");
     timer.LogRequest("items_count=", items.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutStartV2,
-                                   PutStartResponse>(
+    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPiecePutStart,
+                                   PiecePutStartResponse>(
         items.size(), client_id_, tenant_id_.value(), items, config);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
 
-std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutFinish(
-    const std::vector<PutFinishRequest>& requests) {
-    ScopedVLogTimer timer(1, "MasterClient::BatchPutFinish");
-    timer.LogRequest("requests_count=", requests.size());
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPiecePutFinish(
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchPiecePutFinish");
+    timer.LogRequest("items_count=", items.size());
 
-    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutFinish, void>(
-        requests.size(), client_id_, tenant_id_.value(), requests);
+    auto result =
+        invoke_batch_rpc<&WrappedMasterService::BatchPiecePutFinish, void>(
+            items.size(), client_id_, tenant_id_.value(), items);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }

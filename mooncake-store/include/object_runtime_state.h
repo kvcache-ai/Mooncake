@@ -4,22 +4,29 @@
 // promotion bookkeeping that belongs to one object key. Moved out of
 // MasterService unchanged; each record is small state, not a container.
 
+#include <glog/logging.h>
+
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <boost/container/small_vector.hpp>
+#include <ylt/util/tl/expected.hpp>
 
 #include "replica.h"
 #include "types.h"
 
 namespace mooncake {
 
-// One producer's contiguous byte contribution within an in-flight RangeTarget
+// One producer's contiguous byte contribution within an in-flight PiecePut
 // assembly. Lives only in ObjectState while writing and disappears on publish.
-struct RangeSpan {
+struct PieceSpan {
     uint64_t offset{0};
     uint64_t length{0};
     UUID writer{};
@@ -27,32 +34,167 @@ struct RangeSpan {
 };
 
 // Normalized placement and policy spec captured when the first producer opens
-// a RangeTarget round; joining producers compare against it directly.
-struct RangeWriteSpec {
+// a PiecePut round; joining producers compare against it directly.
+struct PieceWriteSpec {
     uint64_t total_size{0};
     size_t replica_num{0};
     ObjectDataType data_type{ObjectDataType::UNKNOWN};
     bool hard_pinned{false};
+    std::string fabric_domain;
     std::string group_id;
     std::string residency_affinity_id;
     std::string session_id;
-    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
-    std::chrono::milliseconds soft_pin_ttl{0};
+    ResolvedSoftPinRequest soft_pin{};
 
-    bool operator==(const RangeWriteSpec&) const = default;
+    bool operator==(const PieceWriteSpec&) const = default;
 };
 
-// Runtime assembly progress for a RangeTarget (PiecePut) write. Ordinary
-// ObjectMetadata owns the fixed full-size MEMORY replicas, TotalLength(), and
-// put_start_time.
-struct RangeWriteState {
+// Runtime assembly progress for a PiecePut write. Ordinary ObjectMetadata owns
+// the fixed full-size MEMORY replicas, TotalLength(), and put_start_time.
+struct PieceWriteState {
     static constexpr size_t kMaxSpans = 128;
 
+    enum class FinishAction {
+        kPartial,
+        kComplete,
+        kAbort,
+    };
+
     std::string write_id;
-    RangeWriteSpec spec;
+    PieceWriteSpec spec;
     uint64_t completed_bytes{0};
     std::vector<ReplicaID> replica_ids;
-    boost::container::small_vector<RangeSpan, 8> spans;
+    boost::container::small_vector<PieceSpan, 8> spans;
+
+    static PieceWriteState Open(std::string write_id, PieceWriteSpec spec,
+                                std::span<const Replica> allocated,
+                                uint64_t offset, uint64_t length,
+                                const UUID& writer) {
+        PieceWriteState state;
+        state.write_id = std::move(write_id);
+        state.spec = std::move(spec);
+        state.replica_ids.reserve(allocated.size());
+        for (const auto& replica : allocated) {
+            state.replica_ids.push_back(replica.id());
+        }
+        state.spans.push_back(PieceSpan{
+            .offset = offset,
+            .length = length,
+            .writer = writer,
+            .completed = false,
+        });
+        return state;
+    }
+
+    ErrorCode Join(const UUID& client_id, std::string_view incoming_write_id,
+                   uint64_t offset, uint64_t length,
+                   const PieceWriteSpec& incoming_spec,
+                   std::string_view key = {}) {
+        if (write_id != incoming_write_id) {
+            VLOG(1) << "PiecePut join rejected: write_id mismatch"
+                    << ", key=" << key << ", active=" << write_id
+                    << ", incoming=" << incoming_write_id;
+            return ErrorCode::OBJECT_ALREADY_EXISTS;
+        }
+        if (spec != incoming_spec) {
+            VLOG(1) << "PiecePut join rejected: config mismatch"
+                    << ", key=" << key << ", write_id=" << incoming_write_id;
+            return ErrorCode::INVALID_PARAMS;
+        }
+        if (HasOverlap(offset, length)) {
+            VLOG(1) << "PiecePut join rejected: overlapping span"
+                    << ", key=" << key << ", offset=" << offset
+                    << ", size=" << length;
+            return ErrorCode::OBJECT_ALREADY_EXISTS;
+        }
+        if (spans.size() >= kMaxSpans) {
+            LOG(WARNING) << "PiecePut join rejected: span limit exceeded"
+                         << ", key=" << key
+                         << ", write_id=" << incoming_write_id
+                         << ", max_spans=" << kMaxSpans;
+            return ErrorCode::INVALID_PARAMS;
+        }
+        spans.push_back(PieceSpan{
+            .offset = offset,
+            .length = length,
+            .writer = client_id,
+            .completed = false,
+        });
+        return ErrorCode::OK;
+    }
+
+    bool MatchesIncarnation(
+        std::string_view incoming_write_id, uint64_t expected_total_size,
+        std::span<const ReplicaID> incoming_replica_ids) const noexcept {
+        return write_id == incoming_write_id &&
+               spec.total_size == expected_total_size &&
+               std::ranges::equal(replica_ids, incoming_replica_ids);
+    }
+
+    tl::expected<FinishAction, ErrorCode> FinishSpan(
+        const UUID& client_id, uint64_t offset, bool commit,
+        std::string_view key = {}) {
+        auto* span = FindSpanByOffset(offset);
+        if (span == nullptr) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (span->writer != client_id) {
+            VLOG(1) << "PiecePut finish rejected: illegal client"
+                    << ", key=" << key << ", client_id=" << client_id
+                    << ", owner=" << span->writer;
+            return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
+        }
+        if (span->completed) {
+            return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+        }
+        if (!commit) {
+            return FinishAction::kAbort;
+        }
+        span->completed = true;
+        completed_bytes += span->length;
+        return completed_bytes == spec.total_size ? FinishAction::kComplete
+                                                  : FinishAction::kPartial;
+    }
+
+    std::vector<Replica::Descriptor> SliceReplicas(
+        std::span<const Replica> replicas, uint64_t offset,
+        uint64_t piece_size) const {
+        std::vector<Replica::Descriptor> descriptors;
+        descriptors.reserve(replica_ids.size());
+        for (const auto id : replica_ids) {
+            const auto* replica = FindReplica(replicas, id);
+            DCHECK(replica != nullptr);
+            descriptors.push_back(
+                replica->get_sliced_descriptor(offset, piece_size));
+        }
+        return descriptors;
+    }
+
+    // Verifies that all fixed allocation targets for this assembly still exist
+    // as live PROCESSING MEMORY replicas on the object.
+    bool AreTargetsValid(std::span<const Replica> replicas) const noexcept {
+        if (replica_ids.empty() || replicas.size() != replica_ids.size()) {
+            return false;
+        }
+        for (const auto id : replica_ids) {
+            const auto* replica = FindReplica(replicas, id);
+            if (replica == nullptr || !replica->is_memory_replica() ||
+                !replica->is_processing() ||
+                replica->has_invalid_mem_handle()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+   private:
+    static const Replica* FindReplica(std::span<const Replica> replicas,
+                                      ReplicaID id) noexcept {
+        const auto it = std::find_if(
+            replicas.begin(), replicas.end(),
+            [id](const Replica& replica) { return replica.id() == id; });
+        return it != replicas.end() ? &(*it) : nullptr;
+    }
 
     bool HasOverlap(uint64_t offset, uint64_t length) const noexcept {
         for (const auto& span : spans) {
@@ -64,7 +206,7 @@ struct RangeWriteState {
         return false;
     }
 
-    RangeSpan* FindSpanByOffset(uint64_t offset) noexcept {
+    PieceSpan* FindSpanByOffset(uint64_t offset) noexcept {
         for (auto& span : spans) {
             if (span.offset == offset) {
                 return &span;

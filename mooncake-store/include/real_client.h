@@ -275,16 +275,15 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config, bool stage_nonlocal);
 
+    /**
+     * @brief Multi-producer PiecePut entry point (zero-copy registered
+     * buffers).
+     * @see Client::BatchPut(std::span<const PutItem>, const ReplicateConfig&)
+     *      for buffer lifetime, error-isolation, and mode-support contracts.
+     */
     std::vector<int> batch_put(
         std::span<const Client::PutItem> items,
         const ReplicateConfig& config = ReplicateConfig{}) override;
-
-    std::vector<int> batch_get(std::span<const Client::GetItem> items,
-                               bool group_by_target = false) override;
-
-    std::vector<int> batch_exist(std::span<const std::string> keys,
-                                 const GrantLeasePolicy& lease_policy = {
-                                     ProbeLeaseMode::AllHits, 1}) override;
 
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
@@ -612,6 +611,13 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_sizes,
         const ReplicateConfig &config, int32_t device_id,
         const UUID &client_id);
+
+    std::vector<tl::expected<void, ErrorCode>> batch_put_dummy_helper(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
+        int32_t device_id, const UUID &client_id);
 
     std::vector<tl::expected<void, ErrorCode>>
     batch_put_from_cuda_ipc_dummy_helper(
@@ -1397,6 +1403,15 @@ class RealClient : public PyClient {
     tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
         const UUID &client_id);
     bool try_expire_dummy_client(const UUID &client_id);
+
+    // Maps nested dummy SHM addresses under a shared dummy_client_mutex_ lock
+    // and invokes `fn(real_buffers)` while keeping that lock held.
+    template <typename ResultT, typename Fn>
+    std::vector<tl::expected<ResultT, ErrorCode>> WithMappedDummyMultiBuffers(
+        const UUID& client_id, int32_t device_id,
+        const std::vector<std::string>& keys,
+        const std::vector<std::vector<uint64_t>>& dummy_all_buffers,
+        const std::vector<std::vector<size_t>>& all_sizes, Fn&& fn);
 
    public:
     int64_t view_version_ = 0;

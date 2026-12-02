@@ -161,6 +161,15 @@ class Client {
                                       std::vector<Slice>& slices);
 
     /**
+     * @brief Batch retrieve data for multiple keys
+     * @param object_keys Keys to query
+     * @param slices Map of object keys to their data slices
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchGet(
+        const std::vector<std::string>& object_keys,
+        std::unordered_map<std::string, std::vector<Slice>>& slices);
+
+    /**
      * @brief Batch query IP addresses for multiple client IDs.
      * @param client_ids Vector of client UUIDs to query.
      * @return An expected object containing a map from client_id to their IP
@@ -298,42 +307,40 @@ class Client {
 
     struct PutItem {
         ObjectKey key;
-        std::vector<Slice> slices;
-        WriteTarget target{WholeObject{}};
-    };
+        SliceBuffer buffer;
+        PieceTarget target;
 
-    struct GetItem {
-        ObjectKey key;
-        std::vector<Slice> slices;
-        ReadTarget target{WholeObject{}};
-        uint64_t src_offset{0};
+        [[nodiscard]] tl::expected<uint64_t, ErrorCode> Validate()
+            const noexcept {
+            if (key.empty()) {
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            const auto length = buffer.ValidatedTotalBytes();
+            if (!length) {
+                return tl::unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            if (const auto err = target.ValidateBounds(*length);
+                err != ErrorCode::OK) {
+                return tl::unexpected(err);
+            }
+            return *length;
+        }
     };
 
     /**
-     * @brief Unified single/multi-producer put entry point supporting
-     * WholeObject, PartTarget, and RangeTarget (PiecePut).
+     * @brief Multi-producer PiecePut entry point writing contiguous
+     * PieceTarget slices into a shared MEMORY object.
+     *
+     * Callers must keep all slice buffers registered and alive until this call
+     * returns. Per-item validation failures fail only their own slot, while a
+     * replica-validation or transfer failure aborts that `(key, write_id)`
+     * assembly round on the master (and any peer items in the same batch
+     * sharing that round). Unsupported client/config modes (`rpc_only`, `cxl`,
+     * TENT, TCP v1, object checksum, `prefer_alloc_in_same_node`, NoF/DFS, or
+     * `replica_num == 0`) reject the entire batch before issuing transfers.
      */
-    tl::expected<void, ErrorCode> Put(const PutItem& item,
-                                      const ReplicateConfig& config = {});
     std::vector<tl::expected<void, ErrorCode>> BatchPut(
         std::span<const PutItem> items, const ReplicateConfig& config = {});
-
-    /**
-     * @brief Unified get entry point supporting WholeObject (single-part and
-     * multi-part) and PartIndex, plus optional byte-range `src_offset` reads
-     * on memory replicas.
-     */
-    tl::expected<void, ErrorCode> Get(const GetItem& item);
-    std::vector<tl::expected<void, ErrorCode>> BatchGet(
-        std::span<const GetItem> items, bool group_by_target = false);
-
-    /**
-     * @brief Unified existence check combining Exist (AllHits) and Probe
-     * (None / LastHitOnly).
-     */
-    std::vector<tl::expected<bool, ErrorCode>> BatchExist(
-        std::span<const std::string> keys,
-        const GrantLeasePolicy& lease_policy = {ProbeLeaseMode::AllHits, 1});
 
     /**
      * @brief Stores data with replication
@@ -1005,21 +1012,6 @@ class Client {
         const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL);
 
-    struct ResolvedGetTransfer {
-        size_t result_index{0};
-        std::string key;
-        std::vector<Slice> slices;
-        QueryResult query_result;
-        uint64_t src_offset{0};
-        bool allow_hot_cache{true};
-        bool verify_checksum{true};
-    };
-
-    void ExecuteBatchGetTransfers(
-        std::vector<ResolvedGetTransfer>& transfers,
-        std::vector<tl::expected<void, ErrorCode>>& results,
-        bool group_by_target);
-
     // What the dangling-replica probe established for one key. The Put path
     // retries only on kEvicted; the batch-get path also retries on kPresent,
     // because a batch read dies wholesale and a healthy key swept in by a
@@ -1216,6 +1208,9 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
 
+    // Multi-producer PiecePut batch pipeline (defined in client_service.cpp).
+    struct PiecePutPipeline;
+
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -1225,9 +1220,9 @@ class Client {
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
                            const std::vector<Slice>& slices) const;
-    ReplicateConfig AttachBatchHcaAffinity(
-        const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-        const std::vector<size_t>& indices) const;
+    template <typename SlicesAt>
+    void AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                SlicesAt&& slices_at) const;
 
     // Client identification
     const UUID client_id_;

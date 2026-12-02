@@ -416,11 +416,6 @@ class MasterService {
     BatchGetReplicaList(const std::vector<std::string>& keys,
                         const TenantId& tenant_id);
 
-    // Unified AoS batch replica lookup with explicit ReadTarget.
-    std::vector<tl::expected<GetReplicaResponse, ErrorCode>>
-    BatchGetReplicaList(const TenantId& tenant_id,
-                        const std::vector<GetReplicaRequest>& requests);
-
     /**
      * @brief Read-only batch replica list query for admin use.
      * Unlike BatchGetReplicaList, this does not grant leases, trigger
@@ -430,15 +425,18 @@ class MasterService {
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id);
 
-    // Unified AoS batch write start/finish supporting WholeObject, PartTarget,
-    // and RangeTarget (multi-producer PiecePut).
-    std::vector<tl::expected<PutStartResponse, ErrorCode>> BatchPutStart(
-        const UUID& client_id, const TenantId& tenant_id,
-        const std::vector<PutStartItem>& items, const ReplicateConfig& config);
+    // Multi-producer PiecePut batch write RPCs. Unlike whole-object
+    // PutStart/PutEnd/PutRevoke, each PieceTarget item claims a byte piece
+    // within a shared write_id and settles it via commit or abort in
+    // BatchPiecePutFinish.
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const TenantId& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
 
-    std::vector<tl::expected<void, ErrorCode>> BatchPutFinish(
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
         const UUID& client_id, const TenantId& tenant_id,
-        const std::vector<PutFinishRequest>& requests);
+        const std::vector<PiecePutFinishRequest>& items);
 
     /**
      * @brief Start a put operation for an object
@@ -1215,6 +1213,8 @@ class MasterService {
         const std::function<bool(const Replica&)>& is_stale);
     void OnClientSessionChanged(const ClientSessionEvent& event);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
+    bool AbortAffiliatedPieceWritesAndCheckProcessingLocked(
+        const ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
     void TaskCleanupThreadFunc();
@@ -1528,56 +1528,37 @@ class MasterService {
         std::string residency_affinity_id;
     };
 
-    // RangeTarget (PiecePut) write lifecycle helpers. Active assembly state
-    // lives in ObjectState::range_write under the key write guard while
+    // PiecePut write lifecycle helpers. Active assembly state lives in
+    // ObjectState::piece_write under the key write guard while
     // ObjectState::is_processing is true.
-    bool IsRangeWriteExpired(
-        const ObjectMetadata& metadata,
+    bool IsProcessingWriteExpired(
+        const std::chrono::system_clock::time_point& put_start_time,
         const std::chrono::system_clock::time_point& now) const noexcept;
-    ErrorCode ValidateRangePutRequest(const PutStartItem& item,
-                                      const RangeTarget& target,
-                                      const ReplicateConfig& config) const;
-    static RangeWriteSpec MakeRangeWriteSpec(uint64_t total_size,
-                                             const ReplicateConfig& config,
-                                             const WriteStartPlan& plan);
-    ErrorCode JoinRangeWriteLocked(MetadataAccessorRW& accessor,
-                                   RangeWriteState& range,
-                                   const UUID& client_id,
-                                   const PutStartItem& item,
-                                   const RangeTarget& target,
-                                   const RangeWriteSpec& spec);
-    auto BeginRangeWriteLocked(MetadataAccessorRW& accessor,
-                               const UUID& client_id, const PutStartItem& item,
-                               const RangeTarget& target,
+    void DiscardProcessingReplicasLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline);
+    void AbortPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline);
+    void PublishPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        const std::chrono::system_clock::time_point& now);
+    auto BeginPieceWriteLocked(MetadataAccessorRW& accessor,
+                               const UUID& client_id,
+                               const PiecePutStartItem& item,
                                const ReplicateConfig& config,
                                const WriteStartPlan& plan,
-                               const RangeWriteSpec& spec,
+                               const PieceWriteSpec& spec,
                                const std::chrono::system_clock::time_point& now)
-        -> tl::expected<RangeWriteState*, ErrorCode>;
-    auto BuildRangePutStartResponseLocked(MetadataAccessorRW& accessor,
-                                          const RangeWriteState& range,
-                                          const std::string& key,
-                                          const RangeTarget& target,
-                                          uint64_t piece_size)
-        -> tl::expected<PutStartResponse, ErrorCode>;
-    auto StartRangePut(const UUID& client_id, const PutStartItem& item,
+        -> tl::expected<PieceWriteState*, ErrorCode>;
+    auto StartPiecePut(const UUID& client_id, const PiecePutStartItem& item,
                        const ReplicateConfig& config, const TenantId& tenant_id)
-        -> tl::expected<PutStartResponse, ErrorCode>;
-    auto FinishRangePut(const UUID& client_id, const PutFinishRequest& request,
+        -> tl::expected<PiecePutStartResponse, ErrorCode>;
+    auto FinishPiecePut(const UUID& client_id,
+                        const PiecePutFinishRequest& request,
                         const TenantId& tenant_id)
         -> tl::expected<void, ErrorCode>;
-    auto FinishWholePut(const UUID& client_id, const PutFinishRequest& request,
-                        const TenantId& tenant_id)
-        -> tl::expected<void, ErrorCode>;
-    auto PutEndImpl(const UUID& client_id, const ObjectMeta& object_meta,
-                    const TenantId& tenant_id, ReplicaType replica_type,
-                    const std::vector<ReplicaID>* expected_replica_ids)
-        -> tl::expected<void, ErrorCode>;
-    auto PutRevokeImpl(const UUID& client_id, const std::string& key,
-                       const TenantId& tenant_id, ReplicaType replica_type,
-                       const std::vector<ReplicaID>* expected_replica_ids)
-        -> tl::expected<void, ErrorCode>;
-    void DiscardRangeWriteReplicasLocked(ObjectMetadata& metadata,
+    void DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
                                          route::ObjectState& state);
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
@@ -1829,9 +1810,9 @@ class MasterService {
             return IsPublished() && guard_->state().is_processing;
         }
 
-        RangeWriteState* GetRangeWrite() {
-            return IsPublished() && guard_->state().range_write
-                       ? &*guard_->state().range_write
+        PieceWriteState* GetPieceWrite() {
+            return IsPublished() && guard_->state().piece_write
+                       ? &*guard_->state().piece_write
                        : nullptr;
         }
 
@@ -1889,7 +1870,7 @@ class MasterService {
         void EraseFromProcessing() {
             if (IsPublished()) {
                 guard_->state().is_processing = false;
-                guard_->state().range_write.reset();
+                guard_->state().piece_write.reset();
             }
         }
 
@@ -2164,6 +2145,9 @@ class MasterService {
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
+    // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
+    // or CXL) does not support BatchPiecePutStart.
+    std::optional<std::string> piece_put_unsupported_reason_;
 
     mutable std::shared_mutex master_state_mutex_;
 

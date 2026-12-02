@@ -30,6 +30,17 @@ class RealClientUninitializedTest : public ::testing::Test {
         sizes_.assign(keys_.size(), sizeof(data_));
         multi_buffers_.assign(keys_.size(), std::vector<void *>{data_});
         multi_sizes_.assign(keys_.size(), std::vector<size_t>{sizeof(data_)});
+        put_items_.clear();
+        put_items_.reserve(keys_.size());
+        for (const auto& key : keys_) {
+            put_items_.push_back(Client::PutItem{
+                .key = key,
+                .buffer = {Slice{data_, sizeof(data_)}},
+                .target = PieceTarget{.offset = 0,
+                                      .total_size = sizeof(data_),
+                                      .write_id = "w1"},
+            });
+        }
     }
 
     std::shared_ptr<RealClient> client_;
@@ -39,6 +50,7 @@ class RealClientUninitializedTest : public ::testing::Test {
     std::vector<size_t> sizes_;
     std::vector<std::vector<void *>> multi_buffers_;
     std::vector<std::vector<size_t>> multi_sizes_;
+    std::vector<Client::PutItem> put_items_;
 };
 
 template <typename T>
@@ -102,47 +114,16 @@ TEST_F(RealClientUninitializedTest, GetIntoRangesDoesNotCrash) {
     ASSERT_EQ(results.size(), 1u);
 }
 
-TEST_F(RealClientUninitializedTest, UnifiedBatchApisReturnErrorsWithoutCrash) {
-    std::vector<Client::PutItem> put_items{
-        {.key = keys_[0], .slices = {Slice{data_, sizeof(data_)}}},
-        {.key = keys_[1], .slices = {Slice{data_, sizeof(data_)}}},
-    };
-    std::vector<Client::GetItem> get_items{
-        {.key = keys_[0], .slices = {Slice{data_, sizeof(data_)}}},
-        {.key = keys_[1], .slices = {Slice{data_, sizeof(data_)}}},
-    };
-
-    ExpectAllFailed(client_->batch_put(put_items), put_items.size());
-    ExpectAllFailed(client_->batch_get(get_items), get_items.size());
-    ExpectAllFailed(client_->batch_exist(keys_), keys_.size());
-
+TEST_F(RealClientUninitializedTest, PieceBatchPutReturnsErrorsWithoutCrash) {
+    ExpectAllFailed(client_->batch_put(put_items_), put_items_.size());
     EXPECT_TRUE(client_->batch_put({}).empty());
-    EXPECT_TRUE(client_->batch_get({}).empty());
-    EXPECT_TRUE(client_->batch_exist({}).empty());
 }
 
-TEST_F(RealClientUninitializedTest, DummyClientUnifiedBatchApisNotSupported) {
+TEST_F(RealClientUninitializedTest,
+       DummyClientPieceBatchPutUninitializedReturnsErrorsWithoutCrash) {
     auto dummy = std::make_shared<DummyClient>();
-    std::vector<Client::PutItem> put_items{
-        {.key = keys_[0], .slices = {Slice{data_, sizeof(data_)}}},
-        {.key = keys_[1], .slices = {Slice{data_, sizeof(data_)}}},
-    };
-    std::vector<Client::GetItem> get_items{
-        {.key = keys_[0], .slices = {Slice{data_, sizeof(data_)}}},
-        {.key = keys_[1], .slices = {Slice{data_, sizeof(data_)}}},
-    };
-
-    const int expected = static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
-    EXPECT_EQ(dummy->batch_put(put_items),
-              (std::vector<int>{expected, expected}));
-    EXPECT_EQ(dummy->batch_get(get_items),
-              (std::vector<int>{expected, expected}));
-    EXPECT_EQ(dummy->batch_exist(keys_),
-              (std::vector<int>{expected, expected}));
-
+    ExpectAllFailed(dummy->batch_put(put_items_), put_items_.size());
     EXPECT_TRUE(dummy->batch_put({}).empty());
-    EXPECT_TRUE(dummy->batch_get({}).empty());
-    EXPECT_TRUE(dummy->batch_exist({}).empty());
 }
 
 }  // namespace testing
