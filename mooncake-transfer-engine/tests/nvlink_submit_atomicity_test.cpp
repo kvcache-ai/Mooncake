@@ -131,6 +131,8 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
     }
 
     cudaError_t closeIpcMemHandle(void*, int) const override {
+        ++close_calls;
+        if (fail_close_on_call == close_calls) return cudaErrorUnknown;
         return cudaSuccess;
     }
 
@@ -144,6 +146,8 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
     }
 
     mutable int open_calls = 0;
+    mutable int close_calls = 0;
+    mutable int fail_close_on_call = 0;
     mutable std::vector<int> opened_devices;
     mutable std::vector<void*> copied_dsts;
 };
@@ -196,6 +200,8 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         batches_ = std::make_unique<MultiTransport>(metadata_, server_name_);
         g_current_device = 0;
         g_source_device = 0;
+        policy_->close_calls = 0;
+        policy_->fail_close_on_call = 0;
     }
 
     void TearDown() override { g_event_sync_result = cudaSuccess; }
@@ -490,6 +496,57 @@ TEST_F(NvlinkSubmitAtomicityTest,
     ASSERT_TRUE(transport_->getTransferStatus(batch_id, 0, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, QuiescentResetReleasesActiveAndRetired) {
+    publishRemoteBuffer(1);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    publishRemoteBuffer(2);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(policy_->close_calls, 2);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(2, 0) + kRemoteOffset);
+    EXPECT_EQ(policy_->open_calls, 3);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, PartialResetDoesNotDoubleCloseOnRetry) {
+    publishRemoteBuffer(1);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 1),
+              0);
+
+    policy_->fail_close_on_call = 2;
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), -1);
+    EXPECT_EQ(policy_->close_calls, 2);
+
+    policy_->fail_close_on_call = 0;
+    EXPECT_EQ(transport_->resetPeerMappingsQuiescent(kRemoteSegment), 0);
+    EXPECT_EQ(policy_->close_calls, 3);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 1),
+              0);
+    EXPECT_EQ(policy_->open_calls, 4);
 }
 
 }  // namespace

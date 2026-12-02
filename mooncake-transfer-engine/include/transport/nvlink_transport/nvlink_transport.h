@@ -102,6 +102,10 @@ class NvlinkTransport : public Transport {
 
     ~NvlinkTransport();
 
+    // Release active and retired peer mappings. The caller must fence all
+    // transfers and prevent concurrent submissions or resets.
+    int resetPeerMappingsQuiescent(uint64_t peer_id);
+
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 

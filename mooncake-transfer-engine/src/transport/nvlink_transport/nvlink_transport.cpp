@@ -739,6 +739,50 @@ NvlinkTransport::~NvlinkTransport() {
 #endif
 }
 
+int NvlinkTransport::resetPeerMappingsQuiescent(uint64_t peer_id) {
+    RWSpinlock::WriteGuard guard(remap_lock_);
+    auto close_mapping = [this](void *address, int device) {
+        if (use_fabric_mem_) {
+            freePinnedLocalMemory(address);
+            return cudaSuccess;
+        }
+        auto error = policy_->closeIpcMemHandle(address, device);
+        if (error != cudaSuccess) {
+            LOG(ERROR) << policy_->displayName()
+                       << ": cudaIpcCloseMemHandle failed: "
+                       << cudaGetErrorString(error);
+        }
+        return error;
+    };
+    for (auto it = remap_entries_.begin(); it != remap_entries_.end();) {
+        if (it->first.first != peer_id) {
+            ++it;
+            continue;
+        }
+        for (auto device_it = it->second.by_device.begin();
+             device_it != it->second.by_device.end();) {
+            auto error = close_mapping(device_it->second.shm_addr,
+                                       device_it->second.device_id);
+            if (error != cudaSuccess) return -1;
+            // Commit each successful close separately so a later failure
+            // cannot cause a retry or the destructor to close it twice.
+            device_it = it->second.by_device.erase(device_it);
+        }
+        it = remap_entries_.erase(it);
+    }
+    for (auto it = retired_remap_entries_.begin();
+         it != retired_remap_entries_.end();) {
+        if (it->target_id != peer_id) {
+            ++it;
+            continue;
+        }
+        auto error = close_mapping(it->shm_addr, it->device_id);
+        if (error != cudaSuccess) return -1;
+        it = retired_remap_entries_.erase(it);
+    }
+    return 0;
+}
+
 int NvlinkTransport::install(std::string &local_server_name,
                              std::shared_ptr<TransferMetadata> metadata,
                              std::shared_ptr<Topology> topology) {
