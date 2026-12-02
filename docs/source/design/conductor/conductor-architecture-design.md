@@ -52,6 +52,7 @@ flowchart TD
 | `EventManager` | Owns the process lifecycle, the HTTP server, the RPC server, and the active service map. Creates one `ZMQClient` and `KVEventHandler` per registered service. |
 | `ConductorService` | Implements `Query`, `Register`, `Unregister`, `GetGlobalView`, and `ListServices`. The HTTP routes and the RPC methods share one instance, so both channels behave the same. |
 | `ZMQClient` | Subscribes to one publisher endpoint, validates frames, tracks sequence numbers, and recovers gaps through the replay endpoint when one is configured. |
+| `StoreSnapshotReader` | Reads the publisher status and paged snapshots of a Mooncake source from the master's admin endpoint. `ZMQClient` uses it to rebuild a source. |
 | `KVEventHandler` | Applies decoded vLLM, SGLang, or Mooncake events to the prefix table using the service's registration metadata and hash profile. |
 | `PrefixCacheTable` | Holds per-context prefix entries with per-tier owners, binds each context to one hash profile, and computes query-time hits. |
 | `ConductorClient` | RPC client in C++ (`conductor/client`), with a C ABI used by the Python (`mooncake.conductor`) and Rust bindings. |
@@ -256,6 +257,7 @@ mooncake-conductor/
 |   +-- prefixindex/     # PrefixCacheTable and hash strategies
 |   +-- zmq/             # ZMQ client, transport, msgpack decoding
 |   +-- main.cpp         # mooncake_conductor entry point
+|   +-- store_snapshot_reader.cpp  # Store snapshot pages and publisher status over HTTP
 +-- rust/                # Rust client crate
 +-- tests/
 +-- CMakeLists.txt
