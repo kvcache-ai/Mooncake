@@ -17,7 +17,7 @@
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
-#include "tenant_id.h"
+#include "tenant_name.h"
 
 namespace mooncake::conductor::kvevent {
 
@@ -38,7 +38,7 @@ bool CanRestoreEngineContext(const common::ServiceConfig& pool,
     if (pool.publisher_kind != common::PublisherKind::kMooncake ||
         engine.publisher_kind == common::PublisherKind::kMooncake ||
         pool.hash_profile != engine.hash_profile ||
-        !TenantId(engine.tenant_id).IsValid()) {
+        !IsValidTenantName(engine.tenant_id)) {
         return false;
     }
     if (ContextFromService(pool) == ContextFromService(engine)) return true;

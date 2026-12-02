@@ -1,17 +1,12 @@
 #include "conductor/zmq/zmq_client.h"
 
 #include <glog/logging.h>
-#include <json/json.h>
 
 #include <algorithm>
 #include <array>
-#include <cctype>
-#include <charconv>
 #include <limits>
 #include <utility>
 #include <vector>
-
-#include <ylt/coro_http/coro_http_client.hpp>
 
 #include "conductor/zmq/msg_decoder.h"
 
@@ -44,101 +39,6 @@ bool ReplayEnabled(const ZMQClientConfig& config) {
 bool SnapshotEnabled(const ZMQClientConfig& config) {
     return config.publisher_kind == common::PublisherKind::kMooncake &&
            config.replay_endpoint.starts_with("http://");
-}
-
-std::string PercentEncode(std::string_view value) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string encoded;
-    for (const unsigned char c : value) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            encoded.push_back(static_cast<char>(c));
-        } else {
-            encoded.push_back('%');
-            encoded.push_back(kHex[c >> 4]);
-            encoded.push_back(kHex[c & 0xF]);
-        }
-    }
-    return encoded;
-}
-
-bool HeaderNameEquals(std::string_view name, std::string_view expected) {
-    return std::equal(name.begin(), name.end(), expected.begin(),
-                      expected.end(), [](char a, char b) {
-                          return std::tolower(static_cast<unsigned char>(a)) ==
-                                 std::tolower(static_cast<unsigned char>(b));
-                      });
-}
-
-std::string AdminUrl(const ZMQClientConfig& config, std::string_view path) {
-    std::string_view base = config.replay_endpoint;
-    while (base.ends_with('/')) base.remove_suffix(1);
-    return std::string(base).append(path);
-}
-
-std::string ResponseError(const coro_http::resp_data& response,
-                          const std::string& url) {
-    if (response.net_err) {
-        return "GET " + url + " failed: " + response.net_err.message();
-    }
-    if (response.status != 200) {
-        return "GET " + url + " returned HTTP " +
-               std::to_string(response.status) + ": " +
-               std::string(response.resp_body.substr(0, 256));
-    }
-    return "";
-}
-
-struct SnapshotPage {
-    std::string publisher_id;
-    std::optional<int64_t> sequence;
-    std::optional<uint64_t> next_cursor;
-    MooncakeEventBatch batch;
-};
-
-std::string ReadSnapshotPage(const ZMQClientConfig& config,
-                             const std::string& url, SnapshotPage* page) {
-    // Each page is an independent request. HTTP/1.0 proxies can close a
-    // successful response without sending an explicit Connection header.
-    coro_http::coro_http_client client;
-    client.set_conn_timeout(config.replay_timeout);
-    client.set_req_timeout(config.replay_recovery_timeout);
-    auto response = client.get(url);
-    if (auto error = ResponseError(response, url); !error.empty()) return error;
-    for (const auto& header : response.resp_headers) {
-        if (HeaderNameEquals(header.name, "Kv-Events-Publisher-Id")) {
-            page->publisher_id = header.value;
-            continue;
-        }
-        const bool is_sequence =
-            HeaderNameEquals(header.name, "Kv-Events-Sequence");
-        if (!is_sequence &&
-            !HeaderNameEquals(header.name, "Kv-Events-Next-Cursor")) {
-            continue;
-        }
-        uint64_t value = 0;
-        const char* last = header.value.data() + header.value.size();
-        const auto [end, ec] =
-            std::from_chars(header.value.data(), last, value);
-        if (ec != std::errc() || end != last ||
-            value >
-                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-            return "snapshot response has an invalid " +
-                   std::string(header.name) + " header";
-        }
-        if (is_sequence) {
-            page->sequence = static_cast<int64_t>(value);
-        } else {
-            page->next_cursor = value;
-        }
-    }
-    if (!page->sequence || page->publisher_id.empty()) {
-        return "snapshot response has no publisher identity or sequence";
-    }
-    auto decoded = DecodeMooncakeEventBatch(response.resp_body.data(),
-                                            response.resp_body.size());
-    if (!decoded.ok) return "failed to decode snapshot page: " + decoded.error;
-    page->batch = std::move(decoded.batch);
-    return "";
 }
 
 }  // namespace
@@ -851,37 +751,6 @@ void ZMQClient::RequestSnapshotLocked(const std::string& reason,
               << config_.cache_pool_key << " reason=" << reason;
 }
 
-ZMQClient::PublisherStatus ZMQClient::ReadPublisherStatus(
-    const std::string& url, std::chrono::milliseconds timeout) {
-    coro_http::coro_http_client client;
-    client.set_conn_timeout(timeout);
-    client.set_req_timeout(timeout);
-    auto response = client.get(url);
-    if (auto error = ResponseError(response, url); !error.empty()) {
-        return {.error = std::move(error)};
-    }
-    Json::Value body;
-    std::string parse_error;
-    auto reader = std::unique_ptr<Json::CharReader>(
-        Json::CharReaderBuilder().newCharReader());
-    const auto data = response.resp_body;
-    if (data.empty() ||
-        !reader->parse(data.data(), data.data() + data.size(), &body,
-                       &parse_error) ||
-        !body.isObject() || !body["enabled"].isBool()) {
-        return {.error = "invalid master publisher status"};
-    }
-    if (!body["enabled"].asBool()) return {};
-    if (!body["publisher_id"].isString() ||
-        body["publisher_id"].asString().empty() ||
-        !body["last_sequence"].isInt64() ||
-        body["last_sequence"].asInt64() < 0) {
-        return {.error = "master status has no publisher identity or sequence"};
-    }
-    return {.id = body["publisher_id"].asString(),
-            .sequence = body["last_sequence"].asInt64()};
-}
-
 void ZMQClient::CheckSnapshotStatus(bool idle) {
     const auto now = std::chrono::steady_clock::now();
     if (snapshot_publisher_id_.empty() || now < next_status_check_) return;
@@ -893,9 +762,9 @@ void ZMQClient::CheckSnapshotStatus(bool idle) {
     next_status_check_ = now + config_.poll_timeout;
     if (!status_probe_.valid()) {
         status_probe_rebuild_ = snapshot_rebuilds_.load();
-        status_probe_ = std::async(
-            std::launch::async, &ZMQClient::ReadPublisherStatus,
-            AdminUrl(config_, "/kv_events/status"), config_.replay_timeout);
+        status_probe_ =
+            std::async(std::launch::async, ReadStorePublisherStatus,
+                       config_.replay_endpoint, config_.replay_timeout);
         return;
     }
     if (status_probe_.wait_for(std::chrono::milliseconds::zero()) !=
@@ -989,8 +858,8 @@ std::string ZMQClient::RebuildFromSnapshot(
     // Discard frames still queued on the previous publisher's SUB socket. A
     // new publisher can reuse any sequence, including the old high water.
     if (snapshot_publisher_id_.empty()) {
-        auto status = ReadPublisherStatus(
-            AdminUrl(config_, "/kv_events/status"), config_.replay_timeout);
+        auto status = ReadStorePublisherStatus(config_.replay_endpoint,
+                                               config_.replay_timeout);
         if (!status.error.empty()) return status.error;
         if (status.id.empty()) return "master publisher is disabled";
         MarkDisconnected();
@@ -1005,28 +874,27 @@ std::string ZMQClient::RebuildFromSnapshot(
     size_t pages = 0;
     size_t events = 0;
     for (const auto& tenant : tenants) {
-        const auto url_prefix =
-            AdminUrl(config_, "/kv_events/snapshot?tenant_id=") +
-            PercentEncode(tenant) + "&cursor=";
+        StoreSnapshotReader reader(config_.replay_endpoint, tenant,
+                                   config_.replay_timeout,
+                                   config_.replay_recovery_timeout);
         std::optional<uint64_t> cursor = 0;
         while (cursor) {
             if (stop_requested_.load()) return "client is stopping";
-            SnapshotPage page;
-            if (auto error = ReadSnapshotPage(
-                    config_, url_prefix + std::to_string(*cursor), &page);
-                !error.empty())
+            StoreSnapshotPage page;
+            if (auto error = reader.ReadPage(*cursor, page); !error.empty()) {
                 return error;
+            }
             if (page.publisher_id != snapshot_publisher_id_) {
                 snapshot_publisher_id_.clear();
                 return "master publisher changed during snapshot";
             }
-            if (*page.sequence < previous_sequence) {
+            if (page.sequence < previous_sequence) {
                 return "the master's sequence moved backwards between pages";
             }
             if (page.next_cursor && *page.next_cursor <= *cursor) {
                 return "snapshot cursor did not advance";
             }
-            previous_sequence = *page.sequence;
+            previous_sequence = page.sequence;
             if (!anchor) {
                 std::unique_lock lock(mu_);
                 snapshot_waiting_for_first_page_ = false;

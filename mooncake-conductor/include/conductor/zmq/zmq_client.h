@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "conductor/store_snapshot_reader.h"
 #include "conductor/zmq/transport.h"
 #include "conductor/zmq/event_type.h"
 
@@ -169,13 +170,6 @@ class ZMQClient {
     void MaybeRebuildFromSnapshot();
     void RequestSnapshotLocked(const std::string& reason,
                                std::chrono::milliseconds delay);
-    struct PublisherStatus {
-        std::string id;
-        int64_t sequence = 0;
-        std::string error;
-    };
-    static PublisherStatus ReadPublisherStatus(
-        const std::string& url, std::chrono::milliseconds timeout);
     void CheckSnapshotStatus(bool idle);
     std::string RebuildFromSnapshot(const std::vector<std::string>& tenants);
     void ResetSourceForSnapshot(const std::string& reason);
@@ -208,7 +202,7 @@ class ZMQClient {
     // Only the loop thread reads the publisher identity and status deadline.
     std::string snapshot_publisher_id_;
     std::chrono::steady_clock::time_point next_status_check_{};
-    std::future<PublisherStatus> status_probe_;
+    std::future<StorePublisherStatus> status_probe_;
     int64_t status_probe_rebuild_ = -1;
     std::optional<int64_t> idle_watermark_;
     // Loop thread only: the source's entries were retracted and no snapshot

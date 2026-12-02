@@ -67,6 +67,7 @@ add_library(
   src/zmq/msg_decoder.cpp
   src/zmq/msgpack_reader.cpp
   src/zmq/zmq_client.cpp
+  src/store_snapshot_reader.cpp
   src/kvevent/object_key_parser.cpp
   src/kvevent/config.cpp
   src/kvevent/event_handler.cpp
@@ -84,8 +85,7 @@ target_include_directories(
   conductor_cpp_core
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
          ${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-common/include
-         ${CONDUCTOR_MSGPACK_INCLUDES}
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-store/include)
+         ${CONDUCTOR_MSGPACK_INCLUDES})
 
 target_link_libraries(
   conductor_cpp_core

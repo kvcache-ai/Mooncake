@@ -4,7 +4,7 @@
 
 #include "conductor/kvevent/event_manager.h"
 #include "conductor/prefixindex/hash_strategy.h"
-#include "tenant_id.h"
+#include "tenant_name.h"
 
 namespace mooncake::conductor::kvevent {
 
@@ -62,7 +62,7 @@ std::string ValidateServiceConfig(const common::ServiceConfig& service) {
     }
     if (service.publisher_kind == common::PublisherKind::kMooncake) {
         if (service.replay_endpoint.starts_with("http://") &&
-            !TenantId(service.tenant_id).IsValid()) {
+            !IsValidTenantName(service.tenant_id)) {
             return "tenant_id is invalid for a Mooncake Store snapshot";
         }
         return prefixindex::ValidateHashProfile(ProfileFromService(service));
