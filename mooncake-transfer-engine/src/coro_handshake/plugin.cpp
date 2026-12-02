@@ -65,7 +65,9 @@ class InvalidHandShakePlugin : public HandShakePlugin {
 int CoroHandShakePlugin::startDaemon(uint16_t listen_port, int sockfd) {
     const HandshakeLimits limits = LoadHandshakeLimits();
     if (rpc_.running()) {
-        if (rpc_.matches(listen_port, limits.ipv6, limits.threads)) return 0;
+        if (rpc_.matches(listen_port, limits.ipv6, limits.threads,
+                         limits.offload_threads))
+            return 0;
         LOG(ERROR) << "coro handshake already listening with different "
                       "parameters";
         return ERR_INVALID_ARGUMENT;

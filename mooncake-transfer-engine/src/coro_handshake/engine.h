@@ -61,9 +61,11 @@ class HandshakeRpc {
     HandshakeRpc &operator=(const HandshakeRpc &) = delete;
 
     bool running() const { return running_; }
-    bool matches(uint16_t port, bool ipv6, int threads) const {
+    bool matches(uint16_t port, bool ipv6, int threads,
+                 int offload_threads) const {
         return running_ && port_ == port && limits_.ipv6 == ipv6 &&
-               limits_.threads == threads;
+               limits_.threads == threads &&
+               limits_.offload_threads == offload_threads;
     }
     const HandshakeLimits &limits() const { return limits_; }
 

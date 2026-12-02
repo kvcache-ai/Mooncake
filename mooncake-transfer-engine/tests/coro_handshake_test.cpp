@@ -591,12 +591,22 @@ TEST(CoroHandshake, UnknownRouteReleasesTheByteBudget) {
 struct RestoreEnv {
     explicit RestoreEnv(const char *name, const char *value) : name_(name) {
         const char *current = std::getenv(name);
-        if (current != nullptr) previous_ = current;
+        if (current != nullptr) {
+            had_previous_ = true;
+            previous_ = current;
+        }
         setenv(name, value, 1);
     }
-    ~RestoreEnv() { setenv(name_.c_str(), previous_.c_str(), 1); }
+    ~RestoreEnv() {
+        if (had_previous_) {
+            setenv(name_.c_str(), previous_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
     std::string name_;
     std::string previous_;
+    bool had_previous_ = false;
 };
 
 TEST(CoroHandshake, ActiveHandshakesPerPeerStopAtTheRetainCap) {
@@ -770,4 +780,57 @@ TEST(CoroHandshake, RefusedConnectStaysASocketError) {
     EXPECT_EQ(client->sendProbe("127.0.0.1", port, Object(), response),
               ERR_SOCKET);
     close(fd);
+}
+
+TEST(CoroHandshake, OffloadThreadsCanBeConfiguredViaEnv) {
+    EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 2);
+    {
+        RestoreEnv invalid_zero("MC_HANDSHAKE_OFFLOAD_THREADS", "0");
+        EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 2);
+    }
+    {
+        RestoreEnv invalid_high("MC_HANDSHAKE_OFFLOAD_THREADS", "65");
+        EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 2);
+    }
+
+    RestoreEnv offload("MC_HANDSHAKE_OFFLOAD_THREADS", "4");
+    RestoreEnv concurrency("MC_HANDSHAKE_MAX_CONCURRENCY", "4");
+    EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 4);
+
+    CoroServer server;
+    server.Start();
+    std::promise<void> release;
+    auto wait = release.get_future().share();
+    std::atomic<int> entered{0};
+    server.plugin().registerOnConnectionCallBack(
+        [&](const Json::Value &, Json::Value &local) {
+            entered.fetch_add(1);
+            wait.wait();
+            local = Object();
+            return 0;
+        });
+
+    std::vector<std::future<int>> calls;
+    calls.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        calls.push_back(std::async(std::launch::async, [&] {
+            Json::Value response;
+            return server.plugin().send("127.0.0.1", server.port(), Object(),
+                                        response);
+        }));
+    }
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (entered.load() < 4 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(entered.load(), 4);
+    release.set_value();
+    for (auto &call : calls) EXPECT_EQ(call.get(), 0);
+    {
+        RestoreEnv changed_offload("MC_HANDSHAKE_OFFLOAD_THREADS", "8");
+        EXPECT_EQ(server.plugin().startDaemon(server.port(), -1),
+                  ERR_INVALID_ARGUMENT);
+    }
 }

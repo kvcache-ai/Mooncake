@@ -63,6 +63,7 @@ uint64_t ParseHandshakeUint64(const char *text, uint64_t fallback) {
 
 HandshakeLimits LoadHandshakeLimits() {
     constexpr int kDefaultThreads = 2;
+    constexpr int kDefaultOffloadThreads = 2;
     constexpr int kDefaultConcurrency = 256;
     constexpr int kDefaultConnections = 256;
     constexpr int kDefaultPools = 1024;
@@ -73,6 +74,8 @@ HandshakeLimits LoadHandshakeLimits() {
 
     HandshakeLimits limits;
     limits.threads = ReadInt("MC_HANDSHAKE_RPC_THREADS", kDefaultThreads, 1, 8);
+    limits.offload_threads = ReadInt("MC_HANDSHAKE_OFFLOAD_THREADS",
+                                     kDefaultOffloadThreads, 1, 64);
     limits.max_concurrency =
         ReadInt("MC_HANDSHAKE_MAX_CONCURRENCY", kDefaultConcurrency, 1, 1024);
     limits.max_connections = ReadInt("MC_HANDSHAKE_MAX_CONNECTIONS",

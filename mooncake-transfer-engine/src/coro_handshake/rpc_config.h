@@ -24,6 +24,7 @@ constexpr uint64_t kHandshakeEnvelopeBytes = 64;
 
 struct HandshakeLimits {
     int threads = 2;
+    int offload_threads = 2;
     int max_concurrency = 256;
     int max_connections = 256;
     int max_pools = 1024;

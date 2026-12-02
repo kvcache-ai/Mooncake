@@ -244,10 +244,8 @@ struct HandshakeRpc::ListenState {
 // RPC IO threads, on a pool this object owns. coro_io::post's default executor
 // is a process-wide pool with one thread per CPU and is not used here.
 struct HandshakeRpc::OffloadPool {
-    static constexpr unsigned kThreads = 2;
-
-    OffloadPool() {
-        pool = std::make_shared<coro_io::io_context_pool>(kThreads);
+    explicit OffloadPool(unsigned threads) {
+        pool = std::make_shared<coro_io::io_context_pool>(threads);
         runner = std::thread([pool = pool] { pool->run(); });
     }
 
@@ -290,7 +288,10 @@ int HandshakeRpc::Start(uint16_t port, int sockfd, bool *fd_consumed) {
     std::call_once(log_once,
                    [] { easylog::set_min_severity(easylog::Severity::ERROR); });
 
-    if (!offload_) offload_ = std::make_unique<OffloadPool>();
+    if (!offload_) {
+        offload_ = std::make_unique<OffloadPool>(
+            static_cast<unsigned>(limits_.offload_threads));
+    }
 
     HandshakeServerConfig config;
     config.thread_num = static_cast<unsigned>(limits_.threads);
@@ -335,7 +336,7 @@ int HandshakeRpc::Start(uint16_t port, int sockfd, bool *fd_consumed) {
     running_ = true;
     LOG(INFO) << "coro handshake listening on port " << port_
               << " threads=" << limits_.threads
-              << " offload_threads=" << OffloadPool::kThreads
+              << " offload_threads=" << limits_.offload_threads
               << " max_inflight_bytes=" << limits_.max_bytes
               << " max_frame=" << limits_.max_frame
               << " max_connections=" << limits_.max_connections;
