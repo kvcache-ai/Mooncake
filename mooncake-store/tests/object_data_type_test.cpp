@@ -225,8 +225,7 @@ struct PlacementReplicateConfig {
     struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
     struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
         per_key_preferred_hca_names;
-    struct_pack::compatible<std::vector<std::string>, 4>
-        residency_affinity_ids;
+    struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
     struct_pack::compatible<std::string, 5> requester_self_id;
     struct_pack::compatible<std::string, 5> fabric_domain;
     struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
@@ -287,13 +286,11 @@ TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
         struct_pack::deserialize<PlacementReplicateConfig>(placement_bytes);
     ASSERT_TRUE(placement_reader);
     EXPECT_EQ(placement_reader->session_ids, placement.session_ids);
-    EXPECT_EQ(placement_reader->requester_self_id,
-              placement.requester_self_id);
+    EXPECT_EQ(placement_reader->requester_self_id, placement.requester_self_id);
     EXPECT_EQ(placement_reader->fabric_domain, placement.fabric_domain);
     EXPECT_EQ(placement_reader->requester_placement,
               placement.requester_placement);
-    auto restored =
-        struct_pack::deserialize<ReplicateConfig>(placement_bytes);
+    auto restored = struct_pack::deserialize<ReplicateConfig>(placement_bytes);
     ASSERT_TRUE(restored);
     ASSERT_TRUE(restored->kv_cache_kinds);
     EXPECT_EQ(restored->kv_cache_kinds->front(), KVCacheKind::MAMBA);
@@ -524,7 +521,7 @@ TEST_F(ObjectDataTypeTest, NoFLastReplicaHonorsKindAndFallbackQuota) {
         auto guard = objects.WriteKey(key);
         guard.Publish(generate_uuid(), std::chrono::system_clock::now(), 4096,
                       std::move(replicas), std::nullopt, false,
-                      ObjectDataType::KVCACHE, "", tenant, key, "", kind);
+                      ObjectDataType::KVCACHE, "", "", kind);
     }
     peer.RunNoFBatchEvictForTesting(1.0, 0.0);
     EXPECT_FALSE(objects.Contains("FULL"));

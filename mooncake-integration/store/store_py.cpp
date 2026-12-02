@@ -14,6 +14,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -39,6 +40,7 @@
 #include "buffer_pool.h"
 #include "python_buffer.h"
 #include "store_py_internal.h"
+#include "store/store_key_py.h"
 
 namespace py = nanobind;
 
@@ -682,6 +684,28 @@ class MooncakeStorePyWrapper {
     py::dict mount_segment(const std::string &path, size_t size, size_t offset,
                            const std::string &protocol,
                            const std::string &location) {
+        return mount_with_real_client(
+            [&](RealClient &client, std::vector<std::string> &segment_ids) {
+                return client.mountSegment(path, offset, size, protocol,
+                                           location, segment_ids);
+            });
+    }
+
+    py::dict mount_buffer_segment(uintptr_t buffer_ptr, size_t size,
+                                  const std::string &protocol,
+                                  const std::string &location) {
+        return mount_with_real_client(
+            [&](RealClient &client, std::vector<std::string> &segment_ids) {
+                return client.mountSegment(reinterpret_cast<void *>(buffer_ptr),
+                                           size, protocol, location,
+                                           segment_ids);
+            });
+    }
+
+    // Runs a RealClient mount without the GIL and returns its
+    // {"ret", "segment_ids"} result.
+    template <typename Mount>
+    py::dict mount_with_real_client(Mount &&mount) {
         py::dict result;
         result["ret"] = -1;
         result["segment_ids"] = py::list();
@@ -695,15 +719,10 @@ class MooncakeStorePyWrapper {
         int ret;
         {
             py::gil_scoped_release release;
-            ret = real_client->mountSegment(path, offset, size, protocol,
-                                            location, segment_ids);
+            ret = mount(*real_client, segment_ids);
         }
         result["ret"] = ret;
-        py::list ids;
-        for (const auto &id : segment_ids) {
-            ids.append(id);
-        }
-        result["segment_ids"] = ids;
+        result["segment_ids"] = py::cast(segment_ids);
         return result;
     }
 
@@ -3091,6 +3110,11 @@ NB_MODULE(_store, m) {
         .def("mount_segment", &MooncakeStorePyWrapper::mount_segment,
              py::arg("path"), py::arg("size"), py::arg("offset") = 0,
              py::arg("protocol") = "tcp", py::arg("location") = "")
+        .def("mount_segment", &MooncakeStorePyWrapper::mount_buffer_segment,
+             py::arg("buffer_ptr"), py::arg("size"), py::arg("protocol"),
+             py::arg("location") = "",
+             "Mount a caller-owned buffer, such as device memory. Release it "
+             "with unmount_segment() before freeing it.")
         .def("unmount_segment", &MooncakeStorePyWrapper::unmount_segment,
              py::arg("segment_ids"), py::arg("grace_period_seconds") = 0)
         .def("allocate_and_mount_segment",
@@ -3960,10 +3984,22 @@ NB_MODULE(_store, m) {
             "batch_get_replica_desc",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {
-                py::gil_scoped_release release;
-                return self.store_->batch_get_replica_desc(keys);
+                std::map<std::string, std::vector<Replica::Descriptor>>
+                    replica_map;
+                {
+                    py::gil_scoped_release release;
+                    replica_map = self.store_->batch_get_replica_desc(keys);
+                }
+                py::dict decoded;
+                for (const auto &entry : replica_map) {
+                    decoded[StoreKeyToPy(entry.first)] = entry.second;
+                }
+                return decoded;
             },
-            py::arg("keys"))
+            py::arg("keys"),
+            "Replica descriptors for each key. A valid UTF-8 key is str; "
+            "any other key is bytes, so one binary key does not fail "
+            "the batch.")
         .def(
             "batch_replica_clear",
             [](MooncakeStorePyWrapper &self,
