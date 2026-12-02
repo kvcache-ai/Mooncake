@@ -132,6 +132,10 @@ struct ObjectMetadata {
     const std::string group_id;
     const std::string residency_affinity_id;
 
+    // Changes when a writer replaces the content under the object's key lock.
+    // Zero means a legacy disk record or restored metadata without a version.
+    ObjectIncarnation incarnation;
+
     // Committed attribution only; protected by the key's lock.
     std::string session_id;
     struct PendingSessionTag {
