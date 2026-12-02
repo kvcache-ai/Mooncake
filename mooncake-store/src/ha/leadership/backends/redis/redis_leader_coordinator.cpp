@@ -37,6 +37,7 @@ using common::redis::SanitizeHashTagComponent;
 
 constexpr auto kViewChangePollInterval = std::chrono::milliseconds(200);
 constexpr auto kMinimumRenewInterval = std::chrono::milliseconds(200);
+constexpr auto kMaxReconciliationTimeout = std::chrono::milliseconds(500);
 
 constexpr char kLeaderAddressField[] = "leader_address";
 constexpr char kViewVersionField[] = "view_version";
@@ -700,6 +701,9 @@ ErrorCode RedisLeaderCoordinator::ConnectLocked() {
     replication_ack_timeout_ =
         std::chrono::milliseconds(config->replication_ack_timeout_ms);
     aof_ack_timeout_ = std::chrono::milliseconds(config->aof_ack_timeout_ms);
+    reconciliation_timeout_ = std::min(
+        std::chrono::milliseconds(config->command_timeout_ms),
+        kMaxReconciliationTimeout);
     auto client = std::make_unique<common::redis::RedisClusterClient>();
     const auto result = client->ConnectDetailed(
         spec_.connstring, spec_.ha_redis_expected_replicas_per_shard,
@@ -724,8 +728,7 @@ void RedisLeaderCoordinator::DisconnectLocked() {
 RedisReplyPtr RedisLeaderCoordinator::ExecuteLocked(
     const std::vector<std::string>& command, bool write) {
     const auto started = std::chrono::steady_clock::now();
-    const auto deadline =
-        started + std::min(std::chrono::milliseconds(2000), lease_ttl_ / 2);
+    const auto deadline = started + lease_ttl_ / 2;
     if (write) reconciliation_ = OwnershipReconciliation::NotNeeded;
     {
         auto lease =
@@ -750,11 +753,11 @@ RedisReplyPtr RedisLeaderCoordinator::ExecuteLocked(
         }
     }
     if (write) {
-        // Reconcile ownership on the current owner, but never turn a read-back
-        // into replication confirmation or replay an uncertain lease mutation.
+        const auto reconciliation_deadline =
+            std::chrono::steady_clock::now() + reconciliation_timeout_;
         auto observed =
             client_->Execute({"HGET", master_view_key_, kOwnerTokenField},
-                             master_view_key_, false, deadline);
+                             master_view_key_, false, reconciliation_deadline);
         const auto& expected_owner = command[1] == kAcquireLeadershipScript
                                          ? command.back()
                                          : command[4];

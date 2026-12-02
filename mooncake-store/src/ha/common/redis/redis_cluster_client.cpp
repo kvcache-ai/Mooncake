@@ -22,6 +22,7 @@ namespace mooncake::ha::common::redis {
 namespace {
 constexpr auto kError = ErrorCode::ETCD_OPERATION_ERROR;
 constexpr size_t kMaxRedirectHints = 64;
+constexpr auto kAcknowledgeSocketHeadroom = std::chrono::milliseconds(100);
 
 std::string Address(const RedisEndpoint& endpoint) {
     return (endpoint.host.find(':') == std::string::npos
@@ -1185,14 +1186,16 @@ RedisReplyPtr RedisClusterClient::Acknowledge(
         lease.context->err || timeout.count() < 1 || timeout.count() > 60000)
         return {};
     auto wait_ms = timeout.count();
-    auto socket_ms = wait_ms + 1000;
+    auto socket_ms = wait_ms + kAcknowledgeSocketHeadroom.count();
     if (deadline_ != std::chrono::steady_clock::time_point::max()) {
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline_ - std::chrono::steady_clock::now())
-                .count();
-        wait_ms = std::min(wait_ms, remaining);
-        socket_ms = std::min(socket_ms, remaining);
+                deadline_ - std::chrono::steady_clock::now());
+        const auto max_wait = remaining - kAcknowledgeSocketHeadroom;
+        if (max_wait.count() < 1) return {};
+        wait_ms = std::min<int64_t>(wait_ms, max_wait.count());
+        socket_ms = std::min<int64_t>(
+            wait_ms + kAcknowledgeSocketHeadroom.count(), remaining.count());
     }
     if (wait_ms <= 0 || socket_ms <= 0) return {};
     const timeval socket_timeout{static_cast<long>(socket_ms / 1000),

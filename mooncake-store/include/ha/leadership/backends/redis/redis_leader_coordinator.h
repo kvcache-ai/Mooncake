@@ -81,6 +81,7 @@ class RedisLeaderCoordinator final : public LeaderCoordinator {
     bool require_aof_ = false;
     std::chrono::milliseconds replication_ack_timeout_{1000};
     std::chrono::milliseconds aof_ack_timeout_{1000};
+    std::chrono::milliseconds reconciliation_timeout_{500};
     std::chrono::milliseconds lease_ttl_{0};
     std::atomic<OwnershipReconciliation> reconciliation_{
         OwnershipReconciliation::NotNeeded};

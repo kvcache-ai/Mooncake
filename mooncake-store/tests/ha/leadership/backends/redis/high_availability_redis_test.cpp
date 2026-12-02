@@ -149,6 +149,38 @@ TEST_F(RedisLeaderPolicyTest, UsesConfiguredLeaseAndMemoryAckTimeout) {
                   peer.commands()[index]);
 }
 
+TEST_F(RedisLeaderPolicyTest, WriteDeadlineScalesWithLeaseTtl) {
+    ScriptedRedisPeer peer({"*2\r\n:1\r\n:7\r\n", ":1\r\n"},
+                           {std::chrono::milliseconds(2200)});
+    auto spec = MakeRedisBackendSpec(peer.endpoint(), "deadline");
+    spec.leader_lease_ttl_sec = 6;
+    Coordinator coordinator(spec);
+    ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
+    const auto acquired = coordinator.TryAcquireLeadership("leader");
+    ASSERT_TRUE(acquired);
+    ASSERT_EQ(ha::AcquireLeadershipStatus::ACQUIRED, acquired->status);
+    peer.Join();
+    ASSERT_EQ(2u, peer.commands().size());
+    EXPECT_EQ("EVAL", peer.commands()[0][0]);
+    EXPECT_EQ("WAIT", peer.commands()[1][0]);
+}
+
+TEST_F(RedisLeaderPolicyTest, ReconciliationUsesShortCommandTimeout) {
+    ASSERT_EQ(0, ::setenv("MC_REDIS_COMMAND_TIMEOUT_MS", "100", 1));
+    ScriptedRedisPeer peer({"*2\r\n:1\r\n:7\r\n", ":0\r\n", "OWNER"},
+                           {std::chrono::milliseconds(0),
+                            std::chrono::milliseconds(0),
+                            std::chrono::milliseconds(150)});
+    Coordinator coordinator(MakeRedisBackendSpec(peer.endpoint(), "reconcile"));
+    ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
+    EXPECT_FALSE(coordinator.TryAcquireLeadership("leader"));
+    EXPECT_EQ(Coordinator::OwnershipReconciliation::Unknown,
+              coordinator.LastOwnershipReconciliation());
+    peer.Join();
+    ASSERT_EQ(3u, peer.commands().size());
+    EXPECT_EQ("HGET", peer.commands()[2][0]);
+}
+
 TEST_F(RedisLeaderPolicyTest, MemoryAckMustMatchExactlyAndOwnerCannotCommit) {
     for (const auto* ack : {":0\r\n", ":2\r\n", "-ERR WAIT denied\r\n"}) {
         ScriptedRedisPeer peer({"*2\r\n:1\r\n:7\r\n", ack, "OWNER"});
