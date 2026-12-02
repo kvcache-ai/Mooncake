@@ -208,35 +208,31 @@ TEST_F(TcpCompletionFdTest, ZeroLengthCompletesInlineOnce) {
 
 TEST_F(TcpCompletionFdTest, UnreachablePeerFailsWithoutStatusPoll) {
     source_.assign(64, 'U');
+    target_.assign(64, 0);
     ASSERT_EQ(sender_->registerLocalMemory(source_.data(), source_.size()), 0);
-    // Peer never started an engine; openSegment may still return a handle
-    // that fails during TCP connect / desc lookup. CI hosts sometimes take
-    // longer than a short poll to surface RST, so treat a missing wake as
-    // skip rather than a hard fail.
-    SegmentID segment = sender_->openSegment("127.0.0.1:1");
-    if (segment == static_cast<SegmentID>(-1)) {
-        GTEST_SKIP() << "openSegment rejected unreachable peer early";
-    }
+    ASSERT_EQ(receiver_->registerLocalMemory(target_.data(), target_.size()),
+              0);
+    // Handshake while the peer is up, then drop it. openSegment of a port
+    // that never listened fails the P2P RPC and skips the connect-failure
+    // completion this test is for.
+    SegmentID segment = openReceiver();
+    ASSERT_NE(segment, static_cast<SegmentID>(-1));
+    const uint64_t remote = reinterpret_cast<uint64_t>(target_.data());
+    receiver_.reset();
+
     TransferRequest request{};
     request.opcode = TransferRequest::WRITE;
     request.source = source_.data();
     request.target_id = segment;
-    request.target_offset = reinterpret_cast<uint64_t>(source_.data());
+    request.target_offset = remote;
     request.length = source_.size();
     BatchID batch = sender_->allocateBatchID(1);
     ASSERT_NE(batch, static_cast<BatchID>(0));
     ASSERT_TRUE(sender_->enableBatchCompletionNotification(batch).ok());
     Status submitted = sender_->submitTransfer(batch, {request});
-    if (!submitted.ok()) {
-        // Reject at submit is also acceptable; no eventfd wake required.
-        release(batch);
-        return;
-    }
+    ASSERT_TRUE(submitted.ok()) << submitted.ToString();
     BatchCompletion done{};
-    if (!drainUntil(batch, &done, 5000)) {
-        release(batch);
-        GTEST_SKIP() << "unreachable peer did not publish within timeout";
-    }
+    ASSERT_TRUE(drainUntil(batch, &done, 10000));
     EXPECT_EQ(done.status.s, TransferStatusEnum::FAILED);
     release(batch);
 }

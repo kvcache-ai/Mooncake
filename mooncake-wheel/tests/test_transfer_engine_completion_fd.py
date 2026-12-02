@@ -26,6 +26,7 @@ import os
 import sys
 
 os.environ["MC_SLICE_TIMEOUT"] = "1"
+os.environ["MC_FORCE_TCP"] = "1"
 from mooncake.engine import (
     CompletionNotificationFallback,
     TransferEngine,
@@ -64,6 +65,22 @@ raise SystemExit(1)
 """
 
 
+class _ForceTcp:
+    """Keep initializeExt on TCP. Auto-discovery can still pick RDMA or NVLink."""
+
+    def __enter__(self) -> "_ForceTcp":
+        self._previous = os.environ.get("MC_FORCE_TCP")
+        os.environ["MC_FORCE_TCP"] = "1"
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if self._previous is None:
+            os.environ.pop("MC_FORCE_TCP", None)
+        else:
+            os.environ["MC_FORCE_TCP"] = self._previous
+        return False
+
+
 def _rdma_device() -> str | None:
     override = os.environ.get("MC_TEST_DEVICE_NAME")
     if override:
@@ -92,6 +109,10 @@ class TestTransferEngineCompletionFd(unittest.TestCase):
 
     def test_tcp_round_trip(self) -> None:
         host = os.environ.get("MC_TEST_LOCAL_IP") or "127.0.0.1"
+        with _ForceTcp():
+            self._tcp_round_trip(host)
+
+    def _tcp_round_trip(self, host: str) -> None:
         source = TransferEngine()
         target = TransferEngine()
         self.assertEqual(source.initialize(f"{host}:0", "P2PHANDSHAKE", "tcp", ""), 0)
