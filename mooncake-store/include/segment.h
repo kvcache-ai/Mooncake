@@ -119,12 +119,12 @@ class ScopedSegmentAccess {
         std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
     };
 
-    // Atomically mounts new segments (adopting `prebuilt_allocator` when given)
-    // or replaces allocators on pre-existing ones, binds `owner_session` and
-    // imported buffers, and rolls back any newly mounted segments on failure.
-    ErrorCode ApplyRemountSegments(
-        const std::vector<RemountSegmentSpec>& specs,
-        const ClientSessionSharedPtr& owner_session);
+    // Atomically mounts new segments (adopting `prebuilt_allocator` when
+    // given), binds `owner_session` and imported buffers, and rolls back any
+    // newly mounted segments on failure. Refuses to overwrite an already
+    // mounted allocator when `prebuilt_allocator` is supplied.
+    ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
+                                   const ClientSessionSharedPtr& owner_session);
 
     std::shared_ptr<BufferAllocatorBase> GetAllocator(
         const UUID& segment_id) const;

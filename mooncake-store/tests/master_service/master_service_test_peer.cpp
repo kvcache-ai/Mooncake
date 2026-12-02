@@ -198,12 +198,12 @@ MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::vector<MasterService::RemountSegmentPlan> plans;
-    auto needs_import =
+    auto status =
         service_.PrepareRemountPlans(segments, client_id, *remount, plans);
-    if (!needs_import) {
-        return tl::make_unexpected(needs_import.error());
+    if (!status) {
+        return tl::make_unexpected(status.error());
     }
-    if (!*needs_import) {
+    if (*status != MasterService::RemountPrepareStatus::kNeedsImport) {
         return {};
     }
     for (auto& plan : plans) {

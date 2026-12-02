@@ -469,7 +469,6 @@ ErrorCode ScopedSegmentAccess::ApplyRemountSegments(
         }
     };
 
-    std::vector<AllocatorReplacement> replacements;
     for (const auto& spec : specs) {
         const Segment& segment = *spec.segment;
         ErrorCode err =
@@ -478,8 +477,8 @@ ErrorCode ScopedSegmentAccess::ApplyRemountSegments(
             mounted_new.push_back(segment.id);
         } else if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
             if (spec.prebuilt_allocator != nullptr) {
-                replacements.push_back({segment.id, GetAllocator(segment.id),
-                                        spec.prebuilt_allocator});
+                rollback_new();
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
             }
         } else {
             ErrorCode fatal = LogAndFilterRemountError(segment.name, err);
@@ -490,10 +489,6 @@ ErrorCode ScopedSegmentAccess::ApplyRemountSegments(
             rollback_new();
             return ErrorCode::INTERNAL_ERROR;
         }
-    }
-    if (!replacements.empty() && !ReplaceAllocators(replacements)) {
-        rollback_new();
-        return ErrorCode::INTERNAL_ERROR;
     }
 
     BindClientSession(owner_session);

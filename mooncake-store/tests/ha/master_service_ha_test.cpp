@@ -2459,10 +2459,10 @@ TEST_F(MasterServiceHATest, RemountReadoptsAnEarlierRestoreOnTheSameEndpoint) {
             .RestoreFromStandbySnapshot({second_object}, 8,
                                         {MakeStandbyMemorySegment(endpoint)})
             .has_value());
-    EXPECT_EQ(
-        service.GetStorageUsageSnapshot().memory.segments.at(endpoint)
-            .used_bytes,
-        2048u);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
 
     // The second restore took over the orphan, so the replica the first one
     // put there is re-adopted too, not left on the placeholder allocator.
@@ -2470,10 +2470,10 @@ TEST_F(MasterServiceHATest, RemountReadoptsAnEarlierRestoreOnTheSameEndpoint) {
                     .has_value());
 
     EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 2048);
-    EXPECT_EQ(
-        service.GetStorageUsageSnapshot().memory.segments.at(endpoint)
-            .used_bytes,
-        2048u);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
     EXPECT_FALSE(
         HasInvalidMemoryHandleForTesting(service, kDefaultTenant, first_key));
     EXPECT_FALSE(
@@ -2512,15 +2512,14 @@ TEST_F(MasterServiceHATest,
     erased.metadata.replicas.front()
         .get_memory_descriptor()
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 4096;
-    ASSERT_TRUE(
-        service
-            .RestoreFromStandbySnapshot({kept, erased}, 7,
-                                        {MakeStandbyMemorySegment(endpoint)})
-            .has_value());
-    ASSERT_EQ(
-        service.GetStorageUsageSnapshot().memory.segments.at(endpoint)
-            .used_bytes,
-        2048u);
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {kept, erased}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+    ASSERT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
 
     // Hold master_state_mutex_ shared across Phase 1 (shared read) and Phase 2
     // (lock-free allocator import), then erase one imported replica and drop
@@ -2538,19 +2537,19 @@ TEST_F(MasterServiceHATest,
     EXPECT_FALSE(
         service.GetReplicaList(erased_key, kDefaultTenant).has_value());
     EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 1024);
-    EXPECT_EQ(
-        service.GetStorageUsageSnapshot().memory.segments.at(endpoint)
-            .used_bytes,
-        1024u);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              1024u);
 
     // The freed region is reusable for fresh allocations.
     PutObjectOnSegment(service, generate_uuid(), "two_phase_remount_new_key",
                        endpoint);
     EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 2048);
-    EXPECT_EQ(
-        service.GetStorageUsageSnapshot().memory.segments.at(endpoint)
-            .used_bytes,
-        2048u);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
 }
 
 TEST_F(MasterServiceHATest, RemountRepointsOnlyTheReplicaOnItsOwnSegment) {

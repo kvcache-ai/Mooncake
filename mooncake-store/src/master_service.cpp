@@ -1206,10 +1206,11 @@ ErrorCode MasterService::ImportRemountAllocator(
     return ErrorCode::OK;
 }
 
-tl::expected<bool, ErrorCode> MasterService::PrepareRemountPlans(
-    const std::vector<Segment>& segments, const UUID& client_id,
-    ClientSessionRegistry::Registration& remount,
-    std::vector<RemountSegmentPlan>& plans) {
+tl::expected<MasterService::RemountPrepareStatus, ErrorCode>
+MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
+                                   const UUID& client_id,
+                                   ClientSessionRegistry::Registration& remount,
+                                   std::vector<RemountSegmentPlan>& plans) {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     std::unordered_map<const OrphanedSegment*, std::vector<size_t>>
         orphan_groups;
@@ -1230,7 +1231,7 @@ tl::expected<bool, ErrorCode> MasterService::PrepareRemountPlans(
             LOG(WARNING) << "client_id=" << client_id
                          << ", warn=client_already_remounted";
             remount.Commit();
-            return false;
+            return RemountPrepareStatus::kAlreadyRemounted;
         }
 
         plans.reserve(segments.size());
@@ -1245,6 +1246,15 @@ tl::expected<bool, ErrorCode> MasterService::PrepareRemountPlans(
                 plan.segment = segments[i];
             }
             if (const auto* orphan = orphaned_segments_.Find(plan.segment)) {
+                // Re-adopting an orphan mounts its imported allocator directly;
+                // replacing an already-mounted live allocator would risk
+                // dropping concurrent allocations made against it.
+                if (plan.old_allocator != nullptr) {
+                    LOG(ERROR) << "segment_name=" << plan.segment.name
+                               << ", error=orphan_segment_already_mounted";
+                    return tl::make_unexpected(
+                        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+                }
                 plan.expects_orphan = true;
                 orphan_groups[orphan].push_back(i);
             }
@@ -1254,14 +1264,18 @@ tl::expected<bool, ErrorCode> MasterService::PrepareRemountPlans(
         // Fast path: no segment re-adopts a standby orphan, so mount directly
         // under shared master_state_mutex_ without ever taking unique_lock.
         if (orphan_groups.empty()) {
+            std::vector<ScopedSegmentAccess::RemountSegmentSpec> specs;
+            specs.reserve(segments.size());
+            for (const auto& segment : segments) {
+                specs.push_back({&segment, nullptr, nullptr});
+            }
             auto err =
-                segment_access.ReMountSegment(segments, remount.Session());
+                segment_access.ApplyRemountSegments(specs, remount.Session());
             if (err != ErrorCode::OK) {
                 return tl::make_unexpected(err);
             }
-            segment_access.BindClientSession(remount.Session());
             remount.Commit();
-            return false;
+            return RemountPrepareStatus::kCommittedFastPath;
         }
     }
 
@@ -1320,7 +1334,7 @@ tl::expected<bool, ErrorCode> MasterService::PrepareRemountPlans(
             }
         }
     }
-    return true;
+    return RemountPrepareStatus::kNeedsImport;
 }
 
 tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
@@ -1348,8 +1362,8 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
                 plans[i].old_allocator) {
                 return false;  // segment mounted/unmounted concurrently; retry
             }
-            specs.push_back({&segments[i], plans[i].restored_allocator,
-                             &plans[i].buffers});
+            specs.push_back(
+                {&segments[i], plans[i].restored_allocator, &plans[i].buffers});
         }
         auto err =
             segment_access.ApplyRemountSegments(specs, remount.Session());
@@ -1369,8 +1383,8 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
                 plan.buffers[i].reset();
                 continue;
             }
-            Replica* replica = accessor.Get().GetFirstReplica(
-                [&](const Replica& candidate) {
+            Replica* replica =
+                accessor.Get().GetFirstReplica([&](const Replica& candidate) {
                     return candidate.id() == entry.replica_id &&
                            candidate.is_live_memory_replica();
                 });
@@ -1425,18 +1439,20 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
         }
         for (;;) {
             std::vector<RemountSegmentPlan> plans;
-            auto needs_import =
+            auto status =
                 PrepareRemountPlans(segments, client_id, *remount, plans);
-            if (!needs_import) {
-                return tl::make_unexpected(needs_import.error());
+            if (!status) {
+                return tl::make_unexpected(status.error());
             }
-            if (!*needs_import) {
+            if (*status == RemountPrepareStatus::kAlreadyRemounted) {
+                return {};
+            }
+            if (*status == RemountPrepareStatus::kCommittedFastPath) {
                 break;
             }
             // Phase 2: build imported allocators outside master_state_mutex_.
             for (auto& plan : plans) {
-                auto err =
-                    ImportRemountAllocator(plan, memory_allocator_type_);
+                auto err = ImportRemountAllocator(plan, memory_allocator_type_);
                 if (err != ErrorCode::OK) {
                     return tl::make_unexpected(err);
                 }
@@ -4061,12 +4077,16 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     };
 
     if (legacy_objects) {
-        LegacyRestoreContext legacy_ctx{
-            *legacy_objects,                 orphan_by_alias,
-            restored_nof_allocators_map,     restored_accounted_memory_bytes,
-            rejected_count,                  already_existing_count,
-            repair_remove_keys,              repair_canonical_keys,
-            installed,                       restore};
+        LegacyRestoreContext legacy_ctx{*legacy_objects,
+                                        orphan_by_alias,
+                                        restored_nof_allocators_map,
+                                        restored_accounted_memory_bytes,
+                                        rejected_count,
+                                        already_existing_count,
+                                        repair_remove_keys,
+                                        repair_canonical_keys,
+                                        installed,
+                                        restore};
         if (auto r = ValidateLegacyStandbyEntries(legacy_ctx); !r) {
             return tl::make_unexpected(r.error());
         }

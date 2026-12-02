@@ -2400,13 +2400,18 @@ class MasterService {
         std::shared_ptr<BufferAllocatorBase> restored_allocator;
         std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
     };
-    static ErrorCode ImportRemountAllocator(
-        RemountSegmentPlan& plan, BufferAllocatorType allocator_type);
+    enum class RemountPrepareStatus {
+        kAlreadyRemounted,
+        kCommittedFastPath,
+        kNeedsImport,
+    };
+    static ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan,
+                                            BufferAllocatorType allocator_type);
     // Phase 1 of ReMountSegment under shared master_state_mutex_: validates
     // segments, finishes immediately for already-remounted or non-orphan
-    // clients (returning false), or populates `plans` with surviving standby
-    // descriptors (returning true) for lock-free allocator import.
-    tl::expected<bool, ErrorCode> PrepareRemountPlans(
+    // clients, or populates `plans` with surviving standby descriptors for
+    // lock-free allocator import.
+    tl::expected<RemountPrepareStatus, ErrorCode> PrepareRemountPlans(
         const std::vector<Segment>& segments, const UUID& client_id,
         ClientSessionRegistry::Registration& remount,
         std::vector<RemountSegmentPlan>& plans);
