@@ -252,4 +252,29 @@ TEST_F(SsdMetricsTest, LatencyBucketBoundaryTest) {
               << serialized << std::endl;
 }
 
+TEST_F(SsdMetricsTest, PrefetchCountersSerializeWithoutPerKeyLabels) {
+    SsdMetric metrics;
+    metrics.ssd_prefetch_complete.inc(3);
+    metrics.ssd_prefetch_complete_bytes.inc(12288);
+    metrics.ssd_prefetch_fail.inc(1);
+    metrics.ssd_prefetch_dropped_pressure.inc(5);
+    metrics.ssd_prefetch_dropped_pressure_bytes.inc(20480);
+
+    std::string serialized;
+    metrics.serialize(serialized);
+
+    EXPECT_NE(serialized.find("mooncake_ssd_prefetch_complete_total 3"),
+              std::string::npos);
+    EXPECT_NE(
+        serialized.find("mooncake_ssd_prefetch_complete_bytes_total 12288"),
+        std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_ssd_prefetch_fail_total 1"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_ssd_prefetch_dropped_pressure_total 5"),
+              std::string::npos);
+    EXPECT_NE(serialized.find(
+                  "mooncake_ssd_prefetch_dropped_pressure_bytes_total 20480"),
+              std::string::npos);
+}
+
 }  // namespace mooncake::test

@@ -334,6 +334,10 @@ DEFINE_uint32(promotion_max_per_heartbeat, 1,
               "SSD-read + RDMA-write on the client; serializing them avoids "
               "blocking past the client-liveness window. Default 1 is "
               "conservative.");
+DEFINE_uint64(
+    prefetch_usefulness_window_ms, 300000,
+    "Bounded tracking window (ms) for attributing prefetch-promoted MEMORY "
+    "replicas as served-by-Get vs evicted-before-use (0 disables attribution)");
 DEFINE_string(dynamic_replication_mode, "off",
               "Dynamic MEMORY replica fanout mode: off, observe, or enforce");
 DEFINE_uint32(dynamic_replication_heat_window_seconds, 10,
@@ -686,6 +690,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("promotion_max_per_heartbeat",
                              &master_config.promotion_max_per_heartbeat,
                              FLAGS_promotion_max_per_heartbeat);
+    default_config.GetUInt64("prefetch_usefulness_window_ms",
+                             &master_config.prefetch_usefulness_window_ms,
+                             FLAGS_prefetch_usefulness_window_ms);
     default_config.GetString("dynamic_replication_mode",
                              &master_config.dynamic_replication_mode,
                              FLAGS_dynamic_replication_mode);
@@ -1085,6 +1092,13 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.promotion_max_per_heartbeat =
             FLAGS_promotion_max_per_heartbeat;
+    }
+    if ((google::GetCommandLineFlagInfo("prefetch_usefulness_window_ms",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.prefetch_usefulness_window_ms =
+            FLAGS_prefetch_usefulness_window_ms;
     }
     if ((google::GetCommandLineFlagInfo("dynamic_replication_mode", &info) &&
          !info.is_default) ||

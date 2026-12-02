@@ -1586,6 +1586,9 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      */
     tl::expected<bool, ErrorCode> IsExist(const std::string& key) override;
 
+    std::optional<int64_t> GetObjectDataSize(
+        const std::string& key) const override;
+
     /**
      * @brief Checks whether the backend is allowed to continue offloading.
      * @return tl::expected<bool, ErrorCode>

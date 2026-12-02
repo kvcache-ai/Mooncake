@@ -1929,12 +1929,21 @@ class MasterService {
                 accesses_.push_back({tenant_id, key});
             }
         }
+        void ConsumePrefetch(const TenantId& tenant_id, const std::string& key,
+                             ReplicaID replica_id) {
+            prefetch_consumptions_.push_back({{tenant_id, key}, replica_id});
+        }
         // The caller holds master_state_mutex_ (shared) and no key.
         void Run(MasterService& service) const;
 
        private:
+        struct PrefetchConsumption {
+            ObjectIdentity object_id;
+            ReplicaID replica_id;
+        };
         std::vector<ObjectIdentity> promotions_;
         std::vector<ObjectIdentity> accesses_;
+        std::vector<PrefetchConsumption> prefetch_consumptions_;
         std::unordered_set<std::string> accessed_;
     };
 
@@ -1948,6 +1957,12 @@ class MasterService {
                          const ObjectMetadata& metadata,
                          ReadFollowUps& follow_ups)
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
+    void ConsumePrefetchAttribution(const ObjectIdentity& object_id,
+                                    ReplicaID replica_id);
+    void AccountPrefetchEvictedBeforeUse(
+        const TenantId& tenant_id, const std::string& key,
+        const std::vector<ReplicaID>& removed_replica_ids);
+    void ExpireStalePrefetchAttributions();
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
@@ -1995,6 +2010,112 @@ class MasterService {
     uint32_t promotion_admission_threshold_{2};
     uint32_t promotion_queue_limit_{50000};
     uint32_t promotion_max_per_heartbeat_{1};
+    uint64_t prefetch_usefulness_window_ms_{300000};
+
+    // Bounded sparse table tracking active prefetch-promoted MEMORY replicas
+    // awaiting their first Get, eviction before use, or window expiry (#5458).
+    // Stored out-of-line from route::ObjectState so non-prefetched live keys
+    // incur 0 resident bytes of metadata overhead.
+    class PrefetchAttributionTracker {
+       public:
+        static constexpr size_t kMaxEntries = 1000000;
+        static constexpr size_t kFilterBuckets = 4096;
+
+        struct Key {
+            std::string tenant_id;
+            std::string user_key;
+            bool operator==(const Key& other) const = default;
+        };
+        struct KeyHash {
+            size_t operator()(const Key& k) const noexcept {
+                size_t h = std::hash<std::string>{}(k.tenant_id);
+                boost::hash_combine(h, std::hash<std::string>{}(k.user_key));
+                return h;
+            }
+        };
+        struct Entry {
+            Key key;
+            ReplicaID replica_id{0};
+            uint64_t bytes{0};
+            std::chrono::steady_clock::time_point promoted_at{};
+        };
+
+        PrefetchAttributionTracker() {
+            for (auto& bucket : active_buckets_) {
+                bucket.store(0, std::memory_order_relaxed);
+            }
+        }
+
+        bool HasActiveEntries() const noexcept {
+            return active_count_.load(std::memory_order_relaxed) != 0;
+        }
+
+        bool MayContain(const std::string& tenant_id,
+                        const std::string& user_key) const noexcept {
+            if (active_count_.load(std::memory_order_relaxed) == 0) {
+                return false;
+            }
+            return active_buckets_[BucketFor(tenant_id, user_key)].load(
+                       std::memory_order_acquire) != 0;
+        }
+
+        bool HasExpiredEntries(
+            std::chrono::steady_clock::time_point now) const noexcept {
+            const int64_t earliest =
+                earliest_expiry_ns_.load(std::memory_order_acquire);
+            if (earliest == std::numeric_limits<int64_t>::max()) {
+                return false;
+            }
+            return ToNs(now) > earliest;
+        }
+
+        void Record(const std::string& tenant_id, const std::string& user_key,
+                    ReplicaID replica_id, uint64_t bytes,
+                    std::chrono::steady_clock::time_point now,
+                    uint64_t window_ms);
+        void Consume(const std::string& tenant_id, const std::string& user_key,
+                     ReplicaID replica_id,
+                     std::chrono::steady_clock::time_point now,
+                     uint64_t window_ms);
+        void AccountEvicted(const std::string& tenant_id,
+                            const std::string& user_key,
+                            const std::vector<ReplicaID>& removed_replica_ids,
+                            std::chrono::steady_clock::time_point now,
+                            uint64_t window_ms);
+        void Discard(const std::string& tenant_id, const std::string& user_key,
+                     uint64_t window_ms);
+        void ExpireStale(std::chrono::steady_clock::time_point now,
+                         uint64_t window_ms);
+        void Clear();
+
+       private:
+        static size_t BucketFor(const std::string& tenant_id,
+                                const std::string& user_key) noexcept {
+            size_t h = std::hash<std::string>{}(tenant_id);
+            boost::hash_combine(h, std::hash<std::string>{}(user_key));
+            return h & (kFilterBuckets - 1);
+        }
+        static int64_t ToNs(std::chrono::steady_clock::time_point tp) noexcept {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       tp.time_since_epoch())
+                .count();
+        }
+        void EraseEntryLocked(
+            std::unordered_map<Key, std::list<Entry>::iterator,
+                               KeyHash>::iterator it);
+        void ExpireStaleLocked(std::chrono::steady_clock::time_point now,
+                               uint64_t window_ms);
+        void RefreshEarliestExpiryLocked(uint64_t window_ms);
+
+        mutable std::mutex mutex_;
+        std::list<Entry> fifo_;
+        std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index_;
+        std::atomic<size_t> active_count_{0};
+        std::array<std::atomic<uint32_t>, kFilterBuckets> active_buckets_;
+        std::atomic<int64_t> earliest_expiry_ns_{
+            std::numeric_limits<int64_t>::max()};
+    };
+    PrefetchAttributionTracker prefetch_attribution_tracker_;
     // Global in-flight task counter, checked against promotion_queue_limit_
     // as the gate cap. Promotion specifically targets skewed
     // access (hot keys re-accessed after eviction), so the global counter

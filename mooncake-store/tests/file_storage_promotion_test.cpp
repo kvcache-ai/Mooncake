@@ -11,7 +11,9 @@
 #include <thread>
 
 #include "client_service.h"
+#include "client_metric.h"
 #include "file_storage.h"
+#include "ssd_prefetcher.h"
 #include "storage_backend.h"
 
 namespace mooncake {
@@ -132,6 +134,13 @@ class FakeClient : public Client {
         return NotifyPromotionFailure(key, "default");
     }
 
+    tl::expected<void, ErrorCode> RegisterPrefetchTask(
+        const std::string& object_key, const std::string& tenant_id) override {
+        (void)object_key;
+        (void)tenant_id;
+        return {};
+    }
+
     tl::expected<void, ErrorCode> NotifyPromotionFailure(
         const std::string& key, const std::string& tenant_id) override {
         (void)tenant_id;
@@ -191,6 +200,26 @@ class FileStoragePromotionTest : public ::testing::Test {
 
     tl::expected<void, ErrorCode> CallProcessPromotionTasks() {
         return file_storage->ProcessPromotionTasks();
+    }
+
+    tl::expected<int64_t, ErrorCode> SeedLocalObjects(
+        FileStorage& fs,
+        const std::unordered_map<std::string, std::string>& objects) {
+        std::unordered_map<std::string, std::vector<Slice>> batch;
+        batch.reserve(objects.size());
+        for (const auto& [k, v] : objects) {
+            batch.emplace(k, std::vector<Slice>{
+                                 Slice{const_cast<char*>(v.data()), v.size()}});
+        }
+        if (auto init_res = fs.storage_backend_->Init(); !init_res) {
+            return tl::make_unexpected(init_res.error());
+        }
+        return fs.storage_backend_->BatchOffload(
+            batch,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) -> ErrorCode {
+                return ErrorCode::OK;
+            });
     }
 
     // Drain a multi-key queue across multiple ticks. ProcessPromotionTasks
@@ -431,6 +460,42 @@ TEST_F(FileStoragePromotionTest, PrefetchKeysStopsBatchOnDramPressure) {
     EXPECT_EQ(attempted, std::vector<std::string>({"pk1"}));
     EXPECT_EQ(fake->notify_failure_calls.load(), 1);
     EXPECT_EQ(fake->notify_failure_keys, std::vector<std::string>({"pk1"}));
+}
+
+TEST_F(FileStoragePromotionTest,
+       SsdPrefetcherOuterBatchAccountsPressureSkippedKeys) {
+    SsdMetric ssd_metric;
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    auto fs =
+        std::make_shared<FileStorage>(cfg, fake, "localhost:9003", &ssd_metric);
+
+    // Seed 4 local SSD objects totaling 10,240 bytes.
+    std::string buf1(1024, 'a');
+    std::string buf2(2048, 'b');
+    std::string buf3(3072, 'c');
+    std::string buf4(4096, 'd');
+    std::unordered_map<std::string, std::string> batch = {
+        {"opk1", buf1}, {"opk2", buf2}, {"opk3", buf3}, {"opk4", buf4}};
+    auto offload_res = SeedLocalObjects(*fs, batch);
+    ASSERT_TRUE(offload_res.has_value());
+
+    // First key hits DRAM pressure; RegisterAndPromote aborts the 4-key outer
+    // batch after the first alloc round-trip and must account for all 4 keys
+    // and 10,240 bytes in ssd_prefetch_dropped_pressure{,_bytes}.
+    fake->alloc_overrides["opk1"] = ErrorCode::NO_AVAILABLE_HANDLE;
+
+    SsdPrefetcher prefetcher;
+    prefetcher.Init(fake, fs, std::weak_ptr<ClientRequester>{},
+                    "localhost:9003");
+    prefetcher.RunLocalPrefetch({"opk1", "opk2", "opk3", "opk4"},
+                                {1024, 2048, 3072, 4096}, "default");
+    prefetcher.Shutdown();
+
+    EXPECT_EQ(fake->alloc_calls.load(), 1);
+    EXPECT_EQ(ssd_metric.ssd_prefetch_dropped_pressure.value(), 4);
+    EXPECT_EQ(ssd_metric.ssd_prefetch_dropped_pressure_bytes.value(), 10240);
 }
 
 }  // namespace mooncake

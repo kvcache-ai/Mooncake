@@ -1812,9 +1812,14 @@ tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
             if (result) {
                 ssd_metric_->prefetch_complete_total.fetch_add(
                     1, std::memory_order_relaxed);
+                ssd_metric_->ssd_prefetch_complete.inc(1);
+                if (size > 0) {
+                    ssd_metric_->ssd_prefetch_complete_bytes.inc(size);
+                }
             } else {
                 ssd_metric_->prefetch_fail_total.fetch_add(
                     1, std::memory_order_relaxed);
+                ssd_metric_->ssd_prefetch_fail.inc(1);
             }
         }
         if (on_key_done) {
@@ -1824,13 +1829,34 @@ tl::expected<void, ErrorCode> FileStorage::PrefetchKeys(
             // DRAM saturated: stop the batch here. Each further key would
             // burn the same doomed alloc round-trip while eviction fights
             // for the same memory; the caller enters cooldown instead.
+            const size_t remaining = keys.size() - i - 1;
+            int64_t dropped_bytes = size > 0 ? size : 0;
+            for (size_t j = i + 1; j < keys.size(); ++j) {
+                if (sizes[j] > 0) {
+                    dropped_bytes += sizes[j];
+                }
+            }
+            RecordPrefetchDroppedUnderPressure(
+                static_cast<int64_t>(1 + remaining), dropped_bytes);
             VLOG(1) << "PrefetchKeys: DRAM pressure at key=" << key
-                    << ", skipping " << (keys.size() - i - 1)
-                    << " remaining keys";
+                    << ", skipping " << remaining << " remaining keys";
             break;
         }
     }
     return {};
+}
+
+void FileStorage::RecordPrefetchDroppedUnderPressure(int64_t count,
+                                                     int64_t bytes) {
+    if (ssd_metric_ == nullptr) {
+        return;
+    }
+    if (count > 0) {
+        ssd_metric_->ssd_prefetch_dropped_pressure.inc(count);
+    }
+    if (bytes > 0) {
+        ssd_metric_->ssd_prefetch_dropped_pressure_bytes.inc(bytes);
+    }
 }
 
 std::optional<int64_t> FileStorage::LookupLocalObjectSize(
