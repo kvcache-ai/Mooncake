@@ -225,8 +225,10 @@ if(TARGET asio_shared)
   target_link_libraries(transfer_engine_config_override_test
                         PRIVATE asio_shared)
 endif()
-target_include_directories(transfer_engine_config_override_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_include_directories(
+  transfer_engine_config_override_test
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+          ${TENT_REPOSITORY_ROOT}/mooncake-common/include)
 add_test(NAME transfer_engine_config_override_test
          COMMAND transfer_engine_config_override_test)
 if(TARGET metastore_http)
@@ -401,8 +403,14 @@ if(USE_CUDA)
     target_compile_definitions(tent_mnnvl_transport_test
                                PRIVATE MNNVL_TEST_CUDA_WRAPPERS)
     target_link_options(
-      tent_mnnvl_transport_test PRIVATE "-Wl,--wrap=cudaEventRecord"
-      "-Wl,--wrap=cudaEventQuery")
+      tent_mnnvl_transport_test
+      PRIVATE
+      "-Wl,--wrap=cudaEventRecord"
+      "-Wl,--wrap=cudaEventQuery"
+      "-Wl,--wrap=cuDeviceGetAttribute"
+      "-Wl,--wrap=dlsym"
+      "-Wl,--wrap=cudaMemcpyAsync"
+      "-Wl,--wrap=cudaStreamSynchronize")
   endif()
   foreach(
     case
@@ -1017,9 +1025,15 @@ target_include_directories(tent_segment_desc_retry_test
 add_test(NAME tent_segment_desc_retry_test COMMAND tent_segment_desc_retry_test)
 
 if(USE_MEMFABRIC)
-  add_executable(tent_memfabric_transport_test memfabric_transport_test.cpp)
-  target_link_libraries(tent_memfabric_transport_test PRIVATE gtest gtest_main
-                                                              tent_link_group)
+  # Supply the real trans API and mock GVA API before the production archive.
+  add_executable(
+    tent_memfabric_transport_test
+    memfabric_transport_test.cpp
+    ../src/transport/memfabric/memfabric_under_api.cpp)
+  target_compile_definitions(tent_memfabric_transport_test
+                             PRIVATE TENT_MEMFABRIC_TEST_GVA_API)
+  target_link_libraries(tent_memfabric_transport_test
+                        PRIVATE gtest gtest_main tent_link_group glog::glog)
   target_include_directories(
     tent_memfabric_transport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
                                           ${CMAKE_CURRENT_SOURCE_DIR}/mock_acl)
@@ -1071,6 +1085,9 @@ if(USE_MLU)
     add_test(NAME tent_mlu_${suite}_test COMMAND tent_mlu_${suite}_test)
     set_tests_properties(tent_mlu_${suite}_test PROPERTIES TIMEOUT 300)
   endforeach()
+  target_link_options(
+    tent_mlu_platform_test PRIVATE "-Wl,--wrap=cnrtGetDeviceCount"
+    "-Wl,--wrap=cnrtDeviceGetPCIBusId")
   foreach(suite transport engine)
     target_link_options(
       tent_mlu_${suite}_test PRIVATE "-Wl,--wrap=cnGetMemAttribute"
@@ -1079,6 +1096,8 @@ if(USE_MLU)
   target_link_options(
     tent_mlu_transport_test
     PRIVATE
+    "-Wl,--wrap=cnrtGetDeviceCount"
+    "-Wl,--wrap=cnrtDeviceGetPCIBusId"
     "-Wl,--wrap=cnrtHostMalloc"
     "-Wl,--wrap=cnrtFreeHost"
     "-Wl,--wrap=cnrtMapMemHandle"

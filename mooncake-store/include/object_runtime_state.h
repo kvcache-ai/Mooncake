@@ -52,6 +52,7 @@ struct OffloadingTask {
     std::vector<UUID> mirror_clients;
     // RAII pin on the source MEMORY replica; auto-unpins when erased.
     ReplicaPin source_pin{};
+    std::optional<uint64_t> weight_operation_id;
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
