@@ -5,11 +5,28 @@
 // buckets first without scanning the entire keyspace.
 //
 // A key is filed while it holds an object that is not hard pinned and has a
-// completed memory replica. Only writes move a key: a read that extends a
-// lease leaves it where it was, so a key is never filed later than its lease
-// runs out, only earlier, and the index does not observe reads. A cursor tells
-// such a key apart by its real deadline under the key's write lock, and
-// releasing that lock refiles it at its real bucket.
+// completed memory replica that nothing holds (Replica::is_busy). The tasks
+// that hold a replica (an offload, a replication or a move copying it) take
+// and let go of it under the key's write lock, so the release of that lock
+// takes the key out once its last such replica is held, and files it again
+// once one is let go. A group member whose memory is held leaves its group's
+// entry, and the other members stay; it joins again once let go.
+//
+// A key is filed at the bucket its lease runs out in. With
+// `Options::defer_until_soft_pin_expiry` (soft-pinned objects may not be
+// evicted), a key on its own whose soft pin outlasts its lease is filed at the
+// bucket the soft pin runs out in instead, so walks leave it out until then.
+// A group goes by its shared lease alone: its members' soft pins differ.
+// Soft pins are set, changed and dropped under the key's write lock; one that
+// runs out is cleared lazily, under any lock, and leaves the key filed where
+// it is, which is due by then.
+//
+// Only writes move a key: a read that extends a lease leaves it where it was,
+// so a key is never filed later than it may go, only earlier (or, after a
+// soft pin that ran out was cleared, at the soft pin's bucket, which is due by
+// then), and the index does not observe reads. A cursor tells such a key apart
+// by its real rank under the key's write lock, and releasing that lock refiles
+// it at its real bucket.
 //
 // Sharding strategy (kShards cacheline-aligned shards):
 // - Standalone keys need no key-hash routing because the chosen shard is saved
@@ -46,14 +63,21 @@ class LeaseEvictionIndex final : public EvictionIndex {
     static constexpr size_t kShards = size_t{1} << kShardBits;
     static_assert(std::has_single_bit(kShards));
 
+    struct Options {
+        // When true, a key on its own with a soft pin is filed no earlier
+        // than the soft pin runs out, rather than when its lease does: for an
+        // evictor that may not evict soft-pinned objects.
+        bool defer_until_soft_pin_expiry = false;
+    };
+
     LeaseEvictionIndex();
+    explicit LeaseEvictionIndex(Options options);
     ~LeaseEvictionIndex() override;
 
-    // Whether eviction may ever take memory from `metadata`.
+    // Whether eviction may take memory from `metadata` now or once its lease
+    // and soft pin run out: it is not hard pinned and has a completed memory
+    // replica nothing holds.
     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata);
-
-    void OnRead(const route::ReadGuard& guard) override;
-    void OnWrite(const route::WriteGuard& guard) override;
 
     [[nodiscard]] std::unique_ptr<Cursor> Scan(
         Clock::time_point now) const override;
@@ -68,6 +92,9 @@ class LeaseEvictionIndex final : public EvictionIndex {
     struct LockedShard;
     class ShardedCursor;
 
+    void OnRead(const route::ReadGuard& guard) override;
+    void OnWrite(const route::WriteGuard& guard) override;
+
     // Symmetric shard-locking entry points for the three write cases:
     // - fresh standalone key: any uncontended shard (sticky thread-local hint);
     // - fresh grouped key: fixed shard hashed from its shared `group_lease`;
@@ -78,11 +105,15 @@ class LeaseEvictionIndex final : public EvictionIndex {
         const route::SlotEvictionState& state) const;
 
     static uint16_t ShardForGroupLease(const Lease* group_lease);
-    static Rank RankOf(const ObjectMetadata& metadata);
+    // The bucket `metadata` is due in: its lease's, or, with
+    // `defer_until_soft_pin_expiry`, its soft pin's if that is later and the
+    // key is on its own.
+    [[nodiscard]] Rank RankOf(const ObjectMetadata& metadata) const;
     static Rank BucketOf(Clock::time_point deadline);
 
     static std::atomic<uint64_t> next_index_id_;
 
+    const Options options_;
     const uint64_t id_;
     mutable std::atomic<uint16_t> next_writer_shard_{0};
     const std::unique_ptr<Shard[]> shards_;
