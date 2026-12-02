@@ -51,6 +51,10 @@ class GpuIpcTransportPolicy {
     // stream can belong to another logical device.
     virtual bool requiresStreamDeviceGuard() const { return false; }
 
+    // Classic CUDA opens peer IPC mappings on the local source buffer's device.
+    // Policies with a different IPC ownership rule can retain their own guard.
+    virtual bool useSourceDeviceForIpcOpen() const { return true; }
+
     // MUSA participates in the multi-protocol metadata format used alongside
     // TCP/RDMA.  Keep NVLink's legacy segment replacement behavior unchanged.
     virtual bool preserveExistingMetadata() const { return false; }
@@ -135,7 +139,7 @@ class NvlinkTransport : public Transport {
         const std::vector<void*>& addr_list) override;
 
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
-                                    uint64_t target_id);
+                                    uint64_t target_id, int src_device = -1);
 
     const char* getName() const override { return policy_->protocol(); }
 
@@ -150,8 +154,23 @@ class NvlinkTransport : public Transport {
         int device_id{-1};
     };
 
-    std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
+    struct PeerMapping {
+        std::string shm_name;
+        uint64_t length{0};
+        std::unordered_map<int, OpenedShmEntry> by_device;
+    };
+
+    struct RetiredShmEntry {
+        uint64_t target_id;
+        void* shm_addr;
+        int device_id{-1};
+    };
+
+    std::unordered_map<std::pair<uint64_t, uint64_t>, PeerMapping, PairHash>
         remap_entries_;
+    // Replaced allocations stay mapped until quiescence/destruction so an
+    // in-flight copy can never observe an unmapped old address.
+    std::vector<RetiredShmEntry> retired_remap_entries_;
     RWSpinlock remap_lock_;
     bool use_fabric_mem_;
     std::shared_ptr<GpuIpcTransportPolicy> policy_;

@@ -21,6 +21,7 @@ namespace mooncake {
 
 template <auto Method>
 struct RpcNameTraits;
+
 template <>
 struct RpcNameTraits<&store::GatherReadDirectory::Publish> {
     static constexpr const char* value = "PublishGatherEndpoint";
@@ -433,6 +434,7 @@ DEFINE_WEIGHT_RPC_NAME(CommitWeightImport);
 DEFINE_WEIGHT_RPC_NAME(AbortWeightImport);
 DEFINE_WEIGHT_RPC_NAME(GetWeightRevision);
 DEFINE_WEIGHT_RPC_NAME(ListWeightRevisions);
+DEFINE_WEIGHT_RPC_NAME(UpdateWeightPolicy);
 DEFINE_WEIGHT_RPC_NAME(AcquireWeightRevisionLease);
 DEFINE_WEIGHT_RPC_NAME(RenewWeightRevisionLease);
 DEFINE_WEIGHT_RPC_NAME(ReleaseWeightRevisionLease);
@@ -441,6 +443,11 @@ DEFINE_WEIGHT_RPC_NAME(QueryWeightOperation);
 DEFINE_WEIGHT_RPC_NAME(DeleteWeightRevision);
 
 #undef DEFINE_WEIGHT_RPC_NAME
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::EngramControl> {
+    static constexpr const char* value = "EngramControl";
+};
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
@@ -593,6 +600,8 @@ DEFINE_WEIGHT_CLIENT_METHOD(GetWeightRevision, GetWeightRevisionRequest,
                             WeightRevisionView)
 DEFINE_WEIGHT_CLIENT_METHOD(ListWeightRevisions, ListWeightRevisionsRequest,
                             ListWeightRevisionsResponse)
+DEFINE_WEIGHT_CLIENT_METHOD(UpdateWeightPolicy, UpdateWeightPolicyRequest,
+                            WeightRevisionMetadata)
 DEFINE_WEIGHT_CLIENT_METHOD(AcquireWeightRevisionLease,
                             AcquireWeightRevisionLeaseRequest,
                             WeightRevisionLease)
@@ -1738,4 +1747,10 @@ tl::expected<std::string, ErrorCode> MasterClient::ResolveGatherEndpoint(
     const std::string& owner) {
     return invoke_rpc<&store::GatherReadDirectory::Resolve, std::string>(owner);
 }
+tl::expected<EngramControlResponse, ErrorCode> MasterClient::EngramControl(
+    const EngramControlRequest& request) {
+    return invoke_rpc<&WrappedMasterService::EngramControl,
+                      EngramControlResponse>(request);
+}
+
 }  // namespace mooncake

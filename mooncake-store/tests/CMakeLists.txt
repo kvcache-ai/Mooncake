@@ -38,9 +38,11 @@ function(add_ha_test name)
 endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
+add_store_test(engram_coordinator_test engram_coordinator_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
+add_store_test(weight_residency_planner_test weight_residency_planner_test.cpp)
 add_store_test(weight_revision_lease_test weight_revision_lease_test.cpp)
 add_store_test(region_driver_test region_driver_test.cpp)
 add_store_test(replica_allocator_test replica_allocator_test.cpp)
@@ -124,6 +126,9 @@ add_store_test(master_service_probe_policy_test
 add_store_test(master_service_weight_management_test
                master_service_weight_management_test.cpp)
 add_store_test(weight_group_lifecycle_test weight_group_lifecycle_test.cpp)
+add_store_test(weight_manual_residency_e2e_test
+               weight_manual_residency_e2e_test.cpp)
+set_tests_properties(weight_manual_residency_e2e_test PROPERTIES TIMEOUT 420)
 add_store_test(weight_reconciliation_test weight_reconciliation_test.cpp)
 add_store_test(weight_management_rpc_test weight_management_rpc_test.cpp)
 add_store_test(master_service_group_test master_service_group_test.cpp)
@@ -133,6 +138,7 @@ add_store_test(master_service_tenant_iteration_test
                master_service_tenant_iteration_test.cpp)
 add_store_test(master_service_batch_read_test
                master_service_batch_read_test.cpp)
+add_store_test(eviction_coordinator_test eviction_coordinator_test.cpp)
 add_ha_test(master_service_evict_scenario_test
             master_service_evict_scenario_test.cpp)
 target_link_libraries(master_service_evict_scenario_test
@@ -495,6 +501,7 @@ add_store_test(file_storage_test file_storage_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)
 add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp
                fileread_worker_pool_config_test.cpp)
+add_store_test(nof_slice_coalescing_test nof_slice_coalescing_test.cpp)
 if(MOONCAKE_OSS_ADAPTER_ENABLED)
   target_compile_definitions(file_storage_test PRIVATE HAVE_OSS_ADAPTER)
 endif()

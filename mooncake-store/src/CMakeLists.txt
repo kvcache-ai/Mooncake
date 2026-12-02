@@ -37,6 +37,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     client_session_registry.cpp
     client_session_event_dispatcher.cpp
     dynamic_replication_controller.cpp
+    eviction/coordinator.cpp
     eviction/evictor.cpp
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
@@ -45,6 +46,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
+    weight_residency_planner.cpp
     master_metric_manager.cpp
     segment/region_driver.cpp
     placement/index.cpp
