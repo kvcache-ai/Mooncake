@@ -460,7 +460,10 @@ struct MasterService::KvcsDfsEviction {
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : graceful_unmount_scheduler_(
+    : weight_manager_(weight_backend_,
+                      config.weight_migration_max_members_per_round,
+                      config.weight_migration_max_bytes_per_round),
+      graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =
                   this->UnmountSegment(record.segment_id, record.client_id);
@@ -1700,6 +1703,10 @@ MasterService::DeleteWeightRevision(
     return weight_manager_.DeleteWeightRevision(request);
 }
 
+WeightMetadataStore::Result<WeightRevisionMetadata>
+MasterService::UpdateWeightPolicy(const UpdateWeightPolicyRequest& request) {
+    return weight_manager_.UpdateWeightPolicy(request);
+}
 std::vector<std::string> MasterService::GetGroupMemberKeys(
     const TenantId& tenant_id, const std::string& group_id) const {
     const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
@@ -1707,6 +1714,67 @@ std::vector<std::string> MasterService::GetGroupMemberKeys(
         return {};
     }
     return ns->objects.GroupMembers(group_id);
+}
+
+bool MasterService::QueueManagedWeightMemberOffload(
+    const WeightRevisionMetadata& revision, const std::string& member_key) {
+    const TenantId tenant_id(revision.identity.tenant_id);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    MetadataAccessorRW accessor(this,
+                                MakeObjectIdentity(member_key, tenant_id));
+    if (!accessor.Exists()) {
+        return false;
+    }
+    if (accessor.InProcessing() || accessor.HasReplicationTask()) {
+        return false;
+    }
+    auto& metadata = accessor.Get();
+    if (metadata.group_id != revision.manifest.payload_group_id ||
+        metadata.data_type != ObjectDataType::WEIGHT ||
+        metadata.HasReplica([this](const Replica& replica) {
+            return !replica.is_memory_replica() && IsReplicaReadable(replica);
+        })) {
+        return metadata.group_id == revision.manifest.payload_group_id &&
+               metadata.data_type == ObjectDataType::WEIGHT;
+    }
+    auto& offloading_task = accessor.GetState().offloading_task;
+    if (offloading_task) {
+        if (offloading_task->weight_operation_id.has_value() &&
+            offloading_task->weight_operation_id != revision.operation_id) {
+            return false;
+        }
+        if (!offloading_task->weight_operation_id.has_value() &&
+            revision.operation_id.has_value()) {
+            offloading_task->weight_operation_id = revision.operation_id;
+        }
+        return true;
+    }
+    std::optional<ReplicaID> source_id;
+    std::vector<UUID> mirror_clients;
+    metadata.VisitReplicas(
+        [this](const Replica& replica) {
+            return replica.is_memory_replica() && IsReplicaReadable(replica);
+        },
+        [&, this](Replica& replica) {
+            if (source_id.has_value()) {
+                return;
+            }
+            std::vector<UUID> replica_mirror_clients;
+            auto queued =
+                PushOffloadingQueue(MakeObjectIdentity(member_key, tenant_id),
+                                    replica, &replica_mirror_clients);
+            if (queued) {
+                replica.inc_refcnt();
+                source_id = replica.id();
+                mirror_clients = std::move(replica_mirror_clients);
+            }
+        });
+    if (source_id.has_value()) {
+        offloading_task =
+            OffloadingTask{*source_id, std::chrono::system_clock::now(),
+                           std::move(mirror_clients), revision.operation_id};
+    }
+    return source_id.has_value();
 }
 
 void MasterService::EvictManagedWeightMembersToCold(
@@ -2772,6 +2840,9 @@ void MasterService::WeightReconciliationThreadFunc() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
+        // This shared tick budget bounds all revisions together, independently
+        // of the per-revision member/byte caps. Explicit reconciliation rounds
+        // use the configured per-revision caps without this background bound.
         weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
     }
     LOG(INFO) << "Weight reconciliation thread stopped";
@@ -8335,6 +8406,8 @@ auto MasterService::NotifyOffloadSuccess(
     // below). NACK cleanups still run for the rest of the batch; the caller
     // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
     bool refused_unmounted = false;
+    std::vector<uint64_t> failed_weight_operation_ids;
+    std::optional<ErrorCode> batch_error;
 
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
@@ -8354,6 +8427,10 @@ auto MasterService::NotifyOffloadSuccess(
             if (accessor.Exists()) {
                 auto& offloading_task = accessor.GetState().offloading_task;
                 if (offloading_task) {
+                    if (offloading_task->weight_operation_id.has_value()) {
+                        failed_weight_operation_ids.push_back(
+                            *offloading_task->weight_operation_id);
+                    }
                     auto source = accessor.Get().GetReplicaByID(
                         offloading_task->source_id);
                     if (source != nullptr) {
@@ -8400,7 +8477,8 @@ auto MasterService::NotifyOffloadSuccess(
                     replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
                                << ". Expected ReplicaType::LOCAL_DISK.";
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    batch_error = ErrorCode::INVALID_PARAMS;
+                    break;
                 }
 
                 // Existing orphan objects can only bypass tenant registration
@@ -8459,7 +8537,8 @@ auto MasterService::NotifyOffloadSuccess(
             auto normalized_tenant_result =
                 ResolveTenantIdForWrite(request_object_id.tenant_id);
             if (!normalized_tenant_result) {
-                return tl::make_unexpected(normalized_tenant_result.error());
+                batch_error = normalized_tenant_result.error();
+                break;
             }
             const ObjectIdentity object_id{
                 std::move(normalized_tenant_result.value()),
@@ -8482,7 +8561,8 @@ auto MasterService::NotifyOffloadSuccess(
                            << ", client_id=" << client_id
                            << ", tenant_id=" << object_id.tenant_id.value()
                            << ", key=" << object_id.user_key;
-                return tl::make_unexpected(res.error());
+                batch_error = res.error();
+                break;
             }
             added_new_local_disk_replica = res.value();
         }
@@ -8491,11 +8571,24 @@ auto MasterService::NotifyOffloadSuccess(
         }
     }
 
+    // Release both object locks and the client session before persisting NACKs,
+    // including those preceding an invalid later entry in the same batch.
+    retaining_guard.reset();
+    const bool operation_error_persist_failed =
+        !weight_manager_.RecordOffloadFailures(
+            std::move(failed_weight_operation_ids));
+
+    if (batch_error) {
+        return tl::make_unexpected(*batch_error);
+    }
     if (refused_unmounted) {
         LOG(WARNING) << "client_id=" << client_id
                      << ", action=notify_offload_success_refused"
                      << ", error=no_local_disk_segment";
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    if (operation_error_persist_failed) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return {};
 }
