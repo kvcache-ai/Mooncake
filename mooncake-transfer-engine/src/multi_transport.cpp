@@ -1617,6 +1617,10 @@ void MultiTransport::untrackLiveBatch(BatchID batch_id) {
 void MultiTransport::beginQuiescePublish(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
+    // Bump so a shared-lock memoryBusy first pass that already scanned
+    // this shard cannot treat an unchanged epoch as proof the publish
+    // was visible.
+    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     batch_desc.quiesce_publishing = true;
 }
@@ -1626,6 +1630,7 @@ void MultiTransport::commitQuiesceSpans(BatchID batch_id,
                                         size_t span_count) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
+    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     pruneSettledQuiesceSpans(batch_desc);
     if (span_count > 0) {
@@ -1672,6 +1677,7 @@ void MultiTransport::settleQuiesceTasks(BatchID batch_id, size_t task_base) {
 void MultiTransport::cancelQuiescePublish(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
+    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     batch_desc.quiesce_publishing = false;
 }
@@ -1736,9 +1742,10 @@ bool MultiTransport::memoryBusy(void* addr, size_t length) {
         std::shared_lock<std::shared_mutex> guard(shard.mu);
         if (shard_hits_shared(shard)) return true;
     }
-    // Unique locks so track/untrack cannot race the epoch check, and so
-    // prune is allowed. Unchanged epoch => first pass already saw every
-    // live batch; still prune settled spans while we hold the locks.
+    // Unique locks so track/untrack/publish cannot race the epoch check,
+    // and so prune is allowed. Unchanged epoch (including publish bumps)
+    // => the shared first pass already observed every live batch and
+    // every installed span; only prune while we hold the locks.
     std::unique_lock<std::shared_mutex> locks[kLiveBatchShards];
     for (size_t i = 0; i < kLiveBatchShards; ++i) {
         locks[i] =
