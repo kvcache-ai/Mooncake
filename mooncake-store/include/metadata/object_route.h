@@ -640,6 +640,7 @@ Guard<kMode>::~Guard() {
         if (handed_out_ && route_->observer_ != nullptr) {
             route_->observer_->OnWriteRelease(*this);
         }
+        if (handed_out_ && has_object()) state().ReleaseIdleTasks();
     } else {
         if (handed_out_ && route_->report_reads_) {
             route_->observer_->OnReadRelease(*this);
@@ -826,6 +827,7 @@ class ObjectRoute::Cursor {
 
     void UnlockSlot() {
         if (slot_lock_.owns_lock()) {
+            if constexpr (kWrite) current_->record_->state.ReleaseIdleTasks();
             slot_lock_.unlock();
         }
     }
