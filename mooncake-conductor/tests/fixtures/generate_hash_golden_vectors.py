@@ -48,7 +48,7 @@ VLLM_REFERENCE = (
 # match certifies byte equality.
 PICKLE_HEX_SIZE_LIMIT = 8192
 
-SEEDS = ["0", "00", "random", "4294967295"]
+SEEDS = ["0", "00", "random", "4294967295", "vllm-none-hash"]
 
 
 def sha256_pickle(value) -> bytes:

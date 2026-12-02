@@ -18,6 +18,11 @@
       "python_hash_seed": "00",
       "canonical_cbor_hex": "623030",
       "root_digest": "8d912e4e62b3cc377b1d1c7a14ef61dffbdaa0990237035c05401c29414c4172"
+    },
+    {
+      "python_hash_seed": "vllm-none-hash",
+      "canonical_cbor_hex": "6e766c6c6d2d6e6f6e652d68617368",
+      "root_digest": "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0"
     }
   ],
   "cases": [

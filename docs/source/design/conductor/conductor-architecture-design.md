@@ -94,8 +94,9 @@ a `hash_profile` that tells Conductor how the publisher hashes token blocks, and
 | `sglang` | `sha256_raw` | `first64_be` | Includes the final partial block |
 | `sglang_bigram` | `sha256_raw` | `first64_be` | Includes the final partial block; hashes adjacent token pairs |
 
-`vllm_v1` also requires `python_hash_seed` (decimal `0..4294967295`, or
-`"random"`), from which Conductor derives the chain root `root_digest`.
+`vllm_v1` also requires `python_hash_seed` (decimal `0..4294967295`,
+`"random"`, or vLLM's default `"vllm-none-hash"`), from which Conductor derives
+the chain root `root_digest`.
 SGLang strategies have no seed; their root depends only on the optional
 `cache_salt`.
 

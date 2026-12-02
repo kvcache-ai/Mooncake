@@ -260,6 +260,16 @@ TEST(HashProfileResolver, RejectsMalformedSeedTextAndClearsOutput) {
     EXPECT_FALSE(ResolveHashProfile(SourceProfile(), nullptr).empty());
 }
 
+TEST(HashProfileResolver, MatchesVllmDefaultSeedExactly) {
+    for (const std::string seed :
+         {"vllm-none-hash ", " vllm-none-hash", "VLLM-NONE-HASH"}) {
+        SCOPED_TRACE(seed);
+        HashProfile resolved;
+        EXPECT_FALSE(
+            ResolveHashProfile(SourceProfile(seed), &resolved).empty());
+    }
+}
+
 TEST(HashProfileResolver, RejectsInvalidUtf8AndUnsupportedSelectors) {
     for (const std::string seed :
          {std::string("\xc0\xaf", 2), std::string("\xed\xa0\x80", 3)}) {
