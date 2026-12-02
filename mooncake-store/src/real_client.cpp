@@ -8442,9 +8442,8 @@ std::vector<int> RealClient::batch_put_session_start(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
 
-    // Ranged session writes never reach DFS and session end finalizes MEMORY
-    // only, so a DFS reservation would stay PROCESSING until the put-start
-    // discard timeout while the object looks complete.
+    // DFS has no ranged-session write/finalize path. A DFS reservation would
+    // stay PROCESSING until put-start discard while the object looks complete.
     if (config.dfs_replica_num > 0) {
         LOG(ERROR) << "batch_put_session_start rejects DFS configs: "
                    << "session path never writes DFS "
@@ -8500,7 +8499,6 @@ std::vector<int> RealClient::batch_put_session_start(
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
     {
-        std::lock_guard<std::mutex> lock(session_mutex_);
         for (size_t j = 0; j < start_keys.size(); ++j) {
             const size_t i = start_indices[j];
             if (!start_responses[j]) {
@@ -8516,18 +8514,59 @@ std::vector<int> RealClient::batch_put_session_start(
                     break;
                 }
             }
+            std::optional<ColdWriteRequest> cold_request;
+            if (!has_memory_replica) {
+                if (replicas.size() == 1 &&
+                    replicas.front().is_local_disk_replica()) {
+                    const auto &replica = replicas.front();
+                    const auto &disk = replica.get_local_disk_descriptor();
+                    const auto now =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+                    cold_request = ColdWriteRequest{client_->getClientId(),
+                                                    disk.client_id,
+                                                    replica.id,
+                                                    client_->tenant_id(),
+                                                    keys[i],
+                                                    disk.object_size,
+                                                    now + 300000,
+                                                    std::nullopt,
+                                                    true};
+                    auto begin = client_requester_->cold_write_begin(
+                        disk.transport_endpoint, *cold_request);
+                    if (!begin) {
+                        results[i] = toInt(begin.error());
+                        keys_to_revoke.push_back(keys[i]);
+                        std::lock_guard lock(session_mutex_);
+                        put_sessions_[keys[i]] = PutSessionEntry{
+                            .replicas = std::move(replicas),
+                            .object_size = static_cast<uint64_t>(sizes[i]),
+                            .write_mode = write_mode,
+                            .writable = false,
+                        };
+                        continue;
+                    }
+                } else {
+                    keys_to_revoke.push_back(keys[i]);
+                    results[i] = toInt(ErrorCode::INVALID_REPLICA);
+                    std::lock_guard lock(session_mutex_);
+                    put_sessions_[keys[i]] = PutSessionEntry{
+                        .replicas = std::move(replicas),
+                        .object_size = static_cast<uint64_t>(sizes[i]),
+                        .write_mode = write_mode,
+                        .writable = false,
+                    };
+                    continue;
+                }
+            }
+            std::lock_guard<std::mutex> lock(session_mutex_);
             put_sessions_[keys[i]] = PutSessionEntry{
                 .replicas = std::move(replicas),
                 .object_size = static_cast<uint64_t>(sizes[i]),
                 .write_mode = write_mode,
-                .writable = has_memory_replica,
+                .cold_request = std::move(cold_request),
             };
-            if (!has_memory_replica) {
-                keys_to_revoke.push_back(keys[i]);
-                results[i] =
-                    static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
-                continue;
-            }
         }
     }
     if (!keys_to_revoke.empty()) {
@@ -8562,6 +8601,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
     }
 
     std::vector<std::vector<Replica::Descriptor>> replicas_per_entry;
+    std::vector<std::optional<ColdWriteRequest>> cold_requests;
     std::vector<std::vector<Slice>> slices;
     std::vector<std::vector<uint64_t>> dst_offsets;
     std::vector<size_t> idx_map;
@@ -8602,6 +8642,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
             ++it->second.inflight_transfers;
             inflight_keys.push_back(keys[i]);
             replicas_per_entry.push_back(it->second.replicas);
+            cold_requests.push_back(it->second.cold_request);
             slices.push_back(std::move(entry_slices));
             dst_offsets.push_back(std::move(entry_offsets));
             idx_map.push_back(i);
@@ -8633,10 +8674,36 @@ std::vector<int> RealClient::batch_put_from_multi_buffer_ranges(
         }
     } inflight_guard{this, std::move(inflight_keys)};
 
-    auto transfer = client_->BatchTransferWriteRanges(replicas_per_entry,
-                                                      slices, dst_offsets);
-    for (size_t k = 0; k < transfer.size(); ++k) {
-        results[idx_map[k]] = std::move(transfer[k]);
+    std::vector<std::vector<Replica::Descriptor>> hot_replicas;
+    std::vector<std::vector<Slice>> hot_slices;
+    std::vector<std::vector<uint64_t>> hot_offsets;
+    std::vector<size_t> hot_indices;
+    for (size_t i = 0; i < cold_requests.size(); ++i) {
+        if (cold_requests[i]) {
+            const auto &disk =
+                replicas_per_entry[i].front().get_local_disk_descriptor();
+            auto result =
+                TransferColdRanges(*cold_requests[i], disk.transport_endpoint,
+                                   slices[i], dst_offsets[i]);
+            if (!result)
+                results[idx_map[i]] = tl::unexpected(result.error());
+            else {
+                int64_t bytes = 0;
+                for (const auto &slice : slices[i]) bytes += slice.size;
+                results[idx_map[i]] = bytes;
+            }
+        } else {
+            hot_replicas.push_back(std::move(replicas_per_entry[i]));
+            hot_slices.push_back(std::move(slices[i]));
+            hot_offsets.push_back(std::move(dst_offsets[i]));
+            hot_indices.push_back(idx_map[i]);
+        }
+    }
+    if (!hot_indices.empty()) {
+        auto transfer = client_->BatchTransferWriteRanges(
+            hot_replicas, hot_slices, hot_offsets);
+        for (size_t i = 0; i < transfer.size(); ++i)
+            results[hot_indices[i]] = std::move(transfer[i]);
     }
     return ToPyResults(results);
 }
@@ -8733,6 +8800,13 @@ std::vector<int> RealClient::batch_put_session_end(
     std::vector<std::string> end_keys;
     std::vector<size_t> end_indices;
     std::vector<char> has_nof;
+    struct ColdEnd {
+        std::string key;
+        std::string endpoint;
+        ColdWriteRequest request;
+        size_t index;
+    };
+    std::vector<ColdEnd> cold_ends;
     {
         std::unique_lock<std::mutex> lock(session_mutex_);
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -8740,6 +8814,14 @@ std::vector<int> RealClient::batch_put_session_end(
                 continue;
             }
             const auto &session = put_sessions_.at(keys[i]);
+            if (session.cold_request) {
+                cold_ends.push_back({keys[i],
+                                     session.replicas.front()
+                                         .get_local_disk_descriptor()
+                                         .transport_endpoint,
+                                     *session.cold_request, i});
+                continue;
+            }
             bool nof = false;
             for (const auto &replica : session.replicas) {
                 if (replica.is_nof_replica()) {
@@ -8759,6 +8841,21 @@ std::vector<int> RealClient::batch_put_session_end(
             end_keys.push_back(keys[i]);
             end_indices.push_back(i);
             has_nof.push_back(static_cast<char>(nof));
+        }
+    }
+    for (const auto &cold : cold_ends) {
+        auto result =
+            client_requester_->cold_write_finish(cold.endpoint, cold.request);
+        std::lock_guard lock(session_mutex_);
+        if (result) {
+            put_sessions_.erase(cold.key);
+            results[cold.index] = {};
+        } else {
+            results[cold.index] = tl::unexpected(result.error());
+            if (result.error() == ErrorCode::INVALID_WRITE) {
+                auto found = put_sessions_.find(cold.key);
+                if (found != put_sessions_.end()) found->second.writable = true;
+            }
         }
     }
     if (end_keys.empty()) {
@@ -8861,18 +8958,59 @@ void RealClient::revoke_put_sessions(
         return;
     }
 
-    if (client_->GetHotCache()) {
+    std::vector<std::string> safe_keys;
+    std::vector<size_t> safe_indices;
+    std::vector<size_t> cold_indices;
+    for (size_t j = 0; j < revoke_keys.size(); ++j) {
+        std::optional<ColdWriteRequest> request;
+        std::string endpoint;
+        {
+            std::lock_guard lock(session_mutex_);
+            auto found = put_sessions_.find(revoke_keys[j]);
+            if (found != put_sessions_.end() && found->second.cold_request) {
+                request = found->second.cold_request;
+                endpoint = found->second.replicas.front()
+                               .get_local_disk_descriptor()
+                               .transport_endpoint;
+            }
+        }
+        if (request) {
+            auto cancelled =
+                client_requester_->cold_write_cancel(endpoint, *request);
+            if (!cancelled) {
+                results[revoke_indices[j]] = tl::unexpected(cancelled.error());
+                continue;
+            }
+        }
+        if (request) cold_indices.push_back(safe_keys.size());
+        safe_keys.push_back(revoke_keys[j]);
+        safe_indices.push_back(revoke_indices[j]);
+    }
+    revoke_keys = std::move(safe_keys);
+    revoke_indices = std::move(safe_indices);
+    if (revoke_keys.empty()) return;
+    if (client_->GetHotCache() && !revoke_keys.empty()) {
         client_->GetHotCache()->RemoveHotKeys(revoke_keys);
     }
-    auto revoke_responses =
-        client_->BatchPutRevoke(revoke_keys, ReplicaType::ALL);
-    std::lock_guard<std::mutex> lock(session_mutex_);
-    if (revoke_responses.size() != revoke_keys.size()) {
+    std::vector<tl::expected<void, ErrorCode>> revoke_responses(
+        revoke_keys.size(), tl::unexpected(ErrorCode::RPC_FAIL));
+    for (const auto type : {ReplicaType::ALL, ReplicaType::LOCAL_DISK}) {
+        std::vector<std::string> typed_keys;
+        std::vector<size_t> typed_indices;
         for (size_t j = 0; j < revoke_keys.size(); ++j) {
-            results[revoke_indices[j]] = tl::unexpected(ErrorCode::RPC_FAIL);
+            const bool cold =
+                std::binary_search(cold_indices.begin(), cold_indices.end(), j);
+            if (cold != (type == ReplicaType::LOCAL_DISK)) continue;
+            typed_keys.push_back(revoke_keys[j]);
+            typed_indices.push_back(j);
         }
-        return;
+        if (typed_keys.empty()) continue;
+        auto responses = client_->BatchPutRevoke(typed_keys, type);
+        if (responses.size() != typed_keys.size()) continue;
+        for (size_t j = 0; j < responses.size(); ++j)
+            revoke_responses[typed_indices[j]] = std::move(responses[j]);
     }
+    std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t j = 0; j < revoke_keys.size(); ++j) {
         const size_t i = revoke_indices[j];
         if (!revoke_responses[j]) {
