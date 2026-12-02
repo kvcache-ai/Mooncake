@@ -2103,6 +2103,43 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadSpans(
     return ReadBucketValues(spans, false);
 }
 
+namespace {
+// Runs one read request's per-bucket jobs through `pool` (concurrently) or
+// inline in caller order. Jobs own no state: `run` and the caller's read
+// plans and destination spans stay valid until this returns. Returns the
+// first job error.
+template <typename PlanMap, typename Run>
+tl::expected<void, ErrorCode> RunBucketReadJobs(IoWorkerPool* pool,
+                                                PlanMap& plan_map,
+                                                const Run& run) {
+    if (pool != nullptr && plan_map.size() > 1) {
+        std::vector<tl::expected<void, ErrorCode>> results(plan_map.size());
+        std::vector<IoWorkerPool::Job> jobs;
+        jobs.reserve(plan_map.size());
+        size_t index = 0;
+        for (auto& entry : plan_map) {
+            auto* bucket_entry = &entry;
+            jobs.push_back(
+                IoWorkerPool::Job{static_cast<uint64_t>(entry.first),
+                                  [&run, bucket_entry, &results, index] {
+                                      results[index] = run(*bucket_entry);
+                                  }});
+            ++index;
+        }
+        pool->RunAll(jobs);
+        for (const auto& result : results) {
+            if (!result) return tl::make_unexpected(result.error());
+        }
+        return {};
+    }
+    for (auto& entry : plan_map) {
+        auto result = run(entry);
+        if (!result) return tl::make_unexpected(result.error());
+    }
+    return {};
+}
+}  // namespace
+
 tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
     bool require_exact_size) {
@@ -2201,8 +2238,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     // which remain alive until this function returns (~line bucket_guards
     // destructor), keeping inflight_reads_ > 0 throughout the I/O phase.
 
-    // Step 2: Perform IO without holding any locks
-    for (auto& [bucket_id, read_plans] : bucket_read_plans) {
+    // Step 2: Perform IO without holding any locks. One bucket's reads run
+    // as one job on the read pool (or one caller-thread iteration without
+    // it); each job touches only its own bucket file and its own keys'
+    // destination spans.
+    auto read_bucket = [&spans,
+                        this](auto& entry) -> tl::expected<void, ErrorCode> {
+        auto& [bucket_id, read_plans] = entry;
         // Open file for this bucket (cheap syscall, no lock needed).
         // Every plan in a bucket came from that bucket's metadata, so they all
         // carry the same disk. The vector is never empty: entries are only
@@ -2298,7 +2340,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                     static_cast<char*>(plan.dest_slice.ptr) +
                     batch_plan.offset_in_buffer;
             }
-            continue;
+            return {};
         }
 #endif
 
@@ -2322,10 +2364,14 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
             }
         }
-    }
+        return {};
+    };
+
+    auto result =
+        RunBucketReadJobs(read_io_pool_.get(), bucket_read_plans, read_bucket);
 
     // bucket_guards go out of scope here, decrementing inflight_reads_
-    return {};
+    return result;
 }
 
 tl::expected<void, ErrorCode> BucketStorageBackend::GetBucketKeys(
@@ -2388,6 +2434,29 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
             LOG(WARNING) << "Packed bucket direct writes require a build with "
                             "liburing; using buffered bucket writes";
 #endif
+        }
+
+        // Parallel per-bucket reads: MOONCAKE_OFFLOAD_READ_IO_WORKERS
+        // resident workers, one read job per bucket file. 0 keeps the
+        // caller-thread read path.
+        const int read_io_workers = Environ::ReadOr(
+            BucketBackendEnvironmentVariables::MOONCAKE_OFFLOAD_READ_IO_WORKERS,
+            0);
+        if (read_io_workers < 0) {
+            LOG(ERROR) << "MOONCAKE_OFFLOAD_READ_IO_WORKERS must be >= 0, got "
+                       << read_io_workers;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        if (read_io_workers > 0) {
+            auto pool = IoWorkerPool::Create(
+                static_cast<size_t>(read_io_workers), "mc-ssd-r");
+            if (!pool) {
+                LOG(ERROR) << "Failed to create read I/O worker pool";
+                return tl::make_unexpected(pool.error());
+            }
+            read_io_pool_ = std::move(*pool);
+            LOG(INFO) << "Parallel bucket reads enabled: read_io_workers="
+                      << read_io_workers;
         }
 
         SharedMutexLocker lock(&mutex_);
@@ -2827,13 +2896,7 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
                    << store_metadata_result.error();
         return tl::make_unexpected(store_metadata_result.error());
     }
-    const auto& store_metadata = store_metadata_result.value();
-    auto enable_offloading =
-        store_metadata.total_keys + bucket_backend_config_.bucket_keys_limit <=
-            file_storage_config_.total_keys_limit &&
-        store_metadata.total_size + bucket_backend_config_.bucket_size_limit <=
-            file_storage_config_.total_size_limit;
-    return enable_offloading;
+    return OffloadCapacityAdmits(store_metadata_result.value(), 0);
 }
 
 tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(

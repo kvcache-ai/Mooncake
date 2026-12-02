@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -17,6 +18,8 @@
 #include <vector>
 
 #include "aligned_client_buffer.h"
+#include "environ.h"
+#include "environment_variables.h"
 #include "storage_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
@@ -126,6 +129,27 @@ FileStorage::FileStorage(const FileStorageConfig& config,
           config.local_buffer_size, client ? client->GetProtocol() : "")) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
+    }
+
+    // Parallel per-bucket offload writeback:
+    // MOONCAKE_OFFLOAD_WRITE_IO_WORKERS resident workers, one write job per
+    // bucket. 0 keeps the sequential write path.
+    const int write_io_workers = Environ::ReadOr(
+        FileStorageEnvironmentVariables::MOONCAKE_OFFLOAD_WRITE_IO_WORKERS, 0);
+    if (write_io_workers < 0) {
+        throw std::invalid_argument(
+            "MOONCAKE_OFFLOAD_WRITE_IO_WORKERS must be >= 0");
+    }
+    if (write_io_workers > 0) {
+        auto pool = IoWorkerPool::Create(static_cast<size_t>(write_io_workers),
+                                         "mc-ssd-w");
+        if (!pool) {
+            throw std::runtime_error(
+                "Failed to create offload write I/O worker pool");
+        }
+        write_io_pool_ = std::move(*pool);
+        LOG(INFO) << "Parallel offload writeback enabled: write_io_workers="
+                  << write_io_workers;
     }
 
     if (config.pinned_restore_arena_size > 0) {
@@ -802,16 +826,13 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     // left waiting on the TTL reaper.
     std::optional<ErrorCode> abort_error;
 
-    for (const auto& keys : buckets_keys) {
-        if (disk_fenced_.load()) {
-            // Not yet in all_bucket_keys, so the sweep below NACKs the rest,
-            // except carried keys (this cycle's deferrals and the pool's
-            // carryover in the first bucket): those stay carried, and
-            // ApplyDiskFence NACKs every carried task on the next tick.
-            abort_error = ErrorCode::FILE_WRITE_FAIL;
-            break;
-        }
-        for (const auto& k : keys) all_bucket_keys.insert(k);
+    // One bucket's whole write + commit runs unchanged inside this lambda;
+    // DispatchOffloadBuckets runs the lambdas concurrently on
+    // write_io_pool_, or inline in bucket order without it.
+    auto run_one_bucket =
+        [&](const std::vector<std::string>& keys) -> BucketOutcome {
+        BucketOutcome outcome;
+        auto& failed_tasks = outcome.failed;
         std::unordered_map<std::string, std::vector<Slice>> batch_object;
         std::unordered_map<std::string, std::vector<std::string>>
             storage_keys_by_tenant;
@@ -846,7 +867,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
         }
         if (batch_object.empty()) {
-            continue;
+            return outcome;
         }
 
         // D2H staging: replace device slices with host memory slices
@@ -898,7 +919,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             for (auto& buf : staging_bufs) {
                 pinned_buffer_pool_->Release(std::move(buf));
             }
-            continue;
+            return outcome;
         }
 
         auto offload_start = std::chrono::steady_clock::now();
@@ -973,16 +994,23 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             if (!IsPerBucketSoftOffloadError(offload_res.error())) {
                 // Whole-cycle error (KEYS_ULTRA_LIMIT or any hard failure):
-                // stop processing further buckets, but fall through to the NACK
-                // flush below so every drained key is released. Unvisited
-                // buckets are not yet in all_bucket_keys, so the sweep NACKs
-                // them too; this bucket's keys were just pushed above.
-                abort_error = offload_res.error();
-                break;
+                // the dispatch loop below reports it as abort_error and stops
+                // submitting further buckets (the parallel loop lets
+                // already-submitted buckets finish), then falls through to
+                // the NACK flush below so every drained key is released.
+                // Unvisited buckets are not yet in all_bucket_keys, so the
+                // sweep NACKs them too; this bucket's keys were just pushed
+                // above.
+                outcome.hard_error = offload_res.error();
+                return outcome;
             }
             // Soft per-bucket error: keep processing the remaining buckets.
         }
-    }
+        return outcome;
+    };
+
+    abort_error = DispatchOffloadBuckets(buckets_keys, run_one_bucket,
+                                         all_bucket_keys, failed_tasks);
 
     // Keys absent from every bucket are either (a) deliberately skipped by
     // GroupOffloadingKeysByBucket (size over bucket limit / already on disk)
@@ -1033,6 +1061,114 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         return tl::make_unexpected(*abort_error);
     }
     return {};
+}
+
+std::optional<ErrorCode> FileStorage::DispatchOffloadBuckets(
+    const std::vector<std::vector<std::string>>& buckets_keys,
+    const BucketRun& run_one_bucket,
+    std::unordered_set<std::string>& all_bucket_keys,
+    std::vector<OffloadTaskItem>& failed_tasks) {
+    auto append = [&failed_tasks](BucketOutcome& outcome) {
+        failed_tasks.insert(failed_tasks.end(),
+                            std::make_move_iterator(outcome.failed.begin()),
+                            std::make_move_iterator(outcome.failed.end()));
+    };
+    std::optional<ErrorCode> abort_error;
+    if (write_io_pool_ == nullptr) {
+        // Sequential path: inline in bucket order, unchanged.
+        for (const auto& keys : buckets_keys) {
+            if (disk_fenced_.load()) {
+                abort_error = ErrorCode::FILE_WRITE_FAIL;
+                break;
+            }
+            for (const auto& k : keys) all_bucket_keys.insert(k);
+            auto outcome = run_one_bucket(keys);
+            append(outcome);
+            if (outcome.hard_error) {
+                abort_error = outcome.hard_error;
+                break;
+            }
+        }
+        return abort_error;
+    }
+
+    // Parallel path: waves of admitted buckets run concurrently; a bucket
+    // withheld by the capacity admission is retried after the wave drains,
+    // when its writes no longer occupy capacity. Admission uses the
+    // backend's own predicate (OffloadCapacityAdmits) against one metadata
+    // snapshot per wave plus one full configured bucket per in-flight
+    // write, so a wave is never admitted where sequential execution would
+    // have been refused.
+    auto* bucket_backend =
+        dynamic_cast<BucketStorageBackend*>(storage_backend_.get());
+    const bool enforce_capacity =
+        bucket_backend != nullptr &&
+        bucket_backend->EnforcesOffloadCapacityLimit();
+    size_t next = 0;
+    while (next < buckets_keys.size() && !abort_error) {
+        std::vector<size_t> wave;
+        int64_t inflight = 0;
+        std::optional<OffloadMetadata> snapshot;
+        if (enforce_capacity) {
+            auto current = bucket_backend->GetStoreMetadata();
+            if (current) {
+                snapshot = *current;
+            } else {
+                // Without a snapshot the per-bucket checks inside
+                // BatchOffload still guard each write as before.
+                LOG(WARNING)
+                    << "Capacity snapshot unavailable (" << current.error()
+                    << "); parallel admission is unchecked";
+            }
+        }
+        while (next < buckets_keys.size()) {
+            const auto& keys = buckets_keys[next];
+            if (disk_fenced_.load()) {
+                // Not claimed here, so the sweep in OffloadObjects NACKs
+                // this bucket's keys; carried keys stay carried.
+                abort_error = ErrorCode::FILE_WRITE_FAIL;
+                break;
+            }
+            if (snapshot &&
+                !bucket_backend->OffloadCapacityAdmits(*snapshot, inflight)) {
+                break;  // withheld; retried after the wave drains
+            }
+            for (const auto& k : keys) all_bucket_keys.insert(k);
+            wave.push_back(next);
+            ++inflight;
+            ++next;
+        }
+        if (wave.empty()) break;
+        std::vector<BucketOutcome> outcomes(wave.size());
+        std::vector<IoWorkerPool::Job> jobs;
+        jobs.reserve(wave.size());
+        for (size_t j = 0; j < wave.size(); ++j) {
+            jobs.push_back(IoWorkerPool::Job{
+                wave[j], [&run_one_bucket, &outcomes, &buckets_keys, j,
+                          index = wave[j]] {
+                    outcomes[j] = run_one_bucket(buckets_keys[index]);
+                }});
+        }
+        write_io_pool_->RunAll(jobs);
+        for (auto& outcome : outcomes) {
+            append(outcome);
+            if (outcome.hard_error && !abort_error) {
+                abort_error = outcome.hard_error;
+            }
+        }
+    }
+    if (!abort_error && next < buckets_keys.size()) {
+        // The remaining buckets were refused even after the admitted ones
+        // drained: the cycle really hit the capacity limit. Same effects as
+        // a KEYS_ULTRA_LIMIT from the backend: disable offloading and let
+        // the tail of OffloadObjects release the deferred tasks.
+        {
+            MutexLocker locker(&offloading_mutex_);
+            enable_offloading_ = false;
+        }
+        abort_error = ErrorCode::KEYS_ULTRA_LIMIT;
+    }
+    return abort_error;
 }
 
 tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(

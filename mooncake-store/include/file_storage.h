@@ -13,6 +13,7 @@
 #include "client_service.h"
 #include "common/read_singleflight.h"
 #include "client_buffer.h"
+#include "io_worker_pool.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
 
@@ -250,6 +251,27 @@ class FileStorage {
     using ColdReadOutcome =
         tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode>;
 
+    // One bucket's offload result: NACKed tasks and the first hard error
+    // that must abort the cycle.
+    struct BucketOutcome {
+        std::vector<OffloadTaskItem> failed;
+        std::optional<ErrorCode> hard_error;
+    };
+    using BucketRun =
+        std::function<BucketOutcome(const std::vector<std::string>&)>;
+
+    /**
+     * @brief Runs one offload cycle's buckets through `run_one_bucket`: on
+     * write_io_pool_ concurrently, otherwise inline in bucket order. Claims
+     * the executed buckets' keys, appends NACKed tasks to `failed_tasks`,
+     * and returns the cycle's abort error (see BucketOutcome).
+     */
+    std::optional<ErrorCode> DispatchOffloadBuckets(
+        const std::vector<std::vector<std::string>>& buckets_keys,
+        const BucketRun& run_one_bucket,
+        std::unordered_set<std::string>& all_bucket_keys,
+        std::vector<OffloadTaskItem>& failed_tasks);
+
     /**
      * @brief Offload object data and metadata.
      * @return tl::expected<void, ErrorCode> indicating operation status.
@@ -414,6 +436,10 @@ class FileStorage {
     PinnedBufferPool::Buffer pinned_restore_arena_;
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
+    // Resident offload write workers for parallel per-bucket writeback,
+    // created by the constructor when MOONCAKE_OFFLOAD_WRITE_IO_WORKERS > 0.
+    // Null keeps the sequential write path.
+    std::unique_ptr<IoWorkerPool> write_io_pool_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
     // which the destructor must unregister before the buffer is freed.
