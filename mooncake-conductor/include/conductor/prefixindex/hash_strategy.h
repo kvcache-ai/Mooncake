@@ -76,10 +76,12 @@ std::string ValidateHashProfile(const HashProfile& profile);
 // unsupported. This consumes the derived root without hashing the seed again.
 // The default preserves native hashes. SGLang storage/event namespaces select
 // their producer's root/projection rules; they do not depend on cache layout.
+// extra_key_format only affects vllm_v1 contexts without LoRA.
 std::unique_ptr<HashStrategy> CreateHashStrategy(
     const HashProfile& profile, std::string* error,
     HashDomain domain = HashDomain::kRaw,
-    std::optional<std::string> extra_key = std::nullopt);
+    std::optional<std::string> extra_key = std::nullopt,
+    VllmExtraKeyFormat extra_key_format = VllmExtraKeyFormat::kUntagged);
 
 std::string DigestToHex(const std::array<uint8_t, 32>& digest);
 

@@ -23,6 +23,7 @@ using mooncake::conductor::prefixindex::HashDomain;
 using mooncake::conductor::prefixindex::HashProfile;
 using mooncake::conductor::prefixindex::ResolveHashProfile;
 using mooncake::conductor::prefixindex::ValidateHashProfile;
+using mooncake::conductor::prefixindex::VllmExtraKeyFormat;
 using mooncake::conductor::test::LoadJsonFixture;
 using mooncake::conductor::test::ParseU64;
 
@@ -475,6 +476,114 @@ TEST(HashStrategyGolden, MatchesVllmPickleVectors) {
                     << "block=" << index;
             }
         }
+    }
+}
+
+std::optional<std::string> CaseSalt(const Json::Value& test_case) {
+    if (test_case.isMember("cache_salt_repeat")) {
+        const Json::Value& repeat = test_case["cache_salt_repeat"];
+        return std::string(static_cast<size_t>(repeat["count"].asUInt64()),
+                           repeat["value"].asString().front());
+    }
+    return SaltFrom(test_case["cache_salt"]);
+}
+
+// vLLM >= v0.31 hashes tagged extra keys: (("cache_salt", salt),) on the
+// first block.  The fixture is generated with the real CPython pickler and
+// cbor2 and cross-checked against vLLM's own hash_block_tokens.
+TEST(HashStrategyGolden, MatchesVllmTaggedVectors) {
+    const Json::Value fixture =
+        LoadJsonFixture("hash_golden_vectors_vllm_tagged.json");
+    const Json::Value& suites = fixture["suites"];
+    ASSERT_EQ(suites.size(), 2u);
+    for (const auto& suite : suites) {
+        const Json::Value& pinned = suite["profile"];
+        SCOPED_TRACE(pinned["algorithm"].asString() + "/" +
+                     pinned["python_hash_seed"].asString());
+
+        HashProfile profile;
+        const std::string resolve_error = ResolveHashProfile(
+            SourceProfile(pinned["python_hash_seed"].asString(),
+                          pinned["algorithm"].asString()),
+            &profile);
+        ASSERT_TRUE(resolve_error.empty()) << resolve_error;
+        EXPECT_EQ(profile, ProfileFrom(pinned));
+        EXPECT_EQ(
+            Sha256Hex(HexToBytes(suite["seed_serialized_hex"].asString())),
+            profile.root_digest);
+        ASSERT_TRUE(ValidateHashProfile(profile).empty());
+
+        std::string factory_error;
+        auto strategy =
+            CreateHashStrategy(profile, &factory_error, HashDomain::kRaw,
+                               std::nullopt, VllmExtraKeyFormat::kTagged);
+        ASSERT_NE(strategy, nullptr) << factory_error;
+
+        for (const auto& test_case : suite["cases"]) {
+            SCOPED_TRACE(test_case["name"].asString());
+            const ContextKey context{
+                .tenant_id = "default",
+                .model_name = "golden-model",
+                .lora_name = "",
+                .block_size = test_case["block_size"].asInt64(),
+            };
+            const std::vector<int32_t> tokens = CaseTokens(test_case);
+
+            std::vector<HashBlock> blocks;
+            const std::string error = strategy->Compute(
+                context, tokens, CaseSalt(test_case), &blocks);
+            ASSERT_TRUE(error.empty()) << error;
+
+            const Json::Value& expected = test_case["expected"];
+            ASSERT_EQ(blocks.size(), expected.size());
+            for (Json::ArrayIndex index = 0; index < expected.size(); ++index) {
+                const std::string digest = DigestToHex(blocks[index].digest);
+                EXPECT_EQ(digest, expected[index]["digest"].asString())
+                    << "block=" << index;
+                EXPECT_EQ(blocks[index].projected.value,
+                          ParseU64(expected[index]["projected_decimal"]))
+                    << "block=" << index;
+                if (expected[index].isMember("serialized_hex")) {
+                    EXPECT_EQ(
+                        Sha256Hex(HexToBytes(
+                            expected[index]["serialized_hex"].asString())),
+                        expected[index]["digest"].asString())
+                        << "block=" << index;
+                }
+            }
+        }
+    }
+}
+
+// vLLM >= v0.31 also folds the adapter path into LoRA block hashes, which
+// Conductor cannot reproduce, so LoRA contexts keep the untagged encoding.
+TEST(HashStrategy, TaggedFormatKeepsUntaggedLoraEncoding) {
+    const HashProfile profile = ValidPickleProfile();
+    std::string error;
+    auto untagged = CreateHashStrategy(profile, &error);
+    ASSERT_NE(untagged, nullptr) << error;
+    auto tagged = CreateHashStrategy(profile, &error, HashDomain::kRaw,
+                                     std::nullopt, VllmExtraKeyFormat::kTagged);
+    ASSERT_NE(tagged, nullptr) << error;
+
+    const std::vector<int32_t> tokens{1, 2, 3, 4, 5, 6, 7, 8};
+    for (const std::string lora_name : {"", "adapter-a"}) {
+        SCOPED_TRACE(lora_name);
+        const ContextKey context{.tenant_id = "default",
+                                 .model_name = "model",
+                                 .lora_name = lora_name,
+                                 .block_size = 4};
+        std::vector<HashBlock> untagged_blocks;
+        std::vector<HashBlock> tagged_blocks;
+        ASSERT_EQ(untagged->Compute(context, tokens, std::string("salt"),
+                                    &untagged_blocks),
+                  "");
+        ASSERT_EQ(tagged->Compute(context, tokens, std::string("salt"),
+                                  &tagged_blocks),
+                  "");
+        ASSERT_EQ(tagged_blocks.size(), 2u);
+        // The salt only enters the first block, which seeds the chain.
+        EXPECT_EQ(tagged_blocks == untagged_blocks, !lora_name.empty());
     }
 }
 

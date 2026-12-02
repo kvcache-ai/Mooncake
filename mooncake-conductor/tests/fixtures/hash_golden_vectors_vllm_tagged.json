@@ -1,0 +1,255 @@
+{
+  "description": "Golden vectors for vllm_v1 with tagged extra keys (vLLM >= v0.31) tagged cache-salt extra keys under sha256 (Pickle protocol 5) and sha256_cbor (canonical CBOR).  serialized_hex records the exact bytes hashed for small values; large values record serialized_len and are certified by their digest.",
+  "generator": "vLLM main 70b67cf805 (v0.31.1rc0+) kv_cache_utils.generate_block_hash_extra_keys + hash_block_tokens with utils/hashing.py sha256 (pickle protocol 5) and sha256_cbor (cbor2 canonical=True)",
+  "generator_metadata": {
+    "python_version": "3.13.13",
+    "pickle_protocol": 5,
+    "cbor2_version": "6.3.0"
+  },
+  "suites": [
+    {
+      "profile": {
+        "strategy": "vllm_v1",
+        "algorithm": "sha256",
+        "python_hash_seed": "0",
+        "root_digest": "1973e23848344dc43a988a9b478663803cfffe1243480253f9a3cf004b14aa7c",
+        "index_projection": "low64_be"
+      },
+      "seed_serialized_hex": "80059505000000000000008c0130942e",
+      "cases": [
+        {
+          "name": "unsalted_matches_untagged_shape",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "expected": [
+            {
+              "digest": "762b2e7e1520febd3a0aedb7358e8602facf3924440e18538fce057e23bae91d",
+              "projected_hex": "8fce057e23bae91d",
+              "projected_decimal": "10362225831949560093",
+              "serialized_hex": "800595320000000000000043201973e23848344dc43a988a9b478663803cfffe1243480253f9a3cf004b14aa7c94284b014b024b034b0474944e87942e"
+            },
+            {
+              "digest": "9e62b5a7ec298f33cb4c7d9e00b659874bb2432d23ad6879ad1746592a2b036b",
+              "projected_hex": "ad1746592a2b036b",
+              "projected_decimal": "12472515041799373675",
+              "serialized_hex": "80059532000000000000004320762b2e7e1520febd3a0aedb7358e8602facf3924440e18538fce057e23bae91d94284b054b064b074b0874944e87942e"
+            }
+          ],
+          "cache_salt": null
+        },
+        {
+          "name": "empty_salt_has_no_extra_key",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "expected": [
+            {
+              "digest": "762b2e7e1520febd3a0aedb7358e8602facf3924440e18538fce057e23bae91d",
+              "projected_hex": "8fce057e23bae91d",
+              "projected_decimal": "10362225831949560093",
+              "serialized_hex": "800595320000000000000043201973e23848344dc43a988a9b478663803cfffe1243480253f9a3cf004b14aa7c94284b014b024b034b0474944e87942e"
+            },
+            {
+              "digest": "9e62b5a7ec298f33cb4c7d9e00b659874bb2432d23ad6879ad1746592a2b036b",
+              "projected_hex": "ad1746592a2b036b",
+              "projected_decimal": "12472515041799373675",
+              "serialized_hex": "80059532000000000000004320762b2e7e1520febd3a0aedb7358e8602facf3924440e18538fce057e23bae91d94284b054b064b074b0874944e87942e"
+            }
+          ],
+          "cache_salt": ""
+        },
+        {
+          "name": "salt_first_block_only",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "expected": [
+            {
+              "digest": "efc64c9bd8edc3bb19629a84dc22bb4a207a4c52ff3e95b1da5bcf86b9e3f585",
+              "projected_hex": "da5bcf86b9e3f585",
+              "projected_decimal": "15734397900700251525",
+              "serialized_hex": "800595500000000000000043201973e23848344dc43a988a9b478663803cfffe1243480253f9a3cf004b14aa7c94284b014b024b034b0474948c0a63616368655f73616c74948c0b74656e616e742d73616c74948694859487942e"
+            },
+            {
+              "digest": "2563fbf14070a07569ee1cf46b3a9d7b32703da03498239ed5cc473ee12731bc",
+              "projected_hex": "d5cc473ee12731bc",
+              "projected_decimal": "15405766760718610876",
+              "serialized_hex": "80059532000000000000004320efc64c9bd8edc3bb19629a84dc22bb4a207a4c52ff3e95b1da5bcf86b9e3f58594284b054b064b074b0874944e87942e"
+            }
+          ],
+          "cache_salt": "tenant-salt"
+        },
+        {
+          "name": "large_salt_large_payload",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "expected": [
+            {
+              "digest": "9d931e639cdc3ba3714c3c11ea0349918d11e10238806da5fc98fb1072423eb3",
+              "projected_hex": "fc98fb1072423eb3",
+              "projected_decimal": "18201573942072852147",
+              "serialized_len": 70092
+            }
+          ],
+          "cache_salt": "",
+          "cache_salt_repeat": {
+            "value": "s",
+            "count": 70000
+          }
+        }
+      ]
+    },
+    {
+      "profile": {
+        "strategy": "vllm_v1",
+        "algorithm": "sha256_cbor",
+        "python_hash_seed": "0",
+        "root_digest": "4e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e",
+        "index_projection": "low64_be"
+      },
+      "seed_serialized_hex": "6130",
+      "cases": [
+        {
+          "name": "unsalted_matches_untagged_shape",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "expected": [
+            {
+              "digest": "c9d58ba695280d69b243e1e0df813136ca9196b286fb1a021e0b2e028ef071cb",
+              "projected_hex": "1e0b2e028ef071cb",
+              "projected_decimal": "2164874634404590027",
+              "serialized_hex": "8358204e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e8401020304f6"
+            },
+            {
+              "digest": "24125b23e68883b5c2141db2959d48433fe6bde2f26bd914efad121d154ab2d6",
+              "projected_hex": "efad121d154ab2d6",
+              "projected_decimal": "17270480062156288726",
+              "serialized_hex": "835820c9d58ba695280d69b243e1e0df813136ca9196b286fb1a021e0b2e028ef071cb8405060708f6"
+            }
+          ],
+          "cache_salt": null
+        },
+        {
+          "name": "empty_salt_has_no_extra_key",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "expected": [
+            {
+              "digest": "c9d58ba695280d69b243e1e0df813136ca9196b286fb1a021e0b2e028ef071cb",
+              "projected_hex": "1e0b2e028ef071cb",
+              "projected_decimal": "2164874634404590027",
+              "serialized_hex": "8358204e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e8401020304f6"
+            },
+            {
+              "digest": "24125b23e68883b5c2141db2959d48433fe6bde2f26bd914efad121d154ab2d6",
+              "projected_hex": "efad121d154ab2d6",
+              "projected_decimal": "17270480062156288726",
+              "serialized_hex": "835820c9d58ba695280d69b243e1e0df813136ca9196b286fb1a021e0b2e028ef071cb8405060708f6"
+            }
+          ],
+          "cache_salt": ""
+        },
+        {
+          "name": "salt_first_block_only",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "expected": [
+            {
+              "digest": "2e2dee9655300660440c02201084092a426d33f1dc6561143eb5e516687b60f0",
+              "projected_hex": "3eb5e516687b60f0",
+              "projected_decimal": "4518769685541118192",
+              "serialized_hex": "8358204e1195df020de59e0d65a33a4279f1183e7ae4e5d980e309f8b55adff2e61c3e840102030481826a63616368655f73616c746b74656e616e742d73616c74"
+            },
+            {
+              "digest": "a2d75d77792b132713c4b9c19aa440984e41d8e5e6c2bd08d57004c0ffa0aaa1",
+              "projected_hex": "d57004c0ffa0aaa1",
+              "projected_decimal": "15379797954439195297",
+              "serialized_hex": "8358202e2dee9655300660440c02201084092a426d33f1dc6561143eb5e516687b60f08405060708f6"
+            }
+          ],
+          "cache_salt": "tenant-salt"
+        },
+        {
+          "name": "large_salt_large_payload",
+          "block_size": 4,
+          "token_ids": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "expected": [
+            {
+              "digest": "d98a0faa03677ef73135564c1e6f22bb9f50d83a063b34ff173819308ac08349",
+              "projected_hex": "173819308ac08349",
+              "projected_decimal": "1673114957845136201",
+              "serialized_len": 70058
+            }
+          ],
+          "cache_salt": "",
+          "cache_salt_repeat": {
+            "value": "s",
+            "count": 70000
+          }
+        }
+      ]
+    }
+  ]
+}

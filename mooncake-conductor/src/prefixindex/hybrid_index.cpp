@@ -265,7 +265,9 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
     std::unique_ptr<HashChain> raw_chain;
     if (layout->hash_domains == std::vector<HashDomain>{HashDomain::kRaw}) {
         std::string error;
-        auto strategy = CreateHashStrategy(state.profile, &error);
+        auto strategy =
+            CreateHashStrategy(state.profile, &error, HashDomain::kRaw,
+                               std::nullopt, state.ExtraKeyFormat());
         if (strategy)
             raw_chain =
                 strategy->CreateChain(hash_context, token_ids, salt, &error);

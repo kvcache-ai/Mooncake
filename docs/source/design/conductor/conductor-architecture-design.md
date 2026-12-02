@@ -99,6 +99,16 @@ a `hash_profile` that tells Conductor how the publisher hashes token blocks, and
 SGLang strategies have no seed; their root depends only on the optional
 `cache_salt`.
 
+vLLM 0.31 and later hashes `cache_salt` as a tagged tuple
+`("cache_salt", salt)`. Conductor uses that encoding for a `vllm_v1` context when
+the engine version detected at startup is 0.31 or later (see
+[Configuration](#configuration)). A service without a detected version, such as
+one registered through `POST /register`, uses its context's encoding, or the
+0.29 encoding in a new context. Services detected on both sides of 0.31 cannot
+share a context.
+LoRA contexts keep the 0.29 encoding, because vLLM 0.31 also hashes the adapter
+path.
+
 Engine block hashes are projected to the 64-bit index key with the profile's
 projection. For Mooncake Store events, the key is derived from the object key or
 `connector_block_hash`, not from `seq_hashes`, which the master always leaves
@@ -233,7 +243,8 @@ and keeps the compatibility version (`0.29.0` for vLLM and vLLM-Ascend,
 Conductor logs a probe failure and continues subscribing with the same
 compatibility version.
 Neither fallback is treated as a detected version. Discovery does not retry
-until the process restarts and does not change hash strategies in this release.
+until the process restarts. A detected vLLM version selects the `cache_salt`
+encoding described in [Hash profiles](#hash-profiles).
 
 ## Environment variables
 

@@ -59,6 +59,9 @@ struct ContextState {
     // this mutex must never reacquire the global mutex.
     mutable std::shared_mutex mutex;
     const HashProfile profile;
+    // Set by the first engine registration with a detected version; queries
+    // use kUntagged until then.
+    std::optional<VllmExtraKeyFormat> extra_key_format;
     std::map<std::string, std::set<int64_t>> instance_ranks;
     std::map<std::string, std::map<int64_t, common::PublisherKind>>
         instance_publishers;
@@ -74,6 +77,12 @@ struct ContextState {
     int64_t evicted_by_capacity = 0;
     // Allocated only for contexts requiring grouped KV matching.
     std::shared_ptr<HybridIndex> hybrid;
+
+    // Takes a shared lock on mutex.
+    VllmExtraKeyFormat ExtraKeyFormat() const {
+        std::shared_lock lock(mutex);
+        return extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
+    }
 };
 
 struct RankCacheHitResult {

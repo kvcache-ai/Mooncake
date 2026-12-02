@@ -14,6 +14,7 @@
 #include "conductor/kvevent/engine_version.h"
 #include "conductor/kvevent/event_manager.h"
 #include "conductor/prefixindex/hash_strategy.h"
+#include "prefix_indexer_test_peer.h"
 
 namespace mooncake::conductor::kvevent {
 namespace {
@@ -139,6 +140,43 @@ TEST(EngineVersion, ProbeTimeoutDoesNotPreventSubscriptions) {
     EXPECT_EQ(legacy->source, EngineVersionSource::kNotConfigured);
     EXPECT_EQ(legacy->effective_version, "0.5.21");
     EXPECT_FALSE(manager.GetEngineVersion("store", "default", 0));
+}
+
+// The detected vLLM version picks the context's cache_salt encoding; an
+// engine registered later without a detected version keeps it.
+TEST(EngineVersion, DetectedVllmVersionSelectsTaggedExtraKeys) {
+    const auto startup =
+        Engine("startup", PublisherKind::kVllm, 5561, std::nullopt);
+    const auto runtime =
+        Engine("runtime", PublisherKind::kVllm, 5562, std::nullopt);
+    const prefixindex::ContextKey context{.tenant_id = "default",
+                                          .model_name = "vllm-test-model",
+                                          .lora_name = "",
+                                          .block_size = 16};
+    struct Case {
+        const char* version;
+        std::array<uint32_t, 3> release;
+        prefixindex::VllmExtraKeyFormat expected;
+    };
+    for (const Case& test_case :
+         {Case{
+              "0.30.2", {0, 30, 2}, prefixindex::VllmExtraKeyFormat::kUntagged},
+          Case{"0.31.0",
+               {0, 31, 0},
+               prefixindex::VllmExtraKeyFormat::kTagged}}) {
+        SCOPED_TRACE(test_case.version);
+        EventManager manager({startup.service}, 0, 0);
+        manager.Start({{{MakeServiceKey("startup", "default", 0),
+                         startup.service.endpoint, PublisherKind::kVllm},
+                        {test_case.version, test_case.release,
+                         EngineVersionSource::kDetected}}});
+        ASSERT_TRUE(manager.GetService().Register(runtime.service));
+        EXPECT_EQ(prefixindex::PrefixCacheTableTestPeer::Snapshot(
+                      *manager.GetIndexer())
+                      .contexts.at(context)
+                      .extra_key_format,
+                  test_case.expected);
+    }
 }
 
 TEST(EngineVersion, RejectsInvalidAddressAndInvalidVersionResponse) {

@@ -711,6 +711,20 @@ void PackServiceConfig(MsgpackPacker& packer,
     PackHashProfile(packer, svc.hash_profile);
 }
 
+// vLLM v0.31 and later hashes tagged extra keys. A fallback version is not
+// evidence of the engine's format, so the context's format applies instead.
+std::optional<prefixindex::VllmExtraKeyFormat> ExtraKeyFormatFor(
+    const common::ServiceConfig& svc, const EngineVersionInfo* version) {
+    constexpr std::array<uint32_t, 3> kTaggedSince{0, 31, 0};
+    if (svc.publisher_kind != common::PublisherKind::kVllm || !version ||
+        version->source != EngineVersionSource::kDetected) {
+        return std::nullopt;
+    }
+    return version->release >= kTaggedSince
+               ? prefixindex::VllmExtraKeyFormat::kTagged
+               : prefixindex::VllmExtraKeyFormat::kUntagged;
+}
+
 }  // namespace
 
 std::string MakeServiceKey(const std::string& instance_id,
@@ -971,6 +985,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
         auto registration = RegistrationFromService(svc);
+        registration.extra_key_format = ExtraKeyFormatFor(svc, version);
         registration.layout = layout.layout;
         registration.readable_domains = layout.readable_domains;
         const auto registration_result = indexer_.Register(registration);
