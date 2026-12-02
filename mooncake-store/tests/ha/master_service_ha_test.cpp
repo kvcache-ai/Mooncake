@@ -187,6 +187,9 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback callback) override {
+        if (reject_next_.exchange(false)) {
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+        }
         auto result = OrderedOpLogWriter::Commit(
             std::move(reservation), std::move(entry),
             [this, callback = std::move(callback)](const OpLogEntry& durable) {
@@ -214,6 +217,8 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
         return result;
     }
 
+    void RejectNextCommit() { reject_next_.store(true); }
+
     bool WaitForSubmittedCount(size_t count,
                                std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -224,6 +229,9 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     tl::expected<std::vector<PendingHandle>, ErrorCode> CommitBatch(
         Reservation&& reservation, std::vector<OpLogEntry> entries,
         DurableCallback callback) override {
+        if (reject_next_.exchange(false)) {
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+        }
         return OrderedOpLogWriter::CommitBatch(
             std::move(reservation), std::move(entries),
             [this, callback = std::move(callback)](const OpLogEntry& durable) {
@@ -292,6 +300,7 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     uint64_t released_through_{UINT64_MAX};
     uint64_t completed_through_{0};
     size_t submitted_count_{0};
+    std::atomic<bool> reject_next_{false};
     bool stopping_{false};
 };
 
@@ -5562,6 +5571,90 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     }
 }
 
+TEST_F(MasterServiceBatchRecordE2ETest,
+       UnwrittenDiskRevokeAllowsImmediateRemoveWhileOpLogIsBlocked) {
+    const std::string cluster_id = "batch_disk_reservation_revoke";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_root_fs_dir("/tmp")
+                              .set_oplog_batch_max_entries(4)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    auto mounted = PrepareSimpleSegment(service, "disk_revoke_segment");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string key = "disk_revoke_key";
+    auto started = PutStartWithGrant(service, mounted.client_id, key,
+                                     kDefaultTenant, 1024, ReplicateConfig{});
+    ASSERT_TRUE(started.has_value());
+    ASSERT_EQ(started->size(), 2u);
+    ASSERT_TRUE(
+        std::any_of(started->begin(), started->end(), [](const auto& replica) {
+            return replica.is_disk_replica() &&
+                   replica.status == ReplicaStatus::PROCESSING;
+        }));
+
+    backend->BlockTxn();
+    std::future<tl::expected<void, ErrorCode>> putting;
+    std::future<tl::expected<void, ErrorCode>> removing;
+    {
+        struct UnblockOnExit {
+            BlockingBatchHaKvBackend& backend;
+            ~UnblockOnExit() { backend.AllowTxn(); }
+        } unblock{*backend};
+
+        ASSERT_TRUE(PutRevokeWithGrant(service, mounted.client_id, key,
+                                       kDefaultTenant, ReplicaType::DISK)
+                        .has_value());
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        putting = std::async(std::launch::async, [&] {
+            return PutEndWithGrant(service, mounted.client_id, key,
+                                   kDefaultTenant, ReplicaType::MEMORY);
+        });
+        const auto put_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!service.GetReplicaList(key, kDefaultTenant).has_value() &&
+               std::chrono::steady_clock::now() < put_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(service.GetReplicaList(key, kDefaultTenant).has_value());
+        removing = std::async(std::launch::async, [&] {
+            return service.Remove(key, kDefaultTenant, /*force=*/true);
+        });
+        const auto remove_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (service.GetReplicaList(key, kDefaultTenant).has_value() &&
+               std::chrono::steady_clock::now() < remove_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant).has_value());
+    }
+    ASSERT_TRUE(putting.get().has_value());
+    auto removed = removing.get();
+    EXPECT_TRUE(removed.has_value())
+        << (removed ? "" : toString(removed.error()));
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(batch.entries.size(), 1u);
+    EXPECT_EQ(batch.entries[0].op_type, OpType::REMOVE);
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_EQ(batch.entries.size(), 2u);
+    EXPECT_EQ(batch.entries[0].op_type, OpType::PUT_END);
+    MetadataPayload payload;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(payload, batch.entries[0].payload));
+    ASSERT_EQ(payload.replicas.size(), 1u);
+    EXPECT_TRUE(payload.replicas[0].is_memory_replica());
+    EXPECT_EQ(payload.replicas[0].status, ReplicaStatus::COMPLETE);
+    EXPECT_EQ(batch.entries[1].op_type, OpType::REMOVE);
+}
+
 TEST_F(MasterServiceBatchRecordE2ETest, RemoveByRegexWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_remove_regex";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
@@ -8461,6 +8554,95 @@ TEST_F(MasterServiceHATest, AbandonedWeightImportSweepPreservesReplay) {
     CheckConcurrentWeightReplay(true);
 }
 
+TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
+    const std::string cluster_id = "weight_policy_retry_replay";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    const WeightRevisionIdentity identity{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "policy-replay",
+        .revision = "step-100",
+        .weight_generation = 7,
+    };
+    const uint64_t previous_time = std::numeric_limits<uint64_t>::max() - 1;
+    const WeightMetadataSnapshot baseline{
+        .metadata = {WeightRevisionMetadata{
+            .identity = identity,
+            .manifest = {.manifest_key = MakeWeightManifestKey(identity),
+                         .manifest_sha256 = std::string(64, 'a'),
+                         .payload_group_id = MakeWeightPayloadGroupId(identity),
+                         .payload_keys_sha256 = std::string(64, 'b'),
+                         .payload_count = 1,
+                         .logical_bytes = 1024},
+            .policy = {.preferred_residency = WeightResidencyState::HOT,
+                       .migration_mode = WeightMigrationMode::MANUAL},
+            .availability = WeightAvailabilityState::READY,
+            .residency = WeightResidencyState::HOT,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
+            .metadata_generation = 2,
+            .created_at_ms = 100,
+            .updated_at_ms = previous_time,
+        }},
+    };
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    const UpdateWeightPolicyRequest request{
+        .identity = identity,
+        .expected_metadata_generation = 2,
+        .policy = {.preferred_residency = WeightResidencyState::COLD,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    const auto pinned = service.UpdateWeightPolicy(request);
+    ASSERT_TRUE(pinned);
+    ASSERT_TRUE(pinned->operation_id.has_value());
+    EXPECT_EQ(previous_time, pinned->updated_at_ms);
+    const auto pending = ExportWeightMetadata(service);
+    const auto retry = service.UpdateWeightPolicy(request);
+    EXPECT_TRUE(retry.has_value());
+    if (retry) {
+        EXPECT_EQ(*pinned, *retry);
+    }
+    EXPECT_EQ(pending, ExportWeightMetadata(service));
+    service.StopBatchOpLogWriter();
+
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    EXPECT_EQ(1u, replayed.applied_entries);
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+    const auto snapshot = standby.SnapshotWeightMetadata();
+    EXPECT_EQ(pending, snapshot);
+    MasterService restored;
+    ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
+        {}, replayed.durable_prefix.last_seq, {}, snapshot));
+    const auto recovered = restored.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(*pinned, recovered->metadata);
+    const auto operation =
+        restored.QueryWeightOperation({.operation_id = *pinned->operation_id});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ(previous_time, operation->started_at_ms);
+    EXPECT_EQ(previous_time, operation->updated_at_ms);
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+    EXPECT_EQ(pinned->metadata_generation,
+              operation->fenced_metadata_generation);
+}
+
 TEST_F(MasterServiceHATest,
        WeightOperationReplayRestoresActiveAndCompletedState) {
     const std::string cluster_id = "weight_operation_replay_restore";
@@ -8544,9 +8726,79 @@ TEST_F(MasterServiceHATest,
             },
     });
     ASSERT_TRUE(ready);
-    const auto active = service.StartWeightResidencyOperation({
+    const auto before_policy = ExportWeightMetadata(service);
+    const UpdateWeightPolicyRequest pinned_request{
         .identity = identity,
         .expected_metadata_generation = ready->metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::COLD,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    writer->RejectNextCommit();
+    const auto rejected = service.UpdateWeightPolicy(pinned_request);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, rejected.error());
+    const auto after_rejection = ExportWeightMetadata(service);
+    EXPECT_EQ(before_policy.schema_version, after_rejection.schema_version);
+    EXPECT_EQ(before_policy.metadata, after_rejection.metadata);
+    EXPECT_EQ(before_policy.leases, after_rejection.leases);
+    EXPECT_EQ(before_policy.operations, after_rejection.operations);
+    EXPECT_EQ(before_policy.next_lease_id, after_rejection.next_lease_id);
+    EXPECT_GT(after_rejection.next_operation_id,
+              before_policy.next_operation_id);
+    const auto unpublished = service.QueryWeightOperation(
+        {.operation_id = before_policy.next_operation_id});
+    ASSERT_FALSE(unpublished);
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, unpublished.error());
+
+    auto satisfied_request = pinned_request;
+    satisfied_request.policy.preferred_residency = WeightResidencyState::HOT;
+    const auto pinned = service.UpdateWeightPolicy(satisfied_request);
+    ASSERT_TRUE(pinned);
+    EXPECT_FALSE(pinned->operation_id);
+    {
+        StandbyMetadataStore policy_standby;
+        OpLogApplier policy_applier(&policy_standby, cluster_id);
+        OpLogBatchStandbyReader policy_reader(cluster_id, *backend,
+                                              policy_applier);
+        const auto replayed = policy_reader.PollOnce();
+        ASSERT_EQ(ErrorCode::OK, replayed.error);
+        ASSERT_TRUE(replayed.durable_prefix_present);
+        const auto snapshot = policy_standby.SnapshotWeightMetadata();
+        const auto published = ExportWeightMetadata(service);
+        EXPECT_EQ(published.schema_version, snapshot.schema_version);
+        EXPECT_EQ(published.metadata, snapshot.metadata);
+        EXPECT_EQ(published.leases, snapshot.leases);
+        EXPECT_EQ(published.operations, snapshot.operations);
+        EXPECT_EQ(published.next_lease_id, snapshot.next_lease_id);
+        // OpLog replay does not reproduce IDs reserved by rejected mutations.
+        EXPECT_EQ(before_policy.next_operation_id, snapshot.next_operation_id);
+        MasterService restored;
+        ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
+            {}, replayed.durable_prefix.last_seq, {}, snapshot));
+        const auto recovered =
+            restored.GetWeightRevision({.identity = identity});
+        ASSERT_TRUE(recovered);
+        EXPECT_EQ(*pinned, recovered->metadata);
+    }
+    const auto pinned_snapshot = ExportWeightMetadata(service);
+    const auto blocked = service.StartWeightResidencyOperation({
+        .identity = identity,
+        .expected_metadata_generation = pinned->metadata_generation,
+        .target_residency = WeightResidencyState::COLD,
+    });
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(WeightManagementError::POLICY_UNSATISFIABLE, blocked.error());
+    EXPECT_EQ(pinned_snapshot, ExportWeightMetadata(service));
+    const auto manual = service.UpdateWeightPolicy({
+        .identity = identity,
+        .expected_metadata_generation = pinned->metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::HOT,
+                   .migration_mode = WeightMigrationMode::MANUAL},
+    });
+    ASSERT_TRUE(manual);
+    const auto active = service.StartWeightResidencyOperation({
+        .identity = identity,
+        .expected_metadata_generation = manual->metadata_generation,
         .target_residency = WeightResidencyState::HOT,
     });
     ASSERT_TRUE(active);

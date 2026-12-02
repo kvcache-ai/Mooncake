@@ -54,6 +54,7 @@ struct OffloadingTask {
     std::string task_id;
     // One reference per delivered Owner, even if two Owners share a source.
     std::map<UUID, ReplicaID> owner_sources;
+    std::optional<uint64_t> weight_operation_id;
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
