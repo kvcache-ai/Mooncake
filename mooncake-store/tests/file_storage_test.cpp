@@ -504,6 +504,9 @@ class FileStorageTest : public ::testing::Test {
             std::make_shared<FailingWriteBackend>(config, bucket_config);
         storage.storage_backend_ = backend;
         ASSERT_TRUE(backend->Init());
+        storage.cold_write_journal_ =
+            std::make_unique<ColdWriteJournal>(config.storage_filepath);
+        ASSERT_TRUE(storage.cold_write_journal_->Init());
         const auto baseline = StoredFileBytes(config.storage_filepath);
 
         auto bucket_of = [&]() -> std::optional<int64_t> {
@@ -622,6 +625,7 @@ class FileStorageTest : public ::testing::Test {
                 return;
             case ReclaimCase::kExistingData: {
                 storage.storage_backend_.reset();
+                storage.cold_write_journal_.reset();
                 backend.reset();
                 FileStorage restarted(config, client, endpoint);
                 ASSERT_TRUE(restarted.Init());
@@ -972,6 +976,7 @@ class FileStorageTest : public ::testing::Test {
         FileStorage storage(config, client, endpoint);
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = keys.size();
+        bucket_config.flush_partial_buckets = true;
         bucket_config.max_total_size = 1024 * 1024;
         bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
         if (!file_per_key) {
@@ -1004,15 +1009,24 @@ class FileStorageTest : public ::testing::Test {
                      ComputeWeightPayloadKeysSha256({keys[1]}),
                  .payload_count = 1,
                  .logical_bytes = 128}});
-        ASSERT_TRUE(ready && *ready);
+        ASSERT_TRUE(ready) << "CommitWeightImport RPC error="
+                           << static_cast<int>(ready.error());
+        ASSERT_TRUE(*ready) << "CommitWeightImport management error="
+                            << static_cast<int>(ready->error());
 
         auto check_payload = [&] {
-            std::string actual(values[1].size(), '\0');
-            std::unordered_map<std::string, Slice> read{
-                {TenantId::Default().MakeScopedKey(keys[1]),
-                 {actual.data(), actual.size()}}};
-            ASSERT_TRUE(storage.storage_backend_->BatchLoad(read));
-            EXPECT_EQ(values[1], actual);
+            for (size_t index : {1, 2}) {
+                const auto storage_key =
+                    TenantId::Default().MakeScopedKey(keys[index]);
+                auto exists = storage.storage_backend_->IsExist(storage_key);
+                ASSERT_TRUE(exists);
+                EXPECT_TRUE(*exists);
+                std::string actual(values[index].size(), '\0');
+                std::unordered_map<std::string, Slice> read{
+                    {storage_key, {actual.data(), actual.size()}}};
+                ASSERT_TRUE(storage.storage_backend_->BatchLoad(read));
+                EXPECT_EQ(values[index], actual);
+            }
         };
         ASSERT_NO_FATAL_FAILURE(check_payload());
         auto removed = client->RemoveAll(true);
@@ -1049,7 +1063,13 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(ordinary_exists);
             EXPECT_FALSE(*ordinary_exists);
         } else {
-            EXPECT_EQ(populated, StoredFileBytes(config.storage_filepath));
+            // Checkpoint metadata may grow while the protected bucket stays.
+            for (const auto& key : keys) {
+                auto exists = storage.storage_backend_->IsExist(
+                    TenantId::Default().MakeScopedKey(key));
+                ASSERT_TRUE(exists);
+                EXPECT_TRUE(*exists);
+            }
         }
         ASSERT_NO_FATAL_FAILURE(check_payload());
 
@@ -1065,6 +1085,12 @@ class FileStorageTest : public ::testing::Test {
         storage.config_.disk_eviction_low_watermark_ratio = 0.5e-12;
         ASSERT_TRUE(storage.Heartbeat());
         EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
+        for (const auto& key : keys) {
+            auto exists = storage.storage_backend_->IsExist(
+                TenantId::Default().MakeScopedKey(key));
+            ASSERT_TRUE(exists);
+            EXPECT_FALSE(*exists);
+        }
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
