@@ -13,6 +13,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <new>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
@@ -8702,87 +8703,70 @@ auto MasterService::NotifyOffloadSuccess(
 tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     const ObjectIdentity& object_id, Replica& replica,
     std::vector<UUID>* mirror_clients) {
-    const auto& segment_names = replica.get_segment_names();
-    // No source segment names means there is no usable source segment to
-    // offload from. Returning a silent {} here caused the caller to pin the
-    // source and record an OffloadingTask for work that was never enqueued,
-    // leaking the pin until TTL expiry (issue #2997). Return an explicit
-    // UNABLE_OFFLOADING so callers treat this as a no-op rather than a success.
-    if (segment_names.empty() ||
-        std::none_of(segment_names.begin(), segment_names.end(),
-                     [](const auto& name) { return name.has_value(); })) {
+    // A memory replica has one backing segment. PutEnd calls once per mirror.
+    const auto segment_names = replica.get_segment_names();
+    if (segment_names.size() != 1 || !segment_names.front()) {
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
     }
+    const auto& segment_name = *segment_names.front();
     Replica::Descriptor source_descriptor;
     if (!TryGetReadableReplicaDescriptor(replica, source_descriptor) ||
         !source_descriptor.is_memory_replica()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    bool any_enqueued = false;
-    std::string client_id_str;
     const auto source_session = replica.getClientSession();
     if (!source_session) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    for (const auto& segment_name_it : segment_names) {
-        if (!segment_name_it.has_value()) {
-            continue;
-        }
-        std::optional<UUID> client_id;
-        {
-            auto allocator_access = segment_manager_.getAllocatorAccess();
-            client_id =
-                allocator_access.GetOwnerClientId(segment_name_it.value());
-        }
-        if (!client_id) {
-            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
-        }
-        // Callers hold the source object's key. This serving observation is
-        // the admission point; terminal cleanup must acquire the same key
-        // before it can remove the source or unregister the destination.
-        if (!source_session->IsServing()) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
+    const auto client_id =
+        segment_manager_.getAllocatorAccess().GetOwnerClientId(segment_name);
+    if (!client_id) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    // Callers hold the source object's key. Terminal cleanup must acquire the
+    // same key before it can remove the source or unregister the destination.
+    if (!source_session->IsServing()) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    if (mirror_clients) {
+        mirror_clients->reserve(mirror_clients->size() + 1);
+    }
+    const auto client_id_str = UuidToString(*client_id);
+    ErrorCode err;
+    {
         auto allocator_access = segment_manager_.getAllocatorAccess();
-        const auto current_owner =
-            allocator_access.GetOwnerClientId(segment_name_it.value());
-        if (!current_owner || *current_owner != *client_id ||
+        if (allocator_access.GetOwnerClientId(segment_name) != client_id ||
             !TryGetReadableReplicaDescriptor(replica, source_descriptor)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         const int64_t size =
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
-        auto err = local_ssd_manager_.EnqueueOffload(
+        err = local_ssd_manager_.EnqueueOffload(
             *client_id,
             OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
                             .key = object_id.user_key,
                             .size = size},
             offload_config_.offloading_queue_limit);
-        if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-            return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
-        }
-        if (err != ErrorCode::OK) {
-            if (err == ErrorCode::KEYS_ULTRA_LIMIT) {
-                MasterMetricManager::instance().inc_offload_enqueue_rejected(
-                    UuidToString(*client_id));
-            }
-            return tl::make_unexpected(err);
-        }
-        if (mirror_clients != nullptr) {
-            mirror_clients->push_back(*client_id);
-        }
-        client_id_str = UuidToString(*client_id);
-        any_enqueued = true;
     }
-    // Every segment name was nullopt (or EnqueueOffload found no usable
-    // segment), so nothing was enqueued. Same invariant as the empty case:
-    // never report success when no task was actually submitted.
-    if (!any_enqueued) {
+    if (err == ErrorCode::SEGMENT_NOT_FOUND) {
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
     }
-    MasterMetricManager::instance().inc_offload_enqueued(client_id_str);
+    if (err != ErrorCode::OK) {
+        if (err == ErrorCode::KEYS_ULTRA_LIMIT) {
+            MasterMetricManager::instance().inc_offload_enqueue_rejected(
+                client_id_str);
+        }
+        return tl::make_unexpected(err);
+    }
+    if (mirror_clients) {
+        mirror_clients->push_back(*client_id);
+    }
+    try {
+        MasterMetricManager::instance().inc_offload_enqueued(client_id_str);
+    } catch (const std::bad_alloc&) {
+        // The mailbox owns the task even if its metric could not be recorded.
+    }
     return {};
 }
 

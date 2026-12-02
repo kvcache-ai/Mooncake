@@ -573,7 +573,7 @@ TEST_F(LocalDiskUnmountInterleavingTest,
 //      metadata (e.g. a DISK/LOCAL_DISK/DFS replica).
 //   2. every segment name is nullopt  — a MEMORY/NOF replica whose backing
 //      buffer is absent or has an invalid allocator, so get_segment_names()
-//      yields a single nullopt entry and the loop body is skipped for it.
+//      yields a single nullopt entry.
 //
 // In both cases the caller's `if (result)` branch fired, pinned the source
 // replica, and recorded an offloading task for work that was never submitted,
@@ -594,8 +594,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     const TenantId tenant = TenantId::Default();
     const std::string key = "noop_offload_key";
 
-    // Path 2: MEMORY replica with a null buffer -> get_segment_names() is
-    // [nullopt] -> the loop enqueues nothing -> the !any_enqueued guard fires.
+    // A memory replica with a null buffer yields one absent segment name.
     Replica all_nullopt_replica(/*buffer=*/nullptr, ReplicaStatus::COMPLETE);
     ASSERT_FALSE(all_nullopt_replica.get_segment_names().empty());
     auto r2 =
@@ -605,8 +604,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
            "(issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r2.error());
 
-    // Path 1: a non-MEMORY/non-NOF replica -> get_segment_names() is empty ->
-    // the empty-source guard fires before the loop.
+    // A disk replica has no source segment names.
     Replica empty_names_replica(/*file_path=*/"/tmp/nonexistent_offload_src",
                                 /*object_size=*/1024, ReplicaStatus::COMPLETE);
     ASSERT_TRUE(empty_names_replica.get_segment_names().empty());
