@@ -587,6 +587,31 @@ TEST_F(WeightColdImportE2ETest, SourceAllocationFailureCancelsOwnerStream) {
            false, false, false, false, true);
 }
 
+TEST_F(WeightColdImportE2ETest,
+       RemoteRangedSessionSupportsMultipleColdObjects) {
+    Start(16 * kMiB);
+    Import(WeightResidencyState::COLD, false, false, {12 * kMiB, 12 * kMiB}, 1,
+           false, false, true);
+}
+
+TEST_F(WeightColdImportE2ETest, RangedSessionRevokeFencesFurtherWrites) {
+    Start(16 * kMiB);
+    Import(WeightResidencyState::COLD, false, false, {12 * kMiB}, 1, false,
+           false, true, true);
+}
+
+TEST_F(WeightColdImportE2ETest, LocalRangedSessionSupportsColdObjects) {
+    Start(16 * kMiB);
+    Import(WeightResidencyState::COLD, false, true, {12 * kMiB}, 1, false,
+           false, true);
+}
+
+TEST_F(WeightColdImportE2ETest, RangedSessionSupportsMixedPlacement) {
+    Start(16 * kMiB);
+    Import(WeightResidencyState::MIXED, false, false, {8 * kMiB, 24 * kMiB}, 1,
+           false, false, true);
+}
+
 TEST_F(WeightColdImportE2ETest, RemoteScalarBypassesHotSegmentCapacity) {
     Start(16 * kMiB);
     Import(WeightResidencyState::COLD, false, false, {32 * kMiB});
