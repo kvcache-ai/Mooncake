@@ -194,13 +194,13 @@ struct MasterService::MemoryEviction {
         tl::expected<eviction::Plan, eviction::SkipReason> Decide(
             const eviction::Candidate& candidate) const override {
             // A managed weight leaves memory only through its manager.
-            if (candidate.metadata.IsGrouped() &&
-                service_.weight_manager_.IsManagedGroup(
-                    candidate.metadata.group_id)) {
+            const ObjectMetadata& metadata = candidate.metadata();
+            if (metadata.IsGrouped() &&
+                service_.weight_manager_.IsManagedGroup(metadata.group_id)) {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
             }
-            if (service_.IsSoftPinActive(candidate.metadata, candidate.now)) {
+            if (service_.IsSoftPinActive(candidate.object, candidate.now)) {
                 if (!allow_soft_pinned_) {
                     return tl::make_unexpected(
                         eviction::SkipReason::kSoftPinned);
@@ -210,7 +210,7 @@ struct MasterService::MemoryEviction {
                 }
             }
             eviction::Plan plan;
-            for (const Replica& replica : candidate.metadata.GetAllReplicas()) {
+            for (const Replica& replica : metadata.GetAllReplicas()) {
                 const bool evictable =
                     kind_ == ReplicaKind::kMemory
                         ? service_.IsEvictableMemoryReplica(replica)
@@ -385,7 +385,12 @@ struct MasterService::MemoryEviction {
                   : settings.offload_on_evict
                       ? static_cast<eviction::Reclaimer&>(offloading)
                       : static_cast<eviction::Reclaimer&>(immediate),
-                  {&metrics, &log}, settings.worker_threads) {}
+                  {&metrics, &log}, settings.worker_threads),
+          coordinator(eviction::EvictionCoordinator::Options{
+              .idle_sleep = std::chrono::milliseconds(kEvictionThreadSleepMs),
+              .no_progress_backoff =
+                  std::chrono::milliseconds(kEvictionThreadSleepMs),
+          }) {}
 
     static bool InPlan(const eviction::Plan& plan, const Replica& replica) {
         return std::find(plan.release.begin(), plan.release.end(),
@@ -401,6 +406,7 @@ struct MasterService::MemoryEviction {
     eviction::LogObserver log;
     // Last, so everything it refers to is built first.
     eviction::Evictor evictor;
+    eviction::EvictionCoordinator coordinator;
 };
 
 // KVCS reuses the common replica evictor above. Provider deletion and the DFS
@@ -454,7 +460,10 @@ struct MasterService::KvcsDfsEviction {
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : graceful_unmount_scheduler_(
+    : weight_manager_(weight_backend_,
+                      config.weight_migration_max_members_per_round,
+                      config.weight_migration_max_bytes_per_round),
+      graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
               auto result =
                   this->UnmountSegment(record.segment_id, record.client_id);
@@ -497,7 +506,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_heartbeat_failures_threshold_(
           config.nof_heartbeat_failures_threshold),
       enable_ha_(config.enable_ha),
-      enable_offload_(config.enable_offload),
       dynamic_replication_(config.dynamic_replication_mode,
                            config.dynamic_replication_heat_window_seconds,
                            config.dynamic_replication_admission_qps_threshold,
@@ -515,6 +523,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       enable_disk_eviction_(config.enable_disk_eviction),
       quota_bytes_(config.quota_bytes),
       enable_multi_tenants_(config.enable_multi_tenants),
+      offload_config_(config.offload_config),
       segment_manager_(config.memory_allocator, config.enable_cxl),
       nof_segment_manager_(config.memory_allocator),
       memory_allocator_type_(config.memory_allocator),
@@ -525,7 +534,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
                                                     local_ssd_manager_)),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
-      offloading_queue_limit_(config.offloading_queue_limit),
       task_manager_(config.task_manager_config),
       drain_job_deadline_scheduler_([this](const std::weak_ptr<DrainJob>& job) {
           HandleDrainJobTimeout(job);
@@ -602,21 +610,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // Validate offload tuning knobs here (not only via gflags validator),
     // because values loaded from a configuration file bypass the gflags
     // validator chain.
-    if (config.offload_cap_ratio < 0.0 || config.offload_cap_ratio > 1.0) {
-        LOG(ERROR) << "offload_cap_ratio must be between 0.0 and 1.0, "
-                   << "current value: " << config.offload_cap_ratio;
-        throw std::invalid_argument("Invalid offload_cap_ratio");
-    }
-    if (offloading_queue_limit_ == 0) {
-        LOG(ERROR) << "offloading_queue_limit must be greater than 0";
-        throw std::invalid_argument("Invalid offloading_queue_limit");
-    }
-    if (offloading_queue_limit_ > 100'000'000ULL) {
-        LOG(ERROR) << "offloading_queue_limit must be <= 100000000 to avoid "
-                   << "overflow when computing offload_cap, current value: "
-                   << offloading_queue_limit_;
-        throw std::invalid_argument("Invalid offloading_queue_limit");
-    }
+    offload_config_.Validate();
 
     if (put_start_release_timeout_sec_ <= put_start_discard_timeout_sec_) {
         LOG(ERROR) << "put_start_release_timeout="
@@ -648,12 +642,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
 #endif
 
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
-    offload_on_evict_ = enable_offload_ && config.offload_on_evict;
-    if (offload_on_evict_) {
+    const bool offload_on_evict = offload_config_.ShouldOffloadOnEvict();
+    if (offload_on_evict) {
         LOG(INFO) << "Offload-on-evict mode enabled: DRAM offload to "
                      "LOCAL_DISK will occur at eviction time instead of "
                      "PutEnd";
-        if (config.offload_force_evict) {
+        if (offload_config_.offload_force_evict) {
             LOG(INFO) << "Force-evict enabled: objects exceeding offload "
                          "cap will be evicted without disk offload";
         }
@@ -667,14 +661,14 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .worker_threads = config.eviction_worker_threads,
             .through_oplog = enable_oplog_,
             .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
-            .offload_on_evict = offload_on_evict_,
-            .offload = {.cap = static_cast<long>(offloading_queue_limit_ *
-                                                 config.offload_cap_ratio),
-                        .force_evict = config.offload_force_evict}});
+            .offload_on_evict = offload_on_evict,
+            .offload = {.cap = offload_config_.OffloadCap(),
+                        .force_evict = offload_config_.offload_force_evict}});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
-    promotion_on_hit_ = enable_offload_ && config.promotion_on_hit;
+    promotion_on_hit_ =
+        offload_config_.enable_offload && config.promotion_on_hit;
     promotion_admission_threshold_ = config.promotion_admission_threshold;
     promotion_queue_limit_ = config.promotion_queue_limit;
     promotion_max_per_heartbeat_ = config.promotion_max_per_heartbeat;
@@ -693,7 +687,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     } else if (promotion_admission_threshold_ > 255) {
         promotion_admission_threshold_ = 255;
     }
-    if (config.promotion_on_hit && !enable_offload_) {
+    if (config.promotion_on_hit && !offload_config_.enable_offload) {
         LOG(WARNING) << "promotion_on_hit=true was requested but "
                      << "enable_offload=false; promotion is silently "
                      << "disabled because it requires offload to produce "
@@ -955,6 +949,9 @@ MasterService::~MasterService() {
     StopBatchOpLogPruningWorker();
     // Stop and join the threads
     eviction_running_ = false;
+    if (memory_eviction_) {
+        memory_eviction_->coordinator.Stop();
+    }
     // Stop publishing transitions and deliver what is already queued, while
     // the offboarding worker can still accept the resulting jobs and the
     // members the listener touches are still alive.
@@ -1010,11 +1007,6 @@ MasterService::~MasterService() {
     dynamic_replication_.Stop();
 
     client_offboarding_worker_.Stop();
-    for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
-        MasterMetricManager::instance().dec_allocated_mem_size(
-            segment, static_cast<int64_t>(bytes));
-        MasterMetricManager::instance().remove_segment_metrics(segment);
-    }
 
     // Segments still mounted here never went through CommitUnmountSegment;
     // release their capacity contribution so the process-lifetime
@@ -1075,11 +1067,26 @@ void MasterService::StopBatchOpLogWriter() {
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
-    TieredStorageUsageSnapshot snapshot{
-        .memory = segment_manager_.GetMemoryUsageSnapshot(),
-        .nof = nof_segment_manager_.GetUsageSnapshot(),
-        .dfs = {},
-    };
+    TieredStorageUsageSnapshot snapshot;
+    {
+        // Keep master_state_mutex_ ordered before segment_mutex_ and hold it
+        // across the snapshot so a concurrent restore cannot swap the standby
+        // accounting between the mount snapshot and the merge below.
+        std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
+        snapshot.memory = segment_manager_.GetMemoryUsageSnapshot();
+        // Standby-restored memory is not mounted yet, so it has no allocator
+        // in the segment manager. Account for it from the restore bookkeeping
+        // until ReMountSegment folds it into the mounted allocators.
+        for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
+            if (bytes == 0) {
+                continue;
+            }
+            const auto used = static_cast<size_t>(bytes);
+            snapshot.memory.used_bytes += used;
+            snapshot.memory.segments[segment].used_bytes += used;
+        }
+    }
+    snapshot.nof = nof_segment_manager_.GetUsageSnapshot();
     if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
         snapshot.dfs = {
             .enabled = true,
@@ -1490,17 +1497,13 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
             return fail_remount(ErrorCode::INTERNAL_ERROR);
         }
         for (auto& restore : restores) {
-            if (restore.imported_size != 0) {
-                MasterMetricManager::instance().dec_allocated_mem_size(
-                    restore.segment.name,
-                    static_cast<int64_t>(restore.imported_size));
-                auto accounted =
-                    standby_accounted_memory_bytes_.find(restore.segment.name);
-                accounted->second -= restore.imported_size;
-                if (accounted->second == 0) {
-                    standby_accounted_memory_bytes_.erase(accounted);
-                }
-            }
+            // Once a segment is remounted, its mounted allocator becomes the
+            // sole source of truth for that segment's used bytes. Erase the
+            // entire standby entry (rather than subtracting imported_size) so
+            // objects deleted or evicted before remount do not leave orphaned
+            // standby bytes that would be double-counted alongside the mounted
+            // allocator in GetStorageUsageSnapshot().
+            standby_accounted_memory_bytes_.erase(restore.segment.name);
             for (size_t i = 0; i < restore.replicas.size(); ++i) {
                 (void)restore.replicas[i]->replace_memory_buffer(
                     std::move(restore.buffers[i]));
@@ -1700,6 +1703,10 @@ MasterService::DeleteWeightRevision(
     return weight_manager_.DeleteWeightRevision(request);
 }
 
+WeightMetadataStore::Result<WeightRevisionMetadata>
+MasterService::UpdateWeightPolicy(const UpdateWeightPolicyRequest& request) {
+    return weight_manager_.UpdateWeightPolicy(request);
+}
 std::vector<std::string> MasterService::GetGroupMemberKeys(
     const TenantId& tenant_id, const std::string& group_id) const {
     const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
@@ -1707,6 +1714,67 @@ std::vector<std::string> MasterService::GetGroupMemberKeys(
         return {};
     }
     return ns->objects.GroupMembers(group_id);
+}
+
+bool MasterService::QueueManagedWeightMemberOffload(
+    const WeightRevisionMetadata& revision, const std::string& member_key) {
+    const TenantId tenant_id(revision.identity.tenant_id);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    MetadataAccessorRW accessor(this,
+                                MakeObjectIdentity(member_key, tenant_id));
+    if (!accessor.Exists()) {
+        return false;
+    }
+    if (accessor.InProcessing() || accessor.HasReplicationTask()) {
+        return false;
+    }
+    auto& metadata = accessor.Get();
+    if (metadata.group_id != revision.manifest.payload_group_id ||
+        metadata.data_type != ObjectDataType::WEIGHT ||
+        metadata.HasReplica([this](const Replica& replica) {
+            return !replica.is_memory_replica() && IsReplicaReadable(replica);
+        })) {
+        return metadata.group_id == revision.manifest.payload_group_id &&
+               metadata.data_type == ObjectDataType::WEIGHT;
+    }
+    auto& offloading_task = accessor.GetState().offloading_task;
+    if (offloading_task) {
+        if (offloading_task->weight_operation_id.has_value() &&
+            offloading_task->weight_operation_id != revision.operation_id) {
+            return false;
+        }
+        if (!offloading_task->weight_operation_id.has_value() &&
+            revision.operation_id.has_value()) {
+            offloading_task->weight_operation_id = revision.operation_id;
+        }
+        return true;
+    }
+    std::optional<ReplicaID> source_id;
+    std::vector<UUID> mirror_clients;
+    metadata.VisitReplicas(
+        [this](const Replica& replica) {
+            return replica.is_memory_replica() && IsReplicaReadable(replica);
+        },
+        [&, this](Replica& replica) {
+            if (source_id.has_value()) {
+                return;
+            }
+            std::vector<UUID> replica_mirror_clients;
+            auto queued =
+                PushOffloadingQueue(MakeObjectIdentity(member_key, tenant_id),
+                                    replica, &replica_mirror_clients);
+            if (queued) {
+                replica.inc_refcnt();
+                source_id = replica.id();
+                mirror_clients = std::move(replica_mirror_clients);
+            }
+        });
+    if (source_id.has_value()) {
+        offloading_task =
+            OffloadingTask{*source_id, std::chrono::system_clock::now(),
+                           std::move(mirror_clients), revision.operation_id};
+    }
+    return source_id.has_value();
 }
 
 void MasterService::EvictManagedWeightMembersToCold(
@@ -1759,7 +1827,7 @@ void MasterService::EvictManagedWeightMembersToCold(
                        IsReplicaReadable(replica);
             });
         if (!has_cold || !metadata.IsLeaseExpired(now) ||
-            IsSoftPinActive(metadata, now)) {
+            IsSoftPinActive(ns->View(*hold), now)) {
             continue;
         }
         eviction::Plan plan;
@@ -1847,9 +1915,10 @@ std::vector<Replica> MasterService::PopReplicasWithCacheTotalAccounting(
 }
 
 size_t MasterService::EraseReplicasWithCacheTotalAccounting(
-    ObjectMetadata& metadata,
+    MetadataAccessorRW& accessor,
     const std::function<bool(const Replica&)>& pred_fn,
     std::vector<ReplicaID>* erased_replica_ids) {
+    ObjectMetadata& metadata = accessor.Get();
     auto erased_replicas =
         PopReplicasWithCacheTotalAccounting(metadata, pred_fn);
     if (erased_replica_ids != nullptr) {
@@ -1868,7 +1937,7 @@ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
     // Release SSD/local-disk usage for any local-disk replicas being removed.
     // No-op for memory/noF replicas, so it is safe to call unconditionally.
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(metadata.user_key, erased_replicas);
+    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
     return erased_replicas.size();
 }
 
@@ -1906,9 +1975,8 @@ void MasterService::FinalizeRemovedReplicasAfterDurable(
     }
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     ReleaseLocalDiskUsage(erased_replicas);
-    FreeDfsReplicas(metadata.user_key, erased_replicas);
-    CancelPromotionTaskForRemovedReplicas(metadata, accessor.GetState(),
-                                          erased_replica_ids);
+    FreeDfsReplicas(accessor.GetKey(), erased_replicas);
+    CancelPromotionTaskForRemovedReplicas(accessor, erased_replica_ids);
     if (!metadata.IsValid()) {
         accessor.Erase();
     } else if (metadata.AllReplicas(&Replica::fn_is_completed)) {
@@ -1947,7 +2015,7 @@ void MasterService::FinalizeExpiredProcessingReplicasAfterDurable(
     auto replicas = PopReplicasWithCacheTotalAccounting(
         metadata, &Replica::fn_is_processing);
     if (!replicas.empty()) {
-        FreeDfsReplicas(metadata.user_key, replicas);
+        FreeDfsReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2002,7 +2070,7 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
                               dynamic_replication_version_epoch != 0;
     dynamic_replication_.RecordReplicaRemoval(metadata, erased_replica_ids);
     if (!replicas.empty()) {
-        FreeDfsReplicas(metadata.user_key, replicas);
+        FreeDfsReplicas(accessor.GetKey(), replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(std::move(replicas), ttl);
     }
@@ -2140,11 +2208,10 @@ void MasterService::CleanupInvalidMemoryReplicas(MetadataAccessorRW& accessor) {
     // Erase invalid memory replicas (those with unmounted segments).
     std::vector<ReplicaID> removed_replica_ids;
     EraseReplicasWithCacheTotalAccounting(
-        metadata,
+        accessor,
         [](const Replica& replica) { return replica.has_invalid_mem_handle(); },
         &removed_replica_ids);
-    CancelPromotionTaskForRemovedReplicas(metadata, accessor.GetState(),
-                                          removed_replica_ids);
+    CancelPromotionTaskForRemovedReplicas(accessor, removed_replica_ids);
     // If no valid replicas remain, delete the whole object, and with it every
     // task in flight for it.
     if (!metadata.IsValid()) {
@@ -2374,7 +2441,7 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
             continue;
         }
         ApplySoftPinEvaluation(
-            metadata,
+            accessor.View(),
             metadata.ApplySoftPin(*request, std::chrono::system_clock::now()));
         results.emplace_back();
     }
@@ -2390,14 +2457,14 @@ void MasterService::ApplySoftPinMetricDelta(int metric_delta) {
 }
 
 void MasterService::ApplySoftPinEvaluation(
-    const ObjectMetadata& metadata,
+    const metadata::ObjectView& object,
     const ObjectMetadata::SoftPinEvaluation& result) const {
     if (!result.deadline_to_index && !result.removed_deadline) {
         ApplySoftPinMetricDelta(result.metric_delta);
         return;
     }
 
-    const auto scoped_key = metadata.tenant_id.MakeScopedKey(metadata.user_key);
+    const auto scoped_key = object.tenant_id().MakeScopedKey(object.key());
     if (result.deadline_to_index) {
         soft_pin_deadline_index_.Upsert(scoped_key, *result.deadline_to_index);
     } else if (result.removed_deadline) {
@@ -2408,10 +2475,10 @@ void MasterService::ApplySoftPinEvaluation(
 }
 
 bool MasterService::IsSoftPinActive(
-    const ObjectMetadata& metadata,
+    const metadata::ObjectView& object,
     const std::chrono::system_clock::time_point& now) const {
-    const auto evaluation = metadata.EvaluateSoftPin(now);
-    ApplySoftPinEvaluation(metadata, evaluation);
+    const auto evaluation = object.metadata().EvaluateSoftPin(now);
+    ApplySoftPinEvaluation(object, evaluation);
     return evaluation.active;
 }
 
@@ -2474,6 +2541,7 @@ void MasterService::ClearInvalidHandlesLocked() {
 }
 
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
+    std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     (void)ClearStaleHandles([&owner](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
                replica.get_local_disk_client_id() == owner;
@@ -2517,8 +2585,7 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
                     }
                     continue;
                 }
-                if (!CleanupStaleHandles(object.key, tenant_id, metadata,
-                                         accessor.GetState(), is_stale)) {
+                if (!CleanupStaleHandles(accessor, is_stale)) {
                     continue;
                 }
             } else if (metadata.IsValid()) {
@@ -2773,6 +2840,9 @@ void MasterService::WeightReconciliationThreadFunc() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
+        // This shared tick budget bounds all revisions together, independently
+        // of the per-revision member/byte caps. Explicit reconciliation rounds
+        // use the configured per-revision caps without this background bound.
         weight_manager_.ReconcileWeightMetadataStoreOnce(now_ms, 32);
     }
     LOG(INFO) << "Weight reconciliation thread stopped";
@@ -3077,8 +3147,7 @@ auto MasterService::GetAllKeys(const TenantId& tenant_id)
         if (!HasReadableReplica(metadata)) {
             continue;
         }
-        all_keys.push_back(metadata.user_key.empty() ? object.key()
-                                                     : metadata.user_key);
+        all_keys.push_back(object.key());
     }
     return all_keys;
 }
@@ -3566,12 +3635,12 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
             // writer held off, so this is a key the objects name twice.
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
-        const route::Generation generation = accessor.Publish(
-            standby_meta.client_id, now, standby_meta.size,
-            std::move(object.replicas), std::nullopt,
-            standby_meta.hard_pinned.value_or(false), standby_meta.data_type,
-            standby_meta.group_id, object.tenant_id, object.user_key,
-            standby_meta.residency_affinity_id.value_or(""));
+        const route::Generation generation =
+            accessor.Publish(standby_meta.client_id, now, standby_meta.size,
+                             std::move(object.replicas), std::nullopt,
+                             standby_meta.hard_pinned.value_or(false),
+                             standby_meta.data_type, standby_meta.group_id,
+                             standby_meta.residency_affinity_id.value_or(""));
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
@@ -3590,21 +3659,11 @@ tl::expected<void, ErrorCode> MasterService::SetSegmentStatus(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    std::lock_guard<std::mutex> lock(job_mutex_);
-    for (const auto& [_, job] : drain_jobs_) {
-        std::lock_guard<std::mutex> job_lock(job->mutex);
-        if (IsDrainJobTerminal(job->status)) {
-            continue;
-        }
-        const auto& sources = job->request.segments;
-        if (std::find(sources.begin(), sources.end(), segment_name) !=
-            sources.end()) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
+    auto segment_access = segment_manager_.getSegmentAccess();
+    if (segment_access.IsDrainSourceFenced(segment_name)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
     SegmentStatus current = SegmentStatus::UNDEFINED;
     auto err = segment_access.GetSegmentStatusByName(segment_name, current);
     if (err != ErrorCode::OK) {
@@ -4163,9 +4222,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // A failed restore leaves nothing behind: installed keys go back out
     // through the canonical removal, bookkeeping returns to its pre-restore
     // snapshots, and staged owner sessions in `restore` are discarded on scope
-    // exit without touching exported metrics. The memory gauges are only
-    // swapped in once the restore can no longer fail, so rollback never has to
-    // undo a published metric delta.
+    // exit. The standby accounting map is only replaced once the restore can
+    // no longer fail, so rollback never has to republish a gauge delta.
     const auto rollback_restored_state = [&]() {
         for (const auto& [tenant, ref] : installed) {
             MetadataAccessorRW accessor(this, tenant, ref);
@@ -4304,19 +4362,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
         LOG(INFO) << "RestoreFromStandbySnapshot: durable repair records="
                   << total;
-    }
-
-    // Publish the accounting swap only after nothing can fail anymore: the
-    // fail-closed paths above must stay a no-op for the exported gauges, and
-    // the client/snapshot mutexes held here mean no concurrent reader can see
-    // the gauge drift between the map swap and this commit.
-    for (const auto& [segment, bytes] : prev_standby_accounted_memory_bytes) {
-        MasterMetricManager::instance().dec_allocated_mem_size(
-            segment, static_cast<int64_t>(bytes));
-    }
-    for (const auto& [segment, bytes] : standby_accounted_memory_bytes_) {
-        MasterMetricManager::instance().inc_allocated_mem_size(
-            segment, static_cast<int64_t>(bytes));
     }
 
     LOG(INFO) << "Restored from standby: " << restored_object_count
@@ -4562,7 +4607,7 @@ auto MasterService::BatchReplicaClear(
                 }
             }
 
-            EraseReplicasWithCacheTotalAccounting(metadata,
+            EraseReplicasWithCacheTotalAccounting(accessor,
                                                   match_replica_on_segment);
 
             // If no valid replicas remain, erase the entire metadata
@@ -4969,6 +5014,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
                 if (has_enough_memory_segments) {
                     need_mem_eviction_ = true;
+                    if (eviction_ratio_ > 0.0) {
+                        memory_eviction_->coordinator
+                            .NotifyMemoryAllocFailure();
+                    }
                 }
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
@@ -5023,6 +5072,9 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 allocated_memory_replicas != config.replica_num &&
                 has_enough_memory_segments) {
                 need_mem_eviction_ = true;
+                if (eviction_ratio_ > 0.0) {
+                    memory_eviction_->coordinator.NotifyMemoryAllocFailure();
+                }
             }
             if (config.nof_replica_num > 0 &&
                 allocated_nof_replicas != config.nof_replica_num) {
@@ -5095,6 +5147,12 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
     }
 
+    if (allocated_memory_replicas > 0 &&
+        segment_manager_.GetMemoryUsage().used_ratio() >
+            eviction_high_watermark_ratio_) {
+        memory_eviction_->coordinator.NotifyMemoryHighWatermark();
+    }
+
     return replicas;
 }
 
@@ -5148,7 +5206,7 @@ auto MasterService::InsertMetadata(
     accessor.Publish(client_id, now, value_length, std::move(replicas),
                      std::move(committed_soft_pin_timeout),
                      config.with_hard_pin, config.data_type, group_id,
-                     tenant_id, key, residency_affinity_id);
+                     residency_affinity_id);
     auto& metadata = accessor.Get();
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
@@ -5313,8 +5371,7 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
     if (enable_oplog_) {
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
-    if (CleanupStaleHandles(key, tenant_id, accessor.Get(),
-                            accessor.GetState())) {
+    if (CleanupStaleHandles(accessor)) {
         // EraseMetadata gives back what the object's tasks hold before they
         // go with it.
         accessor.Erase();
@@ -5551,7 +5608,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.HasReplica(&Replica::fn_is_completed)) {
         const auto soft_pin_result =
             metadata.CommitPendingSoftPin(std::chrono::system_clock::now());
-        ApplySoftPinEvaluation(metadata, soft_pin_result);
+        ApplySoftPinEvaluation(accessor.View(), soft_pin_result);
     }
 
     if (object_meta.object_checksum.has_value() ||
@@ -5561,8 +5618,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS && enable_offload_ &&
-        !offload_on_evict_ && !metadata.HasReplica([](const Replica& replica) {
+    if (replica_type != ReplicaType::DFS &&
+        offload_config_.ShouldOffloadOnPutEnd() &&
+        !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
         auto& state = accessor.GetState();
@@ -5654,7 +5712,8 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     // deregistration can race; with the subsystem off both the mount and
     // unmount RPCs refuse, so there is nothing to check against and no race
     // to close.
-    if (enable_offload_ && !HasMountedLocalDiskSegment(client_id)) {
+    if (offload_config_.enable_offload &&
+        !HasMountedLocalDiskSegment(client_id)) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
     const ObjectIdentity object_id{normalized_tenant, key};
@@ -5665,7 +5724,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
             client_id, std::chrono::system_clock::now(),
             replica.get_descriptor().get_local_disk_descriptor().object_size,
             std::vector<Replica>{}, std::nullopt, false,
-            ObjectDataType::UNKNOWN, std::string{}, object_id.tenant_id, key);
+            ObjectDataType::UNKNOWN, std::string{});
     }
     auto& metadata = accessor.Get();
     if (replica.type() != ReplicaType::LOCAL_DISK) {
@@ -5793,49 +5852,48 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
     };
 
     if (enable_oplog_ && ordered_oplog_writer_) {
+        // DISK here is an unwritten file reservation. Once the OpLog update
+        // has been queued, remove it under the key lock so a subsequent
+        // PutEnd(MEMORY) and Remove see no outstanding DISK replica.
+        const bool defer_removal = replica_type != ReplicaType::DISK;
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
-        std::vector<ReplicaID> removed_ids;
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
         }
-        metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
-            removed_ids.push_back(r.id());
-            r.mark_removed();
-        });
-        metadata.ClearPendingSoftPinIfNoViableReplica();
-        metadata.ClearSessionTagIfNoViableReplica();
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
-        if (remaining.empty()) {
-            persist_result = AppendReservedOpLogWithDurableFinalize(
-                std::move(reservation.value()), OpType::REMOVE,
-                tenant_id.value(), key, {},
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
-        } else {
-            persist_result = AppendReservedOpLogWithDurableFinalize(
-                std::move(reservation.value()), OpType::PUT_END,
-                tenant_id.value(), key,
-                SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
-                                                                remaining),
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
-                    FinalizeRemovedReplicasAfterDurable(durable_entry,
-                                                        removed_ids);
-                });
+        DurableFinalizeCallback finalize;
+        if (defer_removal) {
+            std::vector<ReplicaID> removed_ids;
+            metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
+                removed_ids.push_back(r.id());
+                r.mark_removed();
+            });
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
+            finalize = [this, removed_ids = std::move(removed_ids)](
+                           const OpLogEntry& durable_entry) {
+                FinalizeRemovedReplicasAfterDurable(durable_entry, removed_ids);
+            };
         }
+        auto persist_result = AppendReservedOpLogWithDurableFinalize(
+            std::move(reservation.value()),
+            remaining.empty() ? OpType::REMOVE : OpType::PUT_END,
+            object_id.tenant_id.value(), key,
+            remaining.empty() ? std::string{}
+                              : SerializeMetadataForOpLogFromReplicaDescriptors(
+                                    metadata, remaining),
+            std::move(finalize));
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
-        return {};
+        if (defer_removal) {
+            return {};
+        }
     }
 
-    EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+    EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     metadata.ClearPendingSoftPinIfNoViableReplica();
     metadata.ClearSessionTagIfNoViableReplica();
     if (!metadata.IsValid()) {
@@ -6472,7 +6530,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
-                metadata.tenant_id.value(), key, {},
+                accessor.GetTenantId().value(), key, {},
                 [this, removed_ids = std::move(removed_ids)](
                     const OpLogEntry& durable_entry) {
                     FinalizeRemovedReplicasAfterDurable(durable_entry,
@@ -6481,7 +6539,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         } else {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::PUT_END,
-                metadata.tenant_id.value(), key,
+                accessor.GetTenantId().value(), key,
                 SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
                                                                 remaining),
                 [this, removed_ids = std::move(removed_ids)](
@@ -6497,9 +6555,9 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
     }
 
     if (replica_type == ReplicaType::DISK || replica_type == ReplicaType::DFS) {
-        EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+        EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     } else if (replica_type == ReplicaType::LOCAL_DISK) {
-        EraseReplicasWithCacheTotalAccounting(metadata, target_pred);
+        EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     }
 
     if (!metadata.IsValid()) {
@@ -6796,7 +6854,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         }
         // Discard target replicas and clear the replication task.
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&task](const Replica& replica) {
+            accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
                                  task.replica_ids.end(),
                                  replica.id()) != task.replica_ids.end();
@@ -6854,7 +6912,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         std::unordered_set<ReplicaID> failed_ids(failed_target_ids.begin(),
                                                  failed_target_ids.end());
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&failed_ids](const Replica& replica) {
+            accessor, [&failed_ids](const Replica& replica) {
                 return failed_ids.contains(replica.id());
             });
     }
@@ -6958,7 +7016,7 @@ tl::expected<void, ErrorCode> MasterService::CopyRevoke(
     // Erase all replica_ids
     for (const auto& replica_id : replica_ids) {
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&replica_id](const Replica& replica) {
+            accessor, [&replica_id](const Replica& replica) {
                 return replica.id() == replica_id;
             });
     }
@@ -7155,7 +7213,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
         // Discard target replica and clear the replication task.
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&task](const Replica& replica) {
+            accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
                                  task.replica_ids.end(),
                                  replica.id()) != task.replica_ids.end();
@@ -7207,7 +7265,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             source->dec_refcnt();
             // Discard target replica and clear the replication task.
             EraseReplicasWithCacheTotalAccounting(
-                metadata, [&task](const Replica& replica) {
+                accessor, [&task](const Replica& replica) {
                     return std::find(task.replica_ids.begin(),
                                      task.replica_ids.end(),
                                      replica.id()) != task.replica_ids.end();
@@ -7243,7 +7301,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
         persist_result = AppendReservedOpLogWithDurableFinalize(
             std::move(reservation.value()), OpType::PUT_END,
-            metadata.tenant_id.value(), key,
+            accessor.GetTenantId().value(), key,
             SerializeMetadataForOpLogFromReplicaDescriptors(metadata, post),
             [this, removed_ids = std::vector<ReplicaID>{source_id}](
                 const OpLogEntry& durable_entry) {
@@ -7332,7 +7390,7 @@ tl::expected<void, ErrorCode> MasterService::MoveRevoke(
     // Erase all replica_ids (in MOVE operation, there should be at most one)
     for (const auto& replica_id : task.replica_ids) {
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [&replica_id](const Replica& replica) {
+            accessor, [&replica_id](const Replica& replica) {
                 return replica.id() == replica_id;
             });
     }
@@ -7671,9 +7729,7 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
                                             ? ErrorCode::OBJECT_NOT_FOUND
                                             : ErrorCode::OBJECT_ALREADY_EXISTS);
                 continue;
-            } else if (CleanupStaleHandles(key, normalized_tenant,
-                                           accessor.Get(),
-                                           accessor.GetState())) {
+            } else if (CleanupStaleHandles(accessor)) {
                 accessor.Erase();
                 results[original_idx] =
                     tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -7708,12 +7764,13 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
 }
 
 void MasterService::CancelPromotionTaskForRemovedReplicas(
-    ObjectMetadata& metadata, route::ObjectState& state,
+    MetadataAccessorRW& accessor,
     const std::vector<ReplicaID>& removed_replica_ids) {
     if (removed_replica_ids.empty()) {
         return;
     }
 
+    auto& state = accessor.GetState();
     const auto& task = state.promotion_task;
     if (!task || task->alloc_id == 0 ||
         std::find(removed_replica_ids.begin(), removed_replica_ids.end(),
@@ -7721,7 +7778,7 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
         return;
     }
 
-    if (auto* source = metadata.GetReplicaByID(task->source_id);
+    if (auto* source = accessor.Get().GetReplicaByID(task->source_id);
         source != nullptr) {
         source->dec_refcnt();
     }
@@ -7729,40 +7786,35 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
     ErasePromotionTaskIfPresent(state);
 
     // Best-effort cleanup of a task that may still be queued on the holder.
-    local_ssd_manager_.RemovePromotion(holder_id, metadata.tenant_id,
-                                       metadata.user_key);
+    local_ssd_manager_.RemovePromotion(holder_id, accessor.GetTenantId(),
+                                       accessor.GetKey());
 }
 
-bool MasterService::CleanupStaleHandles(const std::string& key,
-                                        const TenantId& tenant_id,
-                                        ObjectMetadata& metadata,
-                                        route::ObjectState& state) {
+bool MasterService::CleanupStaleHandles(MetadataAccessorRW& accessor) {
     // Removes replicas with invalid allocators (memory replicas on unmounted
     // segments) and local_disk replicas whose owner no longer retains
     // resources.
     // Kept as a thin wrapper over the predicate form so the owner-targeted
     // LOCAL_DISK sweep (ClearLocalDiskHandlesOwnedBy) shares this accounting
     // rather than duplicating it.
-    return CleanupStaleHandles(
-        key, tenant_id, metadata, state, [](const Replica& replica) {
-            return (replica.has_invalid_mem_handle() ||
-                    replica.has_invalid_nof_handle() ||
-                    replica.has_stale_local_disk_client()) &&
-                   replica.is_completed();
-        });
+    return CleanupStaleHandles(accessor, [](const Replica& replica) {
+        return (replica.has_invalid_mem_handle() ||
+                replica.has_invalid_nof_handle() ||
+                replica.has_stale_local_disk_client()) &&
+               replica.is_completed();
+    });
 }
 
 bool MasterService::CleanupStaleHandles(
-    const std::string& /*key*/, const TenantId& /*tenant_id*/,
-    ObjectMetadata& metadata, route::ObjectState& state,
+    MetadataAccessorRW& accessor,
     const std::function<bool(const Replica&)>& is_stale) {
     std::vector<ReplicaID> removed_replica_ids;
-    EraseReplicasWithCacheTotalAccounting(metadata, is_stale,
+    EraseReplicasWithCacheTotalAccounting(accessor, is_stale,
                                           &removed_replica_ids);
-    CancelPromotionTaskForRemovedReplicas(metadata, state, removed_replica_ids);
+    CancelPromotionTaskForRemovedReplicas(accessor, removed_replica_ids);
 
     // Return true if no valid replicas remain after cleanup
-    return !metadata.IsValid();
+    return !accessor.Get().IsValid();
 }
 
 void MasterService::FreeDfsReplicas(const std::string& key,
@@ -7860,7 +7912,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
                     });
                 if (processing || accessor.InProcessing() ||
                     metadata.IsHardPinned() || !metadata.IsLeaseExpired(now) ||
-                    (IsSoftPinActive(metadata, now) &&
+                    (IsSoftPinActive(accessor.View(), now) &&
                      !allow_evict_soft_pinned_objects_)) {
                     all_accepted = false;
                     break;
@@ -8100,7 +8152,7 @@ void MasterService::RunShardDfsEviction() {
                               !accessor.InProcessing() &&
                               !metadata.IsHardPinned() &&
                               metadata.IsLeaseExpired(now) &&
-                              (!IsSoftPinActive(metadata, now) ||
+                              (!IsSoftPinActive(accessor.View(), now) ||
                                allow_evict_soft_pinned_objects_);
                 if (!accepted[i]) continue;
 
@@ -8180,7 +8232,7 @@ MasterService::GetStorageConfig() const {
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,
                                           bool enable_offloading)
     -> tl::expected<void, ErrorCode> {
-    if (!enable_offload_) {
+    if (!offload_config_.enable_offload) {
         LOG(ERROR) << "	The offload functionality is not enabled";
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
     }
@@ -8203,7 +8255,7 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
 
 auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
-    if (!enable_offload_) {
+    if (!offload_config_.enable_offload) {
         LOG(ERROR) << "The offload functionality is not enabled";
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
     }
@@ -8354,6 +8406,8 @@ auto MasterService::NotifyOffloadSuccess(
     // below). NACK cleanups still run for the rest of the batch; the caller
     // gets SEGMENT_NOT_FOUND so a rescan stops re-registering.
     bool refused_unmounted = false;
+    std::vector<uint64_t> failed_weight_operation_ids;
+    std::optional<ErrorCode> batch_error;
 
     for (size_t i = 0; i < tasks.size(); ++i) {
         const auto& task = tasks[i];
@@ -8373,6 +8427,10 @@ auto MasterService::NotifyOffloadSuccess(
             if (accessor.Exists()) {
                 auto& offloading_task = accessor.GetState().offloading_task;
                 if (offloading_task) {
+                    if (offloading_task->weight_operation_id.has_value()) {
+                        failed_weight_operation_ids.push_back(
+                            *offloading_task->weight_operation_id);
+                    }
                     auto source = accessor.Get().GetReplicaByID(
                         offloading_task->source_id);
                     if (source != nullptr) {
@@ -8409,8 +8467,8 @@ auto MasterService::NotifyOffloadSuccess(
             // deregistration can race; with the subsystem off both the mount
             // and unmount RPCs refuse, so there is nothing to check against
             // and no race to close.
-            const bool segment_mounted =
-                !enable_offload_ || HasMountedLocalDiskSegment(client_id);
+            const bool segment_mounted = !offload_config_.enable_offload ||
+                                         HasMountedLocalDiskSegment(client_id);
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& obj_metadata = accessor.Get();
@@ -8419,7 +8477,8 @@ auto MasterService::NotifyOffloadSuccess(
                     replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
                                << ". Expected ReplicaType::LOCAL_DISK.";
-                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    batch_error = ErrorCode::INVALID_PARAMS;
+                    break;
                 }
 
                 // Existing orphan objects can only bypass tenant registration
@@ -8478,7 +8537,8 @@ auto MasterService::NotifyOffloadSuccess(
             auto normalized_tenant_result =
                 ResolveTenantIdForWrite(request_object_id.tenant_id);
             if (!normalized_tenant_result) {
-                return tl::make_unexpected(normalized_tenant_result.error());
+                batch_error = normalized_tenant_result.error();
+                break;
             }
             const ObjectIdentity object_id{
                 std::move(normalized_tenant_result.value()),
@@ -8501,7 +8561,8 @@ auto MasterService::NotifyOffloadSuccess(
                            << ", client_id=" << client_id
                            << ", tenant_id=" << object_id.tenant_id.value()
                            << ", key=" << object_id.user_key;
-                return tl::make_unexpected(res.error());
+                batch_error = res.error();
+                break;
             }
             added_new_local_disk_replica = res.value();
         }
@@ -8510,11 +8571,24 @@ auto MasterService::NotifyOffloadSuccess(
         }
     }
 
+    // Release both object locks and the client session before persisting NACKs,
+    // including those preceding an invalid later entry in the same batch.
+    retaining_guard.reset();
+    const bool operation_error_persist_failed =
+        !weight_manager_.RecordOffloadFailures(
+            std::move(failed_weight_operation_ids));
+
+    if (batch_error) {
+        return tl::make_unexpected(*batch_error);
+    }
     if (refused_unmounted) {
         LOG(WARNING) << "client_id=" << client_id
                      << ", action=notify_offload_success_refused"
                      << ", error=no_local_disk_segment";
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    if (operation_error_persist_failed) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     return {};
 }
@@ -8579,7 +8653,7 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
             OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
                             .key = object_id.user_key,
                             .size = size},
-            offloading_queue_limit_);
+            offload_config_.offloading_queue_limit);
         if (err == ErrorCode::SEGMENT_NOT_FOUND) {
             return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
         }
@@ -8871,8 +8945,9 @@ MasterService::SubmitReplicaActionProposalLocked(
         proposal.object_size_bytes != metadata.TotalLength()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (metadata.DynamicReplicationRecreateBlocked(
-            std::chrono::steady_clock::now())) {
+    const auto recreate_now = std::chrono::steady_clock::now();
+    metadata.ReclaimExpiredDynamicReplicaState(recreate_now);
+    if (metadata.DynamicReplicationRecreateBlocked(recreate_now)) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
@@ -8881,7 +8956,7 @@ MasterService::SubmitReplicaActionProposalLocked(
         ScopedSegmentAccess segment_access =
             segment_manager_.getSegmentAccess();
         plan = dynamic_replication_.SelectPlan(
-            segment_access, metadata,
+            segment_access, accessor.View(),
             [this](const Replica& replica) {
                 return IsReplicaReadable(replica);
             },
@@ -9489,7 +9564,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     if (promotion_task->alloc_id != 0) {
         const ReplicaID alloc_id = promotion_task->alloc_id;
         EraseReplicasWithCacheTotalAccounting(
-            metadata, [alloc_id](const Replica& replica) {
+            accessor, [alloc_id](const Replica& replica) {
                 return replica.id() == alloc_id;
             });
     }
@@ -9556,23 +9631,35 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
+    auto& coordinator = memory_eviction_->coordinator;
+    auto needs_mem_eviction = [this, &coordinator](double ratio) {
+        return ratio > eviction_high_watermark_ratio_ ||
+               (need_mem_eviction_.load(std::memory_order_relaxed) &&
+                eviction_ratio_ > 0.0 &&
+                !coordinator.IsInMemoryAllocCooldown());
+    };
     auto last_discard_time = std::chrono::system_clock::now();
     auto next_dfs_eviction_time = std::chrono::steady_clock::now();
+#ifdef USE_NOF
+    auto next_nof_eviction_time = std::chrono::steady_clock::now();
+#endif
     while (eviction_running_) {
         // RFC #4700 slice 1: eviction, tenant watermark eviction, DFS/NoF
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
         if (!AdmitsBusinessWorkers()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(kEvictionThreadSleepMs));
+            coordinator.WaitForNextCycle(/*keep_draining_memory=*/false);
             continue;
         }
 
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
-        if (used_ratio > eviction_high_watermark_ratio_ ||
-            (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
+        bool mem_freed = false;
+        if (!coordinator.IsInMemoryNoProgressBackoff() &&
+            needs_mem_eviction(used_ratio)) {
+            const bool above_hwm_before =
+                used_ratio > eviction_high_watermark_ratio_;
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
                       << " high_watermark=" << eviction_high_watermark_ratio_
                       << " need_mem_eviction=" << need_mem_eviction_
@@ -9583,7 +9670,13 @@ void MasterService::EvictionThreadFunc() {
             double evict_ratio_lowerbound =
                 std::max(evict_ratio_target * 0.5,
                          used_ratio - eviction_high_watermark_ratio_);
-            BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            mem_freed = BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            const bool above_hwm_after =
+                segment_manager_.GetMemoryUsage().used_ratio() >
+                eviction_high_watermark_ratio_;
+            coordinator.RecordMemoryRound(
+                mem_freed,
+                /*pace_alloc_failures=*/!above_hwm_before && !above_hwm_after);
             LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
             last_discard_time = now;
         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
@@ -9609,17 +9702,24 @@ void MasterService::EvictionThreadFunc() {
         }
 
 #ifdef USE_NOF
-        double nof_used_ratio = nof_segment_manager_.GetUsage().used_ratio();
-        if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
-            (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
-            double nof_evict_ratio_target =
-                std::max(nof_eviction_ratio_,
-                         nof_used_ratio - nof_eviction_high_watermark_ratio_ +
-                             nof_eviction_ratio_);
-            double nof_evict_ratio_lowerbound =
-                std::max(nof_evict_ratio_target * 0.5,
-                         nof_used_ratio - nof_eviction_high_watermark_ratio_);
-            NoFBatchEvict(nof_evict_ratio_target, nof_evict_ratio_lowerbound);
+        if (std::chrono::steady_clock::now() >= next_nof_eviction_time) {
+            double nof_used_ratio =
+                nof_segment_manager_.GetUsage().used_ratio();
+            if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
+                (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
+                double nof_evict_ratio_target = std::max(
+                    nof_eviction_ratio_,
+                    nof_used_ratio - nof_eviction_high_watermark_ratio_ +
+                        nof_eviction_ratio_);
+                double nof_evict_ratio_lowerbound = std::max(
+                    nof_evict_ratio_target * 0.5,
+                    nof_used_ratio - nof_eviction_high_watermark_ratio_);
+                NoFBatchEvict(nof_evict_ratio_target,
+                              nof_evict_ratio_lowerbound);
+            }
+            next_nof_eviction_time =
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(kEvictionThreadSleepMs);
         }
 #endif
 
@@ -9645,17 +9745,20 @@ void MasterService::EvictionThreadFunc() {
             RunPromotionCandidateRetry();
         }
 
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(kEvictionThreadSleepMs));
+        const bool keep_draining =
+            mem_freed && segment_manager_.GetMemoryUsage().used_ratio() >
+                             eviction_high_watermark_ratio_;
+        coordinator.WaitForNextCycle(keep_draining);
     }
 
     VLOG(1) << "action=eviction_thread_stopped";
 }
 
-void MasterService::DiscardExpiredProcessingReplicas(
+uint64_t MasterService::DiscardExpiredProcessingReplicas(
     const metadata::Namespace& ns,
     const std::chrono::system_clock::time_point& now) {
     std::list<DiscardedReplicas> discarded_replicas;
+    uint64_t freed_memory_bytes = 0;
     const TenantId& tenant_id = ns.id();
 
     // Every task of the tenant lives on its own object, and the namespace
@@ -9874,10 +9977,16 @@ void MasterService::DiscardExpiredProcessingReplicas(
         }
         if (task->alloc_id != 0) {
             const ReplicaID alloc_id = task->alloc_id;
-            EraseReplicasWithCacheTotalAccounting(
-                metadata, [alloc_id](const Replica& replica) {
+            const auto* alloc = metadata.GetReplicaByID(alloc_id);
+            const bool was_memory =
+                alloc != nullptr && alloc->is_memory_replica();
+            const size_t erased = EraseReplicasWithCacheTotalAccounting(
+                accessor, [alloc_id](const Replica& replica) {
                     return replica.id() == alloc_id;
                 });
+            if (was_memory && erased > 0) {
+                freed_memory_bytes += metadata.TotalLength();
+            }
         }
         LOG(WARNING) << "Promotion task expired for key: " << key;
         task.reset();
@@ -9891,6 +10000,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
         discarded_replicas_.splice(discarded_replicas_.end(),
                                    std::move(discarded_replicas));
     }
+    return freed_memory_bytes;
 }
 
 uint64_t MasterService::ReleaseExpiredDiscardedReplicas(
@@ -9920,7 +10030,7 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
             .evicted_objects = report.evicted_objects};
 }
 
-void MasterService::BatchEvict(double evict_ratio_target,
+bool MasterService::BatchEvict(double evict_ratio_target,
                                double evict_ratio_lowerbound) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
@@ -9931,9 +10041,10 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // Writes that expired before they finished, and replicas whose release
     // was deferred, go first, so the round judges what is left.
     const auto now = std::chrono::system_clock::now();
+    uint64_t freed_expired_bytes = 0;
     VisitNamespaces(
         [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
-            DiscardExpiredProcessingReplicas(ns, now);
+            freed_expired_bytes += DiscardExpiredProcessingReplicas(ns, now);
         });
     const uint64_t released_discarded = ReleaseExpiredDiscardedReplicas(now);
     const eviction::Report report = memory_eviction_->evictor.Run(
@@ -9941,6 +10052,13 @@ void MasterService::BatchEvict(double evict_ratio_target,
         eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                              .min_ratio = evict_ratio_lowerbound});
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
+    const bool has_pending_async_reclaim =
+        (enable_oplog_ && report.released_bytes > 0) ||
+        (offload_config_.ShouldOffloadOnEvict() && report.offload_bytes > 0);
+    const bool freed_memory =
+        !has_pending_async_reclaim &&
+        (report.released_bytes > 0 || released_discarded > 0 ||
+         freed_expired_bytes > 0);
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
         need_mem_eviction_.store(true, std::memory_order_relaxed);
@@ -9959,6 +10077,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
         metrics.inc_eviction_fail();
         metrics.inc_mem_eviction_fail();
     }
+    return freed_memory;
 }
 
 void MasterService::NoFBatchEvict(double evict_ratio_target,
@@ -9980,10 +10099,11 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         return replica.is_nof_replica() && replica.is_completed() &&
                replica.get_refcnt() == 0;
     };
-    auto may_evict = [&](const ObjectMetadata& metadata) {
+    auto may_evict = [&](const metadata::ObjectView& object) {
+        const auto& metadata = object.metadata();
         return !weight_manager_.IsManagedGroup(metadata.group_id) &&
                !metadata.IsHardPinned() && metadata.IsLeaseExpired(now) &&
-               !IsSoftPinActive(metadata, now) &&
+               !IsSoftPinActive(object, now) &&
                metadata.HasReplica(is_evictable_nof_replica);
     };
 
@@ -9997,7 +10117,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
         DiscardExpiredProcessingReplicas(ns, now);
         for (auto object : ns.objects.ReadCursor()) {
             object_count++;
-            if (may_evict(object.metadata())) {
+            if (may_evict(ns.View(object))) {
                 candidates.emplace_back(tenant_id, object.ref());
             }
         }
@@ -10020,7 +10140,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             continue;
         }
         auto& metadata = accessor.Get();
-        if (!may_evict(metadata)) {
+        if (!may_evict(accessor.View())) {
             continue;
         }
 
@@ -10547,8 +10667,8 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
 
         metadata.VisitReplicas(
             [](const Replica&) { return true; },
-            [this, &source, &source_exists, &source_is_serving,
-             &source_session](const Replica& replica) {
+            [this, &source, &source_exists, &source_is_serving, &source_session,
+             retained_by_drain](const Replica& replica) {
                 const auto names = replica.get_segment_names();
                 const bool matches = std::any_of(
                     names.begin(), names.end(), [&source](const auto& name) {
@@ -10556,7 +10676,8 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
                     });
                 if (matches) {
                     source_exists = true;
-                    if (IsReplicaReadable(replica)) {
+                    if ((!retained_by_drain || !source_is_serving) &&
+                        IsReplicaReadable(replica)) {
                         source_is_serving = true;
                         source_session = replica.getClientSession();
                     }
@@ -10573,12 +10694,18 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        ErrorCode error =
-            segment_accessor.GetClientIdBySegmentName(source, select_client);
-        if (error != ErrorCode::OK) {
-            LOG(ERROR) << "key=" << key << ", segment_name=" << source
-                       << ", error=client_id_not_found";
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        if (retained_by_drain && source_session) {
+            // A new registration can take over the name index while existing
+            // replicas still belong to earlier registrations.
+            select_client = source_session->ClientId();
+        } else {
+            const auto error = segment_accessor.GetClientIdBySegmentName(
+                source, select_client);
+            if (error != ErrorCode::OK) {
+                LOG(ERROR) << "key=" << key << ", segment_name=" << source
+                           << ", error=client_id_not_found";
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
         }
     }
 
@@ -10596,17 +10723,23 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     MetadataAccessorRO submission_metadata(this, object_id);
     if (!submission_metadata.Exists()) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        return tl::make_unexpected(
+            retained_by_drain ? ErrorCode::OBJECT_NOT_FOUND
+                              : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto& metadata = submission_metadata.Get();
     ScopedSegmentAccess submission_access = segment_manager_.getSegmentAccess();
     UUID current_source_client;
-    if (submission_access.GetClientIdBySegmentName(
-            source, current_source_client) != ErrorCode::OK ||
-        current_source_client != select_client ||
+    if ((!retained_by_drain &&
+         (submission_access.GetClientIdBySegmentName(
+              source, current_source_client) != ErrorCode::OK ||
+          current_source_client != select_client)) ||
         !submission_access.IsSegmentAllocatable(target) ||
-        !metadata.HasReplica([this, &source](const Replica& replica) {
-            if (!IsReplicaReadable(replica)) {
+        !metadata.HasReplica([this, &source, &source_session,
+                              retained_by_drain](const Replica& replica) {
+            if (!IsReplicaReadable(replica) ||
+                (retained_by_drain &&
+                 replica.getClientSession() != source_session)) {
                 return false;
             }
             const auto names = replica.get_segment_names();
@@ -10696,8 +10829,9 @@ tl::expected<void, ErrorCode> MasterService::MarkTaskToComplete(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto write_access = task_manager_.get_write_access();
-    ErrorCode err = write_access.complete_task(client_id, request.id,
-                                               request.status, request.message);
+    ErrorCode err = write_access.complete_task(
+        client_id, request.id, request.status, request.message,
+        request.target_allocation_failed.value_or(false));
     if (err != ErrorCode::OK) {
         LOG(ERROR) << "task_id=" << request.id
                    << ", error=complete_task_failed";
@@ -10732,8 +10866,9 @@ tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
         if (segment_name.empty()) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (!segment_access.ExistsSegmentName(segment_name)) {
-            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+        if (segment_access.IsDrainSourceFenced(segment_name)) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         SegmentStatus status = SegmentStatus::UNDEFINED;
         auto err = segment_access.GetSegmentStatusByName(segment_name, status);
@@ -10770,36 +10905,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
 
 tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
     const CreateDrainJobRequest& request, uint64_t timeout_ms) {
-    if (request.segments.empty() || request.max_concurrency == 0 ||
-        std::unordered_set<std::string>(request.segments.begin(),
-                                        request.segments.end())
-                .size() != request.segments.size()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    // Held until the job is registered so SetSegmentStatus never sees a
-    // segment this job has marked DRAINING without also seeing the job.
     std::lock_guard<std::mutex> lock(job_mutex_);
-
-    // A DRAINING segment may be retried after a timeout, but never while an
-    // earlier job still owns it (including while cancellation is in flight).
-    for (const auto& [_, existing] : drain_jobs_) {
-        const auto& sources = existing->request.segments;
-        const bool overlaps =
-            std::any_of(request.segments.begin(), request.segments.end(),
-                        [&](const std::string& segment) {
-                            return std::find(sources.begin(), sources.end(),
-                                             segment) != sources.end();
-                        });
-        if (!overlaps) {
-            continue;
-        }
-        std::lock_guard<std::mutex> job_lock(existing->mutex);
-        if (!IsDrainJobTerminal(existing->status)) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-    }
-
     const auto now = std::chrono::steady_clock::now();
     const auto max_timeout =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -10813,7 +10919,6 @@ tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
         deadline =
             now + std::chrono::milliseconds(static_cast<int64_t>(timeout_ms));
     }
-    std::vector<std::string> draining_segments;
     {
         ScopedSegmentAccess segment_access =
             segment_manager_.getSegmentAccess();
@@ -10822,32 +10927,8 @@ tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
             return tl::make_unexpected(valid.error());
         }
 
-        draining_segments.reserve(request.segments.size());
         for (const auto& segment_name : request.segments) {
-            SegmentStatus previous = SegmentStatus::UNDEFINED;
-            auto err =
-                segment_access.GetSegmentStatusByName(segment_name, previous);
-            if (err != ErrorCode::OK) {
-                for (const auto& updated_segment : draining_segments) {
-                    (void)segment_access.SetSegmentStatusByName(
-                        updated_segment, SegmentStatus::OK);
-                }
-                return tl::make_unexpected(err);
-            }
-            // Preserve a pre-existing DRAINING or DRAINED status on retry.
-            if (previous != SegmentStatus::OK) {
-                continue;
-            }
-            err = segment_access.SetSegmentStatusByName(
-                segment_name, SegmentStatus::DRAINING);
-            if (err != ErrorCode::OK) {
-                for (const auto& updated_segment : draining_segments) {
-                    (void)segment_access.SetSegmentStatusByName(
-                        updated_segment, SegmentStatus::OK);
-                }
-                return tl::make_unexpected(err);
-            }
-            draining_segments.push_back(segment_name);
+            segment_access.FenceDrainSource(segment_name);
         }
     }
 
@@ -10900,7 +10981,7 @@ QueryJobResponse MasterService::DrainJob::ToResponse() const {
     response.segments = request.segments;
     response.succeeded_units = succeeded_units;
     response.failed_units = failed_units;
-    response.blocked_units = blocked_units;
+    response.blocked_units = plan ? plan->blocked_units : 0;
     response.active_units = static_cast<uint64_t>(active_tasks.size());
     response.migrated_bytes = migrated_bytes;
     response.message = message;
@@ -10992,6 +11073,7 @@ void MasterService::ProcessDrainJobStop(DrainJob& job) {
     }
     if (job.status != JobStatus::CANCELING) {
         job.status = JobStatus::CANCELING;
+        job.plan.reset();
         job.last_updated_at = std::chrono::system_clock::now();
         job.message = job.stop_reason.load(std::memory_order_relaxed) ==
                               DrainStopReason::TIMEOUT
@@ -11000,7 +11082,7 @@ void MasterService::ProcessDrainJobStop(DrainJob& job) {
     }
     RequestDrainTaskCancellation(job);
     RefreshDrainJobTasks(job);
-    (void)FinishDrainJobCancellation(job);
+    FinishDrainJobCancellation(job);
 }
 
 void MasterService::HandleDrainJobTimeout(
@@ -11038,7 +11120,7 @@ void MasterService::RequestDrainTaskCancellation(DrainJob& job) {
     auto write_access = task_manager_.get_write_access();
     for (const auto& [task_id, active_task] : job.active_tasks) {
         const auto result =
-            write_access.cancel_task(task_id, active_task.tenant_id);
+            write_access.cancel_task(task_id, active_task.candidate.tenant_id);
         // A task may finish between scheduling and cancellation. Its result
         // is accounted for by RefreshDrainJobTasks.
         if (result != ErrorCode::OK &&
@@ -11049,50 +11131,32 @@ void MasterService::RequestDrainTaskCancellation(DrainJob& job) {
     }
 }
 
-bool MasterService::FinishDrainJobCancellation(DrainJob& job) {
+void MasterService::FinishDrainJobCancellation(DrainJob& job) {
     if (!job.active_tasks.empty()) {
-        return false;
+        return;
     }
 
-    if (job.stop_reason.load(std::memory_order_relaxed) ==
-        DrainStopReason::TIMEOUT) {
-        // Keep unfinished sources DRAINING so a new job can safely resume.
-        // Sources already DRAINED remain DRAINED.
-        job.status = JobStatus::TIMED_OUT;
-        job.last_updated_at = std::chrono::system_clock::now();
-        job.message = "Drain job timed out";
-        return true;
-    }
-
-    // The job lock keeps queries and scheduling behind segment restoration.
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    for (const auto& segment_name : job.request.segments) {
-        SegmentStatus status = SegmentStatus::UNDEFINED;
-        if (segment_access.GetSegmentStatusByName(segment_name, status) ==
-                ErrorCode::OK &&
-            status != SegmentStatus::UNMOUNTING) {
-            (void)segment_access.SetSegmentStatusByName(segment_name,
-                                                        SegmentStatus::OK);
+    const bool timed_out = job.stop_reason.load(std::memory_order_relaxed) ==
+                           DrainStopReason::TIMEOUT;
+    auto segments = segment_manager_.getSegmentAccess();
+    for (const auto& name : job.request.segments) {
+        // Timed-out sources keep their status so a new job can resume.
+        if (!timed_out) {
+            segments.SetDrainSourceStatus(name, SegmentStatus::OK);
         }
+        segments.ReleaseDrainSourceFence(name);
     }
-    job.status = JobStatus::CANCELED;
+    job.status = timed_out ? JobStatus::TIMED_OUT : JobStatus::CANCELED;
     job.last_updated_at = std::chrono::system_clock::now();
-    job.message = "Drain job canceled";
-    return true;
-}
-
-std::string MasterService::MakeDrainUnitKey(
-    const TenantId& tenant_id, const std::string& key,
-    const std::string& source_segment) const {
-    return std::to_string(tenant_id.value().size()) + ":" + tenant_id.value() +
-           ":" + std::to_string(key.size()) + ":" + key + ":" + source_segment;
+    job.message = timed_out ? "Drain job timed out" : "Drain job canceled";
 }
 
 std::optional<std::string> MasterService::SelectDrainTargetForKey(
-    const ObjectMetadata& metadata, const std::string& source_segment,
-    const std::vector<std::string>& requested_targets) {
+    const std::vector<std::string>& existing_segments, size_t object_size,
+    const std::string& source_segment, const CreateDrainJobRequest& request,
+    const std::unordered_set<std::string>* failed_targets) {
     ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    std::vector<std::string> candidate_segments = requested_targets;
+    std::vector<std::string> candidate_segments = request.target_segments;
     if (candidate_segments.empty()) {
         auto err = segment_access.GetAllSegments(candidate_segments);
         if (err != ErrorCode::OK) {
@@ -11100,11 +11164,14 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
         }
     }
 
-    const auto existing_segments = metadata.GetReplicaSegmentNames();
     double best_util = std::numeric_limits<double>::max();
     std::optional<std::string> best_target;
     for (const auto& candidate : candidate_segments) {
-        if (candidate == source_segment) {
+        if (failed_targets && failed_targets->contains(candidate)) {
+            continue;
+        }
+        if (std::find(request.segments.begin(), request.segments.end(),
+                      candidate) != request.segments.end()) {
             continue;
         }
         if (std::find(existing_segments.begin(), existing_segments.end(),
@@ -11118,7 +11185,7 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
         size_t used = 0, capacity = 0;
         if (segment_access.QuerySegments(candidate, used, capacity) !=
                 ErrorCode::OK ||
-            capacity == 0) {
+            capacity == 0 || used > capacity || object_size > capacity - used) {
             continue;
         }
         const double util =
@@ -11132,35 +11199,42 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
 }
 
 void MasterService::RefreshDrainJobTasks(DrainJob& job) {
-    std::unordered_map<UUID, std::optional<Task>, boost::hash<UUID>> tasks;
+    struct FinishedTask {
+        UUID id;
+        TaskStatus status;
+        bool target_allocation_failed;
+    };
+    std::vector<FinishedTask> finished_tasks;
     {
         auto read_access = task_manager_.get_read_access();
         for (const auto& [task_id, _] : job.active_tasks) {
-            tasks.emplace(task_id, read_access.find_task_by_id(task_id));
+            bool target_allocation_failed = false;
+            const auto status = read_access.find_task_status_by_id(
+                task_id, &target_allocation_failed);
+            if (!status) {
+                // Drain tasks are retained until observed. A missing task
+                // gives no evidence that its worker has stopped.
+                LOG(ERROR) << "Drain task disappeared: " << task_id;
+            } else if (is_finished_status(*status)) {
+                finished_tasks.push_back(
+                    {task_id, *status, target_allocation_failed});
+            }
         }
     }
     std::vector<UUID> finished_task_ids;
-    finished_task_ids.reserve(job.active_tasks.size());
+    finished_task_ids.reserve(finished_tasks.size());
 
-    for (const auto& [task_id, active_task] : job.active_tasks) {
-        const auto& task_opt = tasks.at(task_id);
-        if (!task_opt.has_value()) {
-            // Drain tasks are retained until observed. Do not infer that a
-            // missing task's worker has stopped.
-            LOG(ERROR) << "Drain task disappeared: " << task_id;
-            continue;
-        }
-        if (!task_opt->is_finished()) {
-            continue;
-        }
-
-        if (task_opt->status != TaskStatus::SUCCESS) {
+    for (const auto& [task_id, status, target_allocation_failed] :
+         finished_tasks) {
+        auto& active_task = job.active_tasks.at(task_id);
+        auto& candidate = active_task.candidate;
+        if (status != TaskStatus::SUCCESS) {
             // A failed revoke can leave an allocation and a replication task
             // behind. The worker has stopped, but wait for its cleanup before
             // retrying the unit or restoring the source segment.
             std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
-            MetadataAccessorRO accessor(
-                this, ObjectIdentity{active_task.tenant_id, active_task.key});
+            MetadataAccessorRO accessor(this, candidate.tenant_id,
+                                        candidate.object.key);
             if (accessor.IsPublished() &&
                 accessor.GetState().replication_task) {
                 continue;
@@ -11168,19 +11242,27 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
         }
 
         finished_task_ids.push_back(task_id);
-        if (task_opt->status == TaskStatus::SUCCESS) {
+        if (status == TaskStatus::SUCCESS) {
             job.succeeded_units++;
             job.migrated_bytes += active_task.bytes;
-            job.completed_unit_keys.insert(active_task.unit_key);
-        } else if (task_opt->status == TaskStatus::FAILED ||
-                   (task_opt->status == TaskStatus::CANCELED &&
-                    !DrainJobStopRequested(job))) {
-            job.failed_units++;
-            auto& retry_count = job.retry_counts[active_task.unit_key];
-            retry_count++;
-            if (retry_count >= kMaxDrainUnitRetries) {
-                job.terminal_failed_unit_keys.insert(active_task.unit_key);
+        }
+        if (target_allocation_failed && job.plan &&
+            !DrainJobStopRequested(job)) {
+            if (!candidate.failed_targets) {
+                candidate.failed_targets =
+                    std::make_unique<std::unordered_set<std::string>>();
             }
+            candidate.failed_targets->insert(std::move(active_task.target));
+            job.plan->ready.push_back(std::move(candidate));
+            continue;
+        }
+        const bool failed =
+            (status == TaskStatus::FAILED && !target_allocation_failed) ||
+            (status == TaskStatus::CANCELED && !DrainJobStopRequested(job));
+        if (failed && RecordDrainFailure(job, candidate)) {
+            job.plan->ready.push_back(std::move(candidate));
+        } else if (job.plan) {
+            --job.plan->sources[candidate.source_index].outstanding;
         }
     }
 
@@ -11193,182 +11275,146 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
     }
 }
 
-void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
-    if (DrainJobStopRequested(job)) {
-        return;
+bool MasterService::RecordDrainFailure(DrainJob& job,
+                                       DrainCandidate& candidate) {
+    ++job.failed_units;
+    if (!job.plan) {
+        return false;
     }
-    if (job.status == JobStatus::CREATED) {
-        job.status = JobStatus::PLANNING;
+    if (++candidate.failed_attempts < kMaxDrainUnitRetries) {
+        return true;
+    }
+    auto& source = job.plan->sources[candidate.source_index];
+    source.exhausted_attempts.insert_or_assign(
+        candidate.tenant_id.MakeScopedKey(candidate.object.key),
+        candidate.object.generation);
+    return false;
+}
+
+void MasterService::DelayDrainCandidate(DrainPlan& plan,
+                                        DrainCandidate candidate,
+                                        bool blocked) {
+    candidate.retry_at = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(kJobDispatchThreadSleepMs);
+    candidate.blocked = blocked;
+    plan.blocked_units += blocked;
+    plan.delayed.push_back(std::move(candidate));
+}
+
+tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
+    DrainCandidate& candidate, const CreateDrainJobRequest& request) {
+    const auto& source = request.segments[candidate.source_index];
+    std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+    MetadataAccessorRO accessor(this, candidate.tenant_id,
+                                candidate.object.key);
+    if (!accessor.IsPublished()) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
 
-    const uint32_t max_concurrency =
-        std::max<uint32_t>(1, job.request.max_concurrency);
-    if (job.active_tasks.size() >= max_concurrency) {
-        job.status = JobStatus::RUNNING;
-        return;
+    const auto& metadata = accessor.Get();
+    const auto segments = metadata.GetReplicaSegmentNames();
+    if (std::find(segments.begin(), segments.end(), source) == segments.end()) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    if (candidate.object.generation != accessor.Generation()) {
+        candidate.object.generation = accessor.Generation();
+        candidate.failed_attempts = 0;
+        candidate.failed_targets.reset();
     }
 
-    struct DrainPlan {
-        TenantId tenant_id;
-        std::string key;
-        std::string source_segment;
-        std::string target_segment;
-        size_t bytes;
-        std::string unit_key;
-    };
-
-    const size_t slots = max_concurrency - job.active_tasks.size();
-    std::vector<DrainPlan> plans;
-    plans.reserve(slots);
-    std::unordered_set<std::string> active_unit_keys;
-    for (const auto& [_, task] : job.active_tasks) {
-        active_unit_keys.insert(task.unit_key);
+    const auto& state = accessor.GetState();
+    const bool can_move_with_read_lease =
+        !enable_ha_ && metadata.AllReplicas(&Replica::fn_is_memory_replica);
+    if ((!can_move_with_read_lease && !metadata.IsLeaseExpired()) ||
+        !metadata.AllReplicas(&Replica::fn_is_completed) ||
+        state.is_processing || state.replication_task ||
+        state.offloading_task) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    std::unordered_set<std::string> blocked_unit_keys;
-    {
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        VisitNamespaces([&](const TenantId& tenant_id,
-                            metadata::Namespace& ns) {
-            // The walk only narrows the keys to those with a replica on a
-            // source segment: target selection waits on the segment lock,
-            // which the walk body must not do while it holds the cursor, so
-            // each key is resolved again below and judged on what it holds
-            // then.
-            std::vector<std::string> keys_on_source;
-            for (auto object : ns.objects.ReadCursor()) {
-                if (DrainJobStopRequested(job)) {
-                    return;
-                }
-                const auto replica_segments =
-                    object.metadata().GetReplicaSegmentNames();
-                if (std::any_of(job.request.segments.begin(),
-                                job.request.segments.end(),
-                                [&](const std::string& source_segment) {
-                                    return std::find(replica_segments.begin(),
-                                                     replica_segments.end(),
-                                                     source_segment) !=
-                                           replica_segments.end();
-                                })) {
-                    keys_on_source.push_back(object.key());
-                }
+    const bool source_is_serving =
+        metadata.HasReplica([this, &source](const Replica& replica) {
+            if (!IsReplicaReadable(replica) || replica.is_busy()) {
+                return false;
             }
-            for (const std::string& key : keys_on_source) {
-                if (DrainJobStopRequested(job)) {
-                    return;
-                }
-                MetadataAccessorRO accessor(this,
-                                            ObjectIdentity{tenant_id, key});
-                if (!accessor.IsPublished()) {
-                    continue;
-                }
-                const auto& metadata = accessor.Get();
-                for (const auto& source_segment : job.request.segments) {
-                    if (DrainJobStopRequested(job)) {
-                        return;
-                    }
-                    const auto unit_key =
-                        MakeDrainUnitKey(tenant_id, key, source_segment);
-                    if (job.completed_unit_keys.contains(unit_key) ||
-                        active_unit_keys.contains(unit_key) ||
-                        job.terminal_failed_unit_keys.contains(unit_key)) {
-                        continue;
-                    }
-
-                    const auto replica_segments =
-                        metadata.GetReplicaSegmentNames();
-                    if (std::find(replica_segments.begin(),
-                                  replica_segments.end(),
-                                  source_segment) == replica_segments.end()) {
-                        continue;
-                    }
-
-                    bool source_is_serving = false;
-                    metadata.VisitReplicas(
-                        [this, &source_segment](const Replica& replica) {
-                            if (!IsReplicaReadable(replica) ||
-                                replica.is_busy()) {
-                                return false;
-                            }
-                            const auto names = replica.get_segment_names();
-                            return std::any_of(
-                                names.begin(), names.end(),
-                                [&source_segment](const auto& name) {
-                                    return name && *name == source_segment;
-                                });
-                        },
-                        [&source_is_serving](const Replica&) {
-                            source_is_serving = true;
-                        });
-                    if (!source_is_serving) {
-                        blocked_unit_keys.insert(unit_key);
-                        continue;
-                    }
-
-                    const bool can_move_with_read_lease =
-                        !enable_ha_ &&
-                        metadata.AllReplicas(&Replica::fn_is_memory_replica);
-                    const auto& state = accessor.GetState();
-                    if ((!can_move_with_read_lease &&
-                         !metadata.IsLeaseExpired()) ||
-                        !metadata.AllReplicas(&Replica::fn_is_completed) ||
-                        state.is_processing || state.replication_task ||
-                        state.offloading_task) {
-                        blocked_unit_keys.insert(unit_key);
-                        continue;
-                    }
-
-                    auto target = SelectDrainTargetForKey(
-                        metadata, source_segment, job.request.target_segments);
-                    if (!target.has_value()) {
-                        blocked_unit_keys.insert(unit_key);
-                        continue;
-                    }
-
-                    if (plans.size() < slots) {
-                        plans.push_back({tenant_id, key, source_segment,
-                                         *target, metadata.TotalLength(),
-                                         unit_key});
-                    }
-                }
-            }
+            const auto names = replica.get_segment_names();
+            return std::find(names.begin(), names.end(), source) != names.end();
         });
+    if (!source_is_serving) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    if (DrainJobStopRequested(job)) {
+    const size_t object_size = metadata.TotalLength();
+    auto target = SelectDrainTargetForKey(
+        segments, object_size, source, request, candidate.failed_targets.get());
+    if (!target) {
+        // The delayed queue gives targets time to recover before retrying.
+        candidate.failed_targets.reset();
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return DrainMove{std::move(*target), object_size};
+}
+
+void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
+    if (DrainJobStopRequested(job) ||
+        job.active_tasks.size() >= job.request.max_concurrency) {
         return;
     }
-    job.blocked_units = blocked_unit_keys.size();
+    auto& plan = *job.plan;
+    const auto now = std::chrono::steady_clock::now();
+    size_t slots = job.request.max_concurrency - job.active_tasks.size();
+    while (slots != 0 && !DrainJobStopRequested(job)) {
+        if (plan.ready.empty() &&
+            (plan.delayed.empty() || plan.delayed.front().retry_at > now)) {
+            break;
+        }
+        auto& queue = plan.ready.empty() ? plan.delayed : plan.ready;
+        auto candidate = std::move(queue.front());
+        queue.pop_front();
+        plan.blocked_units -= candidate.blocked;
+        candidate.blocked = false;
 
-    for (const auto& plan : plans) {
+        auto& source = plan.sources[candidate.source_index];
+        auto move = PlanDrainMove(candidate, job.request);
+        if (!move) {
+            if (move.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                --source.outstanding;
+            } else {
+                DelayDrainCandidate(plan, std::move(candidate), true);
+            }
+            continue;
+        }
         if (DrainJobStopRequested(job)) {
             return;
         }
-        auto task_id = CreateMoveTaskInternal(plan.key, plan.tenant_id,
-                                              plan.source_segment,
-                                              plan.target_segment, true);
-        if (task_id.has_value()) {
-            ActiveDrainTask active_task;
-            active_task.task_id = task_id.value();
-            active_task.tenant_id = plan.tenant_id;
-            active_task.key = plan.key;
-            active_task.source_segment = plan.source_segment;
-            active_task.target_segment = plan.target_segment;
-            active_task.bytes = plan.bytes;
-            active_task.unit_key = plan.unit_key;
-            job.active_tasks.emplace(task_id.value(), std::move(active_task));
-        } else if (task_id.error() == ErrorCode::NO_AVAILABLE_HANDLE ||
-                   task_id.error() ==
-                       ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
-                   task_id.error() == ErrorCode::OBJECT_HAS_REPLICATION_TASK) {
-            job.blocked_units++;
+
+        const auto& source_segment =
+            job.request.segments[candidate.source_index];
+        --slots;
+        auto task_id =
+            CreateMoveTaskInternal(candidate.object.key, candidate.tenant_id,
+                                   source_segment, move->target, true);
+        if (task_id) {
+            job.active_tasks.emplace(
+                *task_id, ActiveDrainTask{std::move(candidate), move->bytes,
+                                          std::move(move->target)});
+            continue;
+        }
+
+        const auto error = task_id.error();
+        if (error == ErrorCode::OBJECT_NOT_FOUND) {
+            // The key changed after planning. Revalidate it on the ready queue.
+            plan.ready.push_back(std::move(candidate));
+            continue;
+        }
+        const bool blocked =
+            error == ErrorCode::NO_AVAILABLE_HANDLE ||
+            error == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+            error == ErrorCode::OBJECT_HAS_REPLICATION_TASK;
+        if (blocked || RecordDrainFailure(job, candidate)) {
+            DelayDrainCandidate(plan, std::move(candidate), blocked);
         } else {
-            job.failed_units++;
-            auto& retry_count = job.retry_counts[plan.unit_key];
-            retry_count++;
-            if (retry_count >= kMaxDrainUnitRetries) {
-                job.terminal_failed_unit_keys.insert(plan.unit_key);
-            }
+            --source.outstanding;
         }
     }
 
@@ -11377,96 +11423,155 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
     job.message = "Drain job running";
 }
 
-bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
-    if (!job.active_tasks.empty() || DrainJobStopRequested(job)) {
-        return false;
+std::vector<bool> MasterService::ScanDrainSources(
+    DrainJob& job, const std::vector<size_t>& source_indices) {
+    auto& plan = *job.plan;
+    std::unordered_map<std::string_view, size_t> sources_by_name;
+    sources_by_name.reserve(source_indices.size());
+    for (size_t index : source_indices) {
+        sources_by_name.emplace(job.request.segments[index], index);
     }
+    std::vector<bool> has_exhausted(plan.sources.size(), false);
 
-    std::unordered_set<std::string> remaining_segments;
-    std::unordered_set<std::string> remaining_unit_keys;
-    {
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        VisitNamespaces([&](const TenantId& tenant_id,
-                            metadata::Namespace& ns) {
-            for (auto object : ns.objects.ReadCursor()) {
-                if (DrainJobStopRequested(job)) {
-                    return;
+    std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+    // Include first writes whose namespace has no published objects yet.
+    namespaces_.Visit([&](const TenantId& tenant_id, metadata::Namespace& ns) {
+        if (DrainJobStopRequested(job)) {
+            return;
+        }
+        for (auto object : ns.objects.ReadCursor()) {
+            if (DrainJobStopRequested(job)) {
+                return;
+            }
+            const auto names = object.metadata().GetReplicaSegmentNames();
+            for (auto it = names.begin(); it != names.end(); ++it) {
+                const auto match = sources_by_name.find(*it);
+                if (match == sources_by_name.end() ||
+                    std::find(names.begin(), it, *it) != it) {
+                    continue;
                 }
-                const auto replica_segments =
-                    object.metadata().GetReplicaSegmentNames();
-                for (const auto& source_segment : job.request.segments) {
-                    if (std::find(replica_segments.begin(),
-                                  replica_segments.end(),
-                                  source_segment) != replica_segments.end()) {
-                        remaining_segments.insert(source_segment);
-                        remaining_unit_keys.insert(MakeDrainUnitKey(
-                            tenant_id, object.key(), source_segment));
+
+                const auto index = match->second;
+                auto& source = plan.sources[index];
+                if (!source.exhausted_attempts.empty()) {
+                    const auto failed = source.exhausted_attempts.find(
+                        tenant_id.MakeScopedKey(object.key()));
+                    if (failed != source.exhausted_attempts.end()) {
+                        if (failed->second == object.generation()) {
+                            has_exhausted[index] = true;
+                            continue;
+                        }
+                        source.exhausted_attempts.erase(failed);
                     }
                 }
+                plan.ready.push_back({tenant_id, object.ref(), index});
+                ++source.outstanding;
             }
-        });
-    }
+        }
+    });
+    return has_exhausted;
+}
 
+bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
     if (DrainJobStopRequested(job)) {
         return false;
     }
-    bool awaiting_reclamation = false;
+    if (!job.plan) {
+        job.status = JobStatus::PLANNING;
+        job.plan.emplace();
+        job.plan->sources.resize(job.request.segments.size());
+    }
+
+    auto& plan = *job.plan;
+    const auto needs_scan = [](const DrainSourceProgress& source) {
+        return source.outstanding == 0 &&
+               (source.state == DrainSourceState::kPendingScan ||
+                source.state == DrainSourceState::kAwaitingReclamation);
+    };
+    if (std::none_of(plan.sources.begin(), plan.sources.end(), needs_scan)) {
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<size_t> sources_to_scan;
+    bool all_idle = true;
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
-        for (const auto& segment_name : job.request.segments) {
-            if (!remaining_segments.contains(segment_name)) {
-                // Detached buffers still occupy the mounted allocator even
-                // after the last object has stopped advertising this segment.
-                if (segment_access.HasAllocatedMemory(segment_name)) {
-                    awaiting_reclamation = true;
-                    continue;
-                }
-                (void)segment_access.SetSegmentStatusByName(
-                    segment_name, SegmentStatus::DRAINED);
+        auto segments = segment_manager_.getSegmentAccess();
+        for (size_t i = 0; i < plan.sources.size(); ++i) {
+            const auto& source = plan.sources[i];
+            all_idle &= source.outstanding == 0;
+            if (needs_scan(source) &&
+                (source.state == DrainSourceState::kPendingScan ||
+                 source.verify_after <= now ||
+                 !segments.HasAllocatedMemory(job.request.segments[i]))) {
+                sources_to_scan.push_back(i);
+            }
+        }
+    }
+    if (sources_to_scan.empty()) {
+        return false;
+    }
+    if (all_idle) {
+        // Recheck exhausted objects in the walk that can finish the job.
+        for (size_t i = 0; i < plan.sources.size(); ++i) {
+            if (plan.sources[i].state == DrainSourceState::kExhausted) {
+                sources_to_scan.push_back(i);
             }
         }
     }
 
-    if (awaiting_reclamation) {
+    const auto has_exhausted = ScanDrainSources(job, sources_to_scan);
+    if (DrainJobStopRequested(job)) {
         return false;
     }
 
-    if (remaining_segments.empty()) {
-        job.status = JobStatus::SUCCEEDED;
-        job.last_updated_at = std::chrono::system_clock::now();
-        job.message = "Drain job finished successfully";
-        return true;
-    }
-
-    bool all_remaining_terminal_failed = !remaining_unit_keys.empty();
-    for (const auto& unit_key : remaining_unit_keys) {
-        if (!job.terminal_failed_unit_keys.contains(unit_key)) {
-            all_remaining_terminal_failed = false;
-            break;
-        }
-    }
-    if (!all_remaining_terminal_failed) {
-        return false;
-    }
-
+    bool all_drained;
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
-        for (const auto& segment_name : job.request.segments) {
-            SegmentStatus status = SegmentStatus::UNDEFINED;
-            if (segment_access.GetSegmentStatusByName(segment_name, status) ==
-                    ErrorCode::OK &&
-                status != SegmentStatus::UNMOUNTING) {
-                (void)segment_access.SetSegmentStatusByName(segment_name,
-                                                            SegmentStatus::OK);
+        auto segments = segment_manager_.getSegmentAccess();
+        const auto verify_after =
+            std::chrono::steady_clock::now() + kDrainSourceVerificationInterval;
+        for (size_t index : sources_to_scan) {
+            auto& source = plan.sources[index];
+            const auto& name = job.request.segments[index];
+            if (source.outstanding != 0) {
+                source.state = DrainSourceState::kPendingScan;
+            } else if (has_exhausted[index]) {
+                source.state = DrainSourceState::kExhausted;
+            } else if (segments.HasAllocatedMemory(name)) {
+                source.state = DrainSourceState::kAwaitingReclamation;
+                source.verify_after = verify_after;
+            } else {
+                segments.SetDrainSourceStatus(name, SegmentStatus::DRAINED);
+                source.state = DrainSourceState::kDrained;
+                source.exhausted_attempts.clear();
             }
         }
-    }
+        if (DrainJobStopRequested(job) ||
+            std::any_of(plan.sources.begin(), plan.sources.end(),
+                        [](const DrainSourceProgress& source) {
+                            return source.state != DrainSourceState::kDrained &&
+                                   source.state != DrainSourceState::kExhausted;
+                        })) {
+            return false;
+        }
 
-    job.status = JobStatus::FAILED;
+        all_drained =
+            std::all_of(plan.sources.begin(), plan.sources.end(),
+                        [](const DrainSourceProgress& source) {
+                            return source.state == DrainSourceState::kDrained;
+                        });
+        for (const auto& name : job.request.segments) {
+            if (!all_drained) {
+                segments.SetDrainSourceStatus(name, SegmentStatus::OK);
+            }
+            segments.ReleaseDrainSourceFence(name);
+        }
+        job.status = all_drained ? JobStatus::SUCCEEDED : JobStatus::FAILED;
+    }
+    job.plan.reset();
     job.last_updated_at = std::chrono::system_clock::now();
-    job.message = "Drain job failed: unrecoverable units remain";
+    job.message = all_drained ? "Drain job finished successfully"
+                              : "Drain job failed: unrecoverable units remain";
     return true;
 }
 
@@ -11482,9 +11587,6 @@ void MasterService::ProcessDrainJobs() {
 
     bool swept_discarded_replicas = false;
     for (const auto& job : jobs) {
-        if (!job) {
-            continue;
-        }
         std::lock_guard<std::mutex> job_lock(job->mutex);
         if (IsDrainJobTerminal(job->status)) {
             continue;

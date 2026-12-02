@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <boost/lockfree/queue.hpp>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -1290,9 +1289,34 @@ class RealClient : public PyClient {
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
+    // A start, end or revoke owns its keys until its RPCs return and the
+    // corresponding local session changes are applied.
+    std::unordered_set<std::string> put_session_operations_;
 
-    void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
-                               const std::vector<std::string> &keys);
+    class PutSessionOperation {
+       public:
+        PutSessionOperation(RealClient &client, size_t key_count);
+        ~PutSessionOperation();
+        PutSessionOperation(const PutSessionOperation &) = delete;
+        PutSessionOperation &operator=(const PutSessionOperation &) = delete;
+
+        // Call with session_mutex_ held.
+        bool TryClaim(const std::string &key);
+
+       private:
+        RealClient &client_;
+        // References to claimed set elements survive rehash.
+        std::vector<const std::string *> keys_;
+    };
+
+    std::vector<tl::expected<void, ErrorCode>> prepare_put_session_finalize(
+        const std::vector<std::string> &keys, PutSessionOperation &operation);
+    void revoke_put_session_disks(
+        const std::vector<std::string> &keys,
+        std::vector<tl::expected<void, ErrorCode>> &results);
+    void revoke_put_sessions(
+        const std::vector<std::string> &keys,
+        std::vector<tl::expected<void, ErrorCode>> &results);
 
     // Dummy VA -> real VA using mapped_shms; last_hit_shm caches locality.
     bool map_dummy_range_in_shm(const MappedShm &shm, uint64_t dummy_addr,
@@ -1353,16 +1377,42 @@ class RealClient : public PyClient {
     std::atomic<bool> dummy_client_monitor_running_{false};
     static constexpr uint64_t kDummyClientMonitorSleepMs =
         1000;  // 1000 ms sleep between client monitor checks
-    // boost lockfree queue requires trivial assignment operator
-    struct PodUUID {
-        uint64_t first;
-        uint64_t second;
+   private:
+    friend class RealClientHeartbeatTestPeer;
+    struct DummyClientHeartbeat {
+        std::chrono::steady_clock::time_point last_seen;
+        bool needs_remount = false;
     };
-    static constexpr size_t kDummyClientPingQueueSize =
-        128 * 1024;  // Size of the client ping queue
-    boost::lockfree::queue<PodUUID> dummy_client_ping_queue_{
-        kDummyClientPingQueueSize};
+    // Never hold this mutex while waiting for dummy_client_mutex_ or doing
+    // memory registration/teardown. Ping must make progress during those calls.
+    std::mutex dummy_heartbeat_mutex_;
+    std::unordered_map<UUID, DummyClientHeartbeat, boost::hash<UUID>>
+        dummy_heartbeats_;
+    std::weak_ptr<Client> dummy_ping_client_;
+    std::unordered_map<UUID, size_t, boost::hash<UUID>>
+        pending_dummy_registrations_;
     const int64_t dummy_client_live_ttl_sec_ = DEFAULT_CLIENT_LIVE_TTL_SEC;
+    class DummyRegistrationGuard {
+       public:
+        DummyRegistrationGuard(RealClient &owner, const UUID &client_id);
+        ~DummyRegistrationGuard();
+        DummyRegistrationGuard(const DummyRegistrationGuard &) = delete;
+        DummyRegistrationGuard &operator=(const DummyRegistrationGuard &) =
+            delete;
+
+        void mark_registered(bool is_local_buffer);
+
+       private:
+        RealClient &owner_;
+        UUID client_id_;
+    };
+    // Call with dummy_client_mutex_ held exclusively.
+    tl::expected<void, ErrorCode> unmap_shm_locked(const UUID &client_id);
+    tl::expected<void, ErrorCode> ascend_unmap_shm_locked(
+        const UUID &client_id);
+    bool try_expire_dummy_client(const UUID &client_id);
+
+   public:
     int64_t view_version_ = 0;
 
     // IPC Server members for receiving FD from Dummy Clients
