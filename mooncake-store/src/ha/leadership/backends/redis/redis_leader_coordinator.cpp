@@ -686,22 +686,24 @@ ErrorCode RedisLeaderCoordinator::ConnectLocked() {
     lease_ttl_ = std::chrono::milliseconds(spec_.leader_lease_ttl_sec * 1000);
     const bool persistent =
         config->durability_profile == RedisDurabilityProfile::kPersistent;
-    const auto ack_budget = std::chrono::milliseconds(
-        config->replication_ack_timeout_ms +
-        (persistent ? config->aof_ack_timeout_ms : 0));
-    if (ack_budget >= lease_ttl_ / 2) {
-        LOG(ERROR) << "Redis leadership acknowledgement budget must be less "
-                      "than half leader_lease_ttl_sec";
-        return ErrorCode::INVALID_PARAMS;
+    if (!spec_.redis_read_only) {
+        const auto ack_budget = std::chrono::milliseconds(
+            config->replication_ack_timeout_ms +
+            (persistent ? config->aof_ack_timeout_ms : 0));
+        if (ack_budget >= lease_ttl_ / 2) {
+            LOG(ERROR) << "Redis leadership acknowledgement budget must be less "
+                          "than half leader_lease_ttl_sec";
+            return ErrorCode::INVALID_PARAMS;
+        }
     }
-    require_aof_ = persistent;
+    require_aof_ = persistent && !spec_.redis_read_only;
     replication_ack_timeout_ =
         std::chrono::milliseconds(config->replication_ack_timeout_ms);
     aof_ack_timeout_ = std::chrono::milliseconds(config->aof_ack_timeout_ms);
     auto client = std::make_unique<common::redis::RedisClusterClient>();
     const auto result = client->ConnectDetailed(
         spec_.connstring, spec_.ha_redis_expected_replicas_per_shard,
-        spec_.redis_read_only, persistent);
+        spec_.redis_read_only, require_aof_);
     if (result.error != ErrorCode::OK) {
         LOG(ERROR) << "Redis leadership startup failed: error="
                    << toString(result.error) << " routing_error="

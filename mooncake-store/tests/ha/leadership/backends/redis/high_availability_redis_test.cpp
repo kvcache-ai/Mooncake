@@ -106,6 +106,25 @@ TEST_F(RedisLeaderPolicyTest, RejectsUnsafeLeaseBudgetBeforeConnecting) {
     EXPECT_EQ(ErrorCode::INVALID_PARAMS, coordinator.Connect());
 }
 
+TEST_F(RedisLeaderPolicyTest,
+       ReadOnlyDiscoverySkipsPersistentWriteDurabilityChecks) {
+    ASSERT_EQ(0, ::setenv("MC_REDIS_DURABILITY_PROFILE", "persistent", 1));
+    ASSERT_EQ(0, ::setenv("MC_REDIS_REPLICATION_ACK_TIMEOUT_MS", "3000",
+                          1));
+    ASSERT_EQ(0, ::setenv("MC_REDIS_AOF_ACK_TIMEOUT_MS", "3000", 1));
+    ScriptedRedisPeer peer({"*3\r\n$-1\r\n$-1\r\n$-1\r\n"});
+    auto spec = MakeRedisBackendSpec(peer.endpoint(), "read-only");
+    spec.redis_read_only = true;
+    Coordinator coordinator(spec);
+    ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
+    const auto view = coordinator.ReadCurrentView();
+    ASSERT_TRUE(view);
+    EXPECT_FALSE(view->has_value());
+    peer.Join();
+    ASSERT_EQ(1u, peer.commands().size());
+    EXPECT_EQ("HMGET", peer.commands()[0][0]);
+}
+
 TEST_F(RedisLeaderPolicyTest, UsesConfiguredLeaseAndMemoryAckTimeout) {
     ASSERT_EQ(0, ::setenv("MC_REDIS_REPLICATION_ACK_TIMEOUT_MS", "321", 1));
     ScriptedRedisPeer peer(
