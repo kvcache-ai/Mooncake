@@ -146,7 +146,7 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
 
-A heartbeat that stored or deferred offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
+A heartbeat that stored offload work re-polls immediately, then uses the busy interval for one regular heartbeat interval after the last productive tick. A heartbeat that only deferred new work is not productive: during a busy burst the next busy poll flushes the carried tail, while an idle client keeps the regular interval. Idle clients return to the regular interval. Promotion and disk-watermark maintenance run only on regular ticks, and shutdown or disk-fence notifications still wake the heartbeat immediately.
 
 The `MOONCAKE_OFFLOAD_*` watermark names are preferred. Short aliases `MOONCAKE_DISK_EVICTION_HIGH_WATERMARK_RATIO` and `MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO` are also accepted. The high watermark must be greater than the low watermark.
 

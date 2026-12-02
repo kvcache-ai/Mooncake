@@ -772,7 +772,7 @@ class FileStorageTest : public ::testing::Test {
         storage.enable_offloading_ = true;
         bool productive = false;
         ASSERT_TRUE(storage.Heartbeat(true, &productive));
-        EXPECT_TRUE(productive);
+        EXPECT_FALSE(productive);
         ASSERT_EQ(1u, storage.deferred_task_by_storage_key_.size());
         EXPECT_EQ(1u, backend->UngroupedOffloadingObjectsSize());
         std::vector<OffloadTaskItem> fresh;
@@ -1953,7 +1953,8 @@ class FileStorageTest : public ::testing::Test {
         fs::create_directories(config.storage_filepath);
         FileStorage storage(config, client, endpoint);
         BucketBackendConfig bucket_config;
-        auto backend = std::make_shared<FailingScanBackend>(config, bucket_config);
+        auto backend =
+            std::make_shared<FailingScanBackend>(config, bucket_config);
         storage.storage_backend_ = backend;
         ASSERT_TRUE(backend->Init());
         {

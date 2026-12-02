@@ -1059,7 +1059,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     }
     deferred_task_by_storage_key_ = std::move(carried_tasks);
     if (productive) {
-        *productive = stored_any || !deferred_task_by_storage_key_.empty();
+        *productive = stored_any;
     }
 
     if (!failed_tasks.empty()) {
