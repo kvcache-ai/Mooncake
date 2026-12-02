@@ -599,13 +599,9 @@ class P2PClientService final {
         std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
             promise);
 
-    // Returns per-route ErrorCode. On OK, fulfills promise. INVALID_PARAMS /
-    // NOT_IMPLEMENTED are terminal in RunReadWithRetry; other codes retry until
-    // routes are exhausted (final_result set at end).
+    // INVALID_PARAMS and NOT_IMPLEMENTED are terminal in RunReadWithRetry.
     async_simple::coro::Lazy<ErrorCode> RunForwardReadOnRoute(
-        const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req,
-        std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
-            promise);
+        const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req);
 
     async_simple::coro::Lazy<std::vector<ResolvedRoute>>
     AsyncResolveRoutesFromMaster(std::string_view key,

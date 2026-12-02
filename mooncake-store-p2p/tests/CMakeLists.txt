@@ -75,17 +75,16 @@ set_tests_properties(p2p_real_client_test p2p_real_client_ipv6_test
     PROPERTIES LABELS "p2p;client;integration" TIMEOUT 120)
 set_tests_properties(p2p_real_client_ipv6_test
     PROPERTIES ENVIRONMENT "MC_USE_IPV6=1")
-add_p2p_store_test(p2p_client_integration_test CUSTOM_MAIN
-                   p2p_client_integration_test.cpp)
+add_p2p_store_test(p2p_client_integration_test
+                   p2p_client_integration_in_process_test.cpp)
+add_p2p_store_test(p2p_client_cross_process_test CUSTOM_MAIN
+                   p2p_client_integration_cross_process_test.cpp)
 add_p2p_store_test(p2p_client_http_endpoints_test p2p_client_http_endpoints_test.cpp)
 add_p2p_store_test(p2p_register_concurrency_test CUSTOM_MAIN p2p_register_concurrency_test.cpp)
 add_p2p_store_test(peer_client_test CUSTOM_MAIN peer_client_test.cpp)
-# Cross-process tests: TIMEOUT guards against CI hangs, SKIP_RETURN_CODE 77
-# makes ASAN builds report "Skipped" instead of a false "Passed" (77 must
-# match kAsanSkipExitCode in tests/test_exit_codes.h).
-set_tests_properties(p2p_client_integration_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
-set_tests_properties(peer_client_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77
-    LABELS "p2p;client;unit")
+set_tests_properties(p2p_client_integration_test p2p_client_cross_process_test
+    peer_client_test
+    PROPERTIES TIMEOUT 600)
 # Explicit benchmark binary: never count it as a default functional CTest.
 add_p2p_store_executable(peer_client_perf_test peer_client_perf_test.cpp)
 add_p2p_store_test(client_rpc_service_test client_rpc_service_test.cpp)
@@ -145,7 +144,8 @@ endif()
 # Normal RPC connection/heartbeat coverage also applies without HA.
 add_p2p_store_test(heartbeat_dedicated_port_test
                    heartbeat_dedicated_port_test.cpp)
-set_tests_properties(p2p_client_integration_test p2p_client_http_endpoints_test
+set_tests_properties(p2p_client_integration_test p2p_client_cross_process_test
+    p2p_client_http_endpoints_test
     p2p_register_concurrency_test client_rpc_service_test
     runtime_config_store_test client_http_metrics_test
     heartbeat_dedicated_port_test scheduler_integration_test

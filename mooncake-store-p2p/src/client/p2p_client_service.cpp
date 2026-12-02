@@ -2482,9 +2482,7 @@ tl::expected<ReadTaskHandle, ErrorCode> P2PClientService::InnerGetViaRoute(
 }
 
 async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
-    const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req,
-    std::shared_ptr<async_simple::Promise<tl::expected<void, ErrorCode>>>
-        promise) {
+    const ResolvedRoute& route, std::shared_ptr<RemoteReadRequest> req) {
     if (data_manager_ == nullptr) {
         LOG(ERROR) << "Forward transfer read requires DataManager";
         co_return ErrorCode::INTERNAL_ERROR;
@@ -2569,7 +2567,6 @@ async_simple::coro::Lazy<ErrorCode> P2PClientService::RunForwardReadOnRoute(
     }
     // Success: skip UnPinKey to save RPC latency; owner lease / scanner
     // releases pin.
-    promise->setValue(tl::expected<void, ErrorCode>{});
     co_return ErrorCode::OK;
 }
 
@@ -2595,7 +2592,7 @@ async_simple::coro::Lazy<void> P2PClientService::RunReadWithRetry(
                 ErrorCode route_result;
                 if (forward_read) {
                     route_result =
-                        co_await RunForwardReadOnRoute(*route, req, promise);
+                        co_await RunForwardReadOnRoute(*route, req);
                 } else {
                     auto result =
                         co_await route->peer->AsyncReadRemoteData(*req);
@@ -2613,10 +2610,8 @@ async_simple::coro::Lazy<void> P2PClientService::RunReadWithRetry(
                 }
 
                 if (route_result == ErrorCode::OK) {
-                    if (!forward_read) {
-                        tl::expected<void, ErrorCode> ok;
-                        promise->setValue(std::move(ok));
-                    }
+                    // The caller can release the client when Wait() returns.
+                    promise->setValue(tl::expected<void, ErrorCode>{});
                     co_return;
                 } else if (route_result != ErrorCode::OBJECT_NOT_FOUND) {
                     LOG(ERROR)

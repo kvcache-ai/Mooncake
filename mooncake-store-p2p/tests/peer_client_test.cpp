@@ -2,13 +2,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <future>
 #include <memory>
-#include <csignal>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -25,17 +24,12 @@ class PeerClientTest : public ::testing::Test {
         google::InitGoogleLogging("PeerClientTest");
         FLAGS_logtostderr = 1;
 
-        state_file_path_ = testing::MakeTempStateFilePath();
-        ASSERT_TRUE(
-            server_process_.Start(std::nullopt, std::nullopt, state_file_path_))
+        ASSERT_TRUE(server_process_.Start())
             << "Failed to start suite rpc-server child process";
-        suite_tier_id_ = testing::ReadTierIdFromStateFile(*state_file_path_);
-        ASSERT_TRUE(suite_tier_id_.has_value()) << "Failed to load suite tier";
     }
 
     static void TearDownTestSuite() {
-        server_process_.Stop();
-        CleanupStateFile();
+        EXPECT_TRUE(server_process_.Stop());
         google::ShutdownGoogleLogging();
     }
 
@@ -79,7 +73,7 @@ class PeerClientTest : public ::testing::Test {
         }
     }
 
-    std::optional<UUID> GetTierId() const { return suite_tier_id_; }
+    std::optional<UUID> GetTierId() const { return server_process_.tier_id(); }
 
     RemoteBufferDesc CreateBufferDesc(const std::string& endpoint,
                                       uintptr_t addr, uint64_t size) const {
@@ -90,7 +84,8 @@ class PeerClientTest : public ::testing::Test {
         return desc;
     }
 
-    RemoteReadRequest MakeReadRequest(const std::string& key, uintptr_t addr,
+    // Requests borrow the key bytes until the RPC completes.
+    RemoteReadRequest MakeReadRequest(std::string_view key, uintptr_t addr,
                                       uint64_t size) const {
         RemoteReadRequest request;
         request.key = key;
@@ -99,7 +94,7 @@ class PeerClientTest : public ::testing::Test {
         return request;
     }
 
-    RemoteWriteRequest MakeWriteRequest(const std::string& key, uintptr_t addr,
+    RemoteWriteRequest MakeWriteRequest(std::string_view key, uintptr_t addr,
                                         uint64_t size) const {
         RemoteWriteRequest request;
         request.key = key;
@@ -108,14 +103,14 @@ class PeerClientTest : public ::testing::Test {
         return request;
     }
 
-    PinKeyRequest MakePinRequest(const std::string& key) const {
+    PinKeyRequest MakePinRequest(std::string_view key) const {
         PinKeyRequest req;
         req.key = key;
         req.target_tier_id = std::nullopt;
         return req;
     }
 
-    UnPinKeyRequest MakeUnpinRequest(const std::string& key, UUID token) const {
+    UnPinKeyRequest MakeUnpinRequest(std::string_view key, UUID token) const {
         UnPinKeyRequest req;
         req.key = key;
         req.read_operation_id = token;
@@ -123,7 +118,7 @@ class PeerClientTest : public ::testing::Test {
     }
 
     PreWriteRequest MakePreWriteRequest(
-        const std::string& key, size_t size,
+        std::string_view key, size_t size,
         std::optional<UUID> tier = std::nullopt) const {
         PreWriteRequest req;
         req.key = key;
@@ -142,27 +137,12 @@ class PeerClientTest : public ::testing::Test {
             << "Failed to unpin verification key: " << key;
     }
 
-   private:
-    static void CleanupStateFile() {
-        if (!state_file_path_.has_value()) {
-            return;
-        }
-        std::error_code ec;
-        std::filesystem::remove(*state_file_path_, ec);
-        state_file_path_.reset();
-    }
-
-   protected:
     std::unique_ptr<PeerClient> peer_client_;
     std::vector<std::string> cleanup_keys_;
     static testing::ScopedPeerClientRpcServerProcess server_process_;
-    static std::optional<std::string> state_file_path_;
-    static std::optional<UUID> suite_tier_id_;
 };
 
 testing::ScopedPeerClientRpcServerProcess PeerClientTest::server_process_;
-std::optional<std::string> PeerClientTest::state_file_path_;
-std::optional<UUID> PeerClientTest::suite_tier_id_;
 
 // ============================================================================
 // Connect Tests
@@ -1032,25 +1012,27 @@ TEST_F(PeerClientTest, SyncWriteRevokeWithoutConnect) {
 
 }  // namespace mooncake
 
-int main(int argc, char** argv) {
-    mooncake::testing::SetPeerClientTestBinaryPath(argv[0]);
-    if (auto child_exit =
-            mooncake::testing::MaybeRunPeerClientTestChildProcess(argc, argv);
-        child_exit.has_value()) {
-        return *child_exit;
-    }
+namespace {
 
+int RunPeerRpcServerChildProcess() {
+    google::InitGoogleLogging("PeerClientRpcServerChild");
+    FLAGS_logtostderr = 1;
+    const int result = mooncake::testing::RunPeerRpcServerTestChild();
+    google::ShutdownGoogleLogging();
+    return result;
+}
+
+int RunParentTests(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
-
-#if defined(__SANITIZE_ADDRESS__) || defined(ADDRESS_SANITIZER)
-    // fork()/execv() deadlocks under ASAN (the forked child inherits
-    // sanitizer runtime locks held by threads that no longer exist, and
-    // LSan's tracer thread compounds this). Full rationale in
-    // test_exit_codes.h, which also documents the redis_chaos_test
-    // precedent for keeping fork-based tests out of ASAN runs.
-    std::puts("[  SKIPPED ] ASAN detected, fork incompatible");
-    return mooncake::testing::kAsanSkipExitCode;
-#endif
-
     return RUN_ALL_TESTS();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) ==
+                         mooncake::testing::kPeerRpcServerChildMode) {
+        return RunPeerRpcServerChildProcess();
+    }
+    return RunParentTests(argc, argv);
 }
