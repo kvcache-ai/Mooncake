@@ -15,7 +15,8 @@
 namespace mooncake {
 namespace {
 
-// MC_TEST_DEVICE_NAME, or the first RDMA device with an active port.
+// MC_TEST_DEVICE_NAME, or the first RDMA device the engine would accept: an
+// active port with GID table entries.
 std::string pickRdmaDevice() {
     const char* override_name = std::getenv("MC_TEST_DEVICE_NAME");
     if (override_name && *override_name) return override_name;
@@ -30,6 +31,7 @@ std::string pickRdmaDevice() {
             for (uint8_t port = 1; port <= attr.phys_port_cnt; ++port) {
                 ibv_port_attr port_attr{};
                 if (ibv_query_port(context, port, &port_attr) == 0 &&
+                    port_attr.gid_tbl_len > 0 &&
                     port_attr.state == IBV_PORT_ACTIVE) {
                     name = ibv_get_device_name(list[i]);
                     break;
@@ -47,7 +49,7 @@ class ClientRdmaNotifyTest : public ::testing::Test {
    protected:
     void SetUp() override {
         device_ = pickRdmaDevice();
-        if (device_.empty()) GTEST_SKIP() << "no active RDMA device";
+        if (device_.empty()) GTEST_SKIP() << "no usable RDMA device";
         setenv("MC_RDMA_NOTIFY_OOB_FALLBACK", "0", 1);
         unsetenv("MC_RDMA_NOTIFY_ENABLED");
     }
