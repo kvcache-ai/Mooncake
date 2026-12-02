@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <barrier>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
+#include <future>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -96,9 +98,9 @@ TEST(TransportRegistrationLimitTest, ClassifiesProtocols) {
 
     EXPECT_EQ(GetTransportRegistrationLimit("rdma"), std::nullopt);
     EXPECT_EQ(GetTransportRegistrationLimit("tcp"), std::nullopt);
+    EXPECT_EQ(GetTransportRegistrationLimit("ub"), std::nullopt);
     EXPECT_EQ(GetTransportRegistrationLimit("efa"), kMaxMrSize);
     EXPECT_EQ(GetTransportRegistrationLimit("cxi"), kMaxMrSize);
-    EXPECT_TRUE(GetTransportRegistrationLimit("ub").has_value());
 }
 
 class RealClientTest : public ::testing::Test {
@@ -262,6 +264,157 @@ TEST_F(RealClientTest, BatchGetIntoUsesSelectedLocalDiskEndpoint) {
     }
 }
 
+TEST_F(RealClientTest, BatchGetIntoRechecksLocalDiskLeasePerKeyBeforeFanOut) {
+    StartMasterAndSetupClient();
+
+    constexpr size_t kObjectSize = 16;
+    auto make_query = [](std::chrono::steady_clock::time_point lease_timeout) {
+        LocalDiskDescriptor descriptor;
+        descriptor.client_id = generate_uuid();
+        descriptor.object_size = kObjectSize;
+        descriptor.transport_endpoint = "local-disk-endpoint";
+        Replica::Descriptor replica;
+        replica.descriptor_variant = std::move(descriptor);
+        replica.status = ReplicaStatus::COMPLETE;
+        return QueryResult({std::move(replica)}, lease_timeout);
+    };
+
+    std::vector<tl::expected<QueryResult, ErrorCode>> query_results;
+    query_results.emplace_back(
+        make_query(std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+    query_results.emplace_back(
+        make_query(std::chrono::steady_clock::now() + std::chrono::minutes(1)));
+    query_results.emplace_back(
+        make_query(std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+
+    const std::vector<std::string> keys = {"expired", "live", "expired"};
+    std::vector<std::vector<char>> destinations(
+        keys.size(), std::vector<char>(kObjectSize, '\0'));
+    size_t read_call_count = 0;
+    auto local_disk_reader = [&read_call_count](
+                                 const std::string&,
+                                 RealClient::LocalDiskOffloadObjects& objects)
+        -> tl::expected<void, ErrorCode> {
+        ++read_call_count;
+        for (auto& [key, slices] : objects) {
+            for (auto& slice : slices) {
+                std::memset(slice.ptr, key.front(), slice.size);
+            }
+        }
+        return {};
+    };
+
+    auto results = py_client_->batch_get_into_internal(
+        keys,
+        {destinations[0].data(), destinations[1].data(),
+         destinations[2].data()},
+        {kObjectSize, kObjectSize, kObjectSize}, query_results,
+        local_disk_reader);
+
+    EXPECT_EQ(read_call_count, 1u);
+    ASSERT_EQ(results.size(), keys.size());
+    ASSERT_FALSE(results[0].has_value());
+    EXPECT_EQ(results[0].error(), ErrorCode::LEASE_EXPIRED);
+    ASSERT_TRUE(results[1].has_value());
+    EXPECT_EQ(*results[1], static_cast<int64_t>(kObjectSize));
+    ASSERT_FALSE(results[2].has_value());
+    EXPECT_EQ(results[2].error(), ErrorCode::LEASE_EXPIRED);
+    EXPECT_EQ(std::string(destinations[1].begin(), destinations[1].end()),
+              std::string(kObjectSize, 'l'));
+    // The duplicate must not inherit a successful result or bytes from its
+    // expired primary.
+    EXPECT_EQ(destinations[2], std::vector<char>(kObjectSize, '\0'));
+}
+
+TEST_F(RealClientTest, LocalDiskBufferReadsRejectExpiredMasterLeaseAfterIo) {
+    ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
+    ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "bucket_storage_backend");
+    ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+
+    char path[] = "/tmp/mooncake_ssd_expired_lease_XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    ssd_path_ = path;
+
+    // A zero TTL makes every QueryResult expire at its query-start timestamp.
+    // No sleep or transfer-size timing assumption is needed to exercise the
+    // post-I/O check deterministically.
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_enable_offload(true)
+                                  .set_default_kv_lease_ttl(0)
+                                  .set_eviction_high_watermark_ratio(1.0)
+                                  .build()));
+    master_address_ = master_.master_address();
+    const std::string owner = "localhost:17813";
+    ASSERT_EQ(py_client_->setup_real(
+                  owner, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", master_address_, nullptr, "", true, ssd_path_),
+              0);
+
+    constexpr size_t kSize = 256;
+    std::vector<char> source(kSize);
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+    }
+    const std::string key = "local_disk_expired_master_lease";
+    ASSERT_EQ(py_client_->put(key, source), 0);
+
+    bool disk_ready = false;
+    const auto offload_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < offload_deadline && !disk_ready) {
+        for (const auto& replica : py_client_->get_replica_desc(key)) {
+            disk_ready |= replica.is_local_disk_replica() &&
+                          replica.status == ReplicaStatus::COMPLETE;
+        }
+        if (!disk_ready) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    ASSERT_TRUE(disk_ready);
+
+    bool disk_only = false;
+    const auto clear_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < clear_deadline && !disk_only) {
+        const auto replicas = py_client_->get_replica_desc(key);
+        disk_only =
+            replicas.size() == 1 && replicas.front().is_local_disk_replica();
+        if (!disk_only) {
+            py_client_->batch_replica_clear({key}, owner);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    ASSERT_TRUE(disk_only);
+
+    // get_buffer: successful SSD I/O must still produce the existing nullptr
+    // failure result when the master lease expired.
+    EXPECT_EQ(py_client_->get_buffer(key), nullptr);
+
+    // batch_get_buffer: the duplicate must not receive a handle fanned out
+    // from the expired primary.
+    auto buffers = py_client_->batch_get_buffer({key, key});
+    ASSERT_EQ(buffers.size(), 2u);
+    EXPECT_EQ(buffers[0], nullptr);
+    EXPECT_EQ(buffers[1], nullptr);
+
+    // multi-buffer batch: both entries fail per key, and duplicate bytes are
+    // not published after the primary's failed lease check.
+    std::vector<char> destinations(2 * kSize, '\0');
+    ASSERT_EQ(
+        py_client_->register_buffer(destinations.data(), destinations.size()),
+        0);
+    auto results = py_client_->batch_get_into_multi_buffers(
+        {key, key}, {{destinations.data()}, {destinations.data() + kSize}},
+        {{kSize}, {kSize}}, false);
+    EXPECT_EQ(py_client_->unregister_buffer(destinations.data()), 0);
+    const int lease_expired = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
+    EXPECT_EQ(results, (std::vector<int>{lease_expired, lease_expired}));
+    EXPECT_TRUE(std::all_of(destinations.begin() + kSize, destinations.end(),
+                            [](char value) { return value == '\0'; }));
+}
+
 TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
@@ -341,6 +494,115 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
     EXPECT_EQ(py_client_->unregister_buffer(first.data()), 0);
     EXPECT_EQ(py_client_->unregister_buffer(second.data()), 0);
+}
+
+TEST_F(RealClientTest, PosixDfsHostReadsSkipStagingBuffer) {
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    char path[] = "/tmp/mooncake_posix_dfs_direct_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    ASSERT_TRUE(master_.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(1000).build()));
+    master_address_ = master_.master_address();
+    constexpr char kClientAddress[] = "localhost:17825";
+    ASSERT_EQ(
+        py_client_->setup_real(kClientAddress, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                               16 * 1024 * 1024, "tcp", "", master_address_,
+                               nullptr, "", true, ssd_path_),
+        0);
+
+    constexpr size_t kObjectSize = 64 * 1024;
+    const std::string key = "posix_dfs_direct";
+    std::string source(kObjectSize, '\0');
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<char>((i * 13) % 251);
+    }
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 1;
+    ASSERT_EQ(py_client_->put(key, source, config), 0);
+    ASSERT_EQ(py_client_->batch_replica_clear({key}, kClientAddress).size(), 1);
+    const auto replicas = py_client_->get_replica_desc(key);
+    ASSERT_EQ(replicas.size(), 1);
+    ASSERT_TRUE(replicas.front().is_dfs_replica());
+
+    // A staging buffer cannot fit the object, so every read below succeeds
+    // only if it lands in the unregistered host destination directly.
+    auto client_buffer_allocator =
+        std::move(py_client_->client_buffer_allocator_);
+    py_client_->client_buffer_allocator_ = ClientBufferAllocator::create(4096);
+
+    std::string full(kObjectSize, '\0');
+    EXPECT_EQ(py_client_->get_into(key, full.data(), full.size()),
+              static_cast<int64_t>(kObjectSize));
+    EXPECT_EQ(full, source);
+
+    // get_into_ranges sizes its destinations from the registration.
+    std::string window(kObjectSize, '\0');
+    ASSERT_EQ(py_client_->register_buffer(window.data(), window.size()), 0);
+    constexpr size_t kSrcOffset = 1000;
+    constexpr size_t kWindowSize = 20000;
+    const auto ranged = py_client_->get_into_ranges(
+        {window.data()}, {{key}}, {{{8}}}, {{{kSrcOffset}}}, {{{kWindowSize}}});
+    ASSERT_EQ(ranged.size(), 1);
+    ASSERT_EQ(ranged[0].size(), 1);
+    ASSERT_EQ(ranged[0][0].size(), 1);
+    EXPECT_EQ(ranged[0][0][0], static_cast<int64_t>(kWindowSize));
+    EXPECT_EQ(window.substr(8, kWindowSize),
+              source.substr(kSrcOffset, kWindowSize));
+    EXPECT_EQ(py_client_->unregister_buffer(window.data()), 0);
+
+    std::string first(kObjectSize, '\0');
+    std::string duplicate(kObjectSize, '\0');
+    const auto batch =
+        py_client_->batch_get_into({key, key}, {first.data(), duplicate.data()},
+                                   {first.size(), duplicate.size()});
+    EXPECT_EQ(batch, (std::vector<int64_t>{static_cast<int64_t>(kObjectSize),
+                                           static_cast<int64_t>(kObjectSize)}));
+    EXPECT_EQ(first, source);
+    EXPECT_EQ(duplicate, source);
+
+    std::string head(12345, '\0');
+    std::string tail(kObjectSize - head.size() + 100, '\0');
+    const auto multi = py_client_->batch_get_into_multi_buffers(
+        {key}, {{head.data(), tail.data()}}, {{head.size(), tail.size()}},
+        true);
+    EXPECT_EQ(multi, std::vector<int>{static_cast<int>(kObjectSize)});
+    EXPECT_EQ(head, source.substr(0, head.size()));
+    EXPECT_EQ(tail.substr(0, kObjectSize - head.size()),
+              source.substr(head.size()));
+
+    py_client_->client_buffer_allocator_ = std::move(client_buffer_allocator);
+
+    // More destinations than one preadv() accepts stay on the staging path.
+    constexpr size_t kPieceSize = 16;
+    std::string scattered(kObjectSize, '\0');
+    std::vector<void*> pieces;
+    std::vector<size_t> piece_sizes;
+    for (size_t off = 0; off < kObjectSize; off += kPieceSize) {
+        pieces.push_back(scattered.data() + off);
+        piece_sizes.push_back(kPieceSize);
+    }
+    ASSERT_GT(pieces.size(), static_cast<size_t>(IOV_MAX));
+    const auto many = py_client_->batch_get_into_multi_buffers(
+        {key}, {pieces}, {piece_sizes}, true);
+    EXPECT_EQ(many, std::vector<int>{static_cast<int>(kObjectSize)});
+    EXPECT_EQ(scattered, source);
 }
 
 #ifdef MOONCAKE_TEST_CUDA_H2D
@@ -2348,6 +2610,282 @@ TEST_F(RealClientTest, TestPutSessionEndCompletesMemoryReplica) {
     ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
 }
 
+class DiskPutSessionTest : public RealClientTest {
+   protected:
+    void SetUp() override {
+        RealClientTest::SetUp();
+        ASSERT_NO_FATAL_FAILURE(StartDiskMaster());
+        SetupDiskClient(master_.master_address());
+    }
+
+    void StartDiskMaster() {
+        char path[] = "/tmp/mooncake_disk_put_session_XXXXXX";
+        ASSERT_NE(mkdtemp(path), nullptr);
+        ssd_path_ = path;
+        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                      .set_root_fs_dir(ssd_path_)
+                                      .set_default_kv_lease_ttl(10000)
+                                      .build()));
+    }
+
+    void SetupDiskClient(const std::string& address) {
+        ASSERT_EQ(py_client_->setup_real("localhost:17813", "P2PHANDSHAKE",
+                                         16 * 1024 * 1024, 16 * 1024 * 1024,
+                                         "tcp", "", address),
+                  0);
+    }
+};
+
+TEST_F(DiskPutSessionTest, CompletedSessionsReleaseUnwrittenDiskReplicas) {
+    const std::vector<std::string> keys = {"disk_session_a", "disk_session_b"};
+    constexpr size_t kSize = 256;
+    std::string src(kSize, 'P');
+    std::string dst(kSize, 'Q');
+    ASSERT_EQ(py_client_->register_buffer(src.data(), src.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst.data(), dst.size()), 0);
+
+    for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        ASSERT_EQ(py_client_->batch_put_session_start(keys, {kSize, kSize}),
+                  (std::vector<int>{0, 0}));
+        ASSERT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                      keys, {{src.data()}, {src.data()}}, {{kSize}, {kSize}},
+                      {{0}, {0}}),
+                  (std::vector<int>{kSize, kSize}));
+        ASSERT_EQ(py_client_->batch_put_session_end(keys),
+                  (std::vector<int>{0, 0}));
+
+        for (const auto& key : keys) {
+            auto replicas = py_client_->get_replica_desc(key);
+            ASSERT_EQ(replicas.size(), 1u);
+            EXPECT_TRUE(replicas[0].is_memory_replica());
+            EXPECT_EQ(replicas[0].status, ReplicaStatus::COMPLETE);
+        }
+        ASSERT_EQ(py_client_->batch_get_session_start({keys[0]}),
+                  (std::vector<int>{0}));
+        ASSERT_EQ(py_client_->batch_get_into_multi_buffer_ranges(
+                      {keys[0]}, {{dst.data()}}, {{kSize}}, {{0}}),
+                  (std::vector<int>{kSize}));
+        EXPECT_EQ(dst, src);
+        ASSERT_EQ(py_client_->batch_get_session_end({keys[0]}), 0);
+        for (const auto& key : keys) {
+            // No processing replica may block removal or the next session.
+            ASSERT_EQ(py_client_->remove(key, true), 0);
+        }
+    }
+    EXPECT_EQ(py_client_->unregister_buffer(src.data()), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+}
+
+TEST_F(DiskPutSessionTest, RevokedSessionsReleaseUnwrittenDiskReplicas) {
+    const std::vector<std::string> keys = {"disk_revoke_a", "disk_revoke_b"};
+    constexpr size_t kSize = 256;
+    std::string src(kSize, 'P');
+    ASSERT_EQ(py_client_->register_buffer(src.data(), src.size()), 0);
+
+    for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        // Immediate reuse catches metadata left by the previous revocation.
+        ASSERT_EQ(py_client_->batch_put_session_start(keys, {kSize, kSize}),
+                  (std::vector<int>{0, 0}));
+        ASSERT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                      keys, {{src.data()}, {src.data()}}, {{kSize}, {kSize}},
+                      {{0}, {1}}),
+                  (std::vector<int>{kSize, toInt(ErrorCode::INVALID_PARAMS)}));
+        ASSERT_EQ(py_client_->batch_put_session_revoke(keys),
+                  (std::vector<int>{0, 0}));
+        for (const auto& key : keys) {
+            auto result = master_.service()->GetReplicaListForAdmin(key);
+            ASSERT_FALSE(result.has_value());
+            EXPECT_EQ(result.error(), ErrorCode::OBJECT_NOT_FOUND);
+        }
+    }
+    EXPECT_EQ(py_client_->unregister_buffer(src.data()), 0);
+}
+
+TEST_F(DiskPutSessionTest, DiskCleanupFailureRetainsSessionForRetry) {
+    const std::vector<std::string> keys = {"disk_cleanup_fail",
+                                           "disk_cleanup_ok"};
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {256, 256}),
+              (std::vector<int>{0, 0}));
+
+    // Use the low-level API to make one reservation non-revocable. Cleanup
+    // must surface the Master's error without finalizing that session's memory
+    // or dropping its local state. The other key must still complete.
+    auto disk_end = py_client_->client_->BatchPutEnd({{keys[0], std::nullopt}},
+                                                     ReplicaType::DISK);
+    ASSERT_EQ(disk_end.size(), 1u);
+    ASSERT_TRUE(disk_end[0].has_value());
+    const int invalid_write = toInt(ErrorCode::INVALID_WRITE);
+    EXPECT_EQ(py_client_->batch_put_session_end(keys),
+              (std::vector<int>{invalid_write, 0}));
+    EXPECT_EQ(py_client_->batch_put_session_end({keys[0]}),
+              (std::vector<int>{invalid_write}));
+    EXPECT_EQ(py_client_->batch_put_session_revoke({keys[0]}),
+              (std::vector<int>{invalid_write}));
+
+    // Once the disk replica is evicted, retry the same sealed session.
+    ASSERT_TRUE(
+        py_client_->client_->EvictDiskReplica(keys[0], ReplicaType::DISK)
+            .has_value());
+    EXPECT_EQ(py_client_->batch_put_session_end({keys[0]}),
+              (std::vector<int>{0}));
+    for (const auto& key : keys) {
+        EXPECT_EQ(py_client_->remove(key, true), 0);
+    }
+}
+
+// Forward to the real master, with one-shot controls on the session RPCs.
+class DiskPutSessionRpcTest : public DiskPutSessionTest {
+   protected:
+    void SetUp() override {
+        RealClientTest::SetUp();
+        ASSERT_NO_FATAL_FAILURE(StartDiskMaster());
+        service_ = master_.service();
+        server_.register_handler<
+            &WrappedMasterService::Ping, &WrappedMasterService::ServiceReady,
+            &WrappedMasterService::MountSegment,
+            &WrappedMasterService::ReMountSegment,
+            &WrappedMasterService::UnmountSegment,
+            &WrappedMasterService::GracefulUnmountSegment,
+            &WrappedMasterService::GetStorageConfig,
+            &WrappedMasterService::FetchTasks,
+            &WrappedMasterService::BatchGetReplicaList,
+            &WrappedMasterService::BatchPutEnd, &WrappedMasterService::Remove>(
+            service_.get());
+        server_.register_handler<&DiskPutSessionRpcTest::Start>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchPutStart>());
+        server_.register_handler<&DiskPutSessionRpcTest::Revoke>(
+            this, coro_rpc::func_id<&WrappedMasterService::BatchPutRevoke>());
+        auto serving = server_.async_start();
+        ASSERT_FALSE(serving.hasResult());
+        SetupDiskClient("127.0.0.1:" + std::to_string(server_.port()));
+    }
+
+    void TearDown() override {
+        DiskPutSessionTest::TearDown();
+        server_.stop();
+    }
+
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    Start(const UUID& client_id, const std::vector<std::string>& keys,
+          const std::vector<uint64_t>& sizes, const ReplicateConfig& config,
+          const std::string& tenant) {
+        const bool no_memory = no_memory_response_.exchange(false);
+        auto master_config = config;
+        if (no_memory) {
+            master_config.nof_replica_num = 0;
+        }
+        auto results = service_->BatchPutStart(client_id, keys, sizes,
+                                               master_config, tenant);
+        if (no_memory) {
+            for (auto& result : results) {
+                if (result) {
+                    // A flexible allocation can return only NoF plus the
+                    // file reservation. Substitute the descriptor so this
+                    // test can exercise that reply without NoF hardware.
+                    std::erase_if(*result, [](const auto& replica) {
+                        return replica.is_memory_replica();
+                    });
+                    result->push_back(Replica::Descriptor{
+                        .descriptor_variant = NoFDescriptor{},
+                        .status = ReplicaStatus::PROCESSING,
+                    });
+                }
+            }
+        }
+        return results;
+    }
+
+    std::vector<tl::expected<void, ErrorCode>> Revoke(
+        const UUID& client_id, const std::vector<std::string>& keys,
+        ReplicaType type, const std::string& tenant) {
+        if (type == ReplicaType::DISK && fail_revoke_.exchange(false)) {
+            return {keys.size(), tl::unexpected(ErrorCode::INVALID_WRITE)};
+        }
+        auto results = service_->BatchPutRevoke(client_id, keys, type, tenant);
+        if (type == ReplicaType::DISK && delay_revoke_.exchange(false)) {
+            revoke_applied_.set_value();
+            auto release = release_revoke_.get_future();
+            EXPECT_EQ(release.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        }
+        return results;
+    }
+
+    std::shared_ptr<WrappedMasterService> service_;
+    coro_rpc::coro_rpc_server server_{4, 0, "127.0.0.1"};
+    std::atomic<bool> no_memory_response_{false};
+    std::atomic<bool> fail_revoke_{false};
+    std::atomic<bool> delay_revoke_{false};
+    std::promise<void> revoke_applied_;
+    std::promise<void> release_revoke_;
+};
+
+TEST_F(DiskPutSessionRpcTest, InFlightEndOwnsKeyUntilPublicationFinishes) {
+    const std::vector<std::string> keys = {"pending_disk_end"};
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {256}),
+              (std::vector<int>{0}));
+    std::string src(256, 'a');
+    ASSERT_EQ(py_client_->register_buffer(src.data(), src.size()), 0);
+    ASSERT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                  keys, {{src.data()}}, {{src.size()}}, {{0}}),
+              (std::vector<int>{256}));
+    delay_revoke_ = true;
+    auto applied = revoke_applied_.get_future();
+    auto end = std::async(std::launch::async, [&] {
+        return py_client_->batch_put_session_end(keys);
+    });
+
+    const bool blocked =
+        applied.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    if (blocked) {
+        const int busy = toInt(ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(py_client_->batch_put_session_revoke(keys),
+                  (std::vector<int>{busy}));
+        EXPECT_EQ(py_client_->batch_put_session_start(keys, {256}),
+                  (std::vector<int>{busy}));
+        const std::vector<std::string> other = {"unrelated_disk_session"};
+        EXPECT_EQ(py_client_->batch_put_session_start(other, {256}),
+                  (std::vector<int>{0}));
+        EXPECT_EQ(py_client_->batch_put_session_revoke(other),
+                  (std::vector<int>{0}));
+    }
+    release_revoke_.set_value();
+    ASSERT_TRUE(blocked);
+    EXPECT_EQ(end.get(), (std::vector<int>{0}));
+    EXPECT_EQ(py_client_->remove(keys[0], true), 0);
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {256}),
+              (std::vector<int>{0}));
+    EXPECT_EQ(py_client_->batch_put_session_revoke(keys),
+              (std::vector<int>{0}));
+    EXPECT_EQ(py_client_->unregister_buffer(src.data()), 0);
+}
+
+TEST_F(DiskPutSessionRpcTest, FailedStartLetsMasterDecideWhenKeyCanBeReused) {
+    const std::vector<std::string> keys = {"rejected_no_memory_session"};
+    ReplicateConfig flexible;
+    flexible.nof_replica_num = 1;
+    no_memory_response_ = true;
+    fail_revoke_ = true;
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {256}, flexible),
+              (std::vector<int>{toInt(ErrorCode::INVALID_REPLICA)}));
+    EXPECT_EQ(py_client_->batch_put_session_start(keys, {256}),
+              (std::vector<int>{toInt(ErrorCode::OBJECT_ALREADY_EXISTS)}));
+
+    // Model the master's reservation being reclaimed after the client-side
+    // cleanup failure. The low-level calls do not touch the session map.
+    for (auto type : {ReplicaType::DISK, ReplicaType::ALL}) {
+        auto revoked = py_client_->client_->BatchPutRevoke(keys, type);
+        ASSERT_EQ(revoked.size(), 1u);
+        ASSERT_TRUE(revoked.front().has_value());
+    }
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {256}),
+              (std::vector<int>{0}));
+    EXPECT_EQ(py_client_->batch_put_session_revoke(keys),
+              (std::vector<int>{0}));
+}
+
 // Lease expire on get ranges must drop the cached get session.
 TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
     constexpr uint64_t kLeaseTtlMs = 50;
@@ -3851,6 +4389,17 @@ TEST_F(RealClientTest, UnregisterBufferRetryReachesNofCleanup) {
     // the TE error without touching the NoF side.
     EXPECT_NE(py_client_->unregister_buffer(buffer.data()), 0);
     EXPECT_EQ(initiator->unregister_calls_, 2);
+
+    // TENT can report success for an already-unregistered address. Store's
+    // missing record must still prevent another NoF cleanup in that case.
+    {
+        TeUnregisterHookGuard hook_guard;
+        RealClient::SetTeUnregisterHookForTesting(
+            [](void*) -> tl::expected<void, ErrorCode> { return {}; });
+        EXPECT_EQ(py_client_->unregister_buffer(buffer.data()),
+                  toInt(ErrorCode::NOT_REGISTERED));
+        EXPECT_EQ(initiator->unregister_calls_, 2);
+    }
 
     ASSERT_EQ(py_client_->tearDownAll(), 0);
 }

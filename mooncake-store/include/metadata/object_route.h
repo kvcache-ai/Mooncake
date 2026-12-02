@@ -87,6 +87,44 @@ struct ObjectRef {
     Generation generation{0};
 };
 
+// Per-slot filing record owned by the namespace's EvictionIndex. Stored inline
+// on KeySlot so filing a key allocates no node of its own.
+struct SlotEvictionState {
+    bool filed{false};
+    uint16_t shard{0};
+    int64_t rank{0};
+    uint64_t identity{0};
+    uint64_t born_seq{0};
+    uint64_t refile_seq{0};
+    void* group{nullptr};
+
+    bool operator==(const SlotEvictionState&) const noexcept = default;
+
+    void FileStandalone(uint16_t chosen_shard, int64_t at_rank,
+                        uint64_t entry_identity, uint64_t born) noexcept {
+        *this = SlotEvictionState{
+            .filed = true,
+            .shard = chosen_shard,
+            .rank = at_rank,
+            .identity = entry_identity,
+            .born_seq = born,
+        };
+    }
+
+    void FileGroup(uint16_t group_shard, int64_t at_rank,
+                   uint64_t entry_identity, void* group_ptr) noexcept {
+        *this = SlotEvictionState{
+            .filed = true,
+            .shard = group_shard,
+            .rank = at_rank,
+            .identity = entry_identity,
+            .group = group_ptr,
+        };
+    }
+
+    void Clear() noexcept { *this = SlotEvictionState{}; }
+};
+
 // What the route's owner keeps on every slot, guarded by the slot lock. The
 // route stores it and never reads it; it survives the objects published in the
 // slot, so the owner returns it to its initial value once the key holds none,
@@ -94,11 +132,8 @@ struct ObjectRef {
 struct SlotOwnerState {
     // Whether the owner's in-flight list holds the slot.
     bool in_flight_listed{false};
-    // Whether the owner's eviction index files the slot, at what rank, and
-    // under which of the index's own entries for a group, if any.
-    bool eviction_filed{false};
-    int64_t eviction_rank{0};
-    void* eviction_group{nullptr};
+    // Where the owner's eviction index has filed the slot, if at all.
+    SlotEvictionState eviction{};
     // Two words for the owner's namespace policy.
     std::array<uint64_t, 2> policy_words{};
 };
@@ -125,6 +160,7 @@ class KeySlot {
     KeySlot& operator=(const KeySlot&) = delete;
 
     const std::string& key() const noexcept { return *key_; }
+    const SlotOwnerState& owner_state() const noexcept { return owner_; }
 
    private:
     friend class ObjectRoute;
@@ -147,9 +183,11 @@ class KeySlot {
     // neither copied nor moved.
     struct Record {
         template <typename... Args>
-        explicit Record(Generation generation, Args&&... metadata_args)
+        explicit Record(Generation generation, std::string_view key,
+                        Args&&... metadata_args)
             : generation(generation),
-              metadata(std::forward<Args>(metadata_args)...) {}
+              metadata(ObjectMetadata::KeyView{key},
+                       std::forward<Args>(metadata_args)...) {}
 
         Generation generation;
         ObjectMetadata metadata;
@@ -165,8 +203,9 @@ class KeySlot {
     mutable std::shared_mutex mutex_;
     std::optional<Record> record_;
     SlotOwnerState owner_;
-    // Hooks into the owner's in-flight list and its eviction index.
+    // Hook into the owner's in-flight list.
     ListHook in_flight_hook_;
+    // Hook into the owner's eviction index.
     ListHook eviction_hook_;
 
    public:
@@ -268,6 +307,8 @@ inline void SlotHandle::reset() noexcept {
 // route built to report them, since every read pays for the call.
 class RouteObserver {
    public:
+    // Runs inside Guard::TearDown while the object's record is still alive.
+    virtual void OnBeforeTearDown(const WriteGuard& /*guard*/) {}
     virtual void OnWriteRelease(const WriteGuard& guard) = 0;
     virtual void OnReadRelease(const ReadGuard& /*guard*/) {}
 
@@ -305,6 +346,9 @@ class Guard {
     ~Guard();
 
     const std::string& key() const { return slot_->key(); }
+    [[nodiscard]] bool BelongsTo(const ObjectRoute& route) const noexcept {
+        return route_ == &route;
+    }
 
     // Whether the key holds an object.
     bool has_object() const { return slot_->record_.has_value(); }
@@ -320,9 +364,9 @@ class Guard {
     // arguments, and wires its group membership and the group's shared lease;
     // the state starts empty. Returns the new publication's generation.
     //
-    // Two caller bugs abort in every build rather than corrupt the route: a
-    // key that already holds an object, whose group membership and count the
-    // new one would strand, and metadata whose user_key is not this key.
+    // A caller bug aborts in every build rather than corrupt the route: a key
+    // that already holds an object, whose group membership and count the new
+    // one would strand.
     //
     // Nobody else can reach the object until the guard is released, so the
     // caller finishes setting it up through metadata() and state().
@@ -354,6 +398,12 @@ class Guard {
         : route_(route),
           slot_(std::move(slot)),
           lock_(slot_->mutex_) {}
+
+    Guard(Route* route, SlotHandle slot,
+          std::try_to_lock_t) NO_THREAD_SAFETY_ANALYSIS
+        : route_(route),
+          slot_(std::move(slot)),
+          lock_(slot_->mutex_, std::try_to_lock) {}
 
     // Marks the guard as handed to a caller, so its release is reported to
     // the observer; one the route takes and drops itself, finding the key
@@ -409,6 +459,16 @@ class ObjectRoute {
     // The object under `key`, held exclusively; nullopt when it holds none.
     [[nodiscard]] std::optional<WriteGuard> Write(std::string_view key) {
         return Acquire<LockMode::kWrite>(*this, key, std::nullopt);
+    }
+    // Nonblocking key-lock admission for background range eviction. Finding
+    // the slot still takes its stripe lock; no key lock is waited on.
+    [[nodiscard]] std::optional<WriteGuard> TryWrite(std::string_view key) {
+        SlotHandle slot = FindSlot(key);
+        if (!slot) return std::nullopt;
+        WriteGuard guard(this, std::move(slot), std::try_to_lock);
+        if (!guard.lock_.owns_lock() || !guard.has_object())
+            return std::nullopt;
+        return std::optional<WriteGuard>(std::move(guard).HandOut());
     }
     // The same, only while `ref` is still the key's current publication.
     [[nodiscard]] std::optional<WriteGuard> Write(const ObjectRef& ref) {
@@ -559,6 +619,9 @@ void Guard<kMode>::TearDown() const
     if (!has_object()) {
         LOG(FATAL) << "TearDown on key " << key() << ", which holds no object";
     }
+    if (handed_out_ && route_->observer_ != nullptr) {
+        route_->observer_->OnBeforeTearDown(*this);
+    }
     route_->TearDownLocked(*slot_);
 }
 
@@ -584,6 +647,9 @@ class ObjectRoute::Cursor {
         using State = typename Guard<kMode>::State;
 
         const std::string& key() const { return slot_.key(); }
+        [[nodiscard]] bool BelongsTo(const ObjectRoute& route) const noexcept {
+            return route_ == &route;
+        }
         Generation generation() const { return slot_.record_->generation; }
         ObjectRef ref() const { return {key(), generation()}; }
         Metadata& metadata() const { return slot_.record_->metadata; }
@@ -597,7 +663,9 @@ class ObjectRoute::Cursor {
 
        private:
         friend class Cursor;
-        explicit Object(KeySlot& slot) : slot_(slot) {}
+        Object(const ObjectRoute* route, KeySlot& slot)
+            : route_(route), slot_(slot) {}
+        const ObjectRoute* route_;
         KeySlot& slot_;
     };
 
@@ -605,7 +673,9 @@ class ObjectRoute::Cursor {
 
     class Iterator {
        public:
-        Object operator*() const { return Object(*cursor_->current_); }
+        Object operator*() const {
+            return Object(&cursor_->route_, *cursor_->current_);
+        }
         Iterator& operator++() {
             cursor_->Advance();
             return *this;
@@ -805,13 +875,11 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
     const Generation generation =
         next_generation_.fetch_add(1, std::memory_order_relaxed);
     ObjectMetadata& metadata =
-        slot.record_.emplace(generation, std::forward<Args>(metadata_args)...)
+        slot.record_
+            .emplace(generation, slot.key(),
+                     std::forward<Args>(metadata_args)...)
             .metadata;
     slot.state_.fetch_or(KeySlot::kOccupied, std::memory_order_relaxed);
-    if (metadata.user_key != slot.key()) {
-        LOG(FATAL) << "Publish under key " << slot.key()
-                   << " of an object keyed " << metadata.user_key;
-    }
     if (!metadata.group_id.empty()) {
         // AddMember returns null only for an empty group_id.
         auto lease = groups_.AddMember(metadata.group_id, slot.key());

@@ -3,8 +3,9 @@
 // ObjectMetadata: the per-object metadata envelope.
 //
 // Moved out of MasterService so the service and the per-object metadata
-// module share one definition. The envelope owns the object identity, the
-// authoritative read lease and the soft-pin state.
+// module share one definition. The envelope owns the object's content, the
+// authoritative read lease and the soft-pin state; its tenant and key are
+// owned by the Namespace and route::KeySlot that hold it.
 // The object's content and the replicas holding it live in the envelope's
 // single ObjectPart.
 //
@@ -22,10 +23,13 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <boost/container/small_vector.hpp>
 
 #include "common/heap_optional.h"
 #include "lease.h"
@@ -33,7 +37,6 @@
 #include "mutex.h"
 #include "object_part.h"
 #include "replica.h"
-#include "tenant_id.h"
 #include "types.h"
 
 namespace mooncake {
@@ -60,13 +63,49 @@ struct ObjectMetadata {
     // RAII-style metric management
     ~ObjectMetadata() {
         MasterMetricManager::instance().dec_key_count(1);
+        MasterMetricManager::instance().dec_key_group(key_group, TotalLength());
         if (soft_pin_timeout) {
             MasterMetricManager::instance().dec_soft_pin_key_count(1);
         }
     }
 
+    // Non-owning key view passed by ObjectRoute::PublishLocked so key-group
+    // classification and RAII metric accounting stay in ObjectMetadata without
+    // duplicating the key string.
+    struct KeyView {
+        std::string_view value;
+    };
+
     ObjectMetadata() = delete;
 
+    ObjectMetadata(KeyView key_, const UUID& client_id_,
+                   const std::chrono::system_clock::time_point put_start_time_,
+                   size_t value_length, std::vector<Replica>&& reps,
+                   std::optional<std::chrono::system_clock::time_point>
+                       committed_soft_pin_timeout = std::nullopt,
+                   bool enable_hard_pin = false,
+                   ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
+                   std::string group_id_ = "",
+                   std::string residency_affinity_id_ = "")
+        : client_id(client_id_),
+          put_start_time(put_start_time_),
+          group_id(std::move(group_id_)),
+          residency_affinity_id(std::move(residency_affinity_id_)),
+          data_type(data_type_),
+          key_group(
+              MasterMetricManager::instance().classify_key_group(key_.value)),
+          hard_pinned(enable_hard_pin),
+          soft_pin_timeout(std::move(committed_soft_pin_timeout)) {
+        parts_.emplace_back(value_length, std::move(reps));
+        MasterMetricManager::instance().inc_key_count(1);
+        MasterMetricManager::instance().inc_key_group(key_group, value_length);
+        if (soft_pin_timeout) {
+            MasterMetricManager::instance().inc_soft_pin_key_count(1);
+        }
+        MasterMetricManager::instance().observe_value_size(value_length);
+    }
+
+    // Standalone construction (e.g. unit tests outside a route).
     ObjectMetadata(const UUID& client_id_,
                    const std::chrono::system_clock::time_point put_start_time_,
                    size_t value_length, std::vector<Replica>&& reps,
@@ -74,25 +113,12 @@ struct ObjectMetadata {
                        committed_soft_pin_timeout = std::nullopt,
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
-                   std::string group_id_ = "", TenantId tenant_id_ = TenantId(),
-                   std::string user_key_ = {},
+                   std::string group_id_ = "",
                    std::string residency_affinity_id_ = "")
-        : client_id(client_id_),
-          put_start_time(put_start_time_),
-          data_type(data_type_),
-          group_id(std::move(group_id_)),
-          residency_affinity_id(std::move(residency_affinity_id_)),
-          tenant_id(std::move(tenant_id_)),
-          user_key(std::move(user_key_)),
-          soft_pin_timeout(std::move(committed_soft_pin_timeout)),
-          hard_pinned(enable_hard_pin) {
-        parts_.emplace_back(value_length, std::move(reps));
-        MasterMetricManager::instance().inc_key_count(1);
-        if (soft_pin_timeout) {
-            MasterMetricManager::instance().inc_soft_pin_key_count(1);
-        }
-        MasterMetricManager::instance().observe_value_size(value_length);
-    }
+        : ObjectMetadata(KeyView{}, client_id_, put_start_time_, value_length,
+                         std::move(reps), std::move(committed_soft_pin_timeout),
+                         enable_hard_pin, data_type_, std::move(group_id_),
+                         std::move(residency_affinity_id_)) {}
 
     ObjectMetadata(const ObjectMetadata&) = delete;
     ObjectMetadata& operator=(const ObjectMetadata&) = delete;
@@ -103,11 +129,8 @@ struct ObjectMetadata {
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
-    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
     const std::string group_id;
     const std::string residency_affinity_id;
-    const TenantId tenant_id;
-    const std::string user_key;
 
     // Committed attribution only; protected by the key's lock.
     std::string session_id;
@@ -146,6 +169,11 @@ struct ObjectMetadata {
     }
 
     mutable SpinLock lock;
+    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    const uint8_t key_group;
+    const bool hard_pinned{false};  // immutable, set at creation
+    bool memory_cache_total_accounted{false};
+    bool disk_cache_total_accounted{false};
     // Authoritative lease: ungrouped objects own one; grouped objects share
     // the group's. Never null after construction.
     mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =
@@ -157,9 +185,6 @@ struct ObjectMetadata {
     // carry a generation token, so a stale End from the same client cannot
     // otherwise be distinguished from the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
-    const bool hard_pinned{false};  // immutable, set at creation
-    bool memory_cache_total_accounted{false};
-    bool disk_cache_total_accounted{false};
 
     struct DynamicReplicaRecord {
         std::chrono::system_clock::time_point created_at;
@@ -169,42 +194,88 @@ struct ObjectMetadata {
         bool complete{false};
     };
 
-    std::unordered_map<ReplicaID, DynamicReplicaRecord> dynamic_replicas;
-    std::chrono::steady_clock::time_point dynamic_replication_recreate_after{};
+    // Invalidated by a later Mark, Forget, Set, or Reclaim on this object:
+    // those calls may free the state. Use it only under the object lock,
+    // before the next mutation.
+    const std::unordered_map<ReplicaID, DynamicReplicaRecord>& DynamicReplicas()
+        const {
+        static const std::unordered_map<ReplicaID, DynamicReplicaRecord> kEmpty;
+        return dynamic_replica_state_ ? dynamic_replica_state_->replicas
+                                      : kEmpty;
+    }
+
+    // True while a replica record or a still-active recreate deadline is
+    // stored on the heap.
+    bool HasDynamicReplicaState() const {
+        return static_cast<bool>(dynamic_replica_state_);
+    }
 
     void MarkDynamicReplica(ReplicaID replica_id, DynamicReplicaRecord record) {
-        dynamic_replicas[replica_id] = std::move(record);
+        EnsureDynamicReplicaState().replicas[replica_id] = std::move(record);
     }
 
     void MarkDynamicReplicasComplete(
         const std::vector<ReplicaID>& replica_ids) {
+        if (!dynamic_replica_state_) {
+            return;
+        }
+        auto& replicas = dynamic_replica_state_->replicas;
         for (const auto& replica_id : replica_ids) {
-            auto it = dynamic_replicas.find(replica_id);
-            if (it != dynamic_replicas.end()) {
+            auto it = replicas.find(replica_id);
+            if (it != replicas.end()) {
                 it->second.complete = true;
             }
         }
     }
 
     size_t ForgetDynamicReplicas(const std::vector<ReplicaID>& replica_ids) {
+        if (!dynamic_replica_state_) {
+            return 0;
+        }
+        auto& replicas = dynamic_replica_state_->replicas;
         size_t forgotten = 0;
         for (const auto& replica_id : replica_ids) {
-            forgotten += dynamic_replicas.erase(replica_id);
+            forgotten += replicas.erase(replica_id);
         }
+        // erase() leaves the map's buckets behind. Drop them when the map is
+        // empty, and drop the deadline too once it has expired.
+        ReleaseDynamicReplicaStateIfIdle(std::chrono::steady_clock::now(),
+                                         /*discard_buckets=*/true);
         return forgotten;
     }
 
-    size_t DynamicReplicaCount() const { return dynamic_replicas.size(); }
+    size_t DynamicReplicaCount() const {
+        return dynamic_replica_state_ ? dynamic_replica_state_->replicas.size()
+                                      : 0;
+    }
 
     bool DynamicReplicationRecreateBlocked(
         std::chrono::steady_clock::time_point now) const {
-        return now < dynamic_replication_recreate_after;
+        const auto recreate_after =
+            dynamic_replica_state_ ? dynamic_replica_state_->recreate_after
+                                   : std::chrono::steady_clock::time_point{};
+        return now < recreate_after;
     }
 
     void SetDynamicReplicationRecreateAfter(
         std::chrono::steady_clock::time_point deadline) {
-        dynamic_replication_recreate_after =
-            std::max(dynamic_replication_recreate_after, deadline);
+        if (!dynamic_replica_state_) {
+            if (deadline == std::chrono::steady_clock::time_point{}) {
+                return;
+            }
+            dynamic_replica_state_.emplace();
+        }
+        auto& recreate_after = dynamic_replica_state_->recreate_after;
+        recreate_after = std::max(recreate_after, deadline);
+        ReleaseDynamicReplicaStateIfIdle(std::chrono::steady_clock::now(),
+                                         /*discard_buckets=*/false);
+    }
+
+    // Drops an empty state whose recreate deadline has expired. A deadline
+    // still in the future is kept. Call under the object's exclusive lock.
+    void ReclaimExpiredDynamicReplicaState(
+        std::chrono::steady_clock::time_point now) {
+        ReleaseDynamicReplicaStateIfIdle(now, /*discard_buckets=*/false);
     }
 
     // Read under the owner's shared lock, change under its exclusive lock. A
@@ -510,7 +581,45 @@ struct ObjectMetadata {
     }
 
    private:
-    std::vector<ObjectPart> parts_;
+    // Heap node for dynamic replication. Empty while the key has no replica
+    // record and no recreate deadline that is still in the future.
+    struct DynamicReplicaState {
+        std::unordered_map<ReplicaID, DynamicReplicaRecord> replicas;
+        std::chrono::steady_clock::time_point recreate_after{};
+    };
+    HeapOptional<DynamicReplicaState> dynamic_replica_state_;
+
+    DynamicReplicaState& EnsureDynamicReplicaState() {
+        if (!dynamic_replica_state_) {
+            dynamic_replica_state_.emplace();
+        }
+        return *dynamic_replica_state_;
+    }
+
+    // Map must be empty. An expired or unset deadline frees the node. A
+    // deadline still in the future stays; discard_buckets replaces the map
+    // so buckets left by erase() are freed.
+    void ReleaseDynamicReplicaStateIfIdle(
+        std::chrono::steady_clock::time_point now, bool discard_buckets) {
+        if (!dynamic_replica_state_ ||
+            !dynamic_replica_state_->replicas.empty()) {
+            return;
+        }
+        const auto deadline = dynamic_replica_state_->recreate_after;
+        if (now < deadline) {
+            if (!discard_buckets) {
+                return;
+            }
+            dynamic_replica_state_.reset();
+            dynamic_replica_state_.emplace();
+            dynamic_replica_state_->recreate_after = deadline;
+            return;
+        }
+        dynamic_replica_state_.reset();
+    }
+
+    // The first part sits in the object itself: every object has one today.
+    boost::container::small_vector<ObjectPart, 1> parts_;
 };
 
 }  // namespace mooncake
