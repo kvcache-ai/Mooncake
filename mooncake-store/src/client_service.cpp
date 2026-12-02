@@ -2198,6 +2198,19 @@ bool Client::RedirectToHotCache(const std::string& key,
     return true;
 }
 
+ErrorCode Client::ReadColdStagingChunk(const std::string& endpoint,
+                                       uint64_t address, void* destination,
+                                       size_t size) {
+    Replica::Descriptor source;
+    MemoryDescriptor memory;
+    memory.buffer_descriptor.buffer_address_ = address;
+    memory.buffer_descriptor.size_ = size;
+    memory.buffer_descriptor.transport_endpoint_ = endpoint;
+    source.descriptor_variant = std::move(memory);
+    std::vector<Slice> slices{Slice{destination, size}};
+    return TransferRead(source, slices);
+}
+
 tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
                                           std::vector<Slice>& slices,
                                           const ReplicateConfig& config) {
