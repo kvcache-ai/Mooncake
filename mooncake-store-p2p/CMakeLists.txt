@@ -5,8 +5,8 @@ if(STORE_USE_REDIS AND NOT TARGET Mooncake::hiredis)
     mooncake_provide_hiredis(REQUIRED)
 endif()
 
-if(NOT TARGET transfer_engine)
-    message(FATAL_ERROR "WITH_STORE_P2P=ON requires WITH_TE=ON")
+if(NOT WITH_TE)
+    include_directories("${PROJECT_SOURCE_DIR}/mooncake-transfer-engine/include")
 endif()
 
 set(MOONCAKE_STORE_P2P_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
