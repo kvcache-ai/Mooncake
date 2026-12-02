@@ -95,6 +95,7 @@ def load_kernel(arch):
                         "asc",
                         str(source),
                         "-shared",
+                        "-fPIC",
                         "-O2",
                         "-o",
                         str(temporary),
