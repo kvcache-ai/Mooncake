@@ -680,3 +680,11 @@ transfer-engine-bench-tuning
 
 completion-notification
 :::
+
+## Classic TCP synchronous batch windows
+
+:::{toctree}
+:maxdepth: 1
+
+tcp-batch-windows
+:::

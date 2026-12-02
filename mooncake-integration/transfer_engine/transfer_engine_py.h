@@ -374,6 +374,7 @@ class TransferEnginePy {
     std::unordered_set<char *> large_buffer_list_;
     std::unordered_map<std::string, Transport::SegmentHandle> handle_map_;
     bool auto_discovery_;
+    bool tcp_window_enabled_ = false;
 
     uint64_t transfer_timeout_nsec_;
 };
