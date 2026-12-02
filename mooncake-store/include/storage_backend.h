@@ -345,6 +345,14 @@ struct FileStorageConfig {
     uint32_t client_buffer_gc_interval_seconds = 1;
     uint64_t client_buffer_gc_ttl_ms = 5000;
 
+    // Opt-in (#5458 Track 2): share completed whole-object foreground
+    // LOCAL_DISK read payloads with best-effort promotion so overlapping
+    // Get + Promotion perform one physical SSD read instead of two.
+    bool enable_foreground_read_promotion_reuse = false;
+    // Hard byte cap on transient unconsumed foreground-read handoff
+    // batches retained for promotion reuse.
+    int64_t promotion_reuse_max_bytes = 64 * kMB;
+
     // Use io_uring for file I/O instead of POSIX pread/pwrite
     bool use_uring = false;
 
