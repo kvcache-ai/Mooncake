@@ -21,6 +21,7 @@
 
 #include <cassert>
 #include <memory>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <random>
@@ -36,6 +37,11 @@ namespace mooncake {
 namespace {
 
 constexpr uintptr_t kHccsDeviceMemAlignment = 2 * 1024 * 1024;
+
+bool ValidLocalMemoryRange(uintptr_t address, size_t length) {
+    return length != 0 &&
+           length <= std::numeric_limits<uintptr_t>::max() - address;
+}
 
 // Avoid aclrtGetDevice on a thread with no context. Registration routing can
 // still select an engine for such background submitters.
@@ -281,41 +287,51 @@ int AscendDirectTransport::allocateLocalSegmentID() {
 }
 
 int32_t AscendDirectTransport::resolveLocalEngine(
-    const TransferRequest& request,
+    const TransferRequest& request, const SegmentDesc* local_desc,
     std::optional<int32_t>& caller_engine) const {
     // A non-agent transport has one engine, regardless of its ACL device id.
     if (!agent_mode_) return 0;
-    const int32_t engine = local_memory_routing_.Resolve(
-        reinterpret_cast<uintptr_t>(request.source), request.length,
-        [&caller_engine] {
-            // Cache negative results too. Single-engine ranges never call this.
-            if (!caller_engine.has_value()) {
-                caller_engine = CurrentEngineIfBound();
+    const auto address = reinterpret_cast<uintptr_t>(request.source);
+    if (!ValidLocalMemoryRange(address, request.length)) return -1;
+    const auto valid_engine = [this](int32_t engine) {
+        return engine >= 0 &&
+               static_cast<size_t>(engine) < local_engine_contexts_.size();
+    };
+    if (local_desc != nullptr) {
+        const auto& buffers = local_desc->buffers;
+        const auto& index = local_desc->buffer_range_index;
+        if (!index.overlaps() && index.size() == buffers.size()) {
+            const int found = index.findCovering(address, request.length);
+            if (found >= 0) {
+                const int32_t engine = buffers[found].device_id;
+                return valid_engine(engine) ? engine : -1;
             }
-            return *caller_engine;
-        });
-    return engine >= 0 &&
-                   static_cast<size_t>(engine) < local_engine_contexts_.size()
-               ? engine
-               : -1;
-}
-
-void AscendDirectTransport::recordLocalMemoryRouting(const BufferDesc& buffer,
-                                                     bool all_engines,
-                                                     bool use_buffer_pool) {
-    if (!agent_mode_) return;
-    std::vector<int32_t> engines;
-    // The pool stages host data inside the selected engine, so unlike direct
-    // registration its caller buffer can be submitted through any local engine.
-    if (all_engines || use_buffer_pool) {
-        for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
-            engines.push_back(static_cast<int32_t>(i));
         }
-    } else {
-        engines.push_back(buffer.device_id);
+
+        bool overlaps = false;
+        for (const auto& buffer : buffers) {
+            // Duplicate aliases and nested ranges cannot use findCovering.
+            // Match RDMA's original-order scan and use the first valid engine.
+            if (bufferCoversRange(buffer.addr, buffer.length, address,
+                                  request.length)) {
+                if (valid_engine(buffer.device_id)) return buffer.device_id;
+                overlaps = true;
+            } else if (buffer.length != 0) {
+                overlaps |= address >= buffer.addr
+                                ? address - buffer.addr < buffer.length
+                                : buffer.addr - address < request.length;
+            }
+        }
+        // A partial overlap or an unusable covering record is not an unknown
+        // buffer. Do not route a cross-registration span through caller TLS.
+        if (overlaps) return -1;
     }
-    local_memory_routing_.Add(buffer.addr, buffer.length, std::move(engines),
-                              buffer.device_id);
+
+    // Preserve the legacy caller-context contract only for unknown ranges.
+    // Cache negative results as well, and never share this cache across
+    // submits.
+    if (!caller_engine.has_value()) caller_engine = CurrentEngineIfBound();
+    return valid_engine(*caller_engine) ? *caller_engine : -1;
 }
 
 Status AscendDirectTransport::submitTransfer(
@@ -330,12 +346,18 @@ Status AscendDirectTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
+    // Copy only the shared_ptr under the metadata lock. All requests in this
+    // submit use the same immutable snapshot, without another routing table.
+    const auto local_desc =
+        agent_mode_ ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
+                    : std::shared_ptr<SegmentDesc>{};
     // Preflight every local range before publishing any task in this batch.
     std::vector<int32_t> engine_ids;
     engine_ids.reserve(entries.size());
     std::optional<int32_t> caller_engine;
     for (const auto& request : entries) {
-        const int32_t engine = resolveLocalEngine(request, caller_engine);
+        const int32_t engine =
+            resolveLocalEngine(request, local_desc.get(), caller_engine);
         if (engine < 0) {
             return Status::Context("Cannot resolve Ascend local memory engine");
         }
@@ -366,6 +388,9 @@ Status AscendDirectTransport::submitTransfer(
 
 Status AscendDirectTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
+    const auto local_desc =
+        agent_mode_ ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
+                    : std::shared_ptr<SegmentDesc>{};
     std::optional<int32_t> caller_engine;
     bool routing_failed = false;
     std::vector<Slice*> slice_list;
@@ -378,7 +403,8 @@ Status AscendDirectTransport::submitTransferTask(
         auto& request = *task.request;
         task.total_bytes = request.length;
         Slice* slice = getSliceCache().allocate();
-        const int32_t engine = resolveLocalEngine(request, caller_engine);
+        const int32_t engine =
+            resolveLocalEngine(request, local_desc.get(), caller_engine);
         routing_failed |= engine < 0;
         InitializeSlice(request, engine, &task, slice);
         task.slice_list.push_back(slice);
@@ -440,10 +466,6 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
                                                const std::string& location,
                                                bool remote_accessible,
                                                bool update_metadata) {
-    if (!AscendLocalMemoryRouting::ValidRange(reinterpret_cast<uintptr_t>(addr),
-                                              length)) {
-        return ERR_INVALID_ARGUMENT;
-    }
     aclrtContext saved_ctx = nullptr;
     if (aclrtGetCurrentContext(&saved_ctx) != ACL_ERROR_NONE) {
         LOG(ERROR) << "aclrtGetCurrentContext failed, errmsg: "
@@ -503,10 +525,8 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
                           "MC_ASCEND_BUFFER_POOL/ASCEND_BUFFER_POOL=0:0";
             return ERR_INVALID_ARGUMENT;
         }
-        const int32_t registration_engine = buffer_desc.device_id;
         // Register once per engine, keeping every handle under this address.
         // Publish the existing BufferDesc format once all engines are ready.
-        local_memory_routing_.Disable(reinterpret_cast<uintptr_t>(addr));
         int ret = transfer_executor_->registerMem(addr, length, mem_type, false,
                                                   remote_accessible, true);
         if (ret != 0) return ret;
@@ -515,12 +535,6 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
             metadata_->addLocalMemoryBuffer(buffer_desc, false);
         }
         ret = update_metadata ? metadata_->updateLocalSegmentDesc() : 0;
-        if (ret == 0) {
-            // buffer_desc.device_id was changed while publishing each alias;
-            // preserve the original registration device as the default route.
-            buffer_desc.device_id = registration_engine;
-            recordLocalMemoryRouting(buffer_desc, true, false);
-        }
         if (ret != 0) {
             for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
                 metadata_->removeLocalMemoryBuffer(
@@ -535,7 +549,6 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
         return ret;
     }
 
-    local_memory_routing_.Disable(reinterpret_cast<uintptr_t>(addr));
     const int register_ret = transfer_executor_->registerMem(
         addr, length, mem_type, transfer_executor_->getUseBufferPool(),
         remote_accessible);
@@ -546,9 +559,6 @@ int AscendDirectTransport::registerLocalMemory(void* addr, size_t length,
     const int ret =
         metadata_->addLocalMemoryBuffer(buffer_desc, update_metadata);
     if (ret == 0) {
-        recordLocalMemoryRouting(buffer_desc, false,
-                                 mem_type == adxl::MEM_HOST &&
-                                     transfer_executor_->getUseBufferPool());
         return 0;
     }
 
@@ -598,14 +608,10 @@ int AscendDirectTransport::unregisterLocalMemory(void* addr,
         }
     });
 
-    // Keep a disabled record on partial failure; retained handles are only
-    // for cleanup and must not be selected for another transfer.
-    local_memory_routing_.Disable(reinterpret_cast<uintptr_t>(addr));
     int ret = transfer_executor_->deregisterMem(addr);
     if (ret != 0) {
         return ret;
     }
-    local_memory_routing_.Remove(reinterpret_cast<uintptr_t>(addr));
     if (single_segment_) {
         // Multi-engine registrations share an address. Remove every record
         // before publishing, after all handles have been deregistered.

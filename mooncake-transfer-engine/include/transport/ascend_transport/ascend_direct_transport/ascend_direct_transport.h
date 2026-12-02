@@ -26,7 +26,6 @@
 #include "transport/transport.h"
 
 #include "slice_dispatcher.h"
-#include "local_memory_routing.h"
 #include "transfer_executor_base.h"
 #include <acl/acl.h>
 
@@ -76,9 +75,8 @@ class AscendDirectTransport : public Transport {
    private:
     int allocateLocalSegmentID();
     int32_t resolveLocalEngine(const TransferRequest& request,
+                               const SegmentDesc* local_desc,
                                std::optional<int32_t>& caller_engine) const;
-    void recordLocalMemoryRouting(const BufferDesc& buffer, bool all_engines,
-                                  bool use_buffer_pool);
 
     // Add one engine to segment desc
     int addEngineToSegmentDesc(int32_t device_id, aclrtContext context,
@@ -111,7 +109,6 @@ class AscendDirectTransport : public Transport {
     // aclrtGetDevice call at dispatcher start.
     std::vector<int32_t> local_engine_device_ids_;
 
-    AscendLocalMemoryRouting local_memory_routing_;
     std::unique_ptr<TransferExecutorBase> transfer_executor_;
     std::unique_ptr<ISliceDispatcher> dispatcher_;
 };

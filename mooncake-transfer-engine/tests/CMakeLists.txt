@@ -1,15 +1,5 @@
 set(WORKSPACE "${CMAKE_CURRENT_SOURCE_DIR}")
 
-# Ascend range routing has no CANN dependency and runs in host-only CI.
-add_executable(ascend_local_memory_routing_test
-               ${WORKSPACE}/ascend_local_memory_routing_test.cpp)
-target_include_directories(ascend_local_memory_routing_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(ascend_local_memory_routing_test PRIVATE gtest gtest_main
-                                                               pthread)
-add_test(NAME ascend_local_memory_routing_test
-         COMMAND ascend_local_memory_routing_test)
-
 add_executable(batch_submit_test ${WORKSPACE}/batch_submit_test.cpp)
 target_link_libraries(batch_submit_test PRIVATE transfer_engine gtest
                                                 gtest_main pthread)
