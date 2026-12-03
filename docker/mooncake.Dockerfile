@@ -13,6 +13,7 @@ ARG MOONCAKE_WORK_DIR=/workspace
 ARG MOONCAKE_DEPS_DIR=/opt/mooncake-deps
 ARG TORCH_WHEEL_DIR=${MOONCAKE_DEPS_DIR}/torch-wheels
 ARG PYTHON_WHEEL_DIR=${MOONCAKE_DEPS_DIR}/python-wheels
+ARG PYBIND11_SUBMODULE_PATH=extern/pybind11
 
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS system-deps
 
@@ -128,13 +129,14 @@ RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
 FROM system-deps AS pybind11-deps
 ARG GH_MIRROR
 ARG PYBIND11_COMMIT
+ARG PYBIND11_SUBMODULE_PATH
 COPY .gitmodules /tmp/.gitmodules
 # The host passes the gitlink so Git metadata stays out of the build context.
 RUN if ! printf '%s\n' "$PYBIND11_COMMIT" | grep -Exq '[0-9a-f]{40}'; then \
-        echo 'Pass the full extern/pybind11 commit as PYBIND11_COMMIT or use docker/build-mooncake.sh.' >&2; \
+        echo "Pass the full ${PYBIND11_SUBMODULE_PATH} commit as PYBIND11_COMMIT or use docker/build-mooncake.sh." >&2; \
         exit 1; \
     fi && \
-    pybind11_url=$(git config -f /tmp/.gitmodules --get submodule.extern/pybind11.url) && \
+    pybind11_url=$(git config -f /tmp/.gitmodules --get "submodule.${PYBIND11_SUBMODULE_PATH}.url") && \
     git init -q "$PYBIND11_DIR" && \
     cd "$PYBIND11_DIR" && \
     git remote add origin "${GH_MIRROR}${pybind11_url}" && \
@@ -154,7 +156,8 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
         -r "$PYTHON_WHEEL_DIR/build-requirements.txt" && \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/runtime" \
         --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
-COPY --from=pybind11-deps ${PYBIND11_DIR} ./extern/pybind11
+ARG PYBIND11_SUBMODULE_PATH
+COPY --from=pybind11-deps ${PYBIND11_DIR} ./${PYBIND11_SUBMODULE_PATH}
 ###############################################################################
 # Copy the source tree; all dependency downloads are defined above.
 ###############################################################################
