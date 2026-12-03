@@ -76,11 +76,9 @@ class RpcDrainGuard {
        private:
         static bool try_enter(State& state) {
             if (state.stopping.load(std::memory_order_acquire)) return false;
-            // Give the admission increment and the drain's stop/count
-            // snapshot one total order. Otherwise both sides can miss the
-            // other's update on weakly ordered machines.
-            state.inflight.fetch_add(1, std::memory_order_seq_cst);
-            if (state.stopping.load(std::memory_order_seq_cst)) {
+            state.inflight.fetch_add(1, std::memory_order_acq_rel);
+            // a drain that started between the two reads still sees this call
+            if (state.stopping.load(std::memory_order_acquire)) {
                 leave(state);
                 return false;
             }
@@ -98,21 +96,15 @@ class RpcDrainGuard {
         bool ok_;
     };
 
-    // Gate or un-gate admission of new ScopedCalls while bringing up or rolling
-    // back resources backing an RPC server.
-    void set_admitting(bool admitting) noexcept {
-        state_->stopping.store(!admitting, std::memory_order_seq_cst);
-    }
-
     // Bounded wait for in-flight calls; stops admitting new ones first.
     // Returns false on timeout: the caller must keep the shared pool alive
     // regardless (the registry already does), and the state itself stays
     // valid until the last ScopedCall lets go of it.
     bool drain_for(std::chrono::milliseconds timeout) {
-        state_->stopping.store(true, std::memory_order_seq_cst);
+        state_->stopping.store(true, std::memory_order_release);
         std::unique_lock lk(state_->mutex);
         return state_->cv.wait_for(lk, timeout, [&] {
-            return state_->inflight.load(std::memory_order_seq_cst) == 0;
+            return state_->inflight.load(std::memory_order_acquire) == 0;
         });
     }
 

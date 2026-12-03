@@ -8,7 +8,6 @@
 #include <thread>
 #include <stop_token>
 
-#include <asio/thread_pool.hpp>
 #include <gflags/gflags.h>
 #include <dlfcn.h>  // for dlsym (Python detection)
 #include <cstdlib>  // for atexit
@@ -45,7 +44,6 @@
 #include "config/distributed_storage_config.h"
 #include "config/rpc_protocol_config.h"
 #include "store_rpc_client_io_context.h"
-#include "offload_read_executor_config.h"
 #include "bool_parser.h"
 #include "client_auto_port_config.h"
 #include "config/cxl_segment_config.h"
@@ -93,126 +91,8 @@ DEFINE_int32(http_port, 9300,
              "(only effective when --enable_http_server=true).");
 
 namespace mooncake {
-
-class RealClient::OffloadReadThreadPool {
-   public:
-    explicit OffloadReadThreadPool(size_t thread_count) : pool_(0) {
-        const size_t count = std::max<size_t>(thread_count, 1);
-        workers_.reserve(count);
-        try {
-            for (size_t i = 0; i < count; ++i) {
-                workers_.emplace_back([this] { pool_.attach(); });
-            }
-        } catch (...) {
-            Stop();
-            throw;
-        }
-    }
-
-    ~OffloadReadThreadPool() { Stop(); }
-
-    OffloadReadThreadPool(const OffloadReadThreadPool &) = delete;
-    OffloadReadThreadPool &operator=(const OffloadReadThreadPool &) = delete;
-
-    asio::thread_pool::executor_type executor() noexcept {
-        return pool_.get_executor();
-    }
-
-    void Stop() noexcept {
-        pool_.stop();
-        for (auto &worker : workers_) {
-            if (worker.joinable()) {
-                worker.join();
-            }
-        }
-        workers_.clear();
-    }
-
-   private:
-    asio::thread_pool pool_;
-    std::vector<std::thread> workers_;
-};
-
-RealClient::OffloadReadThreadPool *RealClient::GetOrCreateOffloadReadPool() {
-    if (auto *fast = offload_read_pool_fast_.load(std::memory_order_acquire)) {
-        return fast;
-    }
-    std::lock_guard lock(offload_read_pool_mutex_);
-    if (!offload_read_pool_) {
-        const auto env_value = Environ::Process().Get(
-            FileStorageEnvironmentVariables::MOONCAKE_OFFLOAD_READ_IO_THREADS
-                .name);
-        const char *value = env_value ? env_value->c_str() : nullptr;
-        const auto configured = detail::ParseOffloadReadIoThreads(value);
-        const auto threads =
-            configured.value_or(detail::kDefaultOffloadReadIoThreads);
-        if (!configured) {
-            LOG(WARNING) << "Invalid MOONCAKE_OFFLOAD_READ_IO_THREADS; using "
-                         << threads << " threads";
-        }
-        try {
-            offload_read_pool_ =
-                std::make_unique<OffloadReadThreadPool>(threads);
-            offload_read_pool_fast_.store(offload_read_pool_.get(),
-                                          std::memory_order_release);
-        } catch (const std::exception &e) {
-            LOG(ERROR) << "Failed to initialize offload read thread pool: "
-                       << e.what();
-            return nullptr;
-        }
-    }
-    return offload_read_pool_.get();
-}
-
-void RealClient::StopOffloadReadPool() {
-    std::unique_ptr<OffloadReadThreadPool> pool;
-    {
-        std::lock_guard lock(offload_read_pool_mutex_);
-        offload_read_pool_fast_.store(nullptr, std::memory_order_release);
-        pool = std::move(offload_read_pool_);
-    }
-    if (pool) {
-        pool->Stop();
-    }
-}
-
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
-
-// Unconditionally hops execution back to the caller's executor even if the
-// coroutine's cancellation slot was signaled while blocked on a worker thread.
-// Unlike async_simple::coro::Yield{}, await_ready() does not short-circuit on
-// cancellation so unwinding and coro_rpc cleanup always run on the I/O thread.
-struct RescheduleOnExecutor {
-    async_simple::Executor *executor;
-
-    auto coAwait(async_simple::Executor *) const noexcept { return *this; }
-    bool await_ready() const noexcept { return executor == nullptr; }
-    bool await_suspend(std::coroutine_handle<> handle) const noexcept {
-        try {
-            return executor->schedule(std::move(handle));
-        } catch (...) {
-            return false;
-        }
-    }
-    void await_resume() const noexcept {}
-};
-
-bool CanUseLocalStreamingRestore(
-    const FileStorage *storage, const std::string &local_rpc_addr,
-    const std::string &target_rpc_addr,
-    const RealClient::LocalDiskOffloadObjects &objects) {
-    if (!storage || local_rpc_addr.empty() ||
-        target_rpc_addr != local_rpc_addr ||
-        !storage->SupportsLocalStreamingRead())
-        return false;
-    auto accelerators = device::GetAcceleratorRegistry().RuntimeAccelerators();
-    for (const auto &[key, slices] : objects)
-        for (const auto &slice : slices)
-            if (slice.size && accelerators.FindDeviceForPointer(slice.ptr))
-                return false;
-    return true;
-}
 
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
@@ -228,6 +108,22 @@ size_t GetNextSegmentSize(size_t remaining,
     const size_t balanced_size = DivideRoundUp(remaining, segment_count);
     return std::min(remaining,
                     DivideRoundUp(balanced_size, alignment) * alignment);
+}
+
+bool CanUseLocalStreamingRestore(
+    const FileStorage *storage, const std::string &local_rpc_addr,
+    const std::string &target_rpc_addr,
+    const RealClient::LocalDiskOffloadObjects &objects) {
+    if (!storage || local_rpc_addr.empty() ||
+        target_rpc_addr != local_rpc_addr ||
+        !storage->SupportsLocalStreamingRead())
+        return false;
+    auto accelerators = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    for (const auto &[key, slices] : objects)
+        for (const auto &slice : slices)
+            if (slice.size && accelerators.FindDeviceForPointer(slice.ptr))
+                return false;
+    return true;
 }
 
 bool IsHostStoreSegmentProtocol(const std::string &protocol) {
@@ -737,18 +633,11 @@ inline bool HasMemoryReplica(const std::vector<Replica::Descriptor> &replicas) {
 class RealClient::OffloadRestoreLease {
    public:
     OffloadRestoreLease(
-        std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight,
-        std::shared_ptr<Client> client,
-        std::shared_ptr<ClientRequester> requester,
-        std::shared_ptr<FileStorage> local_storage, std::string endpoint,
-        bool local_batch,
+        RealClient *owner, std::string endpoint, bool local_batch,
         std::optional<FileStorage::LocalBatchResult> local_owner,
         BatchGetOffloadObjectResponse response,
         std::chrono::steady_clock::time_point start_time)
-        : local_inflight_(std::move(local_inflight)),
-          client_(std::move(client)),
-          requester_(std::move(requester)),
-          local_storage_(std::move(local_storage)),
+        : owner_(owner),
           endpoint_(std::move(endpoint)),
           local_batch_(local_batch),
           local_owner_(std::move(local_owner)),
@@ -756,10 +645,12 @@ class RealClient::OffloadRestoreLease {
           start_time_(start_time) {}
 
     ~OffloadRestoreLease() {
-        if (local_batch_ || requester_ == nullptr) {
+        if (owner_ == nullptr || local_batch_ ||
+            owner_->client_requester_ == nullptr) {
             return;
         }
-        requester_->release_offload_buffer(endpoint_, response_.batch_id);
+        owner_->client_requester_->release_offload_buffer(endpoint_,
+                                                          response_.batch_id);
     }
 
     OffloadRestoreLease(const OffloadRestoreLease &) = delete;
@@ -768,7 +659,6 @@ class RealClient::OffloadRestoreLease {
     OffloadRestoreLease &operator=(OffloadRestoreLease &&) = delete;
 
     bool local_batch() const { return local_batch_; }
-    const std::shared_ptr<Client> &client() const { return client_; }
     BatchGetOffloadObjectResponse &response() { return response_; }
     const BatchGetOffloadObjectResponse &response() const { return response_; }
 
@@ -784,14 +674,7 @@ class RealClient::OffloadRestoreLease {
     }
 
    private:
-    // Member order matters on local_batch_: C++ destroys local_owner_ first
-    // (returning sub-allocations to pinned_restore_arena_allocator_), then
-    // local_storage_ (which owns the backing pinned_restore_arena_ memory),
-    // requester_, client_, and finally local_inflight_ to unblock drain_for().
-    std::unique_ptr<RpcDrainGuard::ScopedCall> local_inflight_;
-    std::shared_ptr<Client> client_;
-    std::shared_ptr<ClientRequester> requester_;
-    std::shared_ptr<FileStorage> local_storage_;
+    RealClient *owner_;
     std::string endpoint_;
     bool local_batch_;
     std::optional<FileStorage::LocalBatchResult> local_owner_;
@@ -1223,7 +1106,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     }
     // Reset the teardown latch so this instance can be torn down again.
     closed_.store(false, std::memory_order_release);
-    offload_rpc_drain_.set_admitting(true);
+    offload_rpc_drain_ = RpcDrainGuard{};
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
@@ -1285,12 +1168,11 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const std::string &hostname = local_hostname;
     bool user_specified_port = hasExplicitPort(hostname);
 
-    this->local_rpc_addr.clear();
-    this->offload_rpc_port_ = 0;
-
     if (user_specified_port) {
         // User specified port, no retry needed
         this->local_hostname = local_hostname;
+        this->local_rpc_addr = buildHostNameWithPort(
+            getHostNameWithoutPort(hostname), local_rpc_port);
         auto client_opt = mooncake::Client::Create(
             this->local_hostname, resolved_metadata_server, protocol,
             device_name, resolved_master_server_addr, transfer_engine,
@@ -1320,6 +1202,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             }
 
             this->local_hostname = buildHostNameWithPort(hostname, port);
+            this->local_rpc_addr =
+                buildHostNameWithPort(hostname, local_rpc_port);
             auto client_opt = mooncake::Client::Create(
                 this->local_hostname, resolved_metadata_server, protocol,
                 device_name, resolved_master_server_addr, transfer_engine,
@@ -1737,28 +1621,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
         LOG(INFO) << "Starting IPC server at " << ipc_socket_path_;
     }
-    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
-    const bool enable_kvcs = distributed_config.UsesKvcs();
-    FileStorageConfig file_storage_config;
-    if (enable_ssd_offload || enable_kvcs) {
-        file_storage_config = FileStorageConfig::FromEnvironment();
-        if (enable_kvcs) {
-            file_storage_config.storage_backend_type =
-                StorageBackendType::kDistributed;
-        }
-        if (!ssd_offload_path.empty()) {
-            file_storage_config.storage_filepath = ssd_offload_path;
-        }
-        if (!file_storage_config.Validate()) {
-            LOG(ERROR) << "Invalid FileStorageConfig during setup";
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
-    }
     if (enable_ssd_offload && start_offload_rpc_server) {
-        // Gate RPC admission while offload_rpc_server_ starts and file_storage_
-        // is constructed so incoming handlers never race with assigning
-        // file_storage_.
-        offload_rpc_drain_.set_admitting(false);
         // Start RPC server for offload operations (batch_get / release_buffer).
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
@@ -1780,7 +1643,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             LOG(ERROR) << "Failed to start offload RPC server: "
                        << err.message();
             offload_rpc_server_.reset();
-            offload_rpc_drain_.set_admitting(true);
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         offload_rpc_port_ = offload_rpc_server_->port();
@@ -1790,58 +1652,24 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    if ((enable_ssd_offload || enable_kvcs) && this->local_rpc_addr.empty()) {
-        this->local_rpc_addr = buildHostNameWithPort(
-            getHostNameWithoutPort(this->local_hostname), local_rpc_port);
-    }
+    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
+    const bool enable_kvcs = distributed_config.UsesKvcs();
     if (enable_ssd_offload || enable_kvcs) {
-        try {
-            file_storage_ = std::make_shared<FileStorage>(
-                file_storage_config, client_, this->local_rpc_addr,
-                client_->GetSsdMetricPtr());
-        } catch (const std::invalid_argument &e) {
-            LOG(ERROR) << "Invalid FileStorage parameters: " << e.what();
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            offload_rpc_drain_.set_admitting(true);
-            this->local_rpc_addr.clear();
-            this->offload_rpc_port_ = 0;
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        } catch (const std::exception &e) {
-            LOG(ERROR) << "Failed to construct FileStorage: " << e.what();
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            offload_rpc_drain_.set_admitting(true);
-            this->local_rpc_addr.clear();
-            this->offload_rpc_port_ = 0;
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        auto file_storage_config = FileStorageConfig::FromEnvironment();
+        if (enable_kvcs) {
+            file_storage_config.storage_backend_type =
+                StorageBackendType::kDistributed;
         }
-        offload_rpc_drain_.set_admitting(true);
+        if (!ssd_offload_path.empty()) {
+            file_storage_config.storage_filepath = ssd_offload_path;
+        }
+        file_storage_ = std::make_shared<FileStorage>(
+            file_storage_config, client_, this->local_rpc_addr,
+            client_->GetSsdMetricPtr());
         auto init_result = file_storage_->Init();
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
-            while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
-                LOG(WARNING) << "Waiting for in-flight offload RPCs after "
-                                "failed FileStorage init";
-            }
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            StopOffloadReadPool();
-            auto shutdown_result = file_storage_->Shutdown();
-            if (!shutdown_result) {
-                storage_shutdown_error_ = shutdown_result.error();
-            }
-            file_storage_.reset();
-            offload_rpc_drain_.set_admitting(true);
-            this->local_rpc_addr.clear();
-            this->offload_rpc_port_ = 0;
             return init_result;
         }
     }
@@ -2162,7 +1990,6 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         offload_rpc_server_->stop();
         offload_rpc_server_.reset();
     }
-    StopOffloadReadPool();
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     {
         std::lock_guard<std::mutex> heartbeat_lock(dummy_heartbeat_mutex_);
@@ -2272,8 +2099,6 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     sunrise_segment_ptrs_.clear();
 #endif
     local_hostname = "";
-    local_rpc_addr.clear();
-    offload_rpc_port_ = 0;
     device_name = "";
     protocol = "";
     auto shm_it = shm_contexts_.begin();
@@ -5497,7 +5322,13 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         void *dst = static_cast<char *>(buffer) + dst_offset;
         std::unordered_map<std::string, std::vector<Slice>> objects{
             {key, {{dst, size}}}};
-        bool use_pinned_restore = false;
+        if (can_use_pinned_restore_arena(endpoint, objects)) {
+            auto result = batch_get_into_offload_object_internal(
+                endpoint, objects, &read_range);
+            if (!result) return tl::unexpected(result.error());
+            return static_cast<int64_t>(size);
+        }
+
         bool tried_local_streaming = false;
         {
             RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
@@ -5506,10 +5337,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             }
             auto storage = file_storage_;
             auto client = client_;
-            use_pinned_restore =
-                can_use_pinned_restore_arena(storage.get(), endpoint, objects);
-            if (!use_pinned_restore &&
-                CanUseLocalStreamingRestore(storage.get(), local_rpc_addr,
+            if (CanUseLocalStreamingRestore(storage.get(), local_rpc_addr,
                                             endpoint, objects)) {
                 tried_local_streaming = true;
                 const TenantId tenant_id(client->tenant_id());
@@ -5532,14 +5360,6 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                 }
             }
         }
-        if (use_pinned_restore) {
-            auto result = batch_get_into_offload_object_internal(
-                endpoint, objects, &read_range,
-                /*allow_local_streaming=*/false);
-            if (!result) return tl::unexpected(result.error());
-            return static_cast<int64_t>(size);
-        }
-
         return partial_disk_read(
             [&](void *tmp_buf) -> tl::expected<void, ErrorCode> {
                 std::unordered_map<std::string, std::vector<Slice>> objects;
@@ -8352,7 +8172,7 @@ void RealClient::execute_session_local_disk_range_reads(
                 }
             }
         }
-        auto transfer = lease.client()->BatchTransferReadOffloadRanges(
+        auto transfer = client_->BatchTransferReadOffloadRanges(
             lease.response().transfer_engine_addr, remote_bases, remote_sizes,
             range_slices, range_offsets);
         if (!SessionBackendResultCountMatches(
@@ -10063,38 +9883,25 @@ async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
 RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
                                      const std::vector<int64_t> &sizes) {
     RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
-    if (!inflight.ok() || !file_storage_ || !client_) {
+    if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    auto *read_pool = GetOrCreateOffloadReadPool();
-    if (!read_pool) {
-        co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-
-    // Run blocking SSD I/O on this client's joinable OffloadReadThreadPool
-    // instead of ylt's detached process-wide global block pool, then hop back
-    // to rpc_exec unconditionally so cancellation/unwinding always finishes on
-    // the RPC I/O executor and StopOffloadReadPool() joins cleanly before
-    // FileStorage::Shutdown(). Same heap-owned state pattern as
+    // Run SSD I/O on a dedicated thread pool so the coro_rpc IO thread is
+    // free to handle ping and other RPCs. Same heap-owned state pattern as
     // batch_get_into_dummy_helper: the lambda captures only a raw pointer.
     struct CallState {
         std::vector<std::string> keys;
         std::vector<int64_t> sizes;
         std::shared_ptr<FileStorage> file_storage;
-        std::shared_ptr<Client> client;
     };
     auto state = std::make_unique<CallState>();
     state->keys = keys;
     state->sizes = sizes;
     state->file_storage = file_storage_;
-    state->client = client_;
     auto *s = state.get();
-    auto *rpc_exec = co_await async_simple::CurrentExecutor{};
     auto try_result = co_await coro_io::post(
-        [s]() { return s->file_storage->BatchGet(s->keys, s->sizes); },
-        read_pool->executor());
-    co_await RescheduleOnExecutor{rpc_exec};
+        [s]() { return s->file_storage->BatchGet(s->keys, s->sizes); });
     auto result = try_result.value();
     if (!result) {
         LOG(ERROR) << "Batch get offload object failed,err_code = "
@@ -10103,8 +9910,8 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
     }
     co_return BatchGetOffloadObjectResponse(
         result.value().batch_id, std::move(result.value().pointers),
-        state->client->GetSegmentEndpoint(),
-        state->file_storage->config_.client_buffer_gc_ttl_ms);
+        client_->GetSegmentEndpoint(),
+        file_storage_->config_.client_buffer_gc_ttl_ms);
 }
 
 async_simple::coro::Lazy<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
@@ -10113,12 +9920,7 @@ RealClient::batch_get_offload_object_ranges(
     const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &object_sizes) {
     RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
-    if (!inflight.ok() || !file_storage_ || !client_) {
-        co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-
-    auto *read_pool = GetOrCreateOffloadReadPool();
-    if (!read_pool) {
+    if (!inflight.ok()) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
@@ -10128,7 +9930,6 @@ RealClient::batch_get_offload_object_ranges(
         std::vector<int64_t> sizes;
         std::vector<int64_t> object_sizes;
         std::shared_ptr<FileStorage> file_storage;
-        std::shared_ptr<Client> client;
     };
     auto state = std::make_unique<CallState>();
     state->keys = keys;
@@ -10136,16 +9937,11 @@ RealClient::batch_get_offload_object_ranges(
     state->sizes = sizes;
     state->object_sizes = object_sizes;
     state->file_storage = file_storage_;
-    state->client = client_;
     auto *s = state.get();
-    auto *rpc_exec = co_await async_simple::CurrentExecutor{};
-    auto try_result = co_await coro_io::post(
-        [s]() {
-            return s->file_storage->BatchGetRanges(s->keys, s->offsets,
-                                                   s->sizes, s->object_sizes);
-        },
-        read_pool->executor());
-    co_await RescheduleOnExecutor{rpc_exec};
+    auto try_result = co_await coro_io::post([s]() {
+        return s->file_storage->BatchGetRanges(s->keys, s->offsets, s->sizes,
+                                               s->object_sizes);
+    });
     auto result = try_result.value();
     if (!result) {
         LOG(ERROR) << "Batch get offload object range failed, err_code = "
@@ -10154,8 +9950,8 @@ RealClient::batch_get_offload_object_ranges(
     }
     co_return BatchGetOffloadObjectResponse(
         result.value().batch_id, std::move(result.value().pointers),
-        state->client->GetSegmentEndpoint(),
-        state->file_storage->config_.client_buffer_gc_ttl_ms);
+        client_->GetSegmentEndpoint(),
+        file_storage_->config_.client_buffer_gc_ttl_ms);
 }
 
 bool RealClient::release_offload_buffer(uint64_t batch_id) {
@@ -10208,13 +10004,8 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         co_return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     }
 
-    if (!file_storage_ || !client_) {
-        LOG(ERROR) << "verify_disk_replica called but file_storage_ or client_ "
-                      "is null";
-        co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    auto *read_pool = GetOrCreateOffloadReadPool();
-    if (!read_pool) {
+    if (!file_storage_) {
+        LOG(ERROR) << "verify_disk_replica called but file_storage_ is null";
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     // The write path scopes offload files by the object's recorded tenant,
@@ -10263,105 +10054,99 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
         state->replica_ids = *request.replica_ids;
     }
     auto *s = state.get();
-    auto *rpc_exec = co_await async_simple::CurrentExecutor{};
-    auto try_result = co_await coro_io::post(
-        [s]() {
-            // 1 = present, 0 = the replica the reader failed on is no longer in
-            // the master's metadata (evicted here, or superseded by a
-            // replacement), 2 = the storage layer could not answer, the reader
-            // shipped no replica id to enforce, or the eviction did not go
-            // through.
-            std::vector<uint8_t> states;
-            states.reserve(s->raw_keys.size());
-            for (size_t i = 0; i < s->raw_keys.size(); ++i) {
-                auto exists = s->file_storage->Exists(s->scoped_keys[i]);
-                if (!exists) {
-                    states.push_back(2);
-                    continue;
-                }
-                if (*exists) {
-                    states.push_back(1);
-                    continue;
-                }
-                // A scoped miss is not proof of absence unless the probed scope
-                // is known to be the write scope (exact_scope). Otherwise, when
-                // the probe tenant is not "default", the file may sit under the
-                // default scope instead: with tenant isolation off every write
-                // lands there no matter what tenant the reader configured, and
-                // under isolation a different tenant's object can share the raw
-                // key. Either way the object the reader meant is
-                // indistinguishable from the one we would find, so report
-                // undetermined rather than evict a possibly healthy replica.
-                if (!s->exact_scope &&
-                    s->tenant_id != TenantId::Default().value()) {
-                    auto default_exists =
-                        s->file_storage->Exists(s->default_scoped_keys[i]);
-                    if (!default_exists || *default_exists) {
-                        states.push_back(2);
-                        continue;
-                    }
-                }
-                // The backing file is gone for good. The master scopes
-                // LOCAL_DISK eviction to the owning client, so the eviction has
-                // to happen on this side of the RPC, and it goes out under the
-                // probed tenant scope to hit the same master record the reader
-                // saw. The reader's replica id rides along as the precondition:
-                // the master evicts only if its current record is still that
-                // replica, so a replacement registered between the reader's
-                // query and this verify is left untouched (the reader
-                // re-queries and finds it). A reader that predates the id field
-                // gives us nothing to enforce, and a master that predates the
-                // conditional RPC answers with an unknown-handler error: both
-                // report undetermined rather than evict unconditionally.
-                // OBJECT_NOT_FOUND is the goal state too: the metadata is
-                // already gone.
-                if (s->replica_ids.size() <= i) {
-                    states.push_back(2);
-                    continue;
-                }
-                auto evicted = s->client->EvictDiskReplicaIfCurrent(
-                    s->raw_keys[i], s->tenant_id, ReplicaType::LOCAL_DISK,
-                    s->replica_ids[i]);
-                if (!evicted) {
-                    if (evicted.error() == ErrorCode::OBJECT_NOT_FOUND) {
-                        states.push_back(0);
-                        continue;
-                    }
-                    LOG(WARNING)
-                        << "Owner-side conditional eviction of dangling "
-                           "LOCAL_DISK replica failed for key="
-                        << s->raw_keys[i] << ": " << toString(evicted.error());
-                    states.push_back(2);
-                    continue;
-                }
-                if (*evicted) {
-                    LOG(WARNING)
-                        << "Owner evicted its dangling LOCAL_DISK replica "
-                           "for key="
-                        << s->raw_keys[i]
-                        << " after a reader's verify request found the "
-                           "backing file gone";
-                } else {
-                    LOG(INFO) << "Owner skipped the eviction of its LOCAL_DISK "
-                                 "replica for key="
-                              << s->raw_keys[i]
-                              << ": the master's current record is a different "
-                                 "replica, left untouched";
-                }
-                states.push_back(0);
+    auto try_result = co_await coro_io::post([s]() {
+        // 1 = present, 0 = the replica the reader failed on is no longer in
+        // the master's metadata (evicted here, or superseded by a
+        // replacement), 2 = the storage layer could not answer, the reader
+        // shipped no replica id to enforce, or the eviction did not go
+        // through.
+        std::vector<uint8_t> states;
+        states.reserve(s->raw_keys.size());
+        for (size_t i = 0; i < s->raw_keys.size(); ++i) {
+            auto exists = s->file_storage->Exists(s->scoped_keys[i]);
+            if (!exists) {
+                states.push_back(2);
+                continue;
             }
-            return states;
-        },
-        read_pool->executor());
-    co_await RescheduleOnExecutor{rpc_exec};
+            if (*exists) {
+                states.push_back(1);
+                continue;
+            }
+            // A scoped miss is not proof of absence unless the probed scope
+            // is known to be the write scope (exact_scope). Otherwise, when
+            // the probe tenant is not "default", the file may sit under the
+            // default scope instead: with tenant isolation off every write
+            // lands there no matter what tenant the reader configured, and
+            // under isolation a different tenant's object can share the raw
+            // key. Either way the object the reader meant is indistinguishable
+            // from the one we would find, so report undetermined rather than
+            // evict a possibly healthy replica.
+            if (!s->exact_scope &&
+                s->tenant_id != TenantId::Default().value()) {
+                auto default_exists =
+                    s->file_storage->Exists(s->default_scoped_keys[i]);
+                if (!default_exists || *default_exists) {
+                    states.push_back(2);
+                    continue;
+                }
+            }
+            // The backing file is gone for good. The master scopes LOCAL_DISK
+            // eviction to the owning client, so the eviction has to happen on
+            // this side of the RPC, and it goes out under the probed tenant
+            // scope to hit the same master record the reader saw. The reader's
+            // replica id rides along as the precondition: the master evicts
+            // only if its current record is still that replica, so a
+            // replacement registered between the reader's query and this
+            // verify is left untouched (the reader re-queries and finds it).
+            // A reader that predates the id field gives us nothing to enforce,
+            // and a master that predates the conditional RPC answers with an
+            // unknown-handler error: both report undetermined rather than
+            // evict unconditionally. OBJECT_NOT_FOUND is the goal state too:
+            // the metadata is already gone.
+            if (s->replica_ids.size() <= i) {
+                states.push_back(2);
+                continue;
+            }
+            auto evicted = s->client->EvictDiskReplicaIfCurrent(
+                s->raw_keys[i], s->tenant_id, ReplicaType::LOCAL_DISK,
+                s->replica_ids[i]);
+            if (!evicted) {
+                if (evicted.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                    states.push_back(0);
+                    continue;
+                }
+                LOG(WARNING)
+                    << "Owner-side conditional eviction of dangling "
+                       "LOCAL_DISK replica failed for key="
+                    << s->raw_keys[i] << ": " << toString(evicted.error());
+                states.push_back(2);
+                continue;
+            }
+            if (*evicted) {
+                LOG(WARNING) << "Owner evicted its dangling LOCAL_DISK replica "
+                                "for key="
+                             << s->raw_keys[i]
+                             << " after a reader's verify request found the "
+                                "backing file gone";
+            } else {
+                LOG(INFO) << "Owner skipped the eviction of its LOCAL_DISK "
+                             "replica for key="
+                          << s->raw_keys[i]
+                          << ": the master's current record is a different "
+                             "replica, left untouched";
+            }
+            states.push_back(0);
+        }
+        return states;
+    });
     co_return VerifyDiskReplicaResponse(std::move(try_result.value()));
 }
 
 bool RealClient::can_use_pinned_restore_arena(
-    const FileStorage *storage, const std::string &target_rpc_service_addr,
+    const std::string &target_rpc_service_addr,
     const std::unordered_map<std::string, std::vector<Slice>> &objects) const {
-    if (local_rpc_addr.empty() || target_rpc_service_addr != local_rpc_addr ||
-        !storage || !storage->HasPinnedRestoreArena()) {
+    if (!file_storage_ || target_rpc_service_addr != local_rpc_addr ||
+        !file_storage_->HasPinnedRestoreArena()) {
         return false;
     }
     auto accelerators = device::GetAcceleratorRegistry().RuntimeAccelerators();
@@ -10393,33 +10178,11 @@ RealClient::restore_offload_objects(
     }
     offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
     const auto start_time = std::chrono::steady_clock::now();
-    auto local_inflight =
-        std::make_unique<RpcDrainGuard::ScopedCall>(offload_rpc_drain_);
-    if (!local_inflight->ok()) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    auto client = client_;
-    auto requester = client_requester_;
-    std::shared_ptr<FileStorage> local_storage;
-    if (allow_pinned) {
-        local_storage = file_storage_;
-    }
-    if (!client) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
     const bool local_batch =
         allow_pinned &&
-        can_use_pinned_restore_arena(local_storage.get(),
-                                     target_rpc_service_addr, objects);
-    if (!local_batch) {
-        local_storage.reset();
-        local_inflight.reset();
-        if (!requester) {
-            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-        }
-    }
+        can_use_pinned_restore_arena(target_rpc_service_addr, objects);
 
-    const TenantId tenant_id(client->tenant_id());
+    const TenantId tenant_id(client_->tenant_id());
     std::vector<std::string> storage_keys;
     storage_keys.reserve(keys.size());
     for (const auto &key : keys) {
@@ -10431,26 +10194,26 @@ RealClient::restore_offload_objects(
         [&]() -> tl::expected<BatchGetOffloadObjectResponse, ErrorCode> {
         if (!local_batch) {
             if (value_offsets != nullptr) {
-                return requester->batch_get_offload_object_ranges(
+                return client_requester_->batch_get_offload_object_ranges(
                     target_rpc_service_addr, storage_keys, *value_offsets,
                     restore_sizes, *object_sizes);
             }
-            return requester->batch_get_offload_object(
+            return client_requester_->batch_get_offload_object(
                 target_rpc_service_addr, storage_keys, restore_sizes);
         }
         auto result =
             value_offsets != nullptr
-                ? local_storage->BatchGetLocalRanges(
+                ? file_storage_->BatchGetLocalRanges(
                       storage_keys, *value_offsets, restore_sizes,
                       *object_sizes)
-                : local_storage->BatchGetLocal(storage_keys, restore_sizes);
+                : file_storage_->BatchGetLocal(storage_keys, restore_sizes);
         if (!result) {
             return tl::unexpected(result.error());
         }
         local_owner.emplace(std::move(result.value()));
         return BatchGetOffloadObjectResponse(0,
                                              std::move(local_owner->pointers),
-                                             client->GetSegmentEndpoint(), 0);
+                                             client_->GetSegmentEndpoint(), 0);
     }();
     if (!response) {
         LOG(ERROR) << "Batch get offload object failed with error: "
@@ -10459,9 +10222,8 @@ RealClient::restore_offload_objects(
     }
 
     auto lease = std::make_unique<OffloadRestoreLease>(
-        std::move(local_inflight), std::move(client), std::move(requester),
-        std::move(local_storage), target_rpc_service_addr, local_batch,
-        std::move(local_owner), std::move(*response), start_time);
+        this, target_rpc_service_addr, local_batch, std::move(local_owner),
+        std::move(*response), start_time);
     if (lease->response().pointers.size() != keys.size()) {
         LOG(ERROR) << "Pointer count mismatch from owner: expected="
                    << keys.size()
@@ -10509,10 +10271,6 @@ RealClient::batch_get_into_offload_object_internal(
         sizes.emplace_back(storage_size);
     }
 
-    // Enter offload_rpc_drain_ before touching local_rpc_addr or file_storage_.
-    // Non-local endpoints immediately exit the guard, and any loopback RPC
-    // fallback acquires its own guard on the server handler after
-    // local_inflight has exited scope.
     if (allow_local_streaming) {
         RpcDrainGuard::ScopedCall local_inflight(offload_rpc_drain_);
         if (!local_inflight.ok()) {
@@ -10563,7 +10321,7 @@ RealClient::batch_get_into_offload_object_internal(
         return tl::unexpected(restored.error());
     }
     auto &lease = **restored;
-    auto result = lease.client()->BatchGetOffloadObject(
+    auto result = client_->BatchGetOffloadObject(
         lease.response().transfer_engine_addr, keys, lease.response().pointers,
         objects,
         lease.local_batch() ? OffloadBufferAccess::kLocalAddress

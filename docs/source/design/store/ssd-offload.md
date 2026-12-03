@@ -140,15 +140,6 @@ caller's destinations, bypassing loopback offload RPCs and TransferEngine
 copies. Whole objects and ranges can exceed the staging arena. The default is
 disabled.
 
-`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client offload RPC
-worker pool size (default 8, valid range 1–128), initialized lazily on first
-offload read/verify RPC (`batch_get_offload_object`,
-`batch_get_offload_object_ranges`, `verify_disk_replica`). It replaces the
-detached, process-wide `coro_io` global block pool with a work-stealing,
-per-client `asio::thread_pool` that is drained and joined before
-`FileStorage::Shutdown()`, keeping teardown lifecycle isolated and avoiding
-thread explosion in multi-client processes.
-
 Streaming read tuning knobs (validated when
 `MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` on `BucketStorageBackend`):
 

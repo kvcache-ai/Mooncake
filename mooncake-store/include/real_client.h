@@ -1033,7 +1033,7 @@ class RealClient : public PyClient {
         const std::vector<int64_t> *object_sizes = nullptr);
 
     bool can_use_pinned_restore_arena(
-        const FileStorage *storage, const std::string &target_rpc_service_addr,
+        const std::string &target_rpc_service_addr,
         const std::unordered_map<std::string, std::vector<Slice>> &objects)
         const;
 
@@ -1451,16 +1451,9 @@ class RealClient : public PyClient {
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
-    class OffloadReadThreadPool;
-    OffloadReadThreadPool *GetOrCreateOffloadReadPool();
-    void StopOffloadReadPool();
-
     std::mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
-    std::mutex offload_read_pool_mutex_;
-    std::unique_ptr<OffloadReadThreadPool> offload_read_pool_;
-    std::atomic<OffloadReadThreadPool *> offload_read_pool_fast_{nullptr};
     friend class RealClientShutdownTestPeer;
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
 
