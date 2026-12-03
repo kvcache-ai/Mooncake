@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -100,6 +101,17 @@ class HandshakeRpc {
         ~InflightGuard() { rpc_->LeaveHandler(); }
         HandshakeRpc *rpc_;
     };
+    struct RejectLogThrottle {
+        static constexpr int64_t kNeverLogged =
+            std::numeric_limits<int64_t>::min();
+
+        std::atomic<uint64_t> total{0};
+        std::atomic<uint64_t> last_logged_total{0};
+        std::atomic<int64_t> last_log_ns{kNeverLogged};
+
+        bool Record(uint64_t &total_out, uint64_t &suppressed_out);
+        void Reset();
+    };
 
     HandshakeLimits limits_;
     std::unique_ptr<HandshakeClientPool> pool_;
@@ -114,6 +126,8 @@ class HandshakeRpc {
     int inflight_ = 0;
     std::atomic<int> inflight_offload_{0};
     std::atomic<int> live_connections_{0};
+    RejectLogThrottle conn_reject_log_;
+    RejectLogThrottle concurrency_reject_log_;
 
     std::mutex callback_mu_;
     std::unordered_map<int, HandShakePlugin::OnReceiveCallBack> callbacks_;

@@ -41,6 +41,11 @@
 namespace mooncake {
 namespace {
 
+constexpr int64_t kRejectLogIntervalNs =
+    std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::seconds(5))
+        .count();
+
 enum class PayloadDecision { kOk, kTooLarge, kOverBudget };
 
 class HandshakeAdmission {
@@ -316,6 +321,9 @@ int HandshakeRpc::Start(uint16_t port, int sockfd, bool *fd_consumed) {
         listen->server = new HandshakeServer(config, std::move(acceptors));
     }
     listen->server->register_handler<&HandshakeRpc::process>(this);
+    port_ = port;
+    conn_reject_log_.Reset();
+    concurrency_reject_log_.Reset();
     // Before async_start. A rejected socket is closed without a connection
     // object, and its close callback is not invoked.
     listen->server->connection_admission([this] { return AdmitConnection(); },
@@ -328,18 +336,19 @@ int HandshakeRpc::Start(uint16_t port, int sockfd, bool *fd_consumed) {
     if (err) {
         LOG(ERROR) << "coro handshake listen failed: " << err.message();
         delete listen->server;
+        port_ = 0;
         offload_.reset();
         return ERR_SOCKET;
     }
     listen_ = std::move(listen);
-    port_ = port;
     running_ = true;
     LOG(INFO) << "coro handshake listening on port " << port_
               << " threads=" << limits_.threads
               << " offload_threads=" << limits_.offload_threads
               << " max_inflight_bytes=" << limits_.max_bytes
               << " max_frame=" << limits_.max_frame
-              << " max_connections=" << limits_.max_connections;
+              << " max_connections=" << limits_.max_connections
+              << " max_concurrency=" << limits_.max_concurrency;
     return 0;
 }
 
@@ -392,6 +401,34 @@ void HandshakeRpc::LeaveHandler() {
     if (inflight_ == 0) lifecycle_cv_.notify_all();
 }
 
+bool HandshakeRpc::RejectLogThrottle::Record(uint64_t &total_out,
+                                             uint64_t &suppressed_out) {
+    total.fetch_add(1, std::memory_order_relaxed);
+    const int64_t now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    int64_t last = last_log_ns.load(std::memory_order_relaxed);
+    if (last == kNeverLogged || now_ns - last >= kRejectLogIntervalNs) {
+        if (last_log_ns.compare_exchange_strong(last, now_ns,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+            total_out = total.load(std::memory_order_relaxed);
+            const uint64_t prev = last_logged_total.exchange(
+                total_out, std::memory_order_relaxed);
+            suppressed_out = total_out > prev ? (total_out - prev - 1) : 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+void HandshakeRpc::RejectLogThrottle::Reset() {
+    total.store(0, std::memory_order_relaxed);
+    last_logged_total.store(0, std::memory_order_relaxed);
+    last_log_ns.store(kNeverLogged, std::memory_order_relaxed);
+}
+
 bool HandshakeRpc::TryPermit() {
     int current = inflight_offload_.load(std::memory_order_relaxed);
     while (current < limits_.max_concurrency) {
@@ -399,6 +436,15 @@ bool HandshakeRpc::TryPermit() {
                 current, current + 1, std::memory_order_acq_rel)) {
             return true;
         }
+    }
+    uint64_t total = 0;
+    uint64_t suppressed = 0;
+    if (concurrency_reject_log_.Record(total, suppressed)) {
+        LOG(WARNING) << "coro handshake rejected request on port " << port_
+                     << " (busy): inflight_callbacks=" << current
+                     << " reached MC_HANDSHAKE_MAX_CONCURRENCY="
+                     << limits_.max_concurrency << " (rejected_total=" << total
+                     << ", suppressed=" << suppressed << ")";
     }
     return false;
 }
@@ -414,6 +460,15 @@ bool HandshakeRpc::AdmitConnection() {
                 current, current + 1, std::memory_order_acq_rel)) {
             return true;
         }
+    }
+    uint64_t total = 0;
+    uint64_t suppressed = 0;
+    if (conn_reject_log_.Record(total, suppressed)) {
+        LOG(WARNING) << "coro handshake rejected connection on port " << port_
+                     << ": active_connections=" << current
+                     << " reached MC_HANDSHAKE_MAX_CONNECTIONS="
+                     << limits_.max_connections << " (rejected_total=" << total
+                     << ", suppressed=" << suppressed << ")";
     }
     return false;
 }

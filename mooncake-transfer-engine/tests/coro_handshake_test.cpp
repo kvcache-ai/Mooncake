@@ -31,7 +31,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <future>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -832,5 +834,106 @@ TEST(CoroHandshake, OffloadThreadsCanBeConfiguredViaEnv) {
         RestoreEnv changed_offload("MC_HANDSHAKE_OFFLOAD_THREADS", "8");
         EXPECT_EQ(server.plugin().startDaemon(server.port(), -1),
                   ERR_INVALID_ARGUMENT);
+    }
+}
+
+namespace {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+class WarningCaptureSink : public google::LogSink {
+   public:
+    using google::LogSink::send;
+
+    WarningCaptureSink() { google::AddLogSink(this); }
+    ~WarningCaptureSink() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity severity, const char *, const char *, int,
+              const std::tm *, const char *message, size_t length) override {
+        if (severity != google::GLOG_WARNING) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        warnings_.emplace_back(message, length);
+    }
+
+    int CountContaining(const std::string &needle) {
+        std::lock_guard<std::mutex> lock(mu_);
+        int count = 0;
+        for (const auto &msg : warnings_) {
+            if (msg.find(needle) != std::string::npos) ++count;
+        }
+        return count;
+    }
+
+   private:
+    std::mutex mu_;
+    std::vector<std::string> warnings_;
+};
+#pragma GCC diagnostic pop
+}  // namespace
+
+TEST(CoroHandshake, RejectionWarningsAreRateLimited) {
+    {
+        RestoreEnv connections("MC_HANDSHAKE_MAX_CONNECTIONS", "1");
+        WarningCaptureSink sink;
+        CoroServer server;
+        server.Start();
+
+        auto first = mooncake::CreateCoroHandshakePlugin();
+        Json::Value response;
+        ASSERT_EQ(
+            first->sendProbe("127.0.0.1", server.port(), Object(), response),
+            0);
+
+        for (int i = 0; i < 3; ++i) {
+            auto extra = mooncake::CreateCoroHandshakePlugin();
+            EXPECT_EQ(extra->sendProbe("127.0.0.1", server.port(), Object(),
+                                       response),
+                      ERR_SOCKET);
+        }
+        EXPECT_EQ(sink.CountContaining("MC_HANDSHAKE_MAX_CONNECTIONS=1"), 1);
+    }
+
+    {
+        RestoreEnv concurrency("MC_HANDSHAKE_MAX_CONCURRENCY", "1");
+        WarningCaptureSink sink;
+        CoroServer server;
+        server.Start();
+
+        std::promise<void> release;
+        auto wait = release.get_future().share();
+        std::atomic<int> entered{0};
+        server.plugin().registerOnConnectionCallBack(
+            [&](const Json::Value &, Json::Value &local) {
+                entered.fetch_add(1);
+                wait.wait();
+                local = Object();
+                return 0;
+            });
+
+        auto active = std::async(std::launch::async, [&] {
+            Json::Value response;
+            return server.plugin().send("127.0.0.1", server.port(), Object(),
+                                        response);
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (entered.load() < 1 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (entered.load() < 1) {
+            release.set_value();
+            FAIL() << "connection callback did not enter within timeout";
+        }
+
+        for (int i = 0; i < 3; ++i) {
+            Json::Value ignored;
+            EXPECT_EQ(server.plugin().send("127.0.0.1", server.port(), Object(),
+                                           ignored),
+                      ERR_TOO_MANY_REQUESTS);
+        }
+        EXPECT_EQ(sink.CountContaining("MC_HANDSHAKE_MAX_CONCURRENCY=1"), 1);
+
+        release.set_value();
+        EXPECT_EQ(active.get(), 0);
     }
 }
