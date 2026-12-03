@@ -43,8 +43,9 @@ class OffloadQueue {
                             Replica& source, OffloadingTask& task) {
         if (!Push(tenant_id, key, source, &task.mirror_clients)) return false;
         for (const auto& owner : task.mirror_clients) {
-            if (task.owner_sources.emplace(owner, source.id()).second)
-                source.inc_refcnt();
+            if (!task.owner_sources.contains(owner)) {
+                task.owner_sources.emplace(owner, source.Pin());
+            }
         }
         return true;
     }

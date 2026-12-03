@@ -117,6 +117,12 @@ std::string MakeIncarnationGenerationPrefix() {
     return prefix;
 }
 
+bool IsForegroundWrite(ReplicaType type) {
+    return type == ReplicaType::MEMORY || type == ReplicaType::NOF_SSD ||
+           type == ReplicaType::DFS || type == ReplicaType::SHARED_NVME_KV ||
+           type == ReplicaType::ALL;
+}
+
 // Decides whether PutStart may proceed with the replicas that were
 // actually allocated. Three deliberately different policies apply:
 //
@@ -138,12 +144,14 @@ std::string MakeIncarnationGenerationPrefix() {
 bool HasExpectedReplicaAllocation(const ReplicateConfig& config,
                                   size_t allocated_memory_replicas,
                                   size_t allocated_nof_replicas) {
-    if (config.nof_replica_num == 0 && config.dfs_replica_num == 0) {
+    if (config.nof_replica_num == 0 && config.dfs_replica_num == 0 &&
+        config.shared_nvme_kv_replica_num == 0) {
         return allocated_memory_replicas > 0;
     }
     if (DetermineReplicaWriteMode(config) ==
         ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
-        return allocated_memory_replicas + allocated_nof_replicas > 0;
+        return allocated_memory_replicas + allocated_nof_replicas > 0 ||
+               config.shared_nvme_kv_replica_num > 0;
     }
     return allocated_memory_replicas == config.replica_num &&
            allocated_nof_replicas == config.nof_replica_num;
@@ -1736,7 +1744,7 @@ bool MasterService::QueueManagedWeightMemberOffload(
     std::optional<ReplicaID> source_id;
     const auto task_id = NextGenerationToken();
     std::vector<UUID> mirror_clients;
-    std::map<UUID, ReplicaID> owner_sources;
+    std::map<UUID, ReplicaPin> owner_sources;
     metadata.VisitReplicas(
         [this](const Replica& replica) {
             return replica.is_memory_replica() && IsReplicaReadable(replica);
@@ -1746,7 +1754,7 @@ bool MasterService::QueueManagedWeightMemberOffload(
                 return;
             }
             std::vector<UUID> replica_mirror_clients;
-            std::map<UUID, ReplicaID> replica_owner_sources;
+            std::map<UUID, ReplicaPin> replica_owner_sources;
             auto queued = PushOffloadingQueue(
                 MakeObjectIdentity(member_key, tenant_id), replica,
                 metadata.object_generation, task_id, &replica_mirror_clients,
@@ -1765,8 +1773,9 @@ bool MasterService::QueueManagedWeightMemberOffload(
                                          task_id,
                                          std::move(owner_sources),
                                          revision.operation_id};
+        return true;
     }
-    return source_id.has_value();
+    return false;
 }
 
 void MasterService::EvictManagedWeightMembersToCold(
@@ -2047,10 +2056,6 @@ void MasterService::ReleaseOffboardingTasksForClient(const UUID& client_id) {
                 auto& owner_sources = state.offloading_task->owner_sources;
                 auto owner_it = owner_sources.find(client_id);
                 if (owner_it != owner_sources.end()) {
-                    if (auto* source =
-                            metadata.GetReplicaByID(owner_it->second)) {
-                        source->dec_refcnt();
-                    }
                     owner_sources.erase(owner_it);
                     auto& mirrors = state.offloading_task->mirror_clients;
                     mirrors.erase(
@@ -2065,10 +2070,6 @@ void MasterService::ReleaseOffboardingTasksForClient(const UUID& client_id) {
             }
             if (state.promotion_task &&
                 state.promotion_task->holder_id == client_id) {
-                if (auto* source = metadata.GetReplicaByID(
-                        state.promotion_task->source_id)) {
-                    source->dec_refcnt();
-                }
                 if (state.promotion_task->alloc_id != 0) {
                     const ReplicaID alloc_id = state.promotion_task->alloc_id;
                     auto popped = PopReplicasWithCacheTotalAccounting(
@@ -2211,9 +2212,6 @@ void MasterService::FinalizeExpiredReplicationTaskAfterDurable(
     }
 
     auto& metadata = accessor.Get();
-    if (auto source = metadata.GetReplicaByID(source_id); source != nullptr) {
-        source->dec_refcnt();
-    }
 
     std::unordered_set<ReplicaID> ids(target_ids.begin(), target_ids.end());
     auto replicas = PopReplicasWithCacheTotalAccounting(
@@ -2393,14 +2391,11 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
         ns.BeforeTearDown(hold);
     }
 
-    // Clean up offloading_task + dec_refcnt before erasing metadata.
-    // When BatchEvict deletes metadata, Store Worker may still have an
-    // in-flight offload for this key. Without this cleanup the task
-    // becomes an orphan that only expires after 600s.
+    // Clean up offloading_task before erasing metadata (releasing its
+    // ReplicaPin automatically). When BatchEvict deletes metadata, Store
+    // Worker may still have an in-flight offload for this key. Without this
+    // cleanup the task becomes an orphan that only expires after 600s.
     if (state.offloading_task) {
-        for (const auto& [_, id] : state.offloading_task->owner_sources)
-            if (auto* source = metadata.GetReplicaByID(id))
-                source->dec_refcnt();
         state.offloading_task.reset();
 
         // The mailbox entry must be dropped too, otherwise the next
@@ -2408,13 +2403,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
         // produces an orphan bucket.
         local_ssd_manager_.RemoveOffloadFromAll(tenant_id, key);
     }
-    if (state.replication_task) {
-        auto source =
-            metadata.GetReplicaByID(state.replication_task->source_id);
-        if (source != nullptr) {
-            source->dec_refcnt();
-        }
-    }
+    state.replication_task.reset();
     ErasePromotionTaskIfPresent(state);
     dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
     // The candidate leaves the retry index with the object, or the index would
@@ -2591,6 +2580,13 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
             continue;
         }
         auto& metadata = accessor.Get();
+        if (metadata.shared_kv_allocation_id != 0 ||
+            metadata.HasReplica([](const Replica& replica) {
+                return replica.is_shared_kv_replica();
+            })) {
+            results.emplace_back(tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+            continue;
+        }
         if (accessor.InProcessing() || metadata.pending_soft_pin_action ||
             !metadata.HasReplica(&Replica::fn_is_completed)) {
             results.emplace_back(
@@ -5409,6 +5405,20 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
     }
 
+    // Publish only after the client confirms the complete physical Store.
+    if (config.shared_nvme_kv_replica_num > 0) {
+        auto allocation_id = shared_kv_id_allocator_.Allocate();
+        if (!allocation_id) {
+            FreeDfsReplicas(key, replicas);
+            LOG(ERROR) << "Shared KV ID allocation failed: "
+                       << toString(allocation_id.error());
+            return tl::make_unexpected(allocation_id.error());
+        }
+
+        replicas.emplace_back(SharedKvDescriptor{value_length, *allocation_id},
+                              ReplicaStatus::PROCESSING);
+    }
+
     if (allocated_memory_replicas > 0 &&
         segment_manager_.GetMemoryUsage().used_ratio() >
             eviction_high_watermark_ratio_) {
@@ -5433,6 +5443,7 @@ auto MasterService::InsertMetadata(
     const TenantId& tenant_id = accessor.GetTenantId();
     const auto deadline_to_index = committed_soft_pin_timeout;
 
+    uint64_t shared_allocation_id = 0;
     std::vector<Replica::Descriptor> replica_list;
     std::unordered_set<ReplicaID> eligible_replica_ids;
     replica_list.reserve(replicas.size());
@@ -5444,6 +5455,10 @@ auto MasterService::InsertMetadata(
         const auto desc = replica.get_descriptor();
         replica_list.emplace_back(desc);
         eligible_replica_ids.insert(replica.id());
+        if (replica.is_shared_kv_replica()) {
+            shared_allocation_id =
+                desc.get_shared_kv_descriptor().allocation_id;
+        }
 
         if (replica.is_memory_replica()) {
             const auto& mem_desc = desc.get_memory_descriptor();
@@ -5472,6 +5487,7 @@ auto MasterService::InsertMetadata(
     auto& metadata = accessor.Get();
     metadata.object_generation = NextGenerationToken();
     if (enable_oplog_) metadata.put_oplog_sequence = 0;
+    metadata.shared_kv_allocation_id = shared_allocation_id;
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
@@ -5522,7 +5538,8 @@ auto MasterService::PrepareWriteStart(
     uint64_t slice_length, const ReplicateConfig& config,
     std::string_view action) -> tl::expected<WriteStartPlan, ErrorCode> {
     if ((config.replica_num == 0 && config.nof_replica_num == 0 &&
-         config.dfs_replica_num == 0) ||
+         config.dfs_replica_num == 0 &&
+         config.shared_nvme_kv_replica_num == 0) ||
         key.empty() || slice_length == 0) {
         LOG(ERROR) << "key=" << key << ", replica_num=" << config.replica_num
                    << ", nof_replica_num=" << config.nof_replica_num
@@ -5531,6 +5548,21 @@ auto MasterService::PrepareWriteStart(
                    << ", key_size=" << key.size() << ", error=invalid_params";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (config.shared_nvme_kv_replica_num > 0 &&
+        (config.shared_nvme_kv_replica_num > kMaxSharedKvReplicaCount ||
+         !tenant_id.IsDefault())) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
+    // TODO: Support pin guarantees for mixed replicas with shared KV.
+    // Retention and required-success policies need Master-driven reclamation.
+    if (config.shared_nvme_kv_replica_num > 0 &&
+        (config.with_hard_pin ||
+         config.soft_pin_action == SoftPinAction::ENABLE ||
+         config.soft_pin_ttl_ms.has_value())) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
     if (config.dfs_replica_num > 1) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
@@ -5834,13 +5866,20 @@ auto MasterService::PreparePutEnd(const UUID& client_id,
     if (write_generation != metadata.object_generation)
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
 
+    // Fence delayed completions before changing any replica or checksum.
+    if (IsForegroundWrite(replica_type) &&
+        metadata.shared_kv_allocation_id !=
+            object_meta.shared_kv_allocation_id) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     auto is_target_replica = [replica_type](const Replica& replica) {
         if (replica_type == ReplicaType::ALL) {
             return (replica.is_memory_replica() &&
                     !replica.has_invalid_mem_handle()) ||
                    (replica.is_nof_replica() &&
                     !replica.has_invalid_nof_handle()) ||
-                   replica.is_dfs_replica();
+                   replica.is_dfs_replica() || replica.is_shared_kv_replica();
         }
         if (replica_type == ReplicaType::MEMORY) {
             return replica.is_memory_replica() &&
@@ -6014,7 +6053,7 @@ auto MasterService::PreparePutEnd(const UUID& client_id,
         std::optional<ReplicaID> source_id;
         const auto task_id = NextGenerationToken();
         std::vector<UUID> mirror_clients;
-        std::map<UUID, ReplicaID> owner_sources;
+        std::map<UUID, ReplicaPin> owner_sources;
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
@@ -6233,6 +6272,14 @@ auto MasterService::PutRevoke(const UUID& client_id,
     if (write_generation != metadata.object_generation)
         return tl::make_unexpected(ErrorCode::INVALID_VERSION);
 
+    // Reject stale revocations whose allocation ID does not match
+    // the current write.
+    if (IsForegroundWrite(replica_type) &&
+        metadata.shared_kv_allocation_id !=
+            object_meta.shared_kv_allocation_id) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     if (!accessor.InProcessing()) {
         LOG(ERROR) << "key=" << key << ", error=no_primary_write_in_progress";
         return tl::make_unexpected(ErrorCode::INVALID_WRITE);
@@ -6242,7 +6289,8 @@ auto MasterService::PutRevoke(const UUID& client_id,
         metadata.GetFirstReplica([replica_type](const Replica& replica) {
             if (replica_type == ReplicaType::ALL) {
                 return (replica.is_memory_replica() ||
-                        replica.is_nof_replica() || replica.is_dfs_replica()) &&
+                        replica.is_nof_replica() || replica.is_dfs_replica() ||
+                        replica.is_shared_kv_replica()) &&
                        !replica.is_processing();
             }
             return replica.type() == replica_type && !replica.is_processing();
@@ -6259,7 +6307,7 @@ auto MasterService::PutRevoke(const UUID& client_id,
         }
         if (replica_type == ReplicaType::ALL) {
             return r.is_memory_replica() || r.is_nof_replica() ||
-                   r.is_dfs_replica();
+                   r.is_dfs_replica() || r.is_shared_kv_replica();
         }
         return r.type() == replica_type;
     };
@@ -6404,6 +6452,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                 const uint64_t slice_length,
                                 const ReplicateConfig& config)
     -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode> {
+    if (config.shared_nvme_kv_replica_num > 0) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
     auto placement = AllocationStrategy::ResolvePlacement(config);
     if (!placement) return tl::make_unexpected(placement.error());
@@ -6607,6 +6659,15 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
 
+            // Reject existing shared objects even if this request omits them.
+            if (accessor.IsPublished() &&
+                (accessor.Get().shared_kv_allocation_id != 0 ||
+                 accessor.Get().HasReplica([](const Replica& replica) {
+                     return replica.is_shared_kv_replica();
+                 }))) {
+                return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+            }
+
             // Managed writes must acquire the group lock before the shard
             // lock. Require an explicit group before any stale cleanup.
             if (accessor.IsPublished() && !weight_group_operation_lock &&
@@ -6705,8 +6766,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // over. Once a store worker owns the task it is reading the
                 // source buffer for its SSD write, so the upsert waits for
                 // NotifyOffloadSuccess to clear the marker instead.
-                if (!CancelQueuedOffloadTask(accessor.Get(),
-                                             accessor.GetState(), object_id)) {
+                if (!CancelQueuedOffloadTask(accessor.GetState(), object_id)) {
                     LOG(INFO) << "key=" << key
                               << ", error=object_has_offloading_task";
                     return tl::make_unexpected(
@@ -7087,10 +7147,13 @@ auto MasterService::UpsertRevoke(const UUID& client_id,
 
 auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
                               const TenantId& tenant_id,
-                              ReplicaType replica_type)
+                              ReplicaType replica_type,
+                              uint64_t expected_shared_allocation_id)
     -> tl::expected<void, ErrorCode> {
-    return PutRevoke(client_id, ObjectMeta{key, std::nullopt, {}}, tenant_id,
-                     replica_type);
+    return PutRevoke(
+        client_id,
+        ObjectMeta{key, std::nullopt, {}, expected_shared_allocation_id},
+        tenant_id, replica_type);
 }
 
 auto MasterService::UpsertRevoke(const UUID& client_id, const std::string& key,
@@ -7152,6 +7215,34 @@ std::vector<tl::expected<void, ErrorCode>> MasterService::BatchUpsertRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
     const TenantId& tenant_id) {
     return BatchPutRevoke(client_id, keys, tenant_id);
+}
+
+tl::expected<void, ErrorCode> MasterService::InvalidateSharedKv(
+    const std::string& key, const TenantId& tenant_id,
+    uint64_t expected_allocation_id) {
+    if (!expected_allocation_id) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    MetadataAccessorRW accessor(this,
+                                MakeObjectIdentityForRequest(key, tenant_id));
+    if (!accessor.Exists()) {
+        return {};
+    }
+
+    auto& metadata = accessor.Get();
+    EraseReplicasWithCacheTotalAccounting(
+        accessor, [expected_allocation_id](const Replica& r) {
+            return r.is_shared_kv_replica() && r.is_completed() &&
+                   r.get_shared_kv_descriptor().allocation_id ==
+                       expected_allocation_id;
+        });
+
+    if (!metadata.IsValid()) {
+        accessor.Erase();
+    }
+
+    return {};
 }
 
 auto MasterService::EvictDiskReplicaImpl(
@@ -7477,24 +7568,28 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
         response.targets.push_back(std::move(descriptor));
     }
 
-    // Create replication task for tracking.
+    // Create replication task for tracking, pinning source to protect it from
+    // eviction until the task ends or is discarded.
     auto& replication_task = state.replication_task;
     if (replication_task) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
-    replication_task.emplace(
-        client_id, std::chrono::system_clock::now(),
-        ReplicationTask::Type::COPY, source->id(), std::move(replica_ids),
-        dynamic_replication_lease_id, dynamic_replication_version_epoch);
+    replication_task.emplace(ReplicationTask{
+        .client_id = client_id,
+        .start_time = std::chrono::system_clock::now(),
+        .type = ReplicationTask::Type::COPY,
+        .source_id = source->id(),
+        .replica_ids = std::move(replica_ids),
+        .dynamic_replication_lease_id = dynamic_replication_lease_id,
+        .dynamic_replication_version_epoch = dynamic_replication_version_epoch,
+        .source_pin = source->Pin(),
+    });
 
     dynamic_replication_.RegisterCopyStartLocked(
         metadata, state, src_segment,
         DynamicReplicationController::VersionEpoch(metadata),
         new_target_segments, replication_task->replica_ids);
     pending_guard.Release();
-
-    // Increase source refcnt to protect it from eviction.
-    source->inc_refcnt();
 
     // Add replicas to the object.
     // DO NOT ACCESS source AFTER THIS !!!
@@ -7556,13 +7651,8 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         LOG(ERROR) << "key=" << key << ", source_id=" << source_id
                    << ", status=" << (source == nullptr ? "nullptr" : "invalid")
                    << ", copy source becomes invalid during data transfer";
-        // Release the refcnt taken in CopyStart. The success path below does
-        // this once the copy completes; this error path must do it too, or the
-        // source replica stays pinned and can never be evicted.
-        if (source != nullptr) {
-            source->dec_refcnt();
-        }
-        // Discard target replicas and clear the replication task.
+        // Discard target replicas and clear the replication task (releasing
+        // source_pin automatically).
         EraseReplicasWithCacheTotalAccounting(
             accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
@@ -7608,7 +7698,6 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         batch_reservation = std::move(reservation.value());
     }
 
-    source->dec_refcnt();
     for (const auto& replica_id : commit_target_ids) {
         auto replica = metadata.GetReplicaByID(replica_id);
         if (replica != nullptr) {
@@ -7712,16 +7801,7 @@ tl::expected<void, ErrorCode> MasterService::CopyRevoke(
     }
 
     auto& metadata = accessor.Get();
-    const auto source_id = task.source_id;
     const auto replica_ids = task.replica_ids;
-    auto source = metadata.GetReplicaByID(source_id);
-    if (source == nullptr) {
-        LOG(WARNING) << "key=" << key << ", source_id=" << source_id
-                     << ", copy source not found during revoke";
-    } else {
-        // Decrement source reference count
-        source->dec_refcnt();
-    }
 
     // Erase all replica_ids
     for (const auto& replica_id : replica_ids) {
@@ -7852,20 +7932,23 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         response.target = std::nullopt;
     }
 
-    // Create replication task for tracking.
+    // Create replication task for tracking, pinning source to protect it from
+    // eviction until the move ends or is discarded.
     auto& replication_task = accessor.GetState().replication_task;
     if (replication_task) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
-    replication_task.emplace(client_id, std::chrono::system_clock::now(),
-                             ReplicationTask::Type::MOVE, source->id(),
-                             std::move(replica_ids), UUID{}, 0);
+    replication_task.emplace(ReplicationTask{
+        .client_id = client_id,
+        .start_time = std::chrono::system_clock::now(),
+        .type = ReplicationTask::Type::MOVE,
+        .source_id = source->id(),
+        .replica_ids = std::move(replica_ids),
+        .source_pin = source->Pin(),
+    });
     if (target != nullptr) {
         replication_task->existing_move_target = target->id();
     }
-
-    // Increase source refcnt to protect it from eviction.
-    source->inc_refcnt();
 
     // Add replicas to the object.
     // DO NOT ACCESS source AFTER THIS !!!
@@ -7915,13 +7998,8 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         LOG(ERROR) << "key=" << key << ", source_id=" << source_id
                    << ", status=" << (source == nullptr ? "nullptr" : "invalid")
                    << ", move source becomes invalid during data transfer";
-        // Release the refcnt taken in MoveStart. The success path below does
-        // this once the move completes; this error path must do it too, or the
-        // source replica stays pinned and can never be evicted.
-        if (source != nullptr) {
-            source->dec_refcnt();
-        }
-        // Discard target replica and clear the replication task.
+        // Discard target replica and clear the replication task (releasing
+        // source_pin automatically).
         EraseReplicasWithCacheTotalAccounting(
             accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
@@ -7952,8 +8030,9 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
     }
 
-    // Validate the target replica before any mutation. Source dec_refcnt
-    // and target mark_complete are deferred until after persist.
+    // Validate the target replica before any mutation. Target mark_complete
+    // and releasing the source ReplicaPin (via EraseReplicationTask) are
+    // deferred until after persist.
     if (task.existing_move_target) {
         const auto* target =
             metadata.GetReplicaByID(*task.existing_move_target);
@@ -7969,11 +8048,8 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             LOG(WARNING)
                 << "key=" << key << ", replica_id=" << target_id
                 << ", move target becomes invalid during data transfer";
-            // Release the refcnt taken in MoveStart. The success path below
-            // does this once the move completes; this error path must do it
-            // too, or the source replica stays pinned.
-            source->dec_refcnt();
-            // Discard target replica and clear the replication task.
+            // Discard target replica and clear the replication task (releasing
+            // source_pin automatically).
             EraseReplicasWithCacheTotalAccounting(
                 accessor, [&task](const Replica& replica) {
                     return std::find(task.replica_ids.begin(),
@@ -8024,7 +8100,6 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
     }
 
     // Persist OK — apply local commit.
-    source->dec_refcnt();
     if (has_target) {
         auto replica = metadata.GetReplicaByID(target_id);
         if (replica != nullptr) {
@@ -8087,15 +8162,6 @@ tl::expected<void, ErrorCode> MasterService::MoveRevoke(
     }
 
     auto& metadata = accessor.Get();
-    auto source_id = task.source_id;
-    auto source = metadata.GetReplicaByID(source_id);
-    if (source == nullptr) {
-        LOG(WARNING) << "key=" << key << ", source_id=" << source_id
-                     << ", move source not found during revoke";
-    } else {
-        // Decrement source reference count
-        source->dec_refcnt();
-    }
 
     // Erase all replica_ids (in MOVE operation, there should be at most one)
     for (const auto& replica_id : task.replica_ids) {
@@ -8233,7 +8299,7 @@ tl::expected<void, ErrorCode> MasterService::PrepareRemovable(
     if (!checked) return checked;
     // A queued task has no external reader yet. Cancel every Owner's mirror
     // atomically before releasing source pins. Delivered tasks must drain.
-    if (!CancelQueuedOffloadTask(metadata, state, object_id))
+    if (!CancelQueuedOffloadTask(state, object_id))
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     return {};
 }
@@ -8561,10 +8627,6 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
         return;
     }
 
-    if (auto* source = accessor.Get().GetReplicaByID(task->source_id);
-        source != nullptr) {
-        source->dec_refcnt();
-    }
     const UUID holder_id = task->holder_id;
     ErasePromotionTaskIfPresent(state);
 
@@ -9114,8 +9176,8 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
     }
     // Offloading is disabled: clear the pending queue to prevent unbounded
     // growth that would trigger KEYS_ULTRA_LIMIT in PushOffloadingQueue. We
-    // must also clean up the corresponding offloading tasks and decrement
-    // source replica refcounts to avoid resource leaks and blocked writes
+    // must also clean up the corresponding offloading tasks (releasing their
+    // source ReplicaPins) to avoid resource leaks and blocked writes
     // (OBJECT_HAS_REPLICATION_TASK).
     for (const auto& task : *pending) {
         const auto object_id =
@@ -9129,8 +9191,6 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
             continue;
         const auto owner = current->owner_sources.find(client_id);
         if (owner == current->owner_sources.end()) continue;
-        if (auto* source = accessor.Get().GetReplicaByID(owner->second))
-            source->dec_refcnt();
         current->owner_sources.erase(owner);
         if (current->owner_sources.empty()) current.reset();
     }
@@ -9219,17 +9279,10 @@ auto MasterService::NotifyOffloadSuccess(
             pending->task_id == task_id &&
             pending->owner_sources.contains(client_id);
         auto settle_owner = [&] {
-            auto remaining = *pending;
-            auto owner = remaining.owner_sources.find(client_id);
-            if (owner != remaining.owner_sources.end()) {
-                if (auto* source = metadata.GetReplicaByID(owner->second))
-                    source->dec_refcnt();
-                remaining.owner_sources.erase(owner);
-            }
-            if (remaining.owner_sources.empty())
+            pending->owner_sources.erase(client_id);
+            if (pending->owner_sources.empty()) {
                 pending.reset();
-            else
-                pending = std::move(remaining);
+            }
         };
         auto fail_owner = [&] {
             const auto failed_op = pending->weight_operation_id;
@@ -9366,14 +9419,14 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     const ObjectIdentity& object_id, Replica& replica,
     const std::string& generation, const std::string& task_id,
     std::vector<UUID>* mirror_clients,
-    std::map<UUID, ReplicaID>* owner_sources) {
+    std::map<UUID, ReplicaPin>* owner_sources) {
     if (generation.empty() || task_id.empty())
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
     const auto& segment_names = replica.get_segment_names();
     // No source segment names means there is no usable source segment to
-    // offload from. Returning a silent {} here caused the caller to record an
-    // OffloadingTask + inc_refcnt for work that was never enqueued, leaking the
-    // refcount until TTL expiry (issue #2997). Return an explicit
+    // offload from. Returning a silent {} here caused the caller to pin the
+    // source and record an OffloadingTask for work that was never enqueued,
+    // leaking the pin until TTL expiry (issue #2997). Return an explicit
     // UNABLE_OFFLOADING so callers treat this as a no-op rather than a success.
     if (segment_names.empty() ||
         std::none_of(segment_names.begin(), segment_names.end(),
@@ -9439,9 +9492,9 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
             }
             return tl::make_unexpected(err);
         }
-        if (owner_sources &&
-            owner_sources->emplace(*client_id, replica.id()).second)
-            replica.inc_refcnt();
+        if (owner_sources && !owner_sources->contains(*client_id)) {
+            owner_sources->emplace(*client_id, replica.Pin());
+        }
         if (mirror_clients != nullptr) {
             mirror_clients->push_back(*client_id);
         }
@@ -9458,8 +9511,7 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     return {};
 }
 
-bool MasterService::CancelQueuedOffloadTask(ObjectMetadata& metadata,
-                                            route::ObjectState& state,
+bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
                                             const ObjectIdentity& object_id) {
     auto& offloading_task = state.offloading_task;
     if (!offloading_task) {
@@ -9478,8 +9530,6 @@ bool MasterService::CancelQueuedOffloadTask(ObjectMetadata& metadata,
         return false;
     }
 
-    for (const auto& [_, id] : offloading_task->owner_sources)
-        if (auto* source = metadata.GetReplicaByID(id)) source->dec_refcnt();
     MasterMetricManager::instance().inc_offload_cancelled(
         UuidToString(mirror_clients[0]));
     offloading_task.reset();
@@ -9917,17 +9967,17 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         return PromotionQueueResult::kQueueCapRejected;
     }
 
-    // Pin the source replica.
-    source->inc_refcnt();
+    // Pin the source replica; auto-unpins on early return if enqueue fails.
+    ReplicaPin source_pin = source->Pin();
     const uint64_t object_size =
         source->get_descriptor().get_local_disk_descriptor().object_size;
 
-    // Try to enqueue on the holder client. On failure, drop the refcnt back.
+    // Try to enqueue on the holder client. On failure, source_pin releases on
+    // scope exit.
     const auto promotion_task_id = NextGenerationToken();
     auto push_result =
         PushPromotionQueue(object_id, *source, promotion_task_id);
     if (!push_result) {
-        source->dec_refcnt();
         VLOG(1) << "promotion_push_failed key=" << key
                 << " error=" << push_result.error();
         if (push_result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
@@ -9959,14 +10009,16 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // execution-failure cycles; an absent candidate means a fresh chain (0).
     const uint32_t execution_failures =
         promotion_candidates_.ConsumeLocked(object_id.tenant_id, key, state);
-    promotion_task =
-        PromotionTask{.source_id = source->id(),
-                      .alloc_id = 0,
-                      .object_size = object_size,
-                      .start_time = std::chrono::system_clock::now(),
-                      .holder_id = holder_id,
-                      .execution_failures = execution_failures,
-                      .task_id = promotion_task_id};
+    promotion_task = PromotionTask{
+        .source_id = source->id(),
+        .alloc_id = 0,
+        .object_size = object_size,
+        .start_time = std::chrono::system_clock::now(),
+        .holder_id = holder_id,
+        .execution_failures = execution_failures,
+        .task_id = promotion_task_id,
+        .source_pin = std::move(source_pin),
+    };
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_admitted();
@@ -10043,20 +10095,21 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
     // persistently failing hot key would cycle prefetch -> fail -> on-hit
     // retry -> re-record -> prefetch with the breaker reset to zero every
     // time a probe re-triggers.
-    source->inc_refcnt();
     const uint64_t object_size =
         source->get_descriptor().get_local_disk_descriptor().object_size;
     const uint32_t execution_failures = promotion_candidates_.ConsumeLocked(
         object_id.tenant_id, object_id.user_key, accessor.GetState());
-    promotion_task =
-        PromotionTask{.source_id = source->id(),
-                      .alloc_id = 0,
-                      .object_size = object_size,
-                      .start_time = std::chrono::system_clock::now(),
-                      .holder_id = holder_id.value(),
-                      .execution_failures = execution_failures,
-                      .from_prefetch = true,
-                      .task_id = NextGenerationToken()};
+    promotion_task = PromotionTask{
+        .source_id = source->id(),
+        .alloc_id = 0,
+        .object_size = object_size,
+        .start_time = std::chrono::system_clock::now(),
+        .holder_id = holder_id.value(),
+        .execution_failures = execution_failures,
+        .from_prefetch = true,
+        .task_id = NextGenerationToken(),
+        .source_pin = source->Pin(),
+    };
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     VLOG(1) << "prefetch_task_registered key=" << object_id.user_key
@@ -10317,11 +10370,7 @@ auto MasterService::NotifyPromotionSuccess(
         }
     }
 
-    // Drop the source LOCAL_DISK replica's refcnt and erase the task.
-    auto* source = metadata.GetReplicaByID(promotion_task->source_id);
-    if (source != nullptr) {
-        source->dec_refcnt();
-    }
+    // Erase the task (automatically releasing source_pin).
     const uint64_t completed_bytes = promotion_task->object_size;
     promotion_task.reset();
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
@@ -10396,10 +10445,6 @@ auto MasterService::NotifyPromotionFailure(
 
     // Mirror the reaper's expiry path; see DiscardExpiredProcessingReplicas
     // Part 4 for the full rationale on each step.
-    auto* source = metadata.GetReplicaByID(promotion_task->source_id);
-    if (source != nullptr) {
-        source->dec_refcnt();
-    }
     if (promotion_task->alloc_id != 0) {
         const ReplicaID alloc_id = promotion_task->alloc_id;
         EraseReplicasWithCacheTotalAccounting(
@@ -10741,11 +10786,6 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
 
-        auto source = metadata.GetReplicaByID(task->source_id);
-        if (source != nullptr) {
-            source->dec_refcnt();
-        }
-
         auto replicas =
             PopReplicasWithCacheTotalAccounting(metadata, target_pred);
         std::vector<ReplicaID> erased_replica_ids;
@@ -10786,7 +10826,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         if (ttl > now) {
             continue;
         }
-        if (!CancelQueuedOffloadTask(accessor.Get(), accessor.GetState(),
+        if (!CancelQueuedOffloadTask(accessor.GetState(),
                                      ObjectIdentity{tenant_id, key})) {
             LOG_EVERY_N(WARNING, 100)
                 << "Delivered offload remains pinned: " << key;
@@ -10799,7 +10839,6 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         if (!accessor.IsPublished()) {
             continue;
         }
-        auto& metadata = accessor.Get();
         auto& task = accessor.GetState().promotion_task;
         if (!task) {
             continue;
@@ -10812,10 +10851,6 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             LOG_EVERY_N(WARNING, 100)
                 << "Promotion destination remains pinned: " << key;
             continue;
-        }
-        auto source = metadata.GetReplicaByID(task->source_id);
-        if (source != nullptr) {
-            source->dec_refcnt();
         }
         LOG(WARNING) << "Promotion task expired for key: " << key;
         task.reset();
@@ -12499,7 +12534,8 @@ MasterService::KvMediaMasks MasterService::KvMediaMasksForMetadata(
             if (complete && !replica.has_stale_local_disk_client()) {
                 masks.live |= KvEventPublisher::kMediumDisk;
             }
-        } else if (replica.is_disk_replica() || replica.is_dfs_replica()) {
+        } else if (replica.is_disk_replica() || replica.is_dfs_replica() ||
+                   replica.is_shared_kv_replica()) {
             masks.retained |= KvEventPublisher::kMediumDisk;
             if (complete) {
                 masks.live |= KvEventPublisher::kMediumDisk;

@@ -18,9 +18,27 @@ using WeightRpcResult =
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    uint64_t shared_kv_allocation_id = 0;
     struct_pack::compatible<std::string, 5> write_generation;
+
+    ObjectMeta() = default;
+    ObjectMeta(std::string key_param,
+               std::optional<uint64_t> checksum_param = std::nullopt,
+               struct_pack::compatible<std::string, 5> generation_param = {},
+               uint64_t shared_allocation_id_param = 0)
+        : key(std::move(key_param)),
+          object_checksum(checksum_param),
+          shared_kv_allocation_id(shared_allocation_id_param),
+          write_generation(std::move(generation_param)) {}
 };
-YLT_REFL(ObjectMeta, key, object_checksum, write_generation);
+YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id,
+         write_generation);
+
+struct SharedKvObjectRef {
+    std::string key;
+    uint64_t allocation_id = 0;
+};
+YLT_REFL(SharedKvObjectRef, key, allocation_id);
 
 // Extract the authority returned by one successful primary Start. A partial,
 // tokenless or inconsistent response must fail before submitting any writes;

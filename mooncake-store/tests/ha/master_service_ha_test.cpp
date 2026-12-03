@@ -10798,14 +10798,14 @@ TEST_F(MasterServiceHATest,
         task.reset();
         auto* source = metadata.GetReplicaByID(disk.id());
         ASSERT_NE(source, nullptr);
-        if (source->get_refcnt() == 0) source->inc_refcnt();
         task = MasterServiceTestPeer::PromotionTask{
             .source_id = source->id(),
             .alloc_id = 0,
             .object_size = 1024,
             .start_time = std::chrono::system_clock::now(),
             .holder_id = owner.client_id,
-            .task_id = task_id};
+            .task_id = task_id,
+            .source_pin = source->Pin()};
     };
     seed("task-new");
     // Ordinary logical lookup must target the encoded user key. Physical mode

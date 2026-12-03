@@ -25,8 +25,9 @@ TEST(SsdGenerationCodec, PromotionHeartbeatPreservesTaskAuthority) {
 struct LegacyObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    uint64_t shared_kv_allocation_id = 0;
 };
-YLT_REFL(LegacyObjectMeta, key, object_checksum);
+YLT_REFL(LegacyObjectMeta, key, object_checksum, shared_kv_allocation_id);
 
 struct LegacyOffloadTaskItem {
     std::string tenant_id;
@@ -53,7 +54,8 @@ YLT_REFL(LegacyLocalDiskDescriptor, client_id, object_size, transport_endpoint);
 struct LegacyReplicaDescriptor {
     ReplicaID id{0};
     std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptor,
-                 LegacyLocalDiskDescriptor, DistributedFSDescriptor>
+                 LegacyLocalDiskDescriptor, DistributedFSDescriptor,
+                 SharedKvDescriptor>
         descriptor_variant;
     ReplicaStatus status{ReplicaStatus::UNDEFINED};
 };
@@ -120,16 +122,18 @@ YLT_REFL(LegacyStandbySnapshot, oplog_sequence_id, segments, objects,
          weight_metadata, object_storage);
 
 TEST(SsdGenerationCodec, WireSchemasPreserveStructPackCompatibility) {
-    ObjectMeta meta{"user-key", uint64_t{42}, "gen-1"};
+    ObjectMeta meta{"user-key", uint64_t{42}, "gen-1", uint64_t{777}};
     auto legacy_meta = struct_pack::deserialize<LegacyObjectMeta>(
         struct_pack::serialize(meta));
     ASSERT_TRUE(legacy_meta);
     EXPECT_EQ(legacy_meta->key, "user-key");
     EXPECT_EQ(legacy_meta->object_checksum, uint64_t{42});
+    EXPECT_EQ(legacy_meta->shared_kv_allocation_id, 777u);
     auto decoded_meta = struct_pack::deserialize<ObjectMeta>(
         struct_pack::serialize(*legacy_meta));
     ASSERT_TRUE(decoded_meta);
     EXPECT_EQ(decoded_meta->key, "user-key");
+    EXPECT_EQ(decoded_meta->shared_kv_allocation_id, 777u);
     EXPECT_FALSE(decoded_meta->write_generation.has_value());
 
     OffloadTaskItem offload{.tenant_id = "default",

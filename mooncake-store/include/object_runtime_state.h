@@ -40,6 +40,7 @@ struct ReplicationTask {
     uint64_t dynamic_replication_version_epoch{0};
     bool durable_cleanup_pending{false};
     std::optional<ReplicaID> existing_move_target{};
+    ReplicaPin source_pin{};
 };
 
 struct OffloadingTask {
@@ -52,8 +53,10 @@ struct OffloadingTask {
     std::vector<UUID> mirror_clients;
     std::string object_generation;
     std::string task_id;
-    // One reference per delivered Owner, even if two Owners share a source.
-    std::map<UUID, ReplicaID> owner_sources;
+    // One RAII ReplicaPin per delivered Owner, even if two Owners share a
+    // source; erasing an owner or resetting OffloadingTask unpins
+    // automatically.
+    std::map<UUID, ReplicaPin> owner_sources;
     std::optional<uint64_t> weight_operation_id;
 };
 
@@ -132,6 +135,8 @@ struct PromotionTask {
     // so the promoted replica survives until the follow-up get.
     bool from_prefetch{false};
     std::string task_id;
+    // RAII pin on the source LOCAL_DISK replica; auto-unpins when erased.
+    ReplicaPin source_pin{};
 };
 
 }  // namespace mooncake

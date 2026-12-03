@@ -138,6 +138,8 @@ struct ObjectMetadata {
     // Runtime charge for allocations owned by a pending HA invalidation.
     // The metadata is unreadable while its old replicas are held outside it.
     uint64_t ha_invalidation_memory_charge{0};
+    // Fence completion/revocation even after the shared replica is removed.
+    uint64_t shared_kv_allocation_id = 0;
     const std::string group_id;
     const std::string residency_affinity_id;
 
