@@ -51,16 +51,6 @@ uint32_t HostLikeLocation(uint32_t type) {
                                                 : ACL_MEM_LOCATION_TYPE_HOST;
 }
 
-adxl::LocalCopyKind ToAdxlCopyKind(aclrtMemcpyKind kind) {
-    if (kind == ACL_MEMCPY_HOST_TO_DEVICE) {
-        return adxl::LocalCopyKind::HOST_TO_DEVICE;
-    }
-    if (kind == ACL_MEMCPY_DEVICE_TO_HOST) {
-        return adxl::LocalCopyKind::DEVICE_TO_HOST;
-    }
-    return adxl::LocalCopyKind::AUTO;
-}
-
 }  // namespace
 
 LocalCopyEngine::ContextGuard::ContextGuard(aclrtContext target) {
@@ -267,36 +257,6 @@ void LocalCopyEngine::Poll() {
     bool expired = false;
     for (auto it = groups_.begin(); it != groups_.end();) {
         Group& group = *it->second;
-        if (group.adxl_req != nullptr) {
-            adxl::TransferStatus xfer_status = adxl::TransferStatus::WAITING;
-            adxl::Status query_ret = adxl::FAILED;
-            if (adxl_engine_ != nullptr) {
-                query_ret = adxl_engine_->GetTransferStatus(group.adxl_req, xfer_status);
-            }
-            if (query_ret != adxl::SUCCESS ||
-                xfer_status == adxl::TransferStatus::FAILED ||
-                xfer_status == adxl::TransferStatus::TIMEOUT) {
-                void* handle = it->first;
-                ReleaseGroupLocked(handle, false);
-                it = groups_.begin();
-                continue;
-            }
-            if (xfer_status == adxl::TransferStatus::COMPLETED) {
-                void* handle = it->first;
-                ReleaseGroupLocked(handle, true);
-                it = groups_.begin();
-                continue;
-            }
-            if (now >= group.deadline) {
-                LOG(ERROR) << "ADXL LocalCopy timed out after " << transfer_timeout_ << " ms";
-                void* handle = it->first;
-                ReleaseGroupLocked(handle, false);
-                it = groups_.begin();
-                continue;
-            }
-            ++it;
-            continue;
-        }
         bool done = true;
         for (size_t i = 0; i < group.stream_count; ++i) {
             if (*FlagAt(group.host_flags, i) != kDoneFlag) {
@@ -516,7 +476,6 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 << " opcode=" << static_cast<int>(opcode);
     }
 
-    const auto copy_kind_hint = ToAdxlCopyKind(kind);
     if (use_adxl_local_copy_ &&
         (kind == ACL_MEMCPY_DEVICE_TO_DEVICE ||
          kind == ACL_MEMCPY_HOST_TO_DEVICE ||
@@ -532,40 +491,24 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         }
         const auto adxl_op =
             (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
-        adxl::TransferReq req = nullptr;
-        adxl::TransferArgs args{};
-        args.local_copy_kind = copy_kind_hint;
-        args.local_copy_timeout_ms = transfer_timeout_;
-        const auto status =
-            adxl_engine_->LocalCopyAsync(adxl_op, op_descs, args, req);
-        if (status == adxl::SUCCESS && req != nullptr) {
-            auto group = std::make_unique<Group>();
-            group->adxl_req = req;
-            group->slices = slice_list;
-            group->deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(transfer_timeout_);
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!initialized_) {
-                for (auto* slice : slice_list) {
-                    slice->markFailed();
-                }
-                return;
+        const auto status = adxl_engine_->LocalCopySync(
+            adxl_op, op_descs, transfer_timeout_);
+        if (status == adxl::SUCCESS) {
+            for (auto* slice : slice_list) {
+                slice->markSuccess();
             }
-            groups_.emplace(req, std::move(group));
-            VLOG(1) << "LocalCopy backend=hixl kind=" << static_cast<int>(kind)
-                    << " ops=" << op_descs.size();
+            VLOG(1) << "LocalCopy backend=hixl_sync kind="
+                    << static_cast<int>(kind) << " ops=" << op_descs.size();
             return;
         }
-        // Only an unsupported path can be retried on the native streams before
-        // any of the descriptors have been submitted.
         if (status != adxl::UNSUPPORTED) {
-            LOG(ERROR) << "ADXL LocalCopyAsync failed with status=" << status;
+            LOG(ERROR) << "ADXL LocalCopySync failed with status=" << status;
             for (auto* slice : slice_list) {
                 slice->markFailed();
             }
             return;
         }
-        VLOG(1) << "ADXL LocalCopyAsync unsupported, using native streams";
+        VLOG(1) << "ADXL LocalCopySync unsupported, using native streams";
     }
     if (kind == ACL_MEMCPY_HOST_TO_HOST || kind == ACL_MEMCPY_DEFAULT) {
         CopyWithSync(opcode, slice_list, dest_addrs, kind);

@@ -104,7 +104,6 @@ class LocalCopyEngine {
         // One flag per stream this group used, padded apart so two streams
         // never land their completion write in the same cache line.
         void* host_flags = nullptr;
-        adxl::TransferReq adxl_req = nullptr;
         size_t stream_count = 0;
         std::vector<Slice*> slices;
         std::chrono::steady_clock::time_point deadline;

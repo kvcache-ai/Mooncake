@@ -72,15 +72,8 @@ struct TransferOpDesc {
 
 enum class TransferStatus { WAITING, COMPLETED, TIMEOUT, FAILED };
 
-// For an explicit direction, every descriptor must use this direction and the current device.
-enum class LocalCopyKind : uint8_t { AUTO = 0, HOST_TO_DEVICE = 1, DEVICE_TO_HOST = 2 };
-
 struct TransferArgs {
-    uint8_t reserved_user_data[8] = {};
-    // LocalCopyAsync only. A typed batch returns UNSUPPORTED if A5 UB DMA offload is unavailable.
-    uint32_t local_copy_timeout_ms = 0;
-    LocalCopyKind local_copy_kind = LocalCopyKind::AUTO;
-    uint8_t reserved[115] = {};
+    uint8_t reserved[128] = {};
 };
 static_assert(sizeof(TransferArgs) == 128, "TransferArgs ABI size changed");
 
@@ -191,15 +184,6 @@ class ASCEND_FUNC_VISIBILITY AdxlEngine {
     LocalCopySync(TransferOp operation,
                   const std::vector<TransferOpDesc>& op_descs,
                   int32_t timeout_in_millis = 1000);
-
-    /**
-     * @brief Asynchronously copies memory locally without connecting to a
-     * remote engine.
-     */
-    __attribute__((weak)) Status
-    LocalCopyAsync(TransferOp operation,
-                   const std::vector<TransferOpDesc>& op_descs,
-                   const TransferArgs& optional_args, TransferReq& req);
 
     /**
      * @brief Gets the status of an asynchronous transfer request.
