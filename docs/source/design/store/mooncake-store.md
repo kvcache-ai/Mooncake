@@ -561,8 +561,8 @@ use (after validating the path, shard index, and capacity, avoiding stale
 handles from rolled-back expansions), while bucket mode opens and closes bucket
 handles per operation or batch.
 
-For a filesystem DFS write, the client first completes the requested memory and
-NoF transfers, then writes the DFS replica. On a new write or replacement,
+For a DFS write, the client first completes any requested memory, NoF, and
+`SHARED_NVME_KV` transfers, then writes the DFS replica. On a new write or replacement,
 `Put`, `BatchPut`, `Upsert`, and `BatchUpsert` finalize only after the requested
 DFS write operations return successfully (request-synchronous finalization, not
 an `fsync` durability guarantee); an idempotent `Put` or `BatchPut` on an
@@ -579,7 +579,7 @@ query path:
 - **Replica selection:** `RealClient` read entrypoints that call
   `SelectBestReplica` prioritize `COMPLETE` replicas in order: local `MEMORY` >
   local `NOF_SSD` > remote `MEMORY` (with remote replica scoring when enabled) >
-  remote `NOF_SSD` > `LOCAL_DISK` > `DFS` > `DISK`. `Client::ReadReplicaSelector`
+  remote `NOF_SSD` > `SHARED_NVME_KV` > `LOCAL_DISK` > `DFS` > `DISK`. `Client::ReadReplicaSelector`
   paths fall back to `FindFirstCompleteReplica` (the first `COMPLETE` replica)
   when HCA affinity is disabled, the transport is not RDMA, at most one replica
   is returned, or no destination HCA can be inferred; otherwise they call
