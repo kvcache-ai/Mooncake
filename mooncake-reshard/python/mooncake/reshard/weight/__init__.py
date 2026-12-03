@@ -2,6 +2,7 @@
 
 from .tiled_coo import (
     BoundTiledCOOReadPlan,
+    CompactTiledCOOReadPlan,
     TiledCOODenseFragment,
     TiledCOOIndexRange,
     TiledCOOLayout,
@@ -90,6 +91,7 @@ __all__ = [
     "WeightTransferPlanCache",
     "InplaceWeightResharder",
     "BoundTiledCOOReadPlan",
+    "CompactTiledCOOReadPlan",
     "TiledCOODenseFragment",
     "TiledCOOIndexRange",
     "TiledCOOLayout",
