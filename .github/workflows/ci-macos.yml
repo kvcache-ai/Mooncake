@@ -3,24 +3,15 @@ name: 'Build (macOS)'
 on:
   push:
     branches:
-      - "main"
       - "release/**"
-    paths: &macos-paths
-      - 'mooncake-common/**'
-      - 'mooncake-transfer-engine/**'
-      - 'mooncake-store/**'
-      - 'mooncake-integration/**'
-      - 'extern/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - '.github/workflows/ci-macos.yml'
-      - '.github/actions/check-approval/**'
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   pull_request:
     branches:
       - "main"
       - "release/**"
     types: [opened, synchronize, reopened]
-    paths: *macos-paths
   workflow_dispatch: {}
 
 permissions:
@@ -40,12 +31,31 @@ jobs:
       pull-requests: read
     outputs:
       run_ci: ${{ steps.approval.outputs.run_ci }}
+      macos: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.macos }}
     steps:
     - uses: actions/checkout@v4
       with:
+        fetch-depth: 0
         persist-credentials: false
         sparse-checkout: .github/actions/check-approval
+    - uses: dorny/paths-filter@v3
+      if: github.event_name != 'workflow_dispatch'
+      id: filter
+      with:
+        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
+        filters: |
+          macos:
+            - 'mooncake-common/**'
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-store/**'
+            - 'mooncake-integration/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - '.github/workflows/ci-macos.yml'
+            - '.github/actions/check-approval/**'
     - id: approval
+      if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.macos == 'true'
       uses: ./.github/actions/check-approval
       with:
         fail-if-unapproved: 'true'
@@ -54,7 +64,7 @@ jobs:
   # guards that target from Linux-only regressions.
   build-master-macos:
     needs: [check-approval]
-    if: needs.check-approval.outputs.run_ci == 'true'
+    if: needs.check-approval.outputs.macos == 'true' && needs.check-approval.outputs.run_ci == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -104,3 +114,23 @@ jobs:
     - name: Smoke test
       run: ./build/mooncake-store/src/mooncake_master --version
       shell: bash
+
+  macos-gate:
+    name: macOS Gate
+    if: always()
+    needs: [check-approval, build-master-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - name: Check macOS results
+      env:
+        SELECTOR_RESULT: ${{ needs.check-approval.result }}
+        MACOS: ${{ needs.check-approval.outputs.macos }}
+        BUILD_RESULT: ${{ needs.build-master-macos.result }}
+      run: |
+        test "$SELECTOR_RESULT" = success
+        case "$MACOS" in
+          true) test "$BUILD_RESULT" = success ;;
+          false) test "$BUILD_RESULT" = skipped ;;
+          *) echo "::error::Missing macOS path selection"; exit 1 ;;
+        esac
