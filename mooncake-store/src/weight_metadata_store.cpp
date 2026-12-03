@@ -513,7 +513,22 @@ WeightMetadataStore::PrepareUpdatePolicy(
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
     }
     if (revision->second.operation_id.has_value()) {
-        return tl::make_unexpected(WeightManagementError::BUSY);
+        const auto operation = operations_.find(*revision->second.operation_id);
+        const auto target_hot_ratio =
+            request.policy.preferred_residency == WeightResidencyState::MIXED
+                ? std::optional<double>(request.policy.mixed_hot_ratio)
+                : std::nullopt;
+        if (revision->second.policy != request.policy ||
+            request.policy.migration_mode != WeightMigrationMode::PINNED ||
+            operation == operations_.end() ||
+            operation->second.kind != WeightOperationKind::MIGRATING ||
+            operation->second.fenced_metadata_generation !=
+                revision->second.metadata_generation ||
+            operation->second.target_residency !=
+                request.policy.preferred_residency ||
+            operation->second.target_hot_ratio != target_hot_ratio) {
+            return tl::make_unexpected(WeightManagementError::BUSY);
+        }
     }
     if (revision->second.policy == request.policy) {
         if (!MatchesIdempotentRetryGeneration(
@@ -547,7 +562,7 @@ WeightMetadataStore::PrepareUpdatePolicy(
     auto next = revision->second;
     next.policy = request.policy;
     ++next.metadata_generation;
-    next.updated_at_ms = now_ms;
+    next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
     std::optional<WeightResidencyOperation> operation;
     if (next.policy.migration_mode == WeightMigrationMode::PINNED &&
         (next.availability != WeightAvailabilityState::READY ||
@@ -570,8 +585,8 @@ WeightMetadataStore::PrepareUpdatePolicy(
                     ? std::optional<double>(next.policy.mixed_hot_ratio)
                     : std::nullopt,
             .fenced_metadata_generation = next.metadata_generation,
-            .started_at_ms = now_ms,
-            .updated_at_ms = now_ms,
+            .started_at_ms = next.updated_at_ms,
+            .updated_at_ms = next.updated_at_ms,
             .processed_units = 0,
             .total_units = next.affinity_count,
             .processed_bytes = 0,

@@ -33,15 +33,27 @@
 
 // Set by a test to make the caller-sync cudaEventSynchronize fail.
 static cudaError_t g_event_sync_result = cudaSuccess;
+static int g_current_device = 0;
+static int g_source_device = 0;
 
 extern "C" {
 
 cudaError_t __wrap_cudaGetDevice(int* device) {
-    *device = 0;
+    *device = g_current_device;
     return cudaSuccess;
 }
 
-cudaError_t __wrap_cudaSetDevice(int) { return cudaSuccess; }
+cudaError_t __wrap_cudaSetDevice(int device) {
+    g_current_device = device;
+    return cudaSuccess;
+}
+
+cudaError_t __wrap_cudaPointerGetAttributes(cudaPointerAttributes* attr,
+                                            const void*) {
+    attr->type = cudaMemoryTypeDevice;
+    attr->device = g_source_device;
+    return cudaSuccess;
+}
 
 cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int) {
     *event = reinterpret_cast<cudaEvent_t>(1);
@@ -99,12 +111,21 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
         return 0;
     }
 
-    cudaError_t openIpcMemHandle(void** address, cudaIpcMemHandle_t,
+    cudaError_t openIpcMemHandle(void** address, cudaIpcMemHandle_t handle,
                                  const std::string& location,
                                  int& opened_device) const override {
         ++open_calls;
+        opened_devices.push_back(g_current_device);
         if (location != "openable") return cudaErrorPeerAccessUnsupported;
-        *address = reinterpret_cast<void*>(kMappedAddress);
+        const unsigned int handle_id =
+            static_cast<unsigned char>(handle.reserved[0]);
+        if (handle_id == 0) {
+            *address = reinterpret_cast<void*>(kMappedAddress);
+        } else {
+            *address = reinterpret_cast<void*>(
+                0x50000000ULL + handle_id * 0x10000ULL +
+                static_cast<uint64_t>(g_current_device) * 0x1000ULL);
+        }
         opened_device = 0;
         return cudaSuccess;
     }
@@ -123,6 +144,7 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
     }
 
     mutable int open_calls = 0;
+    mutable std::vector<int> opened_devices;
     mutable std::vector<void*> copied_dsts;
 };
 
@@ -130,16 +152,30 @@ class TestNvlinkTransport : public NvlinkTransport {
    public:
     explicit TestNvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy)
         : NvlinkTransport(std::move(policy), /*use_fabric_mem=*/false) {}
+
+    int relocate(uint64_t& address, size_t length,
+                 Transport::SegmentID target_id, int source_device) {
+        return relocateSharedMemoryAddress(address, length, target_id,
+                                           source_device);
+    }
 };
 
-TransferMetadata::BufferDesc ipcBuffer(const std::string& name, uint64_t addr) {
+TransferMetadata::BufferDesc ipcBuffer(const std::string& name, uint64_t addr,
+                                       int handle_id = 0,
+                                       size_t length = kRemoteLength) {
     cudaIpcMemHandle_t handle{};
+    handle.reserved[0] = static_cast<char>(handle_id);
     TransferMetadata::BufferDesc buffer;
     buffer.name = name;
     buffer.addr = addr;
-    buffer.length = kRemoteLength;
+    buffer.length = length;
     buffer.shm_name = serializeBinaryData(&handle, sizeof(handle));
     return buffer;
+}
+
+uint64_t handleMapping(int handle_id, int device) {
+    return 0x50000000ULL + static_cast<uint64_t>(handle_id) * 0x10000ULL +
+           static_cast<uint64_t>(device) * 0x1000ULL;
 }
 
 class NvlinkSubmitAtomicityTest : public ::testing::Test {
@@ -158,9 +194,22 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         transport_ = std::make_unique<TestNvlinkTransport>(policy_);
         transport_->meta() = metadata_;
         batches_ = std::make_unique<MultiTransport>(metadata_, server_name_);
+        g_current_device = 0;
+        g_source_device = 0;
     }
 
     void TearDown() override { g_event_sync_result = cudaSuccess; }
+
+    void publishRemoteBuffer(int handle_id, size_t length = kRemoteLength) {
+        auto remote = std::make_shared<TransferMetadata::SegmentDesc>();
+        remote->name = "remote:1234";
+        remote->protocol = "nvlink";
+        remote->buffers.push_back(
+            ipcBuffer("openable", kOpenableAddress, handle_id, length));
+        ASSERT_EQ(metadata_->addLocalSegment(kRemoteSegment, remote->name,
+                                             std::move(remote)),
+                  0);
+    }
 
     static TransferRequest localRequest(uint64_t target_offset = 0x200000) {
         TransferRequest request;
@@ -373,6 +422,74 @@ TEST_F(NvlinkSubmitAtomicityTest,
     ASSERT_TRUE(transport_->submitTransferTask(tasks).ok());
 
     expectOneSlicePerTask(batch_id, tasks);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       IpcMappingsAreOpenedAndCachedPerSourceDevice) {
+    publishRemoteBuffer(1);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(1, 0) + kRemoteOffset);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 1),
+              0);
+    EXPECT_EQ(address, handleMapping(1, 1) + kRemoteOffset);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(1, 0) + kRemoteOffset);
+    EXPECT_EQ(policy_->open_calls, 2);
+    EXPECT_EQ(policy_->opened_devices, std::vector<int>({0, 1}));
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, SameBaseNewHandleOrLengthIsReimported) {
+    publishRemoteBuffer(1);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(1, 0) + kRemoteOffset);
+
+    publishRemoteBuffer(2);
+    address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(2, 0) + kRemoteOffset);
+    EXPECT_EQ(policy_->open_calls, 2);
+
+    // Same handle but a larger published extent still changes allocation
+    // identity and must not reuse the old mapping's cached length.
+    publishRemoteBuffer(2, 2 * kRemoteLength);
+    address = kOpenableAddress + kRemoteLength + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteOffset, kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(2, 0) + kRemoteLength + kRemoteOffset);
+    EXPECT_EQ(policy_->open_calls, 3);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       SubmitTransferUsesSourceBufferDeviceForIpcOpen) {
+    publishRemoteBuffer(1);
+    g_source_device = 1;
+    g_current_device = 0;
+    auto requests =
+        std::vector<TransferRequest>{remoteRequest(kOpenableAddress)};
+    auto batch_id = batches_->allocateBatchID(requests.size());
+
+    ASSERT_TRUE(transport_->submitTransfer(batch_id, requests).ok());
+    ASSERT_EQ(policy_->opened_devices.size(), 1u);
+    EXPECT_EQ(policy_->opened_devices.front(), 1);
+    EXPECT_EQ(g_current_device, 0);
+    TransferStatus status;
+    ASSERT_TRUE(transport_->getTransferStatus(batch_id, 0, status).ok());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
 }
 
 }  // namespace
