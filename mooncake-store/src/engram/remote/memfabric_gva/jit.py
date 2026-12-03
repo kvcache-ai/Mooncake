@@ -31,7 +31,7 @@ def detect_architecture():
     return architecture_for_soc(name.decode("ascii"))
 
 
-class Kernel:
+class GvaGatherKernel:
     def __init__(self, path):
         library = self._library = ctypes.CDLL(str(path))
         function = library.mooncake_engram_gva_lookup
@@ -107,4 +107,4 @@ def load_kernel(arch):
                 os.replace(temporary, output)
             finally:
                 temporary.unlink(missing_ok=True)
-    return Kernel(output)
+    return GvaGatherKernel(output)
