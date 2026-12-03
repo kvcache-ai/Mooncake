@@ -45,6 +45,7 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     }
 
     ErrorCode Get(std::string_view key, std::string& value) override {
+        std::lock_guard<std::mutex> lock(kvs_mutex_);
         auto it = kvs_.find(std::string(key));
         if (it == kvs_.end()) {
             return ErrorCode::ETCD_KEY_NOT_EXIST;
@@ -54,12 +55,14 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     }
 
     ErrorCode Put(std::string_view key, std::string_view value) override {
+        std::lock_guard<std::mutex> lock(kvs_mutex_);
         kvs_[std::string(key)] = std::string(value);
         return ErrorCode::OK;
     }
 
     ErrorCode Range(std::string_view begin_key, std::string_view end_key,
                     size_t limit, std::vector<KvPair>& kvs) override {
+        std::lock_guard<std::mutex> lock(kvs_mutex_);
         kvs.clear();
         for (auto it = kvs_.lower_bound(std::string(begin_key));
              it != kvs_.end() && it->first < end_key; ++it) {
@@ -74,6 +77,7 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     bool SupportsTxn() const override { return true; }
 
     ErrorCode Txn(const KvTxn& txn) override {
+        std::lock_guard<std::mutex> lock(kvs_mutex_);
         for (const auto& compare : txn.compares) {
             auto it = kvs_.find(compare.key);
             if (compare.kind == KvCompareKind::kKeyNotExists) {
@@ -92,6 +96,7 @@ class FakeBatchHaKvBackend : public HaKvBackend {
     }
 
    private:
+    std::mutex kvs_mutex_;
     std::map<std::string, std::string> kvs_;
 };
 
@@ -180,6 +185,9 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback callback) override {
+        if (reject_next_.exchange(false)) {
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+        }
         auto result = OrderedOpLogWriter::Commit(
             std::move(reservation), std::move(entry),
             [this, callback = std::move(callback)](const OpLogEntry& durable) {
@@ -207,6 +215,8 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
         return result;
     }
 
+    void RejectNextCommit() { reject_next_.store(true); }
+
     bool WaitForSubmittedCount(size_t count,
                                std::chrono::milliseconds timeout) {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -217,6 +227,9 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     tl::expected<std::vector<PendingHandle>, ErrorCode> CommitBatch(
         Reservation&& reservation, std::vector<OpLogEntry> entries,
         DurableCallback callback) override {
+        if (reject_next_.exchange(false)) {
+            return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
+        }
         return OrderedOpLogWriter::CommitBatch(
             std::move(reservation), std::move(entries),
             [this, callback = std::move(callback)](const OpLogEntry& durable) {
@@ -285,6 +298,7 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     uint64_t released_through_{UINT64_MAX};
     uint64_t completed_through_{0};
     size_t submitted_count_{0};
+    std::atomic<bool> reject_next_{false};
     bool stopping_{false};
 };
 
@@ -414,12 +428,18 @@ class MasterServiceHATest : public ::testing::Test {
                         .payload_count = 1,
                         .logical_bytes = 1024,
                     },
+                .policy =
+                    WeightStoragePolicy{
+                        .preferred_residency = WeightResidencyState::HOT,
+                        .migration_mode = WeightMigrationMode::MANUAL},
                 .availability = abandoned_import
                                     ? WeightAvailabilityState::IMPORTING
                                     : WeightAvailabilityState::READY,
                 .residency = abandoned_import ? WeightResidencyState::UNKNOWN
                                               : WeightResidencyState::HOT,
-                .operation = WeightOperationState::NONE,
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+                .observed_hot_ratio = abandoned_import ? 0.0 : 1.0,
                 .metadata_generation = abandoned_import ? 1u : 2u,
                 .created_at_ms = 100,
                 .updated_at_ms = 200,
@@ -900,12 +920,6 @@ class MasterServiceHATest : public ::testing::Test {
         return MasterServiceTestPeer::NeedMemEviction(service).load();
     }
 
-    static void ClearInvalidHandlesForTesting(
-        MasterService& service,
-        const std::unordered_set<UUID, boost::hash<UUID>>& alive_clients) {
-        MasterServiceTestPeer(service).ClearInvalidHandles(alive_clients);
-    }
-
     static void ClearInvalidHandlesForTesting(MasterService& service) {
         MasterServiceTestPeer(service).ClearInvalidHandles();
     }
@@ -989,7 +1003,8 @@ class MasterServiceHATest : public ::testing::Test {
 
     static std::shared_ptr<ClientLivenessRecord> ClientRecordForTesting(
         MasterService& service, const UUID& client_id) {
-        return MasterServiceTestPeer(service).FindClientRecord(client_id);
+        return ClientSessionRegistryTestPeer::Find(
+            MasterServiceTestPeer::ClientSessions(service), client_id);
     }
 
     static tl::expected<bool, ErrorCode> AddReplicaForRetainedClientForTesting(
@@ -1083,10 +1098,8 @@ class MasterServiceHATest : public ::testing::Test {
         MasterService& service, const UUID& source_client,
         const TenantId& tenant_id, const std::string& key,
         CreateTask create_task) {
-        auto liveness =
-            MasterServiceTestPeer(service).FindClientRecord(source_client);
-        auto serving_guard =
-            liveness ? liveness->TryAcquireServingGuard() : std::nullopt;
+        auto serving_guard = MasterServiceTestPeer::ClientSessions(service)
+                                 .TryAcquireServingSession(source_client);
         if (!serving_guard) {
             return false;
         }
@@ -1121,26 +1134,24 @@ class MasterServiceHATest : public ::testing::Test {
         return task.get().has_value() && reached_discovery && metadata_released;
     }
 
-    // PutStart is the only caller in these tests that holds the snapshot
-    // barrier shared, so a barrier that cannot be taken exclusively while the
-    // client lock is free means PutStart reached it and let the client lock
-    // go.
+    // PutStart is the only caller in this test that holds the snapshot
+    // barrier shared. The test holds its key, so an unavailable barrier means
+    // PutStart finished the session lookups and is waiting for that key.
     static bool PutStartHoldsSnapshotAfterClientReleaseForTesting(
         MasterService& service) {
-        std::unique_lock<std::shared_mutex> client_lock(
-            MasterServiceTestPeer::ClientMutex(service), std::try_to_lock);
-        if (!client_lock.owns_lock()) {
-            return false;
-        }
         std::unique_lock<std::shared_mutex> snapshot_lock(
             MasterServiceTestPeer::MasterStateMutex(service), std::try_to_lock);
         return !snapshot_lock.owns_lock();
     }
 
-    static std::unique_lock<std::shared_mutex> LockClientForTesting(
+    static void StopClientSessionsForTesting(MasterService& service) {
+        // These tests drive residual jobs manually, without live listeners.
+        MasterServiceTestPeer::ClientSessions(service).Stop();
+    }
+
+    static ClientSessionRegistry::RestoreBatch RestoreClientsForTesting(
         MasterService& service) {
-        return std::unique_lock<std::shared_mutex>(
-            MasterServiceTestPeer::ClientMutex(service));
+        return MasterServiceTestPeer::ClientSessions(service).BeginRestore();
     }
 
     static size_t SegmentAllocatedSizeForTesting(MasterService& service,
@@ -1155,6 +1166,14 @@ class MasterServiceHATest : public ::testing::Test {
                                    ? nullptr
                                    : allocators->front()->GetAllocator();
         return allocator ? allocator->size() : 0;
+    }
+
+    // Allocated gauges are an observability projection, so refresh them from
+    // the service snapshot before reading them in assertions.
+    static int64_t ProjectedAllocatedMem(MasterService& service) {
+        auto& metrics = MasterMetricManager::instance();
+        metrics.project_storage_usage(service.GetStorageUsageSnapshot());
+        return metrics.get_allocated_mem_size();
     }
 
     static void EraseObjectForTesting(MasterService& service,
@@ -2175,13 +2194,15 @@ TEST_F(MasterServiceHATest,
         FAIL() << "PutStart did not reach the snapshot barrier";
     }
 
-    // ReMountSegment holds client_mutex_ exclusively while waiting for the
-    // snapshot barrier. PutStart must not reacquire it inside that barrier.
-    auto client_lock = LockClientForTesting(service);
-    key_lock.reset();
-    const bool completed_while_client_locked =
-        put.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
-    client_lock.unlock();
+    // Restore holds the session lifecycle barrier. PutStart must not need a
+    // registration scope while it holds the snapshot barrier.
+    bool completed_while_client_locked = false;
+    {
+        auto restore = RestoreClientsForTesting(service);
+        key_lock.reset();
+        completed_while_client_locked =
+            put.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    }
 
     ASSERT_EQ(put.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     auto result = put.get();
@@ -2228,19 +2249,24 @@ TEST_F(MasterServiceHATest,
                     .has_value());
     const auto record = ClientRecordForTesting(service, mounted.client_id);
     ASSERT_TRUE(record);
-    auto retaining_guard = record->TryAcquireRetainingGuard();
+    auto retaining_guard = MasterServiceTestPeer::ClientSessions(service)
+                               .TryAcquireRetainingSession(mounted.client_id);
     ASSERT_TRUE(retaining_guard);
 
     Replica replica(mounted.client_id, 1024, "retained_add_replica_endpoint",
                     ReplicaStatus::COMPLETE, record);
-    auto client_lock = LockClientForTesting(service);
-    auto add = std::async(std::launch::async, [&] {
-        return AddReplicaForRetainedClientForTesting(
-            service, mounted.client_id, "retained_add_replica_key", replica);
-    });
-    const bool completed_while_client_locked =
-        add.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
-    client_lock.unlock();
+    std::future<tl::expected<bool, ErrorCode>> add;
+    bool completed_while_client_locked = false;
+    {
+        auto restore = RestoreClientsForTesting(service);
+        add = std::async(std::launch::async, [&] {
+            return AddReplicaForRetainedClientForTesting(
+                service, mounted.client_id, "retained_add_replica_key",
+                replica);
+        });
+        completed_while_client_locked =
+            add.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    }
 
     ASSERT_EQ(add.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     auto result = add.get();
@@ -2268,23 +2294,18 @@ TEST_F(MasterServiceHATest,
 
     const auto liveness = ClientRecordForTesting(service, client_id);
     ASSERT_TRUE(liveness);
+    StopClientSessionsForTesting(service);
     const auto now = ClientLivenessRecord::Clock::now();
     ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
                                  std::chrono::seconds::zero()),
               ClientLivenessTransition::BECAME_SUSPECTED);
-    MasterMetricManager::instance().client_liveness_became_suspected();
     ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
                                  std::chrono::seconds::zero()),
               ClientLivenessTransition::BECAME_OFFLINE);
-    MasterMetricManager::instance().client_liveness_became_offline();
 
     ClientOffboardingJob job;
     job.client_id = client_id;
-    job.liveness = liveness;
-    job.pending_prepare_segments.push_back(
-        {.segment_id = segment.id,
-         .segment_name = segment.name,
-         .transport_endpoint = segment.te_endpoint});
+    job.retired_session = liveness;
 
     writer->RejectNextCommit();
     ASSERT_FALSE(ProcessClientOffboardingForTesting(service, job));
@@ -2322,23 +2343,18 @@ TEST_F(MasterServiceHATest,
 
     const auto liveness = ClientRecordForTesting(service, client_id);
     ASSERT_TRUE(liveness);
+    StopClientSessionsForTesting(service);
     const auto now = ClientLivenessRecord::Clock::now();
     ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
                                  std::chrono::seconds::zero()),
               ClientLivenessTransition::BECAME_SUSPECTED);
-    MasterMetricManager::instance().client_liveness_became_suspected();
     ASSERT_EQ(liveness->Evaluate(now, std::chrono::seconds::zero(),
                                  std::chrono::seconds::zero()),
               ClientLivenessTransition::BECAME_OFFLINE);
-    MasterMetricManager::instance().client_liveness_became_offline();
 
     ClientOffboardingJob job;
     job.client_id = client_id;
-    job.liveness = liveness;
-    job.pending_prepare_segments.push_back(
-        {.segment_id = segment.id,
-         .segment_name = segment.name,
-         .transport_endpoint = segment.te_endpoint});
+    job.retired_session = liveness;
 
     writer->RejectNextSegmentUnmount();
     ASSERT_FALSE(ProcessClientOffboardingForTesting(service, job));
@@ -2397,13 +2413,204 @@ TEST_F(MasterServiceHATest, InvalidHandleCleanupWaitsForSnapshotBarrier) {
     cleanup.get();
 }
 
+TEST_F(MasterServiceHATest, RemountDoesNotVisitUnrelatedObjects) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    const std::string endpoint = "indexed_remount";
+    auto restored = MakeStandbyObject("indexed_restored_key", endpoint);
+    restored.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot(
+        {restored}, 1, {MakeStandbyMemorySegment(endpoint)}));
+    const auto live =
+        PrepareSimpleSegment(service, "indexed_live", 0x400000000);
+    const std::string unrelated = "indexed_unrelated_key";
+    PutObjectOnSegment(service, live.client_id, unrelated, "indexed_live");
+
+    using Access = MasterServiceTestPeer::MetadataAccessorRW;
+    auto held = std::make_unique<Access>(
+        &service,
+        MasterServiceTestPeer::ObjectIdentity{kDefaultTenant, unrelated},
+        Access::AsIs{});
+    ASSERT_TRUE(held->IsPublished());
+    auto remount = std::async(std::launch::async, [&] {
+        return service.ReMountSegment({MakeSegment(endpoint)}, generate_uuid());
+    });
+    const auto status = remount.wait_for(std::chrono::seconds(1));
+    held.reset();
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_TRUE(remount.get());
+}
+
+TEST_F(MasterServiceHATest, RemountReadoptsAnEarlierRestoreOnTheSameEndpoint) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+
+    const std::string endpoint = "standby_restored_twice_segment";
+    const std::string first_key = "standby_restored_twice_first_key";
+    const std::string second_key = "standby_restored_twice_second_key";
+    auto first_object = MakeStandbyObject(first_key, endpoint);
+    first_object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {first_object}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+    auto second_object = MakeStandbyObject(second_key, endpoint);
+    second_object.metadata.replicas.front().id = 2;
+    second_object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 4096;
+    ASSERT_TRUE(
+        service
+            .RestoreFromStandbySnapshot({second_object}, 8,
+                                        {MakeStandbyMemorySegment(endpoint)})
+            .has_value());
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
+
+    // The second restore took over the orphan, so the replica the first one
+    // put there is re-adopted too, not left on the placeholder allocator.
+    ASSERT_TRUE(service.ReMountSegment({MakeSegment(endpoint)}, generate_uuid())
+                    .has_value());
+
+    EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 2048);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
+    EXPECT_FALSE(
+        HasInvalidMemoryHandleForTesting(service, kDefaultTenant, first_key));
+    EXPECT_FALSE(
+        HasInvalidMemoryHandleForTesting(service, kDefaultTenant, second_key));
+}
+
+TEST_F(MasterServiceHATest, NonOrphanRemountRunsUnderSharedStateLock) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    std::shared_lock<std::shared_mutex> shared_lock(
+        MasterServiceTestPeer::MasterStateMutex(service));
+
+    auto remount = std::async(std::launch::async, [&] {
+        return service.ReMountSegment({MakeSegment("non_orphan_shared_seg")},
+                                      generate_uuid());
+    });
+    const auto status = remount.wait_for(std::chrono::seconds(2));
+    shared_lock.unlock();
+    ASSERT_EQ(status, std::future_status::ready);
+    ASSERT_TRUE(remount.get().has_value());
+}
+
+TEST_F(MasterServiceHATest,
+       RemountImportsOutsideExclusiveLockAndReclaimsConcurrentlyErasedReplica) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+    const std::string endpoint = "two_phase_remount_erase_segment";
+    const std::string kept_key = "two_phase_remount_kept_key";
+    const std::string erased_key = "two_phase_remount_erased_key";
+
+    auto kept = MakeStandbyObject(kept_key, endpoint);
+    kept.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    auto erased = MakeStandbyObject(erased_key, endpoint);
+    erased.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase + 4096;
+    ASSERT_TRUE(service
+                    .RestoreFromStandbySnapshot(
+                        {kept, erased}, 7, {MakeStandbyMemorySegment(endpoint)})
+                    .has_value());
+    ASSERT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
+
+    // Hold master_state_mutex_ shared across Phase 1 (shared read) and Phase 2
+    // (lock-free allocator import), then erase one imported replica and drop
+    // the shared lock right before Phase 3 commits.
+    std::shared_lock<std::shared_mutex> shared_lock(
+        MasterServiceTestPeer::MasterStateMutex(service));
+    auto res = MasterServiceTestPeer(service).RunTwoPhaseRemountForTesting(
+        {MakeSegment(endpoint)}, generate_uuid(), [&] {
+            EraseObjectForTesting(service, kDefaultTenant, erased_key);
+            shared_lock.unlock();
+        });
+    ASSERT_TRUE(res.has_value());
+
+    EXPECT_TRUE(service.GetReplicaList(kept_key, kDefaultTenant).has_value());
+    EXPECT_FALSE(
+        service.GetReplicaList(erased_key, kDefaultTenant).has_value());
+    EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 1024);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              1024u);
+
+    // The freed region is reusable for fresh allocations.
+    PutObjectOnSegment(service, generate_uuid(), "two_phase_remount_new_key",
+                       endpoint);
+    EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 2048);
+    EXPECT_EQ(service.GetStorageUsageSnapshot()
+                  .memory.segments.at(endpoint)
+                  .used_bytes,
+              2048u);
+}
+
+TEST_F(MasterServiceHATest, RemountRepointsOnlyTheReplicaOnItsOwnSegment) {
+    MasterService service(
+        MasterServiceConfig::builder().set_enable_ha(false).build());
+
+    const std::string remounted = "standby_same_region_remounted";
+    const std::string other = "standby_same_region_other";
+    const std::string key = "standby_same_region_key";
+    // Address spaces are per segment, so the key's replica on `other` can sit
+    // at the same address and size as the one on `remounted`, and here it
+    // comes first. The remount has to re-point the replica it restored.
+    auto object = MakeStandbyObject(key, other);
+    object.metadata.replicas.front()
+        .get_memory_descriptor()
+        .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
+    auto on_remounted = MakeStandbyMemoryReplica(remounted);
+    on_remounted.id = 2;
+    on_remounted.get_memory_descriptor().buffer_descriptor.buffer_address_ =
+        kDefaultSegmentBase;
+    object.metadata.replicas.push_back(std::move(on_remounted));
+    ASSERT_TRUE(
+        service
+            .RestoreFromStandbySnapshot({object}, 7,
+                                        {MakeStandbyMemorySegment(other),
+                                         MakeStandbyMemorySegment(remounted)})
+            .has_value());
+
+    ASSERT_TRUE(
+        service.ReMountSegment({MakeSegment(remounted)}, generate_uuid())
+            .has_value());
+
+    auto replicas = ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    ASSERT_EQ(replicas.size(), 2);
+    EXPECT_EQ(replicas[0]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              other);
+    EXPECT_EQ(replicas[1]
+                  .get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              remounted);
+    EXPECT_FALSE(
+        HasInvalidMemoryHandleForTesting(service, kDefaultTenant, key));
+}
+
 TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
     MasterService service(
         MasterServiceConfig::builder().set_enable_ha(false).build());
 
     const std::string endpoint = "standby_remount_segment";
-    const auto metric_before =
-        MasterMetricManager::instance().get_allocated_mem_size();
+    const auto metric_before = ProjectedAllocatedMem(service);
     const std::string first_key = "standby_remount_first_key";
     const std::string second_key = "standby_remount_second_key";
     auto first_object = MakeStandbyObject(first_key, endpoint);
@@ -2419,9 +2626,15 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
             .RestoreFromStandbySnapshot({first_object, second_object}, 7,
                                         {MakeStandbyMemorySegment(endpoint)})
             .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              2048);
+    // The standby bytes are visible through the snapshot before any remount,
+    // and projecting twice must not clear or double-count them.
+    const auto restored_usage = service.GetStorageUsageSnapshot();
+    EXPECT_EQ(restored_usage.memory.used_bytes, 2048u);
+    ASSERT_EQ(restored_usage.memory.segments.count(endpoint), 1u);
+    EXPECT_EQ(restored_usage.memory.segments.at(endpoint).used_bytes, 2048u);
+    EXPECT_EQ(restored_usage.memory.segments.at(endpoint).capacity_bytes, 0u);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 2048);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 2048);
 
     auto before = service.GetReplicaList(first_key, kDefaultTenant);
     ASSERT_FALSE(before.has_value());
@@ -2461,9 +2674,15 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
                   .buffer_descriptor.buffer_address_,
               kDefaultSegmentBase + 4096);
     EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 2048);
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              2048);
+    // The remount folds the standby bytes into the mounted allocator without
+    // counting them twice or going negative.
+    const auto remounted_usage = service.GetStorageUsageSnapshot();
+    EXPECT_EQ(remounted_usage.memory.used_bytes, 2048u);
+    ASSERT_EQ(remounted_usage.memory.segments.count(endpoint), 1u);
+    EXPECT_EQ(remounted_usage.memory.segments.at(endpoint).used_bytes, 2048u);
+    EXPECT_EQ(remounted_usage.memory.segments.at(endpoint).capacity_bytes,
+              kDefaultSegmentSize);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 2048);
 
     const std::string new_key = "post_remount_allocation";
     PutObjectOnSegment(service, generate_uuid(), new_key, endpoint);
@@ -2474,14 +2693,10 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
                   .get_memory_descriptor()
                   .buffer_descriptor.buffer_address_,
               kDefaultSegmentBase + 1024);
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              3072);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 3072);
 
     EraseObjectForTesting(service, kDefaultTenant, first_key);
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              2048);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 2048);
     const std::string replacement_key = "post_remount_replacement";
     PutObjectOnSegment(service, generate_uuid(), replacement_key, endpoint);
     auto replacement =
@@ -2491,9 +2706,7 @@ TEST_F(MasterServiceHATest, RemountMakesRestoredMemoryReplicaReady) {
                   .get_memory_descriptor()
                   .buffer_descriptor.buffer_address_,
               kDefaultSegmentBase);
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              3072);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 3072);
 }
 
 TEST_F(MasterServiceHATest, RemountMatchesSharedEndpointRangesByAddress) {
@@ -2546,8 +2759,7 @@ TEST_F(MasterServiceHATest, RemountRestoresCachelibMemoryReplica) {
             .build());
 
     const std::string endpoint = "standby_cachelib_remount_segment";
-    const auto metric_before =
-        MasterMetricManager::instance().get_allocated_mem_size();
+    const auto metric_before = ProjectedAllocatedMem(service);
     const std::string key = "standby_cachelib_remount_key";
     auto object = MakeStandbyObject(key, endpoint, 64);
     object.metadata.replicas.front()
@@ -2560,9 +2772,8 @@ TEST_F(MasterServiceHATest, RemountRestoresCachelibMemoryReplica) {
                     .RestoreFromStandbySnapshot(
                         {object}, 7, {MakeStandbyMemorySegment(endpoint)})
                     .has_value());
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              64);
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes, 64u);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 64);
 
     auto single_before = service.GetReplicaList(key, kDefaultTenant);
     ASSERT_FALSE(single_before.has_value());
@@ -2572,6 +2783,7 @@ TEST_F(MasterServiceHATest, RemountRestoresCachelibMemoryReplica) {
     ASSERT_FALSE(batch_before[0].has_value());
     EXPECT_EQ(batch_before[0].error(), ErrorCode::REPLICA_IS_NOT_READY);
     Segment segment = MakeSegment(endpoint);
+    segment.protocol = "rdma";
     ASSERT_TRUE(service.ReMountSegment({segment}, generate_uuid()).has_value());
     ASSERT_TRUE(service.GetReplicaList(key, kDefaultTenant).has_value());
     auto batch_after = service.BatchGetReplicaList({key}, kDefaultTenant);
@@ -2585,9 +2797,8 @@ TEST_F(MasterServiceHATest, RemountRestoresCachelibMemoryReplica) {
                   .buffer_descriptor.protocol_,
               "rdma");
     EXPECT_EQ(SegmentAllocatedSizeForTesting(service, endpoint), 64);
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size() -
-                  metric_before,
-              64);
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes, 64u);
+    EXPECT_EQ(ProjectedAllocatedMem(service) - metric_before, 64);
 
     PutObjectOnSegment(service, generate_uuid(), "cachelib_after_remount",
                        endpoint, 64);
@@ -2846,10 +3057,10 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairFailureFailsRestore) {
         .get_memory_descriptor()
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
 
-    // The gauge must not move on a failed restore: the failed attempt and the
-    // successful retry together should look like exactly one clean restore.
-    const auto metric_before =
-        MasterMetricManager::instance().get_allocated_mem_size();
+    // The projected accounting must not move on a failed restore: the failed
+    // attempt and the successful retry together should look like exactly one
+    // clean restore.
+    const auto metric_before = ProjectedAllocatedMem(service);
 
     // Fail-closed: when the repair records cannot be made durable, the
     // restore must not complete with an index whose discards could replay.
@@ -2858,10 +3069,11 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairFailureFailsRestore) {
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, result.error());
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size(),
-              metric_before);
+    EXPECT_EQ(ProjectedAllocatedMem(service), metric_before);
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes,
+              static_cast<size_t>(metric_before));
 
-    // Rollback leaves nothing behind: no metadata, no liveness records. A
+    // Rollback leaves nothing behind: no metadata, no client sessions. A
     // retry must see an empty index rather than already-existing objects.
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_reject_survivor"),
@@ -2869,7 +3081,7 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairFailureFailsRestore) {
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_reject_lost"),
               0);
-    EXPECT_TRUE(MasterServiceTestPeer::ClientLivenessRecords(service).empty());
+    EXPECT_TRUE(MasterServiceTestPeer::ClientSessionRecords(service).empty());
 
     // Retry: the writer accepts now, and the same restore lands cleanly.
     auto retry = service.RestoreFromStandbySnapshot(
@@ -2884,8 +3096,7 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairFailureFailsRestore) {
     // Only the survivor's non-overlapping replica is accounted; its twin at
     // the same address as the discarded object is conflict-dropped, and the
     // discarded object contributes nothing.
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size(),
-              metric_before + 1024);
+    EXPECT_EQ(ProjectedAllocatedMem(service), metric_before + 1024);
 }
 
 TEST_F(MasterServiceHATest,
@@ -2943,7 +3154,7 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_reject_ld_lost"),
               0);
-    EXPECT_TRUE(MasterServiceTestPeer::ClientLivenessRecords(service).empty());
+    EXPECT_TRUE(MasterServiceTestPeer::ClientSessionRecords(service).empty());
 
     // Retry with the writer accepting: the restore lands, and the disk
     // owner's record is installed for real this time.
@@ -2956,7 +3167,7 @@ TEST_F(MasterServiceHATest,
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_reject_ld_lost"),
               0);
-    EXPECT_TRUE(MasterServiceTestPeer::ClientLivenessRecords(service).contains(
+    EXPECT_TRUE(MasterServiceTestPeer::ClientSessionRecords(service).contains(
         disk_owner));
 }
 
@@ -2991,23 +3202,23 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairTimeoutThenRetrySucceeds) {
         .get_memory_descriptor()
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
 
-    const auto metric_before =
-        MasterMetricManager::instance().get_allocated_mem_size();
+    const auto metric_before = ProjectedAllocatedMem(service);
 
     auto result = service.RestoreFromStandbySnapshot(
         {survivor, lost}, 7, {MakeStandbyMemorySegment(endpoint)});
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(ErrorCode::INTERNAL_ERROR, result.error());
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size(),
-              metric_before);
+    EXPECT_EQ(ProjectedAllocatedMem(service), metric_before);
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes,
+              static_cast<size_t>(metric_before));
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_timeout_survivor"),
               0);
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_timeout_lost"),
               0);
-    EXPECT_TRUE(MasterServiceTestPeer::ClientLivenessRecords(service).empty());
+    EXPECT_TRUE(MasterServiceTestPeer::ClientSessionRecords(service).empty());
 
     // The first repair may still become durable after the local restore
     // has rolled back. Resume the writer, then retry the same snapshot.
@@ -3021,8 +3232,60 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairTimeoutThenRetrySucceeds) {
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_timeout_lost"),
               0);
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size(),
-              metric_before + 1024);
+    EXPECT_EQ(ProjectedAllocatedMem(service), metric_before + 1024);
+}
+
+TEST_F(MasterServiceHATest, PruningWorkerStopBeforeStartRemainsLatched) {
+    const std::string cluster_id = "test_pruner_stop_before_start";
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .build();
+    MasterService service(service_config);
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    service.RequestStopBatchOpLogPruningWorker();
+
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
+              service.StartBatchOpLogPruningWorker(10, 50));
+}
+
+TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
+    const std::string cluster_id = "test_pruner_start_stop_race";
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .build();
+    MasterService service(service_config);
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    std::promise<void> start_calls;
+    const auto start_calls_future = start_calls.get_future().share();
+    auto start = std::async(std::launch::async, [&] {
+        start_calls_future.wait();
+        return service.StartBatchOpLogPruningWorker(10, 50);
+    });
+    auto stop = std::async(std::launch::async, [&] {
+        start_calls_future.wait();
+        service.RequestStopBatchOpLogPruningWorker();
+    });
+    start_calls.set_value();
+
+    const ErrorCode start_result = start.get();
+    stop.get();
+    EXPECT_TRUE(start_result == ErrorCode::OK ||
+                start_result == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    service.StopBatchOpLogPruningWorker();
 }
 
 TEST_F(MasterServiceHATest, RestoreDiscardRepairWithoutWriterFailsRestore) {
@@ -3056,24 +3319,25 @@ TEST_F(MasterServiceHATest, RestoreDiscardRepairWithoutWriterFailsRestore) {
         .get_memory_descriptor()
         .buffer_descriptor.buffer_address_ = kDefaultSegmentBase;
 
-    const auto metric_before =
-        MasterMetricManager::instance().get_allocated_mem_size();
+    const auto metric_before = ProjectedAllocatedMem(service);
 
     auto result = service.RestoreFromStandbySnapshot(
         {survivor, lost}, 7, {MakeStandbyMemorySegment(endpoint)});
 
     ASSERT_FALSE(result.has_value());
     // A restore that failed closed must not have published any accounting:
-    // the exported gauge stays exactly where it was.
-    EXPECT_EQ(MasterMetricManager::instance().get_allocated_mem_size(),
-              metric_before);
+    // the service snapshot and the gauge projected from it stay exactly where
+    // they were.
+    EXPECT_EQ(ProjectedAllocatedMem(service), metric_before);
+    EXPECT_EQ(service.GetStorageUsageSnapshot().memory.used_bytes,
+              static_cast<size_t>(metric_before));
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_nowriter_survivor"),
               0);
     EXPECT_EQ(ReplicaCountForTesting(service, kDefaultTenant,
                                      "standby_repair_nowriter_lost"),
               0);
-    EXPECT_TRUE(MasterServiceTestPeer::ClientLivenessRecords(service).empty());
+    EXPECT_TRUE(MasterServiceTestPeer::ClientSessionRecords(service).empty());
 }
 
 TEST_F(MasterServiceHATest, FailedRepairRestoreKeepsReplicaIdCounterAdvanced) {
@@ -3455,6 +3719,12 @@ TEST_F(MasterServiceHATest, FailedRemountKeepsReplicaInvalidAndCanBeRetried) {
         std::chrono::system_clock::now());
     EXPECT_TRUE(service.GetReplicaList("standby_retry_first", kDefaultTenant)
                     .has_value());
+    // Erasing "standby_retry_out_of_range" before remount must not leave
+    // residual standby-accounted bytes on top of the remounted allocator.
+    const auto snapshot = service.GetStorageUsageSnapshot();
+    EXPECT_EQ(snapshot.memory.used_bytes, 1024u);
+    ASSERT_TRUE(snapshot.memory.segments.contains(endpoint));
+    EXPECT_EQ(snapshot.memory.segments.at(endpoint).used_bytes, 1024u);
 }
 
 TEST_F(MasterServiceHATest, MultiSegmentRemountFailurePublishesNeitherSegment) {
@@ -3774,8 +4044,16 @@ TEST_F(MasterServiceHATest,
                     .payload_count = 1,
                     .logical_bytes = 1024,
                 },
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
             .availability = WeightAvailabilityState::READY,
             .residency = WeightResidencyState::HOT,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
@@ -3793,6 +4071,16 @@ TEST_F(MasterServiceHATest,
         .identity = new_identity,
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
     });
     EXPECT_FALSE(imported.has_value());
     if (!imported) {
@@ -3850,6 +4138,11 @@ TEST_F(MasterServiceHATest,
             .payload_group_id = {},
             .expected_payload_count = 2,
             .expected_logical_bytes = 2048,
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 2,
+                    .affinity_digest = std::string(64, 'c'),
+                },
         });
     });
 
@@ -3906,12 +4199,24 @@ TEST_F(MasterServiceHATest,
         .revision = "step-100",
         .weight_generation = 7,
     };
-    ASSERT_TRUE(service.BeginWeightImport(BeginWeightImportRequest{
+    auto begin = service.BeginWeightImport(BeginWeightImportRequest{
         .identity = identity,
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
-    }));
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'a'),
+            },
+    });
+    ASSERT_TRUE(begin.has_value())
+        << "error=" << static_cast<int>(begin.error());
 
     OpLogBatchStorage storage(cluster_id, *backend);
     OpLogBatchRecord batch;
@@ -3948,6 +4253,11 @@ TEST_F(MasterServiceHATest,
         .payload_group_id = {},
         .expected_payload_count = 2,
         .expected_logical_bytes = 2048,
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 2,
+                .affinity_digest = std::string(64, 'c'),
+            },
     });
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, rejected.error());
@@ -3986,6 +4296,11 @@ TEST_F(MasterServiceHATest, WeightMetadataRejectsOpLogSubmissionFailure) {
         .payload_group_id = {},
         .expected_payload_count = 2,
         .expected_logical_bytes = 2048,
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 2,
+                .affinity_digest = std::string(64, 'c'),
+            },
     });
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, rejected.error());
@@ -4022,6 +4337,11 @@ TEST_F(MasterServiceHATest,
             .identity = identity,
             .expected_payload_count = 2,
             .expected_logical_bytes = 2048,
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 2,
+                    .affinity_digest = std::string(64, 'c'),
+                },
         });
     });
     const bool attempted = backend->WaitForTxnCalls(1);
@@ -4071,6 +4391,12 @@ TEST_F(MasterServiceHATest, WeightDurabilityWaitDoesNotBlockTaskCleanup) {
         .identity = identity,
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest = std::string(64, 'c')},
     }));
     backend->BlockTxn();
     struct ReleaseOnExit {
@@ -4133,6 +4459,11 @@ TEST_F(MasterServiceHATest,
             .identity = identity,
             .expected_payload_count = 2,
             .expected_logical_bytes = 2048,
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 2,
+                    .affinity_digest = std::string(64, 'c'),
+                },
         });
     });
     const bool blocked = backend->WaitForBlockedTxn();
@@ -4183,6 +4514,12 @@ TEST_F(MasterServiceHATest,
             .payload_group_id = {},
             .expected_payload_count = payload_count,
             .expected_logical_bytes = logical_bytes,
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = payload_count,
+                    .affinity_digest =
+                        std::string(64, payload_count == 2 ? 'c' : 'd'),
+                },
         });
     };
 
@@ -4245,7 +4582,9 @@ TEST_F(MasterServiceHATest,
                 },
             .availability = WeightAvailabilityState::READY,
             .residency = WeightResidencyState::HOT,
-            .operation = WeightOperationState::NONE,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
@@ -4325,8 +4664,10 @@ TEST_F(MasterServiceHATest,
                 },
             .availability = WeightAvailabilityState::READY,
             .residency = WeightResidencyState::HOT,
-            .operation = WeightOperationState::EVICTING,
             .operation_id = 3,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
             .metadata_generation = 4,
             .created_at_ms = 100,
             .updated_at_ms = 200,
@@ -4341,13 +4682,15 @@ TEST_F(MasterServiceHATest,
         .operations = {WeightResidencyOperation{
             .operation_id = 3,
             .identity = identity,
-            .operation = WeightOperationState::EVICTING,
+            .kind = WeightOperationKind::MIGRATING,
             .target_residency = WeightResidencyState::COLD,
             .fenced_metadata_generation = 4,
             .started_at_ms = 150,
             .updated_at_ms = 200,
-            .processed_members = 0,
-            .total_members = 2,
+            .processed_units = 0,
+            .total_units = 1,
+            .processed_bytes = 0,
+            .total_bytes = 1024,
             .cursor = {},
             .message = {},
         }},
@@ -4374,6 +4717,16 @@ TEST_F(MasterServiceHATest, OldStandbyPromotionClearsWeightMetadata) {
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
     }));
 
     ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 7, {}));
@@ -4938,7 +5291,7 @@ TEST_F(MasterServiceBatchRecordE2ETest,
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,
-       RemoveBeforeDurableHidesReplicasFromPrimaryReads) {
+       RemoveBeforeDurableHidesReplicasButKeepsKvMediaAnnounced) {
     const std::string cluster_id = "test_batch_record_e2e_remove_visibility";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();
     auto service_config = MasterServiceConfig::builder()
@@ -4949,37 +5302,292 @@ TEST_F(MasterServiceBatchRecordE2ETest,
                               .set_oplog_batch_max_entries(1)
                               .build();
     MasterService service(service_config);
+    auto* writer = InstallGatedWriter(service, backend);
+    // Exercise the route observer even when built without ZMQ support.
+    MasterServiceTestPeer(service).SetKvTenantEpochTrackingForTesting(true);
+    struct ReleaseOnExit {
+        BlockingBatchHaKvBackend& backend;
+        GatedOrderedOpLogWriter& writer;
+        ~ReleaseOnExit() {
+            backend.AllowTxn();
+            writer.ResumeCallbacks();
+        }
+    } release{*backend, *writer};
+
+    auto mounted = PrepareSimpleSegment(service, "batch_e2e_remove_segment");
+    const std::string key = "batch_e2e_remove_key";
+    PutObjectOnSegment(service, mounted.client_id, key,
+                       "batch_e2e_remove_segment");
+    ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+
+    const MasterServiceTestPeer::ObjectIdentity object_id{kDefaultTenant, key};
+    const auto expect_announced = [&] {
+        auto guard = MasterServiceTestPeer::ReadObject(service, object_id);
+        ASSERT_TRUE(guard.has_value());
+        EXPECT_EQ(KvEventPublisher::kMediumCpu,
+                  guard->state().announced_kv_media);
+    };
+    expect_announced();
+
+    backend->BlockTxn();
+    ASSERT_TRUE(service.Remove(key, kDefaultTenant, /*force=*/true));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant).has_value());
+    // The replica is hidden locally, but retracting its announcement now
+    // would lose the index entry if the primary failed before durability.
+    expect_announced();
+    OpLogBatchStorage storage(cluster_id, *backend);
+    DurablePrefix prefix;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadDurablePrefix(prefix));
+    EXPECT_EQ(2u, prefix.batch_id);
+    EXPECT_EQ(2u, prefix.last_seq);
+
+    auto durable = writer->AwaitDurable(3);
+    EXPECT_FALSE(durable.hasResult());
+    backend->AllowTxn();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!durable.hasResult() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(durable.hasResult());
+    EXPECT_EQ(ErrorCode::OK, std::move(durable).get());
+    OpLogBatchRecord batch;
+    ASSERT_EQ(ErrorCode::OK, storage.ReadBatch(3, batch));
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::REMOVE, batch.entries[0].op_type);
+    EXPECT_EQ(key, batch.entries[0].object_key);
+    // Even after persistence, the announcement belongs to the resident
+    // replica until its durable finalizer actually erases it.
+    expect_announced();
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, object_id));
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       PartialRemovalDoesNotMaskUpsertKvInvalidation) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_default_kv_lease_ttl(0)
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("pending_remove_upsert_kv")
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    MasterServiceTestPeer(service).SetKvTenantEpochTrackingForTesting(true);
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter& writer;
+        ~ResumeOnExit() { writer.ResumeCallbacks(); }
+    } resume{*writer};
+
+    const auto first = PrepareSimpleSegment(service, "upsert_pending_first");
+    PrepareSimpleSegment(service, "upsert_pending_second",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    const std::string key = "upsert_pending_key";
+    ReplicateConfig write_config;
+    write_config.replica_num = 2;
+    ASSERT_TRUE(service.PutStart(first.client_id, key, kDefaultTenant, 1024,
+                                 write_config));
+    ASSERT_TRUE(service.PutEnd(first.client_id, key, kDefaultTenant,
+                               ReplicaType::MEMORY));
+    ASSERT_TRUE(writer->PauseCallbacksAfter(3));
+
+    auto cleared = service.BatchReplicaClear({key}, first.client_id,
+                                             "upsert_pending_first");
+    ASSERT_TRUE(cleared);
+    ASSERT_EQ(cleared->size(), 1u);
+    const MasterServiceTestPeer::ObjectIdentity object_id{kDefaultTenant, key};
+    {
+        auto guard = MasterServiceTestPeer::ReadObject(service, object_id);
+        ASSERT_TRUE(guard);
+        ASSERT_EQ(guard->metadata().CountReplicas([](const Replica& replica) {
+            return replica.status() == ReplicaStatus::REMOVED;
+        }),
+                  1u);
+        EXPECT_EQ(guard->state().announced_kv_media,
+                  KvEventPublisher::kMediumCpu);
+    }
+
+    ASSERT_TRUE(service.UpsertStart(first.client_id, key, kDefaultTenant, 1024,
+                                    write_config));
+    {
+        auto guard = MasterServiceTestPeer::ReadObject(service, object_id);
+        ASSERT_TRUE(guard);
+        EXPECT_EQ(guard->state().announced_kv_media, 0);
+        EXPECT_EQ(guard->state().live_kv_media, 0);
+    }
+    ASSERT_TRUE(service.UpsertEnd(first.client_id, key, kDefaultTenant,
+                                  ReplicaType::MEMORY));
+    {
+        auto guard = MasterServiceTestPeer::ReadObject(service, object_id);
+        ASSERT_TRUE(guard);
+        EXPECT_EQ(guard->state().announced_kv_media,
+                  KvEventPublisher::kMediumCpu);
+    }
+    ASSERT_TRUE(writer->RunCallbacksThrough(5));
+    auto guard = MasterServiceTestPeer::ReadObject(service, object_id);
+    ASSERT_TRUE(guard);
+    EXPECT_EQ(guard->metadata().CountReplicas(), 1u);
+    EXPECT_EQ(guard->state().announced_kv_media, KvEventPublisher::kMediumCpu);
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       SameTierRecoveryIsOrderedAgainstRemoveAllClear) {
+    for (bool global : {false, true}) {
+        for (bool recover_before_clear : {false, true}) {
+            SCOPED_TRACE(global);
+            SCOPED_TRACE(recover_before_clear);
+            auto backend = std::make_shared<FakeBatchHaKvBackend>();
+            auto config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(0)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id("same_tier_remove_all_kv")
+                              .set_oplog_batch_max_entries(1)
+                              .build();
+            MasterService service(config);
+            MasterServiceTestPeer peer(service);
+            peer.SetKvTenantEpochTrackingForTesting(true);
+            auto* writer = InstallGatedWriter(service, backend);
+            struct ResumeOnExit {
+                GatedOrderedOpLogWriter& writer;
+                ~ResumeOnExit() { writer.ResumeCallbacks(); }
+            } resume{*writer};
+
+            const auto mounted = PrepareSimpleSegment(service);
+            const std::string key = "same_tier_recovery";
+            ASSERT_TRUE(service.PutStart(mounted.client_id, key, kDefaultTenant,
+                                         1024, ReplicateConfig{}));
+            auto allocator = std::make_shared<DummyBufferAllocator>(
+                "recovery-nof", "recovery-nof");
+            const MasterServiceTestPeer::ObjectIdentity object_id{
+                kDefaultTenant, key};
+            {
+                auto guard =
+                    MasterServiceTestPeer::WriteObject(service, object_id);
+                ASSERT_TRUE(guard);
+                std::vector<Replica> replicas;
+                replicas.emplace_back(
+                    std::make_unique<AllocatedBuffer>(allocator, nullptr, 1024),
+                    ReplicaStatus::PROCESSING, ReplicaType::NOF_SSD);
+                guard->metadata().AddReplicas(std::move(replicas));
+            }
+            ASSERT_TRUE(service.PutEnd(mounted.client_id, key, kDefaultTenant,
+                                       ReplicaType::ALL));
+            ASSERT_TRUE(writer->PauseCallbacksAfter(2));
+
+            bool recovered = false;
+            const auto recover_disk = [&] {
+                Replica disk(mounted.client_id, 1024, "local://recovery",
+                             ReplicaStatus::COMPLETE);
+                auto added = service.AddReplica(mounted.client_id, key,
+                                                kDefaultTenant, disk);
+                ASSERT_TRUE(added);
+                ASSERT_TRUE(*added);
+                recovered = true;
+            };
+            if (recover_before_clear) {
+                peer.SetRemoveAllTenantHookForTesting(
+                    [&](const TenantId&) { recover_disk(); });
+            }
+            EXPECT_EQ(global ? service.RemoveAll(true)
+                             : service.RemoveAll(kDefaultTenant, true),
+                      1);
+            peer.SetRemoveAllTenantHookForTesting(nullptr);
+            EXPECT_EQ(peer.GetKvClearedPublishedForTesting(),
+                      recover_before_clear ? 0u : 1u);
+            EXPECT_EQ(peer.GetKvClearedSuppressedForTesting(),
+                      recover_before_clear ? 1u : 0u);
+            if (!recover_before_clear) {
+                recover_disk();
+            }
+            ASSERT_TRUE(recovered);
+
+            // The finalizer must remove only the old replicas, not the disk
+            // registration that raced with the clear. All four interleavings
+            // leave a live, announced LOCAL_DISK replica.
+            ASSERT_TRUE(writer->RunCallbacksThrough(4));
+            auto guard = MasterServiceTestPeer::ReadObject(service, object_id);
+            ASSERT_TRUE(guard);
+            ASSERT_EQ(guard->metadata().CountReplicas(), 1u);
+            EXPECT_TRUE(guard->metadata()
+                            .GetAllReplicas()
+                            .front()
+                            .is_local_disk_replica());
+            EXPECT_EQ(guard->state().announced_kv_media,
+                      KvEventPublisher::kMediumDisk);
+            EXPECT_EQ(guard->state().live_kv_media,
+                      KvEventPublisher::kMediumDisk);
+        }
+    }
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       UnwrittenDiskRevokeAllowsImmediateRemoveWhileOpLogIsBlocked) {
+    const std::string cluster_id = "batch_disk_reservation_revoke";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_root_fs_dir("/tmp")
+                              .set_oplog_batch_max_entries(4)
+                              .build());
     ASSERT_EQ(
         ErrorCode::OK,
         MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
-
-    auto mounted = PrepareSimpleSegment(service, "batch_e2e_remove_segment");
+    auto mounted = PrepareSimpleSegment(service, "disk_revoke_segment");
     OpLogBatchStorage storage(cluster_id, *backend);
     OpLogBatchRecord batch;
     ReadBatchEventually(storage, 1, batch);
 
-    const std::string key = "batch_e2e_remove_key";
-    PutObjectOnSegment(service, mounted.client_id, key,
-                       "batch_e2e_remove_segment");
-    ReadBatchEventually(storage, 2, batch);
+    const std::string key = "disk_revoke_key";
+    auto started = service.PutStart(mounted.client_id, key, kDefaultTenant,
+                                    1024, ReplicateConfig{});
+    ASSERT_TRUE(started.has_value());
+    ASSERT_EQ(started->size(), 2u);
+    ASSERT_TRUE(
+        std::any_of(started->begin(), started->end(), [](const auto& replica) {
+            return replica.is_disk_replica() &&
+                   replica.status == ReplicaStatus::PROCESSING;
+        }));
 
     backend->BlockTxn();
-    auto removed = service.Remove(key, kDefaultTenant, /*force=*/true);
-    EXPECT_TRUE(removed.has_value());
-    EXPECT_FALSE(service.GetReplicaList(key, kDefaultTenant).has_value());
-    DurablePrefix prefix;
-    auto prefix_read = storage.ReadDurablePrefix(prefix);
-    EXPECT_EQ(ErrorCode::OK, prefix_read);
-    if (prefix_read == ErrorCode::OK) {
-        EXPECT_EQ(2u, prefix.batch_id);
-        EXPECT_EQ(2u, prefix.last_seq);
-    }
+    {
+        struct UnblockOnExit {
+            BlockingBatchHaKvBackend& backend;
+            ~UnblockOnExit() { backend.AllowTxn(); }
+        } unblock{*backend};
 
-    backend->AllowTxn();
+        ASSERT_TRUE(service
+                        .PutRevoke(mounted.client_id, key, kDefaultTenant,
+                                   ReplicaType::DISK)
+                        .has_value());
+        ASSERT_TRUE(backend->WaitForBlockedTxn());
+        ASSERT_TRUE(service
+                        .PutEnd(mounted.client_id, key, kDefaultTenant,
+                                ReplicaType::MEMORY)
+                        .has_value());
+        auto removed = service.Remove(key, kDefaultTenant, /*force=*/true);
+        EXPECT_TRUE(removed.has_value())
+            << (removed ? "" : toString(removed.error()));
+    }
+    ReadBatchEventually(storage, 2, batch);
+    ASSERT_EQ(batch.entries.size(), 1u);
+    EXPECT_EQ(batch.entries[0].op_type, OpType::REMOVE);
     ReadBatchEventually(storage, 3, batch);
-    ASSERT_EQ(1u, batch.entries.size());
-    EXPECT_EQ(OpType::REMOVE, batch.entries[0].op_type);
-    EXPECT_EQ(key, batch.entries[0].object_key);
+    ASSERT_EQ(batch.entries.size(), 2u);
+    EXPECT_EQ(batch.entries[0].op_type, OpType::PUT_END);
+    MetadataPayload payload;
+    ASSERT_EQ(struct_pack::errc::ok,
+              struct_pack::deserialize_to(payload, batch.entries[0].payload));
+    ASSERT_EQ(payload.replicas.size(), 1u);
+    EXPECT_TRUE(payload.replicas[0].is_memory_replica());
+    EXPECT_EQ(payload.replicas[0].status, ReplicaStatus::COMPLETE);
+    EXPECT_EQ(batch.entries[1].op_type, OpType::REMOVE);
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest, RemoveByRegexWritesBatchRecordOpLog) {
@@ -5194,6 +5802,63 @@ TEST_F(MasterServiceBatchRecordE2ETest,
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     EXPECT_TRUE(after_finalize.has_value()) << toString(after_finalize.error());
+}
+
+TEST_F(MasterServiceBatchRecordE2ETest,
+       StaleCleanupOpLogLeavesOutTheStaleReplica) {
+    const std::string cluster_id = "test_batch_record_stale_payload";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    auto gone = PrepareSimpleSegment(service, "stale_payload_gone");
+    ReadBatchEventually(storage, 1, batch);
+    PrepareSimpleSegment(service, "stale_payload_kept",
+                         kDefaultSegmentBase + kDefaultSegmentSize);
+    ReadBatchEventually(storage, 2, batch);
+    const std::string key = "stale_payload_key";
+    ReplicateConfig config;
+    config.replica_num = 2;
+    ASSERT_TRUE(
+        service.PutStart(gone.client_id, key, kDefaultTenant, 1024, config)
+            .has_value());
+    ASSERT_TRUE(
+        service.PutEnd(gone.client_id, key, kDefaultTenant, ReplicaType::MEMORY)
+            .has_value());
+    ReadBatchEventually(storage, 3, batch);
+
+    ASSERT_TRUE(
+        service.UnmountSegment(gone.segment_id, gone.client_id).has_value());
+
+    bool found = false;
+    for (uint64_t id = 4; id <= 6 && !found; ++id) {
+        ReadBatchEventually(storage, id, batch);
+        for (const auto& entry : batch.entries) {
+            if (entry.op_type != OpType::PUT_END || entry.object_key != key) {
+                continue;
+            }
+            found = true;
+            MetadataPayload payload;
+            ASSERT_EQ(struct_pack::errc::ok,
+                      struct_pack::deserialize_to(payload, entry.payload));
+            ASSERT_EQ(1u, payload.replicas.size());
+            EXPECT_EQ("stale_payload_kept",
+                      payload.replicas[0]
+                          .get_memory_descriptor()
+                          .buffer_descriptor.transport_endpoint_);
+        }
+    }
+    EXPECT_TRUE(found);
 }
 
 TEST_F(MasterServiceBatchRecordE2ETest,
@@ -5777,7 +6442,7 @@ TEST_F(MasterServiceHATest,
     const std::string cluster_id = "test_batch_record_move_end_visible";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();
     auto service_config = MasterServiceConfig::builder()
-                              .set_default_kv_lease_ttl(50)
+                              .set_default_kv_lease_ttl(1000)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
                               .set_cluster_id(cluster_id)
@@ -5809,6 +6474,21 @@ TEST_F(MasterServiceHATest,
                                "batch_move_visible_src",
                                "batch_move_visible_dst")
                     .has_value());
+
+    const auto before = service.GetReplicaList(key, kDefaultTenant);
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->replicas.size(), 1u);
+    const auto leased_end =
+        service.MoveEnd(source.client_id, key, kDefaultTenant);
+    ASSERT_FALSE(leased_end);
+    EXPECT_EQ(leased_end.error(), ErrorCode::OBJECT_HAS_LEASE);
+    const auto still_visible =
+        service.GetReplicaListForAdmin(key, kDefaultTenant);
+    ASSERT_TRUE(still_visible);
+    ASSERT_EQ(still_visible->replicas.size(), 1u);
+    EXPECT_EQ(still_visible->replicas.front().id, before->replicas.front().id);
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(before->lease_ttl_ms));
 
     backend->BlockTxn();
     auto move_future = std::async(std::launch::async, [&] {
@@ -6078,6 +6758,260 @@ TEST_F(MasterServiceHATest,
 
     backend->AllowTxn();
     ReadBatchEventually(storage, 3, batch);
+}
+
+TEST_F(MasterServiceHATest, FullWriterMustNotLeaveRetiredOwnerInStandby) {
+    // This is not an allocator-overlap test. It reproduces a control-plane
+    // disagreement: the primary retires an owner, but a full writer drops its
+    // SEGMENT_UNMOUNT event. Reusing the logical name then leaves two endpoints
+    // with that name in standby replay, making promotion fail INVALID_PARAMS.
+    const std::string cluster_id = "retired_owner_full_writer";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    // ASSERT failures must not strand the writer in the fake transaction and
+    // hang service destruction. Declare this after service so it releases
+    // first.
+    struct ReleaseBlockedBackend {
+        std::shared_ptr<BlockingBatchHaKvBackend> backend;
+        ~ReleaseBlockedBackend() { backend->AllowTxn(); }
+    } release{backend};
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    const UUID old_client = generate_uuid();
+    Segment old_owner = MakeSegment("owner-with-stable-name");
+    old_owner.te_endpoint = "old-owner-endpoint";
+    ASSERT_TRUE(service.MountSegment(old_owner, old_client));
+    ReadBatchEventually(storage, 1, batch);
+
+    // Hold batch 2 in flight, then occupy the only waiting slot with batch 3.
+    // The unmount below cannot reserve another slot until we release the
+    // backend.
+    backend->BlockTxn();
+    ASSERT_TRUE(service.MountSegment(
+        MakeSegment("inflight-owner",
+                    kDefaultSegmentBase + kDefaultSegmentSize),
+        generate_uuid()));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    ASSERT_TRUE(service.MountSegment(
+        MakeSegment("waiting-owner",
+                    kDefaultSegmentBase + 2 * kDefaultSegmentSize),
+        generate_uuid()));
+
+    const auto retired = service.UnmountSegment(old_owner.id, old_client);
+    // Backpressure may reject an operation before changing primary state.
+    // Success, however, must never mean the corresponding replay event was
+    // lost.
+    if (!retired) {
+        EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, retired.error());
+    }
+    backend->AllowTxn();
+    ReadBatchEventually(storage, 3, batch);
+    if (!retired) {
+        ASSERT_TRUE(service.UnmountSegment(old_owner.id, old_client));
+        ReadBatchEventually(storage, 4, batch);
+    }
+
+    // Model a new owner incarnation: same name, different endpoint and UUID.
+    Segment replacement = MakeSegment(old_owner.name);
+    replacement.te_endpoint = "replacement-owner-endpoint";
+    ASSERT_TRUE(service.MountSegment(replacement, generate_uuid()));
+    ReadBatchEventually(storage, retired ? 4 : 5, batch);
+
+    StandbyMetadataStore standby;
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    ASSERT_EQ(ErrorCode::OK, reader.PollOnce(10).error);
+    const auto& registry = applier.GetSegmentRegistry();
+    EXPECT_FALSE(registry.HasSegment(old_owner.te_endpoint))
+        << "Primary retired the old endpoint, but standby still owns it";
+    EXPECT_TRUE(registry.HasSegment(replacement.te_endpoint));
+
+    // The stale entry is observable as an actual restore failure, not merely a
+    // missing log record: two endpoint-keyed entries compete for one name
+    // alias.
+    MasterService promoted(MasterServiceConfig::builder().build());
+    EXPECT_TRUE(promoted.RestoreFromStandbySnapshot({}, batch.last_seq,
+                                                    registry.GetAllSegments()))
+        << "A successful retirement must not poison standby promotion";
+}
+
+TEST_F(MasterServiceHATest, MountAndRemountRejectBeforeChangingStateWhenFull) {
+    const std::string cluster_id = "mount_admission_before_mutation";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(2)
+                      .build();
+    MasterService service(config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    struct ReleaseBlockedBackend {
+        std::shared_ptr<BlockingBatchHaKvBackend> backend;
+        ~ReleaseBlockedBackend() { backend->AllowTxn(); }
+    } release{backend};
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ASSERT_TRUE(service.MountSegment(MakeSegment("initial"), generate_uuid()));
+    ReadBatchEventually(storage, 1, batch);
+    backend->BlockTxn();
+    ASSERT_TRUE(service.MountSegment(MakeSegment("inflight"), generate_uuid()));
+    ASSERT_TRUE(backend->WaitForBlockedTxn());
+    ASSERT_TRUE(
+        service.MountSegment(MakeSegment("waiting-one"), generate_uuid()));
+
+    // One of two slots is available, but both remount events must be admitted
+    // together. A partial log prefix would leave replay missing a live segment.
+    const UUID remount_client = generate_uuid();
+    const Segment first = MakeSegment("remount-first");
+    const Segment second = MakeSegment("remount-second");
+    auto remounted = service.ReMountSegment({first, second}, remount_client);
+    EXPECT_FALSE(remounted);
+    if (!remounted) {
+        EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, remounted.error());
+    }
+    std::string name, endpoint;
+    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    EXPECT_FALSE(manager.GetSegmentBasicInfo(first.id, name, endpoint));
+    EXPECT_FALSE(manager.GetSegmentBasicInfo(second.id, name, endpoint));
+
+    ASSERT_TRUE(
+        service.MountSegment(MakeSegment("waiting-two"), generate_uuid()));
+    const Segment mounted = MakeSegment("rejected-mount");
+    const UUID mount_client = generate_uuid();
+    auto result = service.MountSegment(mounted, mount_client);
+    EXPECT_FALSE(result);
+    if (!result) {
+        EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, result.error());
+    }
+    EXPECT_FALSE(manager.GetSegmentBasicInfo(mounted.id, name, endpoint));
+
+    // Rejection left primary state untouched, so normal retries can succeed
+    // after the writer drains. The remount is persisted as a complete group.
+    backend->AllowTxn();
+    ReadBatchEventually(storage, 3, batch);
+    ASSERT_TRUE(service.ReMountSegment({first, second}, remount_client));
+    ReadBatchEventually(storage, 4, batch);
+    EXPECT_EQ(2u, batch.entries.size());
+    ASSERT_TRUE(service.MountSegment(mounted, mount_client));
+    ReadBatchEventually(storage, 5, batch);
+}
+
+TEST_F(MasterServiceHATest, InvalidMountLogEntryLeavesNoSegmentOrClient) {
+    const std::string cluster_id = "invalid_mount_log_entry";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    Segment segment = MakeSegment("invalid-mount-log-entry");
+    const UUID client = generate_uuid();
+    // Reserve succeeds, but Commit rejects a key over the writer's size limit.
+    // Validating after MountSegment would leave an installed segment despite
+    // returning INVALID_PARAMS; its idempotent retry would skip the log.
+    segment.te_endpoint = std::string(kMaxOpLogObjectKeySize + 1, 'x');
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto result = service.MountSegment(segment, client);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
+        std::string name, endpoint;
+        EXPECT_FALSE(
+            MasterServiceTestPeer::SegmentManager(service).GetSegmentBasicInfo(
+                segment.id, name, endpoint));
+        EXPECT_FALSE(MasterServiceTestPeer(service).FindClientRecord(client));
+    }
+    // The limit itself is legal. Correcting the request must mount and log it,
+    // rather than finding state left behind by the rejected request.
+    segment.te_endpoint.resize(kMaxOpLogObjectKeySize);
+    ASSERT_TRUE(service.MountSegment(segment, client));
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::SEGMENT_MOUNT, batch.entries.front().op_type);
+    EXPECT_EQ(segment.te_endpoint, batch.entries.front().object_key);
+}
+
+TEST_F(MasterServiceHATest, InvalidRemountLogEntryRejectsTheWholeGroup) {
+    const std::string cluster_id = "invalid_remount_log_entry";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    const Segment first = MakeSegment("valid-remount-log-entry");
+    Segment second = MakeSegment("invalid-remount-log-entry",
+                                 kDefaultSegmentBase + kDefaultSegmentSize);
+    second.name = std::string(kMaxOpLogObjectKeySize + 1, 'x');
+    const UUID client = generate_uuid();
+    // CommitBatch validates every entry before enqueueing any. The primary
+    // must do the same before rebinding allocators or marking the client OK.
+    const auto result = service.ReMountSegment({first, second}, client);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
+    std::string name, endpoint;
+    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    EXPECT_FALSE(manager.GetSegmentBasicInfo(first.id, name, endpoint));
+    EXPECT_FALSE(manager.GetSegmentBasicInfo(second.id, name, endpoint));
+    EXPECT_FALSE(MasterServiceTestPeer(service).FindClientRecord(client));
+    second.name.resize(kMaxOpLogObjectKeySize);
+    ASSERT_TRUE(service.ReMountSegment({first, second}, client));
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ASSERT_EQ(2u, batch.entries.size());
+    EXPECT_EQ(first.name, batch.entries[0].object_key);
+    EXPECT_EQ(second.name, batch.entries[1].object_key);
+}
+
+TEST_F(MasterServiceHATest, InvalidUnmountLogEntryKeepsTheAllocatorLive) {
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    MasterService service(MasterServiceConfig::builder()
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id("invalid_unmount_log_entry")
+                              .build());
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    Segment segment = MakeSegment("invalid-unmount-log-entry");
+    segment.te_endpoint = std::string(kMaxOpLogObjectKeySize + 1, 'x');
+    const UUID client = generate_uuid();
+    auto& manager = MasterServiceTestPeer::SegmentManager(service);
+    {
+        // Seed the registry directly to represent state admitted by an older
+        // master that did not validate its mount record before installing it.
+        auto access = manager.getSegmentAccess();
+        auto session = std::make_shared<ClientLivenessRecord>(
+            client, ClientLivenessRecord::Clock::now());
+        ASSERT_EQ(ErrorCode::OK, access.MountSegment(segment, session));
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto result = service.UnmountSegment(segment.id, client);
+        ASSERT_FALSE(result);
+        EXPECT_EQ(ErrorCode::INVALID_PARAMS, result.error());
+        auto access = manager.getSegmentAccess();
+        EXPECT_NE(nullptr, access.GetAllocator(segment.id));
+    }
 }
 
 TEST_F(MasterServiceHATest, SegmentLifecycleWritesBatchRecordOpLogs) {
@@ -7330,7 +8264,10 @@ TEST_F(MasterServiceHATest, WeightLeaseShorterTtlRenewalReplaysThroughReader) {
                 },
             .availability = WeightAvailabilityState::READY,
             .residency = WeightResidencyState::HOT,
-            .operation = WeightOperationState::NONE,
+            .operation_id = std::nullopt,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
@@ -7408,7 +8345,10 @@ TEST_F(MasterServiceHATest, WeightLeaseRenewalRechecksExpiryAfterGroupWait) {
                 },
             .availability = WeightAvailabilityState::READY,
             .residency = WeightResidencyState::HOT,
-            .operation = WeightOperationState::NONE,
+            .operation_id = std::nullopt,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
             .metadata_generation = 2,
             .created_at_ms = 100,
             .updated_at_ms = 200,
@@ -7495,6 +8435,95 @@ TEST_F(MasterServiceHATest, AbandonedWeightImportSweepPreservesReplay) {
     CheckConcurrentWeightReplay(true);
 }
 
+TEST_F(MasterServiceHATest, PinnedPolicyRetryAndClockRollbackPreserveReplay) {
+    const std::string cluster_id = "weight_policy_retry_replay";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_weight_management_oplog_capability_confirmed(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    const WeightRevisionIdentity identity{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "policy-replay",
+        .revision = "step-100",
+        .weight_generation = 7,
+    };
+    const uint64_t previous_time = std::numeric_limits<uint64_t>::max() - 1;
+    const WeightMetadataSnapshot baseline{
+        .metadata = {WeightRevisionMetadata{
+            .identity = identity,
+            .manifest = {.manifest_key = MakeWeightManifestKey(identity),
+                         .manifest_sha256 = std::string(64, 'a'),
+                         .payload_group_id = MakeWeightPayloadGroupId(identity),
+                         .payload_keys_sha256 = std::string(64, 'b'),
+                         .payload_count = 1,
+                         .logical_bytes = 1024},
+            .policy = {.preferred_residency = WeightResidencyState::HOT,
+                       .migration_mode = WeightMigrationMode::MANUAL},
+            .availability = WeightAvailabilityState::READY,
+            .residency = WeightResidencyState::HOT,
+            .affinity_count = 1,
+            .affinity_digest = std::string(64, 'c'),
+            .observed_hot_ratio = 1.0,
+            .metadata_generation = 2,
+            .created_at_ms = 100,
+            .updated_at_ms = previous_time,
+        }},
+    };
+    ASSERT_TRUE(service.RestoreFromStandbySnapshot({}, 0, {}, baseline));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+    const UpdateWeightPolicyRequest request{
+        .identity = identity,
+        .expected_metadata_generation = 2,
+        .policy = {.preferred_residency = WeightResidencyState::COLD,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    const auto pinned = service.UpdateWeightPolicy(request);
+    ASSERT_TRUE(pinned);
+    ASSERT_TRUE(pinned->operation_id.has_value());
+    EXPECT_EQ(previous_time, pinned->updated_at_ms);
+    const auto pending = ExportWeightMetadata(service);
+    const auto retry = service.UpdateWeightPolicy(request);
+    EXPECT_TRUE(retry.has_value());
+    if (retry) {
+        EXPECT_EQ(*pinned, *retry);
+    }
+    EXPECT_EQ(pending, ExportWeightMetadata(service));
+    service.StopBatchOpLogWriter();
+
+    StandbyMetadataStore standby;
+    ASSERT_TRUE(standby.RestoreWeightMetadata(baseline));
+    OpLogApplier applier(&standby, cluster_id);
+    OpLogBatchStandbyReader reader(cluster_id, *backend, applier);
+    const auto replayed = reader.PollOnce();
+    ASSERT_EQ(ErrorCode::OK, replayed.error);
+    EXPECT_EQ(1u, replayed.applied_entries);
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+    const auto snapshot = standby.SnapshotWeightMetadata();
+    EXPECT_EQ(pending, snapshot);
+    MasterService restored;
+    ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
+        {}, replayed.durable_prefix.last_seq, {}, snapshot));
+    const auto recovered = restored.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(*pinned, recovered->metadata);
+    const auto operation =
+        restored.QueryWeightOperation({.operation_id = *pinned->operation_id});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ(previous_time, operation->started_at_ms);
+    EXPECT_EQ(previous_time, operation->updated_at_ms);
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+    EXPECT_EQ(pinned->metadata_generation,
+              operation->fenced_metadata_generation);
+}
+
 TEST_F(MasterServiceHATest,
        WeightOperationReplayRestoresActiveAndCompletedState) {
     const std::string cluster_id = "weight_operation_replay_restore";
@@ -7528,6 +8557,14 @@ TEST_F(MasterServiceHATest,
         .payload_group_id = {},
         .expected_payload_count = 1,
         .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL},
+        .affinity_summary =
+            {.affinity_count = 1,
+             .affinity_digest = ComputeWeightAffinityMappingSha256(
+                 {{"operation-replay-payload", 1024, "affinity-a"}})},
     });
     ASSERT_TRUE(importing);
     const std::string payload_key = "operation-replay-payload";
@@ -7541,6 +8578,12 @@ TEST_F(MasterServiceHATest,
     for (const auto& key : {payload_key, manifest_key}) {
         replicate.data_type = key == payload_key ? ObjectDataType::WEIGHT
                                                  : ObjectDataType::METADATA;
+        if (key == payload_key) {
+            replicate.residency_affinity_ids =
+                std::vector<std::string>{"affinity-a"};
+        } else {
+            replicate.residency_affinity_ids.reset();
+        }
         ASSERT_TRUE(service.PutStart(segment.client_id, key, kDefaultTenant,
                                      key == payload_key ? 1024 : 128,
                                      replicate));
@@ -7564,9 +8607,79 @@ TEST_F(MasterServiceHATest,
             },
     });
     ASSERT_TRUE(ready);
-    const auto active = service.StartWeightResidencyOperation({
+    const auto before_policy = ExportWeightMetadata(service);
+    const UpdateWeightPolicyRequest pinned_request{
         .identity = identity,
         .expected_metadata_generation = ready->metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::COLD,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    writer->RejectNextCommit();
+    const auto rejected = service.UpdateWeightPolicy(pinned_request);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, rejected.error());
+    const auto after_rejection = ExportWeightMetadata(service);
+    EXPECT_EQ(before_policy.schema_version, after_rejection.schema_version);
+    EXPECT_EQ(before_policy.metadata, after_rejection.metadata);
+    EXPECT_EQ(before_policy.leases, after_rejection.leases);
+    EXPECT_EQ(before_policy.operations, after_rejection.operations);
+    EXPECT_EQ(before_policy.next_lease_id, after_rejection.next_lease_id);
+    EXPECT_GT(after_rejection.next_operation_id,
+              before_policy.next_operation_id);
+    const auto unpublished = service.QueryWeightOperation(
+        {.operation_id = before_policy.next_operation_id});
+    ASSERT_FALSE(unpublished);
+    EXPECT_EQ(WeightManagementError::NOT_FOUND, unpublished.error());
+
+    auto satisfied_request = pinned_request;
+    satisfied_request.policy.preferred_residency = WeightResidencyState::HOT;
+    const auto pinned = service.UpdateWeightPolicy(satisfied_request);
+    ASSERT_TRUE(pinned);
+    EXPECT_FALSE(pinned->operation_id);
+    {
+        StandbyMetadataStore policy_standby;
+        OpLogApplier policy_applier(&policy_standby, cluster_id);
+        OpLogBatchStandbyReader policy_reader(cluster_id, *backend,
+                                              policy_applier);
+        const auto replayed = policy_reader.PollOnce();
+        ASSERT_EQ(ErrorCode::OK, replayed.error);
+        ASSERT_TRUE(replayed.durable_prefix_present);
+        const auto snapshot = policy_standby.SnapshotWeightMetadata();
+        const auto published = ExportWeightMetadata(service);
+        EXPECT_EQ(published.schema_version, snapshot.schema_version);
+        EXPECT_EQ(published.metadata, snapshot.metadata);
+        EXPECT_EQ(published.leases, snapshot.leases);
+        EXPECT_EQ(published.operations, snapshot.operations);
+        EXPECT_EQ(published.next_lease_id, snapshot.next_lease_id);
+        // OpLog replay does not reproduce IDs reserved by rejected mutations.
+        EXPECT_EQ(before_policy.next_operation_id, snapshot.next_operation_id);
+        MasterService restored;
+        ASSERT_TRUE(restored.RestoreFromStandbySnapshot(
+            {}, replayed.durable_prefix.last_seq, {}, snapshot));
+        const auto recovered =
+            restored.GetWeightRevision({.identity = identity});
+        ASSERT_TRUE(recovered);
+        EXPECT_EQ(*pinned, recovered->metadata);
+    }
+    const auto pinned_snapshot = ExportWeightMetadata(service);
+    const auto blocked = service.StartWeightResidencyOperation({
+        .identity = identity,
+        .expected_metadata_generation = pinned->metadata_generation,
+        .target_residency = WeightResidencyState::COLD,
+    });
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(WeightManagementError::POLICY_UNSATISFIABLE, blocked.error());
+    EXPECT_EQ(pinned_snapshot, ExportWeightMetadata(service));
+    const auto manual = service.UpdateWeightPolicy({
+        .identity = identity,
+        .expected_metadata_generation = pinned->metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::HOT,
+                   .migration_mode = WeightMigrationMode::MANUAL},
+    });
+    ASSERT_TRUE(manual);
+    const auto active = service.StartWeightResidencyOperation({
+        .identity = identity,
+        .expected_metadata_generation = manual->metadata_generation,
         .target_residency = WeightResidencyState::HOT,
     });
     ASSERT_TRUE(active);
@@ -7596,7 +8709,7 @@ TEST_F(MasterServiceHATest,
     const auto finished =
         service.ReconcileWeightRevision({.identity = identity});
     ASSERT_TRUE(finished);
-    ASSERT_EQ(WeightOperationState::NONE, finished->operation);
+    ASSERT_FALSE(finished->operation_id.has_value());
     const auto completed = service.QueryWeightOperation({
         .operation_id = active->operation_id,
     });
@@ -7621,7 +8734,7 @@ TEST_F(MasterServiceHATest,
     ASSERT_TRUE(degraded);
     EXPECT_EQ(WeightAvailabilityState::DEGRADED, degraded->availability);
     EXPECT_EQ(WeightResidencyState::ABSENT, degraded->residency);
-    EXPECT_EQ(WeightOperationState::REHYDRATING, degraded->operation);
+    EXPECT_TRUE(degraded->operation_id.has_value());
     EXPECT_EQ(rehydrating->operation_id, degraded->operation_id);
     EXPECT_EQ(rehydrating->fenced_metadata_generation + 1,
               degraded->metadata_generation);

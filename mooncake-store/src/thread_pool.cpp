@@ -6,6 +6,7 @@
 namespace mooncake {
 ThreadPool::ThreadPool(size_t num_threads) : stop_flag(false) {
     try {
+        workers.reserve(num_threads);
         for (size_t i = 0; i < num_threads; ++i) {
             workers.emplace_back([this] {
                 while (true) {
@@ -26,7 +27,8 @@ ThreadPool::ThreadPool(size_t num_threads) : stop_flag(false) {
             });
         }
     } catch (...) {
-        // Construction failure does not run ~ThreadPool().
+        // The destructor does not run when construction fails. Join every
+        // worker already started before unwinding its synchronization state.
         stop();
         RAW_LOG(ERROR,
                 "ThreadPool construction failed (%zu/%zu workers started)",

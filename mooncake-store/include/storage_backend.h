@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "ascii_string.h"
+#include "common/sharded_map.h"
 #include "config/bucket_backend_config.h"
 #include "config/file_per_key_config.h"
 #include "config/offset_allocator_backend_config.h"
@@ -50,9 +51,19 @@ struct BucketMetadata {
     // Runtime-only fields (not serialized) for safe deletion support
     // Tracks number of in-flight reads to enable safe bucket deletion
     mutable std::atomic<int32_t> inflight_reads_{0};
+    // Number of scan batches (ScanMeta -> NotifyOffloadSuccess) that have
+    // copied this bucket's keys and are still registering them with the
+    // master. Eviction skips a pinned bucket: deleting it before the
+    // registration lands would notify the master about a key it does not know
+    // yet, and the late NotifyOffloadSuccess would then re-create the object
+    // pointing at bytes that were just deleted. Reset to 0 in copy/move, like
+    // inflight_reads_.
+    mutable std::atomic<int32_t> scan_pins_{0};
     // Last access timestamp in nanoseconds; used by LRU eviction policy.
     // Updated on every read with relaxed ordering (approximate is sufficient).
     mutable std::atomic<int64_t> last_access_ns_{0};
+    // Guarded by BucketStorageBackend::mutex_; not serialized.
+    bool offload_notification_pending_ = false;
     // Index into BucketStorageBackend::disks_ identifying which disk holds
     // this bucket's files. Not serialized: Init() re-derives it from the disk
     // the .meta file was found on.
@@ -68,6 +79,7 @@ struct BucketMetadata {
           keys(other.keys),
           metadatas(other.metadatas),
           inflight_reads_(0),
+          scan_pins_(0),
           last_access_ns_(0),
           disk_index(other.disk_index) {}
 
@@ -78,6 +90,7 @@ struct BucketMetadata {
           keys(std::move(other.keys)),
           metadatas(std::move(other.metadatas)),
           inflight_reads_(0),
+          scan_pins_(0),
           last_access_ns_(0),
           disk_index(other.disk_index) {}
 
@@ -154,6 +167,68 @@ class BucketReadGuard {
             if (bucket_) {
                 bucket_->inflight_reads_.fetch_sub(1,
                                                    std::memory_order_release);
+            }
+            bucket_ = std::move(other.bucket_);
+            other.bucket_ = nullptr;
+        }
+        return *this;
+    }
+
+    const std::shared_ptr<BucketMetadata>& get() const { return bucket_; }
+
+   private:
+    std::shared_ptr<BucketMetadata> bucket_;
+};
+
+/**
+ * @brief RAII guard that keeps a bucket from being evicted while a scan batch
+ * is registering its keys with the master.
+ *
+ * A rescan (ScanMeta -> NotifyOffloadSuccess) copies a bucket's keys under a
+ * shared lock and then sends the batch over RPC outside that lock. If the
+ * bucket were evicted in between, the eviction notification would reach a
+ * master that does not know the key yet (OBJECT_NOT_FOUND), and the late
+ * registration would re-create the object pointing at the deleted bucket.
+ *
+ * The pin must be taken inside the same shared-lock section that copies the
+ * bucket (see BucketScan) and held until the registration RPC returns.
+ * Eviction selection skips pinned buckets instead of waiting for them, so the
+ * only buckets that cannot be evicted are the ones in the in-flight batch.
+ *
+ * Scope: this orders eviction against registration. It does not cover
+ * RemoveAll or write rollback, where the local deletion is authoritative and
+ * the master may already have dropped the metadata; closing that window needs
+ * a master-side value epoch/tombstone.
+ */
+class BucketScanPin {
+   public:
+    explicit BucketScanPin(std::shared_ptr<BucketMetadata> bucket)
+        : bucket_(std::move(bucket)) {
+        if (bucket_) {
+            bucket_->scan_pins_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    ~BucketScanPin() {
+        if (bucket_) {
+            bucket_->scan_pins_.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    // Non-copyable
+    BucketScanPin(const BucketScanPin&) = delete;
+    BucketScanPin& operator=(const BucketScanPin&) = delete;
+
+    // Movable (so pins can live in a std::vector)
+    BucketScanPin(BucketScanPin&& other) noexcept
+        : bucket_(std::move(other.bucket_)) {
+        other.bucket_ = nullptr;
+    }
+
+    BucketScanPin& operator=(BucketScanPin&& other) noexcept {
+        if (this != &other) {
+            if (bucket_) {
+                bucket_->scan_pins_.fetch_sub(1, std::memory_order_release);
             }
             bucket_ = std::move(other.bucket_);
             other.bucket_ = nullptr;
@@ -261,6 +336,11 @@ struct FileStorageConfig {
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
 
+    // Interval between reclaim passes (bucket backend only); 0 disables them.
+    uint32_t reclaim_interval_seconds = 10;
+    // Time in which the passes check every stored key against the master.
+    uint32_t reclaim_cycle_seconds = 120;
+
     // Interval between client_buffer_gc (in seconds)
     uint32_t client_buffer_gc_interval_seconds = 1;
     uint64_t client_buffer_gc_ttl_ms = 5000;
@@ -313,7 +393,19 @@ class StorageBackendInterface {
     using EvictionHandler = std::function<tl::expected<void, ErrorCode>(
         const std::vector<std::string>& evicted_keys)>;
 
+    using StreamWriter = std::function<tl::expected<void, ErrorCode>(
+        int fd, uint64_t payload_offset, uint64_t size)>;
+    using CompleteHandler = std::function<ErrorCode(
+        const std::vector<std::string>&, std::vector<StorageObjectMetadata>&)>;
+
     virtual tl::expected<void, ErrorCode> Init() = 0;
+
+    // The caller serializes streaming and batch writes. The writer must write
+    // exactly size bytes before returning success.
+    virtual tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr);
 
     virtual tl::expected<int64_t, ErrorCode> BatchOffload(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
@@ -365,6 +457,11 @@ class StorageBackendInterface {
         std::function<bool(const std::string& key)> /* predicate */) {
         // Default: no-op (no test failures injected)
     }
+
+    // Receives each failed disk syscall's errno and name, on the I/O thread.
+    // Set before any I/O starts; backends without errno reporting ignore it.
+    using DiskErrorObserver = std::function<void(int err, const char* op)>;
+    virtual void SetDiskErrorObserver(DiskErrorObserver /* observer */) {}
 
     // Remove all persisted objects from disk. Called during RemoveAll to
     // clean up physical SSD files alongside master metadata deletion.
@@ -478,6 +575,12 @@ class StorageBackend {
      */
     bool InitQuotaEvict();
 
+    tl::expected<std::vector<std::string>, ErrorCode> StoreObjectStream(
+        const std::string& path, const std::string& prefix, uint64_t size,
+        const std::string& key,
+        const StorageBackendInterface::StreamWriter& writer,
+        StorageBackendInterface::EvictionHandler eviction_handler);
+
     /**
      * @brief Stores an object composed of multiple slices
      * @param path path for the object
@@ -544,8 +647,9 @@ class StorageBackend {
     /**
      * @brief Deletes the physical file associated with the given object key
      * @param path Path to the file to remove
+     * @return Success if the file is gone, or an error if removal failed
      */
-    void RemoveFile(const std::string& path);
+    tl::expected<void, ErrorCode> RemoveFile(const std::string& path);
 
     /**
      * @brief Removes objects from the storage backend whose keys match a regex
@@ -743,6 +847,11 @@ class StorageBackendAdaptor : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> Init() override;
 
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr) override;
+
     tl::expected<int64_t, ErrorCode> BatchOffload(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::function<ErrorCode(const std::vector<std::string>& keys,
@@ -777,6 +886,11 @@ class StorageBackendAdaptor : public StorageBackendInterface {
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        CompleteHandler complete_handler, EvictionHandler eviction_handler,
+        const StreamWriter* writer);
+
     const FilePerKeyConfig file_per_key_config_;
 
     // Test-only: Predicate to determine which keys should fail in BatchOffload.
@@ -840,6 +954,11 @@ class BucketStorageBackend : public StorageBackendInterface {
                          const BucketBackendConfig& bucket_backend_config_);
 
     ~BucketStorageBackend();
+
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr) override;
 
     /**
      * @brief Offload objects in batches
@@ -927,6 +1046,10 @@ class BucketStorageBackend : public StorageBackendInterface {
         next_bucket_ = -1;
     }
 
+    void SetDiskErrorObserver(DiskErrorObserver observer) override {
+        disk_error_observer_ = std::move(observer);
+    }
+
     /**
      * @brief Checks whether the backend is allowed to continue offloading.
      * @return tl::expected<bool, ErrorCode>
@@ -944,9 +1067,9 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @param buckets_keys Output: bucketized keys; each inner vector is a
      * bucket.
      * @param deferred_keys Optional output: keys moved to the internal
-     * ungrouped pool this call (the tail partial bucket, deferred so the next
-     * call can write them as part of a full bucket). These keys are NOT in
-     * buckets_keys now but WILL be emitted in a bucket by a later call. The
+     * ungrouped pool this call (the tail partial bucket). These keys are NOT
+     * in buckets_keys now. FileStorage replays carried keys on the next pass,
+     * which may emit a partial bucket; empty backend input does not flush. The
      * caller must keep their offload tasks alive across the deferral — a key
      * re-emitted from the pool arrives without a task otherwise
      * (neuralwatt: the silent deferred-tail loss, upstream #3006).
@@ -979,6 +1102,11 @@ class BucketStorageBackend : public StorageBackendInterface {
      * @param buckets       Output vector to receive corresponding destination
      * bucket IDs
      * @param limit         Maximum number of entries to return in this call
+     * @param pins          Optional output. When non-null, every returned
+     *                      bucket is pinned (see BucketScanPin) for the
+     *                      caller. The caller must keep the pins alive until
+     *                      the batch's metadata has been registered with the
+     *                      master; dropping them re-enables eviction.
      * @return tl::expected<int64_t, ErrorCode>
      * - On success: the bucket ID where the next iteration should start  (or 0
      * if all data has been scanned).
@@ -987,7 +1115,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<int64_t, ErrorCode> BucketScan(
         int64_t bucket_id, std::vector<std::string>& keys,
         std::vector<StorageObjectMetadata>& metadatas,
-        std::vector<int64_t>& buckets, int64_t limit);
+        std::vector<int64_t>& buckets, int64_t limit,
+        std::vector<BucketScanPin>* pins = nullptr);
 
     /**
      * @brief Retrieves the global metadata of the store.
@@ -1014,11 +1143,36 @@ class BucketStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> DeleteBucket(int64_t bucket_id);
 
+    // Buckets after after_bucket_id (wrapping, at most one lap) with their
+    // mapped keys, up to max_keys keys.
+    std::vector<std::pair<int64_t, std::vector<std::string>>>
+    GetReclaimCandidates(int64_t after_bucket_id, size_t max_keys) const;
+
+    // The given keys that are mapped, each with its bucket, in one lookup.
+    std::vector<std::pair<int64_t, std::string>> GetMappedBuckets(
+        const std::unordered_map<std::string, int64_t>& keys) const;
+
+    // Deletes each given bucket whose keys are all listed for it or no
+    // longer mapped to it; returns the number deleted.
+    size_t RemoveDeadBuckets(
+        const std::unordered_map<int64_t, std::vector<std::string>>&
+            dead_keys_by_bucket);
+
+    // Unmaps the keys still mapped to the given bucket, so they can be
+    // offloaded again; their bytes stay until the bucket is deleted.
+    void UnmapKeys(const std::unordered_map<int64_t, std::vector<std::string>>&
+                       keys_by_bucket);
+
     tl::expected<std::vector<std::string>, ErrorCode> EvictAboveDiskWatermark(
         double high_watermark_ratio, double low_watermark_ratio,
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        CompleteHandler complete_handler, EvictionHandler eviction_handler,
+        const StreamWriter* writer);
+
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);
@@ -1026,12 +1180,24 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
+        bool streaming = false);
+
+    // BuildBucket for bucket_backend_config_.aligned_direct_write: every
+    // iovec starts and ends on a 4 KiB boundary of the file. The copied
+    // bytes live in a per-thread buffer that stays valid until the next
+    // call on the same thread.
+    tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode>
+    BuildAlignedDirectBucket(
+        int64_t bucket_id,
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::vector<iovec>& iovs,
         std::vector<StorageObjectMetadata>& metadatas);
 
     tl::expected<void, ErrorCode> WriteBucket(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
-        std::vector<iovec>& iovs, int disk_index);
+        std::vector<iovec>& iovs, int disk_index,
+        const StreamWriter* writer = nullptr);
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
@@ -1049,8 +1215,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<std::string, ErrorCode> GetBucketDataPath(
         int64_t bucket_id, int disk_index) const;
 
+    // direct_write (Write only): an aligned direct bucket data file, opened
+    // for O_DIRECT where the file system allows it.
     tl::expected<std::unique_ptr<StorageFile>, ErrorCode> OpenFile(
-        const std::string& path, FileMode mode) const;
+        const std::string& path, FileMode mode,
+        bool direct_write = false) const;
 
     tl::expected<void, ErrorCode> GroupOffloadingKeysByBucket(
         const std::unordered_map<std::string, int64_t>& offloading_objects,
@@ -1243,7 +1412,26 @@ class BucketStorageBackend : public StorageBackendInterface {
         test_datasync_failure_.store(enabled, std::memory_order_relaxed);
     }
 
+    // Test-only: bytes the last aligned direct bucket copied (key blocks,
+    // partial value blocks, unaligned values).
+    size_t GetLastAlignedCopyBytesForTest() const {
+        return last_aligned_copy_bytes_.load(std::memory_order_relaxed);
+    }
+
+    // Test-only: open aligned direct bucket files as on a file system that
+    // refuses O_DIRECT.
+    void SetDirectIOUnavailableForTest(bool unavailable) {
+        test_direct_io_unavailable_.store(unavailable,
+                                          std::memory_order_relaxed);
+    }
+
    private:
+    void NotifyDiskError(int err, const char* op) const {
+        if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
+    }
+
+    DiskErrorObserver disk_error_observer_;
+
     /**
      * @brief Take the exclusive owner lock on every disk root.
      *
@@ -1259,6 +1447,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     void ReleaseDiskOwnerLocks();
 
     std::atomic<bool> test_datasync_failure_{false};
+    std::atomic<size_t> last_aligned_copy_bytes_{0};
+    std::atomic<bool> test_direct_io_unavailable_{false};
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 
@@ -1299,7 +1489,7 @@ class BucketStorageBackend : public StorageBackendInterface {
     // Round-robin cursor for SelectDiskForWrite: the disk to try first on the
     // next write.
     int rr_cursor_ GUARDED_BY(mutex_) = 0;
-    std::unordered_map<std::string, StorageObjectMetadata> GUARDED_BY(mutex_)
+    ShardedMap<std::string, StorageObjectMetadata> GUARDED_BY(mutex_)
         object_bucket_map_;
     // Reserved key sets stay global: key uniqueness is a property of the whole
     // backend, not of one disk.
@@ -1349,6 +1539,11 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> Init() override;
 
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr) override;
+
     /**
      * @brief Offload objects in batches
      * @param batch_object  A map from object key to a list of data slices to be
@@ -1370,10 +1565,16 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      * @param batched_slices A map from object key to a pre-allocated writable
      * buffer (Slice).
      * @return tl::expected<void, ErrorCode> indicating operation status.
+     *
+     * With io_uring (O_DIRECT), a buffer that starts on a 4 KiB boundary
+     * must have room for the value rounded up to 4 KiB and one page more,
+     * as the buffers of FileStorage::AllocateBatch have: whole pages are
+     * read into it and Slice::ptr is moved to the first byte of the value.
      */
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
+    // Same buffer requirement as BatchLoad.
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
 
@@ -1542,7 +1743,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
         // Validate key matches expected key
         tl::expected<void, ErrorCode> ValidateKey(
             const std::string& expected_key,
-            const std::string& stored_key) const {
+            std::string_view stored_key) const {
             if (stored_key.size() != key_len) {
                 LOG(ERROR) << "Key length mismatch: expected " << key_len
                            << ", got " << stored_key.size();
@@ -1558,9 +1759,41 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     };
 
    private:
+    tl::expected<void, ErrorCode> RollbackStreamWrite(const std::string& key);
+
+    tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        CompleteHandler complete_handler, EvictionHandler eviction_handler,
+        const StreamWriter* writer);
+
     tl::expected<void, ErrorCode> ReadOffsetValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);
+
+    // One value to read: where its record is and where the bytes go.
+    struct ReadPlan;
+
+    // Reads one record with a single read when the value is wanted from its
+    // first byte, and with two otherwise, then checks its header and key.
+    // `head` is scratch space for the header and key.
+    static tl::expected<void, ErrorCode> ReadRecord(const ReadPlan& plan,
+                                                    std::string& head);
+
+    // Checks the header and key at `head`, the first bytes of the record
+    // read from disk, against what the index has for the record.
+    static tl::expected<void, ErrorCode> CheckRecordHead(const ReadPlan& plan,
+                                                         const char* head);
+
+#ifdef USE_URING
+    // Reads the records of `plans`, all in `file`, with page-aligned reads
+    // submitted together, and moves each plan's destination pointer to the
+    // first value byte.
+    static tl::expected<void, ErrorCode> ReadRecordsDirect(
+        UringFile& file, const std::vector<ReadPlan*>& plans);
+#endif
+
+    // Alignment O_DIRECT wants for buffer, length and file offset.
+    static constexpr uint64_t kDirectIoAlignment = 4096;
 
     // Maximum key length accepted by BatchOffload and trusted on recovery.
     // Write-side enforcement (BatchOffload) and recovery-side validation

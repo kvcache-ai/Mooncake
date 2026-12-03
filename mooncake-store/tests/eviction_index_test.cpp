@@ -52,7 +52,7 @@ class LeaseEvictionIndexTest : public ::testing::Test {
         replicas.emplace_back(allocator_->allocate(128), status);
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, hard_pinned,
-                            ObjectDataType::UNKNOWN, group_id, TenantId(), key);
+                            ObjectDataType::UNKNOWN, group_id);
     }
 
     static void SetDeadline(const ObjectMetadata& metadata,
@@ -101,8 +101,8 @@ class LeaseEvictionIndexTest : public ::testing::Test {
     const Clock::time_point t0_{seconds(1000)};
     // Declared before the namespace, so it outlives the replicas it gave out.
     std::shared_ptr<OffsetBufferAllocator> allocator_ =
-        std::make_shared<OffsetBufferAllocator>("segment", 0x100000000ULL,
-                                                64 * 1024 * 1024, "segment");
+        std::make_shared<OffsetBufferAllocator>(
+            "segment", 0x100000000ULL, 64 * 1024 * 1024, "segment", "tcp");
     metadata::Namespace ns_;
 };
 

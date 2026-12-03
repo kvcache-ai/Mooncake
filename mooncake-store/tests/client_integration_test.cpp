@@ -2,7 +2,9 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstdint>
@@ -71,6 +73,7 @@ struct LegacyReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms;
     bool with_hard_pin{false};
@@ -88,6 +91,7 @@ struct SessionReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms;
     bool with_hard_pin{false};
@@ -169,7 +173,8 @@ YLT_REFL(LegacyMemoryDescriptor, buffer_descriptor);
 struct LegacyReplicaDescriptor {
     ReplicaID id{0};
     std::variant<LegacyMemoryDescriptor, NoFDescriptor, DiskDescriptor,
-                 LocalDiskDescriptor, DistributedFSDescriptor>
+                 LocalDiskDescriptor, DistributedFSDescriptor,
+                 SharedKvDescriptor>
         descriptor_variant;
     ReplicaStatus status;
 };
@@ -784,6 +789,91 @@ TEST_F(ClientIntegrationTest, BasicPutGetOperations) {
     client_buffer_allocator_->deallocate(buffer, test_data.size());
 }
 
+constexpr size_t kReplicaCheckSize = 256 * 1024;
+
+void FillReplicaCheckPattern(void* buffer, char seed) {
+    for (size_t i = 0; i < kReplicaCheckSize; ++i) {
+        static_cast<char*>(buffer)[i] = static_cast<char>(i * 31 + seed);
+    }
+}
+
+// Reads each replica of the key on its own and compares it with expected.
+void ExpectEveryReplicaHolds(Client& client, SimpleAllocator& allocator,
+                             const std::string& key, const void* expected,
+                             size_t expected_replicas) {
+    auto query_result = client.Query(key);
+    ASSERT_TRUE(query_result.has_value());
+    ASSERT_EQ(query_result->replicas.size(), expected_replicas);
+    void* buffer = allocator.allocate(kReplicaCheckSize);
+    ASSERT_NE(buffer, nullptr);
+    for (const auto& replica : query_result->replicas) {
+        ASSERT_TRUE(replica.is_memory_replica());
+        memset(buffer, 0, kReplicaCheckSize);
+        QueryResult one_replica({replica}, query_result->lease_timeout,
+                                query_result->object_checksum);
+        std::vector<Slice> slices{Slice{buffer, kReplicaCheckSize}};
+        auto get_result = client.Get(key, one_replica, slices);
+        ASSERT_TRUE(get_result.has_value())
+            << "Get failed: " << toString(get_result.error());
+        const char* got = static_cast<const char*>(buffer);
+        const char* want = static_cast<const char*>(expected);
+        auto [got_end, want_end] =
+            std::mismatch(got, got + kReplicaCheckSize, want);
+        EXPECT_EQ(got_end, got + kReplicaCheckSize)
+            << "replica " << replica.id << " differs at offset "
+            << (got_end - got);
+    }
+    allocator.deallocate(buffer, kReplicaCheckSize);
+}
+
+// Keys stay unique when the suite is repeated in one process.
+std::string UniqueReplicaCheckKey(const std::string& prefix) {
+    static std::atomic<int> counter{0};
+    return prefix + "_" + std::to_string(counter++);
+}
+
+TEST_F(ClientIntegrationTest, PutWritesEveryMemoryReplica) {
+    // The allocator places the two replicas on the two mounted segments.
+    const std::string key = UniqueReplicaCheckKey("put_every_replica");
+    void* buffer = client_buffer_allocator_->allocate(kReplicaCheckSize);
+    ASSERT_NE(buffer, nullptr);
+    FillReplicaCheckPattern(buffer, 7);
+    std::vector<Slice> slices{Slice{buffer, kReplicaCheckSize}};
+    ReplicateConfig config;
+    config.replica_num = 2;
+    auto put_result = test_client_->Put(key, slices, config);
+    ASSERT_TRUE(put_result.has_value())
+        << "Put failed: " << toString(put_result.error());
+    ExpectEveryReplicaHolds(*test_client_, *client_buffer_allocator_, key,
+                            buffer, 2);
+    client_buffer_allocator_->deallocate(buffer, kReplicaCheckSize);
+}
+
+TEST_F(ClientIntegrationTest, UpsertSameSizeWritesEveryMemoryReplica) {
+    const std::string key = UniqueReplicaCheckKey("upsert_every_replica");
+    void* buffer = client_buffer_allocator_->allocate(kReplicaCheckSize);
+    ASSERT_NE(buffer, nullptr);
+    FillReplicaCheckPattern(buffer, 7);
+    std::vector<Slice> slices{Slice{buffer, kReplicaCheckSize}};
+    ReplicateConfig config;
+    config.replica_num = 2;
+    auto put_result = test_client_->Put(key, slices, config);
+    ASSERT_TRUE(put_result.has_value())
+        << "Put failed: " << toString(put_result.error());
+
+    // Wait for the lease so the same-size Upsert rewrites both replicas in
+    // place.
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(default_kv_lease_ttl_));
+    FillReplicaCheckPattern(buffer, 91);
+    auto upsert_result = test_client_->Upsert(key, slices, config);
+    ASSERT_TRUE(upsert_result.has_value())
+        << "Upsert failed: " << toString(upsert_result.error());
+    ExpectEveryReplicaHolds(*test_client_, *client_buffer_allocator_, key,
+                            buffer, 2);
+    client_buffer_allocator_->deallocate(buffer, kReplicaCheckSize);
+}
+
 TEST_F(ClientIntegrationTest, ObjectChecksumRejectsCorruptedObject) {
     if (!ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
         GTEST_SKIP() << "MOONCAKE_STORE_CHECKSUM is not enabled";
@@ -1144,74 +1234,6 @@ TEST_F(ClientIntegrationTest, BatchWriteStagesActualNonLocalAllocation) {
     }
 }
 
-// Test heavy workload operations
-TEST_F(ClientIntegrationTest, DISABLED_AllocateTest) {
-    const size_t data_size = 1 * 1024 * 1024;  // 1MB
-    std::string large_data(data_size, 'A');    // Fill with 'A's
-    const int num_operations = 13;
-
-    // Configure with 1 replicas for high availability
-    ReplicateConfig config;
-    config.replica_num = 1;
-
-    // Perform multiple Put/Get operations
-    for (int i = 0; i < num_operations; i++) {
-        std::string key = "heavy_test_key_" + std::to_string(i);
-        void* buffer = client_buffer_allocator_->allocate(data_size);
-        ASSERT_TRUE(buffer);
-
-        // Put operation with large data
-        memcpy(buffer, large_data.data(), data_size);
-        std::vector<Slice> put_slices;
-        put_slices.emplace_back(Slice{buffer, data_size});
-        auto put_result = test_client_->Put(key, put_slices, config);
-        if (!put_result.has_value()) break;
-        client_buffer_allocator_->deallocate(buffer, data_size);
-        // Get and verify data
-        buffer = client_buffer_allocator_->allocate(data_size);
-        std::vector<Slice> get_slices;
-        get_slices.emplace_back(Slice{buffer, data_size});
-        auto get_result = test_client_->Get(key, get_slices);
-        ASSERT_TRUE(get_result.has_value())
-            << "Get operation failed: " << toString(get_result.error());
-        ASSERT_EQ(get_slices[0].size, data_size);
-
-        std::string retrieved_data(static_cast<const char*>(get_slices[0].ptr),
-                                   get_slices[0].size);
-        EXPECT_EQ(retrieved_data, large_data);
-        client_buffer_allocator_->deallocate(buffer, data_size);
-    }
-
-    std::string allocate_failed_key = "heavy_test_failed_key";
-    void* failed_buffer = client_buffer_allocator_->allocate(data_size);
-    std::vector<Slice> failed_slices;
-    failed_slices.emplace_back(Slice{failed_buffer, data_size});
-    memcpy(failed_buffer, large_data.data(), data_size);
-    auto failed_put_result =
-        test_client_->Put(allocate_failed_key, failed_slices, config);
-    ASSERT_FALSE(failed_put_result.has_value())
-        << "Put operation should have failed";
-    client_buffer_allocator_->deallocate(failed_buffer, data_size);
-
-    // sleep for 2 seconds to ensure the object is marked for GC
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-
-    // After removing all keys, we should be able to allocate the failed key
-    void* success_buffer = client_buffer_allocator_->allocate(data_size);
-    std::vector<Slice> success_slices;
-    success_slices.emplace_back(Slice{success_buffer, data_size});
-    memcpy(success_buffer, large_data.data(), data_size);
-    auto success_put_result =
-        test_client_->Put(allocate_failed_key, success_slices, config);
-    ASSERT_TRUE(success_put_result.has_value())
-        << "Put operation failed: " << toString(success_put_result.error());
-    client_buffer_allocator_->deallocate(success_buffer, data_size);
-    auto success_remove_result = test_client_->Remove(allocate_failed_key);
-    ASSERT_TRUE(success_remove_result.has_value())
-        << "Remove operation failed: "
-        << toString(success_remove_result.error());
-}
-
 // Test large allocation operations
 TEST_F(ClientIntegrationTest, LargeAllocateTest) {
     const size_t data_size = 1 * 1024 * 1024;  // 1MB
@@ -1425,9 +1447,9 @@ TEST_F(ClientIntegrationTest, BatchGetChecksLeasesWithPreferredNode) {
         EXPECT_TRUE(results[1].has_value());
         ASSERT_FALSE(results[2].has_value());
         EXPECT_EQ(results[2].error(), ErrorCode::INVALID_PARAMS);
-        // The expired item completed its transfer too; it must still not be
-        // reported as a successful read once its lease has expired.
-        EXPECT_EQ(memcmp(expired_dst, value.data(), value.size()), 0);
+        // An expired descriptor may already point to a reclaimed buffer.
+        EXPECT_EQ(std::string(expired_dst, value.size()),
+                  std::string(value.size(), '\0'));
         EXPECT_EQ(memcmp(live_dst, value.data(), value.size()), 0);
     }
 }

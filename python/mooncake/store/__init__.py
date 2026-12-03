@@ -9,10 +9,12 @@ from types import ModuleType
 _CPP_EXPORTS = frozenset(
     {
         "RangedReadSnapshot",
+        "KeyProber",
         "ObjectDataType",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
+        "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",
@@ -21,6 +23,11 @@ _CPP_EXPORTS = frozenset(
         "TaskType",
         "TaskStatus",
         "QueryTaskResponse",
+        "JobType",
+        "JobStatus",
+        "QueryJobResponse",
+        "ListTasksResponse",
+        "ListDrainJobsResponse",
         "BufferHandle",
         "BufferLeaseView",
         "BufferLease",
@@ -55,6 +62,7 @@ _CPP_EXPORTS = frozenset(
         "REPLICA_MOVE",
         "PENDING",
         "SUCCESS",
+        "CANCELED",
     }
 )
 
