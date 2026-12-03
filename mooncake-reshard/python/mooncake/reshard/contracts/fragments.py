@@ -32,54 +32,23 @@ class RuntimeBindingFragment:
     owner: Optional[object] = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        for name in (
-            "placement_fragment_id",
-            "fragment_id",
-            "worker_id",
-            "endpoint",
-            "device",
-        ):
-            value = getattr(self, name)
-            if type(value) is not str or not value:
-                raise ValueError(f"{name} must be a non-empty string")
-        _require_address_range(self.address, self.nbytes)
-        _require_integer(self.itemsize, "runtime itemsize", minimum=1)
-        local_shape = _require_integer_tuple(
-            self.local_shape,
-            "runtime local_shape",
-            minimum=1,
-        )
-        strides_bytes = _require_integer_tuple(
-            self.strides_bytes,
-            "runtime strides_bytes",
-            minimum=0,
-        )
-        if len(strides_bytes) != len(local_shape):
-            raise ValueError("runtime stride rank differs from local_shape")
-        if any(
-            extent > 1 and stride == 0
-            for extent, stride in zip(local_shape, strides_bytes)
-        ):
-            raise ValueError(
-                "runtime stride must be positive for non-singleton dimensions"
-            )
-        strides_bytes = _normalize_singleton_strides_bytes(
-            local_shape,
-            strides_bytes,
+        shape, strides = _validate_runtime_fragment_fields(
+            self.placement_fragment_id,
+            self.fragment_id,
+            self.address,
+            self.nbytes,
+            self.worker_id,
+            self.endpoint,
+            self.device,
             self.itemsize,
+            self.local_shape,
+            self.strides_bytes,
+            self.storage_address,
+            self.storage_nbytes,
+            self.storage_offset_bytes,
         )
-        object.__setattr__(self, "local_shape", local_shape)
-        object.__setattr__(self, "strides_bytes", strides_bytes)
-        _require_address_range(self.storage_address, self.storage_nbytes)
-        _require_u64(self.storage_offset_bytes, "storage_offset_bytes")
-        if self.storage_offset_bytes > _MAX_U64 - self.storage_address:
-            raise ValueError("normalized runtime address must fit in 64 bits")
-        if self.address != self.storage_address + self.storage_offset_bytes:
-            raise ValueError(
-                "runtime address must equal storage_address plus storage_offset_bytes"
-            )
-        if self.storage_offset_bytes > self.storage_nbytes - self.nbytes:
-            raise ValueError("runtime view exceeds storage allocation bounds")
+        object.__setattr__(self, "local_shape", shape)
+        object.__setattr__(self, "strides_bytes", strides)
 
     def __reduce__(self):
         """Keep framework-owned allocation references out of process wire state.
@@ -108,6 +77,68 @@ class RuntimeBindingFragment:
                 self.storage_offset_bytes,
             ),
         )
+
+
+def _validate_runtime_fragment_fields(
+    placement_fragment_id: str,
+    fragment_id: str,
+    address: int,
+    nbytes: int,
+    worker_id: str,
+    endpoint: str,
+    device: str,
+    itemsize: int,
+    local_shape: tuple[int, ...],
+    strides_bytes: tuple[int, ...],
+    storage_address: int,
+    storage_nbytes: int,
+    storage_offset_bytes: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    values = locals()
+    for name in (
+        "placement_fragment_id",
+        "fragment_id",
+        "worker_id",
+        "endpoint",
+        "device",
+    ):
+        value = values[name]
+        if type(value) is not str or not value:
+            raise ValueError(f"{name} must be a non-empty string")
+    _require_address_range(address, nbytes)
+    _require_integer(itemsize, "runtime itemsize", minimum=1)
+    local_shape = _require_integer_tuple(
+        local_shape,
+        "runtime local_shape",
+        minimum=1,
+    )
+    strides_bytes = _require_integer_tuple(
+        strides_bytes,
+        "runtime strides_bytes",
+        minimum=0,
+    )
+    if len(strides_bytes) != len(local_shape):
+        raise ValueError("runtime stride rank differs from local_shape")
+    if any(
+        extent > 1 and stride == 0 for extent, stride in zip(local_shape, strides_bytes)
+    ):
+        raise ValueError("runtime stride must be positive for non-singleton dimensions")
+    strides_bytes = _normalize_singleton_strides_bytes(
+        local_shape,
+        strides_bytes,
+        itemsize,
+    )
+    _require_address_range(storage_address, storage_nbytes)
+    _require_u64(storage_offset_bytes, "storage_offset_bytes")
+    if storage_offset_bytes > _MAX_U64 - storage_address:
+        raise ValueError("normalized runtime address must fit in 64 bits")
+    if address != storage_address + storage_offset_bytes:
+        raise ValueError(
+            "runtime address must equal storage_address plus storage_offset_bytes"
+        )
+    if storage_offset_bytes > storage_nbytes - nbytes:
+        raise ValueError("runtime view exceeds storage allocation bounds")
+    return local_shape, strides_bytes
 
 
 def _require_integer(value: object, name: str, *, minimum: int = 0) -> int:

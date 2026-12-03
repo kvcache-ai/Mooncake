@@ -62,3 +62,35 @@ and consumer stream fences, metadata and source lease identity, directory/RPC
 operations, ACK ordering, sleep/wakeup, padding, and model postload. An adapter
 must keep source publications leased until transfer and consumer completion.
 No Ray, torch, Store descriptor, or second transport protocol is introduced.
+
+## Columnar generation bindings
+
+Adapters can pass a `DenseBindingSnapshot` to `begin` instead of constructing one
+`RuntimeBindingFragment` per view. Both inputs use the same field validation,
+registration reconciliation, bounds checks, and terminal completion path.
+
+Import the containers from `mooncake.reshard.weight.dense_bindings`.
+`DenseBindingGeometry` holds four immutable identity columns:
+`placement_fragment_ids`, `fragment_ids`, `worker_ids`, and `endpoints`. It
+contains no framework owner, allocation address, shape, or stride.
+
+`DenseBindingSnapshot` combines that geometry with an allocation table of
+`(storage_address, storage_nbytes, owner)` triples and the following per-view
+columns: `allocation_indices`, `addresses`, `nbytes`, `devices`, `itemsizes`,
+`local_shapes`, `strides_bytes`, and `storage_offsets`. Shapes and strides are
+two-dimensional. Sample every physical field from the current framework
+allocation each generation. The snapshot freezes caller-owned sequences before
+validating them; caching geometry does not authorize reusing old physical fields.
+
+Use `read_dense` with `validate_row=callback` for this representation. The callback
+receives `(row_index, snapshot)` and compares the current framework view against
+the validated columns, including its allocation owner. The legacy
+`validate_target(binding)` callback remains available for fragment inputs. These
+callbacks run under the adapter's allocation mutation fence, before transfers.
+
+Allocation entries with conflicting owners or capacities at one address are
+rejected. Owners are retained for the active generation and through unresolved
+completion. Successful `end` clears the generation snapshot; optional registration
+retention still uses the existing registration table. A snapshot is process-local
+and cannot be pickled. This representation changes object construction, not the
+producer lease, CUDA readiness, consumer fence, ACK, or drain contracts.
