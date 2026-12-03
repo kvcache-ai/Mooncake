@@ -175,7 +175,14 @@ static int resolveSegTypeParams(const std::string& seg_type,
                                 int& num_buffers) {
     if (seg_type == "DRAM" || seg_type == "dram") {
         device_prefix = "cpu";
-        num_buffers = numa_num_configured_nodes();
+        std::string error;
+        if (!XferBenchConfig::resolveDramNumaRange(start_idx, num_buffers,
+                                                   error)) {
+            LOG(ERROR) << error;
+            return -1;
+        }
+        if (XferBenchConfig::local_numa_id >= 0)
+            LOG(INFO) << "TENT DRAM allocation restricted to cpu:" << start_idx;
 #if defined(USE_CUDA) || defined(USE_SUNRISE)
     } else if (seg_type == "VRAM" || seg_type == "vram") {
         device_prefix = "cuda";
@@ -491,7 +498,11 @@ void TENTBenchRunner::pinThread(int thread_id) {
         return;
     }
 #endif
-    uint64_t addr = getLocalBufferBase(thread_id, 0, 0);
+    // The layout is validated before the run, so a missing region only means
+    // there is nothing to pin this worker to.
+    const auto base = getLocalBufferBase(thread_id, 0);
+    if (!base) return;
+    const uint64_t addr = *base;
     auto result = Platform::getLoader().getLocation((void*)addr, 1);
     if (result.empty()) return;
     LocationParser location(result[0].location);
@@ -558,6 +569,48 @@ TransferResult TENTBenchRunner::runTransfer(
         return TransferResult{};
     };
 
+    XferBenchTimer parent_timer;
+    auto build = [&](size_t begin, size_t end) {
+        std::vector<Request> requests;
+        requests.reserve(end - begin);
+        for (uint64_t i = begin; i < end; ++i) {
+            Request entry;
+            entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
+            entry.length = block_size;
+            entry.source = (void*)(local_addr + block_size * i);
+            entry.target_id = target_id;
+            entry.target_offset = target_addr + block_size * i;
+            entry.transport_hint = transport_hint_;
+            entry.deadline_ns = deadline_ns;
+            entry.intent_type = intent_type == IntentType::INTENT_UNSPEC
+                                    ? intent_type_
+                                    : intent_type;
+            requests.emplace_back(entry);
+        }
+        return requests;
+    };
+    // The parallel API returns only aggregate success/failure, so it cannot
+    // retain per-task completion and cancellation counts for deadline drops.
+    if (!XferBenchConfig::notifi && deadlineDropThreshold() == 0.0) {
+        auto parallel_result = engine_->tryParallelBatchTransfer(
+            target_id, batch_size, build, std::chrono::seconds(30));
+        if (parallel_result) {
+            if (!parallel_result->ok()) {
+                // Ordinary free may defer cleanup while transport work still
+                // owns the payload. Preserve engine and buffers at exit.
+                abandoned_batches_.fetch_add(1);
+                LOG(ERROR) << "Parallel batch transfer failed: "
+                           << parallel_result->ToString();
+                return abortTransfer("Parallel batch transfer failed");
+            }
+            return {static_cast<double>(parent_timer.lap_ns(false)) /
+                        kNanosecondsPerMicrosecond,
+                    block_size * batch_size,
+                    batch_size,
+                    0,
+                    {}};
+        }
+    }
     auto batch_id = engine_->allocateBatch(batch_size);
     if (!batch_id) return abortTransfer("Failed to allocate transfer batch");
 
@@ -581,59 +634,8 @@ TransferResult TENTBenchRunner::runTransfer(
         return result;
     };
 
-    std::vector<Request> requests;
-    for (uint64_t i = 0; i < batch_size; ++i) {
-        Request entry;
-        entry.opcode = opcode == READ ? Request::READ : Request::WRITE;
-        entry.length = block_size;
-        entry.source = (void*)(local_addr + block_size * i);
-        entry.target_id = target_id;
-        entry.target_offset = target_addr + block_size * i;
-        entry.transport_hint = transport_hint_;
-        entry.deadline_ns = deadline_ns;
-        entry.intent_type = intent_type == IntentType::INTENT_UNSPEC
-                                ? intent_type_
-                                : intent_type;
-        requests.emplace_back(entry);
-    }
-    if (!splitOutputEnabled()) {
-        XferBenchTimer timer;
-        Status submitted;
-        if (XferBenchConfig::notifi) {
-            Notification notifi{"benchmark", std::to_string(target_addr)};
-            submitted = engine_->submitTransfer(batch_id, requests, notifi);
-        } else {
-            submitted = engine_->submitTransfer(batch_id, requests);
-        }
-        if (!submitted.ok()) {
-            LOG(ERROR) << "Failed to submit transfer: " << submitted.ToString();
-            noteTransferFailed();
-            return finish(-1.0);
-        }
-        TransferStatus overall_status;
-        uint64_t polls = 0;
-        auto polled = waitForBatch(batch_id, overall_status, polls);
-        if (!polled.ok()) {
-            LOG(ERROR) << "Failed to poll transfer: " << polled.ToString();
-            noteTransferFailed();
-            return finish(-1.0);
-        }
-        if (overall_status.s == TransferStatusEnum::COMPLETED) {
-            return finish(timer.lap_us());
-        }
-        if (overall_status.s == TransferStatusEnum::CANCELED &&
-            deadlineDropThreshold() > 0.0) {
-            return finishCanceled(timer.lap_us());
-        }
-        if (overall_status.s == TransferStatusEnum::PENDING) {
-            return finish(-1.0);  // stopped and abandoned
-        }
-        LOG(ERROR) << "Failed transfer detected";
-        noteTransferFailed();
-        return finish(-1.0);
-    }
-
-    XferBenchTimer submit_timer;
+    auto requests = build(0, batch_size);
+    XferBenchTimer timer;
     Status submitted;
     if (XferBenchConfig::notifi) {
         Notification notifi{"benchmark", std::to_string(target_addr)};
@@ -646,8 +648,7 @@ TransferResult TENTBenchRunner::runTransfer(
         noteTransferFailed();
         return finish(-1.0);
     }
-    const uint64_t submit_us = submit_timer.lap_us();
-    XferBenchTimer wait_timer;
+    const uint64_t submit_ns = splitOutputEnabled() ? timer.lap_ns(false) : 0;
     uint64_t polls = 0;
     TransferStatus overall_status;
     auto polled = waitForBatch(batch_id, overall_status, polls);
@@ -657,17 +658,30 @@ TransferResult TENTBenchRunner::runTransfer(
         return finish(-1.0);
     }
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
-        const uint64_t wait_us = wait_timer.lap_us();
-        logSplitXfer({batch_size, submit_us, wait_us, polls});
-        return finish(static_cast<double>(submit_us + wait_us));
+        const uint64_t total_ns = timer.lap_ns(false);
+        if (splitOutputEnabled()) {
+            logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
+                          total_ns - submit_ns, polls});
+        }
+        auto result = finish(0.0);
+        result.duration_us = static_cast<double>(parent_timer.lap_ns(false)) /
+                             kNanosecondsPerMicrosecond;
+        return result;
     }
     if (overall_status.s == TransferStatusEnum::CANCELED &&
         deadlineDropThreshold() > 0.0) {
-        const uint64_t wait_us = wait_timer.lap_us();
-        auto result = finishCanceled(static_cast<double>(submit_us + wait_us));
-        if (result.completed != 0 || result.dropped != 0)
-            logSplitXfer({batch_size, submit_us, wait_us, polls,
-                          result.completed, result.dropped});
+        const uint64_t total_ns = timer.lap_ns(false);
+        auto result = finishCanceled(0.0);
+        if (splitOutputEnabled() &&
+            (result.completed != 0 || result.dropped != 0)) {
+            logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
+                          total_ns - submit_ns, polls, result.completed,
+                          result.dropped});
+        }
+        if (result.completed != 0)
+            result.duration_us =
+                static_cast<double>(parent_timer.lap_ns(false)) /
+                kNanosecondsPerMicrosecond;
         return result;
     }
     if (overall_status.s == TransferStatusEnum::PENDING) {

@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include "tent_backend.h"
+#include "bench_config.h"
+#include "batch_submit.h"
 #include "split_output.h"
 #include "workload_config.h"
 #include "tent/runtime/transfer_engine_impl.h"
@@ -31,6 +33,10 @@ namespace mooncake {
 
 class TransferEngineImplTestPeer {
    public:
+    static void enableParallelSubmit(tent::TransferEngine& engine) {
+        engine.batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>(
+            BatchSubmitExecutor::Config{2, 1, 16});
+    }
     static void install(tent::TransferEngine& engine,
                         std::shared_ptr<tent::Transport> transport) {
         auto& impl = *engine.impl_;
@@ -56,6 +62,10 @@ class CopyingRdmaTransport : public Transport {
     double bandwidth = 8192;
     TransferStatusEnum terminal_status = TransferStatusEnum::COMPLETED;
     bool poll_error = false;
+    bool parallel_submit = false;
+    bool supportsParallelBatchSubmit() const override {
+        return parallel_submit;
+    }
 
     double getEstimatedBandwidth() const override { return bandwidth; }
 
@@ -130,18 +140,21 @@ class TENTTransferTestRunner : public TENTBenchRunner {
             engine_->unregisterLocalMemory(remote.data(), remote.size()).ok());
     }
 
+    void enableParallelSubmit() {
+        transport->parallel_submit = true;
+        TransferEngineImplTestPeer::enableParallelSubmit(*engine_);
+    }
     void pinThread(int) override {}
     bool isRunning() const { return running(); }
-    uint64_t getLocalBufferBase(int, uint64_t, uint64_t) const override {
+    std::optional<uint64_t> getLocalBufferBase(int, uint64_t) const override {
         return reinterpret_cast<uint64_t>(local.data());
     }
-    uint64_t getTargetBufferBase(int, uint64_t, uint64_t) const override {
+    std::optional<uint64_t> getTargetBufferBase(int, uint64_t) const override {
         return remoteAddress();
     }
     double runSingleTransfer(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                              OpCode, uint64_t, IntentType) override {
-        // Skip unmeasured traffic without spinning for the warmup interval.
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // These tests disable warmup and control measured iterations below.
         return 0;
     }
     TransferResult runTransfer(uint64_t local_addr, uint64_t target_id,
@@ -188,6 +201,7 @@ class TENTTransferTestRunner : public TENTBenchRunner {
 }  // namespace mooncake
 
 int processBatchSizes(mooncake::tent::BenchRunner&, size_t, size_t, int,
+                      const mooncake::tent::OpMode&,
                       const std::vector<mooncake::tent::QosClassConfig>&,
                       const std::vector<mooncake::tent::WorkloadClassConfig>&);
 
@@ -208,6 +222,7 @@ class TENTTransferTest : public testing::TestWithParam<bool> {
         XferBenchConfig::max_block_size = TENTTransferTestRunner::kBlock;
         XferBenchConfig::max_batch_size = TENTTransferTestRunner::kBatch;
         XferBenchConfig::duration = 1;
+        XferBenchConfig::warmup_ms = 0;
         XferBenchConfig::deadline_us = 1'000'000;
         XferBenchConfig::deadline_tight_threads = 1;
         dir_ = testing::TempDir() + "tebench-transfer-XXXXXX";
@@ -234,9 +249,12 @@ class TENTTransferTest : public testing::TestWithParam<bool> {
     }
     void checkReports(TENTTransferTestRunner& runner, uint64_t bytes,
                       size_t samples, uint64_t completed, uint64_t dropped) {
+        OpMode mode;
+        std::string error;
+        ASSERT_TRUE(parseOpMode(&mode, &error)) << error;
         testing::internal::CaptureStdout();
         const int rc =
-            processBatchSizes(runner, runner.kBlock, runner.kBatch, 1,
+            processBatchSizes(runner, runner.kBlock, runner.kBatch, 1, mode,
                               {{"foreground", 1, 100, 1.0, std::nullopt}}, {});
         const auto output = testing::internal::GetCapturedStdout();
         ASSERT_EQ(rc, 0) << output;
@@ -335,11 +353,44 @@ TEST_P(TENTTransferTest, TaskAndPollFailuresStillAbort) {
         TENTTransferTestRunner runner;
         runner.transport->terminal_status = status;
         runner.transport->poll_error = status == TransferStatusEnum::COMPLETED;
-        EXPECT_EQ(
-            processBatchSizes(runner, runner.kBlock, runner.kBatch, 1, {}, {}),
-            -1);
+        EXPECT_EQ(processBatchSizes(runner, runner.kBlock, runner.kBatch, 1, {},
+                                    {}, {}),
+                  -1);
         EXPECT_FALSE(runner.isRunning());
     }
+}
+
+TEST_P(TENTTransferTest, DeadlineDropsRemainNonfatalWithParallelSubmitEnabled) {
+    TENTTransferTestRunner runner;
+    runner.enableParallelSubmit();
+    runner.drop_all = true;
+    checkReports(runner, 0, 0, 0, 4);
+    EXPECT_TRUE(runner.isRunning());
+}
+
+TEST_P(TENTTransferTest, RejectsInvalidDeadlineFlagsBeforeConnecting) {
+    XferBenchConfig::deadline_us = 0;
+    XferBenchConfig::deadline_tight_threads = 0;
+    XferBenchConfig::deadline_aware = true;
+    BenchConfig config;
+    std::string error;
+    for (double threshold : {-1.0, std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()}) {
+        XferBenchConfig::mlu_local_threshold = threshold;
+        EXPECT_FALSE(validateConfig(&config, &error));
+        EXPECT_EQ(error, "mlu_local_threshold must be finite and non-negative");
+    }
+    XferBenchConfig::mlu_local_threshold = 1.25;
+    XferBenchConfig::deadline_aware = false;
+    EXPECT_FALSE(validateConfig(&config, &error));
+    EXPECT_EQ(error, "--mlu_local_threshold requires --deadline_aware");
+    XferBenchConfig::deadline_aware = true;
+    EXPECT_TRUE(validateConfig(&config, &error)) << error;
+    XferBenchConfig::backend = "classic";
+    EXPECT_FALSE(validateConfig(&config, &error));
+    EXPECT_EQ(error,
+              "--deadline_aware and --mlu_local_threshold are "
+              "supported only by the tent backend");
 }
 
 INSTANTIATE_TEST_SUITE_P(OutputModes, TENTTransferTest, testing::Bool());
