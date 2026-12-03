@@ -306,8 +306,9 @@ class QuiesceE2E : public ::testing::Test {
         TransferRequest req{};
         req.opcode = TransferRequest::WRITE;
         req.source = src;
-        req.length = len;
         req.target_id = 1;
+        req.target_offset = 0x2000;
+        req.length = len;
         return {req};
     }
 };
@@ -761,9 +762,10 @@ TEST_F(QuiesceE2E, SubmitTransferBlocksUnregisterUntilReleased) {
     Status submit_st = Status::OK();
     std::thread submitter(
         [&] { submit_st = multi->submitTransfer(batch_id, entries); });
-    submitted.get_future().wait();
+    ASSERT_EQ(submitted.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
     submitter.join();
-    ASSERT_TRUE(submit_st.ok());
+    ASSERT_TRUE(submit_st.ok()) << submit_st.ToString();
 
     // Short budget: still in flight → ERR_BATCH_BUSY (releasing cleared).
     EXPECT_EQ(
@@ -789,7 +791,8 @@ TEST_F(QuiesceE2E, MidSubmitWatermarkFlushStillBlocksUnregister) {
     Status submit_st = Status::OK();
     std::thread submitter(
         [&] { submit_st = multi->submitTransfer(batch_id, entries); });
-    early.wait();
+    ASSERT_EQ(early.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
     // Early watermark slices completed, but submitTransferTask has not
     // returned — quiesce_settled is still 0, so unregister must block.
     EXPECT_TRUE(
@@ -800,7 +803,7 @@ TEST_F(QuiesceE2E, MidSubmitWatermarkFlushStillBlocksUnregister) {
 
     continue_promise.set_value();
     submitter.join();
-    ASSERT_TRUE(submit_st.ok());
+    ASSERT_TRUE(submit_st.ok()) << submit_st.ToString();
 
     transport->release();
     EXPECT_EQ(TransferEngineImplTestPeer::unregisterMemory(te, region), 0);
@@ -816,7 +819,8 @@ TEST_F(QuiesceE2E, DrainingRegionRefusesConcurrentSubmit) {
     std::promise<void> submitted;
     transport->on_submit = [&] { submitted.set_value(); };
     ASSERT_TRUE(multi->submitTransfer(batch_id, entries).ok());
-    submitted.get_future().wait();
+    ASSERT_EQ(submitted.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
 
     // Long drain holds releasing until the held transfer is released.
     std::atomic<int> drain_rc{1};
@@ -824,12 +828,17 @@ TEST_F(QuiesceE2E, DrainingRegionRefusesConcurrentSubmit) {
         drain_rc = TransferEngineImplTestPeer::quiesce(te, region,
                                                        /*timeout_ms=*/5000);
     });
+    const auto releasing_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!TransferEngineImplTestPeer::releasing(te, region)) {
+        ASSERT_LT(std::chrono::steady_clock::now(), releasing_deadline)
+            << "quiesce did not set releasing";
+        std::this_thread::yield();
     }
 
     BatchID batch2 = multi->allocateBatchID(1);
     auto refused = multi->submitTransfer(batch2, oneWrite(region + 32, 16));
-    EXPECT_TRUE(refused.IsBatchBusy());
+    EXPECT_TRUE(refused.IsBatchBusy()) << refused.ToString();
     EXPECT_TRUE(multi->freeBatchID(batch2).ok());
 
     transport->release();
