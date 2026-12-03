@@ -357,6 +357,11 @@ struct FileStorageConfig {
     double disk_eviction_high_watermark_ratio = 0.90;
     double disk_eviction_low_watermark_ratio = 0.80;
 
+    // Keep new fields after existing aggregate members so positional
+    // initializers retain their meaning. Native C++ consumers must rebuild.
+    // Prefer the SSD holder's memory segment, with allocation fallback.
+    bool promotion_prefer_local_memory = false;
+
     // Validates the configuration for correctness and consistency
     bool Validate() const;
 

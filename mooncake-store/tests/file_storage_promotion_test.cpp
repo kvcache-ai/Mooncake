@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -23,9 +24,10 @@ namespace fs_test {
 // invocation count and ordering.
 class FakeClient : public Client {
    public:
-    FakeClient()
-        : Client(/*local_hostname=*/"localhost:9003",
-                 /*metadata_connstring=*/"",
+    explicit FakeClient(const std::string& segment_name = "localhost:9003",
+                        const std::string& metadata = "")
+        : Client(/*local_hostname=*/segment_name,
+                 /*metadata_connstring=*/metadata,
                  /*protocol=*/"tcp",
                  /*labels=*/{}) {}
 
@@ -73,7 +75,7 @@ class FakeClient : public Client {
         const std::vector<std::string>& preferred_segments) override {
         last_alloc_tenant = tenant_id;
         (void)size;
-        (void)preferred_segments;
+        last_preferred_segments = preferred_segments;
         alloc_calls.fetch_add(1);
         last_alloc_key = key;
         auto it = alloc_overrides.find(key);
@@ -141,6 +143,7 @@ class FakeClient : public Client {
     }
 
     std::string last_alloc_tenant;
+    std::vector<std::string> last_preferred_segments;
     std::atomic<int> heartbeat_calls{0};
     std::atomic<int> alloc_calls{0};
     std::atomic<int> write_calls{0};
@@ -158,10 +161,21 @@ class FileStoragePromotionTest : public ::testing::Test {
     std::string data_path;
     std::shared_ptr<fs_test::FakeClient> fake;
     std::unique_ptr<FileStorage> file_storage;
+    std::optional<std::string> previous_local_preference;
+    std::optional<std::string> previous_host_id;
 
     void SetUp() override {
         google::InitGoogleLogging("FileStoragePromotionTest");
         FLAGS_logtostderr = true;
+        if (const char* value =
+                std::getenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY")) {
+            previous_local_preference = value;
+        }
+        unsetenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY");
+        if (const char* value = std::getenv("MOONCAKE_HOST_ID")) {
+            previous_host_id = value;
+        }
+        setenv("MOONCAKE_HOST_ID", "placement-node", 1);
         unsetenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH");
 
         data_path = std::filesystem::current_path().string() + "/data_prom";
@@ -183,6 +197,17 @@ class FileStoragePromotionTest : public ::testing::Test {
         file_storage.reset();
         fake.reset();
         google::ShutdownGoogleLogging();
+        if (previous_host_id) {
+            setenv("MOONCAKE_HOST_ID", previous_host_id->c_str(), 1);
+        } else {
+            unsetenv("MOONCAKE_HOST_ID");
+        }
+        if (previous_local_preference) {
+            setenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY",
+                   previous_local_preference->c_str(), 1);
+        } else {
+            unsetenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY");
+        }
         for (const auto& entry :
              std::filesystem::directory_iterator(data_path)) {
             if (entry.is_regular_file()) std::filesystem::remove(entry.path());
@@ -234,6 +259,64 @@ TEST_F(FileStoragePromotionTest, EmptyQueueIsNoOp) {
     EXPECT_EQ(fake->alloc_calls.load(), 0);
     EXPECT_EQ(fake->write_calls.load(), 0);
     EXPECT_EQ(fake->notify_calls.load(), 0);
+}
+
+TEST_F(FileStoragePromotionTest, LocalMemoryPreferenceIsDisabledByDefault) {
+    fake->heartbeat_queue = {
+        {.tenant_id = "default", .key = "cold", .size = 1024}};
+    ASSERT_TRUE(CallProcessPromotionTasks());
+    EXPECT_EQ(fake->alloc_calls.load(), 1);
+    EXPECT_TRUE(fake->last_preferred_segments.empty());
+}
+
+TEST_F(FileStoragePromotionTest, LocalMemoryPreferenceUsesRegisteredSegment) {
+    setenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY", "true", 1);
+    auto cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    // In P2P mode GetSegmentEndpoint needs a live transport and is not the
+    // registered name. The fake mocks RPCs without initializing that transport.
+    fake = std::make_shared<fs_test::FakeClient>("holder-memory", P2PHANDSHAKE);
+    file_storage = std::make_unique<FileStorage>(cfg, fake, "holder-rpc:50052");
+    fake->heartbeat_queue = {
+        {.tenant_id = "tenant-a", .key = "cold", .size = 1024}};
+
+    ASSERT_TRUE(CallProcessPromotionTasks());
+    EXPECT_EQ(fake->last_alloc_tenant, "tenant-a");
+    EXPECT_EQ(fake->last_preferred_segments,
+              std::vector<std::string>{"holder-memory"});
+}
+
+TEST_F(FileStoragePromotionTest, PrefetchUsesLocalMemoryPreference) {
+    setenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY", "1", 1);
+    auto cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    fake = std::make_shared<fs_test::FakeClient>("holder-memory", P2PHANDSHAKE);
+    file_storage = std::make_unique<FileStorage>(cfg, fake, "holder-rpc:50052");
+    fake->default_alloc_succeeds = false;
+    bool pressure = false;
+
+    ASSERT_TRUE(file_storage->PrefetchKeys({"cold"}, {1024}, &pressure, nullptr,
+                                           "tenant-a"));
+    EXPECT_TRUE(pressure);
+    EXPECT_EQ(fake->last_alloc_tenant, "tenant-a");
+    EXPECT_EQ(fake->last_preferred_segments,
+              std::vector<std::string>{"holder-memory"});
+}
+
+TEST_F(FileStoragePromotionTest, EmptyLocalSegmentDoesNotAddPreference) {
+    setenv("MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY", "true", 1);
+    auto cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    fake = std::make_shared<fs_test::FakeClient>("");
+    file_storage = std::make_unique<FileStorage>(cfg, fake, "holder-rpc:50052");
+    fake->heartbeat_queue = {
+        {.tenant_id = "default", .key = "cold", .size = 1024}};
+
+    ASSERT_TRUE(CallProcessPromotionTasks());
+    EXPECT_TRUE(fake->last_preferred_segments.empty());
 }
 
 // Heartbeat returns SEGMENT_NOT_FOUND (transient post-restart):
