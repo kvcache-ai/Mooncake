@@ -45,7 +45,9 @@ class NightlyCITest(unittest.TestCase):
             timeout=10,
         )
 
-    def run_gate(self, results=None, *, allow_rocm=False, allow_publish=False):
+    def run_gate(
+        self, results=None, *, allow_rocm=False, allow_xpu=False, allow_publish=False
+    ):
         needs = {
             job: {"result": "success"} for job in self.jobs["nightly-gate"]["needs"]
         }
@@ -56,6 +58,7 @@ class NightlyCITest(unittest.TestCase):
             "Check results",
             NEEDS_JSON=json.dumps(needs),
             ALLOW_ROCM_SKIP=str(allow_rocm).lower(),
+            ALLOW_XPU_SKIP=str(allow_xpu).lower(),
             ALLOW_PUBLISH_SKIP=str(allow_publish).lower(),
         )
 
@@ -84,14 +87,35 @@ class NightlyCITest(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
 
-    def test_other_jobs_remain_required_even_when_both_skips_are_allowed(self):
+    def test_xpu_skip_requires_explicit_request(self):
+        for allowed in (False, True):
+            for status in ("skipped", "failure", "cancelled"):
+                with self.subTest(allowed=allowed, status=status):
+                    result = self.run_gate(
+                        {"xpu-integration-test": status}, allow_xpu=allowed
+                    )
+                    self.assertEqual(
+                        result.returncode == 0, allowed and status == "skipped"
+                    )
+                    self.assertIn(
+                        f"xpu-integration-test: {status}", self.summary.read_text()
+                    )
+
+    def test_other_jobs_remain_required_even_when_optional_skips_are_allowed(self):
         for job in self.jobs["nightly-gate"]["needs"]:
-            if job in {"rocm-integration-test", "publish-testpypi"}:
+            if job in {
+                "rocm-integration-test",
+                "xpu-integration-test",
+                "publish-testpypi",
+            }:
                 continue
             for status in ("skipped", "failure", "cancelled"):
                 with self.subTest(job=job, status=status):
                     result = self.run_gate(
-                        {job: status}, allow_rocm=True, allow_publish=True
+                        {job: status},
+                        allow_rocm=True,
+                        allow_xpu=True,
+                        allow_publish=True,
                     )
                     self.assertNotEqual(result.returncode, 0)
 
@@ -119,10 +143,15 @@ class NightlyCITest(unittest.TestCase):
                     "Select hardware tests",
                     GITHUB_OUTPUT=str(output),
                     RUN_ROCM_INTEGRATION=enabled,
+                    RUN_XPU_INTEGRATION="true",
+                    RUN_XPU_MODEL_TESTS="false",
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(
-                    output.read_text(), f"run_rocm_integration={enabled}\n"
+                    output.read_text(),
+                    f"run_rocm_integration={enabled}\n"
+                    "run_xpu_integration=true\n"
+                    "run_xpu_model_tests=false\n",
                 )
                 self.assertEqual(
                     "will not run" in self.summary.read_text(), enabled == "false"

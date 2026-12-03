@@ -1223,7 +1223,7 @@ class ShellLifecycleTest(unittest.TestCase):
         self.assertIn("dst=/cache", core_script)
         self.assertIn("dst=/control,readonly", core_script)
         self.assertNotIn("/source/scripts/xpu", core_script)
-        self.assertIn('revision=7ae557604adf67be50417f59c2c2f167def9a775', core_script)
+        self.assertIn("revision=7ae557604adf67be50417f59c2c2f167def9a775", core_script)
         self.assertNotIn("HF_HUB_OFFLINE=1", core_script)
         build_workflow = (ROOT / ".github/workflows/ci_xpu.yml").read_text()
         self.assertNotIn("include_application_model", build_workflow)
@@ -1269,7 +1269,12 @@ class ShellLifecycleTest(unittest.TestCase):
             "set -eu\n"
             'echo "$*" >> "$RUN_DIRECTORY/docker.commands"\n'
             'case "$1" in\n'
-            "  pull|image|info|stop) exit 0 ;;\n"
+            "  pull|info|stop) exit 0 ;;\n"
+            "  image)\n"
+            '    [ "${MOCK_IMAGE_CACHE:-warm}" = warm ] ||\n'
+            '      grep -Fxq "pull $3" "$RUN_DIRECTORY/docker.commands" ;;\n'
+            "  run)\n"
+            '    printf "%s\\n" "$@" > "$RUN_DIRECTORY/docker.model.arguments" ;;\n'
             "  create)\n"
             '    printf "%s\\n" "$@" > "$RUN_DIRECTORY/docker.arguments"\n'
             "    echo owned-container ;;\n"
@@ -1368,6 +1373,54 @@ class ShellLifecycleTest(unittest.TestCase):
                 "python3 /control/e2e/python/verify_xpu_ci.py run /bundle /source /output",
                 "\n".join(args),
             )
+
+    def test_pinned_images_and_model_hub_cache(self):
+        for image_cache in ("warm", "cold"):
+            with (
+                self.subTest(image_cache=image_cache),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary).resolve()
+                environment = self.prepare_host(root)
+                home = root / "runner home"
+                default_hub = home / ".cache/huggingface/hub"
+                custom_hub = root / "custom hub"
+                hub = default_hub if image_cache == "warm" else custom_hub
+                environment.update(
+                    HOME=str(home),
+                    RUNNER_TOOL_CACHE=str(root / "tools"),
+                    RUN_MODEL_TESTS="true",
+                    MOCK_IMAGE_CACHE=image_cache,
+                    XPU_APP_IMAGE="model-image@sha256:" + "c" * 64,
+                    XPU_MODEL_CACHE_DIR="" if hub == default_hub else str(hub),
+                )
+                result = subprocess.run(
+                    ["bash", str(CORE_SCRIPT), "run"],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run_directory = Path(environment["RUN_DIRECTORY"])
+                commands = (run_directory / "docker.commands").read_text().splitlines()
+                images = [environment["XPU_IMAGE"], environment["XPU_APP_IMAGE"]]
+                pulls = [command for command in commands if command.startswith("pull ")]
+                self.assertEqual(
+                    pulls,
+                    [f"pull {image}" for image in images]
+                    if image_cache == "cold"
+                    else [],
+                )
+                for image in images:
+                    self.assertEqual(commands.count(f"image inspect {image}"), 2)
+                args = (
+                    (run_directory / "docker.model.arguments").read_text().splitlines()
+                )
+                self.assertTrue(hub.is_dir())
+                self.assertIn(f"type=bind,src={hub},dst=/cache/huggingface/hub", args)
+                self.assertIn("HF_HUB_CACHE=/cache/huggingface/hub", args)
 
     def test_pid_diagnostics_preserve_suite_status(self):
         for layout in ("v2", "v1", "missing"):

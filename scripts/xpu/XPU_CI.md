@@ -157,12 +157,18 @@ TENT CI retain their existing report and exit-code behavior.
 Host GPU preflight, Docker launch, device mapping, traps and cleanup live in
 `scripts/xpu/run_core.sh`, with `run` and `cleanup` subcommands. The `run`
 subcommand also runs the pinned vLLM Store and PD model smoke tests when
-`RUN_MODEL_TESTS=true`. Only that optional application container has bridge
-network access; vLLM downloads the pinned model revision into a cache under
-`RUNNER_TOOL_CACHE/mooncake-xpu-model-cache`, which later nightly runs reuse.
-The core container remains network-isolated. The workflow invokes both from `xpu-control`, checked out at
-`github.workflow_sha`, never
-from `xpu-tested-source`. The `run` exit trap cleans its container; the separate
+`RUN_MODEL_TESTS=true`. Both containers reuse the local Docker image by pinned
+digest and pull it only when missing. Only the optional application container
+has bridge network access. The runner can set `XPU_MODEL_CACHE_DIR` to a writable
+Hugging Face Hub cache directory; it defaults to `$HOME/.cache/huggingface/hub`.
+The entire directory, including model snapshots and blobs, is mounted at the
+container's `HF_HUB_CACHE` path. Missing model files are downloaded into that
+cache. The vLLM cache remains separate under
+`RUNNER_TOOL_CACHE/mooncake-xpu-model-cache/vllm` (using `$HOME/.cache` when
+`RUNNER_TOOL_CACHE` is unset).
+The core container remains network-isolated. The workflow invokes both from
+`xpu-control`, checked out at `github.workflow_sha`, never from
+`xpu-tested-source`. The `run` exit trap cleans its container; the separate
 `always()` workflow step calls `cleanup` to recheck containers labeled for the
 current run/attempt. No temporary cleanup script is generated. CPU-only
 regressions exercise these entry points with mocked host commands.

@@ -302,6 +302,7 @@ def run_local(args: argparse.Namespace) -> int:
     common = [sys.executable, os.path.abspath(__file__)]
     for name in (
         "model",
+        "revision",
         "master",
         "master_bin",
         "metadata_server",
