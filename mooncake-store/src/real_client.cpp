@@ -4802,6 +4802,7 @@ std::vector<std::shared_ptr<BufferHandle>> RealClient::batch_get_buffer(
 
 tl::expected<void, ErrorCode> RealClient::register_buffer_internal(
     void *buffer, size_t size) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -4885,16 +4886,28 @@ int RealClient::register_buffer(void *buffer, size_t size) {
 
 tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
     void *buffer) {
+    std::shared_lock lifetime_lock(teardown_mutex_);
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    std::unique_lock<std::shared_mutex> lock(registered_buffer_mutex_);
-    auto rec_it = registered_buffer_sizes_.find(buffer);
-    if (rec_it == registered_buffer_sizes_.end()) {
+    std::shared_ptr<BufferCleanup> cleanup;
+    {
+        std::unique_lock lock(registered_buffer_mutex_);
+        auto it = registered_buffer_sizes_.find(buffer);
+        if (it == registered_buffer_sizes_.end()) {
+            return tl::unexpected(ErrorCode::NOT_REGISTERED);
+        }
+        auto &pending = it->second.cleanup;
+        if (!pending) pending = std::make_shared<BufferCleanup>();
+        cleanup = pending;
+    }
+
+    std::lock_guard cleanup_lock(cleanup->mutex);
+    if (cleanup->stage == BufferCleanup::Stage::kComplete) {
         return tl::unexpected(ErrorCode::NOT_REGISTERED);
     }
-    if (!rec_it->second.te_released) {
+    if (cleanup->stage == BufferCleanup::Stage::kTransferEngine) {
         auto &hook = TeUnregisterHookForTestingSlot();
         auto result =
             hook ? hook(buffer) : client_->unregisterLocalMemory(buffer, true);
@@ -4908,7 +4921,7 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
                 << "TE reports buffer " << buffer
                 << " as already unregistered; retrying the NoF cleanup";
         }
-        rec_it->second.te_released = true;
+        cleanup->stage = BufferCleanup::Stage::kNof;
     }
     if (nof_runtime_.initiator) {
         auto rc = nof_runtime_.initiator->UnregisterMemory(buffer);
@@ -4922,7 +4935,9 @@ tl::expected<void, ErrorCode> RealClient::unregister_buffer_internal(
             return tl::unexpected(rc);
         }
     }
-    registered_buffer_sizes_.erase(rec_it);
+    std::unique_lock lock(registered_buffer_mutex_);
+    registered_buffer_sizes_.erase(buffer);
+    cleanup->stage = BufferCleanup::Stage::kComplete;
     return {};
 }
 
@@ -4940,7 +4955,7 @@ RealClient::resolve_writable_buffer_region(void *buffer) const {
             continue;
         }
         const auto offset = target - base;
-        if (offset < record.size) {
+        if (offset < record.size && !record.cleanup) {
             return WritableBufferRegion{
                 .base = registered_buffer,
                 .size = record.size,
