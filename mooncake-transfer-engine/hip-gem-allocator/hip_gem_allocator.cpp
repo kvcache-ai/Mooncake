@@ -26,8 +26,11 @@
 // BO created on the GPU's render node and imported into HIP through its
 // dma-buf: a dma-buf import is not reserved in kfd.vram_used, so the pinned BO
 // is charged once. A one-page dma-buf MR pins the BO right
-// away, so the KFD free VRAM that hipMemGetInfo reports covers it from the
-// start and the BO cannot be evicted before the transfer engine registers it.
+// away, so the BO cannot be evicted before the transfer engine registers it,
+// and on those drivers the KFD free VRAM that hipMemGetInfo reports covers it
+// from the start. On amdgpu-dkms 6.16.13 guests without the peer-memory
+// client, the BO is charged only when the transfer engine registers all of it,
+// still once (a registered hipMalloc buffer is charged twice there).
 //
 // The transfer engine registers these buffers with the BO's own dma-buf, found
 // through mc_hip_gem_lookup(): HIP reports no address range for imported
@@ -234,8 +237,7 @@ void *mc_hip_gem_malloc(ssize_t size, int device, hipStream_t stream) {
                  getenv("MC_HIP_GEM_IMPORT"));
         return nullptr;
     }
-    GemBuffer b{sz, 0, renderFd(device), -1, nullptr, nullptr, nullptr,
-                device};
+    GemBuffer b{sz, 0, renderFd(device), -1, nullptr, nullptr, nullptr, device};
     if (b.render_fd < 0) {
         logError("no render node", device, sz, strerror(errno));
         return nullptr;

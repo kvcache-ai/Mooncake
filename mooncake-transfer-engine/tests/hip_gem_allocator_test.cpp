@@ -14,12 +14,14 @@
 
 // A buffer of hip_gem_allocator.so (mooncake.allocator.HipGemAllocator) lowers
 // the KFD free VRAM that hipMemGetInfo reports and new device allocations draw
-// from by its size once, at allocation, and not again when it is registered
-// for RDMA (a hipMalloc buffer is charged a second time on amdgpu-dkms 6.18.4
-// through 7.1.9). It is registered through its own dma-buf, RDMA writes into
-// it land, and its location names the GPU it was allocated on. With the
-// default VMM import, HIP also reports that GPU for it, and batched copies of a
-// buffer on a GPU other than 0 run there.
+// from by its size once across allocation and RDMA registration, not twice
+// like a registered hipMalloc buffer (amdgpu-dkms 6.18.4 through 7.1.9, and
+// guests without the peer-memory client). It is usually charged at allocation;
+// on amdgpu-dkms 6.16.13 guests without the peer-memory client, only when the
+// whole buffer is registered. It is registered through its own dma-buf, RDMA
+// writes into it land, and its location names the GPU it was allocated on.
+// With the default VMM import, HIP also reports that GPU for it, and batched
+// copies of a buffer on a GPU other than 0 run there.
 //
 // Needs an AMD GPU and an RDMA NIC that takes dma-buf MRs (the location and
 // batch-copy tests two GPUs). Pick NICs with MC_TEST_NICS=nic0[,nic1]; the
@@ -52,6 +54,9 @@ constexpr size_t kBufferSize = 4ull << 30;
 constexpr size_t kCopySize = 64ull << 20;
 // KFD reports availability in 2 MiB steps; allow for runtime allocations.
 constexpr size_t kSlack = 64ull << 20;
+// A second charge of a buffer is kBufferSize; the VMM import and the dma-buf
+// MR add up to a few hundred MiB of driver and runtime state on top.
+constexpr size_t kChargeSlack = 256ull << 20;
 
 size_t kfdFreeVram() {
     size_t free = 0, total = 0;
@@ -149,13 +154,9 @@ class HipGemAllocatorTest : public ::testing::Test {
     std::vector<Buffer> buffers_;
 };
 
-TEST_F(HipGemAllocatorTest, AllocationChargedOnceAndLookedUp) {
-    const size_t before = kfdFreeVram();
+TEST_F(HipGemAllocatorTest, AllocationIsLookedUp) {
     void *buf = allocate(kBufferSize);
     ASSERT_NE(buf, nullptr);
-    const size_t after = kfdFreeVram();
-    EXPECT_LE(before - after, kBufferSize + kSlack);
-    EXPECT_GE(before - after + kSlack, kBufferSize);
 
     void *base = nullptr;
     size_t size = 0;
@@ -196,12 +197,15 @@ TEST_F(HipGemAllocatorTest, LocationNamesTheAllocatingGpu) {
 }
 
 TEST_F(HipGemAllocatorTest, RegistrationKeepsKfdFreeVram) {
+    const size_t before = kfdFreeVram();
     void *buf = allocate(kBufferSize);
     ASSERT_NE(buf, nullptr);
-    const size_t before = kfdFreeVram();
     ASSERT_EQ(engine_->registerLocalMemory(buf, kBufferSize), 0);
-    const size_t now = kfdFreeVram();
-    EXPECT_LE(before, now + kSlack) << "registered GEM buffer charged twice";
+    const size_t charged = before - kfdFreeVram();
+    EXPECT_LE(charged, kBufferSize + kChargeSlack)
+        << "registered GEM buffer charged twice";
+    EXPECT_GE(charged + kChargeSlack, kBufferSize)
+        << "registered GEM buffer not charged at all";
     // A new hardware queue needs VRAM; this is what failed in production.
     hipStream_t stream;
     ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
@@ -288,8 +292,8 @@ TEST_F(HipGemAllocatorTest, BatchCopyOnAnotherDevice) {
     if (count < 2) GTEST_SKIP() << "needs two GPUs";
     using BatchFn = hipError_t (*)(void **, void **, size_t *, size_t, void *,
                                    size_t *, size_t, size_t *, hipStream_t);
-    auto batch = reinterpret_cast<BatchFn>(
-        dlsym(RTLD_DEFAULT, "hipMemcpyBatchAsync"));
+    auto batch =
+        reinterpret_cast<BatchFn>(dlsym(RTLD_DEFAULT, "hipMemcpyBatchAsync"));
     if (!batch) GTEST_SKIP() << "this HIP has no hipMemcpyBatchAsync";
 
     const int device = count - 1;
@@ -317,18 +321,18 @@ TEST_F(HipGemAllocatorTest, BatchCopyOnAnotherDevice) {
         dsts[i] = host + i * kChunk;
         sizes[i] = kChunk;
     }
-    ASSERT_EQ(batch(dsts, srcs, sizes, kChunks, nullptr, nullptr, 0, &fail,
-                    stream),
-              hipSuccess);
+    ASSERT_EQ(
+        batch(dsts, srcs, sizes, kChunks, nullptr, nullptr, 0, &fail, stream),
+        hipSuccess);
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
     EXPECT_EQ(std::memcmp(host, pattern.data(), kCopySize), 0);
 
     // Host to device: write the pattern's complement back through the batch.
     for (size_t i = 0; i < kCopySize; ++i) host[i] = ~pattern[i];
     for (size_t i = 0; i < kChunks; ++i) std::swap(dsts[i], srcs[i]);
-    ASSERT_EQ(batch(dsts, srcs, sizes, kChunks, nullptr, nullptr, 0, &fail,
-                    stream),
-              hipSuccess);
+    ASSERT_EQ(
+        batch(dsts, srcs, sizes, kChunks, nullptr, nullptr, 0, &fail, stream),
+        hipSuccess);
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
     std::vector<uint8_t> back(kCopySize);
     ASSERT_EQ(hipMemcpy(back.data(), buf, kCopySize, hipMemcpyDeviceToHost),
