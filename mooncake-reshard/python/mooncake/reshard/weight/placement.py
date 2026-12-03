@@ -20,6 +20,7 @@ from ..contracts import (
 from .part import WeightPlacementPart
 from .topology import ParallelTopology
 from .types import (
+    FlatSplitAxis,
     OwnershipAxis,
     PlacementFragment,
     ReplicatedAxis,
@@ -336,8 +337,18 @@ def _logical_placement_id(
 
 
 def _parallel_axis_identity(axis: object) -> dict[str, object]:
-    if isinstance(axis, SplitAxis):
-        return {"semantics": "split", "kind": axis.kind, "dim": axis.dim}
+    if isinstance(axis, (SplitAxis, FlatSplitAxis)):
+        result: dict[str, object] = {
+            "semantics": "split" if isinstance(axis, SplitAxis) else "flat_split",
+            "kind": axis.kind,
+        }
+        if isinstance(axis, SplitAxis):
+            result["dim"] = axis.dim
+        if axis.replicas != 1:
+            result["replicas"] = axis.replicas
+        if axis.replica_order != "shard_major":
+            result["replica_order"] = axis.replica_order
+        return result
     if isinstance(axis, ReplicatedAxis):
         return {"semantics": "replicated", "kind": axis.kind}
     if isinstance(axis, OwnershipAxis):
