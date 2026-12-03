@@ -7933,49 +7933,18 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
     if (force_one && retried > 0) return evicted;
 
     const TenantId tenant_id = TenantId::Default();
-    std::set<int64_t> attempted;
-    // Buckets skipped for PROTECT, or for DEFER before the fallback pass.
-    // Offering one of these again is not the end of the scan.
-    std::set<int64_t> kind_held;
-    std::set<int64_t> deferred_buckets;
+    std::unordered_set<int64_t> excluded;
+    std::vector<int64_t> deferred_buckets;
     bool fallback = false;
-    bool saw_ordinary_bucket = false;
-    size_t held_reoffers = 0;
     while (true) {
-        auto pending =
-            force_one ? bucket_allocator_->PrepareEvictionForAllocationFailure()
-                      : bucket_allocator_->PrepareEviction();
-        if (pending.Empty()) return evicted;
-        const int64_t bucket_id = pending.bucket_id();
-        if (kind_held.contains(bucket_id)) {
-            bucket_allocator_->AbortEviction(std::move(pending));
-            // A run of only these buckets means the allocator has no other
-            // sealed bucket to offer. Do not treat that as a fallback for
-            // the same bucket while an ordinary bucket was already available.
-            if (++held_reoffers > kind_held.size()) {
-                if (!deferred_buckets.empty() && !saw_ordinary_bucket) {
-                    fallback = true;
-                    kind_held.clear();
-                    deferred_buckets.clear();
-                    held_reoffers = 0;
-                    continue;
-                }
-                return evicted;
-            }
-            continue;
-        }
-        held_reoffers = 0;
-        if (!attempted.insert(bucket_id).second) {
-            bucket_allocator_->AbortEviction(std::move(pending));
-            if (fallback || deferred_buckets.empty() || saw_ordinary_bucket) {
-                return evicted;
-            }
-            // The ordinary pass wrapped without reclaiming one. Retry
-            // deferred buckets from the next offer, not this same bucket.
-            fallback = true;
-            attempted.clear();
-            kind_held.clear();
+        auto pending = bucket_allocator_->PrepareEviction(force_one, excluded);
+        if (pending.Empty()) {
+            if (evicted || deferred_buckets.empty()) return evicted;
+            // Reopen only the buckets that passed every check except DEFER.
+            // Reclaiming an ordinary bucket leaves fallback for a later round.
+            for (const auto id : deferred_buckets) excluded.erase(id);
             deferred_buckets.clear();
+            fallback = true;
             continue;
         }
 
@@ -8005,8 +7974,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
         // committed, but its reader holds a lease: the file is kept until the
         // last lease seen on a member that drops a replica has run out.
         bool all_accepted = true;
-        bool held_for_kind = false;
-        bool held_for_defer = false;
+        bool deferred = false;
         ImmutableBucketAllocator::EvictedBucket evicted_bucket;
         bool logical_committed = false;
         std::chrono::system_clock::time_point keep_until{};
@@ -8040,16 +8008,16 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
                     break;
                 }
                 const auto control = KindEvictControl(metadata);
-                if (control == KVCacheEvictControl::PROTECT ||
-                    (control == KVCacheEvictControl::DEFER && !fallback)) {
-                    held_for_kind = true;
-                    held_for_defer = control == KVCacheEvictControl::DEFER;
+                if (control == KVCacheEvictControl::PROTECT) {
                     all_accepted = false;
                     break;
                 }
+                if (control == KVCacheEvictControl::DEFER && !fallback) {
+                    deferred = true;
+                }
             }
 
-            if (all_accepted) {
+            if (all_accepted && !deferred) {
                 auto logical = bucket_allocator_->CommitEvictionLogical(
                     std::move(pending));
                 if (logical) {
@@ -8088,16 +8056,11 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
             }
         }
 
-        if (held_for_kind) {
-            if (held_for_defer) deferred_buckets.insert(bucket_id);
-            kind_held.insert(bucket_id);
-            // A kind hold must not look like a wrapped ordinary bucket.
-            attempted.erase(bucket_id);
-            bucket_allocator_->AbortEviction(std::move(pending));
-            continue;
-        }
-        if (!fallback) saw_ordinary_bucket = true;
         if (!logical_committed) {
+            excluded.insert(pending.bucket_id());
+            if (all_accepted && deferred) {
+                deferred_buckets.push_back(pending.bucket_id());
+            }
             bucket_allocator_->AbortEviction(std::move(pending));
             continue;
         }

@@ -270,10 +270,12 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
     MasterServiceTestPeer::EvictionThread(service).join();
     const auto tenant = TenantId::Default();
     const UUID client = generate_uuid();
-    auto put = [&](const std::string& key, KVCacheKind kind) {
+    auto put = [&](const std::string& key, KVCacheKind kind,
+                   bool hard_pin = false) {
         ReplicateConfig config;
         config.replica_num = 0;
         config.dfs_replica_num = 1;
+        config.with_hard_pin = hard_pin;
         config.data_type = ObjectDataType::KVCACHE;
         config.kv_cache_kinds = std::vector<KVCacheKind>{kind};
         ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, config)) << key;
@@ -292,7 +294,7 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
     put("deferred-peer", KVCacheKind::FULL);
     put("ordinary", KVCacheKind::FULL);
     put("ordinary-peer", KVCacheKind::FULL);
-    put("open", KVCacheKind::FULL);
+    put("open", KVCacheKind::FULL, true);
     put("open-peer", KVCacheKind::FULL);
 
     MasterServiceTestPeer(service).RunDfsEvictionForTesting();
@@ -303,12 +305,17 @@ TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
     exists("protected", true);
     exists("protected-peer", true);
 
+    // Seal the hard-pinned ordinary bucket. It cannot relieve pressure and
+    // must not prevent the next pass from reclaiming the deferred bucket.
+    put("next-open", KVCacheKind::FULL);
     MasterServiceTestPeer(service).RunDfsEvictionForTesting();
     exists("deferred", false);
     exists("deferred-peer", false);
     exists("protected", true);
     exists("protected-peer", true);
     exists("open", true);
+    exists("open-peer", true);
+    exists("next-open", true);
 }
 
 class ManagedWeightDfsEvictionTest : public MasterServiceTest {};

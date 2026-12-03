@@ -121,11 +121,11 @@ full recompute, such as Mamba state or a DSA indexer. Example:
 The same string is the `kv_cache_kind_evict` field in the master config file.
 An explicit command-line flag overrides the file, including an empty value.
 The policy applies to memory, NoF SSD and DFS replicas. A DFS bucket can be
-reclaimed only when every live member is eligible for the current pass. A
-member that is protected, or deferred before the fallback pass, does not end
-the scan; the next bucket is considered. Deferred buckets wait until a pass
-finds no ordinary bucket. Names are case-sensitive, and a kind may appear
-once.
+reclaimed only when every live member is eligible for the current pass. The
+master skips buckets held by protected members, active leases or hard pins
+and continues scanning. If the pass frees no space from ordinary buckets, it
+rechecks buckets held back only by deferred members. Names are case-sensitive,
+and a kind may appear once.
 
 ## Put Path: Two-Phase Metadata
 
