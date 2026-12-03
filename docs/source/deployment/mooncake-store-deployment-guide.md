@@ -1022,6 +1022,25 @@ Start with `--enable_offload=true` for eager asynchronous SSD persistence after 
 
 For SSD offload, configure the disk path on each real client with `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`; the master tracks these objects as `LOCAL_DISK` replicas. Do not use the legacy `--root_fs_dir` parameter with `--enable_offload=true`.
 
+On the SSD-holding client, set `MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY=true` to
+prefer that client's registered memory segment for `LOCAL_DISK` to `MEMORY`
+promotion. It defaults to `false`; accepted values are case-insensitive
+`1`/`true`/`yes`/`on`/`enable` and `0`/`false`/`no`/`off`/`disable`, ignoring
+surrounding whitespace. Invalid values warn and use `false`. This FileStorage
+setting applies to both promotion-on-hit and SSD prefetch, including clients
+created programmatically. Set it before initializing the real client.
+
+The preference refers to the SSD holder, which may differ from the reader or
+original writer. It uses the registered memory segment name, not the holder's
+RPC endpoint or placement host ID. The master retains its existing allocation
+fallback when that segment is absent or cannot allocate; a client without a
+memory segment can still promote into another client's memory. This option does
+not change promotion admission, retry policy, or the read/write protocol. It
+does not guarantee a local memcpy or a performance improvement.
+Existing setup function signatures and RPC fields are unchanged. Rebuild native
+C++ consumers when updating the library because `FileStorageConfig` has a new
+trailing member; existing positional initializers retain their meaning.
+
 When `--offload_on_evict=true` is active, each `BatchEvict` cycle can queue at most `offloading_queue_limit * offload_cap_ratio` objects for SSD offload (default: `50000 * 0.5 = 25000`); objects exceeding this cap fall back to force-evict (discard) if `--offload_force_evict=true`, otherwise they remain in memory. For SSD-heavy workloads where NVMe bandwidth is underutilized while the KV-cache hit rate suffers, raise both `--offloading_queue_limit` and `--offload_cap_ratio` so more objects per cycle are actually persisted to SSD instead of discarded. Example: `--offloading_queue_limit=500000 --offload_cap_ratio=0.8` yields a per-cycle cap of `400000` (vs the default `25000`).
 
 ### CXL Memory

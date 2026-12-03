@@ -72,6 +72,8 @@ struct FileStorageEnvironment {
     ScopedEnvVar legacy_disk_eviction_low_watermark_ratio{
         "MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO"};
     ScopedEnvVar use_uring{"MOONCAKE_OFFLOAD_USE_URING"};
+    ScopedEnvVar promotion_prefer_local_memory{
+        "MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY"};
     ScopedEnvVar legacy_use_uring{"MOONCAKE_USE_URING"};
 };
 
@@ -87,6 +89,7 @@ void ExpectDefaultFileStorageConfig(const FileStorageConfig& config) {
     EXPECT_EQ(config.client_buffer_gc_interval_seconds, 1u);
     EXPECT_EQ(config.client_buffer_gc_ttl_ms, 5000u);
     EXPECT_FALSE(config.use_uring);
+    EXPECT_FALSE(config.promotion_prefer_local_memory);
     EXPECT_FALSE(config.enable_dfs);
     EXPECT_TRUE(config.enable_disk_watermark_eviction);
     EXPECT_DOUBLE_EQ(config.disk_eviction_high_watermark_ratio, 0.90);
@@ -117,6 +120,54 @@ TEST_F(FileStorageConfigTest, DefaultValuesWhenNoEnvSet) {
     const auto config = FileStorageConfig::FromEnvironment();
 
     ExpectDefaultFileStorageConfig(config);
+}
+
+TEST_F(FileStorageConfigTest, LocalMemoryPreferenceParsesCanonicalBooleans) {
+    for (const char* value : {"1", "true", "YES", " on ", "enable"}) {
+        SCOPED_TRACE(value);
+        env.promotion_prefer_local_memory.Set(value);
+        EXPECT_TRUE(
+            FileStorageConfig::FromEnvironment().promotion_prefer_local_memory);
+    }
+    for (const char* value : {"0", "false", "NO", " off ", "disable"}) {
+        SCOPED_TRACE(value);
+        env.promotion_prefer_local_memory.Set(value);
+        EXPECT_FALSE(
+            FileStorageConfig::FromEnvironment().promotion_prefer_local_memory);
+    }
+}
+
+TEST_F(FileStorageConfigTest, InvalidLocalMemoryPreferenceWarnsAndStaysOff) {
+    for (const char* value : {"", "invalid", "2"}) {
+        SCOPED_TRACE(value);
+        env.promotion_prefer_local_memory.Set(value);
+        ::testing::internal::CaptureStderr();
+        EXPECT_FALSE(
+            FileStorageConfig::FromEnvironment().promotion_prefer_local_memory);
+        EXPECT_NE(::testing::internal::GetCapturedStderr().find(
+                      "MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY"),
+                  std::string::npos);
+    }
+}
+
+TEST_F(FileStorageConfigTest, PreservesExistingPositionalInitialization) {
+    FileStorageConfig config{StorageBackendType::kBucket,
+                             "/data/file_storage",
+                             {},
+                             1280 * kMB,
+                             0,
+                             20000,
+                             10000000,
+                             2LL * 1024 * 1024 * 1024 * 1024,
+                             10,
+                             10,
+                             120,
+                             1,
+                             5000,
+                             false,
+                             true};
+    EXPECT_TRUE(config.enable_dfs);
+    EXPECT_FALSE(config.promotion_prefer_local_memory);
 }
 
 TEST_F(FileStorageConfigTest, FabricMemRoundsDefaultLocalBufferUpToOneGiB) {
