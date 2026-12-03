@@ -570,9 +570,6 @@ std::string HAMetricManager::serialize_metrics() {
     serialize_metric(batch_record_retry_total_);
 #endif
     serialize_metric(state_transitions_total_);
-    serialize_metric(redis_replica_acks_);
-    serialize_metric(redis_local_aof_acks_);
-    serialize_metric(redis_replica_aof_acks_);
 
     BatchOpLogPrunerRuntime pruner;
     {
@@ -758,6 +755,9 @@ std::string HAMetricManager::serialize_metrics() {
     // Histograms
     serialize_metric(oplog_etcd_write_latency_us_);
     serialize_metric(oplog_apply_latency_us_);
+    serialize_metric(redis_replica_acks_);
+    serialize_metric(redis_local_aof_acks_);
+    serialize_metric(redis_replica_aof_acks_);
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
     serialize_metric(batch_record_batch_entries_);
     serialize_metric(batch_record_batch_bytes_);

@@ -112,6 +112,11 @@ class RedisOpLogBackendTest : public ::testing::Test {
         if (FLAGS_redis_endpoint.empty()) {
             GTEST_SKIP() << "Redis endpoint is not configured";
         }
+        if (const auto* profile = std::getenv("MC_REDIS_DURABILITY_PROFILE")) {
+            previous_profile_ = profile;
+            had_previous_profile_ = true;
+        }
+        ASSERT_EQ(0, ::setenv("MC_REDIS_DURABILITY_PROFILE", "memory", 1));
         cluster_id_ = MakeClusterId();
         auto backend = CreateHaKvBackend(ha::HABackendSpec{
             .type = ha::HABackendType::REDIS,
@@ -124,15 +129,23 @@ class RedisOpLogBackendTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        if (!backend_) {
-            return;
+        if (backend_) {
+            const std::string begin = "/oplog/" + cluster_id_ + "/\x01";
+            const std::string end = "/oplog/" + cluster_id_ + "/~";
+            EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(begin, end));
         }
-        const std::string begin = "/oplog/" + cluster_id_ + "/\x01";
-        const std::string end = "/oplog/" + cluster_id_ + "/~";
-        EXPECT_EQ(ErrorCode::OK, backend_->DeleteRange(begin, end));
+        // Restore after the backend is done so its lazy connect still sees the
+        // profile this fixture pinned.
+        if (had_previous_profile_) {
+            ::setenv("MC_REDIS_DURABILITY_PROFILE", previous_profile_.c_str(), 1);
+        } else {
+            ::unsetenv("MC_REDIS_DURABILITY_PROFILE");
+        }
     }
 
     std::string cluster_id_;
+    std::string previous_profile_;
+    bool had_previous_profile_ = false;
     std::shared_ptr<HaKvBackend> backend_;
 };
 

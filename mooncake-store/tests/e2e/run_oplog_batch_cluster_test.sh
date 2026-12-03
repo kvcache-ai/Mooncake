@@ -20,9 +20,14 @@ start_cluster() {
     local base_port=$1
     local appendonly=$2
     local appendfsync=$3
+    local with_standalone=${4:-yes}
+    local last=10
+    if [[ $with_standalone != yes ]]; then
+        last=8
+    fi
     local nodes=()
     local cluster_pids=()
-    for i in {0..10}; do
+    for i in $(seq 0 "$last"); do
         port=$((base_port + i))
         mkdir "$test_dir/$port"
         extra=()
@@ -39,7 +44,7 @@ start_cluster() {
         cluster_pids+=("$!")
         pids+=("$!")
     done
-    for i in {0..10}; do
+    for i in $(seq 0 "$last"); do
         ready=0
         for attempt in {1..100}; do
             kill -0 "${cluster_pids[$i]}"
@@ -54,10 +59,14 @@ start_cluster() {
     done
     "$redis_cli" --cluster create "${nodes[@]}" --cluster-replicas 2 \
         --cluster-yes
+    local sync_nodes=(3 4 5 6 7 8)
+    if [[ $with_standalone == yes ]]; then
+        sync_nodes+=(10)
+    fi
     ready=0
     for attempt in {1..100}; do
         synced=1
-        for i in 3 4 5 6 7 8 10; do
+        for i in "${sync_nodes[@]}"; do
             if ! "$redis_cli" -p "$((base_port + i))" info replication |
                 grep -q master_link_status:up; then
                 synced=0
@@ -88,7 +97,7 @@ memory_seeds=$cluster_seeds
 persistent_base=$((base_port + 100))
 # The persistent cases assert WAITAOF acknowledgments, so make every fsync
 # immediate instead of relying on the once-per-second AOF cycle.
-start_cluster "$persistent_base" yes always
+start_cluster "$persistent_base" yes always no
 persistent_seeds=$cluster_seeds
 # Allow the initial replica synchronizations to complete before asserting ACKs.
 sleep 2

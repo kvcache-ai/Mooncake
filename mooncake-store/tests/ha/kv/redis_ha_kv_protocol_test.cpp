@@ -1578,6 +1578,9 @@ void RunRealClusterResharding(std::string_view seeds, bool persistent) {
         ASSERT_EQ(REDIS_REPLY_STATUS, lease.reply->type);
         EXPECT_EQ(target->endpoint, lease.endpoint);
         if (persistent) {
+            auto ack = client.Wait(lease, 2, std::chrono::milliseconds(1000));
+            ASSERT_TRUE(ack);
+            EXPECT_EQ(2u, *ack);
             auto aof =
                 client.WaitAof(lease, 2, std::chrono::milliseconds(1000));
             ASSERT_TRUE(aof);
