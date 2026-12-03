@@ -180,8 +180,10 @@ int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
     adxl_engine_ = adxl_engine;
     transfer_timeout_ = transfer_timeout;
     const auto* backend = std::getenv("MC_ASCEND_LOCAL_COPY_BACKEND");
+    const auto* test_copy = std::getenv("MC_TEST_COPY");
     const bool force_stream =
-        backend != nullptr && std::string_view(backend) == "stream";
+        (backend != nullptr && std::string_view(backend) == "stream") ||
+        (test_copy != nullptr && std::string_view(test_copy) == "1");
     use_adxl_local_copy_ = !force_stream && adxl_engine_ != nullptr &&
         adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY);
     // One engine keeps its streams ready for the first copy unless ADXL

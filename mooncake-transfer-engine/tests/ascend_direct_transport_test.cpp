@@ -3289,6 +3289,80 @@ TEST_F(LocalCopyEngineTest, LocalCopySyncStrongSymbolCopiesBytes) {
     EXPECT_EQ(dst[0], static_cast<char>(0));
 }
 
+TEST_F(LocalCopyEngineTest,
+       UnregisteredHostUsesAdxlLocalCopyAndMcTestCopyUsesStreams) {
+    adxl::AdxlEngine adxl_engine;
+    adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
+
+    LocalCopyEngine adxl_copy_engine;
+    ASSERT_EQ(
+        adxl_copy_engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine),
+        0);
+
+    auto h2d_group = BuildCopyGroup(kTransferBufSize);
+    mock_acl::set_pointer_location(h2d_group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, -1);
+    auto h2d_ptrs = Pointers(h2d_group);
+    adxl_copy_engine.Copy(Transport::TransferRequest::WRITE, h2d_ptrs,
+                          h2d_group.dest_addrs);
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 1);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::WRITE);
+    EXPECT_EQ(h2d_group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(h2d_group.destination, h2d_group.source);
+    EXPECT_EQ(mock_acl::stream_create_count(), 0);
+
+    auto d2h_group = BuildCopyGroup(kTransferBufSize);
+    std::fill(d2h_group.source.begin(), d2h_group.source.end(), 0);
+    std::fill(d2h_group.destination.begin(), d2h_group.destination.end(),
+              static_cast<char>(0x3c));
+    mock_acl::set_pointer_location(d2h_group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, -1);
+    d2h_group.slices[0]->opcode = Transport::TransferRequest::READ;
+    adxl_copy_engine.Copy(Transport::TransferRequest::READ, Pointers(d2h_group),
+                          d2h_group.dest_addrs);
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 2);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::READ);
+    EXPECT_EQ(d2h_group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(d2h_group.source, d2h_group.destination);
+    EXPECT_EQ(mock_acl::stream_create_count(), 0);
+    adxl_copy_engine.Finalize();
+
+    const char* prev_test_copy = std::getenv("MC_TEST_COPY");
+    std::string prev_value = prev_test_copy != nullptr ? prev_test_copy : "";
+    const bool had_prev = prev_test_copy != nullptr;
+    struct EnvGuard {
+        bool restore;
+        std::string value;
+        ~EnvGuard() {
+            if (restore) {
+                setenv("MC_TEST_COPY", value.c_str(), 1);
+            } else {
+                unsetenv("MC_TEST_COPY");
+            }
+        }
+    } env_guard{had_prev, prev_value};
+    ASSERT_EQ(setenv("MC_TEST_COPY", "1", 1), 0);
+
+    LocalCopyEngine stream_engine;
+    ASSERT_EQ(
+        stream_engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine),
+        0);
+    EXPECT_EQ(mock_acl::stream_create_count(),
+              static_cast<int>(kCopyStreamCount));
+
+    auto stream_group = BuildCopyGroup(kTransferBufSize);
+    mock_acl::set_pointer_location(stream_group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_UNREGISTERED, -1);
+    stream_engine.Copy(Transport::TransferRequest::WRITE,
+                       Pointers(stream_group), stream_group.dest_addrs);
+    stream_engine.Poll();
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 2);
+    EXPECT_GT(mock_acl::memcpy_async_call_count(), 0);
+    EXPECT_EQ(stream_group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(stream_group.destination, stream_group.source);
+    stream_engine.Finalize();
+}
+
 // -----------------------------------------------------------------------------
 // Remote transfer tests (sync and async)
 // -----------------------------------------------------------------------------
