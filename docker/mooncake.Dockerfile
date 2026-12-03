@@ -21,6 +21,10 @@ ARG TORCH_CUDA_ARCH_LIST="8.0;9.0;10.3"
 ARG CLEAN_BUILD_ARTIFACTS=0
 # Bound both CMake/Ninja and the PyTorch JIT build on small CI runners.
 ARG BUILD_JOBS=2
+ARG WITH_KVCS=0
+ARG KVCS_SDK_VERSION=0.6.0
+ARG KVCS_SDK_URL=
+ARG KVCS_SDK_SHA256=
 
 ENV PYTHON_VERSION=${PYTHON_VERSION} \
     TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
@@ -54,6 +58,44 @@ COPY . /workspace
 
 # Install Mooncake dependencies (submodules, Go, etc.)
 RUN bash dependencies.sh -y
+
+# Optional KVCS low-level backend. The default image stays SDK-free.
+RUN if [ "${WITH_KVCS}" = "1" ]; then \
+        set -eux; \
+        arch="$(uname -m)"; \
+        case "${arch}" in \
+            x86_64) sdk_arch="x86_64" ;; \
+            aarch64) sdk_arch="aarch64" ;; \
+            *) echo "ERROR: unsupported architecture for KVCS SDK: ${arch}" >&2; exit 1 ;; \
+        esac; \
+        if [ -n "${KVCS_SDK_URL}" ]; then \
+            sdk_url="${KVCS_SDK_URL}"; \
+        else \
+            sdk_url="https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-${KVCS_SDK_VERSION}-${sdk_arch}.tar.gz"; \
+        fi; \
+        if [ -n "${KVCS_SDK_SHA256}" ]; then \
+            sdk_sha256="${KVCS_SDK_SHA256}"; \
+        elif [ "${KVCS_SDK_VERSION}" = "0.6.0" ] && [ -z "${KVCS_SDK_URL}" ]; then \
+            case "${sdk_arch}" in \
+                x86_64) sdk_sha256="87d9ea69997bd359a14670ec4192fcd7ad95fe7a2638e4254becdfeb99f3e424" ;; \
+                aarch64) sdk_sha256="75a17418e1974d664bb6c0f2df1880075b1db7e756bd2be8d8517b8b70a47c16" ;; \
+            esac; \
+        else \
+            echo "ERROR: KVCS_SDK_SHA256 is required when KVCS_SDK_VERSION or KVCS_SDK_URL is overridden" >&2; \
+            exit 1; \
+        fi; \
+        curl -fsSL "${sdk_url}" -o /tmp/kvcs-sdk.tar.gz; \
+        echo "${sdk_sha256}  /tmp/kvcs-sdk.tar.gz" | sha256sum -c -; \
+        mkdir -p /opt/kvcs-sdk; \
+        tar -xzf /tmp/kvcs-sdk.tar.gz -C /opt/kvcs-sdk --strip-components=1; \
+        rm -f /tmp/kvcs-sdk.tar.gz; \
+    else \
+        mkdir -p /opt/kvcs-sdk; \
+    fi
+
+ENV KVCS_SDK_ROOT=/opt/kvcs-sdk \
+    PKG_CONFIG_PATH=/opt/kvcs-sdk/C \
+    LD_LIBRARY_PATH=/opt/kvcs-sdk/lib
 
 # Configure and build the wheel in one layer, then remove build/ only after
 # auditwheel has resolved libraries from it. The large intermediate tree is
@@ -129,9 +171,13 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy wheels produced in builder stage and install them via pip
+COPY --from=builder /opt/kvcs-sdk /opt/kvcs-sdk
 COPY --from=builder /workspace/mooncake-wheel/dist /tmp/mooncake-wheel
 COPY --from=builder /root/.cache/mooncake/pg_jit /root/.cache/mooncake/pg_jit
 COPY --chmod=755 scripts/check_hicache_hugepage_requirements.py /usr/local/bin/mooncake-hicache-sizing
+ENV KVCS_SDK_ROOT=/opt/kvcs-sdk \
+    LD_LIBRARY_PATH=/opt/kvcs-sdk/lib
+
 RUN python${PYTHON_VERSION} -m pip install --no-cache-dir /tmp/mooncake-wheel/*.whl && rm -rf /tmp/mooncake-wheel /root/.cache/pip
 
 CMD ["/bin/bash"]
