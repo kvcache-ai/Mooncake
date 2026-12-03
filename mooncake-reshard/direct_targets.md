@@ -12,6 +12,17 @@ executor. Supply each allocation's process-local owner to
 same address, capacity, and owner identity. `unregister_buffer` and `close` use
 the shared pending-registration cleanup path.
 
+The transport defaults to `remote_accessible=True`, preserving the native
+engine's two-argument registration call for exported source allocations. For
+receive-only allocations such as VMM target storage, construct a separate
+`RegisteredTransferEngine(..., remote_accessible=False)`. This read-only setting
+applies to every registration in that transport. Local-only mode requires the
+native engine's `register_memory(address, nbytes, remote_accessible=False)`
+contract; it never retries with remote export. An unsupported keyword or other
+registration exception follows the existing unknown-outcome quarantine, retaining
+owners until the engine's required restart. Registration cleanup, consumption
+fences, and pending-transfer ownership remain unchanged.
+
 Call `RegisteredDenseTargets(transport).begin(bindings)` before reading a
 generation. Each binding identifies one canonical view and retains its actual
 allocation owner; aliases share one registration. The innermost byte stride must

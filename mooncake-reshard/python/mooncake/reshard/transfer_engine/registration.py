@@ -3,7 +3,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Generator, NoReturn, Optional, Protocol, Sequence, TypeGuard, Union
+from typing import (
+    Generator,
+    NoReturn,
+    Optional,
+    Protocol,
+    Sequence,
+    TypeGuard,
+    Union,
+    cast,
+)
 
 from ..contracts import LeaseId, RuntimeBindingFragment, RuntimeFragmentId
 from .completion import (
@@ -20,6 +29,12 @@ class _RegistrationEngine(Protocol):
     def register_memory(self, address: int, nbytes: int) -> int: ...
 
     def unregister_memory(self, address: int) -> int: ...
+
+
+class _RemoteRegistrationEngine(_RegistrationEngine, Protocol):
+    def register_memory(
+        self, address: int, nbytes: int, *, remote_accessible: bool = True
+    ) -> int: ...
 
 
 class _PendingResourceOwner(Protocol):
@@ -453,11 +468,17 @@ def _register_allocations(
     label: str,
     resources: Sequence[object],
     lifetime_tokens: Optional[AllocationTokenSet],
+    remote_accessible: bool = True,
 ) -> list[int]:
     owned: list[int] = []
     for address, nbytes in sizes_by_address.items():
         try:
-            result = engine.register_memory(address, nbytes)
+            if remote_accessible:
+                result = engine.register_memory(address, nbytes)
+            else:
+                result = cast(_RemoteRegistrationEngine, engine).register_memory(
+                    address, nbytes, remote_accessible=False
+                )
         except BaseException as error:
             _quarantine_unknown_registration_cleanup(
                 pending_owner,
