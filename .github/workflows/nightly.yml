@@ -242,8 +242,10 @@ jobs:
             df -h
           }
           trap stop_monitor EXIT
+          pybind11_commit=$(git rev-parse HEAD:extern/pybind11)
           # This job validates the build; avoid a second image copy in Docker's store.
           docker buildx build --output=type=cacheonly --progress=plain -f docker/mooncake.Dockerfile \
+            --build-arg "PYBIND11_COMMIT=${pybind11_commit}" \
             --build-arg BUILD_JOBS=2 \
             --build-arg ENABLE_DEBUG_SYMBOLS=OFF \
             --build-arg CLEAN_BUILD_ARTIFACTS \

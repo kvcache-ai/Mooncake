@@ -34,7 +34,9 @@ prepares Go dependencies during configuration using copies of `go.mod` and
 `go.sum` in the build directory. CMake prefers Go on `PATH`, then checks the
 default installer location. Use `-DGO_EXECUTABLE=/path/to/go` to select a specific
 binary, or set `MOONCAKE_GO_INSTALL_PREFIX` for a custom installation prefix.
-Uncached modules or toolchains require network access.
+Uncached modules or toolchains require network access. If you clear the Go
+module cache or switch Go versions, rerun CMake configuration before rebuilding
+so the Go wrapper build steps can use the prepared dependencies.
 Other optional Go components can still download during build.
 
 (build-with-hpe-slingshot-cxi)=
@@ -451,7 +453,8 @@ For the container to use the host's network resources, you need to add the `--de
 
 ```
 # In host
-sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source .
+sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source \
+    --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" .
 sudo docker run --net=host --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/rdma_cm --ulimit memlock=-1 -t -i mooncake:from-source /bin/bash
 # Run transfer engine in container
 cd /Mooncake-main/build/mooncake-transfer-engine/example
@@ -461,9 +464,10 @@ cd /Mooncake-main/build/mooncake-transfer-engine/example
 Both Docker build commands cache the verified YLT archive and pinned pybind11
 submodule before copying the source tree. The compilation stage runs without
 network access. `./docker/build-mooncake.sh` enables BuildKit, forwards proxy
-environment variables, and tags the image `mooncake:from-source` and
-`mooncake:<git short id>`. Direct `docker build` requires BuildKit (the
-default since Docker 23.0). Set `GH_MIRROR` when calling the helper or pass
+environment variables, reads the pybind11 commit from the checkout, and tags the
+image `mooncake:from-source` and `mooncake:<git short id>`. Direct `docker build`
+requires BuildKit (the default since Docker 23.0) and the pinned commit in
+`PYBIND11_COMMIT`, as shown above. Set `GH_MIRROR` when calling the helper or pass
 `--build-arg GH_MIRROR=...` directly to use a GitHub URL prefix for dependency
 downloads.
 Use Docker build arguments to override the Python or Torch version for both

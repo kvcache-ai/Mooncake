@@ -156,10 +156,15 @@ class NightlyCITest(unittest.TestCase):
     def test_docker_build_uses_configured_builder_and_preserves_failure(self):
         bin_directory = self.directory / "bin"
         bin_directory.mkdir()
+        pybind11_commit = "abc123def456" + "0" * 28
         stubs = {
             "free": "exit 0",
             "df": "exit 0",
             "vmstat": "exec sleep 30",
+            "git": f"""\
+[[ "$#" == 2 && "$1" == rev-parse && "$2" == HEAD:extern/pybind11 ]] || exit 1
+echo "{pybind11_commit}"
+""",
             "docker": """\
 printf '%s\\n' "$BUILDX_BUILDER" "$@" > "$DOCKER_ARGS_FILE"
 exit "$DOCKER_EXIT_CODE"
@@ -186,6 +191,7 @@ exit "$DOCKER_EXIT_CODE"
                 self.assertEqual(args[:3], ["nightly-builder", "buildx", "build"])
                 self.assertIn("--output=type=cacheonly", args)
                 self.assertIn("--progress=plain", args)
+                self.assertIn(f"PYBIND11_COMMIT={pybind11_commit}", args)
                 self.assertIn("BUILD_JOBS=2", args)
                 self.assertIn("ENABLE_DEBUG_SYMBOLS=OFF", args)
                 self.assertIn("CLEAN_BUILD_ARTIFACTS", args)

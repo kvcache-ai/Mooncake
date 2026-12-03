@@ -125,23 +125,20 @@ COPY mooncake-common/FindYLT.cmake /tmp/FindYLT.cmake
 RUN mkdir -p "$MOONCAKE_DEPS_DIR" && \
     cmake -DGH_MIRROR="${GH_MIRROR}" -DYLT_ARCHIVE="$YLT_ARCHIVE" -P /tmp/FindYLT.cmake
 
-# Key the download on the submodule URL and gitlink, independently of the
-# surrounding Git index and history.
-FROM system-deps AS pybind11-pin
-COPY .gitmodules /tmp/.gitmodules
-RUN --mount=type=bind,source=.git,target=${MOONCAKE_WORK_DIR}/.git \
-    git config -f /tmp/.gitmodules --get submodule.extern/pybind11.url > /tmp/pybind11-url && \
-    git -c "safe.directory=${MOONCAKE_WORK_DIR}" ls-files --stage -- extern/pybind11 | \
-    awk '$1 == "160000" && $3 == 0 { print $2; found = 1 } END { exit !found }' > /tmp/pybind11-revision
-
 FROM system-deps AS pybind11-deps
 ARG GH_MIRROR
-COPY --from=pybind11-pin /tmp/pybind11-url /tmp/pybind11-revision /tmp/
-# Fetch exactly the pybind11 revision recorded by the repository's gitlink.
-RUN git init -q "$PYBIND11_DIR" && \
+ARG PYBIND11_COMMIT
+COPY .gitmodules /tmp/.gitmodules
+# The host passes the gitlink so Git metadata stays out of the build context.
+RUN if ! printf '%s\n' "$PYBIND11_COMMIT" | grep -Exq '[0-9a-f]{40}'; then \
+        echo 'Pass the full extern/pybind11 commit as PYBIND11_COMMIT or use docker/build-mooncake.sh.' >&2; \
+        exit 1; \
+    fi && \
+    pybind11_url=$(git config -f /tmp/.gitmodules --get submodule.extern/pybind11.url) && \
+    git init -q "$PYBIND11_DIR" && \
     cd "$PYBIND11_DIR" && \
-    git remote add origin "${GH_MIRROR}$(cat /tmp/pybind11-url)" && \
-    git fetch --depth=1 origin "$(cat /tmp/pybind11-revision)" && \
+    git remote add origin "${GH_MIRROR}${pybind11_url}" && \
+    git fetch --depth=1 origin "$PYBIND11_COMMIT" && \
     git checkout --detach FETCH_HEAD && \
     git submodule update --init --recursive
 
@@ -157,12 +154,11 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
         -r "$PYTHON_WHEEL_DIR/build-requirements.txt" && \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/runtime" \
         --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
-COPY --from=pybind11-deps ${PYBIND11_DIR} ${PYBIND11_DIR}
+COPY --from=pybind11-deps ${PYBIND11_DIR} ./extern/pybind11
 ###############################################################################
 # Copy the source tree; all dependency downloads are defined above.
 ###############################################################################
 COPY . .
-RUN --network=none mkdir -p extern && rm -rf extern/pybind11 && mv "$PYBIND11_DIR" extern/pybind11
 
 ###############################################################################
 # Stage 2: build Mooncake and produce a Python wheel
