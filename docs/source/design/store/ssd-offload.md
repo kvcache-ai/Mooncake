@@ -129,6 +129,15 @@ Step by step:
 4. **Transfer data**: Remote restores use the Transfer Engine (RDMA or TCP). The same-process pinned branch submits H2D copies from the local restore arena and supports per-object source offsets for tensor payloads.
 5. **Release buffer**: Remote restores call `release_offload_buffer(batch_id)` and retain TTL GC as a failure fallback. A same-process allocation is held by an RAII owner through the synchronous H2D operation and released automatically on success or failure; it is never published in the remote batch map.
 
+`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client offload RPC
+worker pool size (default 8, valid range 1–128), initialized lazily on first
+offload read/verify RPC (`batch_get_offload_object`,
+`batch_get_offload_object_ranges`, `verify_disk_replica`). It replaces the
+detached, process-wide `coro_io` global block pool with a work-stealing,
+per-client `asio::thread_pool` that is drained and joined before
+`FileStorage::Shutdown()`, keeping teardown lifecycle isolated and avoiding
+thread explosion in multi-client processes.
+
 ---
 
 ## Storage Backends
