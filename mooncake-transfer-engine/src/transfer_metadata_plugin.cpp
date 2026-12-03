@@ -1579,7 +1579,8 @@ std::vector<std::string> findLocalIpAddresses() {
     return ips;
 }
 
-uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
+uint16_t findAvailableTcpPort(int &sockfd, bool set_range,
+                              const std::string &bind_ip) {
     static std::random_device rand_gen;
     sockfd = -1;
     int min_port = globalConfig().rpc_min_port;
@@ -1647,6 +1648,10 @@ uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
             bind_address.sin6_family = AF_INET6;
             bind_address.sin6_port = htons(port);
             bind_address.sin6_addr = IN6ADDR_ANY_INIT;
+            in6_addr ip6;
+            if (inet_pton(AF_INET6, bind_ip.c_str(), &ip6) == 1) {
+                bind_address.sin6_addr = ip6;
+            }
             if (bind(sockfd, (sockaddr *)&bind_address, sizeof(sockaddr_in6)) <
                 0) {
                 close(sockfd);
@@ -1659,6 +1664,10 @@ uint16_t findAvailableTcpPort(int &sockfd, bool set_range) {
             bind_address.sin_family = AF_INET;
             bind_address.sin_port = htons(port);
             bind_address.sin_addr.s_addr = INADDR_ANY;
+            in_addr ip4;
+            if (inet_pton(AF_INET, bind_ip.c_str(), &ip4) == 1) {
+                bind_address.sin_addr = ip4;
+            }
             if (bind(sockfd, (sockaddr *)&bind_address, sizeof(sockaddr_in)) <
                 0) {
                 close(sockfd);
