@@ -74,10 +74,13 @@ class ScopedWallClockStep {
 extern "C" int clock_gettime(clockid_t clock, struct timespec* ts) noexcept {
     const int rc = static_cast<int>(syscall(SYS_clock_gettime, clock, ts));
     if (rc == 0 && clock == CLOCK_REALTIME) {
-        const int64_t ns = int64_t{ts->tv_sec} * 1000000000LL + ts->tv_nsec +
-                           realtime_step_ns.load();
-        ts->tv_sec = ns / 1000000000LL;
-        ts->tv_nsec = ns % 1000000000LL;
+        const int64_t step = realtime_step_ns.load();
+        if (step != 0) {
+            const int64_t ns =
+                int64_t{ts->tv_sec} * 1000000000LL + ts->tv_nsec + step;
+            ts->tv_sec = ns / 1000000000LL;
+            ts->tv_nsec = ns % 1000000000LL;
+        }
     }
     return rc;
 }
