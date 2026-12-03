@@ -320,7 +320,8 @@ class DummyClient : public PyClient {
      * @param args Arguments to pass to the RPC call
      * @return The result of the RPC call
      */
-    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    template <auto ServiceMethod, typename ReturnType,
+              auto LegacyMethod = nullptr, typename... Args>
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
         Args &&...args);
 
@@ -333,7 +334,8 @@ class DummyClient : public PyClient {
      * @param args Arguments to pass to the RPC call
      * @return Vector of results from the batch RPC call
      */
-    template <auto ServiceMethod, typename ResultType, typename... Args>
+    template <auto ServiceMethod, typename ResultType,
+              auto LegacyMethod = nullptr, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args &&...args);
 
