@@ -351,6 +351,15 @@ class MasterServiceTestPeer {
         return service.task_manager_;
     }
 
+    static void StopDrainDispatchForTesting(MasterService& service) {
+        service.job_dispatch_running_ = false;
+        service.job_dispatch_thread_.join();
+    }
+
+    static void RunDrainRoundForTesting(MasterService& service) {
+        service.ProcessDrainJobs();
+    }
+
     static std::unique_lock<std::mutex> LockDrainJobForTesting(
         MasterService& service, const UUID& job_id) {
         std::shared_ptr<MasterService::DrainJob> job;
@@ -480,11 +489,11 @@ class MasterServiceTestPeer {
     }
 
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr) {
         return service_.EraseReplicasWithCacheTotalAccounting(
-            metadata, pred_fn, erased_replica_ids);
+            accessor, pred_fn, erased_replica_ids);
     }
 
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
@@ -535,16 +544,6 @@ class MasterServiceTestPeer {
         return service_.IsReplicaReadable(replica);
     }
 
-    static std::vector<std::string> KvMediaForMetadata(
-        const ObjectMetadata& metadata) {
-        return MasterService::KvMediaForMetadata(metadata);
-    }
-
-    static std::vector<std::string> KvMediaForRemoval(
-        const ObjectMetadata& metadata) {
-        return MasterService::KvMediaForRemoval(metadata);
-    }
-
     void LoadTenantQuotaPoliciesFromStoreOrThrow() {
         service_.tenant_quota_policy_->manager_.LoadPoliciesOrThrow();
     }
@@ -581,6 +580,13 @@ class MasterServiceTestPeer {
                                                bool record_candidate = true) {
         return service_.TryPushPromotionQueue(object_id, record_candidate);
     }
+
+    // Drives ReMountSegment's Phase 1 (shared prepare), Phase 2 (lock-free
+    // import), optional callback, and Phase 3 (exclusive commit) synchronously
+    // so tests can deterministically interleave work between import and commit.
+    tl::expected<void, ErrorCode> RunTwoPhaseRemountForTesting(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        const std::function<void()>& after_import_before_commit);
 
    private:
     MasterService& service_;

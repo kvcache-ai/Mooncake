@@ -171,9 +171,15 @@ pub trait MetadataBackend: Send + Sync {
 
     fn get_object_route(&self, key: &ObjectKey) -> Result<Option<ObjectRoute>>;
 
+    /// Returns one route or miss per input key, in input order.
+    fn get_object_routes(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ObjectRoute>>> {
+        keys.iter().map(|key| self.get_object_route(key)).collect()
+    }
+
     fn list_object_routes(&self) -> Result<Vec<ObjectRoute>>;
 
-    /// Lists object routes with cold backing attributes.
+    /// Lists matching cold-backed routes in object-key order, after the exclusive
+    /// continuation key and before applying the result limit.
     ///
     /// # Performance
     /// The default implementation filters the full route set in memory and is
@@ -184,7 +190,16 @@ pub trait MetadataBackend: Send + Sync {
         filter: &ColdBackingRouteFilter,
     ) -> Result<Vec<ObjectRoute>> {
         let mut routes = Vec::new();
-        for route in self.list_object_routes()? {
+        let mut listed = self.list_object_routes()?;
+        listed.sort_by(|left, right| left.key.cmp(&right.key));
+        for route in listed {
+            if filter
+                .after_key
+                .as_ref()
+                .is_some_and(|key| route.key <= *key)
+            {
+                continue;
+            }
             let Some(backing) = route.cold_backing.as_ref() else {
                 continue;
             };

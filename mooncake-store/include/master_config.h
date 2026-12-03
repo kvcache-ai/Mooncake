@@ -7,10 +7,16 @@
 #include <glog/logging.h>
 
 #include "config/metrics_bootstrap_config.h"
+#include "config/offload_config.h"
 #include "config_helper.h"
+#include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
 
 namespace mooncake {
+
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND = 64;
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND = 1ULL
+                                                                         << 30;
 
 struct ClientLivenessConfigSource {
     std::optional<int64_t> active_ttl_sec;
@@ -105,6 +111,10 @@ struct MasterConfig {
     uint64_t default_kv_lease_ttl;
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
@@ -122,6 +132,7 @@ struct MasterConfig {
     bool enable_offload;
     std::string ha_backend_type;
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
     int64_t ha_leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
     std::string etcd_endpoints;
     int32_t etcd_max_send_message_bytes = 2 * 1024 * 1024;
@@ -132,8 +143,12 @@ struct MasterConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
 
     std::string cluster_id;
@@ -254,6 +269,10 @@ class MasterServiceSupervisorConfig {
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     std::string rpc_address = "0.0.0.0";
     std::chrono::steady_clock::duration rpc_conn_timeout = std::chrono::seconds(
         0);  // Client connection timeout. 0 = no timeout (infinite)
@@ -262,6 +281,7 @@ class MasterServiceSupervisorConfig {
     uint32_t handler_worker_thread_num = 0;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
     int64_t ha_leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
     std::string etcd_endpoints = "0.0.0.0:2379";
     // OpLog store configuration
@@ -270,8 +290,12 @@ class MasterServiceSupervisorConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
     std::string local_hostname = "0.0.0.0:50051";
     std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -347,6 +371,10 @@ class MasterServiceSupervisorConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
@@ -403,6 +431,8 @@ class MasterServiceSupervisorConfig {
         ha_backend_type = config.ha_backend_type;
         ha_leader_lease_ttl_sec = config.ha_leader_lease_ttl_sec;
         etcd_endpoints = config.etcd_endpoints;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring, etcd_endpoints);
         enable_oplog = config.enable_oplog;
@@ -411,8 +441,13 @@ class MasterServiceSupervisorConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec;
         local_hostname = rpc_address + ":" + std::to_string(rpc_port);
         cluster_id = config.cluster_id;
@@ -529,6 +564,15 @@ class MasterServiceSupervisorConfig {
         if (!rpc_thread_num.IsSet()) {
             throw std::runtime_error("rpc_thread_num is not set");
         }
+        OffloadConfig{
+            .enable_offload =
+                enable_offload.IsSet() ? bool(enable_offload) : false,
+            .offload_on_evict = offload_on_evict,
+            .offload_force_evict = offload_force_evict,
+            .offloading_queue_limit = offloading_queue_limit,
+            .offload_cap_ratio = offload_cap_ratio,
+        }
+            .Validate();
     }
 };
 
@@ -540,6 +584,10 @@ class WrappedMasterServiceConfig {
     // Optional parameters (with default values)
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     bool enable_metric_reporting = true;
@@ -589,14 +637,19 @@ class WrappedMasterServiceConfig {
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
     // OpLog store configuration
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
     std::string root_fs_dir = DEFAULT_ROOT_FS_DIR;
     int64_t global_file_segment_size = DEFAULT_GLOBAL_FILE_SEGMENT_SIZE;
@@ -636,6 +689,10 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = config.metrics.enabled;
@@ -685,6 +742,8 @@ class WrappedMasterServiceConfig {
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring,
             config.etcd_endpoints);
@@ -694,8 +753,13 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -762,6 +826,10 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = metrics.enabled;
@@ -812,6 +880,8 @@ class WrappedMasterServiceConfig {
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring,
             config.etcd_endpoints);
@@ -821,8 +891,13 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -860,6 +935,10 @@ class MasterServiceConfigBuilder {
     uint64_t default_kv_lease_ttl_ = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl_ = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl_ = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round_ =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round_ =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects_ =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio_ = DEFAULT_EVICTION_RATIO;
@@ -884,14 +963,19 @@ class MasterServiceConfigBuilder {
     bool enable_offload_ = false;
     std::string ha_backend_type_ = "etcd";
     std::string ha_backend_connstring_;
+    uint32_t ha_redis_expected_replicas_per_shard_ = 0;
     // OpLog store configuration
     bool enable_oplog_ = false;
     bool weight_management_oplog_capability_confirmed_ = false;
     uint64_t weight_import_idle_timeout_ms_ = 5 * 60 * 1000;
     bool enable_oplog_snapshot_ = false;
     uint64_t snapshot_chunk_object_count_ = 1000000;
+    uint64_t oplog_prune_chunk_batch_count_ = 10;
+    uint64_t oplog_prune_max_batches_per_second_ = 50;
     int oplog_poll_interval_ms_ = 1000;
     uint32_t oplog_batch_max_entries_ = 1024;
+    uint32_t oplog_standby_max_batches_per_poll_ =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint64_t restore_repair_durable_timeout_ms_ =
         DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id_ = DEFAULT_CLUSTER_ID;
@@ -935,6 +1019,18 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_max_kv_soft_pin_ttl(uint64_t ttl) {
         max_kv_soft_pin_ttl_ = ttl;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_migration_max_members_per_round(
+        uint64_t max_members) {
+        weight_migration_max_members_per_round_ = max_members;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_migration_max_bytes_per_round(
+        uint64_t max_bytes) {
+        weight_migration_max_bytes_per_round_ = max_bytes;
         return *this;
     }
 
@@ -1032,6 +1128,12 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_ha_redis_expected_replicas_per_shard(
+        uint32_t replicas) {
+        ha_redis_expected_replicas_per_shard_ = replicas;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_ha_backend_connstring(
         const std::string& connstring) {
         ha_backend_connstring_ = connstring;
@@ -1066,6 +1168,18 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_oplog_prune_chunk_batch_count(
+        uint64_t count) {
+        oplog_prune_chunk_batch_count_ = count;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_oplog_prune_max_batches_per_second(
+        uint64_t rate) {
+        oplog_prune_max_batches_per_second_ = rate;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_oplog_poll_interval_ms(int interval_ms) {
         oplog_poll_interval_ms_ = interval_ms;
         return *this;
@@ -1073,6 +1187,12 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_oplog_batch_max_entries(uint32_t entries) {
         oplog_batch_max_entries_ = entries;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_oplog_standby_max_batches_per_poll(
+        uint32_t batches) {
+        oplog_standby_max_batches_per_poll_ = batches;
         return *this;
     }
 
@@ -1223,6 +1343,10 @@ class MasterServiceConfig {
     uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
@@ -1244,11 +1368,7 @@ class MasterServiceConfig {
     uint32_t nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha = false;
-    bool enable_offload = false;
-    bool offload_on_evict = false;
-    bool offload_force_evict = false;
-    size_t offloading_queue_limit = 50000;
-    double offload_cap_ratio = 0.5;
+    OffloadConfig offload_config;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1271,14 +1391,19 @@ class MasterServiceConfig {
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
     // OpLog store configuration
     bool enable_oplog = false;
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint64_t restore_repair_durable_timeout_ms =
         DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -1318,6 +1443,10 @@ class MasterServiceConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
@@ -1336,11 +1465,11 @@ class MasterServiceConfig {
         nof_heartbeat_failures_threshold =
             config.nof_heartbeat_failures_threshold;
         enable_ha = config.enable_ha;
-        enable_offload = config.enable_offload;
-        offload_on_evict = config.offload_on_evict;
-        offload_force_evict = config.offload_force_evict;
-        offloading_queue_limit = config.offloading_queue_limit;
-        offload_cap_ratio = config.offload_cap_ratio;
+        offload_config.enable_offload = config.enable_offload;
+        offload_config.offload_on_evict = config.offload_on_evict;
+        offload_config.offload_force_evict = config.offload_force_evict;
+        offload_config.offloading_queue_limit = config.offloading_queue_limit;
+        offload_config.offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1365,6 +1494,8 @@ class MasterServiceConfig {
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = config.ha_backend_connstring;
         enable_oplog = config.enable_oplog;
         weight_management_oplog_capability_confirmed =
@@ -1372,8 +1503,13 @@ class MasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -1407,6 +1543,8 @@ class MasterServiceConfig {
         enable_cxl = config.enable_cxl;
     }
 
+    void Validate() const { offload_config.Validate(); }
+
     // Static factory method to create a builder
     static MasterServiceConfigBuilder builder();
 };
@@ -1424,6 +1562,10 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;
+    config.weight_migration_max_members_per_round =
+        weight_migration_max_members_per_round_;
+    config.weight_migration_max_bytes_per_round =
+        weight_migration_max_bytes_per_round_;
     config.allow_evict_soft_pinned_objects = allow_evict_soft_pinned_objects_;
     config.eviction_ratio = eviction_ratio_;
     config.eviction_high_watermark_ratio = eviction_high_watermark_ratio_;
@@ -1440,17 +1582,24 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_heartbeat_probe_timeout_ms = nof_heartbeat_probe_timeout_ms_;
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;
     config.enable_ha = enable_ha_;
-    config.enable_offload = enable_offload_;
+    config.offload_config.enable_offload = enable_offload_;
     config.ha_backend_type = ha_backend_type_;
     config.ha_backend_connstring = ha_backend_connstring_;
+    config.ha_redis_expected_replicas_per_shard =
+        ha_redis_expected_replicas_per_shard_;
     config.enable_oplog = enable_oplog_;
     config.weight_management_oplog_capability_confirmed =
         weight_management_oplog_capability_confirmed_;
     config.weight_import_idle_timeout_ms = weight_import_idle_timeout_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
+    config.oplog_prune_chunk_batch_count = oplog_prune_chunk_batch_count_;
+    config.oplog_prune_max_batches_per_second =
+        oplog_prune_max_batches_per_second_;
     config.oplog_poll_interval_ms = oplog_poll_interval_ms_;
     config.oplog_batch_max_entries = oplog_batch_max_entries_;
+    config.oplog_standby_max_batches_per_poll =
+        oplog_standby_max_batches_per_poll_;
     config.restore_repair_durable_timeout_ms =
         restore_repair_durable_timeout_ms_;
     config.cluster_id = cluster_id_;

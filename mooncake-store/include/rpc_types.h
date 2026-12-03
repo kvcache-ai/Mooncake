@@ -18,8 +18,15 @@ using WeightRpcResult =
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    uint64_t shared_kv_allocation_id = 0;
 };
-YLT_REFL(ObjectMeta, key, object_checksum);
+YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id);
+
+struct SharedKvObjectRef {
+    std::string key;
+    uint64_t allocation_id = 0;
+};
+YLT_REFL(SharedKvObjectRef, key, allocation_id);
 
 enum class ReplicaActionType {
     ADD = 0,
@@ -318,6 +325,7 @@ struct TaskAssignment {
     std::string payload;
     int64_t created_at_ms_epoch;
     uint32_t max_retry_attempts;
+    struct_pack::compatible<bool, 1> retry_capacity_on_master;
 
     TaskAssignment() = default;
     TaskAssignment(const Task& task)
@@ -328,10 +336,14 @@ struct TaskAssignment {
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   task.created_at.time_since_epoch())
                   .count())),
-          max_retry_attempts(task.max_retry_attempts) {}
+          max_retry_attempts(task.max_retry_attempts) {
+        if (task.retained_by_drain) {
+            retry_capacity_on_master = true;
+        }
+    }
 };
 YLT_REFL(TaskAssignment, id, type, payload, created_at_ms_epoch,
-         max_retry_attempts);
+         max_retry_attempts, retry_capacity_on_master);
 
 /**
  * @brief Task update structure
@@ -340,10 +352,11 @@ struct TaskCompleteRequest {
     UUID id;
     TaskStatus status;
     std::string message;
+    struct_pack::compatible<bool, 1> target_allocation_failed;
 
     TaskCompleteRequest() = default;
 };
-YLT_REFL(TaskCompleteRequest, id, status, message);
+YLT_REFL(TaskCompleteRequest, id, status, message, target_allocation_failed);
 
 struct BatchGetOffloadObjectResponse {
     uint64_t batch_id;
