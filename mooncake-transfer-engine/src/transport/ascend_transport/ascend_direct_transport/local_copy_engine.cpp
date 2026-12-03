@@ -174,10 +174,12 @@ void LocalCopyEngine::FailAndRecreateLocked() {
 
 int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
                                 size_t local_engine_count,
-                                adxl::AdxlEngine* adxl_engine) {
+                                adxl::AdxlEngine* adxl_engine,
+                                int32_t device_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     context_ = context;
     adxl_engine_ = adxl_engine;
+    device_id_ = device_id;
     transfer_timeout_ = transfer_timeout;
     const auto* backend = std::getenv("MC_ASCEND_LOCAL_COPY_BACKEND");
     const auto* test_copy = std::getenv("MC_TEST_COPY");
@@ -193,6 +195,9 @@ int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return -1;
+    }
+    if (device_id_ < 0 && aclrtGetDevice(&device_id_) != ACL_ERROR_NONE) {
+        device_id_ = -1;
     }
     if (!lazy_streams && !CreateStreamsLocked()) {
         return -1;
@@ -226,6 +231,7 @@ void LocalCopyEngine::Finalize() {
     ContextGuard guard(context_);
     task_runner_ = nullptr;
     adxl_engine_ = nullptr;
+    device_id_ = -1;
     use_adxl_local_copy_ = false;
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
@@ -478,9 +484,8 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 << " opcode=" << static_cast<int>(opcode);
     }
 
-    if (use_adxl_local_copy_ &&
-        (kind == ACL_MEMCPY_DEVICE_TO_DEVICE ||
-         kind == ACL_MEMCPY_HOST_TO_DEVICE ||
+    if (use_adxl_local_copy_ && device_id_ >= 0 &&
+        (kind == ACL_MEMCPY_HOST_TO_DEVICE ||
          kind == ACL_MEMCPY_DEVICE_TO_HOST)) {
         std::vector<adxl::TransferOpDesc> op_descs;
         op_descs.reserve(merged_ops.size());
@@ -491,16 +496,21 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 op.length,
             });
         }
+        const auto adxl_dir = (kind == ACL_MEMCPY_HOST_TO_DEVICE)
+                                  ? adxl::LOCAL_COPY_H2D
+                                  : adxl::LOCAL_COPY_D2H;
         const auto adxl_op =
             (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
         const auto status = adxl_engine_->LocalCopySync(
-            adxl_op, op_descs, transfer_timeout_);
+            device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_);
         if (status == adxl::SUCCESS) {
             for (auto* slice : slice_list) {
                 slice->markSuccess();
             }
-            VLOG(1) << "LocalCopy backend=hixl_sync kind="
-                    << static_cast<int>(kind) << " ops=" << op_descs.size();
+            VLOG(1) << "LocalCopy backend=hixl_sync device=" << device_id_
+                    << " dir=" << static_cast<uint32_t>(adxl_dir)
+                    << " kind=" << static_cast<int>(kind)
+                    << " ops=" << op_descs.size();
             return;
         }
         if (status != adxl::UNSUPPORTED) {

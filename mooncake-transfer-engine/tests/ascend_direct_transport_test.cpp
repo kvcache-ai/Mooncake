@@ -653,6 +653,9 @@ static adxl::Status g_local_copy_capability_result = adxl::SUCCESS;
 static int32_t g_local_copy_capability_value = 0;
 static adxl::Status g_local_copy_sync_result = adxl::SUCCESS;
 static int g_local_copy_sync_count = 0;
+static int32_t g_last_local_copy_device_id = -1;
+static adxl::LocalCopyDirection g_last_local_copy_direction =
+    adxl::LOCAL_COPY_H2D;
 static adxl::TransferOp g_last_local_copy_op = adxl::WRITE;
 static std::vector<adxl::TransferOpDesc> g_last_local_copy_descs;
 static std::map<std::string, std::string> g_last_init_options;
@@ -719,6 +722,8 @@ void reset() {
     g_local_copy_capability_value = 0;
     g_local_copy_sync_result = adxl::SUCCESS;
     g_local_copy_sync_count = 0;
+    g_last_local_copy_device_id = -1;
+    g_last_local_copy_direction = adxl::LOCAL_COPY_H2D;
     g_last_local_copy_op = adxl::WRITE;
     g_last_local_copy_descs.clear();
     g_last_init_options.clear();
@@ -750,6 +755,16 @@ int get_local_copy_sync_count() {
 adxl::TransferOp get_last_local_copy_op() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_last_local_copy_op;
+}
+
+int32_t get_last_local_copy_device_id() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_last_local_copy_device_id;
+}
+
+adxl::LocalCopyDirection get_last_local_copy_direction() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_last_local_copy_direction;
 }
 
 std::vector<adxl::TransferOpDesc> get_last_local_copy_descs() {
@@ -1100,7 +1115,8 @@ Status AdxlEngine::GetCapability(FeatureType feature_type, int32_t& value) {
     return g_get_capability_result;
 }
 
-Status AdxlEngine::LocalCopySync(TransferOp operation,
+Status AdxlEngine::LocalCopySync(int32_t device_id, LocalCopyDirection direction,
+                                 TransferOp operation,
                                  const std::vector<TransferOpDesc>& op_descs,
                                  int32_t timeout_in_millis) {
     (void)timeout_in_millis;
@@ -1108,6 +1124,8 @@ Status AdxlEngine::LocalCopySync(TransferOp operation,
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_local_copy_sync_count++;
+        g_last_local_copy_device_id = device_id;
+        g_last_local_copy_direction = direction;
         g_last_local_copy_op = operation;
         g_last_local_copy_descs = op_descs;
         result = g_local_copy_sync_result;
@@ -3125,48 +3143,65 @@ TEST_F(LocalCopyEngineTest, MultiEngineDefersStreamCreationUntilFirstCopy) {
               static_cast<int>(kCopyStreamCount));
 }
 
-// ADXL LocalCopy is used via synchronous LocalCopySync for D2D/H2D/D2H when
-// LOCAL_COPY capability is supported, falling back cleanly on UNSUPPORTED.
-TEST_F(LocalCopyEngineTest, DeviceToDeviceUsesAdxlLocalCopySync) {
+// ADXL LocalCopy is used via synchronous LocalCopySync for H2D/D2H when
+// LOCAL_COPY capability is supported; D2D uses native streams and ADXL
+// UNSUPPORTED falls back cleanly.
+TEST_F(LocalCopyEngineTest, DeviceToDeviceUsesStreamsAndH2dUsesAdxlLocalCopySync) {
     adxl::AdxlEngine adxl_engine;
     adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
     LocalCopyEngine engine;
-    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine, 0),
+              0);
     const int streams_before = mock_acl::stream_create_count();
     const int async_memcpy_before = mock_acl::memcpy_async_call_count();
 
-    auto group = BuildCopyGroup(kTransferBufSize, 2);
-    mock_acl::set_pointer_location(group.source.data(),
+    auto d2d_group = BuildCopyGroup(kTransferBufSize, 2);
+    mock_acl::set_pointer_location(d2d_group.source.data(),
                                    ACL_MEM_LOCATION_TYPE_DEVICE, 0);
-    auto slice_ptrs = Pointers(group);
-    engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs,
-                group.dest_addrs);
+    auto d2d_ptrs = Pointers(d2d_group);
+    engine.Copy(Transport::TransferRequest::WRITE, d2d_ptrs,
+                d2d_group.dest_addrs);
     engine.Poll();
+    EXPECT_EQ(d2d_group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(d2d_group.slices[1]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(d2d_group.destination, d2d_group.source);
+    EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 0);
+    EXPECT_EQ(mock_acl::stream_create_count(),
+              streams_before + static_cast<int>(kCopyStreamCount));
+    EXPECT_GT(mock_acl::memcpy_async_call_count(), async_memcpy_before);
 
-    EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
-    EXPECT_EQ(group.slices[1]->status, Transport::Slice::SUCCESS);
-    EXPECT_EQ(group.destination, group.source);
+    auto h2d_group = BuildCopyGroup(kTransferBufSize, 2);
+    auto h2d_ptrs = Pointers(h2d_group);
+    const int async_after_d2d = mock_acl::memcpy_async_call_count();
+    engine.Copy(Transport::TransferRequest::WRITE, h2d_ptrs,
+                h2d_group.dest_addrs);
+
+    EXPECT_EQ(h2d_group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(h2d_group.slices[1]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(h2d_group.destination, h2d_group.source);
     EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 1);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_device_id(), 0);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_H2D);
     EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::WRITE);
     ASSERT_EQ(adxl_mock::get_last_local_copy_descs().size(), 1U)
         << "two contiguous slices must coalesce into one ADXL op";
     EXPECT_EQ(adxl_mock::get_last_local_copy_descs()[0].len, kTransferBufSize);
-    EXPECT_EQ(mock_acl::stream_create_count(), streams_before);
-    EXPECT_EQ(mock_acl::memcpy_async_call_count(), async_memcpy_before);
+    EXPECT_EQ(mock_acl::memcpy_async_call_count(), async_after_d2d);
     engine.Finalize();
 }
 
-TEST_F(LocalCopyEngineTest, GappedDeviceSlicesStaySeparateAdxlOps) {
+TEST_F(LocalCopyEngineTest, GappedHostToDeviceSlicesStaySeparateAdxlOps) {
     adxl::AdxlEngine adxl_engine;
     adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
     LocalCopyEngine engine;
-    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine, 0),
+              0);
 
     CopyGroup group;
     group.source.assign(64, 0);
     group.destination.assign(96, static_cast<char>(0x3c));
     mock_acl::set_pointer_location(group.source.data(),
-                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+                                   ACL_MEM_LOCATION_TYPE_HOST, 0);
     mock_acl::set_pointer_location(group.destination.data(),
                                    ACL_MEM_LOCATION_TYPE_DEVICE, 0);
     for (size_t i = 0; i < 2; ++i) {
@@ -3186,6 +3221,8 @@ TEST_F(LocalCopyEngineTest, GappedDeviceSlicesStaySeparateAdxlOps) {
 
     EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
     EXPECT_EQ(group.slices[1]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_device_id(), 0);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_D2H);
     EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::READ);
     const auto descs = adxl_mock::get_last_local_copy_descs();
     ASSERT_EQ(descs.size(), 2U);
@@ -3206,12 +3243,11 @@ TEST_F(LocalCopyEngineTest, AdxlUnsupportedFallsBackToStreamsAndFailureFails) {
     adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
     adxl_mock::set_local_copy_sync_result(adxl::UNSUPPORTED);
     LocalCopyEngine engine;
-    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine, 0),
+              0);
     EXPECT_EQ(mock_acl::stream_create_count(), 0);
 
     auto group = BuildCopyGroup(kTransferBufSize);
-    mock_acl::set_pointer_location(group.source.data(),
-                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
     auto slice_ptrs = Pointers(group);
     engine.Copy(Transport::TransferRequest::WRITE, slice_ptrs,
                 group.dest_addrs);
@@ -3226,8 +3262,6 @@ TEST_F(LocalCopyEngineTest, AdxlUnsupportedFallsBackToStreamsAndFailureFails) {
 
     adxl_mock::set_local_copy_sync_result(adxl::FAILED);
     auto failed_group = BuildCopyGroup(kTransferBufSize);
-    mock_acl::set_pointer_location(failed_group.source.data(),
-                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
     auto failed_ptrs = Pointers(failed_group);
     engine.Copy(Transport::TransferRequest::WRITE, failed_ptrs,
                 failed_group.dest_addrs);
@@ -3239,7 +3273,8 @@ TEST_F(LocalCopyEngineTest, HostToDeviceUsesAdxlLocalCopyAndFallsBackOnUnsupport
     adxl::AdxlEngine adxl_engine;
     adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
     LocalCopyEngine engine;
-    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
+    ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine, 0),
+              0);
 
     auto group = BuildCopyGroup(kTransferBufSize);
     auto slice_ptrs = Pointers(group);
@@ -3247,6 +3282,8 @@ TEST_F(LocalCopyEngineTest, HostToDeviceUsesAdxlLocalCopyAndFallsBackOnUnsupport
                 group.dest_addrs);
 
     EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 1);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_device_id(), 0);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_H2D);
     EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
     EXPECT_EQ(group.destination, group.source);
     EXPECT_EQ(mock_acl::stream_create_count(), 0);
@@ -3272,19 +3309,25 @@ TEST_F(LocalCopyEngineTest, LocalCopySyncStrongSymbolCopiesBytes) {
     desc.local_addr = reinterpret_cast<uintptr_t>(src.data());
     desc.remote_addr = reinterpret_cast<uintptr_t>(dst.data());
     desc.len = src.size();
-    ASSERT_EQ(adxl_engine.LocalCopySync(adxl::WRITE, {desc}, 1000),
+    ASSERT_EQ(adxl_engine.LocalCopySync(0, adxl::LOCAL_COPY_H2D, adxl::WRITE,
+                                        {desc}, 1000),
               adxl::SUCCESS);
     EXPECT_EQ(dst, src);
     EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 1);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_device_id(), 0);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_H2D);
 
     src.assign(32, 0);
-    ASSERT_EQ(adxl_engine.LocalCopySync(adxl::READ, {desc}, 1000),
+    ASSERT_EQ(adxl_engine.LocalCopySync(0, adxl::LOCAL_COPY_D2H, adxl::READ,
+                                        {desc}, 1000),
               adxl::SUCCESS);
     EXPECT_EQ(src, dst);
     EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 2);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_D2H);
     adxl_mock::set_local_copy_sync_result(adxl::FAILED);
     dst.assign(32, 0);
-    EXPECT_EQ(adxl_engine.LocalCopySync(adxl::WRITE, {desc}, 1000),
+    EXPECT_EQ(adxl_engine.LocalCopySync(0, adxl::LOCAL_COPY_H2D, adxl::WRITE,
+                                        {desc}, 1000),
               adxl::FAILED);
     EXPECT_EQ(dst[0], static_cast<char>(0));
 }
@@ -3306,6 +3349,8 @@ TEST_F(LocalCopyEngineTest,
     adxl_copy_engine.Copy(Transport::TransferRequest::WRITE, h2d_ptrs,
                           h2d_group.dest_addrs);
     EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 1);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_device_id(), 0);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_H2D);
     EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::WRITE);
     EXPECT_EQ(h2d_group.slices[0]->status, Transport::Slice::SUCCESS);
     EXPECT_EQ(h2d_group.destination, h2d_group.source);
@@ -3321,6 +3366,7 @@ TEST_F(LocalCopyEngineTest,
     adxl_copy_engine.Copy(Transport::TransferRequest::READ, Pointers(d2h_group),
                           d2h_group.dest_addrs);
     EXPECT_EQ(adxl_mock::get_local_copy_sync_count(), 2);
+    EXPECT_EQ(adxl_mock::get_last_local_copy_direction(), adxl::LOCAL_COPY_D2H);
     EXPECT_EQ(adxl_mock::get_last_local_copy_op(), adxl::READ);
     EXPECT_EQ(d2h_group.slices[0]->status, Transport::Slice::SUCCESS);
     EXPECT_EQ(d2h_group.source, d2h_group.destination);

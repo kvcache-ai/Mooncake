@@ -421,7 +421,8 @@ int TransferExecutorBase::initEngines() {
         auto* adxl_engine = adxl_engines_[i].get();
         int ret = engine->Initialize(local_engine_contexts_[i],
                                      params_.transfer_timeout,
-                                     local_engine_contexts_.size(), adxl_engine);
+                                     local_engine_contexts_.size(), adxl_engine,
+                                     params_.local_engine_device_ids[i]);
         if (ret != 0) {
             LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
             return ret;

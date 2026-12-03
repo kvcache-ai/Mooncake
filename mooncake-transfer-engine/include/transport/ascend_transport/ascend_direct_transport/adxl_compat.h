@@ -52,6 +52,11 @@ enum MemType { MEM_DEVICE, MEM_HOST };
 
 enum TransferOp { READ, WRITE };
 
+enum LocalCopyDirection : uint32_t {
+    LOCAL_COPY_H2D = 0U,
+    LOCAL_COPY_D2H = 1U,
+};
+
 // local_only reuses the first byte of the old reserved[128] so the struct
 // stays 144 bytes and matches the hixl MemDesc ABI. Default false means the
 // buffer may be exported. Zero-init of an older header stays compatible.
@@ -181,7 +186,8 @@ class ASCEND_FUNC_VISIBILITY AdxlEngine {
      * engine.
      */
     __attribute__((weak)) Status
-    LocalCopySync(TransferOp operation,
+    LocalCopySync(int32_t device_id, LocalCopyDirection direction,
+                  TransferOp operation,
                   const std::vector<TransferOpDesc>& op_descs,
                   int32_t timeout_in_millis = 1000);
 

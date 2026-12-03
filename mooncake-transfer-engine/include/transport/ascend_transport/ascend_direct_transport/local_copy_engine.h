@@ -74,7 +74,8 @@ class LocalCopyEngine {
     // most of them unused.
     int Initialize(aclrtContext context, int32_t transfer_timeout,
                    size_t local_engine_count,
-                   adxl::AdxlEngine* adxl_engine = nullptr);
+                   adxl::AdxlEngine* adxl_engine = nullptr,
+                   int32_t device_id = -1);
     void Finalize();
     void SetTaskRunner(TaskRunner runner);
 
@@ -158,6 +159,7 @@ class LocalCopyEngine {
     std::mutex mutex_;
     aclrtContext context_{nullptr};
     adxl::AdxlEngine* adxl_engine_{nullptr};
+    int32_t device_id_{-1};
     bool use_adxl_local_copy_{false};
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
