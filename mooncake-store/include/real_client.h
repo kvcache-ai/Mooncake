@@ -739,6 +739,24 @@ class RealClient : public PyClient {
         uint64_t total_size;
     };
 
+    struct LocalDiskRangeRead {
+        const std::string *key;
+        const RangedReadMetadata *metadata;
+        Slice destination;
+        size_t source_offset;
+        tl::expected<int64_t, ErrorCode> *result;
+    };
+
+    /**
+     * @brief Reads ranges for different LOCAL_DISK owners concurrently.
+     * Each owner is read in request order. Workers write to disjoint
+     * destinations and result slots, and all work joins before return.
+     * @param reads Work items with non-overlapping destinations.
+     * @param check_snapshot_lease Recheck snapshot leases after each read.
+     */
+    void ExecuteLocalDiskRanges(const std::vector<LocalDiskRangeRead> &reads,
+                                bool check_snapshot_lease);
+
     tl::expected<RangedReadMetadata, ErrorCode>
     build_ranged_read_metadata_from_query_result(
         const std::string &key,

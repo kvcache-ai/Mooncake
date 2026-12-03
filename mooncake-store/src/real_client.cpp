@@ -5438,6 +5438,48 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
                                verify_checksum);
 }
 
+void RealClient::ExecuteLocalDiskRanges(
+    const std::vector<LocalDiskRangeRead> &reads, bool check_snapshot_lease) {
+    if (reads.empty()) {
+        return;
+    }
+    using OwnerReads = std::vector<const LocalDiskRangeRead *>;
+    std::unordered_map<std::string, OwnerReads> by_owner;
+    for (const auto &read : reads) {
+        by_owner[read.metadata->replica.get_local_disk_descriptor()
+                     .transport_endpoint]
+            .push_back(&read);
+    }
+    std::vector<const OwnerReads *> groups;
+    groups.reserve(by_owner.size());
+    for (const auto &[endpoint, group] : by_owner) {
+        groups.push_back(&group);
+    }
+    const auto statuses = ParallelExecute(
+        groups,
+        [&](const OwnerReads *group) {
+            for (const auto *read : *group) {
+                auto &result = *read->result;
+                result = execute_ranged_read(
+                    *read->key, read->destination.ptr, 0, read->source_offset,
+                    read->destination.size, *read->metadata, false, false);
+                if (check_snapshot_lease && result &&
+                    read->metadata->query_result.IsLeaseExpired()) {
+                    result = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                }
+            }
+            return ErrorCode::OK;
+        },
+        *offload_parallel_pool_);
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (statuses[i] != ErrorCode::OK) {
+            for (const auto *read : *groups[i]) {
+                *read->result = tl::unexpected(statuses[i]);
+            }
+        }
+    }
+}
+
 int64_t RealClient::get_into(const std::string &key, void *buffer,
                              size_t size) {
     auto result = execute_timed_operation<tl::expected<int64_t, ErrorCode>>(
@@ -5489,6 +5531,8 @@ RealClient::get_into_ranges_internal(
             if (region) capacities[i] = region->size - region->offset;
         }
     }
+
+    std::vector<LocalDiskRangeRead> local_disk_reads;
 
     std::unordered_map<std::string, tl::expected<RangedReadMetadata, ErrorCode>>
         metadata_cache;
@@ -5726,6 +5770,7 @@ RealClient::get_into_ranges_internal(
                 continue;
             }
 
+            const bool local_disk = metadata.replica.is_local_disk_replica();
             for (size_t k = 0; k < range_results.size(); ++k) {
                 const size_t dst_offset = dst_offsets[k];
                 if (dst_offset > capacities[i] ||
@@ -5733,6 +5778,16 @@ RealClient::get_into_ranges_internal(
                     continue;
                 }
 
+                if (local_disk) {
+                    local_disk_reads.push_back(
+                        {&keys[j],
+                         &metadata,
+                         {static_cast<char *>(buffers[i]) + dst_offset,
+                          sizes[k]},
+                         src_offsets[k],
+                         &range_results[k]});
+                    continue;
+                }
                 range_results[k] = execute_ranged_read(
                     keys[j], buffers[i], dst_offset, src_offsets[k], sizes[k],
                     metadata, false, false);
@@ -5743,6 +5798,8 @@ RealClient::get_into_ranges_internal(
             }
         }
     }
+
+    ExecuteLocalDiskRanges(local_disk_reads, !allow_query_refresh);
 
     auto next_refresh_delay = [&]() {
         const auto now = std::chrono::steady_clock::now();
@@ -6814,10 +6871,17 @@ RealClient::batch_get_into_cuda_ipc_dummy_helper(
     std::vector<tl::expected<int64_t, ErrorCode>> results(
         requests.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
 
+    std::vector<device::CudaIpcBufferMapping> mappings;
+    std::vector<RangedReadMetadata> metadata;
+    std::vector<LocalDiskRangeRead> local_disk_reads;
+    metadata.reserve(requests.size());
     for (size_t i = 0; i < requests.size(); ++i) {
         const auto &request = requests[i];
         if (request.size == 0) {
             results[i] = 0;
+            continue;
+        }
+        if (request.size > request.destination.size) {
             continue;
         }
         auto mapping = device::CudaIpcBufferMapping::Open(request.destination);
@@ -6825,11 +6889,28 @@ RealClient::batch_get_into_cuda_ipc_dummy_helper(
             results[i] = tl::unexpected(mapping.error());
             continue;
         }
-        results[i] = get_into_range_internal(
-            request.key, mapping->ptr(), 0,
-            static_cast<size_t>(request.source_offset),
-            static_cast<size_t>(request.size), false, false);
+        auto resolved = resolve_ranged_read_metadata(request.key);
+        if (!resolved) {
+            results[i] = tl::unexpected(resolved.error());
+            continue;
+        }
+        const auto source_offset = static_cast<size_t>(request.source_offset);
+        const auto size = static_cast<size_t>(request.size);
+        if (resolved->replica.is_local_disk_replica()) {
+            mappings.push_back(std::move(*mapping));
+            metadata.push_back(std::move(*resolved));
+            local_disk_reads.push_back({&request.key,
+                                        &metadata.back(),
+                                        {mappings.back().ptr(), size},
+                                        source_offset,
+                                        &results[i]});
+            continue;
+        }
+        results[i] =
+            execute_ranged_read(request.key, mapping->ptr(), 0, source_offset,
+                                size, *resolved, false, false);
     }
+    ExecuteLocalDiskRanges(local_disk_reads, false);
     return results;
 }
 
@@ -8016,8 +8097,10 @@ void RealClient::execute_session_local_disk_range_reads(
         int64_t window_length{0};
         std::vector<const SessionRangeReadRequest *> key_requests;
     };
-    std::unordered_map<std::string, std::unordered_map<std::string, KeyPlan>>
-        endpoint_plans;
+    using EndpointPlans =
+        std::unordered_map<std::string,
+                           std::unordered_map<std::string, KeyPlan>>;
+    EndpointPlans endpoint_plans;
     for (const auto &request : requests) {
         const uint64_t total_size =
             calculate_total_size(request.selected_replica);
@@ -8036,7 +8119,9 @@ void RealClient::execute_session_local_disk_range_reads(
         plan.key_requests.push_back(&request);
     }
 
-    for (const auto &[endpoint, keys] : endpoint_plans) {
+    // Each group owns its plans and the result slots for its requests.
+    auto read_endpoint = [&](EndpointPlans::value_type *group) {
+        auto &[endpoint, keys] = *group;
         std::vector<std::string> restore_keys;
         std::vector<int64_t> restore_sizes;
         std::vector<int64_t> restore_offsets;
@@ -8045,7 +8130,7 @@ void RealClient::execute_session_local_disk_range_reads(
         restore_sizes.reserve(keys.size());
         restore_offsets.reserve(keys.size());
         object_sizes.reserve(keys.size());
-        for (const auto &[key, plan] : keys) {
+        for (auto &[key, plan] : keys) {
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto *request : plan.key_requests) {
                 for (size_t range_index = 0;
@@ -8056,13 +8141,10 @@ void RealClient::execute_session_local_disk_range_reads(
                 }
             }
             auto window = BoundingValueWindow(ranges);
-            auto &mutable_plan = endpoint_plans[endpoint][key];
             if (!window ||
-                window->offset >
-                    static_cast<uint64_t>(mutable_plan.object_size) ||
+                window->offset > static_cast<uint64_t>(plan.object_size) ||
                 window->length >
-                    static_cast<uint64_t>(mutable_plan.object_size) -
-                        window->offset ||
+                    static_cast<uint64_t>(plan.object_size) - window->offset ||
                 window->offset > static_cast<uint64_t>(
                                      std::numeric_limits<int64_t>::max()) ||
                 window->length > static_cast<uint64_t>(
@@ -8073,15 +8155,15 @@ void RealClient::execute_session_local_disk_range_reads(
                 }
                 continue;
             }
-            mutable_plan.window_offset = static_cast<int64_t>(window->offset);
-            mutable_plan.window_length = static_cast<int64_t>(window->length);
+            plan.window_offset = static_cast<int64_t>(window->offset);
+            plan.window_length = static_cast<int64_t>(window->length);
             restore_keys.push_back(key);
-            restore_sizes.push_back(mutable_plan.window_length);
-            restore_offsets.push_back(mutable_plan.window_offset);
-            object_sizes.push_back(mutable_plan.object_size);
+            restore_sizes.push_back(plan.window_length);
+            restore_offsets.push_back(plan.window_offset);
+            object_sizes.push_back(plan.object_size);
         }
         if (restore_keys.empty()) {
-            continue;
+            return ErrorCode::OK;
         }
 
         auto restored = restore_offload_objects(
@@ -8094,7 +8176,7 @@ void RealClient::execute_session_local_disk_range_reads(
                         static_cast<int>(toInt(restored.error()));
                 }
             }
-            continue;
+            return ErrorCode::OK;
         }
         auto &lease = **restored;
 
@@ -8145,7 +8227,7 @@ void RealClient::execute_session_local_disk_range_reads(
                         static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
                 }
             }
-            continue;
+            return ErrorCode::OK;
         }
         for (size_t k = 0; k < transfer.size(); ++k) {
             const auto *request = entry_requests[k];
@@ -8167,6 +8249,25 @@ void RealClient::execute_session_local_disk_range_reads(
             }
             results[request->result_index] =
                 static_cast<int>(transfer[k].value());
+        }
+        return ErrorCode::OK;
+    };
+
+    std::vector<EndpointPlans::value_type *> groups;
+    groups.reserve(endpoint_plans.size());
+    for (auto &group : endpoint_plans) {
+        groups.push_back(&group);
+    }
+    const auto statuses =
+        ParallelExecute(groups, read_endpoint, *offload_parallel_pool_);
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (statuses[i] != ErrorCode::OK) {
+            for (const auto &[key, plan] : groups[i]->second) {
+                for (const auto *request : plan.key_requests) {
+                    results[request->result_index] =
+                        static_cast<int>(toInt(statuses[i]));
+                }
+            }
         }
     }
 }
