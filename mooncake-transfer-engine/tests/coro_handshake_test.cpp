@@ -238,9 +238,10 @@ TEST(CoroHandshake, MetadataOffloadUsesASmallThreadPool) {
                                                Object(), response),
               0);
     const int after = CountThreads();
-    // The offload pool is 2 threads. The rejected alternative adds one thread
-    // per CPU on the first Connection or Metadata callback and keeps them.
-    EXPECT_LT(after - before, 16);
+    // The default offload pool is 8 threads. The rejected alternative adds one
+    // thread per CPU on the first Connection or Metadata callback and keeps
+    // them.
+    EXPECT_LT(after - before, 20);
     EXPECT_LT(after, 64);
 }
 
@@ -597,7 +598,11 @@ struct RestoreEnv {
             had_previous_ = true;
             previous_ = current;
         }
-        setenv(name, value, 1);
+        if (value != nullptr) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
     }
     ~RestoreEnv() {
         if (had_previous_) {
@@ -785,14 +790,19 @@ TEST(CoroHandshake, RefusedConnectStaysASocketError) {
 }
 
 TEST(CoroHandshake, OffloadThreadsCanBeConfiguredViaEnv) {
-    EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 2);
+    EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 8);
+    EXPECT_EQ(mooncake::LoadHandshakeLimits().max_connections, 1024);
+    {
+        RestoreEnv unset_concurrency("MC_HANDSHAKE_MAX_CONCURRENCY", nullptr);
+        EXPECT_EQ(mooncake::LoadHandshakeLimits().max_concurrency, 1024);
+    }
     {
         RestoreEnv invalid_zero("MC_HANDSHAKE_OFFLOAD_THREADS", "0");
-        EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 2);
+        EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 8);
     }
     {
         RestoreEnv invalid_high("MC_HANDSHAKE_OFFLOAD_THREADS", "65");
-        EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 2);
+        EXPECT_EQ(mooncake::LoadHandshakeLimits().offload_threads, 8);
     }
 
     RestoreEnv offload("MC_HANDSHAKE_OFFLOAD_THREADS", "4");
