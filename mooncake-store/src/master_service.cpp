@@ -9721,15 +9721,10 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             const bool had_complete_replica =
                 metadata.HasReplica(&Replica::fn_is_completed);
             // Predict post-discard descriptors WITHOUT mutating: drop
-            // PROCESSING replicas; keep COMPLETE replicas.
+            // PROCESSING replicas; keep live COMPLETE replicas.
             auto post_descriptors = BuildRemainingReplicaDescriptors(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
-            auto oplog_descriptors = BuildRemainingReplicaDescriptors(
-                metadata, [](const Replica& replica) {
-                    return Replica::fn_is_processing(replica) ||
-                           IsDeadAllocatorReplica(replica);
-                });
 
             if (had_complete_replica && enable_oplog_ &&
                 ordered_oplog_writer_) {
@@ -9740,7 +9735,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                     would_invalidate
                         ? std::string{}
                         : SerializeMetadataForOpLogFromReplicaDescriptors(
-                              metadata, oplog_descriptors),
+                              metadata, post_descriptors),
                     [this, object, ttl](const OpLogEntry& durable_entry) {
                         FinalizeExpiredProcessingReplicasAfterDurable(
                             object, durable_entry, ttl);
@@ -9796,14 +9791,10 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                    replica_ids.end();
         };
         // Predict post-discard descriptor list WITHOUT mutating: drop
-        // task target replicas; keep the rest of the COMPLETE replicas.
+        // task target replicas; keep the rest of the live COMPLETE replicas.
         auto post_descriptors =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
-        auto oplog_descriptors = BuildRemainingReplicaDescriptors(
-            metadata, [&target_pred](const Replica& replica) {
-                return target_pred(replica) || IsDeadAllocatorReplica(replica);
-            });
 
         if (had_complete_replica && enable_oplog_ && ordered_oplog_writer_) {
             // The discard is applied once it is durable.
@@ -9814,7 +9805,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                 would_invalidate
                     ? std::string{}
                     : SerializeMetadataForOpLogFromReplicaDescriptors(
-                          metadata, oplog_descriptors),
+                          metadata, post_descriptors),
                 [this, source_id = task->source_id, target_ids = replica_ids,
                  dynamic_lease_id = task->dynamic_replication_lease_id,
                  dynamic_version_epoch =
@@ -12088,8 +12079,11 @@ MasterService::BuildRemainingReplicaDescriptors(
     const std::function<bool(const Replica&)>& should_remove) const {
     std::vector<Replica::Descriptor> remaining;
     for (const auto& replica : metadata.GetAllReplicas()) {
+        // Dead-allocator replicas stay out of the payload, so an object whose
+        // only complete replicas are dead is logged as REMOVE, not PUT_END([]).
         if (!should_remove(replica) &&
-            replica.status() == ReplicaStatus::COMPLETE) {
+            replica.status() == ReplicaStatus::COMPLETE &&
+            !IsDeadAllocatorReplica(replica)) {
             remaining.push_back(replica.get_descriptor());
         }
     }

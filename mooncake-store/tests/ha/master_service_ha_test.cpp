@@ -8391,12 +8391,21 @@ TEST_F(MasterServiceHATest,
 
 // A PUT_END payload must not carry a completed memory replica whose allocator
 // is gone: it has an empty transport endpoint (see #5526 for the stale-handle
-// producer). These cover the timed discard and the retained-client add.
+// producer). When no live complete replica is left, the entry is a REMOVE
+// rather than an empty PUT_END, which a promoted standby would restore as a
+// 0-replica object. These cover the timed discard and the retained-client add.
 TEST_F(MasterServiceHATest,
        DiscardExpiredProcessingKeepsDeadAllocatorReplicaOutOfPutEnd) {
-    for (bool dead : {false, true}) {
+    enum class Source { kLive, kDead, kDeadWithLivePeer };
+    for (Source source :
+         {Source::kLive, Source::kDead, Source::kDeadWithLivePeer}) {
+        const bool dead = source != Source::kLive;
+        const bool peer = source == Source::kDeadWithLivePeer;
         const std::string cluster_id =
-            std::string("discard_dead_alloc_") + (dead ? "dead" : "live");
+            std::string("discard_dead_alloc_") +
+            (source == Source::kLive   ? "live"
+             : source == Source::kDead ? "dead"
+                                       : "dead_with_peer");
         auto backend = std::make_shared<FakeBatchHaKvBackend>();
         auto service_config = MasterServiceConfig::builder()
                                   .set_default_kv_lease_ttl(50)
@@ -8414,13 +8423,31 @@ TEST_F(MasterServiceHATest,
         auto src = PrepareSimpleSegment(service, "discard_src");
         OpLogBatchStorage storage(cluster_id, *backend);
         OpLogBatchRecord batch;
-        ReadBatchEventually(storage, 1, batch);
+        uint64_t batch_id = 1;
+        ReadBatchEventually(storage, batch_id++, batch);
         const std::string key = "discard_key";
-        PutObjectOnSegment(service, src.client_id, key, "discard_src");
-        ReadBatchEventually(storage, 2, batch);
+        if (peer) {
+            PrepareSimpleSegment(service, "discard_peer",
+                                 kDefaultSegmentBase + 2 * kDefaultSegmentSize);
+            ReadBatchEventually(storage, batch_id++, batch);
+            ReplicateConfig config;
+            config.replica_num = 2;
+            config.preferred_segments = {"discard_src", "discard_peer"};
+            ASSERT_TRUE(
+                service
+                    .PutStart(src.client_id, key, kDefaultTenant, 1024, config)
+                    .has_value());
+            ASSERT_TRUE(service
+                            .PutEnd(src.client_id, key, kDefaultTenant,
+                                    ReplicaType::MEMORY)
+                            .has_value());
+        } else {
+            PutObjectOnSegment(service, src.client_id, key, "discard_src");
+        }
+        ReadBatchEventually(storage, batch_id++, batch);
         PrepareSimpleSegment(service, "discard_target",
                              kDefaultSegmentBase + kDefaultSegmentSize);
-        ReadBatchEventually(storage, 3, batch);
+        ReadBatchEventually(storage, batch_id++, batch);
         ASSERT_TRUE(service
                         .MoveStart(src.client_id, key, kDefaultTenant,
                                    "discard_src", "discard_target")
@@ -8433,9 +8460,15 @@ TEST_F(MasterServiceHATest,
         MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
             kDefaultTenant,
             std::chrono::system_clock::now() + std::chrono::hours(2));
-        ReadBatchEventually(storage, 4, batch);
+        ReadBatchEventually(storage, batch_id, batch);
         ASSERT_EQ(1u, batch.entries.size());
         const auto& entry = batch.entries.front();
+        if (source == Source::kDead) {
+            EXPECT_EQ(OpType::REMOVE, entry.op_type)
+                << "the only complete replica is dead, so nothing is left to "
+                   "advertise";
+            continue;
+        }
         ASSERT_EQ(OpType::PUT_END, entry.op_type);
         MetadataPayload payload;
         ASSERT_EQ(struct_pack::errc::ok,
@@ -8449,7 +8482,8 @@ TEST_F(MasterServiceHATest,
                 << "PUT_END advertises a memory replica whose allocator is "
                    "dead";
         }
-        EXPECT_EQ(dead ? 0u : 1u, memory);
+        // The live source, or the live peer of the dead source.
+        EXPECT_EQ(1u, memory);
     }
 }
 
