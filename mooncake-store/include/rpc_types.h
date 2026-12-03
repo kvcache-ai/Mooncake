@@ -88,7 +88,7 @@ YLT_REFL(PiecePutStartResponse, replicas, token);
 
 struct PiecePutFinishRequest {
     WriteToken token;
-    bool commit{true};  // true = commit piece, false = abort round
+    bool commit{true};  // true = commit piece, false = rollback piece
 };
 YLT_REFL(PiecePutFinishRequest, token, commit);
 

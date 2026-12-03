@@ -283,7 +283,7 @@ class RealClient : public PyClient {
      */
     std::vector<int> batch_put(
         std::span<const Client::PutItem> items,
-        const ReplicateConfig& config = ReplicateConfig{}) override;
+        const ReplicateConfig &config = ReplicateConfig{}) override;
 
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
@@ -1447,10 +1447,10 @@ class RealClient : public PyClient {
     // and invokes `fn(real_buffers)` while keeping that lock held.
     template <typename ResultT, typename Fn>
     std::vector<tl::expected<ResultT, ErrorCode>> WithMappedDummyMultiBuffers(
-        const UUID& client_id, int32_t device_id,
-        const std::vector<std::string>& keys,
-        const std::vector<std::vector<uint64_t>>& dummy_all_buffers,
-        const std::vector<std::vector<size_t>>& all_sizes, Fn&& fn);
+        const UUID &client_id, int32_t device_id,
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes, Fn &&fn);
 
    public:
     int64_t view_version_ = 0;

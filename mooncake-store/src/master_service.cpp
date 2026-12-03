@@ -2214,7 +2214,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     auto& state = hold.state();
     const std::string& key = hold.key();
     const TenantId& tenant_id = ns.id();
-    DiscardPieceWriteReplicasLocked(metadata, state);
+    DiscardPieceWriteReplicasLocked(key, metadata, state);
     if (erase_mode == EraseMode::kFull) {
         ns.BeforeTearDown(hold);
     }
@@ -5534,13 +5534,15 @@ void MasterService::PublishPieceWriteLocked(
     FinishWritePublicationLocked(accessor, ReplicaType::MEMORY);
 }
 
-void MasterService::DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
+void MasterService::DiscardPieceWriteReplicasLocked(const std::string& key,
+                                                    ObjectMetadata& metadata,
                                                     route::ObjectState& state) {
     if (!state.piece_write) {
         return;
     }
     auto replicas = PopReplicasWithCacheTotalAccounting(metadata);
     if (!replicas.empty()) {
+        FreeDfsReplicas(key, replicas);
         std::lock_guard lock(discarded_replicas_mutex_);
         discarded_replicas_.emplace_back(
             std::move(replicas),
@@ -5551,8 +5553,11 @@ void MasterService::DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
 
 void MasterService::DiscardExpiredProcessingObjectLocked(
     MetadataAccessorRW& accessor) {
+    const auto* piece_write = accessor.GetPieceWrite();
     const auto release_deadline =
-        accessor.Get().put_start_time + put_start_release_timeout_sec_;
+        (piece_write != nullptr ? piece_write->ReleaseAnchor()
+                                : accessor.Get().put_start_time) +
+        put_start_release_timeout_sec_;
     DiscardProcessingReplicasLocked(accessor, release_deadline);
     accessor.Erase();
 }
@@ -5565,10 +5570,17 @@ auto MasterService::BeginPieceWriteLocked(
     -> tl::expected<PieceWriteState*, ErrorCode> {
     const auto& target = item.target;
     if (accessor.IsPublished()) {
-        const auto& metadata = accessor.Get();
-        if (metadata.HasReplica(&Replica::fn_is_completed) ||
-            !IsProcessingWriteExpired(metadata.put_start_time, now)) {
+        auto& metadata = accessor.Get();
+        if (metadata.HasReplica(&Replica::fn_is_completed)) {
+            if (HasReadableReplica(metadata)) {
+                metadata.GrantReadLease(
+                    std::chrono::milliseconds(default_kv_lease_ttl_));
+            }
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        if (!IsProcessingWriteExpired(metadata.put_start_time, now)) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
         DiscardExpiredProcessingObjectLocked(accessor);
     }
@@ -5596,7 +5608,7 @@ auto MasterService::BeginPieceWriteLocked(
 
     return &accessor.GetState().piece_write.emplace(PieceWriteState::Open(
         target.write_id, spec, accessor.Get().GetAllReplicas(), target.offset,
-        item.size, client_id));
+        item.size, client_id, now));
 }
 
 auto MasterService::StartPiecePut(const UUID& client_id,
@@ -5605,7 +5617,7 @@ auto MasterService::StartPiecePut(const UUID& client_id,
                                   const TenantId& tenant_id)
     -> tl::expected<PiecePutStartResponse, ErrorCode> {
     const auto& target = item.target;
-    // Callers (Client::BatchPut) validate keys and piece bounds before RPC.
+    // RPC boundary (WrappedMasterService) validates keys and piece bounds.
     DCHECK(!item.key.empty());
     DCHECK_EQ(target.ValidateBounds(item.size), ErrorCode::OK);
 
@@ -5660,9 +5672,9 @@ auto MasterService::StartPiecePut(const UUID& client_id,
     const auto now = std::chrono::system_clock::now();
     auto* piece_write = accessor.GetPieceWrite();
     if (piece_write != nullptr &&
-        IsProcessingWriteExpired(accessor.Get().put_start_time, now)) {
+        piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
         const bool same_write_id = (piece_write->write_id == target.write_id);
-        AbortPieceWriteLocked(accessor, accessor.Get().put_start_time +
+        AbortPieceWriteLocked(accessor, piece_write->ReleaseAnchor() +
                                             put_start_release_timeout_sec_);
         piece_write = nullptr;
         if (same_write_id) {
@@ -5686,7 +5698,7 @@ auto MasterService::StartPiecePut(const UUID& client_id,
     if (piece_write != nullptr) {
         if (const auto err =
                 piece_write->Join(client_id, target.write_id, target.offset,
-                                  item.size, spec, item.key);
+                                  item.size, spec, now, item.key);
             err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
@@ -5751,13 +5763,13 @@ auto MasterService::FinishPiecePut(const UUID& client_id,
     const bool same_incarnation = piece_write->MatchesIncarnation(
         target.write_id, target.total_size, token.replica_ids);
     const auto now = std::chrono::system_clock::now();
-    if (IsProcessingWriteExpired(metadata.put_start_time, now)) {
+    if (piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
         VLOG(1) << "PiecePut finish rejected: round expired"
                 << ", key=" << token.key
                 << ", active_write_id=" << piece_write->write_id
                 << ", token_write_id=" << target.write_id;
-        AbortPieceWriteLocked(
-            accessor, metadata.put_start_time + put_start_release_timeout_sec_);
+        AbortPieceWriteLocked(accessor, piece_write->ReleaseAnchor() +
+                                            put_start_release_timeout_sec_);
         return tl::make_unexpected(same_incarnation
                                        ? ErrorCode::LEASE_EXPIRED
                                        : ErrorCode::INVALID_VERSION);
@@ -5773,7 +5785,7 @@ auto MasterService::FinishPiecePut(const UUID& client_id,
     }
 
     const auto action = piece_write->FinishSpan(client_id, target.offset,
-                                                request.commit, token.key);
+                                                request.commit, now, token.key);
     if (!action) {
         return tl::make_unexpected(action.error());
     }
@@ -5805,7 +5817,7 @@ MasterService::BatchPiecePutStart(const UUID& client_id,
         return std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>(
             items.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
     }
-    // Callers (Client::BatchPut) validate config and per-key hints before RPC.
+    // RPC boundary (WrappedMasterService) validates config and per-key hints.
     DCHECK_GT(config.replica_num, 0u);
     DCHECK(!config.prefer_alloc_in_same_node);
     DCHECK_EQ(config.nof_replica_num, 0u);
@@ -5876,8 +5888,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
+            const auto* piece_write = accessor.GetPieceWrite();
+            const bool processing_expired =
+                piece_write != nullptr
+                    ? piece_write->IsExpired(now,
+                                             put_start_discard_timeout_sec_)
+                    : IsProcessingWriteExpired(metadata.put_start_time, now);
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
-                !IsProcessingWriteExpired(metadata.put_start_time, now)) {
+                !processing_expired) {
                 // A put of what the store already holds is a read of it: the
                 // writer just showed the object is still wanted.
                 if (HasReadableReplica(metadata)) {
@@ -10222,9 +10240,15 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
 
-        const auto ttl =
-            metadata.put_start_time + put_start_release_timeout_sec_;
-        if (ttl < now) {
+        const auto* piece_write = accessor.GetPieceWrite();
+        const auto ttl = (piece_write != nullptr ? piece_write->ReleaseAnchor()
+                                                 : metadata.put_start_time) +
+                         put_start_release_timeout_sec_;
+        const bool expired =
+            piece_write != nullptr
+                ? piece_write->IsExpired(now, put_start_release_timeout_sec_)
+                : ttl < now;
+        if (expired) {
             const route::ObjectRef object = accessor.GetRef();
             const bool had_complete_replica =
                 metadata.HasReplica(&Replica::fn_is_completed);

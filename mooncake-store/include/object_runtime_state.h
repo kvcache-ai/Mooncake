@@ -30,6 +30,7 @@ struct PieceSpan {
     uint64_t offset{0};
     uint64_t length{0};
     UUID writer{};
+    std::chrono::system_clock::time_point start_time{};
     bool completed{false};
 };
 
@@ -63,16 +64,19 @@ struct PieceWriteState {
     std::string write_id;
     PieceWriteSpec spec;
     uint64_t completed_bytes{0};
+    std::chrono::system_clock::time_point last_progress{};
     std::vector<ReplicaID> replica_ids;
     boost::container::small_vector<PieceSpan, 8> spans;
 
     static PieceWriteState Open(std::string write_id, PieceWriteSpec spec,
                                 std::span<const Replica> allocated,
                                 uint64_t offset, uint64_t length,
-                                const UUID& writer) {
+                                const UUID& writer,
+                                std::chrono::system_clock::time_point now) {
         PieceWriteState state;
         state.write_id = std::move(write_id);
         state.spec = std::move(spec);
+        state.last_progress = now;
         state.replica_ids.reserve(allocated.size());
         for (const auto& replica : allocated) {
             state.replica_ids.push_back(replica.id());
@@ -81,6 +85,7 @@ struct PieceWriteState {
             .offset = offset,
             .length = length,
             .writer = writer,
+            .start_time = now,
             .completed = false,
         });
         return state;
@@ -89,12 +94,13 @@ struct PieceWriteState {
     ErrorCode Join(const UUID& client_id, std::string_view incoming_write_id,
                    uint64_t offset, uint64_t length,
                    const PieceWriteSpec& incoming_spec,
+                   std::chrono::system_clock::time_point now,
                    std::string_view key = {}) {
         if (write_id != incoming_write_id) {
             VLOG(1) << "PiecePut join rejected: write_id mismatch"
                     << ", key=" << key << ", active=" << write_id
                     << ", incoming=" << incoming_write_id;
-            return ErrorCode::OBJECT_ALREADY_EXISTS;
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
         }
         if (spec != incoming_spec) {
             VLOG(1) << "PiecePut join rejected: config mismatch"
@@ -105,7 +111,7 @@ struct PieceWriteState {
             VLOG(1) << "PiecePut join rejected: overlapping span"
                     << ", key=" << key << ", offset=" << offset
                     << ", size=" << length;
-            return ErrorCode::OBJECT_ALREADY_EXISTS;
+            return ErrorCode::INVALID_WRITE;
         }
         if (spans.size() >= kMaxSpans) {
             LOG(WARNING) << "PiecePut join rejected: span limit exceeded"
@@ -118,9 +124,36 @@ struct PieceWriteState {
             .offset = offset,
             .length = length,
             .writer = client_id,
+            .start_time = now,
             .completed = false,
         });
+        last_progress = now;
         return ErrorCode::OK;
+    }
+
+    // A round expires if any in-flight (uncompleted) span has exceeded the
+    // per-write timeout, or if the incomplete assembly has had no accepted
+    // start/commit progress for `timeout`.
+    bool IsExpired(std::chrono::system_clock::time_point now,
+                   std::chrono::seconds timeout) const noexcept {
+        for (const auto& span : spans) {
+            if (!span.completed && span.start_time + timeout <= now) {
+                return true;
+            }
+        }
+        return last_progress + timeout <= now;
+    }
+
+    // Anchor for delayed replica release so quarantine covers the latest write
+    // activity across all spans in this round.
+    std::chrono::system_clock::time_point ReleaseAnchor() const noexcept {
+        auto anchor = last_progress;
+        for (const auto& span : spans) {
+            if (span.start_time > anchor) {
+                anchor = span.start_time;
+            }
+        }
+        return anchor;
     }
 
     bool MatchesIncarnation(
@@ -133,25 +166,28 @@ struct PieceWriteState {
 
     tl::expected<FinishAction, ErrorCode> FinishSpan(
         const UUID& client_id, uint64_t offset, bool commit,
-        std::string_view key = {}) {
-        auto* span = FindSpanByOffset(offset);
-        if (span == nullptr) {
+        std::chrono::system_clock::time_point now, std::string_view key = {}) {
+        auto it = FindSpanByOffset(offset);
+        if (it == spans.end()) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (span->writer != client_id) {
+        if (it->writer != client_id) {
             VLOG(1) << "PiecePut finish rejected: illegal client"
                     << ", key=" << key << ", client_id=" << client_id
-                    << ", owner=" << span->writer;
+                    << ", owner=" << it->writer;
             return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
         }
-        if (span->completed) {
+        if (it->completed) {
             return tl::make_unexpected(ErrorCode::INVALID_WRITE);
         }
         if (!commit) {
-            return FinishAction::kAbort;
+            spans.erase(it);
+            return spans.empty() ? FinishAction::kAbort
+                                 : FinishAction::kPartial;
         }
-        span->completed = true;
-        completed_bytes += span->length;
+        it->completed = true;
+        completed_bytes += it->length;
+        last_progress = now;
         return completed_bytes == spec.total_size ? FinishAction::kComplete
                                                   : FinishAction::kPartial;
     }
@@ -206,13 +242,11 @@ struct PieceWriteState {
         return false;
     }
 
-    PieceSpan* FindSpanByOffset(uint64_t offset) noexcept {
-        for (auto& span : spans) {
-            if (span.offset == offset) {
-                return &span;
-            }
-        }
-        return nullptr;
+    boost::container::small_vector<PieceSpan, 8>::iterator FindSpanByOffset(
+        uint64_t offset) noexcept {
+        return std::find_if(
+            spans.begin(), spans.end(),
+            [offset](const PieceSpan& span) { return span.offset == offset; });
     }
 };
 

@@ -22,7 +22,6 @@
 #include <future>
 #include <iomanip>
 #include <limits>
-#include <map>
 #if defined(__linux__)
 #include <numa.h>
 #endif
@@ -5589,9 +5588,9 @@ struct Client::PiecePutPipeline {
 
         for (size_t index = 0; index < items.size(); ++index) {
             const auto& item = items[index];
-            const auto length = item.Validate();
+            const auto length = item.buffer.ValidatedTotalBytes();
             if (!length) {
-                results[index] = tl::unexpected(length.error());
+                results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
             batch.start_items.push_back(PiecePutStartItem{
@@ -5609,24 +5608,35 @@ struct Client::PiecePutPipeline {
             return batch;
         }
 
-        if (client.hot_cache_) {
-            std::vector<std::string> hot_keys;
-            hot_keys.reserve(batch.start_items.size());
-            for (const auto& start_item : batch.start_items) {
-                hot_keys.push_back(start_item.key);
-            }
-            client.hot_cache_->RemoveHotKeys(hot_keys);
-        }
-
         batch.request_config = client_config;
         if (batch.pending.size() != items.size() &&
             HasPerKeyConfigHints(client_config)) {
+            if (!client_config.HasValidKeyHints(items.size()) ||
+                (client_config.session_ids &&
+                 client_config.session_ids->size() != items.size())) {
+                batch.pending.clear();
+                batch.start_items.clear();
+                return batch;
+            }
             std::vector<size_t> active_indices;
             active_indices.reserve(batch.pending.size());
             for (const auto& p : batch.pending) {
                 active_indices.push_back(p.item_index);
             }
             batch.request_config = client_config.ForKeySubset(active_indices);
+        }
+
+        if (client.hot_cache_) {
+            std::vector<std::string> hot_keys;
+            hot_keys.reserve(batch.start_items.size());
+            for (const auto& start_item : batch.start_items) {
+                if (!start_item.key.empty()) {
+                    hot_keys.push_back(start_item.key);
+                }
+            }
+            if (!hot_keys.empty()) {
+                client.hot_cache_->RemoveHotKeys(hot_keys);
+            }
         }
         client.AttachBatchHcaAffinity(
             batch.request_config, batch.pending.size(),
@@ -5713,23 +5723,6 @@ struct Client::PiecePutPipeline {
     void Finish(std::span<const PutItem> items,
                 std::vector<PendingPiecePut>& pending,
                 std::vector<tl::expected<void, ErrorCode>>& results) {
-        struct RoundAbortState {
-            ErrorCode error{ErrorCode::OK};
-            size_t abort_sender_idx{0};
-        };
-        using RoundKey = std::pair<std::string_view, std::string_view>;
-        std::map<RoundKey, RoundAbortState> aborted_rounds;
-        for (size_t i = 0; i < pending.size(); ++i) {
-            const auto& p = pending[i];
-            if (!p.token.has_value() || p.error == ErrorCode::OK) {
-                continue;
-            }
-            const auto& item = items[p.item_index];
-            aborted_rounds.try_emplace(
-                RoundKey{item.key, item.target.write_id},
-                RoundAbortState{.error = p.error, .abort_sender_idx = i});
-        }
-
         std::vector<size_t> finish_idx;
         std::vector<PiecePutFinishRequest> finish_reqs;
         finish_idx.reserve(pending.size());
@@ -5739,31 +5732,14 @@ struct Client::PiecePutPipeline {
             if (!p.token.has_value()) {
                 continue;
             }
-            if (!aborted_rounds.empty()) {
-                const auto& item = items[p.item_index];
-                const auto it = aborted_rounds.find(
-                    RoundKey{item.key, item.target.write_id});
-                if (it != aborted_rounds.end()) {
-                    if (p.error == ErrorCode::OK) {
-                        p.error = it->second.error;
-                    }
-                    results[p.item_index] = tl::unexpected(p.error);
-                    if (i != it->second.abort_sender_idx) {
-                        continue;
-                    }
-                    finish_idx.push_back(i);
-                    finish_reqs.push_back(PiecePutFinishRequest{
-                        .token = std::move(*p.token),
-                        .commit = false,
-                    });
-                    continue;
-                }
+            const bool commit = (p.error == ErrorCode::OK);
+            if (!commit) {
+                results[p.item_index] = tl::unexpected(p.error);
             }
-
             finish_idx.push_back(i);
             finish_reqs.push_back(PiecePutFinishRequest{
                 .token = std::move(*p.token),
-                .commit = true,
+                .commit = commit,
             });
         }
         if (finish_reqs.empty()) {
@@ -5829,19 +5805,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     }
 
     const ReplicateConfig client_config = AttachHostId(config);
-    if (const auto validation = detail::ValidatePiecePutConfig(client_config);
-        !validation.ok()) {
-        LOG(WARNING) << "BatchPut(PiecePut) rejected config: "
-                     << validation.reason;
-        return std::vector<tl::expected<void, ErrorCode>>(
-            items.size(), tl::unexpected(validation.error));
-    }
-    if (!client_config.HasValidKeyHints(items.size()) ||
-        !client_config.ValidSessionIds(items.size())) {
-        return std::vector<tl::expected<void, ErrorCode>>(
-            items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
-    }
-
     return PiecePutPipeline{*this}.Run(items, client_config);
 }
 

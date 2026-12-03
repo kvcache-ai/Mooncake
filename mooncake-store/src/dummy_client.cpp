@@ -19,7 +19,6 @@
 #include "uds_transport.h"
 #include "common/result.h"
 #include "common/scoped_vlog_timer.h"
-#include "piece_put_validation.h"
 #include "rpc_types.h"
 #include "types.h"
 #include "default_config.h"
@@ -1957,16 +1956,6 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
     if (items.empty()) {
         return {};
     }
-    if (const auto validation = detail::ValidatePiecePutConfig(config);
-        !validation.ok()) {
-        LOG(WARNING) << "DummyClient::batch_put rejected config: "
-                     << validation.reason;
-        return std::vector<int>(items.size(), toInt(validation.error));
-    }
-    if (!config.HasValidKeyHints(items.size()) ||
-        !config.ValidSessionIds(items.size())) {
-        return std::vector<int>(items.size(), toInt(ErrorCode::INVALID_PARAMS));
-    }
 
     std::vector<int> results(items.size(), toInt(ErrorCode::INVALID_PARAMS));
     std::vector<size_t> active_indices;
@@ -1984,9 +1973,7 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
 
     for (size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
-        const auto length = item.Validate();
-        if (!length) {
-            results[i] = toInt(length.error());
+        if (!item.buffer.ValidatedTotalBytes()) {
             continue;
         }
 
@@ -2032,6 +2019,12 @@ std::vector<int> DummyClient::batch_put(std::span<const Client::PutItem> items,
     if (active_indices.size() != items.size() &&
         (config.group_ids || config.session_ids ||
          config.residency_affinity_ids || config.per_key_preferred_hca_names)) {
+        if (!config.HasValidKeyHints(items.size()) ||
+            (config.session_ids &&
+             config.session_ids->size() != items.size())) {
+            return std::vector<int>(items.size(),
+                                    toInt(ErrorCode::INVALID_PARAMS));
+        }
         subset_config = config.ForKeySubset(active_indices);
     }
     const ReplicateConfig& rpc_config = subset_config ? *subset_config : config;

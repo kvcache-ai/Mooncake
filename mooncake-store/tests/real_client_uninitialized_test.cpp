@@ -32,7 +32,7 @@ class RealClientUninitializedTest : public ::testing::Test {
         multi_sizes_.assign(keys_.size(), std::vector<size_t>{sizeof(data_)});
         put_items_.clear();
         put_items_.reserve(keys_.size());
-        for (const auto& key : keys_) {
+        for (const auto &key : keys_) {
             put_items_.push_back(Client::PutItem{
                 .key = key,
                 .buffer = {Slice{data_, sizeof(data_)}},

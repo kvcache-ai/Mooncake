@@ -7,6 +7,7 @@
 
 #include "master_service_test_fixture.h"
 #include "object_runtime_state.h"
+#include "rpc_service.h"
 
 namespace mooncake::test {
 namespace {
@@ -48,13 +49,20 @@ class PiecePutMasterTest : public MasterServiceTest {
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
     }
 
-    void BackdatePutStartTime(MasterService& svc, const std::string& key,
-                              std::chrono::seconds delta) {
+    void BackdatePieceWrite(MasterService& svc, const std::string& key,
+                            std::chrono::seconds delta) {
         auto hold = MasterServiceTestPeer::WriteObject(
             svc,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(hold.has_value());
         hold->metadata().put_start_time -= delta;
+        if (hold->state().piece_write) {
+            auto& pw = *hold->state().piece_write;
+            pw.last_progress -= delta;
+            for (auto& span : pw.spans) {
+                span.start_time -= delta;
+            }
+        }
     }
 
     void ExpectProbe(MasterService& svc, const std::string& key, bool expect) {
@@ -123,10 +131,29 @@ TEST_F(PiecePutMasterTest, ConflictsSpecMismatchesAndWrongClientAreRejected) {
     auto first = StartOne(service, target.client_id, MakePieceItem("kv", 0));
     ASSERT_TRUE(first);
 
+    // Overlapping span in the same round returns INVALID_WRITE; a competing
+    // active round with a different write_id returns
+    // UNAVAILABLE_IN_CURRENT_STATUS (retryable).
     ExpectErr(StartOne(service, other, MakePieceItem("kv", 2048)),
-              ErrorCode::OBJECT_ALREADY_EXISTS);
+              ErrorCode::INVALID_WRITE);
     ExpectErr(StartOne(service, other,
                        MakePieceItem("kv", 4096, 4096, 12288, "run-99")),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    // Competing in-flight ordinary PutStart also returns
+    // UNAVAILABLE_IN_CURRENT_STATUS (distinct from published
+    // OBJECT_ALREADY_EXISTS).
+    ASSERT_TRUE(service.PutStart(target.client_id, "kv-inflight",
+                                 TenantId::Default(), 4096, {}));
+    ExpectErr(StartOne(service, other,
+                       MakePieceItem("kv-inflight", 0, 4096, 4096, "run-1")),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    // Already-published COMPLETE object returns OBJECT_ALREADY_EXISTS.
+    ASSERT_TRUE(service.PutEnd(target.client_id, "kv-inflight",
+                               TenantId::Default(), ReplicaType::MEMORY));
+    ExpectErr(StartOne(service, other,
+                       MakePieceItem("kv-inflight", 0, 4096, 4096, "run-1")),
               ErrorCode::OBJECT_ALREADY_EXISTS);
 
     ReplicateConfig two_rep;
@@ -169,16 +196,16 @@ TEST_F(PiecePutMasterTest,
     ASSERT_TRUE(p0 && p0->replicas.size() == 1u);
 
     ExpectErr(StartOne(service, p0_id, MakePieceItem("kv", 0, 4096, 8192)),
-              ErrorCode::OBJECT_ALREADY_EXISTS);
+              ErrorCode::INVALID_WRITE);
     ExpectErr(StartOne(service, p1_id, MakePieceItem("kv", 0, 4096, 8192)),
-              ErrorCode::OBJECT_ALREADY_EXISTS);
+              ErrorCode::INVALID_WRITE);
     ExpectErr(StartOne(service, p0_id, MakePieceItem("kv", 0, 2048, 8192)),
-              ErrorCode::OBJECT_ALREADY_EXISTS);
+              ErrorCode::INVALID_WRITE);
 
     auto p1 = StartOne(service, p1_id, MakePieceItem("kv", 4096, 4096, 8192));
     ASSERT_TRUE(p1);
     ExpectErr(StartOne(service, p1_id, MakePieceItem("kv", 4096, 4096, 8192)),
-              ErrorCode::OBJECT_ALREADY_EXISTS);
+              ErrorCode::INVALID_WRITE);
 
     ASSERT_TRUE(FinishOne(service, p0_id, {p0->token, true}));
     ExpectErr(FinishOne(service, p0_id, {p0->token, true}),
@@ -188,13 +215,17 @@ TEST_F(PiecePutMasterTest,
               ErrorCode::INVALID_WRITE);
     ExpectErr(FinishOne(service, p1_id, {p1->token, false}),
               ErrorCode::INVALID_WRITE);
+    // Once published, any new PiecePutStart returns OBJECT_ALREADY_EXISTS.
+    ExpectErr(StartOne(service, p0_id, MakePieceItem("kv", 0, 4096, 8192)),
+              ErrorCode::OBJECT_ALREADY_EXISTS);
 }
 
 TEST_F(PiecePutMasterTest,
-       AbortDiscardsWholeRoundAndLateFailureDoesNotUndoConfirmedSpan) {
+       SingleSpanRollbackPreservesPeersAndEmptyRoundDiscards) {
     MasterService service;
     const auto target = PrepareSimpleSegment(service);
     const UUID other = generate_uuid();
+    const UUID replacement = generate_uuid();
 
     // Confirmed span rejects late failure without aborting; peer can still
     // publish.
@@ -208,21 +239,39 @@ TEST_F(PiecePutMasterTest,
     ASSERT_TRUE(FinishOne(service, other, {b->token, true}));
     EXPECT_TRUE(service.GetReplicaList("kv1", TenantId::Default()).has_value());
 
-    // Aborting an unfinished span discards the round; fresh write_id reuses
-    // key.
+    // Rolling back one uncompleted span removes only that span: A's committed
+    // span survives, the key stays hidden, and another producer (or B retrying)
+    // can fill the rolled-back range and publish the object.
     auto c = StartOne(service, target.client_id,
                       MakePieceItem("kv2", 0, 4096, 8192));
     auto d = StartOne(service, other, MakePieceItem("kv2", 4096, 4096, 8192));
     ASSERT_TRUE(c && d);
+    ASSERT_TRUE(FinishOne(service, target.client_id, {c->token, true}));
     ASSERT_TRUE(FinishOne(service, other, {d->token, false}));
-    ExpectErr(FinishOne(service, target.client_id, {c->token, true}),
-              ErrorCode::OBJECT_NOT_FOUND);
+    ExpectProbe(service, "kv2", false);
+    ExpectErr(FinishOne(service, other, {d->token, true}),
+              ErrorCode::INVALID_PARAMS);
+
+    auto d_refill =
+        StartOne(service, replacement, MakePieceItem("kv2", 4096, 4096, 8192));
+    ASSERT_TRUE(d_refill);
+    EXPECT_EQ(d_refill->replicas[0].id, c->replicas[0].id);
+    ASSERT_TRUE(FinishOne(service, replacement, {d_refill->token, true}));
+    EXPECT_TRUE(service.GetReplicaList("kv2", TenantId::Default()).has_value());
+
+    // Rolling back the only remaining span discards the whole round; a fresh
+    // write_id can immediately reuse the key.
+    auto solo = StartOne(service, target.client_id,
+                         MakePieceItem("kv3", 0, 4096, 8192));
+    ASSERT_TRUE(solo);
+    ASSERT_TRUE(FinishOne(service, target.client_id, {solo->token, false}));
+    EXPECT_FALSE(ReadObj(service, "kv3").has_value());
 
     auto fresh = StartOne(service, target.client_id,
-                          MakePieceItem("kv2", 0, 8192, 8192, "attempt-2"));
+                          MakePieceItem("kv3", 0, 8192, 8192, "attempt-2"));
     ASSERT_TRUE(fresh &&
                 FinishOne(service, target.client_id, {fresh->token, true}));
-    EXPECT_TRUE(service.GetReplicaList("kv2", TenantId::Default()).has_value());
+    EXPECT_TRUE(service.GetReplicaList("kv3", TenantId::Default()).has_value());
 }
 
 TEST_F(PiecePutMasterTest,
@@ -314,7 +363,7 @@ TEST_F(PiecePutMasterTest,
     ASSERT_TRUE(StartOne(service, target.client_id,
                          MakePieceItem("kv-same", 0, 4096, 8192, "run-1")));
     ASSERT_NO_FATAL_FAILURE(
-        BackdatePutStartTime(service, "kv-same", std::chrono::seconds(2)));
+        BackdatePieceWrite(service, "kv-same", std::chrono::seconds(2)));
     ExpectErr(StartOne(service, target.client_id,
                        MakePieceItem("kv-same", 4096, 4096, 8192, "run-1")),
               ErrorCode::LEASE_EXPIRED);
@@ -323,7 +372,7 @@ TEST_F(PiecePutMasterTest,
                         MakePieceItem("kv-own", 0, 4096, 8192, "run-1"));
     ASSERT_TRUE(own);
     ASSERT_NO_FATAL_FAILURE(
-        BackdatePutStartTime(service, "kv-own", std::chrono::seconds(2)));
+        BackdatePieceWrite(service, "kv-own", std::chrono::seconds(2)));
     ExpectErr(FinishOne(service, target.client_id, {own->token, true}),
               ErrorCode::LEASE_EXPIRED);
 
@@ -333,18 +382,181 @@ TEST_F(PiecePutMasterTest,
                        MakePieceItem("kv-reclaim", 0, 4096, 8192, "run-1"));
     ASSERT_TRUE(r1);
     ASSERT_NO_FATAL_FAILURE(
-        BackdatePutStartTime(service, "kv-reclaim", std::chrono::seconds(2)));
+        BackdatePieceWrite(service, "kv-reclaim", std::chrono::seconds(2)));
     auto r2 = StartOne(service, target.client_id,
                        MakePieceItem("kv-reclaim", 0, 4096, 8192, "run-2"));
     ASSERT_TRUE(r2);
     ASSERT_NO_FATAL_FAILURE(
-        BackdatePutStartTime(service, "kv-reclaim", std::chrono::seconds(2)));
+        BackdatePieceWrite(service, "kv-reclaim", std::chrono::seconds(2)));
     ExpectErr(FinishOne(service, target.client_id, {r1->token, true}),
               ErrorCode::INVALID_VERSION);
 
     auto r3 = StartOne(service, target.client_id,
                        MakePieceItem("kv-reclaim", 0, 8192, 8192, "run-3"));
     ASSERT_TRUE(r3 && FinishOne(service, target.client_id, {r3->token, true}));
+}
+
+TEST_F(PiecePutMasterTest,
+       PerSpanTimeoutAdvancesWithProgressAndExpiresStalledSpan) {
+    MasterServiceConfig cfg;
+    cfg.put_start_discard_timeout_sec = 2;
+    cfg.put_start_release_timeout_sec = 30;
+    MasterService service(cfg);
+    const auto target = PrepareSimpleSegment(service);
+    const UUID p1_id = generate_uuid(), p2_id = generate_uuid();
+
+    // 1) Progressing round outlives initial put_start_time: A commits at t=0,
+    // B joins and commits at t=1s, C joins at t=2s (past original
+    // put_start_time + 2s, within 2s of B's progress) -> publishes cleanly.
+    auto a = StartOne(service, target.client_id,
+                      MakePieceItem("kv-prog", 0, 4096, 12288, "prog-1"));
+    ASSERT_TRUE(a && FinishOne(service, target.client_id, {a->token, true}));
+    ASSERT_NO_FATAL_FAILURE(
+        BackdatePieceWrite(service, "kv-prog", std::chrono::seconds(1)));
+
+    auto b = StartOne(service, p1_id,
+                      MakePieceItem("kv-prog", 4096, 4096, 12288, "prog-1"));
+    ASSERT_TRUE(b && FinishOne(service, p1_id, {b->token, true}));
+    // Shift original put_start_time past 2s while keeping B's progress at 1s.
+    {
+        auto hold = MasterServiceTestPeer::WriteObject(
+            service, MasterServiceTestPeer::ObjectIdentity{TenantId::Default(),
+                                                           "kv-prog"});
+        ASSERT_TRUE(hold.has_value());
+        hold->metadata().put_start_time -= std::chrono::seconds(2);
+        hold->state().piece_write->last_progress -= std::chrono::seconds(1);
+    }
+
+    auto c = StartOne(service, p2_id,
+                      MakePieceItem("kv-prog", 8192, 4096, 12288, "prog-1"));
+    ASSERT_TRUE(c && FinishOne(service, p2_id, {c->token, true}));
+    EXPECT_TRUE(
+        service.GetReplicaList("kv-prog", TenantId::Default()).has_value());
+
+    // 2) An individual uncompleted span expires on its own start_time even
+    // when another producer recently committed.
+    auto stalled = StartOne(service, target.client_id,
+                            MakePieceItem("kv-stall", 0, 4096, 12288, "st-1"));
+    ASSERT_TRUE(stalled);
+    auto peer = StartOne(service, p1_id,
+                         MakePieceItem("kv-stall", 4096, 4096, 12288, "st-1"));
+    ASSERT_TRUE(peer && FinishOne(service, p1_id, {peer->token, true}));
+    {
+        auto hold = MasterServiceTestPeer::WriteObject(
+            service, MasterServiceTestPeer::ObjectIdentity{TenantId::Default(),
+                                                           "kv-stall"});
+        ASSERT_TRUE(hold.has_value());
+        // Age only the uncompleted span A past discard_timeout; last_progress
+        // remains fresh from peer B.
+        hold->state().piece_write->spans[0].start_time -=
+            std::chrono::seconds(3);
+    }
+    ExpectErr(StartOne(service, p2_id,
+                       MakePieceItem("kv-stall", 8192, 4096, 12288, "st-1")),
+              ErrorCode::LEASE_EXPIRED);
+    EXPECT_FALSE(ReadObj(service, "kv-stall").has_value());
+}
+
+TEST_F(PiecePutMasterTest,
+       RpcServiceBoundaryRejectsMalformedRequestsWithoutAbortingMaster) {
+    WrappedMasterServiceConfig cfg;
+    cfg.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
+    cfg.enable_metric_reporting = false;
+    WrappedMasterService wrapped(cfg);
+    const UUID cid = generate_uuid();
+    Segment seg;
+    seg.id = generate_uuid();
+    seg.name = "rpc_seg";
+    seg.base = 0x600000000ULL;
+    seg.size = 64 * 1024 * 1024;
+    seg.te_endpoint = "127.0.0.1:18061";
+    seg.protocol = "tcp";
+    ASSERT_TRUE(wrapped.MountSegment(seg, cid).has_value());
+
+    // Out-of-bounds size and offset rejected cleanly without crashing master.
+    auto oob_res = wrapped.BatchPiecePutStart(
+        cid, "default",
+        {
+            MakePieceItem("bad-size", 0, 100000, 4096, "w1"),
+            MakePieceItem("bad-off", 8192, 4096, 4096, "w1"),
+        },
+        {});
+    ASSERT_EQ(oob_res.size(), 2u);
+    ExpectErr(oob_res[0], ErrorCode::INVALID_PARAMS);
+    ExpectErr(oob_res[1], ErrorCode::INVALID_PARAMS);
+
+    // Mismatched per-key hints rejected upfront without leaking item 0.
+    ReplicateConfig bad_hints;
+    bad_hints.group_ids = std::vector<std::string>{"only-one"};
+    auto hint_res = wrapped.BatchPiecePutStart(
+        cid, "default",
+        {
+            MakePieceItem("leak-check-0", 0, 4096, 4096, "w1"),
+            MakePieceItem("leak-check-1", 0, 4096, 4096, "w1"),
+        },
+        bad_hints);
+    ASSERT_EQ(hint_res.size(), 2u);
+    ExpectErr(hint_res[0], ErrorCode::INVALID_PARAMS);
+    ExpectErr(hint_res[1], ErrorCode::INVALID_PARAMS);
+    // Item 0 was not leaked, so a subsequent valid request opens cleanly.
+    auto retry_res = wrapped.BatchPiecePutStart(
+        cid, "default", {MakePieceItem("leak-check-0", 0, 4096, 4096, "w2")},
+        {});
+    ASSERT_EQ(retry_res.size(), 1u);
+    ASSERT_TRUE(retry_res[0].has_value());
+    ASSERT_TRUE(
+        wrapped
+            .BatchPiecePutFinish(cid, "default", {{retry_res[0]->token, false}})
+            .front()
+            .has_value());
+
+    // Unsupported config options rejected cleanly at RPC boundary.
+    ReplicateConfig same_node, zero_rep, dfs_rep;
+    same_node.prefer_alloc_in_same_node = true;
+    zero_rep.replica_num = 0;
+    dfs_rep.dfs_replica_num = 1;
+    ExpectErr(wrapped
+                  .BatchPiecePutStart(
+                      cid, "default",
+                      {MakePieceItem("cfg-1", 0, 4096, 4096, "w1")}, same_node)
+                  .front(),
+              ErrorCode::NOT_SUPPORTED);
+    ExpectErr(wrapped
+                  .BatchPiecePutStart(
+                      cid, "default",
+                      {MakePieceItem("cfg-2", 0, 4096, 4096, "w1")}, zero_rep)
+                  .front(),
+              ErrorCode::INVALID_PARAMS);
+    ExpectErr(wrapped
+                  .BatchPiecePutStart(
+                      cid, "default",
+                      {MakePieceItem("cfg-3", 0, 4096, 4096, "w1")}, dfs_rep)
+                  .front(),
+              ErrorCode::NOT_SUPPORTED);
+
+    // Mixed valid + invalid batch isolates the bad item.
+    auto mixed = wrapped.BatchPiecePutStart(
+        cid, "default",
+        {
+            MakePieceItem("mixed-good", 0, 4096, 4096, "w1"),
+            MakePieceItem("mixed-bad", 2048, 4096, 4096, "w1"),
+        },
+        {});
+    ASSERT_EQ(mixed.size(), 2u);
+    ASSERT_TRUE(mixed[0].has_value());
+    ExpectErr(mixed[1], ErrorCode::INVALID_PARAMS);
+
+    // Malformed finish token is rejected cleanly while valid peer finishes.
+    auto fin = wrapped.BatchPiecePutFinish(
+        cid, "default",
+        {
+            {WriteToken{"", {0, 4096, "w1"}, {1}, 0}, true},
+            {mixed[0]->token, true},
+        });
+    ASSERT_EQ(fin.size(), 2u);
+    ExpectErr(fin[0], ErrorCode::INVALID_PARAMS);
+    ASSERT_TRUE(fin[1].has_value());
+    EXPECT_TRUE(wrapped.ExistKey("mixed-good").value_or(false));
 }
 
 TEST_F(PiecePutMasterTest, ConcurrentProducersAssembleOneObject) {

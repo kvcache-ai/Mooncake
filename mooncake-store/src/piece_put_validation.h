@@ -7,13 +7,36 @@
 #include <vector>
 
 #include "replica.h"
+#include "rpc_types.h"
 #include "types.h"
 
-// Pure client-side pre-RPC capability, config, and allocated-replica
+// Pure RPC-boundary (config/item/finish) and client-local (capability/replica)
 // validation helpers for PiecePut. Kept in an internal header so these rules
-// stay decoupled from RPC/transfer orchestration and can be unit tested
-// directly.
+// stay decoupled from MasterService and transfer orchestration and can be unit
+// tested directly.
 namespace mooncake::detail {
+
+inline ErrorCode ValidatePiecePutStartItem(
+    const PiecePutStartItem& item) noexcept {
+    if (item.key.empty() ||
+        item.target.ValidateBounds(item.size) != ErrorCode::OK) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
+}
+
+inline ErrorCode ValidatePiecePutFinishRequest(
+    const PiecePutFinishRequest& request) noexcept {
+    const auto& token = request.token;
+    const auto& target = token.target;
+    if (token.key.empty() || target.write_id.empty() ||
+        target.write_id.size() > kMaxPieceWriteIdLength ||
+        target.total_size == 0 || target.offset >= target.total_size ||
+        token.replica_ids.empty()) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
+}
 
 struct PiecePutConfigValidation {
     ErrorCode error{ErrorCode::OK};

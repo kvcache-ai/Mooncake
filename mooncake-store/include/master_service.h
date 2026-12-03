@@ -1570,7 +1570,8 @@ class MasterService {
                         const PiecePutFinishRequest& request,
                         const TenantId& tenant_id)
         -> tl::expected<void, ErrorCode>;
-    void DiscardPieceWriteReplicasLocked(ObjectMetadata& metadata,
+    void DiscardPieceWriteReplicasLocked(const std::string& key,
+                                         ObjectMetadata& metadata,
                                          route::ObjectState& state);
     void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
     void FinishWritePublicationLocked(MetadataAccessorRW& accessor,

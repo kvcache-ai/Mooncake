@@ -6683,10 +6683,10 @@ RealClient::batch_get_into_dummy_helper(
 template <typename ResultT, typename Fn>
 std::vector<tl::expected<ResultT, ErrorCode>>
 RealClient::WithMappedDummyMultiBuffers(
-    const UUID& client_id, int32_t device_id,
-    const std::vector<std::string>& keys,
-    const std::vector<std::vector<uint64_t>>& dummy_all_buffers,
-    const std::vector<std::vector<size_t>>& all_sizes, Fn&& fn) {
+    const UUID &client_id, int32_t device_id,
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes, Fn &&fn) {
 #ifdef USE_ASCEND_DIRECT
     if (!ContextManager::getInstance().setCurrentContextByPhysicalId(
             device_id)) {
@@ -6729,18 +6729,18 @@ RealClient::batch_put_from_multi_buffers_dummy_helper(
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
     return WithMappedDummyMultiBuffers<void>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void*>>& real_buffers) {
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
             return batch_put_from_multi_buffers_internal(keys, real_buffers,
                                                          all_sizes, config);
         });
 }
 
 std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
-    const std::vector<std::string>& keys,
-    const std::vector<std::vector<uint64_t>>& dummy_all_buffers,
-    const std::vector<std::vector<size_t>>& all_sizes,
-    const std::vector<PieceTarget>& targets, const ReplicateConfig& config,
-    int32_t device_id, const UUID& client_id) {
+    const std::vector<std::string> &keys,
+    const std::vector<std::vector<uint64_t>> &dummy_all_buffers,
+    const std::vector<std::vector<size_t>> &all_sizes,
+    const std::vector<PieceTarget> &targets, const ReplicateConfig &config,
+    int32_t device_id, const UUID &client_id) {
     if (keys.size() != dummy_all_buffers.size() ||
         keys.size() != all_sizes.size() || keys.size() != targets.size()) {
         return std::vector<tl::expected<void, ErrorCode>>(
@@ -6751,7 +6751,7 @@ std::vector<tl::expected<void, ErrorCode>> RealClient::batch_put_dummy_helper(
     }
     return WithMappedDummyMultiBuffers<void>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void*>>& real_buffers) {
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
             std::vector<Client::PutItem> put_items;
             put_items.reserve(keys.size());
             for (size_t i = 0; i < keys.size(); ++i) {
@@ -6902,7 +6902,7 @@ RealClient::batch_upsert_from_multi_buffers_dummy_helper(
     const ReplicateConfig &config, int32_t device_id, const UUID &client_id) {
     return WithMappedDummyMultiBuffers<void>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void*>>& real_buffers) {
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
             return batch_upsert_from_multi_buffers_internal(keys, real_buffers,
                                                             all_sizes, config);
         });
@@ -6916,7 +6916,7 @@ RealClient::batch_get_into_multi_buffers_dummy_helper(
     bool prefer_alloc_in_same_node, int32_t device_id, const UUID &client_id) {
     return WithMappedDummyMultiBuffers<int64_t>(
         client_id, device_id, keys, dummy_all_buffers, all_sizes,
-        [&](const std::vector<std::vector<void*>>& real_buffers) {
+        [&](const std::vector<std::vector<void *>> &real_buffers) {
             return batch_get_into_multi_buffers_internal(
                 keys, real_buffers, all_sizes, prefer_alloc_in_same_node);
         });
@@ -7586,7 +7586,7 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
 }
 
 std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
-                                       const ReplicateConfig& config) {
+                                       const ReplicateConfig &config) {
     if (items.empty()) {
         return {};
     }
@@ -7598,8 +7598,8 @@ std::vector<int> RealClient::batch_put(std::span<const Client::PutItem> items,
     auto internal_results =
         execute_timed_operation<std::vector<tl::expected<void, ErrorCode>>>(
             [&]() { return client_->BatchPut(items, config); },
-            [](const auto&) { return true; },
-            [&](uint64_t latency_us, const auto& ret) {
+            [](const auto &) { return true; },
+            [&](uint64_t latency_us, const auto &ret) {
                 client_->ObserveTransferOperation(
                     TransferOperationKind::kWrite, "batch_put",
                     sum_successful_item_sizes(ret, items), latency_us);

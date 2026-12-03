@@ -65,20 +65,39 @@ TEST(PiecePutValidationTest, ItemAndReplicaValidation) {
     SliceBuffer multi{{Slice{buf, 8}, Slice{buf + 8, 8}}};
     EXPECT_EQ(multi.ValidatedTotalBytes(), std::optional<uint64_t>(16u));
     EXPECT_EQ(multi.ZeroBasedOffsets(), (std::vector<uint64_t>{0u, 8u}));
-
-    Client::PutItem item{"k", multi, {0, 16, "w1"}};
-    EXPECT_EQ(item.Validate(), (tl::expected<uint64_t, ErrorCode>(16u)));
-    auto oob = item;
-    oob.target.offset = 8;
-    EXPECT_EQ(oob.Validate().error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(SliceBuffer{}.ValidatedTotalBytes().has_value());
+    EXPECT_FALSE(
+        (SliceBuffer{{Slice{nullptr, 8}}}).ValidatedTotalBytes().has_value());
+    EXPECT_FALSE(
+        (SliceBuffer{{Slice{buf, 0}}}).ValidatedTotalBytes().has_value());
 
     const std::string long_id(kMaxPieceWriteIdLength + 1, 'x');
-    auto overlong = item;
-    overlong.target.write_id = long_id;
-    EXPECT_EQ(overlong.Validate().error(), ErrorCode::INVALID_PARAMS);
-    auto empty_key = item;
-    empty_key.key.clear();
-    EXPECT_EQ(empty_key.Validate().error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(detail::ValidatePiecePutStartItem({"k", 16, {0, 16, "w1"}}),
+              ErrorCode::OK);
+    EXPECT_EQ(detail::ValidatePiecePutStartItem({"", 16, {0, 16, "w1"}}),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(detail::ValidatePiecePutStartItem({"k", 100000, {0, 16, "w1"}}),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(detail::ValidatePiecePutStartItem({"k", 16, {32, 16, "w1"}}),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(detail::ValidatePiecePutStartItem({"k", 16, {0, 16, long_id}}),
+              ErrorCode::INVALID_PARAMS);
+
+    const WriteToken valid_token{"k", {0, 16, "w1"}, {1}, 0};
+    EXPECT_EQ(detail::ValidatePiecePutFinishRequest({valid_token, true}),
+              ErrorCode::OK);
+    EXPECT_EQ(
+        detail::ValidatePiecePutFinishRequest({{"", {0, 16, "w1"}, {1}, 0}}),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(
+        detail::ValidatePiecePutFinishRequest({{"k", {0, 16, "w1"}, {}, 0}}),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(
+        detail::ValidatePiecePutFinishRequest({{"k", {16, 16, "w1"}, {1}, 0}}),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(detail::ValidatePiecePutFinishRequest(
+                  {{"k", {0, 16, long_id}, {1}, 0}}),
+              ErrorCode::INVALID_PARAMS);
 
     Replica::Descriptor tcp_rep, disk_rep;
     tcp_rep.id = 1;
