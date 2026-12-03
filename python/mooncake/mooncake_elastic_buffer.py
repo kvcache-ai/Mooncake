@@ -1,8 +1,10 @@
 import os
 import socket
 import threading
+import time
 import warnings
-from contextlib import contextmanager, nullcontext
+from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
@@ -456,7 +458,9 @@ class ElasticBuffer:
     _store_collectives: Optional[TCPStoreCollectives] = None
     _ft_state: str = "ACTIVE"
     _recovery_epoch: int = 0
-    _inflight_launches: int = 0
+    _launches = None
+    _launch_waiters = 0
+    _native_combine_checks_fault = False
     _transition_lock = nullcontext()
     _launch_done: Optional[threading.Condition] = None
 
@@ -873,8 +877,7 @@ class ElasticBuffer:
             # One transport, so nothing to agree on.
             if required_transport not in (None, "ipc"):
                 raise RuntimeError(
-                    f"XPU ElasticBuffer cannot join a {required_transport!r} "
-                    "membership"
+                    f"XPU ElasticBuffer cannot join a {required_transport!r} membership"
                 )
             return "ipc"
         nccl_available = bool(ep.has_nccl_device_support())
@@ -945,6 +948,9 @@ class ElasticBuffer:
         )
 
     def _refresh_topology_from_runtime(self) -> None:
+        self._native_combine_checks_fault = bool(
+            getattr(type(self.runtime), "_combine_checks_fault", False)
+        )
         self.num_rdma_ranks, self.num_nvlink_ranks = (
             self.runtime.get_physical_domain_size()
         )
@@ -957,7 +963,8 @@ class ElasticBuffer:
     def _initialize_fault_state(self) -> None:
         self._transition_lock = threading.RLock()
         self._launch_done = threading.Condition(self._transition_lock)
-        self._inflight_launches = 0
+        self._launches = deque()
+        self._launch_waiters = 0
         self._ft_state = "ACTIVE"
         self._recovery_epoch = 0
         self._reset_fault_masks()
@@ -975,10 +982,18 @@ class ElasticBuffer:
         if self.runtime is None:
             raise RuntimeError("ElasticBuffer has been destroyed")
 
-    @contextmanager
-    def _launch_guard(self, runtime, operation, handle, generation, epoch):
-        transition_lock = self._transition_lock
-        with transition_lock:
+    @property
+    def _inflight_launches(self):
+        return len(self._launches) if self._launches is not None else 0
+
+    def _begin_launch(self, runtime, operation, handle, generation, epoch):
+        # deque append/pop are atomic C operations. Transitions first close the
+        # Python state gate, then wait for all previously admitted launches.
+        launches = self._launches
+        if launches is None:  # Objects constructed by older/mock runtimes.
+            launches = self.__dict__.setdefault("_launches", deque())
+        launches.append(None)
+        try:
             self._check_data_path()
             if (
                 self.runtime is not runtime
@@ -990,14 +1005,28 @@ class ElasticBuffer:
                 )
             if handle is not None:
                 self._validate_handle_generation(handle)
-            self._inflight_launches += 1
+        except BaseException:
+            self._end_launch(launches)
+            raise
+        return launches
+
+    def _end_launch(self, launches):
+        launches.pop()
+        if self._launch_waiters and not launches:
+            with self._transition_lock:
+                self._launch_done.notify_all()
+
+    def _wait_for_launches(self):
+        if self._launch_done is None:
+            while self._inflight_launches:
+                time.sleep(0.001)
+            return
+        self._launch_waiters += 1
         try:
-            yield
+            while self._inflight_launches:
+                self._launch_done.wait()
         finally:
-            with transition_lock:
-                self._inflight_launches -= 1
-                if self._launch_done is not None:
-                    self._launch_done.notify_all()
+            self._launch_waiters -= 1
 
     def _validate_handle_generation(self, handle: EPHandle) -> None:
         handle_generation = getattr(handle, "_generation", None)
@@ -1181,8 +1210,7 @@ class ElasticBuffer:
                 raise RuntimeError("ElasticBuffer cannot recover in its current state")
             runtime = self.runtime
             self._ft_state = "RECOVERING"
-            while self._inflight_launches:
-                self._launch_done.wait()
+            self._wait_for_launches()
             if self.runtime is not runtime or self._ft_state != "RECOVERING":
                 raise RuntimeError("ElasticBuffer recovery was interrupted")
             alive_so_mask = 0
@@ -1260,6 +1288,7 @@ class ElasticBuffer:
             self._pending_membership = None
             self._active = False
             self._ft_state = "DESTROYED"
+            self._wait_for_launches()
         if candidate is not None:
             candidate.abort_and_destroy()
         self._abort_runtime(runtime)
@@ -1681,8 +1710,7 @@ class ElasticBuffer:
         error = ""
         if not self.runtime.rdma_available():
             error = (
-                "this build lacks the XPU verbs path (rdma-core with "
-                "ibv_reg_dmabuf_mr)"
+                "this build lacks the XPU verbs path (rdma-core with ibv_reg_dmabuf_mr)"
             )
         else:
             try:
@@ -2255,8 +2283,7 @@ class ElasticBuffer:
                 with self._transition_lock:
                     check_pending()
                     self._active = False
-                    while self._inflight_launches:
-                        self._launch_done.wait()
+                    self._wait_for_launches()
                     check_pending()
                 torch.cuda.synchronize()
                 old_collectives.barrier("membership-old-drained")
@@ -2276,7 +2303,8 @@ class ElasticBuffer:
                         candidate_state["_pending_membership"] = prepared
                         candidate_state["_transition_lock"] = self._transition_lock
                         candidate_state["_launch_done"] = self._launch_done
-                        candidate_state["_inflight_launches"] = self._inflight_launches
+                        candidate_state["_launches"] = self._launches
+                        candidate_state["_launch_waiters"] = self._launch_waiters
                         self.__dict__.update(candidate_state)
                         target_collectives = self._store_collectives
                         installed = True
@@ -2805,12 +2833,10 @@ class ElasticBuffer:
         Optional[EPHandle],
         EventOverlap,
     ]:
-        transition_lock = self._transition_lock
-        with transition_lock:
-            self._check_data_path()
-            runtime = self.runtime
-            generation = self._generation
-            recovery_epoch = self._recovery_epoch
+        self._check_data_path()
+        runtime = self.runtime
+        generation = self._generation
+        recovery_epoch = self._recovery_epoch
         if handle is not None:
             self._validate_handle_generation(handle)
             if topk_idx is not None or topk_weights is not None:
@@ -2869,6 +2895,7 @@ class ElasticBuffer:
         hidden = int(x_data.shape[1])
         num_topk = int(topk_idx.shape[1])
         num_local_experts = num_experts // self.num_ranks
+        num_scaleup_ranks = self.num_scaleup_ranks
         max_num_recv_tokens = num_max_tokens_per_rank * self.num_ranks
         num_recv_tokens = (
             int(handle.recv_src_metadata.shape[0])
@@ -3007,9 +3034,10 @@ class ElasticBuffer:
                 device=x_data.device,
             )
         )
-        with self._launch_guard(
+        launches = self._begin_launch(
             runtime, "dispatch", handle, generation, recovery_epoch
-        ):
+        )
+        try:
             event = runtime.dispatch(
                 x_data.data_ptr(),
                 x_data.element_size(),
@@ -3045,29 +3073,8 @@ class ElasticBuffer:
                 0 if recv_topk_weights is None else recv_topk_weights.data_ptr(),
                 recv_src_metadata.data_ptr(),
             )
-        fault_query = getattr(runtime, "query_fault_status", None)
-        if fault_query is not None:
-            if async_with_compute_stream and do_cpu_sync:
-                _wait_native_event_on_current_stream(event)
-            # CPU psum reads require completion; the async path must not wait.
-            if do_cpu_sync and torch.cuda.is_available():
-                torch.cuda.current_stream(self._device_index).synchronize()
-        faulted = False
-        with transition_lock:
-            if fault_query is not None:
-                if self.runtime is not runtime:
-                    raise RuntimeError(
-                        "ElasticBuffer changed while dispatch was running"
-                    )
-                faulted = bool(fault_query()[0])
-                if faulted and self._ft_state in (
-                    "ACTIVE",
-                    "DEGRADED",
-                    "PARKED",
-                ):
-                    self._ft_state = "FAULTED"
-            if not faulted:
-                self._check_data_path()
+            faulted = False
+            if not do_cpu_sync:
                 if (
                     self.runtime is not runtime
                     or self._generation != generation
@@ -3076,7 +3083,68 @@ class ElasticBuffer:
                     raise RuntimeError(
                         "ElasticBuffer changed while dispatch was running"
                     )
+                fault_query = getattr(runtime, "query_fault_status", None)
+                faulted = fault_query is not None and bool(fault_query()[0])
+                if not faulted:
+                    self._check_data_path()
+                    if (
+                        self.runtime is not runtime
+                        or self._generation != generation
+                        or self._recovery_epoch != recovery_epoch
+                    ):
+                        raise RuntimeError(
+                            "ElasticBuffer changed while dispatch was running"
+                        )
+        finally:
+            self._end_launch(launches)
+
+        if do_cpu_sync:
+            if async_with_compute_stream:
+                _wait_native_event_on_current_stream(event)
+            if torch.cuda.is_available():
+                torch.cuda.current_stream(self._device_index).synchronize()
+            # Protect only the native fault-state read; never hold the gate
+            # while waiting for GPU work or copying tensors to the CPU.
+            launches.append(None)
+            try:
+                if (
+                    self.runtime is not runtime
+                    or self._generation != generation
+                    or self._recovery_epoch != recovery_epoch
+                    or not self._active
+                    or self._ft_state not in ("ACTIVE", "DEGRADED", "FAULTED")
+                ):
+                    raise RuntimeError(
+                        "ElasticBuffer changed while dispatch was running"
+                    )
+                fault_query = getattr(runtime, "query_fault_status", None)
+                faulted = fault_query is not None and bool(fault_query()[0])
+                if (
+                    self.runtime is not runtime
+                    or self._generation != generation
+                    or self._recovery_epoch != recovery_epoch
+                    or not self._active
+                    or self._ft_state not in ("ACTIVE", "DEGRADED", "FAULTED")
+                ):
+                    raise RuntimeError(
+                        "ElasticBuffer changed while dispatch was running"
+                    )
+                if not faulted:
+                    self._check_data_path()
+            finally:
+                self._end_launch(launches)
         if faulted:
+            with self._transition_lock:
+                if (
+                    self.runtime is not runtime
+                    or self._generation != generation
+                    or self._recovery_epoch != recovery_epoch
+                    or self._ft_state not in ("ACTIVE", "DEGRADED", "FAULTED", "PARKED")
+                ):
+                    raise RuntimeError(
+                        "ElasticBuffer changed while dispatch was running"
+                    )
+                self._ft_state = "FAULTED"
             empty_x = recv_x[:0]
             if recv_x_scales is not None:
                 empty_x = (empty_x, recv_x_scales[:0])
@@ -3095,18 +3163,9 @@ class ElasticBuffer:
 
         num_recv_tokens_per_expert_list: List[int] = []
         if do_cpu_sync:
-            # With async_with_compute_stream the dispatch kernels run on the
-            # communication stream, but .cpu() copies on the compute stream. Make
-            # the compute stream wait for the dispatch so the copy reads the
-            # final counts. This makes do_cpu_sync=True effectively synchronous:
-            # for overlap, pass do_cpu_sync=False or a cached handle.
-            if async_with_compute_stream and fault_query is None:
-                _wait_native_event_on_current_stream(event)
             scaleup_psum_cpu = psum_num_recv_tokens_per_scaleup_rank.cpu()
             expert_psum_cpu = full_psum_num_recv_tokens_per_expert.cpu()
-            actual_num_recv_tokens = int(
-                scaleup_psum_cpu[self.num_scaleup_ranks - 1].item()
-            )
+            actual_num_recv_tokens = int(scaleup_psum_cpu[num_scaleup_ranks - 1].item())
             actual_num_output_tokens = actual_num_recv_tokens
 
             def _align_count(value: int) -> int:
@@ -3204,19 +3263,11 @@ class ElasticBuffer:
         num_sms: Optional[int] = None,
         async_with_compute_stream: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap]:
-        with self._transition_lock:
-            fault_query = getattr(self.runtime, "query_fault_status", None)
-            if (
-                fault_query is not None
-                and fault_query()[0]
-                and self._ft_state in ("ACTIVE", "DEGRADED", "PARKED")
-            ):
-                self._ft_state = "FAULTED"
-            self._check_data_path()
-            self._validate_handle_generation(handle)
-            runtime = self.runtime
-            generation = self._generation
-            recovery_epoch = self._recovery_epoch
+        self._check_data_path()
+        self._validate_handle_generation(handle)
+        runtime = self.runtime
+        generation = self._generation
+        recovery_epoch = self._recovery_epoch
         if handle.native_handle is None:
             raise RuntimeError("Mooncake EPHandle does not contain a native handle")
         assert x.dim() == 2 and x.is_contiguous()
@@ -3229,32 +3280,64 @@ class ElasticBuffer:
         combined_x = torch.empty(
             (handle.topk_idx.shape[0], x.shape[1]), dtype=x.dtype, device=x.device
         )
-        with self._launch_guard(runtime, "combine", handle, generation, recovery_epoch):
-            event = runtime.combine(
-                x.data_ptr(),
-                x.shape[0],
-                x.shape[1],
-                handle.topk_idx.data_ptr(),
-                handle.topk_idx.shape[0],
-                handle.topk_idx.shape[1],
-                topk_weights.data_ptr(),
-                handle.psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
-                handle.recv_src_metadata.data_ptr(),
-                0
-                if handle.token_metadata_at_forward is None
-                else handle.token_metadata_at_forward.data_ptr(),
-                0
-                if handle.channel_linked_list is None
-                else handle.channel_linked_list.data_ptr(),
-                active_ranks.data_ptr(),
-                handle.num_experts,
-                handle.num_max_tokens_per_rank,
-                handle.do_expand,
-                num_sms if num_sms is not None else handle.num_sms,
-                async_with_compute_stream,
-                _native_current_stream_ptr(),
-                combined_x.data_ptr(),
-            )
+        launches = self._begin_launch(
+            runtime, "combine", handle, generation, recovery_epoch
+        )
+        fault_error = None
+        try:
+            if not self._native_combine_checks_fault:
+                fault_query = getattr(runtime, "query_fault_status", None)
+                if fault_query is not None and fault_query()[0]:
+                    fault_error = RuntimeError("ElasticBuffer data path is FAULTED")
+            if fault_error is None:
+                try:
+                    event = runtime.combine(
+                        x.data_ptr(),
+                        x.shape[0],
+                        x.shape[1],
+                        handle.topk_idx.data_ptr(),
+                        handle.topk_idx.shape[0],
+                        handle.topk_idx.shape[1],
+                        topk_weights.data_ptr(),
+                        handle.psum_num_recv_tokens_per_scaleup_rank.data_ptr(),
+                        handle.recv_src_metadata.data_ptr(),
+                        0
+                        if handle.token_metadata_at_forward is None
+                        else handle.token_metadata_at_forward.data_ptr(),
+                        0
+                        if handle.channel_linked_list is None
+                        else handle.channel_linked_list.data_ptr(),
+                        active_ranks.data_ptr(),
+                        handle.num_experts,
+                        handle.num_max_tokens_per_rank,
+                        handle.do_expand,
+                        num_sms if num_sms is not None else handle.num_sms,
+                        async_with_compute_stream,
+                        _native_current_stream_ptr(),
+                        combined_x.data_ptr(),
+                    )
+                except RuntimeError as error:
+                    if (
+                        not self._native_combine_checks_fault
+                        or str(error) != "ElasticBuffer data path is FAULTED"
+                    ):
+                        raise
+                    fault_error = error
+        finally:
+            self._end_launch(launches)
+        if fault_error is not None:
+            with self._transition_lock:
+                if (
+                    self.runtime is not runtime
+                    or self._generation != generation
+                    or self._recovery_epoch != recovery_epoch
+                    or self._ft_state not in ("ACTIVE", "DEGRADED", "FAULTED", "PARKED")
+                ):
+                    raise RuntimeError(
+                        "ElasticBuffer changed while combine was running"
+                    )
+                self._ft_state = "FAULTED"
+            raise fault_error
         tensors_to_record = None
         if async_with_compute_stream:
             tensors_to_record = (

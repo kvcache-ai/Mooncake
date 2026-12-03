@@ -30,11 +30,15 @@ constexpr int kIbgdaElasticHybridChannelsPerSm = 4;
 constexpr int kNcclElasticHybridChannelsPerSm = 8;
 
 #ifdef USE_NCCL_DEVICE
-std::shared_ptr<void> allocate_device_fault_state() {
+std::shared_ptr<void> allocate_device_fault_state(uint64_t active_so_mask,
+                                                  uint64_t active_su_mask) {
     void* ptr = nullptr;
     CUDA_CHECK(cudaMalloc(&ptr, sizeof(ElasticDeviceFaultState)));
     std::shared_ptr<void> owner(ptr, [](void* p) { cudaFree(p); });
-    CUDA_CHECK(cudaMemset(ptr, 0, sizeof(ElasticDeviceFaultState)));
+    ElasticDeviceFaultState state{};
+    state.active_so_mask = active_so_mask;
+    state.active_su_mask = active_su_mask;
+    CUDA_CHECK(cudaMemcpy(ptr, &state, sizeof(state), cudaMemcpyHostToDevice));
     return owner;
 }
 
@@ -629,7 +633,10 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
     bool fault_workspace_valid = true;
     if (using_nccl()) {
         try {
-            device_fault_state_owner_ = allocate_device_fault_state();
+            device_fault_state_owner_ =
+                allocate_device_fault_state(active_so_mask_, active_su_mask_);
+            if (config_.deterministic && topology_.num_scaleout_ranks == 1)
+                ensure_deterministic_rank_count_buffer(physical_num_sms_);
         } catch (...) {
             fault_workspace_valid = false;
         }
@@ -841,8 +848,8 @@ uint64_t MooncakeElasticBuffer::cleanup_and_apply_masks(uint64_t active_so_mask,
                              : communication_stream();
     auto ctx = make_launch_context(-1);
     launch_nccl_elastic_recovery_cleanup(
-        ctx, active_so_mask & last_fenced_rail_so_mask_, max_channels_used_,
-        stream);
+        ctx, active_so_mask & last_fenced_rail_so_mask_, active_so_mask,
+        active_su_mask, max_channels_used_, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     active_so_mask_ = active_so_mask;
     active_su_mask_ = active_su_mask;
@@ -900,7 +907,9 @@ void MooncakeElasticBuffer::reconfigure_nccl_membership(
     std::shared_ptr<void> candidate_device_fault_state;
     bool fault_workspace_valid = true;
     try {
-        candidate_device_fault_state = allocate_device_fault_state();
+        candidate_device_fault_state = allocate_device_fault_state(
+            full_rank_mask(candidate_topology.num_scaleout_ranks),
+            full_rank_mask(candidate_topology.num_scaleup_ranks));
     } catch (...) {
         fault_workspace_valid = false;
     }
@@ -934,6 +943,8 @@ void MooncakeElasticBuffer::reconfigure_nccl_membership(
     std::memset(host_workspace_, 0, host_workspace_bytes_);
     deterministic_rank_count_buffer_.reset();
     deterministic_rank_count_buffer_bytes_ = 0;
+    if (config_.deterministic && topology_.num_scaleout_ranks == 1)
+        ensure_deterministic_rank_count_buffer(physical_num_sms_);
 
     // A replacement process never owned the previous communicator, so normal
     // collective destruction cannot be required here. Retire it locally after
@@ -1253,7 +1264,8 @@ std::optional<EventHandle> MooncakeElasticBuffer::dispatch(
     auto compute_stream_raw =
         reinterpret_cast<cudaStream_t>(compute_stream_ptr);
     auto launch_stream = communication_stream();
-    stream_wait(launch_stream, compute_stream_raw);
+    if (launch_stream != compute_stream_raw)
+        stream_wait(launch_stream, compute_stream_raw);
 
     const int64_t timeout_cycles =
         config_.num_gpu_timeout_secs < 0
@@ -1315,7 +1327,8 @@ std::optional<EventHandle> MooncakeElasticBuffer::dispatch(
     (void)num_local_experts;
     (void)hybrid_max_tokens_per_channel;
     if (!async_with_compute_stream) {
-        stream_wait(compute_stream_raw, launch_stream);
+        if (launch_stream != compute_stream_raw)
+            stream_wait(compute_stream_raw, launch_stream);
         return std::nullopt;
     }
     return EventHandle(reinterpret_cast<uint64_t>(launch_stream),
@@ -1331,6 +1344,8 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
     int num_experts, int num_max_tokens_per_rank, bool do_expand, int num_sms,
     bool async_with_compute_stream, uint64_t compute_stream_ptr,
     uint64_t combined_x_ptr) {
+    if (fault_state_ && fault_state_->sticky_abort)
+        throw std::runtime_error("ElasticBuffer data path is FAULTED");
     EP_HOST_ASSERT(x_ptr != 0 && topk_idx_ptr != 0 && topk_weights_ptr != 0);
     EP_HOST_ASSERT(psum_num_recv_tokens_per_scaleup_rank_ptr != 0);
     EP_HOST_ASSERT(recv_src_metadata_ptr != 0 && active_ranks_ptr != 0);
@@ -1362,7 +1377,8 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
     auto compute_stream_raw =
         reinterpret_cast<cudaStream_t>(compute_stream_ptr);
     auto launch_stream = communication_stream();
-    stream_wait(launch_stream, compute_stream_raw);
+    if (launch_stream != compute_stream_raw)
+        stream_wait(launch_stream, compute_stream_raw);
     const int64_t timeout_cycles =
         config_.num_gpu_timeout_secs < 0
             ? -1
@@ -1385,7 +1401,8 @@ std::optional<EventHandle> MooncakeElasticBuffer::combine(
 
     (void)active_ranks;
     if (!async_with_compute_stream) {
-        stream_wait(compute_stream_raw, launch_stream);
+        if (launch_stream != compute_stream_raw)
+            stream_wait(compute_stream_raw, launch_stream);
         return std::nullopt;
     }
     return EventHandle(reinterpret_cast<uint64_t>(launch_stream));

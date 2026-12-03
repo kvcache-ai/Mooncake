@@ -20,6 +20,8 @@ struct ElasticFaultState {
 struct ElasticDeviceFaultState {
     int sticky_abort;
     int phase_snapshots[4];
+    uint64_t active_so_mask;
+    uint64_t active_su_mask;
 };
 
 struct ElasticKernelFault {
@@ -30,6 +32,35 @@ struct ElasticKernelFault {
     ElasticDeviceFaultState* device_state;
     bool check_host_abort_at_start;
 };
+
+__device__ __forceinline__ uint64_t
+resolve_active_so_mask(const ElasticKernelFault& fault) {
+#ifdef USE_NCCL_DEVICE
+    if (fault.device_state != nullptr)
+        return fault.device_state->active_so_mask;
+#endif
+    return fault.active_so_mask;
+}
+
+__device__ __forceinline__ uint64_t
+resolve_active_su_mask(const ElasticKernelFault& fault) {
+#ifdef USE_NCCL_DEVICE
+    if (fault.device_state != nullptr)
+        return fault.device_state->active_su_mask;
+#endif
+    return fault.active_su_mask;
+}
+
+__device__ __forceinline__ ElasticKernelFault
+resolve_kernel_fault(ElasticKernelFault fault) {
+#ifdef USE_NCCL_DEVICE
+    if (fault.device_state != nullptr) {
+        fault.active_so_mask = fault.device_state->active_so_mask;
+        fault.active_su_mask = fault.device_state->active_su_mask;
+    }
+#endif
+    return fault;
+}
 
 enum class ElasticTransportBackend : uint8_t {
     kIbgda = 0,
@@ -92,6 +123,8 @@ void launch_nccl_elastic_recovery_fence(const ElasticLaunchContext& ctx,
                                         cudaStream_t stream);
 void launch_nccl_elastic_recovery_cleanup(const ElasticLaunchContext& ctx,
                                           uint64_t fenced_so_mask,
+                                          uint64_t active_so_mask,
+                                          uint64_t active_su_mask,
                                           int max_channels_used,
                                           cudaStream_t stream);
 

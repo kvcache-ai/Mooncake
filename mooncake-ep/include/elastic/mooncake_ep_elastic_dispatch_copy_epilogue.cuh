@@ -49,6 +49,7 @@ template <
     bool kDoCreateLinkedList = (kNumScaleoutRanks > 1 and not kCachedMode)>
 __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
     const DispatchCopyEpilogueKernelArgs& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     void* buffer = args.buffer;
     void* workspace = args.workspace;
     int* psum_num_recv_tokens_per_scaleup_rank =
@@ -104,7 +105,7 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
     (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
-    if (fault_detail::aborted(args.fault)) return;
+    if (fault_detail::aborted(fault)) return;
 
     // For no CPU sync case, the number of received tokens should be read from
     // the GPU tensor
@@ -162,7 +163,7 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
         const auto in_range = expert_start_idx <= dst_expert_idx and
                               dst_expert_idx < expert_end_idx;
         const auto in_range_mask = ptx::gather(in_range);
-        if (args.fault.state && in_range_mask == 0) {
+        if (fault.state && in_range_mask == 0) {
             if (ptx::elect_one_sync())
                 ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
             __syncwarp();
@@ -309,7 +310,7 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
                 if (const auto k = j * 32 + lane_idx;
                     (j < (kNumScaleupRanksPerLane - 1) or
                      k < kNumScaleupRanks) &&
-                    (args.fault.active_su_mask & (uint64_t{1} << k))) {
+                    (fault.active_su_mask & (uint64_t{1} << k))) {
                     channel_linked_list
                         [*workspace_layout.get_channel_scaleup_tail_ptr(i, k)] =
                             -1;

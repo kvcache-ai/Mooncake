@@ -298,16 +298,27 @@ def project_2d_hybrid_masks(
     alive = tuple(sorted({report.rank for report in reports}))
     alive_set = set(alive)
     removed = {index for index, member in enumerate(members) if member not in alive_set}
+    report_by_logical = {}
     for report in reports:
-        if report.local_active_mask is None:
-            continue
-        _validate_active_mask(report.local_active_mask)
-        positions = _mask_positions(members, report.local_active_mask)
-        removed.update(
-            index
-            for index, pos in enumerate(positions)
-            if not report.local_active_mask[pos]
+        index = logical[report.rank]
+        previous = report_by_logical.get(index)
+        report_by_logical[index] = (
+            report
+            if previous is None
+            else replace(
+                previous,
+                failed_so_mask=previous.failed_so_mask | report.failed_so_mask,
+                failed_su_mask=previous.failed_su_mask | report.failed_su_mask,
+            )
         )
+        if report.local_active_mask is not None:
+            _validate_active_mask(report.local_active_mask)
+            positions = _mask_positions(members, report.local_active_mask)
+            removed.update(
+                index
+                for index, pos in enumerate(positions)
+                if not report.local_active_mask[pos]
+            )
 
     so_mask, su_mask = current_so_mask, current_su_mask
     for index in removed:
@@ -323,21 +334,10 @@ def project_2d_hybrid_masks(
             ):
                 so_mask &= ~(1 << so)
 
-    # Resolve conflicts in rank order, ignoring endpoints already isolated.
-    for report in sorted(reports, key=lambda item: logical[item.rank]):
-        reporter_so, reporter_su = divmod(logical[report.rank], num_su)
-        for peer_so in range(num_so):
-            if not (
-                report.failed_so_mask & (1 << peer_so)
-                and so_mask & (1 << reporter_so)
-                and so_mask & (1 << peer_so)
-                and su_mask & (1 << reporter_su)
-            ):
-                continue
-            if policy == "rail":
-                su_mask &= ~(1 << reporter_su)
-            else:
-                so_mask &= ~(1 << max(reporter_so, peer_so))
+    # Isolate scale-up conflicts before deciding whether scale-out timeouts
+    # are independent faults or a consequence of an already isolated peer.
+    for index, report in sorted(report_by_logical.items()):
+        reporter_so, reporter_su = divmod(index, num_su)
         for peer_su in range(num_su):
             if not (
                 report.failed_su_mask & (1 << peer_su)
@@ -350,6 +350,29 @@ def project_2d_hybrid_masks(
                 su_mask &= ~(1 << max(reporter_su, peer_su))
             else:
                 so_mask &= ~(1 << reporter_so)
+
+    for index, report in sorted(report_by_logical.items()):
+        reporter_so, reporter_su = divmod(index, num_su)
+        for peer_so in range(num_so):
+            if not (
+                report.failed_so_mask & (1 << peer_so)
+                and so_mask & (1 << reporter_so)
+                and so_mask & (1 << peer_so)
+                and su_mask & (1 << reporter_su)
+            ):
+                continue
+            peer_report = report_by_logical.get(peer_so * num_su + reporter_su)
+            if (
+                peer_report is not None
+                and peer_report.failed_su_mask
+                and not peer_report.failed_su_mask & su_mask
+                and not peer_report.failed_so_mask
+            ):
+                continue
+            if policy == "rail":
+                su_mask &= ~(1 << reporter_su)
+            else:
+                so_mask &= ~(1 << max(reporter_so, peer_so))
 
     if not so_mask or not su_mask:
         raise ValueError("no active 2D view remains")

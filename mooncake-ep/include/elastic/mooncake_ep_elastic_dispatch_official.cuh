@@ -52,6 +52,7 @@ template <typename Ops, bool kIsScaleupNVLink, bool kDoCPUSync,
               kIsScaleupNVLink, transport::ScaleupTeam, transport::WorldTeam>>
 __device__ __forceinline__ void dispatch_kernel_impl(
     const DispatchKernelArgs<Ops>& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     static_assert(std::is_trivially_copyable<DispatchKernelArgs<Ops>>::value,
                   "DispatchKernelArgs must be trivially copyable");
 
@@ -119,7 +120,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     if (comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs,
                           kNumThreads, kNumQPs, kNumTimeoutCycles,
                           comm::kDispatchTag0, false, false, true>(
-            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, args.fault))
+            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, fault))
         return;
 
     // Different warp roles
@@ -150,7 +151,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                                             topk_idx + i * kNumTopk + lane_idx))
                                       : -1;
             if (dst_expert_idx >= 0 &&
-                !(args.fault.active_su_mask &
+                !(fault.active_su_mask &
                   (uint64_t{1} << (dst_expert_idx / kNumExpertsPerRank))))
                 dst_expert_idx = -1;
             if (dst_expert_idx >= 0)
@@ -177,10 +178,10 @@ __device__ __forceinline__ void dispatch_kernel_impl(
         // Do the remaining work by SM 0
         if (sm_idx == 0) {
             const auto notify_aborted = [&]() {
-                if (!args.fault.state) return false;
+                if (!fault.state) return false;
                 if (thread_idx == 0)
                     rank_expert_count[kNumRanks + kNumExperts] =
-                        comm::aborted(args.fault);
+                        comm::aborted(fault);
                 ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
                 const bool stop =
                     rank_expert_count[kNumRanks + kNumExperts] != 0;
@@ -194,7 +195,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
             for (int i = thread_idx; i < kNumRanks + kNumExperts;
                  i += kNumNotifyThreads) {
                 comm::timeout_while_abortable<kNumTimeoutCycles>(
-                    args.fault, true, [=](const bool& is_last_check) {
+                    fault, true, [=](const bool& is_last_check) {
                         const auto status = ptx::ld_volatile<int64_t>(
                             workspace_layout
                                 .get_notify_reduction_workspace_ptr() +
@@ -234,7 +235,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
             // TODO: for further optimization, we can fuse rank and expert
             // counters Issue scaleup rank count writes to peers
             for (int i = thread_idx; i < kNumRanks; i += kNumNotifyThreads) {
-                if (!(args.fault.active_su_mask & (uint64_t{1} << i))) continue;
+                if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
                 // Rank counters
                 const auto dst_rank_counter =
                     workspace_layout.get_scaleup_rank_count_ptr<false>() +
@@ -252,7 +253,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 // different
                 for (int i = thread_idx; i < kNumExperts;
                      i += kNumNotifyThreads) {
-                    if (!(args.fault.active_su_mask &
+                    if (!(fault.active_su_mask &
                           (uint64_t{1} << (i / kNumExpertsPerRank))))
                         continue;
                     const auto idx = kNumExpertsPerRank * rank_idx +
@@ -267,8 +268,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 // RDMA bulk copy
                 for (int i = thread_idx; i < kNumRanks;
                      i += kNumNotifyThreads) {
-                    if (!(args.fault.active_su_mask & (uint64_t{1} << i)))
-                        continue;
+                    if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
                     const auto src_ptr =
                         workspace_layout.get_scaleup_expert_count_ptr<true>() +
                         kNumExpertsPerRank * i;
@@ -292,12 +292,12 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                  i += kNumNotifyThreads) {
                 const int peer =
                     i < kNumRanks ? i : (i - kNumRanks) / kNumExpertsPerRank;
-                if (!(args.fault.active_su_mask & (uint64_t{1} << peer))) {
+                if (!(fault.active_su_mask & (uint64_t{1} << peer))) {
                     rank_expert_count[i] = 0;
                     continue;
                 }
                 comm::timeout_while_abortable<kNumTimeoutCycles>(
-                    args.fault,
+                    fault,
                     [=](const bool& is_last_check) {
                         // NOTES: the global memory type has 64 bits
                         const auto count = static_cast<
@@ -465,7 +465,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                     __ldg(topk_idx + token_idx * kNumTopk + lane_idx);
                 auto dst_expert_idx = static_cast<int>(uncasted_dst_expert_idx);
                 if (dst_expert_idx >= 0 &&
-                    !(args.fault.active_su_mask &
+                    !(fault.active_su_mask &
                       (uint64_t{1} << (dst_expert_idx / kNumExpertsPerRank))))
                     dst_expert_idx = -1;
                 stored_dst_rank_idx = dst_expert_idx >= 0
@@ -577,7 +577,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     if (comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs,
                           kNumThreads, kNumQPs, kNumTimeoutCycles,
                           comm::kDispatchTag1, true, true, false>(
-            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, args.fault))
+            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, fault))
         return;
 
     // Trigger the copy epilogue kernel

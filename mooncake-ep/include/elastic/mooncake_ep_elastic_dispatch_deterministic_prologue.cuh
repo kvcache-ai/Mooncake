@@ -34,6 +34,7 @@ template <int kNumSMs, int kNumWarps, int kNumScaleupRanks,
           int kNumThreads = kNumWarps * 32>
 __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
     const DispatchDeterministicPrologueKernelArgs& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     topk_idx_t* topk_idx = args.topk_idx;
     int* rank_count_buffer = args.rank_count_buffer;
     int* dst_buffer_slot_idx = args.dst_buffer_slot_idx;
@@ -84,8 +85,8 @@ __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
     // Util functions
     const auto map_expert_to_rank_idx = [&](const int& expert_idx) {
         const int rank = expert_idx >= 0 ? expert_idx / kNumExpertsPerRank : -1;
-        return rank >= 0 && (!args.fault.state || (args.fault.active_su_mask &
-                                                   (uint64_t{1} << rank)))
+        return rank >= 0 && (!fault.state ||
+                             (fault.active_su_mask & (uint64_t{1} << rank)))
                    ? rank
                    : -1;
     };
@@ -135,8 +136,8 @@ __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
             rank_count_block_sum;
     }
     cooperative_groups::this_grid().sync();
-    if (args.fault.device_state &&
-        ptx::ld_volatile<int>(&args.fault.device_state->sticky_abort)) {
+    if (fault.device_state &&
+        ptx::ld_volatile<int>(&fault.device_state->sticky_abort)) {
         return;
     }
 

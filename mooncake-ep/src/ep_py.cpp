@@ -147,7 +147,9 @@ PYBIND11_MODULE(_ep, m) {
         .def("cancel", &NcclInitCancelToken::cancel)
         .def("is_cancelled", &NcclInitCancelToken::is_cancelled);
 
-    py::class_<MooncakeElasticBuffer>(m, "ElasticBuffer")
+    auto elastic_buffer = py::class_<MooncakeElasticBuffer>(m, "ElasticBuffer");
+    elastic_buffer.attr("_combine_checks_fault") = true;
+    elastic_buffer
         .def(py::init<int, int, int64_t, int64_t, int64_t, int64_t, bool, bool,
                       bool, bool, bool, int, int, int, int, std::string,
                       std::vector<int32_t>>(),

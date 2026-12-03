@@ -63,6 +63,7 @@ template <
                       kNumForwardThreads>
 __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
     const HybridDispatchKernelArgs<Ops>& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     static_assert(
         std::is_trivially_copyable<HybridDispatchKernelArgs<Ops>>::value,
         "HybridDispatchKernelArgs must be trivially copyable");
@@ -143,7 +144,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                           kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles,
                           comm::kHybridDispatchTag0, false, false, true>(
             gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx,
-            thread_idx, args.fault))
+            thread_idx, fault))
         return;
 
     // The golden layout during the whole process for both scale-out and forward
@@ -204,9 +205,9 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                                       : -1;
             if (dst_expert_idx >= 0) {
                 const int dst = dst_expert_idx / kNumExpertsPerRank;
-                if (!(args.fault.active_so_mask &
+                if (!(fault.active_so_mask &
                       (uint64_t{1} << (dst / kNumScaleupRanks))) ||
-                    !(args.fault.active_su_mask &
+                    !(fault.active_su_mask &
                       (uint64_t{1} << (dst % kNumScaleupRanks))))
                     dst_expert_idx = -1;
             }
@@ -234,10 +235,10 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
         // Do the remaining work by SM 0
         if (sm_idx == 0) {
             const auto notify_aborted = [&]() {
-                if (!args.fault.state) return false;
+                if (!fault.state) return false;
                 if (thread_idx == 0)
                     rank_expert_count[kNumRanks + kNumExperts] =
-                        comm::aborted(args.fault);
+                        comm::aborted(fault);
                 asm volatile("" ::: "memory");
                 ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
                 asm volatile("" ::: "memory");
@@ -255,8 +256,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
             for (int i = thread_idx; i < kNumRanks + kNumExperts;
                  i += kNumNotifyThreads) {
                 comm::timeout_while_abortable<
-                    kNumTimeoutCycles>(args.fault, [=](const bool&
-                                                           is_last_check) {
+                    kNumTimeoutCycles>(fault, [=](const bool& is_last_check) {
                     const auto status = ptx::ld_volatile<int64_t>(
                         workspace_layout.get_notify_reduction_workspace_ptr() +
                         i);
@@ -299,8 +299,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 kReuseSlotIndices or kNumScaleoutRanks <= kNumNotifyThreads,
                 "kNumScaleoutRanks must be less than kNumNotifyThreads");
             if constexpr (Ops::kIsNccl) {
-                if (args.fault.active_so_mask &
-                    (uint64_t{1} << scaleout_rank_idx)) {
+                if (fault.active_so_mask & (uint64_t{1} << scaleout_rank_idx)) {
                     auto* rank_dst =
                         workspace_layout.get_scaleout_rank_count_ptr<false>(
                             scaleout_rank_idx);
@@ -325,7 +324,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 }
             }
             if (thread_idx < kNumScaleoutRanks &&
-                (args.fault.active_so_mask & (uint64_t{1} << thread_idx))) {
+                (fault.active_so_mask & (uint64_t{1} << thread_idx))) {
                 const auto dst_scaleout_rank_idx = thread_idx;
                 auto* rank_dst =
                     workspace_layout.get_scaleout_rank_count_ptr<false>(
@@ -372,13 +371,12 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 int count = 0;
 #pragma unroll
                 for (int j = 0; j < kNumScaleoutRanks; ++j) {
-                    if (!(args.fault.active_so_mask & (uint64_t{1} << j)))
-                        continue;
+                    if (!(fault.active_so_mask & (uint64_t{1} << j))) continue;
                     const auto ptr = get_ptr_func(j);
                     int decoded = 0;
                     const bool ready =
                         comm::timeout_while_abortable<kNumTimeoutCycles>(
-                            args.fault,
+                            fault,
                             [&](const bool& is_last_check) {
                                 decoded = math::encode_decode_positive(
                                     ptx::ld_acquire_sys<int>(ptr));
@@ -412,7 +410,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
 #pragma unroll
             for (int i = thread_idx; i < kNumScaleupRanks;
                  i += kNumNotifyThreads) {
-                if (!(args.fault.active_su_mask & (uint64_t{1} << i))) continue;
+                if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
                 // Wait scale-out arrival and reduce
                 const auto count =
                     recv_and_reduce([=](const int& scaleout_peer_idx) {
@@ -424,7 +422,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 // Write into the remote scale-up peer
                 const int64_t counter =
                     (static_cast<int64_t>(kNumScaleupRanks) << 32ll) | count;
-                if (!comm::aborted(args.fault))
+                if (!comm::aborted(fault))
                     gin.template put_value<transport::ScaleupTeam>(
                         workspace_layout.get_scaleup_rank_count_ptr<false>() +
                             scaleup_rank_idx,
@@ -436,7 +434,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
 #pragma unroll
             for (int i = thread_idx; i < kNumExpertsPerScaleout;
                  i += kNumNotifyThreads) {
-                if (!(args.fault.active_su_mask &
+                if (!(fault.active_su_mask &
                       (uint64_t{1} << (i / kNumExpertsPerRank))))
                     continue;
                 // Wait scale-out arrival and reduce
@@ -452,7 +450,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 const int64_t counter = (1ll << 32ll) | count;
                 const auto dst_scaleup_rank_idx = i / kNumExpertsPerRank;
                 const auto expert_idx_in_dst_rank = i % kNumExpertsPerRank;
-                if (!comm::aborted(args.fault))
+                if (!comm::aborted(fault))
                     gin.template red_add_rel<transport::ScaleupTeam>(
                         workspace_layout.get_scaleup_expert_count_ptr<false>() +
                             expert_idx_in_dst_rank,
@@ -461,8 +459,8 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
             if constexpr (Ops::kIsNccl) {
                 if (thread_idx < kNumScaleoutRanks &&
                     thread_idx != scaleout_rank_idx &&
-                    (args.fault.active_so_mask & (uint64_t{1} << thread_idx))) {
-                    gin.wait_flush_peer(args.fault, thread_idx);
+                    (fault.active_so_mask & (uint64_t{1} << thread_idx))) {
+                    gin.wait_flush_peer(fault, thread_idx);
                 }
             }
             // There are shared memory reads above, a barrier is necessary
@@ -482,10 +480,10 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 "Insufficient notify threads");
             const bool inactive_source =
                 thread_idx < kNumScaleupRanks &&
-                !(args.fault.active_su_mask & (uint64_t{1} << thread_idx));
+                !(fault.active_su_mask & (uint64_t{1} << thread_idx));
             if (inactive_source) rank_expert_count[thread_idx] = 0;
             comm::timeout_while_abortable<kNumTimeoutCycles>(
-                args.fault,
+                fault,
                 thread_idx < kNumScaleupRanks + kNumExpertsPerRank &&
                     !inactive_source,
                 [&](const bool& is_last_check) {
@@ -496,10 +494,10 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                     const int expected =
                         thread_idx < kNumScaleupRanks
                             ? kNumScaleupRanks
-                            : __popc(static_cast<unsigned>(
-                                  args.fault.active_su_mask)) +
+                            : __popc(
+                                  static_cast<unsigned>(fault.active_su_mask)) +
                                   __popc(static_cast<unsigned>(
-                                      args.fault.active_su_mask >> 32));
+                                      fault.active_su_mask >> 32));
                     if ((status >> 32ull) == expected) {
                         // Clean GPU workspace and write into host workspace
                         const auto count =
@@ -599,8 +597,8 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
         uint32_t sent_remote_put_mask = 0;
         const auto update_scaleout_tail = [&](const bool& finish_flag = false) {
             if (lane_idx < kNumScaleoutRanks and
-                (args.fault.active_so_mask & (uint64_t{1} << lane_idx)) and
-                !comm::aborted(args.fault) and
+                (fault.active_so_mask & (uint64_t{1} << lane_idx)) and
+                !comm::aborted(fault) and
                 (stored_scaleout_tail >=
                      stored_old_scaleout_tail + kScaleoutUpdateInterval or
                  finish_flag)) {
@@ -683,9 +681,9 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 auto dst_expert_idx = static_cast<int>(uncasted_dst_expert_idx);
                 if (dst_expert_idx >= 0) {
                     const int dst = dst_expert_idx / kNumExpertsPerRank;
-                    if (!(args.fault.active_so_mask &
+                    if (!(fault.active_so_mask &
                           (uint64_t{1} << (dst / kNumScaleupRanks))) ||
-                        !(args.fault.active_su_mask &
+                        !(fault.active_su_mask &
                           (uint64_t{1} << (dst % kNumScaleupRanks))))
                         dst_expert_idx = -1;
                 }
@@ -787,9 +785,9 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
         update_scaleout_tail(true);
         if constexpr (Ops::kIsNccl) {
             if (lane_idx < kNumScaleoutRanks && lane_idx != scaleout_rank_idx &&
-                (args.fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
+                (fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
                 (sent_remote_put_mask & (1u << lane_idx))) {
-                gin.wait_flush_peer(args.fault, lane_idx);
+                gin.wait_flush_peer(fault, lane_idx);
             }
             __syncwarp();
         }
@@ -831,7 +829,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
         int stored_scaleup_send_counters[kNumScaleupRanksPerLane] = {};
         int stored_finish_flag =
             lane_idx >= kNumScaleoutRanks ||
-            !(args.fault.active_so_mask & (uint64_t{1} << lane_idx));
+            !(fault.active_so_mask & (uint64_t{1} << lane_idx));
         int stored_scaleout_tail_idx = 0;
         int recv_scaleout_rank_idx = channel_idx % kNumScaleoutRanks;
         uint32_t wip_mask;
@@ -871,7 +869,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
 
                 // Read new signaled tails
                 if (lane_idx < kNumScaleoutRanks &&
-                    (args.fault.active_so_mask & (uint64_t{1} << lane_idx))) {
+                    (fault.active_so_mask & (uint64_t{1} << lane_idx))) {
                     const auto signaled_tail =
                         gin.template read_completion_tail<
                             transport::ScaleoutTeam>(
@@ -887,7 +885,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 return false;
             };
             const bool ready = comm::timeout_while_warp<kNumTimeoutCycles>(
-                args.fault, check_ready, comm::FailedTeam::kScaleout,
+                fault, check_ready, comm::FailedTeam::kScaleout,
                 recv_scaleout_rank_idx);
             if (!ready) break;
 
@@ -936,7 +934,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                         ? dst_expert_idx / kNumExpertsPerRank
                         : -1;
                 if (stored_dst_scaleup_rank_idx >= 0 &&
-                    !(args.fault.active_su_mask &
+                    !(fault.active_su_mask &
                       (uint64_t{1} << stored_dst_scaleup_rank_idx)))
                     stored_dst_scaleup_rank_idx = -1;
 
@@ -1043,7 +1041,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
 
         // Assign the source token index part of the metadata into `-1` as an
         // ending mark
-        if (not kReuseSlotIndices and !comm::warp_aborted(args.fault) and
+        if (not kReuseSlotIndices and !comm::warp_aborted(fault) and
             ptx::elect_one_sync())
             token_metadata_at_forward[num_tokens_processed *
                                       kNumForwardMetadataDims] = -1;
@@ -1051,7 +1049,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
 
         // Update linked list's ending position
         if constexpr (not kReuseSlotIndices) {
-            const bool do_cleanup = !comm::warp_aborted(args.fault);
+            const bool do_cleanup = !comm::warp_aborted(fault);
             const auto tail_ptr = workspace_layout.get_channel_scaleup_tail_ptr(
                 channel_idx, scaleup_rank_idx);
 #pragma unroll
@@ -1059,8 +1057,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                 if (const auto j = i * 32 + lane_idx;
                     (i < (kNumScaleupRanksPerLane - 1) or
                      j < kNumScaleupRanks) &&
-                    do_cleanup &&
-                    (args.fault.active_su_mask & (uint64_t{1} << j))) {
+                    do_cleanup && (fault.active_su_mask & (uint64_t{1} << j))) {
                     ptx::st_relaxed_sys(
                         gin.template get_sym_ptr<transport::ScaleupTeam>(
                             tail_ptr, j),
@@ -1073,8 +1070,8 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
 
         // Clean tails for next usages
         if (lane_idx < kNumScaleoutRanks &&
-            (args.fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
-            !comm::aborted(args.fault)) {
+            (fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
+            !comm::aborted(fault)) {
             gin.template clear_completion_tail<transport::ScaleoutTeam>(
                 workspace_layout.get_scaleout_channel_signaled_tail_ptr(
                     channel_idx, lane_idx),
@@ -1090,7 +1087,7 @@ __device__ __forceinline__ void hybrid_dispatch_kernel_impl(
                           kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles,
                           comm::kHybridDispatchTag1, true, true, false>(
             gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx,
-            thread_idx, args.fault, /* do not scale-out */ false, true))
+            thread_idx, fault, /* do not scale-out */ false, true))
         return;
 
     // Trigger the copy epilogue kernel

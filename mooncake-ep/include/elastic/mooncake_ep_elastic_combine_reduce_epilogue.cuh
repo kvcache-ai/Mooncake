@@ -115,8 +115,9 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
                 const int rank = stored_dst_expert_idx / kNumExpertsPerRank;
                 const int so = rank / kNumScaleupRanks;
                 const int su = rank % kNumScaleupRanks;
-                if (!(args.fault.active_so_mask & (uint64_t{1} << so)) ||
-                    !(args.fault.active_su_mask & (uint64_t{1} << su)))
+                if (!(resolve_active_so_mask(args.fault) &
+                      (uint64_t{1} << so)) ||
+                    !(resolve_active_su_mask(args.fault) & (uint64_t{1} << su)))
                     stored_dst_expert_idx = -1;
             }
             stored_dst_rank_idx =

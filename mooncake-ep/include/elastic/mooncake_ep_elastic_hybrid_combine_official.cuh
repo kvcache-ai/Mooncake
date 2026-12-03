@@ -58,6 +58,7 @@ template <
         kAllowMultipleReduction, kNumScaleupRanks, kNumTopk>()>
 __device__ __forceinline__ void hybrid_combine_kernel_impl(
     const HybridCombineKernelArgs<Ops>& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     static_assert(
         std::is_trivially_copyable<HybridCombineKernelArgs<Ops>>::value,
         "HybridCombineKernelArgs must be trivially copyable");
@@ -92,7 +93,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
     const auto workspace_layout = layout::WorkspaceLayout(
         workspace, kNumScaleoutRanks, kNumScaleupRanks, kNumExperts);
 
-    if (comm::aborted(args.fault)) return;
+    if (comm::aborted(fault)) return;
 
     // We should assign the real number of received tokens if without CPU sync
     if (num_reduced_tokens == kNumMaxTokensPerRank * kNumRanks)
@@ -144,7 +145,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                           kNumSMs, kNumThreads, kNumQPs, kNumTimeoutCycles,
                           comm::kHybridCombineTag0, false, true, true>(
             gin, workspace_layout, scaleout_rank_idx, scaleup_rank_idx, sm_idx,
-            thread_idx, args.fault))
+            thread_idx, fault))
         return;
 
     // Adjust register count at certain cases
@@ -200,7 +201,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                     if (const auto j = i * 32 + lane_idx;
                         (i < (kNumScaleupRanksPerLane - 1) or
                          j < kNumScaleupRanks) &&
-                        (args.fault.active_su_mask & (uint64_t{1} << j))) {
+                        (fault.active_su_mask & (uint64_t{1} << j))) {
                         // NOTES: save some traffic with
                         // `stored_old_num_tokens_sent` Also, we cannot rewrite
                         // a finished slot, if the peer is going to clean it
@@ -229,7 +230,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         for (int i = 0; i < kNumScaleupRanksPerLane; ++i)
             stored_token_idx[i] = -1;
         while (true) {
-            if (comm::warp_aborted(args.fault)) break;
+            if (comm::warp_aborted(fault)) break;
 // Load token indices in the list
 #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++i) {
@@ -237,7 +238,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                 stored_token_idx[i] =
                     (i < (kNumScaleupRanksPerLane - 1) or
                      j < kNumScaleupRanks) &&
-                            (args.fault.active_su_mask & (uint64_t{1} << j))
+                            (fault.active_su_mask & (uint64_t{1} << j))
                         ? __ldg(
                               channel_linked_list +
                               channel_idx *
@@ -298,7 +299,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                 const auto src_scaleout_rank_idx =
                     src_global_token_idx /
                     (kNumMaxTokensPerRank * kNumScaleupRanks);
-                if (!(args.fault.active_so_mask &
+                if (!(fault.active_so_mask &
                       (uint64_t{1} << src_scaleout_rank_idx)))
                     continue;
                 auto token_buffer = [&]() {
@@ -482,7 +483,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         }
 
         // Update for the unissued ones
-        if (!comm::warp_aborted(args.fault))
+        if (!comm::warp_aborted(fault))
             update_tails(true);
         else {
             ptx::tma_store_wait();
@@ -520,7 +521,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
 
                 // Issue only if not local rank
                 if (last_src_scaleout_rank_idx != scaleout_rank_idx &&
-                    !comm::aborted(args.fault)) {
+                    !comm::aborted(fault)) {
                     const int flags = last_is_token_last_in_chunk
                                           ? 0
                                           : Ops::kAggregateRequests;
@@ -541,7 +542,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         int stored_num_tokens_recv[kNumScaleupRanksPerLane] = {},
             stored_cached_scaleup_tail[kNumScaleupRanksPerLane] = {};
         for (int i = 0;; ++i) {
-            if (comm::warp_aborted(args.fault)) break;
+            if (comm::warp_aborted(fault)) break;
             const auto src_token_global_idx =
                 __ldg(token_metadata_at_forward + i * kNumForwardMetadataDims);
             const auto is_token_last_in_chunk = __ldg(
@@ -562,13 +563,13 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                                                    2 + kNumTopk + lane_idx)
                                            : -1;
             if (src_token_global_idx < 0) break;
-            if (!(args.fault.active_so_mask &
+            if (!(fault.active_so_mask &
                   (uint64_t{1} << src_scaleout_rank_idx)) ||
-                !(args.fault.active_su_mask &
+                !(fault.active_su_mask &
                   (uint64_t{1} << (src_rank_idx % kNumScaleupRanks))))
                 continue;
             if (stored_src_scaleup_rank_idx >= 0 &&
-                !(args.fault.active_su_mask &
+                !(fault.active_su_mask &
                   (uint64_t{1} << stored_src_scaleup_rank_idx))) {
                 stored_src_scaleup_rank_idx = -1;
                 stored_src_slot_idx = -1;
@@ -591,7 +592,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
 
             // Wait all tails to arrive
             const bool ready = comm::timeout_while_warp<kNumTimeoutCycles>(
-                args.fault,
+                fault,
                 [&](const bool& is_last_check) {
                     bool arrived = true;
 #pragma unroll
@@ -624,9 +625,8 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                                 stored_is_scaleup_rank_needed[j] &&
                                 stored_num_tokens_recv[j] >=
                                     stored_cached_scaleup_tail[j])
-                                comm::mark_timeout(args.fault,
-                                                   comm::FailedTeam::kScaleup,
-                                                   peer);
+                                comm::mark_timeout(
+                                    fault, comm::FailedTeam::kScaleup, peer);
                             printf(
                                 "DeepEP combine (scale-up wait) timeout, "
                                 "scale-out: %d/%d, scale-up: %d/%d, "
@@ -833,7 +833,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         for (int j = 0; j < kNumScaleupRanksPerLane; ++j) {
             const auto k = j * 32 + lane_idx;
             if ((j < (kNumScaleupRanksPerLane - 1) or k < kNumScaleupRanks) &&
-                (args.fault.active_su_mask & (uint64_t{1} << k)))
+                (fault.active_su_mask & (uint64_t{1} << k)))
                 *workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, k) =
                     0;
         }
@@ -843,8 +843,8 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         EP_STATIC_ASSERT(kNumScaleoutRanks <= 32, "Invalid ranks");
         const auto expected_signal = math::pack2<int, int64_t>(1, 0);
         if (lane_idx < kNumScaleoutRanks &&
-            (args.fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
-            !comm::aborted(args.fault)) {
+            (fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
+            !comm::aborted(fault)) {
             // Update remote tails
             auto* remote_tail =
                 workspace_layout.get_scaleout_channel_signaled_tail_ptr(
@@ -864,21 +864,21 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
 
         if constexpr (Ops::kIsNccl) {
             if (lane_idx < kNumScaleoutRanks && lane_idx != scaleout_rank_idx &&
-                (args.fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
+                (fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
                 (sent_remote_put_mask & (1u << lane_idx))) {
-                gin.wait_flush_peer(args.fault, lane_idx);
+                gin.wait_flush_peer(fault, lane_idx);
             }
             __syncwarp();
         }
 
         // Wait tail arrival.
         if (lane_idx < kNumScaleoutRanks &&
-            (args.fault.active_so_mask & (uint64_t{1} << lane_idx))) {
+            (fault.active_so_mask & (uint64_t{1} << lane_idx))) {
             const auto wait_ptr =
                 workspace_layout.get_scaleout_channel_signaled_tail_ptr(
                     channel_idx, lane_idx);
             comm::timeout_while_abortable<kNumTimeoutCycles>(
-                args.fault,
+                fault,
                 [&](const bool& is_last_check) {
                     const int64_t signal = gin.template read_completion_tail<
                         transport::ScaleoutTeam>(wait_ptr, channel_idx,

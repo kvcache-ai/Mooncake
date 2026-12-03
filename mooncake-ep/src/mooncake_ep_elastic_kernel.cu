@@ -72,7 +72,8 @@ __global__ void nccl_elastic_recovery_fence_kernel(
 }
 
 __global__ void nccl_elastic_recovery_cleanup_kernel(
-    ElasticLaunchContext ctx, uint64_t fenced_so_mask, int max_channels_used) {
+    ElasticLaunchContext ctx, uint64_t fenced_so_mask, uint64_t active_so_mask,
+    uint64_t active_su_mask, int max_channels_used) {
     const auto workspace = elastic::layout::WorkspaceLayout(
         ctx.workspace, ctx.num_scaleout_ranks, ctx.num_scaleup_ranks,
         ctx.num_ranks);
@@ -118,6 +119,8 @@ __global__ void nccl_elastic_recovery_cleanup_kernel(
         ctx.device_fault_state->sticky_abort = 0;
         for (int& snapshot : ctx.device_fault_state->phase_snapshots)
             snapshot = 0;
+        ctx.device_fault_state->active_so_mask = active_so_mask;
+        ctx.device_fault_state->active_su_mask = active_su_mask;
     }
 }
 #endif
@@ -552,10 +555,12 @@ void launch_nccl_elastic_recovery_fence(const ElasticLaunchContext& ctx,
 
 void launch_nccl_elastic_recovery_cleanup(const ElasticLaunchContext& ctx,
                                            uint64_t fenced_so_mask,
+                                           uint64_t active_so_mask,
+                                           uint64_t active_su_mask,
                                            int max_channels_used,
                                            cudaStream_t stream) {
     nccl_elastic_recovery_cleanup_kernel<<<1, 128, 0, stream>>>(
-        ctx, fenced_so_mask, max_channels_used);
+        ctx, fenced_so_mask, active_so_mask, active_su_mask, max_channels_used);
     CUDA_RUNTIME_CHECK(cudaGetLastError());
 }
 #endif
