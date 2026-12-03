@@ -249,6 +249,68 @@ TEST_P(KVCacheKindDfsEvictionTest, ReclaimsOrdinaryThenDeferredLastReplicas) {
 INSTANTIATE_TEST_SUITE_P(DfsAllocators, KVCacheKindDfsEvictionTest,
                          ::testing::Values("shard", "bucket"));
 
+TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
+    // Low watermark 0 keeps the scan alive after the first ordinary bucket.
+    // A protected or deferred member must not stop that scan, and the
+    // deferred bucket must stay until a later pass has no ordinary bucket.
+    const ScopedDfsEnvironment dfs("kv_kind_bucket_hold", "16384");
+    const ScopedEnvVar allocator("MOONCAKE_DFS_ALLOCATOR", "bucket");
+    const ScopedEnvVar bucket_size("MOONCAKE_DFS_BUCKET_CAPACITY", "8192");
+    const ScopedEnvVar bucket_count("MOONCAKE_DFS_MAX_BUCKET_COUNT", "4");
+    const ScopedEnvVar high("MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.5");
+    const ScopedEnvVar low("MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0");
+    const ScopedEnvVar enabled("MOONCAKE_DFS_EVICTION_ENABLED", "1");
+    const ScopedEnvVar interval("MOONCAKE_DFS_EVICTION_CHECK_INTERVAL", "60");
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(0)
+            .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
+            .build());
+    MasterServiceTestPeer::EvictionRunning(service) = false;
+    MasterServiceTestPeer::EvictionThread(service).join();
+    const auto tenant = TenantId::Default();
+    const UUID client = generate_uuid();
+    auto put = [&](const std::string& key, KVCacheKind kind) {
+        ReplicateConfig config;
+        config.replica_num = 0;
+        config.dfs_replica_num = 1;
+        config.data_type = ObjectDataType::KVCACHE;
+        config.kv_cache_kinds = std::vector<KVCacheKind>{kind};
+        ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, config)) << key;
+        ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::DFS))
+            << key;
+    };
+    auto exists = [&](const std::string& key, bool expected) {
+        auto result = service.ProbeKey(key, tenant);
+        ASSERT_TRUE(result) << key;
+        EXPECT_EQ(*result, expected) << key;
+    };
+    // Each pair fills one bucket. The last pair stays in the open bucket.
+    put("protected", KVCacheKind::MAMBA);
+    put("protected-peer", KVCacheKind::FULL);
+    put("deferred", KVCacheKind::SWA);
+    put("deferred-peer", KVCacheKind::FULL);
+    put("ordinary", KVCacheKind::FULL);
+    put("ordinary-peer", KVCacheKind::FULL);
+    put("open", KVCacheKind::FULL);
+    put("open-peer", KVCacheKind::FULL);
+
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    exists("ordinary", false);
+    exists("ordinary-peer", false);
+    exists("deferred", true);
+    exists("deferred-peer", true);
+    exists("protected", true);
+    exists("protected-peer", true);
+
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    exists("deferred", false);
+    exists("deferred-peer", false);
+    exists("protected", true);
+    exists("protected-peer", true);
+    exists("open", true);
+}
+
 class ManagedWeightDfsEvictionTest : public MasterServiceTest {};
 
 TEST_F(ManagedWeightDfsEvictionTest,
