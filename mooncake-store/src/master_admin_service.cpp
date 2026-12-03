@@ -1350,8 +1350,10 @@ struct HttpSoftPinRequest {
     std::string tenant_id{"default"};
     std::vector<std::string> keys;
     std::optional<uint64_t> ttl_ms;
+    // soft_pin only: eviction priority, lowest evicted first among soft pins.
+    std::optional<uint32_t> priority;
 };
-YLT_REFL(HttpSoftPinRequest, tenant_id, keys, ttl_ms);
+YLT_REFL(HttpSoftPinRequest, tenant_id, keys, ttl_ms, priority);
 
 struct HttpSoftPinResult {
     std::string key;
@@ -1389,16 +1391,19 @@ void MasterAdminServer::HandleSoftPin(coro_http::coro_http_request& req,
     }
     if (request.keys.empty() || request.keys.size() > 4096 ||
         !TenantId(request.tenant_id).IsValid() ||
-        (unpin ? request.ttl_ms.has_value() : !request.ttl_ms.has_value())) {
+        (unpin ? request.ttl_ms.has_value() : !request.ttl_ms.has_value()) ||
+        (request.priority.has_value() && (unpin || *request.ttl_ms == 0))) {
         WriteErrorResponse(resp, coro_http::status_type::bad_request,
                            ErrorCode::INVALID_PARAMS,
                            "Expected 1..4096 keys, a valid tenant, and ttl_ms "
-                           "only for soft_pin");
+                           "only for soft_pin; priority needs a positive "
+                           "ttl_ms");
         return;
     }
     WithActiveService(resp, [&](auto service) {
-        const auto results = service->BatchUpdateSoftPin(
-            request.keys, unpin ? 0 : *request.ttl_ms, request.tenant_id);
+        const auto results = service->BatchUpdateSoftPinWithPriority(
+            request.keys, unpin ? 0 : *request.ttl_ms,
+            request.priority.value_or(0), request.tenant_id);
         HttpSoftPinResponse payload;
         payload.results.reserve(results.size());
         for (size_t i = 0; i < results.size(); ++i) {

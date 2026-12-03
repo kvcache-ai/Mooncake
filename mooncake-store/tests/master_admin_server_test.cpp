@@ -1045,6 +1045,28 @@ TEST_F(MasterAdminServerWithServiceTest, StandaloneSoftPinHttp) {
         400);
 }
 
+TEST_F(MasterAdminServerWithServiceTest, SoftPinHttpPriority) {
+    auto pin = HttpPostJson("/api/v1/soft_pin",
+                            std::string("{\"keys\":[\"") + kDefaultKey +
+                                "\"],\"ttl_ms\":60000,\"priority\":5}");
+    ASSERT_EQ(pin.http_status, 200);
+    EXPECT_NE(pin.body.find("\"error_code\":0"), std::string::npos) << pin.body;
+
+    // A priority needs a positive ttl_ms and is not taken by soft_unpin.
+    EXPECT_EQ(HttpPostJson("/api/v1/soft_pin",
+                           "{\"keys\":[\"a\"],\"ttl_ms\":0,\"priority\":5}")
+                  .http_status,
+              400);
+    EXPECT_EQ(
+        HttpPostJson("/api/v1/soft_unpin", "{\"keys\":[\"a\"],\"priority\":1}")
+            .http_status,
+        400);
+    ASSERT_EQ(HttpPostJson("/api/v1/soft_unpin",
+                           std::string("{\"keys\":[\"") + kDefaultKey + "\"]}")
+                  .http_status,
+              200);
+}
+
 TEST_F(MasterAdminServerWithServiceTest,
        SoftPinRejectsTrailingContentWithoutChangingState) {
     const auto pin =

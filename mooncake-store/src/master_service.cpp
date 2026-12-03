@@ -2353,13 +2353,13 @@ auto MasterService::ResolveSoftPinRequest(const ReplicateConfig& config) const
 
 auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
                                        const TenantId& tenant_id,
-                                       uint64_t ttl_ms)
+                                       uint64_t ttl_ms, uint32_t priority)
     -> std::vector<tl::expected<void, ErrorCode>> {
     ReplicateConfig config;
     config.soft_pin_action = SoftPinAction::ENABLE;
     config.soft_pin_ttl_ms = ttl_ms;
     auto request = ResolveSoftPinRequest(config);
-    if (!tenant_id.IsValid() || !request) {
+    if (!tenant_id.IsValid() || !request || (priority != 0 && ttl_ms == 0)) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
     }
@@ -2397,6 +2397,7 @@ auto MasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
         ApplySoftPinEvaluation(
             accessor.View(),
             metadata.ApplySoftPin(*request, std::chrono::system_clock::now()));
+        metadata.eviction_priority = priority;
         results.emplace_back();
     }
     return results;

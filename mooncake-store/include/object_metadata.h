@@ -174,6 +174,10 @@ struct ObjectMetadata {
     const ObjectDataType data_type{ObjectDataType::UNKNOWN};
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
+    // Set with a soft pin by BatchUpdateSoftPin. Read only while the soft pin
+    // is active: when soft pins must give memory, the lowest priority goes
+    // first.
+    uint32_t eviction_priority{0};
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
     // Authoritative lease: ungrouped objects own one; grouped objects share

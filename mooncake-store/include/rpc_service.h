@@ -184,6 +184,12 @@ class WrappedMasterService {
         const std::vector<std::string>& keys, uint64_t ttl_ms,
         const std::string& tenant_id = "default");
 
+    // BatchUpdateSoftPin with an eviction priority; served over HTTP
+    // (/api/v1/soft_pin), not registered as an RPC.
+    std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPinWithPriority(
+        const std::vector<std::string>& keys, uint64_t ttl_ms,
+        uint32_t priority, const std::string& tenant_id = "default");
+
     std::vector<tl::expected<void, ErrorCode>> BatchRemove(
         const std::vector<std::string>& keys, bool force = false,
         const std::string& tenant_id = "default");
