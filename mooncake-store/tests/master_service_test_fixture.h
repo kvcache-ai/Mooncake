@@ -155,6 +155,17 @@ class MasterServiceTest : public ::testing::Test {
         return hold->metadata().GetCommittedSoftPinTimeout();
     }
 
+    uint32_t GetEvictionPriority(MasterService& service, const std::string& key,
+                                 const std::string& tenant_id = "default") {
+        const TenantId normalized_tenant =
+            MasterServiceTestPeer(service).ResolveRequestTenantId(
+                TenantId(tenant_id));
+        auto hold = MasterServiceTestPeer::ReadObject(
+            service,
+            MasterServiceTestPeer::ObjectIdentity{normalized_tenant, key});
+        return hold ? hold->metadata().eviction_priority : 0;
+    }
+
     void CleanupExpiredSoftPinsAt(
         MasterService& service,
         const std::chrono::system_clock::time_point& now) {

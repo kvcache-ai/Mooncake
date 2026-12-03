@@ -836,6 +836,40 @@ TEST_F(MasterServiceTest, MountUnmountSegmentWithOffsetAllocator) {
     EXPECT_TRUE(unmount_result4.has_value());
 }
 
+TEST_F(MasterServiceTest, StandaloneSoftPinSetsEvictionPriority) {
+    auto config = MasterServiceConfig::builder()
+                      .set_max_kv_soft_pin_ttl(60000)
+                      .set_default_kv_soft_pin_ttl(1000)
+                      .build();
+    MasterService service(config);
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
+    const auto client = generate_uuid();
+    ASSERT_TRUE(service.PutStart(client, "pin-key", TenantId::Default(), 1024,
+                                 ReplicateConfig{}));
+    ASSERT_TRUE(service.PutEnd(client, {"pin-key", std::nullopt},
+                               TenantId::Default(), ReplicaType::MEMORY));
+
+    ASSERT_TRUE(service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(),
+                                           30000, 7)[0]);
+    EXPECT_TRUE(GetSoftPinDeadline(service, "pin-key"));
+    EXPECT_EQ(GetEvictionPriority(service, "pin-key"), 7u);
+
+    // Each pin sets the priority; a pin without one resets it to 0.
+    ASSERT_TRUE(service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(),
+                                           30000, 3)[0]);
+    EXPECT_EQ(GetEvictionPriority(service, "pin-key"), 3u);
+    ASSERT_TRUE(
+        service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(), 30000)[0]);
+    EXPECT_EQ(GetEvictionPriority(service, "pin-key"), 0u);
+
+    // A priority needs a pin: it is rejected with a zero TTL (unpin).
+    EXPECT_EQ(
+        service.BatchUpdateSoftPin({"pin-key"}, TenantId::Default(), 0, 5)[0]
+            .error(),
+        ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(GetSoftPinDeadline(service, "pin-key"));
+}
+
 TEST_F(MasterServiceTest, StandaloneSoftPinLifecycle) {
     auto config = MasterServiceConfig::builder()
                       .set_max_kv_soft_pin_ttl(60000)

@@ -691,9 +691,12 @@ class MasterService {
     long RemoveAll(const TenantId& tenant_id, bool force = false);
 
     // Update existing objects without transferring data. Results follow input
-    // order; batches are not atomic. A zero TTL clears the soft pin.
+    // order; batches are not atomic. A zero TTL clears the soft pin. A pin
+    // sets the objects' eviction priority: when soft-pinned objects must give
+    // memory, the lowest priority goes first. A priority needs a positive TTL.
     auto BatchUpdateSoftPin(const std::vector<std::string>& keys,
-                            const TenantId& tenant_id, uint64_t ttl_ms)
+                            const TenantId& tenant_id, uint64_t ttl_ms,
+                            uint32_t priority = 0)
         -> std::vector<tl::expected<void, ErrorCode>>;
 
     /**

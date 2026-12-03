@@ -417,6 +417,28 @@ uses the existing runtime-only soft-pin behavior: it changes eviction priority,
 does not create session membership, and does not prevent explicit removal.
 Both the client and master must support `BatchUpdateSoftPin`.
 
+### Updating soft pins over HTTP
+
+The master's admin server takes the same update as JSON. `POST
+/api/v1/soft_pin` pins 1 to 4096 keys of one tenant for `ttl_ms`, and `POST
+/api/v1/soft_unpin` clears them:
+
+```bash
+curl -X POST http://<master>:9003/api/v1/soft_pin \
+  -d '{"tenant_id": "default", "keys": ["k1", "k2"], "ttl_ms": 120000}'
+```
+
+The response holds one `{"key", "error_code"}` entry per key, in request order.
+
+`soft_pin` also takes an optional `priority` (default 0), which needs a
+positive `ttl_ms`. It is the objects' eviction priority while the pin is
+active: when soft-pinned objects must give memory
+(`allow_evict_soft_pinned_objects`), the lowest priority goes first, and a
+group goes at the priority of its highest member. Each pin sets the priority.
+A caller that knows which objects will be read again, such as an inference
+router that keeps an agent session's KV cache while the session waits on a
+tool call, can rank them by the cost of recomputing them.
+
 ## Hard Pin
 
 The Master skips hard-pinned objects during capacity-driven memory eviction.
