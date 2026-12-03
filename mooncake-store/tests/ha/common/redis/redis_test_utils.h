@@ -200,6 +200,9 @@ class ScriptedRedisPeer {
             client_.store(-1);
             ::close(client);
         }
+        // Fail later reconnects fast once the scripted connections are spent,
+        // instead of leaving an unaccepted backlog for the client to block on.
+        ::shutdown(listener_, SHUT_RDWR);
     }
 
     int listener_{-1};

@@ -362,10 +362,10 @@ TEST_F(RedisHaKvProtocolTest,
     ha::common::redis::RedisClusterClient client;
     ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
     {
-        auto first = client.Execute({"GET", "key"}, "key", false);
+        auto first = client.Execute({"SET", "key", "value"}, "key", true);
         EXPECT_NE(ErrorCode::OK, first.error);
     }
-    auto second = client.Execute({"GET", "key"}, "key", false);
+    auto second = client.Execute({"SET", "key", "value"}, "key", true);
     EXPECT_NE(ErrorCode::OK, second.error);
     primary.Join();
     initial_replica.Join();
@@ -376,6 +376,96 @@ TEST_F(RedisHaKvProtocolTest,
     ASSERT_EQ(2u, replacement_replica.commands().size());
     EXPECT_EQ((std::vector<std::string>{"INFO", "persistence"}),
               replacement_replica.commands()[1]);
+}
+
+TEST_F(RedisHaKvProtocolTest,
+       WaitAofPermissionDeniedInvalidatesCapabilityCache) {
+    using Client = ha::common::redis::RedisClusterClient;
+    ScriptedRedisPeer replica({kRedisVersion, kAofEnabled, kReplicaAofProbe});
+    ScriptedRedisPeer primary(
+        {kRedisVersion, kAofEnabled, kAofProbe,
+         Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" + Port(replica) +
+              ",state=online\r\n"),
+         "+OK\r\n", ":1\r\n", "-NOPERM WAITAOF denied\r\n", kRedisVersion,
+         kAofEnabled, kAofProbe, "+OK\r\n"});
+    Client client;
+    ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    {
+        auto lease = client.Execute({"SET", "key", "value"}, "key", true);
+        ASSERT_EQ(ErrorCode::OK, lease.error);
+        ASSERT_NE(nullptr, lease.reply);
+        const auto ack = client.Wait(lease, 1, std::chrono::milliseconds(1000));
+        ASSERT_TRUE(ack);
+        EXPECT_EQ(1u, *ack);
+        const auto aof =
+            client.WaitAof(lease, 1, std::chrono::milliseconds(1000));
+        EXPECT_FALSE(aof);
+        EXPECT_EQ(Client::RoutingError::PermissionDenied, lease.routing_error);
+    }
+    // The runtime capability failure must force a fresh probe on the next
+    // operation instead of trusting the startup result.
+    {
+        auto retry = client.Execute({"SET", "key", "value"}, "key", true);
+        EXPECT_EQ(ErrorCode::OK, retry.error);
+        EXPECT_NE(nullptr, retry.reply);
+    }
+    primary.Join();
+    replica.Join();
+    ASSERT_EQ(11u, primary.commands().size());
+    EXPECT_EQ((std::vector<std::string>{"INFO", "server"}),
+              primary.commands()[7]);
+}
+
+TEST_F(RedisHaKvProtocolTest, WaitAofDroppedReplyIsTransport) {
+    using Client = ha::common::redis::RedisClusterClient;
+    ScriptedRedisPeer replica({kRedisVersion, kAofEnabled, kReplicaAofProbe});
+    ScriptedRedisPeer primary(
+        {kRedisVersion, kAofEnabled, kAofProbe,
+         Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" + Port(replica) +
+              ",state=online\r\n"),
+         "+OK\r\n", ":1\r\n", ""});
+    Client client;
+    ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    auto lease = client.Execute({"SET", "key", "value"}, "key", true);
+    ASSERT_EQ(ErrorCode::OK, lease.error);
+    ASSERT_NE(nullptr, lease.reply);
+    const auto ack = client.Wait(lease, 1, std::chrono::milliseconds(1000));
+    ASSERT_TRUE(ack);
+    const auto aof = client.WaitAof(lease, 1, std::chrono::milliseconds(1000));
+    EXPECT_FALSE(aof);
+    EXPECT_EQ(Client::RoutingError::Transport, lease.routing_error);
+    primary.Join();
+    replica.Join();
+}
+
+TEST_F(RedisHaKvProtocolTest, SlotlessShardProbeErrorIsNotUnknownTarget) {
+    using Client = ha::common::redis::RedisClusterClient;
+    ScriptedRedisPeer target({"-NOPERM CLUSTER NODES denied\r\n"});
+    ScriptedRedisPeer seed({Topology(), Topology(),
+                            "-ASK 5061 " + target.endpoint() + "\r\n",
+                            Topology()});
+    Client client;
+    ASSERT_EQ(ErrorCode::OK,
+              client.Connect("redis+cluster://" + seed.endpoint(), 2));
+    auto lease = client.Execute({"SET", "{bar}", "v"}, "{bar}", true);
+    EXPECT_EQ(Client::RoutingError::PermissionDenied, lease.routing_error);
+    EXPECT_FALSE(lease.may_have_executed);
+    seed.Join();
+    target.Join();
+    ASSERT_EQ(1u, target.commands().size());
+    EXPECT_EQ((std::vector<std::string>{"CLUSTER", "NODES"}),
+              target.commands()[0]);
+}
+
+TEST_F(RedisHaKvProtocolTest, MissingNodeProbeReplyIsTransport) {
+    ScriptedRedisPeer primary({""});
+    ha::common::redis::RedisClusterClient client;
+    const auto result =
+        client.ConnectDetailed(primary.endpoint(), 1, false, true);
+    EXPECT_NE(ErrorCode::OK, result.error);
+    EXPECT_EQ(ha::common::redis::RedisClusterClient::RoutingError::Transport,
+              result.routing_error);
+    primary.Join();
 }
 
 TEST_F(RedisHaKvProtocolTest,

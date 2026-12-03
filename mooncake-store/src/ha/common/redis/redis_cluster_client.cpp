@@ -450,7 +450,10 @@ bool RedisClusterClient::ValidateNode(const std::string& endpoint,
     }
     const auto version = InfoField(server.get(), "redis_version");
     if (!version) {
-        refresh_error_ = RoutingError::InvalidDurabilityResponse;
+        if (server)
+            refresh_error_ = RoutingError::InvalidDurabilityResponse;
+        else
+            refresh_error_ = RoutingError::Transport;
         LogProbeFailure(endpoint, "INFO server", refresh_error_, server.get());
         return false;
     }
@@ -470,7 +473,10 @@ bool RedisClusterClient::ValidateNode(const std::string& endpoint,
     }
     const auto enabled = InfoField(persistence.get(), "aof_enabled");
     if (!enabled) {
-        refresh_error_ = RoutingError::InvalidDurabilityResponse;
+        if (persistence)
+            refresh_error_ = RoutingError::InvalidDurabilityResponse;
+        else
+            refresh_error_ = RoutingError::Transport;
         LogProbeFailure(endpoint, "INFO persistence", refresh_error_,
                         persistence.get());
         return false;
@@ -498,9 +504,12 @@ bool RedisClusterClient::ValidateNode(const std::string& endpoint,
                                        Bytes(capability.get()) == replica_error
                                  : AofCounts(capability.get()).has_value();
     if (!capable) {
-        refresh_error_ = capability && capability->type == REDIS_REPLY_ERROR
-                             ? RoutingError::DurabilityUnsupported
-                             : RoutingError::InvalidDurabilityResponse;
+        if (!capability)
+            refresh_error_ = RoutingError::Transport;
+        else if (capability->type == REDIS_REPLY_ERROR)
+            refresh_error_ = RoutingError::DurabilityUnsupported;
+        else
+            refresh_error_ = RoutingError::InvalidDurabilityResponse;
         LogProbeFailure(endpoint, "WAITAOF", refresh_error_, capability.get());
         return false;
     }
@@ -885,7 +894,19 @@ std::optional<RedisClusterClient::Shard> RedisClusterClient::SlotlessShard(
     const std::string& endpoint) {
 #ifdef STORE_USE_REDIS
     auto reply = Run(Connection(endpoint), {"CLUSTER", "NODES"});
-    if (!IsStringReply(reply.get())) return std::nullopt;
+    if (const auto permission = PermissionRoutingError(reply.get())) {
+        refresh_error_ = *permission;
+        return std::nullopt;
+    }
+    if (!IsStringReply(reply.get())) {
+        // A dropped reply is a transport failure; an unusable one is a
+        // malformed CLUSTER NODES answer.
+        if (reply)
+            refresh_error_ = RoutingError::InvalidTopology;
+        else
+            refresh_error_ = RoutingError::Transport;
+        return std::nullopt;
+    }
     struct Node {
         std::string id, address, parent;
         bool primary;
@@ -1036,11 +1057,15 @@ RedisClusterClient::Lease RedisClusterClient::Execute(
             lease.slot_owner = slots_[slot].primary;
             auto shard = shards_.find(endpoint);
             if (shard == shards_.end()) {
+                refresh_error_ = RoutingError::None;
                 auto slotless = asking && !shards_snapshot_
                                     ? SlotlessShard(endpoint)
                                     : std::nullopt;
                 if (!slotless) {
-                    lease.routing_error = RoutingError::UnknownTarget;
+                    if (refresh_error_ == RoutingError::None)
+                        lease.routing_error = RoutingError::UnknownTarget;
+                    else
+                        lease.routing_error = refresh_error_;
                     break;
                 }
                 lease.membership = slotless->membership;
@@ -1052,7 +1077,7 @@ RedisClusterClient::Lease RedisClusterClient::Execute(
                 lease.membership = shard->second.membership;
             }
         }
-        if (!cluster_) {
+        if (!cluster_ && write) {
             if (!ValidateNode(endpoint, endpoint)) {
                 lease.routing_error = refresh_error_;
                 break;
@@ -1174,7 +1199,27 @@ tl::expected<std::pair<size_t, size_t>, ErrorCode> RedisClusterClient::WaitAof(
         Acknowledge(lease, {"WAITAOF", "1", std::to_string(replicas)}, timeout);
     const auto counts = AofCounts(reply.get());
     if (!counts) {
-        lease.routing_error = RoutingError::InvalidDurabilityResponse;
+        if (!reply) {
+            lease.routing_error = RoutingError::Transport;
+        } else if (const auto permission =
+                       PermissionRoutingError(reply.get())) {
+            lease.routing_error = *permission;
+        } else if (reply->type != REDIS_REPLY_ERROR) {
+            lease.routing_error = RoutingError::InvalidDurabilityResponse;
+        } else if (reply->str != nullptr &&
+                   std::string_view(reply->str, reply->len)
+                           .rfind("ERR unknown command", 0) == 0) {
+            lease.routing_error = RoutingError::DurabilityUnsupported;
+        } else {
+            lease.routing_error = RoutingError::ServerError;
+        }
+        // A runtime capability failure means the startup probe no longer
+        // describes this node; force the next operation to re-validate it.
+        if (!lease.endpoint.empty()) {
+            auto state = connections_.find(lease.endpoint);
+            if (state != connections_.end())
+                state->second.validated_membership.clear();
+        }
         return tl::make_unexpected(kError);
     }
     HAMetricManager::instance().observe_redis_aof_acks(counts->first,
@@ -1206,12 +1251,14 @@ RedisReplyPtr RedisClusterClient::Acknowledge(
     if (deadline_ != std::chrono::steady_clock::time_point::max()) {
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline_ - std::chrono::steady_clock::now());
-        const auto max_wait = remaining - kAcknowledgeSocketHeadroom;
-        if (max_wait.count() < 1) return {};
-        wait_ms = std::min<int64_t>(wait_ms, max_wait.count());
-        socket_ms = std::min<int64_t>(
-            wait_ms + kAcknowledgeSocketHeadroom.count(), remaining.count());
+                deadline_ - std::chrono::steady_clock::now())
+                .count();
+        const auto margin = std::min<int64_t>(
+            kAcknowledgeSocketHeadroom.count(), remaining / 2);
+        const auto max_wait = remaining - margin;
+        if (max_wait < 1) return {};
+        wait_ms = std::min<int64_t>(wait_ms, max_wait);
+        socket_ms = std::min<int64_t>(wait_ms + margin, remaining);
     }
     if (wait_ms <= 0 || socket_ms <= 0) return {};
     const timeval socket_timeout{static_cast<long>(socket_ms / 1000),
