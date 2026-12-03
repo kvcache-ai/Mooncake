@@ -135,6 +135,8 @@ def _normalize_singleton_strides_bytes(
     strides_bytes: tuple[int, ...],
     itemsize: int,
 ) -> tuple[int, ...]:
+    if 1 not in shape:
+        return strides_bytes
     canonical = _canonical_strides_bytes(shape, itemsize)
     return tuple(
         expected if extent == 1 else observed
