@@ -370,6 +370,34 @@ TEST_F(RedisHaKvProtocolTest,
     }
 }
 
+TEST_F(RedisHaKvProtocolTest,
+       PersistentReadIgnoresUnavailableReplicaAfterTopologyRefresh) {
+    ScriptedRedisPeer replica({kRedisVersion, kAofEnabled, kReplicaAofProbe});
+    auto unavailable_topology = Topology(1);
+    constexpr std::string_view replica_port = ":6000\r\n";
+    unavailable_topology.replace(unavailable_topology.find(replica_port),
+                                 replica_port.size(), ":1\r\n");
+    ScriptedRedisPeer primary(
+        {PersistentTopology(replica), kRedisVersion, kAofEnabled, kAofProbe,
+         unavailable_topology, Bulk("value")});
+    ha::common::redis::RedisClusterClient client;
+    ASSERT_EQ(ErrorCode::OK,
+              client.Connect("redis+cluster://" + primary.endpoint(), 1, false,
+                             true));
+    const auto lease = client.Execute({"GET", "read-key"}, "read-key", false);
+    ASSERT_EQ(ErrorCode::OK, lease.error);
+    ASSERT_NE(nullptr, lease.reply);
+    ASSERT_EQ(REDIS_REPLY_STRING, lease.reply->type);
+    EXPECT_EQ("value", std::string(lease.reply->str, lease.reply->len));
+    primary.Join();
+    replica.Join();
+    ASSERT_EQ(6u, primary.commands().size());
+    EXPECT_EQ((std::vector<std::string>{"CLUSTER", "SLOTS"}),
+              primary.commands()[4]);
+    EXPECT_EQ((std::vector<std::string>{"GET", "read-key"}),
+              primary.commands()[5]);
+}
+
 TEST_F(RedisHaKvProtocolTest, PersistentReplicaCapabilityFailureStopsStartup) {
     for (const auto& replies : std::vector<std::vector<std::string>>{
              {Bulk("redis_version:7.0.15\r\n")},

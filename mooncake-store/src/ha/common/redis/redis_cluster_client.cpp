@@ -1025,7 +1025,7 @@ RedisClusterClient::Lease RedisClusterClient::Execute(
         if (!lease.context) break;
         lease.endpoint = endpoint;
         lease.connection_generation = connections_.at(endpoint).generation;
-        if (cluster_ && (write || require_aof_)) {
+        if (cluster_ && write) {
             lease.slot_owner = slots_[slot].primary;
             auto shard = shards_.find(endpoint);
             if (shard == shards_.end()) {
