@@ -558,8 +558,7 @@ class Replica {
         : id_(next_id_.fetch_add(1)),
           data_(std::make_unique<SharedKvReplicaData>(
               SharedKvReplicaData{std::move(descriptor)})),
-          status_(status),
-          refcnt_(0) {}
+          status_(status) {}
 
     // dfs replica constructor
     Replica(DistributedFSDescriptor descriptor, ReplicaStatus status)
