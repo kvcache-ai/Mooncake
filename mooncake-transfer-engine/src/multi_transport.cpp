@@ -1722,7 +1722,6 @@ bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
 }
 
 bool MultiTransport::memoryBusy(void* addr, size_t length) {
-    if (length == 0) return false;
     for (auto& shard : live_batch_shards_) {
         std::unique_lock<std::shared_mutex> guard(shard.mu);
         for (BatchID batch_id : shard.batches) {
@@ -1737,7 +1736,6 @@ bool MultiTransport::memoryBusy(void* addr, size_t length) {
 Status MultiTransport::waitMemoryIdle(void* addr, size_t length,
                                       int64_t timeout_ms) {
     if (!addr) return Status::InvalidArgument("addr is null");
-    if (length == 0) return Status::OK();
     const auto deadline =
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));

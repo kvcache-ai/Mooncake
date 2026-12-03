@@ -538,6 +538,9 @@ class TransferEngineImpl {
     // then leaves releasing set until erase. Concurrent submits take a
     // shared_lock and either fail on releasing or publish spans before the
     // unique drain lock is free — no per-submit pin counters.
+    // Scope: local initiator batches that published req.source spans. Does
+    // not cover remote one-sided peers or polling-only transports whose
+    // caller never polled getTransferStatus().
     int quiesceBeforeDeregister(void* addr, int64_t timeout_ms = 5000);
 
     // Containing registered base for addr, or nullopt if unregistered.

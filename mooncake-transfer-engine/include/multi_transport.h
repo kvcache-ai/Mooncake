@@ -195,8 +195,8 @@ class MultiTransport {
     // Scans each live-batch shard under a unique lock (cold unregister path).
     bool memoryBusy(void *addr, size_t length);
     // Block until no live batch still references [addr, addr+length).
-    // Used by TransferEngineImpl::quiesceBeforeDeregister so ibv_dereg_mr
-    // cannot race outstanding RDMA WRs. Empty length is idle. Returns
+    // Private; TransferEngineImpl::quiesceBeforeDeregister is the only
+    // caller. Callers must pass the registered length (never 0). Returns
     // BatchBusy if timeout_ms elapses while still busy.
     Status waitMemoryIdle(void *addr, size_t length, int64_t timeout_ms);
 
