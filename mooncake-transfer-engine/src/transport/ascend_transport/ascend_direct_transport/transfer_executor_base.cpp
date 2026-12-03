@@ -256,20 +256,6 @@ int TransferExecutorBase::initEngines() {
                    << "or disable Client-Server mode.";
         return -1;
     }
-    local_copy_engines_.reserve(local_engine_contexts_.size());
-    for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
-        auto engine = std::make_unique<LocalCopyEngine>();
-        adxl::AdxlEngine* adxl_engine =
-            (i < adxl_engines_.size()) ? adxl_engines_[i].get() : nullptr;
-        int ret = engine->Initialize(local_engine_contexts_[i],
-                                     params_.transfer_timeout,
-                                     local_engine_contexts_.size(), adxl_engine);
-        if (ret != 0) {
-            LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
-            return ret;
-        }
-        local_copy_engines_.push_back(std::move(engine));
-    }
     // Whether a destination can be copied locally is decided per buffer, from
     // the memfd handle in shm_name. Install the mapper for every non-fabric
     // engine so that check can run; a buffer without a handle stays on adxl.
@@ -428,6 +414,19 @@ int TransferExecutorBase::initEngines() {
                          << adxl_engine_name << ", status: " << status
                          << "; retrying with a different listen port";
         }
+    }
+    local_copy_engines_.reserve(local_engine_contexts_.size());
+    for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
+        auto engine = std::make_unique<LocalCopyEngine>();
+        auto* adxl_engine = adxl_engines_[i].get();
+        int ret = engine->Initialize(local_engine_contexts_[i],
+                                     params_.transfer_timeout,
+                                     local_engine_contexts_.size(), adxl_engine);
+        if (ret != 0) {
+            LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
+            return ret;
+        }
+        local_copy_engines_.push_back(std::move(engine));
     }
     return 0;
 }

@@ -21,6 +21,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -47,6 +49,16 @@ constexpr uint32_t kDoneFlag = 1;
 uint32_t HostLikeLocation(uint32_t type) {
     return type == ACL_MEM_LOCATION_TYPE_DEVICE ? ACL_MEM_LOCATION_TYPE_DEVICE
                                                 : ACL_MEM_LOCATION_TYPE_HOST;
+}
+
+adxl::LocalCopyKind ToAdxlCopyKind(aclrtMemcpyKind kind) {
+    if (kind == ACL_MEMCPY_HOST_TO_DEVICE) {
+        return adxl::LocalCopyKind::HOST_TO_DEVICE;
+    }
+    if (kind == ACL_MEMCPY_DEVICE_TO_HOST) {
+        return adxl::LocalCopyKind::DEVICE_TO_HOST;
+    }
+    return adxl::LocalCopyKind::AUTO;
 }
 
 }  // namespace
@@ -177,8 +189,11 @@ int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
     context_ = context;
     adxl_engine_ = adxl_engine;
     transfer_timeout_ = transfer_timeout;
-    use_adxl_local_copy_ =
-        (adxl_engine_ != nullptr && adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY));
+    const auto* backend = std::getenv("MC_ASCEND_LOCAL_COPY_BACKEND");
+    const bool force_stream =
+        backend != nullptr && std::string_view(backend) == "stream";
+    use_adxl_local_copy_ = !force_stream && adxl_engine_ != nullptr &&
+        adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY);
     // One engine keeps its streams ready for the first copy unless ADXL
     // LocalCopy handles device copies. A process with several engines creates
     // its six streams lazily on the first copy that needs them.
@@ -501,7 +516,11 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 << " opcode=" << static_cast<int>(opcode);
     }
 
-    if (use_adxl_local_copy_ && kind == ACL_MEMCPY_DEVICE_TO_DEVICE) {
+    const auto copy_kind_hint = ToAdxlCopyKind(kind);
+    if (use_adxl_local_copy_ &&
+        (kind == ACL_MEMCPY_DEVICE_TO_DEVICE ||
+         kind == ACL_MEMCPY_HOST_TO_DEVICE ||
+         kind == ACL_MEMCPY_DEVICE_TO_HOST)) {
         std::vector<adxl::TransferOpDesc> op_descs;
         op_descs.reserve(merged_ops.size());
         for (const auto& op : merged_ops) {
@@ -514,8 +533,11 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         const auto adxl_op =
             (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
         adxl::TransferReq req = nullptr;
-        adxl::Status status = adxl_engine_->LocalCopyAsync(
-            adxl_op, op_descs, adxl::TransferArgs{}, req);
+        adxl::TransferArgs args{};
+        args.local_copy_kind = copy_kind_hint;
+        args.local_copy_timeout_ms = transfer_timeout_;
+        const auto status =
+            adxl_engine_->LocalCopyAsync(adxl_op, op_descs, args, req);
         if (status == adxl::SUCCESS && req != nullptr) {
             auto group = std::make_unique<Group>();
             group->adxl_req = req;
@@ -530,10 +552,20 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 return;
             }
             groups_.emplace(req, std::move(group));
+            VLOG(1) << "LocalCopy backend=hixl kind=" << static_cast<int>(kind)
+                    << " ops=" << op_descs.size();
             return;
         }
-        LOG(WARNING) << "ADXL LocalCopyAsync failed with status=" << status
-                     << ", falling back to stream aclrtMemcpyAsync";
+        // Only an unsupported path can be retried on the native streams before
+        // any of the descriptors have been submitted.
+        if (status != adxl::UNSUPPORTED) {
+            LOG(ERROR) << "ADXL LocalCopyAsync failed with status=" << status;
+            for (auto* slice : slice_list) {
+                slice->markFailed();
+            }
+            return;
+        }
+        VLOG(1) << "ADXL LocalCopyAsync unsupported, using native streams";
     }
     if (kind == ACL_MEMCPY_HOST_TO_HOST || kind == ACL_MEMCPY_DEFAULT) {
         CopyWithSync(opcode, slice_list, dest_addrs, kind);

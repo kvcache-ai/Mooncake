@@ -3243,10 +3243,10 @@ TEST_F(LocalCopyEngineTest, GappedDeviceSlicesStaySeparateAdxlOps) {
     engine.Finalize();
 }
 
-TEST_F(LocalCopyEngineTest, AdxlAsyncFailureFallsBackToStreams) {
+TEST_F(LocalCopyEngineTest, AdxlUnsupportedFallsBackToStreamsAndFailureFails) {
     adxl::AdxlEngine adxl_engine;
     adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
-    adxl_mock::set_local_copy_async_result(adxl::FAILED);
+    adxl_mock::set_local_copy_async_result(adxl::UNSUPPORTED);
     LocalCopyEngine engine;
     ASSERT_EQ(engine.Initialize(ContextForDevice(0), 1000, 1, &adxl_engine), 0);
     EXPECT_EQ(mock_acl::stream_create_count(), 0);
@@ -3265,6 +3265,15 @@ TEST_F(LocalCopyEngineTest, AdxlAsyncFailureFallsBackToStreams) {
     EXPECT_EQ(mock_acl::stream_create_count(),
               static_cast<int>(kCopyStreamCount));
     EXPECT_GT(mock_acl::memcpy_async_call_count(), 0);
+
+    adxl_mock::set_local_copy_async_result(adxl::FAILED);
+    auto failed_group = BuildCopyGroup(kTransferBufSize);
+    mock_acl::set_pointer_location(failed_group.source.data(),
+                                   ACL_MEM_LOCATION_TYPE_DEVICE, 0);
+    auto failed_ptrs = Pointers(failed_group);
+    engine.Copy(Transport::TransferRequest::WRITE, failed_ptrs,
+                failed_group.dest_addrs);
+    EXPECT_EQ(failed_group.slices[0]->status, Transport::Slice::FAILED);
     engine.Finalize();
 }
 
@@ -3291,7 +3300,7 @@ TEST_F(LocalCopyEngineTest, AdxlWaitingStatusTimesOutWithoutStreamAbort) {
     engine.Finalize();
 }
 
-TEST_F(LocalCopyEngineTest, HostToDeviceIgnoresAdxlLocalCopy) {
+TEST_F(LocalCopyEngineTest, HostToDeviceUsesAdxlLocalCopyAndFallsBackOnUnsupported) {
     adxl::AdxlEngine adxl_engine;
     adxl_mock::set_local_copy_capability(adxl::SUCCESS, 1);
     LocalCopyEngine engine;
@@ -3303,9 +3312,19 @@ TEST_F(LocalCopyEngineTest, HostToDeviceIgnoresAdxlLocalCopy) {
                 group.dest_addrs);
     engine.Poll();
 
-    EXPECT_EQ(adxl_mock::get_local_copy_async_count(), 0);
+    EXPECT_EQ(adxl_mock::get_local_copy_async_count(), 1);
     EXPECT_EQ(group.slices[0]->status, Transport::Slice::SUCCESS);
     EXPECT_EQ(group.destination, group.source);
+    EXPECT_EQ(mock_acl::stream_create_count(), 0);
+
+    adxl_mock::set_local_copy_async_result(adxl::UNSUPPORTED);
+    auto fallback_group = BuildCopyGroup(kTransferBufSize);
+    auto fallback_ptrs = Pointers(fallback_group);
+    engine.Copy(Transport::TransferRequest::WRITE, fallback_ptrs,
+                fallback_group.dest_addrs);
+    engine.Poll();
+    EXPECT_EQ(fallback_group.slices[0]->status, Transport::Slice::SUCCESS);
+    EXPECT_EQ(fallback_group.destination, fallback_group.source);
     EXPECT_EQ(mock_acl::stream_create_count(),
               static_cast<int>(kCopyStreamCount));
     engine.Finalize();
