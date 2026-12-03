@@ -1,9 +1,13 @@
 #include <gtest/gtest.h>
 #include <infiniband/verbs.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "client_service.h"
 #include "config.h"
@@ -44,19 +48,55 @@ std::string pickRdmaDevice() {
     return name;
 }
 
-// The environment set here applies to this test executable's process.
+// Sets a variable, or unsets it when value is null, and puts the previous
+// state back on destruction.
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        if (const char* old_value = std::getenv(name)) old_value_ = old_value;
+        if (value) {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    ~ScopedEnvVar() {
+        if (old_value_) {
+            setenv(name_.c_str(), old_value_->c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+   private:
+    std::string name_;
+    std::optional<std::string> old_value_;
+};
+
+// Every case runs with MC_RDMA_NOTIFY_ENABLED=1 and the TCP fallback off, so
+// a notification reaches an engine only through its RDMA notification channel.
 class ClientRdmaNotifyTest : public ::testing::Test {
    protected:
     void SetUp() override {
         device_ = pickRdmaDevice();
         if (device_.empty()) GTEST_SKIP() << "no usable RDMA device";
-        setenv("MC_RDMA_NOTIFY_OOB_FALLBACK", "0", 1);
-        unsetenv("MC_RDMA_NOTIFY_ENABLED");
     }
 
-    // Creates a Store client and sends it a notification from an engine whose
-    // ordinary rdma transport has the notification channel. The TCP fallback
-    // is off, so the send succeeds only if the client's engine has the
+    void TearDown() override { globalConfig() = original_config_; }
+
+    // Installs ordinary rdma on the test device. The engine follows
+    // MC_RDMA_NOTIFY_ENABLED, so it has the notification channel.
+    void startRdmaEngine(TransferEngine& engine) {
+        ASSERT_EQ(engine.getLocalTopology()->discover({device_},
+                                                      /*exclude_efa=*/true),
+                  0);
+        ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+        ASSERT_NE(engine.installTransport("rdma", nullptr), nullptr);
+    }
+
+    // Creates a Store client and sends it a notification from an engine that
+    // has the channel. The send succeeds only if the client's engine has the
     // channel too.
     void expectClientHasNoNotifyChannel(
         const std::string& protocol,
@@ -64,11 +104,7 @@ class ClientRdmaNotifyTest : public ::testing::Test {
         loadGlobalConfig(globalConfig());
         TransferEngine sender(/*auto_discover=*/false);
         if (sender.isUsingTent()) GTEST_SKIP() << "requires classic RDMA";
-        ASSERT_EQ(sender.getLocalTopology()->discover({device_},
-                                                      /*exclude_efa=*/true),
-                  0);
-        ASSERT_EQ(sender.init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
-        ASSERT_NE(sender.installTransport("rdma", nullptr), nullptr);
+        ASSERT_NO_FATAL_FAILURE(startRdmaEngine(sender));
 
         EmbeddedMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
@@ -81,24 +117,57 @@ class ClientRdmaNotifyTest : public ::testing::Test {
                   ERR_NOT_IMPLEMENTED);
     }
 
+    GlobalConfig original_config_ = globalConfig();
+    ScopedEnvVar notify_enabled_{"MC_RDMA_NOTIFY_ENABLED", "1"};
+    ScopedEnvVar notify_fallback_{"MC_RDMA_NOTIFY_OOB_FALLBACK", "0"};
     std::string device_;
 };
 
 // The two-sided flag is set, but a client given device names installs
 // ordinary rdma.
 TEST_F(ClientRdmaNotifyTest, DeviceNamesWithTwosidedFlag) {
-    setenv("MC_USE_RDMA_TWOSIDED", "1", 1);
-    unsetenv("MC_MS_AUTO_DISC");
+    ScopedEnvVar twosided("MC_USE_RDMA_TWOSIDED", "1");
+    ScopedEnvVar auto_discovery("MC_MS_AUTO_DISC", nullptr);
     expectClientHasNoNotifyChannel("rdma", device_);
 }
 
 // Auto-discovery installs ordinary rdma on a host with an RDMA device,
 // whatever protocol the client was created with.
 TEST_F(ClientRdmaNotifyTest, AutoDiscoveryWithAnotherProtocol) {
-    setenv("MC_USE_RDMA_TWOSIDED", "0", 1);
-    setenv("MC_MS_AUTO_DISC", "1", 1);
-    setenv("MC_MS_FILTERS", device_.c_str(), 1);
+    ScopedEnvVar twosided("MC_USE_RDMA_TWOSIDED", "0");
+    ScopedEnvVar auto_discovery("MC_MS_AUTO_DISC", "1");
+    ScopedEnvVar filters("MC_MS_FILTERS", device_.c_str());
     expectClientHasNoNotifyChannel("tcp", std::nullopt);
+}
+
+// The Store does not configure an engine the caller passes in, so that
+// engine keeps its channel.
+TEST_F(ClientRdmaNotifyTest, PassedEngineKeepsNotifyChannel) {
+    ScopedEnvVar twosided("MC_USE_RDMA_TWOSIDED", "0");
+    loadGlobalConfig(globalConfig());
+    TransferEngine sender(/*auto_discover=*/false);
+    if (sender.isUsingTent()) GTEST_SKIP() << "requires classic RDMA";
+    ASSERT_NO_FATAL_FAILURE(startRdmaEngine(sender));
+    auto engine = std::make_shared<TransferEngine>(/*auto_discover=*/false);
+    ASSERT_NO_FATAL_FAILURE(startRdmaEngine(*engine));
+
+    EmbeddedMaster master;
+    ASSERT_TRUE(master.Start(InProcMasterConfigBuilder().build()));
+    const std::string endpoint = engine->getLocalIpAndPort();
+    auto client = Client::Create(endpoint, "P2PHANDSHAKE", "rdma", std::nullopt,
+                                 master.master_address(), engine);
+    ASSERT_TRUE(client.has_value());
+    ASSERT_EQ(sender.sendNotifyByName(endpoint, {"probe", "message"}), 0);
+
+    std::vector<TransferMetadata::NotifyDesc> received;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (received.empty() && std::chrono::steady_clock::now() < deadline) {
+        engine->getNotifies(received);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(received[0].name, "probe");
 }
 
 }  // namespace

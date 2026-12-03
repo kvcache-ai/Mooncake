@@ -971,16 +971,12 @@ ErrorCode Client::InitTransferEngine(
         globalConfig().ascend_store_te_init = true;
     }
 
-    // The Store never sends or reads Transfer Engine notifications, so its
-    // engine has no use for the notification channel of ordinary rdma, which
-    // registers 32 MiB per endpoint. Keep that channel off unless
-    // MC_RDMA_NOTIFY_ENABLED is set. The engine applies this when it installs
-    // ordinary rdma, so it does not depend on the protocol argument, and
-    // rdma_twosided keeps following the variable.
-    if (std::getenv("MC_RDMA_NOTIFY_ENABLED") == nullptr) {
-        transfer_engine_->setRdmaNotifyEnabled(false,
-                                               RdmaNotifyScope::OrdinaryOnly);
-    }
+    // The Store never sends or reads Transfer Engine notifications, so the
+    // engine it creates keeps RDMA notifications off; on ordinary rdma their
+    // channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED does not
+    // turn them back on here. It still applies to an engine passed to
+    // Client::Create and to other engines in the process.
+    transfer_engine_->setRdmaNotifyEnabled(false);
 
     // Check if using TENT mode - TENT handles transport configuration
     // internally. Use the engine's own check rather than the raw env var:

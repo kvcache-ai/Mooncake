@@ -518,9 +518,9 @@ Notifications are sent only when requested through the APIs below. For classic T
 
 - `MC_RDMA_NOTIFY_ENABLED=1` (default) enables RDMA notifications for both `rdma` and
   `rdma_twosided`; set it to `0` before initialization to use TCP.
-  An engine that Mooncake Store creates for itself keeps them off on ordinary `rdma`
-  unless the variable is set, because the Store does not use notifications. Its
-  `rdma_twosided` transport follows the variable.
+  An engine that Mooncake Store creates for itself keeps them off whatever the
+  variable says, because the Store does not use notifications. An engine passed
+  to the Store follows the variable.
 - Ordinary `rdma` supports up to 65528 combined bytes of `name` and `msg`. Unsupported
   peers or larger messages fall back to TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`
   (default); set it to `0` to return an error instead.
@@ -574,13 +574,10 @@ Sends a notification to a remote agent by name.
 #### TransferEngine::setRdmaNotifyEnabled
 
 ```cpp
-void setRdmaNotifyEnabled(bool enabled,
-                          RdmaNotifyScope scope = RdmaNotifyScope::All);
+void setRdmaNotifyEnabled(bool enabled);
 ```
 
 Overrides `MC_RDMA_NOTIFY_ENABLED` for the `rdma` and `rdma_twosided` transports of this engine. Other engines in the process keep following the variable.
-
-Pass `RdmaNotifyScope::OrdinaryOnly` to apply the override only to ordinary `rdma`.
 
 - Call it before `init()`; a later call logs an error and changes nothing.
 - Typical use: an engine that never sends or reads notifications turns them off, which saves the registered memory ordinary `rdma` keeps per endpoint.

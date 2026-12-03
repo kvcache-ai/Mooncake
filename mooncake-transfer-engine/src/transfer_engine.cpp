@@ -405,8 +405,8 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     impl_->setAutoDiscover(config);
 }
 
-void TransferEngine::setRdmaNotifyEnabled(bool enabled, RdmaNotifyScope scope) {
-    impl_->setRdmaNotifyEnabled(enabled, scope);
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    impl_->setRdmaNotifyEnabled(enabled);
 }
 
 void* TransferEngine::getBaseAddr() { return impl_->getBaseAddr(); }
@@ -1304,8 +1304,8 @@ void TransferEngine::setAutoDiscover(const AutoDiscoverConfig& config) {
     if (!use_tent_) impl_->setAutoDiscover(config);
 }
 
-void TransferEngine::setRdmaNotifyEnabled(bool enabled, RdmaNotifyScope scope) {
-    if (!use_tent_) impl_->setRdmaNotifyEnabled(enabled, scope);
+void TransferEngine::setRdmaNotifyEnabled(bool enabled) {
+    if (!use_tent_) impl_->setRdmaNotifyEnabled(enabled);
 }
 
 void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
