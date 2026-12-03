@@ -30,5 +30,7 @@ var (
 	ErrUnregisterBuffer = errors.New("mooncakestore: unregister buffer failed")
 	ErrBatchOp          = errors.New("mooncakestore: batch operation failed")
 	ErrHostname         = errors.New("mooncakestore: get hostname failed")
+	ErrAllocFailed      = errors.New("mooncakestore: memory pool allocation failed")
+	ErrFreeFailed       = errors.New("mooncakestore: memory pool free failed")
 	ErrInvalidArgument  = errors.New("mooncakestore: invalid argument")
 )
