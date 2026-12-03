@@ -790,23 +790,17 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     if (!config.Validate(client_buffer_allocator_->size()))
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    if (requests.size() > config.max_fragments)
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
 
-    std::vector<std::vector<DestinationSlice>> request_destinations;
-    request_destinations.reserve(requests.size());
-    std::vector<Slice> all_destinations;
-    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
-    size_t non_empty_slices = 0;
     const auto arena_begin =
         reinterpret_cast<uintptr_t>(client_buffer_allocator_->getBase());
     const auto arena_end = arena_begin + client_buffer_allocator_->size();
-    // Validate destinations before opening any bucket files. Overlapping
-    // destinations return NOT_SUPPORTED so RealClient can fall back to the
-    // sequential restore path.
+    size_t non_empty_slices = 0;
+    size_t total_slices = 0;
+    // Validate caller parameters on every slice before checking plan/handle
+    // limits so invalid buffers or staging-arena aliasing always surface
+    // INVALID_PARAMS rather than falling back on NO_AVAILABLE_HANDLE.
     for (const auto& request : requests) {
-        std::vector<DestinationSlice> dst_slices;
-        dst_slices.reserve(request.destinations.size());
+        total_slices += request.destinations.size();
         for (const auto& slice : request.destinations) {
             if (slice.size && !slice.ptr)
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -817,10 +811,29 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
             if (slice.size && begin < arena_end && end > arena_begin)
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             if (slice.size) {
-                if (non_empty_slices >= config.max_fragments)
-                    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
                 ++non_empty_slices;
-                intervals.emplace_back(begin, end);
+            }
+        }
+    }
+    if (non_empty_slices > config.max_fragments)
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+
+    std::vector<std::vector<DestinationSlice>> request_destinations;
+    request_destinations.reserve(requests.size());
+    std::vector<Slice> all_destinations;
+    all_destinations.reserve(total_slices);
+    std::vector<std::pair<uintptr_t, uintptr_t>> intervals;
+    intervals.reserve(non_empty_slices);
+    // Validate non-overlapping destinations before opening any bucket files.
+    // Overlapping destinations return NOT_SUPPORTED so RealClient can fall back
+    // to the sequential restore path.
+    for (const auto& request : requests) {
+        std::vector<DestinationSlice> dst_slices;
+        dst_slices.reserve(request.destinations.size());
+        for (const auto& slice : request.destinations) {
+            if (slice.size) {
+                const auto begin = reinterpret_cast<uintptr_t>(slice.ptr);
+                intervals.emplace_back(begin, begin + slice.size);
             }
             const size_t dst_index = all_destinations.size();
             all_destinations.push_back(slice);
@@ -975,12 +988,30 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     pipeline =
         std::make_unique<ReadPipeline>(std::move(batch_plan), buffers, *driver);
     const auto start_err = pipeline->Start();
-    if (start_err != Error::kOk && !pipeline->inflight())
+    if (start_err != Error::kOk && !pipeline->inflight()) {
+        LOG(ERROR) << "Local streaming read pipeline failed to start: error="
+                   << static_cast<int>(start_err)
+                   << ", requests=" << requests.size()
+                   << ", slots=" << buffers.size();
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
+    bool logged_completion_error = false;
     while (pipeline->inflight()) {
         IoCompletion completion;
         if (!driver->WaitForEvent(completion, std::chrono::seconds(1)))
             continue;  // A wait timeout never releases an accepted slot.
+        if (completion.result != Error::kOk && !logged_completion_error) {
+            logged_completion_error = true;
+            LOG(ERROR) << "Local streaming read completion failed: stage="
+                       << (completion.stage == SlotStage::kReading ? "read"
+                                                                   : "write")
+                       << ", slot=" << completion.token.slot_index
+                       << ", chunk=" << completion.token.chunk_index
+                       << ", bytes=" << completion.bytes
+                       << ", error=" << static_cast<int>(completion.result)
+                       << ", errno=" << completion.sys_errno << " ("
+                       << strerror(completion.sys_errno) << ")";
+        }
         Error drain_err = Error::kOk;
         if (completion.stage == SlotStage::kReading) {
             if (completion.result == Error::kIoError &&
@@ -993,11 +1024,24 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
             drain_err =
                 pipeline->WriteDrained(completion.token, completion.result);
         }
-        if (drain_err != Error::kOk)
+        if (drain_err != Error::kOk) {
+            LOG(ERROR) << "Local streaming read drain failed: stage="
+                       << (completion.stage == SlotStage::kReading ? "read"
+                                                                   : "write")
+                       << ", slot=" << completion.token.slot_index
+                       << ", chunk=" << completion.token.chunk_index
+                       << ", drain_error=" << static_cast<int>(drain_err);
             return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
     }
-    if (pipeline->state() != PipelineState::kSucceeded)
+    if (pipeline->state() != PipelineState::kSucceeded) {
+        if (!logged_completion_error) {
+            LOG(ERROR) << "Local streaming read pipeline failed: error="
+                       << static_cast<int>(pipeline->error())
+                       << ", requests=" << requests.size();
+        }
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+    }
     observe_read_metrics(payload_bytes);
     return {};
 }

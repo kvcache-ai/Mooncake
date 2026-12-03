@@ -76,6 +76,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
     real_client_shutdown_test PRIVATE
     "-Wl,--wrap=_ZN8mooncake6Client21unregisterLocalMemoryEPvb")
 endif()
+add_test(
+  NAME real_client_offload_streaming_checksum_test
+  COMMAND
+    real_client_shutdown_test
+    "--gtest_filter=RealClientPublicOffloadStreamingTest.PublicApiEndToEndOffloadStreamingWithChecksum"
+)
+set_tests_properties(real_client_offload_streaming_checksum_test
+                     PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
 add_store_test(batch_read_fanout_test batch_read_fanout_test.cpp)
 add_store_test(read_singleflight_test read_singleflight_test.cpp)
 add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)

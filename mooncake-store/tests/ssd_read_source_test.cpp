@@ -21,9 +21,11 @@ namespace {
 class SourceFile {
    public:
     SourceFile() {
-        char name[] = "/tmp/mooncake-ssd-source-XXXXXX";
-        fd = mkstemp(name);
-        path = name;
+        std::string pattern = (std::filesystem::temp_directory_path() /
+                               "mooncake-ssd-source-XXXXXX")
+                                  .string();
+        fd = mkstemp(pattern.data());
+        path = pattern;
         bytes.resize(12017);
         for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = std::byte(i % 251);
         if (fd >= 0) written = write(fd, bytes.data(), bytes.size());

@@ -8,7 +8,9 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace mooncake::ssd_offload {
@@ -303,13 +305,21 @@ TEST(SsdReadPipeline, RejectsInvalidArenaOrTamperedPlanAndHandlesEmptyPlan) {
 }
 
 TEST(SsdReadPipeline, RestoresRealFileAcrossSlicesWithOutOfOrderCompletions) {
-    char path[] = "/tmp/mooncake-ssd-pipeline-XXXXXX";
-    const int fd = mkstemp(path);
-    ASSERT_GE(fd, 0);
-    unlink(path);
+    struct ScopedFd {
+        int fd{-1};
+        ~ScopedFd() {
+            if (fd >= 0) close(fd);
+        }
+    } scoped_fd;
+    std::string path = (std::filesystem::temp_directory_path() /
+                        "mooncake-ssd-pipeline-XXXXXX")
+                           .string();
+    scoped_fd.fd = mkstemp(path.data());
+    ASSERT_GE(scoped_fd.fd, 0);
+    unlink(path.c_str());
     std::vector<std::byte> source(12013);
     for (size_t i = 0; i < source.size(); ++i) source[i] = std::byte(i % 251);
-    ASSERT_EQ(write(fd, source.data(), source.size()),
+    ASSERT_EQ(write(scoped_fd.fd, source.data(), source.size()),
               static_cast<ssize_t>(source.size()));
 
     auto plan = BuildReadPlan(
@@ -328,7 +338,7 @@ TEST(SsdReadPipeline, RestoresRealFileAcrossSlicesWithOutOfOrderCompletions) {
         for (size_t i = read_end; i > read_cursor; --i) {
             const auto entry = driver.reads[i - 1];
             const auto bytes =
-                pread(fd, entry.buffer.data, entry.chunk->read_bytes,
+                pread(scoped_fd.fd, entry.buffer.data, entry.chunk->read_bytes,
                       static_cast<off_t>(entry.chunk->file_offset));
             ASSERT_GE(bytes, 0);
             ASSERT_EQ(pipeline.ReadDrained(entry.token, bytes), Error::kOk);
@@ -352,7 +362,6 @@ TEST(SsdReadPipeline, RestoresRealFileAcrossSlicesWithOutOfOrderCompletions) {
         }
         write_cursor = write_end;
     }
-    close(fd);
     ASSERT_EQ(pipeline.state(), PipelineState::kSucceeded);
     EXPECT_EQ(std::memcmp(first.data() + 5, source.data() + 13, 6000), 0);
     EXPECT_EQ(std::memcmp(second.data() + 7, source.data() + 6013, 6000), 0);

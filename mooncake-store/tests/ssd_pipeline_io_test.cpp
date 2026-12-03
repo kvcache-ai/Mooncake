@@ -2,12 +2,16 @@
 // Licensed under the Apache License, Version 2.0.
 #include "ssd_pipeline_io.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <future>
+#include <string>
 #include <thread>
 
 namespace mooncake::ssd_offload {
@@ -293,6 +297,69 @@ TEST(SsdPipelineIo, PropagatesReadErrnoWriteErrorAndMultiSourceRouting) {
     }
     EXPECT_EQ(write_fail_pipeline->state(), PipelineState::kFailed);
     EXPECT_EQ(write_fail_pipeline->error(), Error::kTransferError);
+}
+
+TEST(SsdPipelineIo, MidReadFileTruncationDrainsSlotsAndSurfacesShortRead) {
+    struct ScopedTempFile {
+        int fd{-1};
+        std::string path;
+        ScopedTempFile() {
+            path = (std::filesystem::temp_directory_path() /
+                    "mooncake-ssd-midtrunc-XXXXXX")
+                       .string();
+            fd = mkstemp(path.data());
+        }
+        ~ScopedTempFile() {
+            if (fd >= 0) close(fd);
+            if (!path.empty()) unlink(path.c_str());
+        }
+    } temp;
+    ASSERT_GE(temp.fd, 0);
+
+    std::vector<std::byte> payload(32768);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = std::byte((i * 31 + 7) % 251);
+    }
+    ASSERT_EQ(write(temp.fd, payload.data(), payload.size()),
+              static_cast<ssize_t>(payload.size()));
+
+    // OpenPosixReadSource validates st_size >= min_file_bytes at open time,
+    // then ftruncate shrinks the backing file to 6000 bytes so chunk #0
+    // (0..4096) completes cleanly while chunk #1 (4096..8192) hits a real
+    // 1904-byte pread short read in flight.
+    auto opened = OpenPosixReadSource(temp.path, payload.size());
+    ASSERT_EQ(opened.error, Error::kOk);
+    ASSERT_NE(opened.source, nullptr);
+    ASSERT_EQ(ftruncate(temp.fd, 6000), 0);
+
+    auto target = std::make_shared<CopyTarget>(payload.size());
+    BoundedExecutor reads(2, 8);
+    Arena arena;
+    auto plan = Plan(payload.size());
+    ASSERT_EQ(plan.chunks.size(), 8u);
+    std::vector<size_t> chunk_sources(plan.chunks.size(), 0);
+    std::unique_ptr<ReadPipeline> pipeline;
+    auto driver = std::make_unique<ThreadedPipelineDriver>(
+        std::vector<std::shared_ptr<ReadSource>>{opened.source},
+        std::move(chunk_sources), target, reads, 2);
+    pipeline = std::make_unique<ReadPipeline>(std::move(plan), arena.buffers(),
+                                              *driver);
+    ASSERT_EQ(pipeline->Start(), Error::kOk);
+
+    while (pipeline->inflight()) {
+        IoCompletion event;
+        ASSERT_TRUE(driver->WaitForEvent(event, 10s));
+        if (event.stage == SlotStage::kReading) {
+            EXPECT_EQ(
+                pipeline->ReadDrained(event.token, event.bytes, event.result),
+                Error::kOk);
+        } else {
+            EXPECT_EQ(pipeline->WriteDrained(event.token, event.result),
+                      Error::kOk);
+        }
+    }
+    EXPECT_EQ(pipeline->state(), PipelineState::kFailed);
+    EXPECT_EQ(pipeline->error(), Error::kIoError);
 }
 
 }  // namespace

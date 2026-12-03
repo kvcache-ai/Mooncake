@@ -1500,6 +1500,25 @@ class FileStorageTest : public ::testing::Test {
         return storage.streaming_reads_ != nullptr;
     }
 
+    static std::unique_lock<std::mutex> LockStreamingInitForTest(
+        FileStorage& storage) {
+        return std::unique_lock<std::mutex>(storage.streaming_init_mutex_);
+    }
+
+    static bool CanAllocateStagingBytesForTest(FileStorage& storage,
+                                               size_t size) {
+        return storage.client_buffer_allocator_->allocate(size).has_value();
+    }
+
+    static char* StagingArenaBaseForTest(FileStorage& storage) {
+        return static_cast<char*>(storage.client_buffer_allocator_->getBase());
+    }
+
+    static size_t ActiveStreamingSourcesForTest(const FileStorage& storage) {
+        return storage.active_streaming_sources_.load(
+            std::memory_order_relaxed);
+    }
+
     void AssertHeartbeatEvictsAllKeys(
         FileStorage& fileStorage, const std::vector<std::string>& expected_keys,
         const std::unordered_map<std::string, std::vector<Slice>>&
@@ -3878,6 +3897,29 @@ TEST_F(FileStorageTest, LocalStreamingPlanLimitsReturnNoAvailableHandle) {
     ASSERT_FALSE(too_many_fragments);
     EXPECT_EQ(too_many_fragments.error(), ErrorCode::NO_AVAILABLE_HANDLE);
     EXPECT_EQ(std::string(frag_a.data(), 8), std::string(8, 'z'));
+
+    // Invalid destination parameters (nullptr or staging-arena aliasing) must
+    // return INVALID_PARAMS even when the batch also exceeds max_fragments,
+    // while zero-length slices do not consume fragment budget.
+    auto invalid_beats_limit = storage.ReadLocalStreaming(
+        {{"plan-limit-key", value.size(), 0, {{frag_a.data(), frag_a.size()}}},
+         {"plan-limit-key", value.size(), 0, {{nullptr, 8}}}});
+    ASSERT_FALSE(invalid_beats_limit);
+    EXPECT_EQ(invalid_beats_limit.error(), ErrorCode::INVALID_PARAMS);
+
+    auto alias_beats_limit = storage.ReadLocalStreaming(
+        {{"plan-limit-key", value.size(), 0, {{frag_a.data(), frag_a.size()}}},
+         {"plan-limit-key",
+          value.size(),
+          0,
+          {{StagingArenaBaseForTest(storage), 8}}}});
+    ASSERT_FALSE(alias_beats_limit);
+    EXPECT_EQ(alias_beats_limit.error(), ErrorCode::INVALID_PARAMS);
+
+    ASSERT_TRUE(storage.ReadLocalStreaming(
+        {{"plan-limit-key", value.size(), 0, {{frag_a.data(), 0}}},
+         {"plan-limit-key", value.size(), 0, {{frag_b.data(), 0}}},
+         {"plan-limit-key", value.size(), 0, {{nullptr, 0}}}}));
 }
 
 TEST_F(FileStorageTest, LocalStreamingReapsExpiredRemoteLease) {
@@ -4120,8 +4162,8 @@ TEST_F(FileStorageTest,
         racer.get();
     }
 
-    // 3) Real mid-read truncation on a multi-chunk bucket file drains slots
-    // cleanly and surfaces FILE_READ_FAIL.
+    // 3) Pre-open truncation on a bucket file is rejected by
+    // OpenPosixReadSource fstat validation and surfaces FILE_READ_FAIL cleanly.
     {
         const std::string trunc_dir = data_path + "/truncated-bucket";
         ASSERT_TRUE(fs::create_directories(trunc_dir));
@@ -4136,8 +4178,6 @@ TEST_F(FileStorageTest,
         std::string payload(32768, 'T');
         PrepareStreamingObject(storage, "trunc-key", payload);
 
-        // Truncate the underlying .bucket file after metadata has been indexed
-        // so chunk #0 succeeds while later chunks hit short-read EOF.
         bool truncated = false;
         for (const auto& entry : fs::directory_iterator(trunc_dir)) {
             if (entry.path().extension() == ".bucket") {
@@ -4150,12 +4190,82 @@ TEST_F(FileStorageTest,
         auto failed = storage.ReadLocalStreaming(
             {{"trunc-key", payload.size(), 0, {{out.data(), out.size()}}}});
         ASSERT_FALSE(failed);
-        // OpenPosixReadSource checks st_size >= min_file_bytes
-        // (kInvalidArgument
-        // -> INVALID_PARAMS or FILE_READ_FAIL); verify a second truncated test
-        // where trailing padding existed or open check rejects cleanly.
-        EXPECT_TRUE(failed.error() == ErrorCode::FILE_READ_FAIL ||
-                    failed.error() == ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(failed.error(), ErrorCode::FILE_READ_FAIL);
+        EXPECT_EQ(ActiveStreamingSourcesForTest(storage), 0u);
+    }
+
+    // 4) True post-open mid-read truncation on a multi-chunk bucket file:
+    // gate GetOrCreateStreamingReadsLocked() until OpenPosixReadSource has
+    // passed fstat and reserved all staging slots, then truncate the .bucket
+    // file to value_file_offset + 6000 so chunk #0 (4096 B) completes while
+    // chunk #1 hits a real pread short read in flight, draining all slots and
+    // source credits cleanly.
+    {
+        const std::string post_trunc_dir = data_path + "/post-open-truncated";
+        ASSERT_TRUE(fs::create_directories(post_trunc_dir));
+        FileStorageConfig config;
+        config.storage_filepath = post_trunc_dir;
+        config.local_buffer_size = 8192;
+        config.streaming_read.enabled = true;
+        config.streaming_read.slot_bytes = 4096;
+        config.streaming_read.slots = 2;
+        FileStorage storage(config, nullptr, "local");
+
+        std::string payload(32768, '\0');
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>((i * 41 + 13) % 251);
+        }
+        PrepareStreamingObject(storage, "post-trunc-key", payload);
+
+        fs::path bucket_path;
+        size_t value_offset = 0;
+        for (const auto& entry : fs::directory_iterator(post_trunc_dir)) {
+            if (entry.path().extension() == ".bucket") {
+                bucket_path = entry.path();
+                const auto file_size = fs::file_size(bucket_path);
+                ASSERT_GE(file_size, payload.size());
+                std::string raw(file_size, '\0');
+                const int fd = ::open(bucket_path.c_str(), O_RDONLY);
+                ASSERT_GE(fd, 0);
+                ASSERT_EQ(::pread(fd, raw.data(), raw.size(), 0),
+                          static_cast<ssize_t>(raw.size()));
+                ::close(fd);
+                const auto pos = raw.find(payload);
+                ASSERT_NE(pos, std::string::npos);
+                value_offset = pos;
+            }
+        }
+        ASSERT_FALSE(bucket_path.empty());
+
+        std::vector<char> out(payload.size(), 'z');
+        auto init_gate = LockStreamingInitForTest(storage);
+        auto reader = std::async(std::launch::async, [&] {
+            return storage.ReadLocalStreaming({{"post-trunc-key",
+                                                payload.size(),
+                                                0,
+                                                {{out.data(), out.size()}}}});
+        });
+
+        // Once both 4 KiB slots are allocated from the 8 KiB staging arena,
+        // ReadLocalStreaming has already passed OpenPosixReadSource and is
+        // parked on streaming_init_mutex_ right before pipeline->Start().
+        const auto wait_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (CanAllocateStagingBytesForTest(storage, 1) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_FALSE(CanAllocateStagingBytesForTest(storage, 1));
+        EXPECT_EQ(ActiveStreamingSourcesForTest(storage), 1u);
+
+        fs::resize_file(bucket_path, value_offset + 6000);
+        init_gate.unlock();
+
+        auto failed = reader.get();
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error(), ErrorCode::FILE_READ_FAIL);
+        EXPECT_EQ(ActiveStreamingSourcesForTest(storage), 0u);
+        EXPECT_TRUE(CanAllocateStagingBytesForTest(storage, 8192));
     }
 }
 

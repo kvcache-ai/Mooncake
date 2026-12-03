@@ -98,6 +98,12 @@ class RpcDrainGuard {
         bool ok_;
     };
 
+    // Gate or un-gate admission of new ScopedCalls while bringing up or rolling
+    // back resources backing an RPC server.
+    void set_admitting(bool admitting) noexcept {
+        state_->stopping.store(!admitting, std::memory_order_seq_cst);
+    }
+
     // Bounded wait for in-flight calls; stops admitting new ones first.
     // Returns false on timeout: the caller must keep the shared pool alive
     // regardless (the registry already does), and the state itself stays

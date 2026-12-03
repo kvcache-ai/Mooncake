@@ -2406,6 +2406,12 @@ BucketStorageBackend::AcquireReadSources(
         auto opened = ssd_offload::OpenPosixReadSource(
             *path, pending.min_file_bytes, std::move(pending.guard));
         if (opened.error != ssd_offload::Error::kOk) {
+            LOG(ERROR) << "Failed to open bucket read source: bucket_id="
+                       << pending.bucket_id << ", path=" << *path
+                       << ", min_file_bytes=" << pending.min_file_bytes
+                       << ", error=" << static_cast<int>(opened.error)
+                       << ", errno=" << opened.sys_errno << " ("
+                       << strerror(opened.sys_errno) << ")";
             if (opened.error == ssd_offload::Error::kIoError &&
                 opened.sys_errno != 0) {
                 NotifyDiskError(opened.sys_errno, "open");

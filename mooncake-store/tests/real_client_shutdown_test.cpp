@@ -1,4 +1,6 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/config/client_object_checksum_config.h"
 #include "file_storage.h"
 #include "real_client.h"
 #include "test_server_helpers.h"
@@ -63,6 +66,18 @@ class RealClientShutdownTestPeer {
     static bool HasOffloadReadPool(RealClient& c) {
         std::lock_guard lock(c.offload_read_pool_mutex_);
         return c.offload_read_pool_ != nullptr;
+    }
+    static std::shared_ptr<Client> ClientPtr(RealClient& c) {
+        return c.client_;
+    }
+    static coro_rpc::coro_rpc_server* OffloadServerPtr(RealClient& c) {
+        return c.offload_rpc_server_.get();
+    }
+    static std::shared_ptr<FileStorage> FileStoragePtr(RealClient& c) {
+        return c.file_storage_;
+    }
+    static std::string LocalRpcAddr(const RealClient& c) {
+        return c.local_rpc_addr;
     }
     static tl::expected<int64_t, ErrorCode> ExecuteLocalDiskRangedRead(
         RealClient& c, const std::string& key, void* buffer, size_t dst_offset,
@@ -374,13 +389,8 @@ TEST_F(RealClientShutdownTest,
             present_payload.size()}}}},
         nullptr));
 
-    VerifyDiskReplicaRequest req{
-        "default",
-        {"present-verify-key", "missing-idless-key", "missing-with-id-key"}};
-    req.replica_ids = std::vector<uint64_t>{101, 0, 202};
-    // Note: index 1 has replica_id=0? No, size() > 1 so let's pass size()==1
-    // separately to cover missing replica_id -> 2u vs shipped replica_id -> 0u.
-    req.keys = {"present-verify-key", "missing-with-id-key"};
+    VerifyDiskReplicaRequest req{"default",
+                                 {"present-verify-key", "missing-with-id-key"}};
     req.replica_ids = std::vector<uint64_t>{101, 202};
     auto resp = async_simple::coro::syncAwait(client->verify_disk_replica(req));
     ASSERT_TRUE(resp.has_value());
@@ -726,7 +736,10 @@ TEST(RealClientPublicOffloadStreamingTest,
                                   "true");
     ScopedTestEnvVar slot_bytes("MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES", "262144");
     ScopedTestEnvVar slots("MOONCAKE_OFFLOAD_STREAM_SLOTS", "2");
-    ScopedTestEnvVar checksum("MOONCAKE_CLIENT_OBJECT_CHECKSUM", "true");
+
+    if (ClientObjectChecksumConfig::FromEnvironment().enabled) {
+        ASSERT_TRUE(ClientObjectChecksumConfig::IsEnabledAtFirstUse());
+    }
 
     const auto ssd_dir =
         std::filesystem::temp_directory_path() /
@@ -734,6 +747,28 @@ TEST(RealClientPublicOffloadStreamingTest,
     std::filesystem::create_directories(ssd_dir);
 
     testing::InProcMaster offload_master;
+    std::shared_ptr<RealClient> e2e_client;
+    std::vector<char> reg_buf(8 * 1024 * 1024, '\0');
+    bool reg_buf_registered = false;
+    struct ScopedCleanup {
+        std::shared_ptr<RealClient>& client;
+        std::vector<char>& reg_buf;
+        bool& reg_buf_registered;
+        testing::InProcMaster& master;
+        const std::filesystem::path& dir;
+        ~ScopedCleanup() {
+            if (client) {
+                if (reg_buf_registered) {
+                    (void)client->unregister_buffer(reg_buf.data());
+                }
+                (void)client->tearDownAll();
+            }
+            master.Stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{e2e_client, reg_buf, reg_buf_registered, offload_master, ssd_dir};
+
     ASSERT_TRUE(offload_master.Start(InProcMasterConfigBuilder()
                                          .set_enable_offload(true)
                                          .set_default_kv_lease_ttl(500)
@@ -741,7 +776,7 @@ TEST(RealClientPublicOffloadStreamingTest,
 
     const std::string local_host =
         "127.0.0.1:" + std::to_string(getFreeTcpPort());
-    auto e2e_client = RealClient::create();
+    e2e_client = RealClient::create();
     ASSERT_EQ(e2e_client->setup_real(
                   local_host, "P2PHANDSHAKE", 32 * 1024 * 1024,
                   32 * 1024 * 1024, "tcp", "", offload_master.master_address(),
@@ -792,13 +827,15 @@ TEST(RealClientPublicOffloadStreamingTest,
         ASSERT_TRUE(descs.front().is_local_disk_replica());
     }
 
-    std::vector<char> reg_buf(8 * 1024 * 1024, '\0');
     ASSERT_EQ(e2e_client->register_buffer(reg_buf.data(), reg_buf.size()), 0);
+    reg_buf_registered = true;
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
 
-    // 1) get_into with end-to-end object checksum verification enabled.
+    // 1) get_into from LOCAL_DISK via local streaming restore.
     ASSERT_EQ(e2e_client->get_into(key_a, reg_buf.data(), val_a.size()),
               static_cast<int64_t>(val_a.size()));
     EXPECT_EQ(std::memcmp(reg_buf.data(), val_a.data(), val_a.size()), 0);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 1);
 
     // 2) batch_get_into reading both keys (> 3.5 MiB total) in one batch.
     std::fill(reg_buf.begin(), reg_buf.end(), '\0');
@@ -811,9 +848,10 @@ TEST(RealClientPublicOffloadStreamingTest,
                                     static_cast<int64_t>(val_b.size())}));
     EXPECT_EQ(std::memcmp(dst_a, val_a.data(), val_a.size()), 0);
     EXPECT_EQ(std::memcmp(dst_b, val_b.data(), val_b.size()), 0);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 2);
 
     // 3) batch_get_into_multi_buffers splitting key_b across two registered
-    // destination slices with checksum verification enabled.
+    // destination slices.
     std::fill(reg_buf.begin(), reg_buf.end(), '\0');
     const size_t split = 700 * 1024 + 13;
     auto multi_res = e2e_client->batch_get_into_multi_buffers(
@@ -821,6 +859,7 @@ TEST(RealClientPublicOffloadStreamingTest,
         {{split, val_b.size() - split}}, /*prefer_alloc_in_same_node=*/false);
     ASSERT_EQ(multi_res, (std::vector<int>{static_cast<int>(val_b.size())}));
     EXPECT_EQ(std::memcmp(reg_buf.data(), val_b.data(), val_b.size()), 0);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 3);
 
     // 4) get_into_ranges sub-range read from LOCAL_DISK without spawning legacy
     // offload read pool.
@@ -838,12 +877,167 @@ TEST(RealClientPublicOffloadStreamingTest,
     EXPECT_EQ(std::memcmp(reg_buf.data() + 8192,
                           val_b.data() + 1024 * 1024 + 23, 4096),
               0);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 5);
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*e2e_client));
 
+    // 5) When process-wide object checksums are active (MOONCAKE_STORE_CHECKSUM
+    // CTest target), verify metadata carries object_checksum and corrupting one
+    // payload byte in key_a's .bucket file surfaces CHECKSUM_MISMATCH.
+    if (ClientObjectChecksumConfig::IsEnabledAtFirstUse()) {
+        auto core_client = RealClientShutdownTestPeer::ClientPtr(*e2e_client);
+        ASSERT_NE(core_client, nullptr);
+        auto queried = core_client->Query(key_a);
+        ASSERT_TRUE(queried.has_value()) << toString(queried.error());
+        ASSERT_TRUE(queried->object_checksum.has_value());
+
+        bool corrupted_bucket = false;
+        for (const auto& entry : std::filesystem::directory_iterator(ssd_dir)) {
+            if (entry.path().extension() != ".bucket") continue;
+            const auto sz = std::filesystem::file_size(entry.path());
+            if (sz < val_a.size()) continue;
+            std::vector<char> raw(sz);
+            const int fd = ::open(entry.path().c_str(), O_RDWR);
+            ASSERT_GE(fd, 0);
+            ASSERT_EQ(::pread(fd, raw.data(), raw.size(), 0),
+                      static_cast<ssize_t>(raw.size()));
+            auto it =
+                std::search(raw.begin(), raw.end(), val_a.begin(), val_a.end());
+            if (it != raw.end()) {
+                const off_t flip_off =
+                    static_cast<off_t>(std::distance(raw.begin(), it)) +
+                    static_cast<off_t>(val_a.size() / 2);
+                const char flipped = static_cast<char>(raw[flip_off] ^ 0x5A);
+                ASSERT_EQ(::pwrite(fd, &flipped, 1, flip_off), 1);
+                corrupted_bucket = true;
+            }
+            ::close(fd);
+            if (corrupted_bucket) break;
+        }
+        ASSERT_TRUE(corrupted_bucket);
+        EXPECT_EQ(e2e_client->get_into(key_a, reg_buf.data(), val_a.size()),
+                  static_cast<int64_t>(toInt(ErrorCode::CHECKSUM_MISMATCH)));
+        EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 6);
+    }
+
     EXPECT_EQ(e2e_client->unregister_buffer(reg_buf.data()), 0);
+    reg_buf_registered = false;
     EXPECT_EQ(e2e_client->tearDownAll(), 0);
-    offload_master.Stop();
-    std::filesystem::remove_all(ssd_dir);
+}
+
+TEST(RealClientPublicOffloadStreamingTest,
+     SetupRollsBackCleanlyOnInvalidStreamingConfigOrFailedStorageInit) {
+    const auto base_dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_setup_rollback_" + std::to_string(getFreeTcpPort()));
+    std::filesystem::create_directories(base_dir);
+    const auto valid_ssd_dir = base_dir / "valid_ssd";
+    std::filesystem::create_directories(valid_ssd_dir);
+    const auto regular_file_path = base_dir / "not_a_directory";
+    {
+        const int fd =
+            ::open(regular_file_path.c_str(), O_CREAT | O_WRONLY, 0600);
+        ASSERT_GE(fd, 0);
+        ::close(fd);
+    }
+
+    testing::InProcMaster offload_master;
+    testing::InProcMaster no_offload_master;
+    std::shared_ptr<RealClient> client_a;
+    std::shared_ptr<RealClient> client_b;
+    struct ScopedCleanup {
+        std::shared_ptr<RealClient>& a;
+        std::shared_ptr<RealClient>& b;
+        testing::InProcMaster& master;
+        testing::InProcMaster& master_no_offload;
+        const std::filesystem::path& dir;
+        ~ScopedCleanup() {
+            if (a) (void)a->tearDownAll();
+            if (b) (void)b->tearDownAll();
+            master.Stop();
+            master_no_offload.Stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{client_a, client_b, offload_master, no_offload_master, base_dir};
+
+    ASSERT_TRUE(offload_master.Start(
+        InProcMasterConfigBuilder().set_enable_offload(true).build()));
+
+    // 1) Out-of-range MOONCAKE_OFFLOAD_STREAM_SLOTS returns INVALID_PARAMS
+    // without throwing or leaking offload_rpc_server_, and allows subsequent
+    // valid setup after tearDownAll().
+    client_a = RealClient::create();
+    const std::string host_a = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    {
+        ScopedTestEnvVar streaming_on("MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ",
+                                      "true");
+        ScopedTestEnvVar bad_slots("MOONCAKE_OFFLOAD_STREAM_SLOTS", "99999");
+        EXPECT_EQ(
+            client_a->setup_real(
+                host_a, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                "tcp", "", offload_master.master_address(), nullptr, "",
+                /*enable_ssd_offload=*/true, valid_ssd_dir.string()),
+            toInt(ErrorCode::INVALID_PARAMS));
+        EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*client_a),
+                  nullptr);
+        EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*client_a),
+                  nullptr);
+        EXPECT_TRUE(
+            RealClientShutdownTestPeer::LocalRpcAddr(*client_a).empty());
+        EXPECT_EQ(client_a->tearDownAll(), 0);
+    }
+    {
+        ScopedTestEnvVar streaming_on("MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ",
+                                      "true");
+        ScopedTestEnvVar good_slots("MOONCAKE_OFFLOAD_STREAM_SLOTS", "2");
+        EXPECT_EQ(
+            client_a->setup_real(
+                host_a, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                "tcp", "", offload_master.master_address(), nullptr, "",
+                /*enable_ssd_offload=*/true, valid_ssd_dir.string()),
+            0);
+        EXPECT_NE(RealClientShutdownTestPeer::OffloadServerPtr(*client_a),
+                  nullptr);
+        EXPECT_NE(RealClientShutdownTestPeer::FileStoragePtr(*client_a),
+                  nullptr);
+        EXPECT_EQ(client_a->tearDownAll(), 0);
+    }
+
+    // 2) Non-directory ssd_offload_path is caught by pre-server Validate(), and
+    // failed FileStorage::Init() (UNABLE_OFFLOAD against a master with offload
+    // disabled) drains/stops offload_rpc_server_, shuts down FileStorage, and
+    // clears local_rpc_addr cleanly.
+    client_b = RealClient::create();
+    const std::string host_b = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    EXPECT_EQ(client_b->setup_real(
+                  host_b, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", offload_master.master_address(), nullptr, "",
+                  /*enable_ssd_offload=*/true, regular_file_path.string()),
+              toInt(ErrorCode::INVALID_PARAMS));
+    EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*client_b), nullptr);
+    EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*client_b), nullptr);
+    EXPECT_TRUE(RealClientShutdownTestPeer::LocalRpcAddr(*client_b).empty());
+    EXPECT_EQ(client_b->tearDownAll(), 0);
+
+    ASSERT_TRUE(no_offload_master.Start(
+        InProcMasterConfigBuilder().set_enable_offload(false).build()));
+    {
+        ScopedTestEnvVar streaming_on("MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ",
+                                      "true");
+        EXPECT_EQ(
+            client_b->setup_real(
+                host_b, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                "tcp", "", no_offload_master.master_address(), nullptr, "",
+                /*enable_ssd_offload=*/true, valid_ssd_dir.string()),
+            toInt(ErrorCode::UNABLE_OFFLOAD));
+        EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*client_b),
+                  nullptr);
+        EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*client_b),
+                  nullptr);
+        EXPECT_TRUE(
+            RealClientShutdownTestPeer::LocalRpcAddr(*client_b).empty());
+        EXPECT_EQ(client_b->tearDownAll(), 0);
+    }
 }
 
 TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {

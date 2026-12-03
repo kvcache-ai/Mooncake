@@ -1723,7 +1723,28 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
         LOG(INFO) << "Starting IPC server at " << ipc_socket_path_;
     }
+    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
+    const bool enable_kvcs = distributed_config.UsesKvcs();
+    FileStorageConfig file_storage_config;
+    if (enable_ssd_offload || enable_kvcs) {
+        file_storage_config = FileStorageConfig::FromEnvironment();
+        if (enable_kvcs) {
+            file_storage_config.storage_backend_type =
+                StorageBackendType::kDistributed;
+        }
+        if (!ssd_offload_path.empty()) {
+            file_storage_config.storage_filepath = ssd_offload_path;
+        }
+        if (!file_storage_config.Validate()) {
+            LOG(ERROR) << "Invalid FileStorageConfig during setup";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
     if (enable_ssd_offload && start_offload_rpc_server) {
+        // Gate RPC admission while offload_rpc_server_ starts and file_storage_
+        // is constructed so incoming handlers never race with assigning
+        // file_storage_.
+        offload_rpc_drain_.set_admitting(false);
         // Start RPC server for offload operations (batch_get / release_buffer).
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
@@ -1745,6 +1766,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             LOG(ERROR) << "Failed to start offload RPC server: "
                        << err.message();
             offload_rpc_server_.reset();
+            offload_rpc_drain_.set_admitting(true);
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         offload_rpc_port_ = offload_rpc_server_->port();
@@ -1754,35 +1776,55 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    const auto distributed_config = DistributedStorageConfig::FromEnvironment();
-    const bool enable_kvcs = distributed_config.UsesKvcs();
     if ((enable_ssd_offload || enable_kvcs) && this->local_rpc_addr.empty()) {
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), local_rpc_port);
     }
     if (enable_ssd_offload || enable_kvcs) {
-        auto file_storage_config = FileStorageConfig::FromEnvironment();
-        if (enable_kvcs) {
-            file_storage_config.storage_backend_type =
-                StorageBackendType::kDistributed;
+        try {
+            file_storage_ = std::make_shared<FileStorage>(
+                file_storage_config, client_, this->local_rpc_addr,
+                client_->GetSsdMetricPtr());
+        } catch (const std::invalid_argument &e) {
+            LOG(ERROR) << "Invalid FileStorage parameters: " << e.what();
+            if (offload_rpc_server_) {
+                offload_rpc_server_->stop();
+                offload_rpc_server_.reset();
+            }
+            offload_rpc_drain_.set_admitting(true);
+            this->local_rpc_addr.clear();
+            this->offload_rpc_port_ = 0;
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Failed to construct FileStorage: " << e.what();
+            if (offload_rpc_server_) {
+                offload_rpc_server_->stop();
+                offload_rpc_server_.reset();
+            }
+            offload_rpc_drain_.set_admitting(true);
+            this->local_rpc_addr.clear();
+            this->offload_rpc_port_ = 0;
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
-        if (!ssd_offload_path.empty()) {
-            file_storage_config.storage_filepath = ssd_offload_path;
-        }
-        file_storage_ = std::make_shared<FileStorage>(
-            file_storage_config, client_, this->local_rpc_addr,
-            client_->GetSsdMetricPtr());
+        offload_rpc_drain_.set_admitting(true);
         auto init_result = file_storage_->Init();
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
-            (void)file_storage_->Shutdown();
-            file_storage_.reset();
+            while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
+                LOG(WARNING) << "Waiting for in-flight offload RPCs after "
+                                "failed FileStorage init";
+            }
             if (offload_rpc_server_) {
                 offload_rpc_server_->stop();
                 offload_rpc_server_.reset();
             }
             StopOffloadReadPool();
+            auto shutdown_result = file_storage_->Shutdown();
+            if (!shutdown_result) {
+                storage_shutdown_error_ = shutdown_result.error();
+            }
+            file_storage_.reset();
             this->local_rpc_addr.clear();
             this->offload_rpc_port_ = 0;
             return init_result;
@@ -5404,9 +5446,15 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                     read_range.source_offset,
                     objects.at(key),
                 }});
-                if (result) return static_cast<int64_t>(size);
+                if (result) {
+                    offload_rpc_read_count_.fetch_add(
+                        1, std::memory_order_relaxed);
+                    return static_cast<int64_t>(size);
+                }
                 if (result.error() != ErrorCode::NO_AVAILABLE_HANDLE &&
                     result.error() != ErrorCode::NOT_SUPPORTED) {
+                    offload_rpc_read_count_.fetch_add(
+                        1, std::memory_order_relaxed);
                     return tl::unexpected(result.error());
                 }
             }
@@ -10320,6 +10368,7 @@ RealClient::batch_get_into_offload_object_internal(
             auto result = storage->ReadLocalStreaming(requests);
             if (result || (result.error() != ErrorCode::NO_AVAILABLE_HANDLE &&
                            result.error() != ErrorCode::NOT_SUPPORTED)) {
+                offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
                 return result;
             }
         }
