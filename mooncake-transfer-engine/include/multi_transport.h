@@ -65,6 +65,18 @@ class MultiTransport {
 
     ~MultiTransport();
 
+    // Installed by TransferEngineImpl to close the unregister TOCTOU window:
+    // pin overlapping regions before publish, unpin after spans are visible.
+    using SubmitPinFn =
+        std::function<Status(const std::vector<TransferRequest> &entries,
+                             std::vector<uintptr_t> *pinned_bases)>;
+    using SubmitUnpinFn =
+        std::function<void(const std::vector<uintptr_t> &pinned_bases)>;
+    void setSubmitPinHooks(SubmitPinFn pin, SubmitUnpinFn unpin) {
+        submit_pin_ = std::move(pin);
+        submit_unpin_ = std::move(unpin);
+    }
+
     struct ScatterSubmission {
         BatchID batch_id = static_cast<BatchID>(-1);
         std::vector<size_t> task_sizes;
@@ -211,6 +223,8 @@ class MultiTransport {
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
+    SubmitPinFn submit_pin_;
+    SubmitUnpinFn submit_unpin_;
 
     std::mutex deferred_cleanup_mutex_;
     // Always-on live batch index for unregister quiesce (#5481).

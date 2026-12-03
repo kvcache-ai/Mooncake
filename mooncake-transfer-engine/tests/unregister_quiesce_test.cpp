@@ -77,6 +77,18 @@ class UnregisterQuiesceTestPeer {
     static bool onWire(const Transport::TransferTask& task) {
         return MultiTransport::taskStillOnWire(task);
     }
+
+    static Status pin(MultiTransport& mt,
+                      const std::vector<Transport::TransferRequest>& entries,
+                      std::vector<uintptr_t>* pinned_bases) {
+        if (!mt.submit_pin_) return Status::OK();
+        return mt.submit_pin_(entries, pinned_bases);
+    }
+
+    static void unpin(MultiTransport& mt,
+                      const std::vector<uintptr_t>& pinned_bases) {
+        if (mt.submit_unpin_) mt.submit_unpin_(pinned_bases);
+    }
 };
 
 namespace {
@@ -538,6 +550,51 @@ TEST(UnregisterQuiesce, PublishWindowsAreVisibleToConcurrentScanners) {
     for (auto& t : readers) t.join();
     EXPECT_EQ(false_idle.load(), 0u);
     destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, SubmitPinHooksBlockDuringDrain) {
+    // Models TransferEngineImpl releasing + submit_pins without a full TE:
+    // draining rejects new pins; a held pin keeps unregister from racing
+    // ahead of span publish.
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    std::atomic<bool> draining{false};
+    std::atomic<int> pins{0};
+
+    mt.setSubmitPinHooks(
+        [&](const std::vector<Transport::TransferRequest>& entries,
+            std::vector<uintptr_t>* pinned_bases) -> Status {
+            if (draining.load()) return Status::BatchBusy("region draining");
+            pinned_bases->clear();
+            for (const auto& e : entries) {
+                pinned_bases->push_back(reinterpret_cast<uintptr_t>(e.source));
+                pins.fetch_add(1);
+            }
+            return Status::OK();
+        },
+        [&](const std::vector<uintptr_t>& pinned_bases) {
+            pins.fetch_sub(static_cast<int>(pinned_bases.size()));
+        });
+
+    alignas(64) unsigned char region[256];
+    Transport::TransferRequest req{};
+    req.source = region;
+    req.length = 64;
+    std::vector<Transport::TransferRequest> entries{req};
+    std::vector<uintptr_t> bases;
+
+    ASSERT_TRUE(UnregisterQuiesceTestPeer::pin(mt, entries, &bases).ok());
+    EXPECT_EQ(pins.load(), 1);
+    EXPECT_EQ(bases.size(), 1u);
+
+    draining.store(true);
+    std::vector<uintptr_t> refused;
+    EXPECT_TRUE(
+        UnregisterQuiesceTestPeer::pin(mt, entries, &refused).IsBatchBusy());
+    EXPECT_EQ(pins.load(), 1);
+
+    UnregisterQuiesceTestPeer::unpin(mt, bases);
+    EXPECT_EQ(pins.load(), 0);
 }
 
 TEST(UnregisterQuiesce, SettleHelperMarksTasksOffWire) {

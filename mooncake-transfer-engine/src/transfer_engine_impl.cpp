@@ -23,6 +23,7 @@
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
 #include <sys/resource.h>
 #include <unistd.h>
 #ifdef WITH_METRICS
@@ -234,6 +235,22 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
+    // Close waitMemoryIdle → dereg_mr TOCTOU: pin before publish, unpin
+    // after spans are visible; unregister sets releasing and waits for pins.
+    multi_transports_->setSubmitPinHooks(
+        [this](const std::vector<TransferRequest>& entries,
+               std::vector<uintptr_t>* pinned_bases) -> Status {
+            const int rc = pinSubmitSources(entries, pinned_bases);
+            if (rc == ERR_BATCH_BUSY)
+                return Status::BatchBusy(
+                    "submit refused: local memory region is draining for "
+                    "unregister");
+            if (rc) return Status::InvalidArgument("submit pin failed");
+            return Status::OK();
+        },
+        [this](const std::vector<uintptr_t>& pinned_bases) {
+            unpinSubmitBases(pinned_bases);
+        });
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -1371,25 +1388,106 @@ void TransferEngineImpl::releaseMemoryRegions(
     }
 }
 
+std::optional<uintptr_t> TransferEngineImpl::findContainingRegionBaseLocked(
+    uintptr_t addr) const {
+    auto next = local_memory_regions_.upper_bound(addr);
+    if (next == local_memory_regions_.begin()) return std::nullopt;
+    const auto it = std::prev(next);
+    const uintptr_t base = it->first;
+    const uint64_t length = it->second.length;
+    if (addr - base < length) return base;
+    return std::nullopt;
+}
+
+int TransferEngineImpl::pinSubmitSources(
+    const std::vector<TransferRequest>& entries,
+    std::vector<uintptr_t>* pinned_bases) {
+    if (!pinned_bases) return ERR_INVALID_ARGUMENT;
+    pinned_bases->clear();
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (const auto& entry : entries) {
+        if (!entry.source) continue;
+        auto base = findContainingRegionBaseLocked(
+            reinterpret_cast<uintptr_t>(entry.source));
+        if (!base) continue;
+        auto& region = local_memory_regions_.at(*base);
+        if (region.releasing) {
+            for (uintptr_t b : *pinned_bases) {
+                auto it = local_memory_regions_.find(b);
+                if (it != local_memory_regions_.end() &&
+                    it->second.submit_pins > 0)
+                    --it->second.submit_pins;
+            }
+            pinned_bases->clear();
+            return ERR_BATCH_BUSY;
+        }
+        ++region.submit_pins;
+        pinned_bases->push_back(*base);
+    }
+    return 0;
+}
+
+void TransferEngineImpl::unpinSubmitBases(
+    const std::vector<uintptr_t>& pinned_bases) {
+    if (pinned_bases.empty()) return;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (uintptr_t base : pinned_bases) {
+        auto it = local_memory_regions_.find(base);
+        if (it == local_memory_regions_.end()) continue;
+        if (it->second.submit_pins > 0) --it->second.submit_pins;
+    }
+}
+
 int TransferEngineImpl::quiesceBeforeDeregister(void* addr,
                                                 int64_t timeout_ms) {
     if (!multi_transports_ || !addr) return 0;
     uint64_t region_length = 0;
-    // Unknown addresses keep the transport's own not-registered contract.
-    if (!lookupLocalRegionLength(addr, &region_length)) return 0;
-    Status st = multi_transports_->waitMemoryIdle(
-        addr, static_cast<size_t>(region_length), timeout_ms);
-    if (st.IsBatchBusy()) {
-        LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
-                      "refusing deregister addr="
-                   << addr;
-        return ERR_BATCH_BUSY;
+    bool set_releasing = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        auto it = local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+        // Unknown addresses keep the transport's own not-registered contract.
+        if (it == local_memory_regions_.end() || it->second.length == 0)
+            return 0;
+        // Reusable unregister may already have set releasing; join that drain.
+        if (!it->second.releasing) {
+            it->second.releasing = true;
+            set_releasing = true;
+        }
+        region_length = it->second.length;
     }
-    if (!st.ok()) {
-        LOG(WARNING) << "unregisterLocalMemory waitMemoryIdle: "
-                     << st.ToString();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));
+    for (;;) {
+        bool pinned = false;
+        {
+            std::shared_lock<std::shared_mutex> lock(mutex_);
+            auto it =
+                local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+            if (it == local_memory_regions_.end()) return 0;
+            pinned = it->second.submit_pins != 0;
+        }
+        if (!pinned && !multi_transports_->memoryBusy(
+                           addr, static_cast<size_t>(region_length))) {
+            return 0;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (set_releasing) {
+                std::unique_lock<std::shared_mutex> lock(mutex_);
+                auto it = local_memory_regions_.find(
+                    reinterpret_cast<uintptr_t>(addr));
+                if (it != local_memory_regions_.end())
+                    it->second.releasing = false;
+            }
+            LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
+                          "refusing deregister addr="
+                       << addr;
+            return ERR_BATCH_BUSY;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return 0;
 }
 
 bool TransferEngineImpl::lookupLocalRegionLength(void* addr, uint64_t* length) {

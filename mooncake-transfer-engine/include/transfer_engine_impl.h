@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -487,7 +488,12 @@ class TransferEngineImpl {
         std::string location;
         bool remote_accessible;
         size_t users = 0;
+        // Unregister has started; new submits that touch this region fail.
         bool releasing = false;
+        // Submits that passed the releasing check but have not yet published
+        // quiesce spans. quiesceBeforeDeregister waits for this to hit 0 so
+        // there is no idle→dereg window for a racing submit.
+        uint32_t submit_pins = 0;
     };
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
@@ -529,7 +535,20 @@ class TransferEngineImpl {
     // region. Unknown addresses return 0 and leave the transport's own
     // not-registered result in place. timeout_ms is the remaining budget
     // for this address (batch unregister shares one deadline).
+    // Marks the region releasing first, waits for submit_pins==0 and no
+    // live batch references, then leaves releasing set until erase.
     int quiesceBeforeDeregister(void* addr, int64_t timeout_ms = 5000);
+
+    // Containing registered base for addr, or nullopt if unregistered.
+    std::optional<uintptr_t> findContainingRegionBaseLocked(
+        uintptr_t addr) const;
+
+    // Pin overlapping regions for a submit. Fails with ERR_BATCH_BUSY when
+    // any overlapping region is releasing. pinned_bases lists unique bases
+    // that must be passed to unpinSubmitBases after spans are published.
+    int pinSubmitSources(const std::vector<TransferRequest>& entries,
+                         std::vector<uintptr_t>* pinned_bases);
+    void unpinSubmitBases(const std::vector<uintptr_t>& pinned_bases);
 
     void clearSkipRegistrationLocked(void* addr);
 

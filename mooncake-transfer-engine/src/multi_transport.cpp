@@ -636,6 +636,19 @@ Status MultiTransport::submitTransfer(
     if (!select_status.ok()) return select_status;
 
     if (entries.empty()) return Status::OK();
+    // Pin overlapping registered regions before publish so unregister that
+    // has set releasing cannot observe idle and dereg mid-admit.
+    std::vector<uintptr_t> pinned_bases;
+    if (submit_pin_) {
+        auto pin_status = submit_pin_(entries, &pinned_bases);
+        if (!pin_status.ok()) return pin_status;
+    }
+    auto unpin = [&] {
+        if (submit_unpin_ && !pinned_bases.empty()) {
+            submit_unpin_(pinned_bases);
+            pinned_bases.clear();
+        }
+    };
     // Publishing stays set until spans are installed, so a concurrent
     // unregister treats this batch as busy instead of reading task_list
     // while it grows.
@@ -646,6 +659,7 @@ Status MultiTransport::submitTransfer(
         [](Transport* t) { return t->supportsBatchCompletionCounter(); });
     if (batch_desc.event_enabled && !all_counter) {
         cancelQuiescePublish(batch_id);
+        unpin();
         return Status::CompletionNotificationUnsupported(
             "event-enabled batch requires a transport that publishes "
             "completion without foreground polling");
@@ -722,6 +736,8 @@ Status MultiTransport::submitTransfer(
             heap_spans.empty() ? inline_spans : heap_spans.data();
         commitQuiesceSpans(batch_id, published, span_count);
     }
+    // Spans are visible to memoryBusy; release admit pins.
+    unpin();
     if (task_sizes) batch_desc.batch_size = task_list.size();
     // Arm the completion latch before any submitTransferTask. A seal that
     // finishes inside submit can release tokens early; the extra +1 keeps
@@ -812,6 +828,18 @@ Status MultiTransport::mp_submitTransfer(
         transports.push_back(transport);
     }
 
+    std::vector<uintptr_t> pinned_bases;
+    if (submit_pin_) {
+        auto pin_status = submit_pin_(entries, &pinned_bases);
+        if (!pin_status.ok()) return pin_status;
+    }
+    auto unpin = [&] {
+        if (submit_unpin_ && !pinned_bases.empty()) {
+            submit_unpin_(pinned_bases);
+            pinned_bases.clear();
+        }
+    };
+
     beginQuiescePublish(batch_id);
     batch_desc.counter_eligible = false;
     batch_desc.status_cached.store(false, std::memory_order_relaxed);
@@ -865,6 +893,7 @@ Status MultiTransport::mp_submitTransfer(
             heap_spans.empty() ? inline_spans : heap_spans.data();
         commitQuiesceSpans(batch_id, published, span_count);
     }
+    unpin();
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
