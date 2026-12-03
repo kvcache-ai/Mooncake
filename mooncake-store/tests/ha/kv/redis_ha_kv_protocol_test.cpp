@@ -333,6 +333,52 @@ TEST_F(RedisHaKvProtocolTest,
 }
 
 TEST_F(RedisHaKvProtocolTest,
+       StandalonePersistentStartupIgnoresNonReplicaSlaveFields) {
+    ScriptedRedisPeer primary(
+        {kRedisVersion, kAofEnabled, kAofProbe,
+         Bulk("role:master\r\nslave_repl_offset:ignored\r\n")});
+    ha::common::redis::RedisClusterClient client;
+    EXPECT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    primary.Join();
+    ASSERT_EQ(4u, primary.commands().size());
+    EXPECT_EQ((std::vector<std::string>{"INFO", "replication"}),
+              primary.commands()[3]);
+}
+
+TEST_F(RedisHaKvProtocolTest,
+       StandalonePersistentReconnectRevalidatesReplicaMembership) {
+    ScriptedRedisPeer initial_replica(
+        {kRedisVersion, kAofEnabled, kReplicaAofProbe});
+    ScriptedRedisPeer replacement_replica({kRedisVersion,
+                                           Bulk("aof_enabled:0\r\n")});
+    ScriptedRedisPeer primary(
+        {kRedisVersion, kAofEnabled, kAofProbe,
+         Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" +
+              Port(initial_replica) + ",state=online\r\n"),
+         "", kRedisVersion, kAofEnabled, kAofProbe,
+         Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" +
+              Port(replacement_replica) + ",state=online\r\n")},
+        {}, false, false, 2);
+    ha::common::redis::RedisClusterClient client;
+    ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    {
+        auto first = client.Execute({"GET", "key"}, "key", false);
+        EXPECT_NE(ErrorCode::OK, first.error);
+    }
+    auto second = client.Execute({"GET", "key"}, "key", false);
+    EXPECT_NE(ErrorCode::OK, second.error);
+    primary.Join();
+    initial_replica.Join();
+    replacement_replica.Join();
+    ASSERT_EQ(9u, primary.commands().size());
+    EXPECT_EQ((std::vector<std::string>{"INFO", "replication"}),
+              primary.commands()[8]);
+    ASSERT_EQ(2u, replacement_replica.commands().size());
+    EXPECT_EQ((std::vector<std::string>{"INFO", "persistence"}),
+              replacement_replica.commands()[1]);
+}
+
+TEST_F(RedisHaKvProtocolTest,
        PersistentClusterProbesEveryNodeAndUsesWriteSocket) {
     for (bool shards : {false, true}) {
         ScriptedRedisPeer replica(

@@ -122,7 +122,13 @@ std::optional<std::vector<std::string>> InfoReplicas(const redisReply* reply) {
             const auto colon = line.find(':');
             if (colon == 0 || colon == std::string_view::npos)
                 return std::nullopt;
-            if (line.substr(0, colon).rfind("slave", 0) == 0) {
+            const auto name = line.substr(0, colon);
+            // Redis INFO replication names replica records slave[0-9]+.
+            const bool replica =
+                name.size() > 5 && name.rfind("slave", 0) == 0 &&
+                std::all_of(name.begin() + 5, name.end(),
+                            [](unsigned char c) { return std::isdigit(c); });
+            if (replica) {
                 std::string host;
                 std::optional<int> port;
                 std::string_view fields = line.substr(colon + 1);
@@ -318,7 +324,7 @@ ErrorCode RedisClusterClient::ConnectLocked(std::string connstring,
     shards_snapshot_ = false;
     topology_valid_ = false;
     deadline_ = std::chrono::steady_clock::time_point::max();
-    seeds_.clear();
+    standalone_validated_generation_ = 0;
     expected_replicas_ = expected_replicas;
     read_only_ = read_only;
     constexpr std::string_view scheme = "redis+cluster://";
@@ -400,6 +406,7 @@ ErrorCode RedisClusterClient::ValidateStandaloneReplicas() {
             return kError;
         }
     }
+    standalone_validated_generation_ = connections_.at(seeds_[0]).generation;
     return ErrorCode::OK;
 #endif
 }
@@ -1045,9 +1052,18 @@ RedisClusterClient::Lease RedisClusterClient::Execute(
                 lease.membership = shard->second.membership;
             }
         }
-        if (!cluster_ && !ValidateNode(endpoint, endpoint)) {
-            lease.routing_error = refresh_error_;
-            break;
+        if (!cluster_) {
+            if (!ValidateNode(endpoint, endpoint)) {
+                lease.routing_error = refresh_error_;
+                break;
+            }
+            if (require_aof_ &&
+                standalone_validated_generation_ !=
+                    connections_.at(endpoint).generation &&
+                ValidateStandaloneReplicas() != ErrorCode::OK) {
+                lease.routing_error = refresh_error_;
+                break;
+            }
         }
         if (!LeaseConnectionValid(lease)) break;
         if (asking) {

@@ -125,6 +125,7 @@ class RedisClusterClient {
     bool cluster_ = false;
     bool read_only_ = false;
     bool require_aof_ = false;
+    uint64_t standalone_validated_generation_ = 0;
     size_t expected_replicas_ = 0;
     int command_timeout_ms_ = 3000;
     int topology_refresh_ms_ = 1000;

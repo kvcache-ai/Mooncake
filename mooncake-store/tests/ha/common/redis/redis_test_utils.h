@@ -61,10 +61,11 @@ class ScriptedRedisPeer {
     explicit ScriptedRedisPeer(
         std::vector<std::string> replies,
         std::vector<std::chrono::milliseconds> delays = {}, bool ipv6 = false,
-        bool supports_shards = false)
+        bool supports_shards = false, size_t max_connections = 1)
         : replies_(std::move(replies)),
           delays_(std::move(delays)),
-          supports_shards_(supports_shards) {
+          supports_shards_(supports_shards),
+          max_connections_(max_connections) {
         listener_ = ::socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
         sockaddr_in address{};
         address.sin_family = AF_INET;
@@ -111,87 +112,94 @@ class ScriptedRedisPeer {
 
    private:
     void Serve() {
-        const int client = ::accept(listener_, nullptr, nullptr);
-        if (client < 0) return;
-        client_.store(client);
-        timeval timeout{2, 0};
-        ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                     sizeof(timeout));
-        auto* reader = redisReaderCreate();
-        for (size_t index = 0; index < replies_.size();) {
-            auto response = replies_[index];
-            void* raw = nullptr;
-            while (raw == nullptr) {
-                if (redisReaderGetReply(reader, &raw) != REDIS_OK) break;
-                if (raw != nullptr) break;
-                char bytes[4096];
-                const auto count = ::recv(client, bytes, sizeof(bytes), 0);
-                if (count <= 0 ||
-                    redisReaderFeed(reader, bytes,
-                                    static_cast<size_t>(count)) != REDIS_OK)
-                    break;
-            }
-            if (raw == nullptr) break;
-            ha::common::redis::RedisReplyPtr command(
-                static_cast<redisReply*>(raw));
-            std::vector<std::string> args;
-            if (command->type == REDIS_REPLY_ARRAY) {
-                for (size_t i = 0; i < command->elements; ++i) {
-                    const auto* arg = command->element[i];
-                    if (arg->type == REDIS_REPLY_STRING) {
-                        args.emplace_back(arg->str, arg->len);
-                    }
-                }
-            }
-            const bool legacy_probe =
-                !supports_shards_ &&
-                args == std::vector<std::string>{"CLUSTER", "SHARDS"};
-            if (legacy_probe) {
-                ++shards_probes_;
-                response =
-                    "-ERR unknown subcommand 'SHARDS'. Try CLUSTER HELP.\r\n";
-            } else {
-                commands_.push_back(std::move(args));
-            }
-            if (response == "ASK_VALUE") {
-                response = "-ASK 5061 " + commands_.back().back() + "\r\n";
-            }
-            if (response == "OWNER") {
-                for (const auto& previous : commands_) {
-                    if (previous.size() > 2 && previous[0] == "EVAL") {
-                        const auto& token = previous.back();
-                        response = "$" + std::to_string(token.size()) + "\r\n" +
-                                   token + "\r\n";
+        size_t index = 0;
+        for (size_t connection = 0;
+             connection < max_connections_ && index < replies_.size();
+             ++connection) {
+            const int client = ::accept(listener_, nullptr, nullptr);
+            if (client < 0) return;
+            client_.store(client);
+            timeval timeout{2, 0};
+            ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout));
+            auto* reader = redisReaderCreate();
+            for (; index < replies_.size();) {
+                auto response = replies_[index];
+                void* raw = nullptr;
+                while (raw == nullptr) {
+                    if (redisReaderGetReply(reader, &raw) != REDIS_OK) break;
+                    if (raw != nullptr) break;
+                    char bytes[4096];
+                    const auto count = ::recv(client, bytes, sizeof(bytes), 0);
+                    if (count <= 0 ||
+                        redisReaderFeed(reader, bytes,
+                                        static_cast<size_t>(count)) != REDIS_OK)
                         break;
+                }
+                if (raw == nullptr) break;
+                ha::common::redis::RedisReplyPtr command(
+                    static_cast<redisReply*>(raw));
+                std::vector<std::string> args;
+                if (command->type == REDIS_REPLY_ARRAY) {
+                    for (size_t i = 0; i < command->elements; ++i) {
+                        const auto* arg = command->element[i];
+                        if (arg->type == REDIS_REPLY_STRING)
+                            args.emplace_back(arg->str, arg->len);
                     }
                 }
+                const bool legacy_probe =
+                    !supports_shards_ &&
+                    args == std::vector<std::string>{"CLUSTER", "SHARDS"};
+                if (legacy_probe) {
+                    ++shards_probes_;
+                    response =
+                        "-ERR unknown subcommand 'SHARDS'. Try CLUSTER HELP.\r\n";
+                } else {
+                    commands_.push_back(std::move(args));
+                }
+                if (response == "ASK_VALUE") {
+                    response =
+                        "-ASK 5061 " + commands_.back().back() + "\r\n";
+                }
+                if (response == "OWNER") {
+                    for (const auto& previous : commands_) {
+                        if (previous.size() > 2 && previous[0] == "EVAL") {
+                            const auto& token = previous.back();
+                            response = "$" + std::to_string(token.size()) +
+                                       "\r\n" + token + "\r\n";
+                            break;
+                        }
+                    }
+                }
+                if (response == "NODES") {
+                    const auto nodes =
+                        "p " + endpoint_ +
+                        "@12345 myself,master - 0 0 1 connected\n"
+                        "a 127.0.0.1:6000@16000 slave p 0 0 1 connected\n"
+                        "b 127.0.0.1:6001@16001 slave p 0 0 1 connected\n";
+                    response = "$" + std::to_string(nodes.size()) + "\r\n" +
+                               nodes + "\r\n";
+                }
+                if (response.empty()) {
+                    if (!legacy_probe) ++index;
+                    break;
+                }
+                if (!legacy_probe && index < delays_.size())
+                    std::this_thread::sleep_for(delays_[index]);
+                size_t sent = 0;
+                while (sent < response.size()) {
+                    const auto count = ::send(client, response.data() + sent,
+                                              response.size() - sent, MSG_NOSIGNAL);
+                    if (count <= 0) break;
+                    sent += static_cast<size_t>(count);
+                }
+                if (!legacy_probe) ++index;
             }
-            if (response == "NODES") {
-                const auto nodes =
-                    "p " + endpoint_ +
-                    "@12345 myself,master - 0 0 1 connected\n"
-                    "a 127.0.0.1:6000@16000 slave p 0 0 1 connected\n"
-                    "b 127.0.0.1:6001@16001 slave p 0 0 1 connected\n";
-                response = "$" + std::to_string(nodes.size()) + "\r\n" + nodes +
-                           "\r\n";
-            }
-            if (response.empty()) break;  // Lose the reply after receiving it.
-            if (!legacy_probe && index < delays_.size()) {
-                std::this_thread::sleep_for(delays_[index]);
-            }
-            size_t sent = 0;
-            while (sent < response.size()) {
-                const auto count = ::send(client, response.data() + sent,
-                                          response.size() - sent, MSG_NOSIGNAL);
-                if (count <= 0) break;
-                sent += static_cast<size_t>(count);
-            }
-            if (!legacy_probe) ++index;
+            redisReaderFree(reader);
+            ::shutdown(client, SHUT_RDWR);
+            client_.store(-1);
+            ::close(client);
         }
-        redisReaderFree(reader);
-        ::shutdown(listener_, SHUT_RDWR);
-        client_.store(-1);
-        ::close(client);
     }
 
     int listener_{-1};
@@ -201,6 +209,7 @@ class ScriptedRedisPeer {
     std::vector<std::chrono::milliseconds> delays_;
     std::vector<std::vector<std::string>> commands_;
     bool supports_shards_;
+    size_t max_connections_;
     size_t shards_probes_ = 0;
     std::thread worker_;
 };
