@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "allocation_strategy.h"
@@ -79,10 +80,13 @@ class ScopedSegmentAccess {
         : segment_manager_(segment_manager), lock_(mutex) {}
 
     /**
-     * @brief Mount a segment under its non-null owner's client ID.
+     * @brief Mount a segment under its non-null owner's client ID, optionally
+     * adopting a prebuilt allocator (e.g. imported from standby replicas) so a
+     * fresh empty allocator does not have to be created and discarded.
      */
-    ErrorCode MountSegment(const Segment& segment,
-                           ClientSessionSharedPtr owner_session);
+    ErrorCode MountSegment(
+        const Segment& segment, ClientSessionSharedPtr owner_session,
+        std::shared_ptr<BufferAllocatorBase> prebuilt_allocator = nullptr);
 
     /**
      * @brief Re-mount a segment. To avoid infinite remount trying, only the
@@ -108,6 +112,19 @@ class ScopedSegmentAccess {
     };
     bool ReplaceAllocators(
         const std::vector<AllocatorReplacement>& replacements);
+
+    struct RemountSegmentSpec {
+        const Segment* segment = nullptr;
+        std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
+        std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
+    };
+
+    // Atomically mounts new segments (adopting `prebuilt_allocator` when
+    // given), binds `owner_session` and imported buffers, and rolls back any
+    // newly mounted segments on failure. Refuses to overwrite an already
+    // mounted allocator when `prebuilt_allocator` is supplied.
+    ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
+                                   const ClientSessionSharedPtr& owner_session);
 
     std::shared_ptr<BufferAllocatorBase> GetAllocator(
         const UUID& segment_id) const;
@@ -171,8 +188,8 @@ class ScopedSegmentAccess {
                             size_t& capacity);
 
     /**
-     * @brief Check whether the named segment still has allocated memory,
-     * including when it no longer accepts new allocations.
+     * @brief Check whether any registration under this name still has
+     * allocated memory, including those closed to new allocations.
      * @param segment_name Name of the mounted segment to check.
      * @return True if the segment has allocated memory. False if the segment
      * is missing or has no allocated memory.
@@ -221,7 +238,19 @@ class ScopedSegmentAccess {
     ErrorCode SetSegmentStatusByName(const std::string& segment_name,
                                      SegmentStatus status);
 
+    // An explicit job owns the name until it finishes, even if the last
+    // registration is removed before the job reaches a terminal state.
+    bool IsDrainSourceFenced(const std::string& segment_name) const;
+    void FenceDrainSource(const std::string& segment_name);
+    void ReleaseDrainSourceFence(const std::string& segment_name);
+
+    // Drain jobs own a source name, which may contain several mounted IDs.
+    // Preserve already-drained registrations when closing them to allocation.
+    void SetDrainSourceStatus(const std::string& segment_name,
+                              SegmentStatus status);
+
    private:
+    ErrorCode SetSegmentStatus(MountedSegment& mounted, SegmentStatus status);
     void ReindexSegmentNameAfterRemoval(const UUID& removed_segment_id,
                                         const std::string& segment_name);
 
@@ -442,6 +471,8 @@ class SegmentManager {
         client_by_name_;  // segment name -> client_id
     std::unordered_map<std::string, UUID>
         segment_id_by_name_;             // segment name -> segment_id
+    std::unordered_map<std::string, std::set<UUID>> registrations_by_name_;
+    std::unordered_set<std::string> fenced_drain_sources_;
     HostSegmentIndex segments_by_host_;  // host_id -> segment name -> segment
                                          // ids for allocatable segments
     friend class ScopedSegmentAccess;

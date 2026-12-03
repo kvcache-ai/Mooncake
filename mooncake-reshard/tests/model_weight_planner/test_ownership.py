@@ -404,9 +404,17 @@ def test_source_replica_validation_indexes_fragments_by_tensor_once() -> None:
     replicas = complete_parallel_source_replicas(
         {tensor.tensor_id: tensor for tensor in tensors},
         tuple(CountingFragment(fragment, accesses) for fragment in fragments),
+        topology=tp_manifests(
+            tp=1,
+            pp_rank=0,
+            ep_rank=0,
+            address_base=0x10000,
+            worker_prefix="source",
+            tensor=tensors[0],
+        ).placement.topology,
     )
 
-    assert set(replicas) == {0}
+    assert set(replicas) == {((),) * tensor_count}
     assert accesses[0] <= tensor_count * 3
 
 
