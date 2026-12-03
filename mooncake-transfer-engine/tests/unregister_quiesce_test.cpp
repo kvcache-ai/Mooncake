@@ -203,6 +203,7 @@ class QuiesceHoldTransport : public Transport {
     bool watermark_pause = false;
     std::promise<void> early_flushed;
     std::shared_future<void> continue_submit;
+    std::atomic<bool> complete_{false};
 
     Status submitTransfer(BatchID,
                           const std::vector<TransferRequest>&) override {
@@ -250,12 +251,23 @@ class QuiesceHoldTransport : public Transport {
                              __ATOMIC_RELEASE);
             __atomic_store_n(&task->failed_slice_count,
                              static_cast<uint64_t>(0), __ATOMIC_RELEASE);
+            task->is_finished = true;
         }
         held.clear();
+        complete_.store(true, std::memory_order_release);
     }
 
-    Status getTransferStatus(BatchID, size_t, TransferStatus& status) override {
-        status.s = TransferStatusEnum::WAITING;
+    Status getTransferStatus(BatchID id, size_t index,
+                             TransferStatus& status) override {
+        // freeBatchID polls this; mirror a finished WR after release().
+        if (complete_.load(std::memory_order_acquire) ||
+            (Transport::isValidBatchID(id) &&
+             index < Transport::toBatchDesc(id).task_list.size() &&
+             Transport::toBatchDesc(id).task_list[index].is_finished)) {
+            status.s = TransferStatusEnum::COMPLETED;
+        } else {
+            status.s = TransferStatusEnum::WAITING;
+        }
         status.transferred_bytes = 0;
         return Status::OK();
     }
@@ -474,6 +486,8 @@ TEST(UnregisterQuiesce, CompletedSlicesPruneAndClearBusy) {
     UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
     EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
 
+    // submitTransferTask returned; mid-submit false-idle no longer applies.
+    markSettled(batch.get(), 0);
     markCompleted(batch.get(), 0, /*ok=*/1, /*bad=*/0);
     EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
 
@@ -565,6 +579,7 @@ TEST(UnregisterQuiesce, WaitMemoryIdleSucceedsAfterInFlightSettles) {
     Transport::BatchDesc::QuiesceSpan span{
         reinterpret_cast<uintptr_t>(region + 100), 50, 0};
     markPosted(batch.get(), 0, 1);
+    markSettled(batch.get(), 0);
     UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
 
     std::promise<void> observed_busy;
@@ -574,7 +589,8 @@ TEST(UnregisterQuiesce, WaitMemoryIdleSucceedsAfterInFlightSettles) {
         observed_busy.set_value();
     });
 
-    observed_busy.get_future().wait();
+    ASSERT_EQ(observed_busy.get_future().wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
     std::promise<void> go_complete;
     Status st = Status::OK();
     std::thread idle([&] {
@@ -587,7 +603,7 @@ TEST(UnregisterQuiesce, WaitMemoryIdleSucceedsAfterInFlightSettles) {
     markCompleted(batch.get(), 0, /*ok=*/1, /*bad=*/0);
     idle.join();
     waiter.join();
-    EXPECT_TRUE(st.ok());
+    EXPECT_TRUE(st.ok()) << st.ToString();
     EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
 }
 
