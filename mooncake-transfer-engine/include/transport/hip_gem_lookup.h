@@ -58,9 +58,10 @@ inline bool lookupHipGemBuffer(const void *addr, HipGemBuffer &out,
 }
 
 // The device of the HIP device memory at addr, given the one
-// hipPointerGetAttributes reported. HIP reports memory imported with
-// hipImportExternalMemory as device 0's whichever device imported it, so for a
-// hip_gem_allocator.so buffer this is the device it was allocated on.
+// hipPointerGetAttributes reported. For a hip_gem_allocator.so buffer this is
+// the device it was allocated on: its default VMM import already reports that
+// device, but HIP reports memory imported with hipImportExternalMemory
+// (MC_HIP_GEM_IMPORT=external) as device 0's whichever device imported it.
 inline int hipDeviceOfPointer(const void *addr, int reported_device,
                               bool resolve = true) {
     HipGemBuffer gem;

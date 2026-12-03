@@ -23,9 +23,9 @@
 // registered KV cache exceeds the VRAM left after allocating it, every later
 // device allocation of the process fails (a new HIP stream segfaults in
 // c10::hip::HIPStream::stream()). Each allocation here is instead an amdgpu GEM
-// BO created on the GPU's render node and imported with
-// hipImportExternalMemory: a dma-buf import is not reserved in kfd.vram_used,
-// so the pinned BO is charged once. A one-page dma-buf MR pins the BO right
+// BO created on the GPU's render node and imported into HIP through its
+// dma-buf: a dma-buf import is not reserved in kfd.vram_used, so the pinned BO
+// is charged once. A one-page dma-buf MR pins the BO right
 // away, so the KFD free VRAM that hipMemGetInfo reports covers it from the
 // start and the BO cannot be evicted before the transfer engine registers it.
 //
@@ -34,11 +34,21 @@
 // memory and ROCr cannot export it. They must never go through the amdgpu
 // peer-memory client (ibv_reg_mr): amd_get_pages dereferences bo->kfd_bo,
 // which is NULL for a GEM BO. mc_hip_gem_lookup() also gives the device a
-// buffer was allocated on: hipPointerGetAttributes reports imported memory as
-// device 0's, whichever device imported it.
+// buffer was allocated on.
+//
+// The BO is imported through HIP's virtual memory API by default
+// (hipMemImportFromShareableHandle, then hipMemAddressReserve / hipMemMap /
+// hipMemSetAccess on the allocating device). hipImportExternalMemory +
+// hipExternalMemoryGetMappedBuffer leaves the device of HIP's memory object at
+// 0: hipPointerGetAttributes then reports device 0 whichever device imported
+// the buffer, and hipMemcpyBatchAsync runs a copy of it on device 0, where the
+// BO is not mapped, so a batched copy of a buffer on any other device faults.
+// The VMM import records the importing device.
 //
 // Environment: MC_HIP_GEM_PIN_NIC  RDMA device used for the one-page pin
 //              (default: the first one that accepts it).
+//              MC_HIP_GEM_IMPORT   vmm (default) or external
+//              (hipImportExternalMemory, the import before VMM).
 
 #include <fcntl.h>
 #include <glob.h>
@@ -90,7 +100,8 @@ struct GemBuffer {
     uint32_t handle;
     int render_fd;
     int dmabuf_fd;
-    hipExternalMemory_t ext;
+    hipExternalMemory_t ext;               // external import only
+    hipMemGenericAllocationHandle_t vmem;  // VMM import only
     ibv_mr *pin;
     int device;
 };
@@ -169,9 +180,25 @@ ibv_mr *pinPage(void *ptr, int dmabuf_fd) {
     return mr;
 }
 
+// MC_HIP_GEM_IMPORT: true for the VMM import (the default), false for
+// hipImportExternalMemory. An unknown value is an error.
+bool vmmImport(bool &ok) {
+    const char *m = getenv("MC_HIP_GEM_IMPORT");
+    ok = !m || !strcmp(m, "vmm") || !strcmp(m, "external");
+    return !m || strcmp(m, "external") != 0;
+}
+
 void destroy(void *ptr, GemBuffer &b) {
     if (b.pin) ibv_dereg_mr(b.pin);
-    if (ptr) (void)hipFree(ptr);  // unmaps the buffer of the external memory
+    if (b.vmem) {
+        if (ptr) {
+            (void)hipMemUnmap(ptr, b.size);
+            (void)hipMemAddressFree(ptr, b.size);
+        }
+        (void)hipMemRelease(b.vmem);
+    } else if (ptr) {
+        (void)hipFree(ptr);  // unmaps the buffer of the external memory
+    }
     if (b.ext) (void)hipDestroyExternalMemory(b.ext);
     if (b.dmabuf_fd >= 0) close(b.dmabuf_fd);
     GemClose gc{b.handle, 0};
@@ -200,7 +227,15 @@ void *mc_hip_gem_malloc(ssize_t size, int device, hipStream_t stream) {
     std::lock_guard<std::mutex> lock(g_mutex);
     DeviceGuard guard(device);
     const size_t sz = (static_cast<size_t>(size) + kAlign - 1) & ~(kAlign - 1);
-    GemBuffer b{sz, 0, renderFd(device), -1, nullptr, nullptr, device};
+    bool import_ok = true;
+    const bool vmm = vmmImport(import_ok);
+    if (!import_ok) {
+        logError("MC_HIP_GEM_IMPORT must be vmm or external", device, sz,
+                 getenv("MC_HIP_GEM_IMPORT"));
+        return nullptr;
+    }
+    GemBuffer b{sz, 0, renderFd(device), -1, nullptr, nullptr, nullptr,
+                device};
     if (b.render_fd < 0) {
         logError("no render node", device, sz, strerror(errno));
         return nullptr;
@@ -220,27 +255,70 @@ void *mc_hip_gem_malloc(ssize_t size, int device, hipStream_t stream) {
     }
     b.dmabuf_fd = ph.fd;
 
-    hipExternalMemoryHandleDesc hd{};
-    hd.type = hipExternalMemoryHandleTypeOpaqueFd;
-    hd.handle.fd = dup(b.dmabuf_fd);  // HIP takes ownership of this fd
-    hd.size = sz;
-    hipError_t err = hipImportExternalMemory(&b.ext, &hd);
-    if (err != hipSuccess) {
-        close(hd.handle.fd);
-        b.ext = nullptr;
-        logError("hipImportExternalMemory", device, sz, hipGetErrorString(err));
-        destroy(nullptr, b);
-        return nullptr;
-    }
-    hipExternalMemoryBufferDesc bd{};
-    bd.size = sz;
     void *ptr = nullptr;
-    err = hipExternalMemoryGetMappedBuffer(&ptr, b.ext, &bd);
-    if (err != hipSuccess) {
-        logError("hipExternalMemoryGetMappedBuffer", device, sz,
-                 hipGetErrorString(err));
-        destroy(nullptr, b);
-        return nullptr;
+    hipError_t err;
+    if (vmm) {
+        // ROCr imports the dma-buf (a KFD import, not charged in
+        // kfd.vram_used) and keeps its own reference to it.
+        void *shareable =
+            reinterpret_cast<void *>(static_cast<intptr_t>(b.dmabuf_fd));
+        err = hipMemImportFromShareableHandle(
+            &b.vmem, shareable, hipMemHandleTypePosixFileDescriptor);
+        if (err != hipSuccess) {
+            b.vmem = nullptr;
+            logError("hipMemImportFromShareableHandle", device, sz,
+                     hipGetErrorString(err));
+            destroy(nullptr, b);
+            return nullptr;
+        }
+        err = hipMemAddressReserve(&ptr, sz, kAlign, nullptr, 0);
+        if (err != hipSuccess) {
+            ptr = nullptr;
+            logError("hipMemAddressReserve", device, sz,
+                     hipGetErrorString(err));
+            destroy(nullptr, b);
+            return nullptr;
+        }
+        err = hipMemMap(ptr, sz, 0, b.vmem, 0);
+        if (err != hipSuccess) {
+            logError("hipMemMap", device, sz, hipGetErrorString(err));
+            (void)hipMemAddressFree(ptr, sz);
+            destroy(nullptr, b);
+            return nullptr;
+        }
+        hipMemAccessDesc ad{};
+        ad.location.type = hipMemLocationTypeDevice;
+        ad.location.id = device;
+        ad.flags = hipMemAccessFlagsProtReadWrite;
+        err = hipMemSetAccess(ptr, sz, &ad, 1);
+        if (err != hipSuccess) {
+            logError("hipMemSetAccess", device, sz, hipGetErrorString(err));
+            destroy(ptr, b);
+            return nullptr;
+        }
+    } else {
+        hipExternalMemoryHandleDesc hd{};
+        hd.type = hipExternalMemoryHandleTypeOpaqueFd;
+        hd.handle.fd = dup(b.dmabuf_fd);  // HIP takes ownership of this fd
+        hd.size = sz;
+        err = hipImportExternalMemory(&b.ext, &hd);
+        if (err != hipSuccess) {
+            close(hd.handle.fd);
+            b.ext = nullptr;
+            logError("hipImportExternalMemory", device, sz,
+                     hipGetErrorString(err));
+            destroy(nullptr, b);
+            return nullptr;
+        }
+        hipExternalMemoryBufferDesc bd{};
+        bd.size = sz;
+        err = hipExternalMemoryGetMappedBuffer(&ptr, b.ext, &bd);
+        if (err != hipSuccess) {
+            logError("hipExternalMemoryGetMappedBuffer", device, sz,
+                     hipGetErrorString(err));
+            destroy(nullptr, b);
+            return nullptr;
+        }
     }
     // The transfer engine picks the dma-buf path only for device memory.
     hipPointerAttribute_t attr{};

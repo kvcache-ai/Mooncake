@@ -47,7 +47,8 @@
 
 #include <hsa/hsa.h>
 #include <hsa/hsa_ext_amd.h>
-
+#endif
+#ifdef USE_HIP
 #include "transport/hip_gem_lookup.h"
 #endif
 #include "transport/rdma_transport/data_direct_topology.h"
@@ -833,6 +834,20 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         out.device = hipAttr.device;
     }
 #else
+#ifdef USE_HIP
+    // This build has no dma-buf registration (USE_HIP_DMABUF off, or
+    // hsa-runtime64 not found), and a hip_gem_allocator.so buffer has no other
+    // safe path: ibv_reg_mr would reach the amdgpu peer-memory client, which
+    // dereferences the NULL kfd_bo of a GEM BO. Refuse it.
+    HipGemBuffer gem;
+    if (lookupHipGemBuffer(addr, gem, false)) {
+        LOG(ERROR) << "amdgpu GEM buffer " << addr
+                   << " can only be registered through dma-buf, which this "
+                      "build of the transfer engine does not support "
+                      "(USE_HIP_DMABUF)";
+        return ERR_INVALID_ARGUMENT;
+    }
+#endif
     out.method = DmabufExport::Method::kHostReg;
 #endif
     return 0;

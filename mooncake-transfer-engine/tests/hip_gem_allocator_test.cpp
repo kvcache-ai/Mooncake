@@ -17,11 +17,13 @@
 // from by its size once, at allocation, and not again when it is registered
 // for RDMA (a hipMalloc buffer is charged a second time on amdgpu-dkms 6.18.4
 // through 7.1.9). It is registered through its own dma-buf, RDMA writes into
-// it land, and its location names the GPU it was allocated on.
+// it land, and its location names the GPU it was allocated on. With the
+// default VMM import, HIP also reports that GPU for it, and batched copies of a
+// buffer on a GPU other than 0 run there.
 //
-// Needs an AMD GPU and an RDMA NIC that takes dma-buf MRs (the location test
-// two GPUs). Pick NICs with MC_TEST_NICS=nic0[,nic1]; the allocator with
-// MC_HIP_GEM_ALLOCATOR (default: the one in this build tree).
+// Needs an AMD GPU and an RDMA NIC that takes dma-buf MRs (the location and
+// batch-copy tests two GPUs). Pick NICs with MC_TEST_NICS=nic0[,nic1]; the
+// allocator with MC_HIP_GEM_ALLOCATOR (default: the one in this build tree).
 
 #include <dlfcn.h>
 #include <gtest/gtest.h>
@@ -30,10 +32,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cuda_alike.h"
@@ -64,6 +68,32 @@ std::vector<std::string> testNics() {
     }
     return nics;
 }
+
+// Whether this run uses the external import (MC_HIP_GEM_IMPORT=external)
+// instead of the default VMM import.
+bool externalImport() {
+    const char *m = std::getenv("MC_HIP_GEM_IMPORT");
+    return m && std::strcmp(m, "external") == 0;
+}
+
+// Sets an environment variable for one scope.
+struct ScopedEnv {
+    std::string name;
+    std::string old;
+    bool had;
+    ScopedEnv(const char *n, const char *value) : name(n) {
+        const char *v = std::getenv(n);
+        had = v != nullptr;
+        if (had) old = v;
+        setenv(n, value, 1);
+    }
+    ~ScopedEnv() {
+        if (had)
+            setenv(name.c_str(), old.c_str(), 1);
+        else
+            unsetenv(name.c_str());
+    }
+};
 
 struct GemAllocator {
     void *(*malloc_fn)(ssize_t, int, hipStream_t) = nullptr;
@@ -141,9 +171,9 @@ TEST_F(HipGemAllocatorTest, AllocationChargedOnceAndLookedUp) {
               0);
 }
 
-// HIP reports imported memory as device 0's whichever device imported it; the
-// location, which picks the NICs on both ends of a transfer, must name the GPU
-// the buffer was allocated on.
+// The location, which picks the NICs on both ends of a transfer, must name the
+// GPU the buffer was allocated on, with either import (HIP reports memory
+// imported with hipImportExternalMemory as device 0's).
 TEST_F(HipGemAllocatorTest, LocationNamesTheAllocatingGpu) {
     int count = 0;
     ASSERT_EQ(hipGetDeviceCount(&count), hipSuccess);
@@ -229,6 +259,106 @@ TEST_F(HipGemAllocatorTest, RdmaWriteLandsInGemBuffer) {
     EXPECT_EQ(back, pattern);
     ASSERT_EQ(engine_->unregisterLocalMemory(src), 0);
     ASSERT_EQ(engine_->unregisterLocalMemory(dst), 0);
+}
+
+// The default VMM import records the importing device, so HIP itself reports
+// the GPU the buffer was allocated on.
+TEST_F(HipGemAllocatorTest, VmmImportReportsTheAllocatingDevice) {
+    if (externalImport()) GTEST_SKIP() << "MC_HIP_GEM_IMPORT=external";
+    int count = 0;
+    ASSERT_EQ(hipGetDeviceCount(&count), hipSuccess);
+    if (count < 2) GTEST_SKIP() << "needs two GPUs";
+    const int device = count - 1;
+    void *buf = allocate(kCopySize, device);
+    ASSERT_NE(buf, nullptr);
+    hipPointerAttribute_t attr{};
+    ASSERT_EQ(hipPointerGetAttributes(&attr, buf), hipSuccess);
+    EXPECT_EQ(attr.type, hipMemoryTypeDevice);
+    EXPECT_EQ(attr.device, device);
+}
+
+// hipMemcpyBatchAsync runs each copy on the device of the buffer's HIP memory
+// object. With the external import that is device 0 for any buffer, which
+// faults for a buffer on another GPU; the VMM import keeps the copy on the
+// buffer's own GPU. Device to host and back, 64 copies each way.
+TEST_F(HipGemAllocatorTest, BatchCopyOnAnotherDevice) {
+    if (externalImport()) GTEST_SKIP() << "MC_HIP_GEM_IMPORT=external faults";
+    int count = 0;
+    ASSERT_EQ(hipGetDeviceCount(&count), hipSuccess);
+    if (count < 2) GTEST_SKIP() << "needs two GPUs";
+    using BatchFn = hipError_t (*)(void **, void **, size_t *, size_t, void *,
+                                   size_t *, size_t, size_t *, hipStream_t);
+    auto batch = reinterpret_cast<BatchFn>(
+        dlsym(RTLD_DEFAULT, "hipMemcpyBatchAsync"));
+    if (!batch) GTEST_SKIP() << "this HIP has no hipMemcpyBatchAsync";
+
+    const int device = count - 1;
+    char *buf = static_cast<char *>(allocate(kCopySize, device));
+    ASSERT_NE(buf, nullptr);
+    ASSERT_EQ(hipSetDevice(device), hipSuccess);
+    constexpr size_t kChunks = 64;
+    constexpr size_t kChunk = kCopySize / kChunks;
+    std::vector<uint8_t> pattern(kCopySize);
+    for (size_t i = 0; i < kCopySize; ++i)
+        pattern[i] = (i * 13 + i / 4091) & 0xff;
+    ASSERT_EQ(hipMemcpy(buf, pattern.data(), kCopySize, hipMemcpyHostToDevice),
+              hipSuccess);
+    char *host = nullptr;
+    ASSERT_EQ(hipHostMalloc(reinterpret_cast<void **>(&host), kCopySize, 0),
+              hipSuccess);
+    std::memset(host, 0, kCopySize);
+    hipStream_t stream;
+    ASSERT_EQ(hipStreamCreate(&stream), hipSuccess);
+
+    void *dsts[kChunks], *srcs[kChunks];
+    size_t sizes[kChunks], fail = 0;
+    for (size_t i = 0; i < kChunks; ++i) {
+        srcs[i] = buf + i * kChunk;
+        dsts[i] = host + i * kChunk;
+        sizes[i] = kChunk;
+    }
+    ASSERT_EQ(batch(dsts, srcs, sizes, kChunks, nullptr, nullptr, 0, &fail,
+                    stream),
+              hipSuccess);
+    ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+    EXPECT_EQ(std::memcmp(host, pattern.data(), kCopySize), 0);
+
+    // Host to device: write the pattern's complement back through the batch.
+    for (size_t i = 0; i < kCopySize; ++i) host[i] = ~pattern[i];
+    for (size_t i = 0; i < kChunks; ++i) std::swap(dsts[i], srcs[i]);
+    ASSERT_EQ(batch(dsts, srcs, sizes, kChunks, nullptr, nullptr, 0, &fail,
+                    stream),
+              hipSuccess);
+    ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+    std::vector<uint8_t> back(kCopySize);
+    ASSERT_EQ(hipMemcpy(back.data(), buf, kCopySize, hipMemcpyDeviceToHost),
+              hipSuccess);
+    for (size_t i = 0; i < kCopySize; ++i)
+        if (back[i] != static_cast<uint8_t>(~pattern[i])) {
+            ADD_FAILURE() << "byte " << i << " after the host-to-device batch";
+            break;
+        }
+    EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
+    EXPECT_EQ(hipHostFree(host), hipSuccess);
+    ASSERT_EQ(hipSetDevice(0), hipSuccess);
+}
+
+// The external import stays available as a fallback: it allocates, looks up
+// and registers like the default.
+TEST_F(HipGemAllocatorTest, ExternalImportFallback) {
+    ScopedEnv env("MC_HIP_GEM_IMPORT", "external");
+    void *buf = allocate(kCopySize);
+    ASSERT_NE(buf, nullptr);
+    int device = -1;
+    ASSERT_EQ(gem_.lookup_fn(buf, nullptr, nullptr, nullptr, &device), 0);
+    EXPECT_EQ(device, 0);
+    ASSERT_EQ(engine_->registerLocalMemory(buf, kCopySize), 0);
+    ASSERT_EQ(engine_->unregisterLocalMemory(buf), 0);
+}
+
+TEST_F(HipGemAllocatorTest, UnknownImportIsRefused) {
+    ScopedEnv env("MC_HIP_GEM_IMPORT", "bogus");
+    EXPECT_EQ(allocate(kCopySize), nullptr);
 }
 
 }  // namespace
