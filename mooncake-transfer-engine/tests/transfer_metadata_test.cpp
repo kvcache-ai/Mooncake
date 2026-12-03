@@ -2017,6 +2017,26 @@ TEST_F(TransferMetadataStaleSegmentInvalidationTest,
     }
 }
 
+TEST(FindAvailableTcpPortTest, BindsTheGivenNumericAddress) {
+    if (globalConfig().use_ipv6) GTEST_SKIP() << "IPv4 bind addresses only";
+    auto bound_ip = [](const std::string &bind_ip) {
+        int sockfd = -1;
+        const uint16_t port = findAvailableTcpPort(sockfd, false, bind_ip);
+        EXPECT_NE(port, 0);
+        sockaddr_in addr{};
+        socklen_t len = sizeof(addr);
+        EXPECT_EQ(getsockname(sockfd, (sockaddr *)&addr, &len), 0);
+        close(sockfd);
+        char ip[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip));
+        return std::string(ip);
+    };
+    EXPECT_EQ(bound_ip("127.0.0.1"), "127.0.0.1");
+    // No address, or a hostname, keeps the previous bind on every interface.
+    EXPECT_EQ(bound_ip(""), "0.0.0.0");
+    EXPECT_EQ(bound_ip("localhost"), "0.0.0.0");
+}
+
 }  // namespace mooncake
 
 int main(int argc, char **argv) {
