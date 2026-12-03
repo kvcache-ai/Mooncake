@@ -83,6 +83,8 @@ class IntraNodeNvlinkTransport : public Transport {
 
     std::mutex register_mutex_;
     std::unordered_set<uint64_t> registered_base_addrs_;
+    // Local-only ranges retain the caller's address without an IPC handle.
+    std::unordered_set<uint64_t> local_only_addrs_;
 };
 
 }  // namespace mooncake

@@ -413,6 +413,23 @@ if(USE_CUDA AND NOT USE_HIP)
                                                      "WITH_NVIDIA_PEERMEM=0")
 endif()
 
+if(USE_CUDA
+   AND USE_INTRA_NVLINK
+   AND NOT USE_HIP)
+  add_executable(intranode_nvlink_local_registration_test
+                 ${WORKSPACE}/intranode_nvlink_local_registration_test.cpp)
+  target_compile_options(intranode_nvlink_local_registration_test
+                         PRIVATE -UNDEBUG)
+  target_link_libraries(intranode_nvlink_local_registration_test
+                        PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
+  target_link_options(
+    intranode_nvlink_local_registration_test PRIVATE
+    -Wl,--wrap=cudaPointerGetAttributes -Wl,--wrap=cuMemGetAddressRange_v2
+    -Wl,--wrap=cudaIpcGetMemHandle -Wl,--wrap=cuMemRetainAllocationHandle)
+  add_test(NAME intranode_nvlink_local_registration_test
+           COMMAND intranode_nvlink_local_registration_test)
+endif()
+
 if(USE_MNNVL)
   add_executable(nvlink_transport_test ${WORKSPACE}/nvlink_transport_test.cpp)
   target_link_libraries(nvlink_transport_test PUBLIC transfer_engine gtest
