@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -489,11 +490,9 @@ class TransferEngineImpl {
         bool remote_accessible;
         size_t users = 0;
         // Unregister has started; new submits that touch this region fail.
+        // Checked under shared_lock while publishing quiesce spans so the
+        // waitMemoryIdle → dereg window cannot race a concurrent submit.
         bool releasing = false;
-        // Submits that passed the releasing check but have not yet published
-        // quiesce spans. quiesceBeforeDeregister waits for this to hit 0 so
-        // there is no idle→dereg window for a racing submit.
-        uint32_t submit_pins = 0;
     };
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
@@ -535,20 +534,20 @@ class TransferEngineImpl {
     // region. Unknown addresses return 0 and leave the transport's own
     // not-registered result in place. timeout_ms is the remaining budget
     // for this address (batch unregister shares one deadline).
-    // Marks the region releasing first, waits for submit_pins==0 and no
-    // live batch references, then leaves releasing set until erase.
+    // Marks the region releasing first, waits until no live batch references,
+    // then leaves releasing set until erase. Concurrent submits take a
+    // shared_lock and either fail on releasing or publish spans before the
+    // unique drain lock is free — no per-submit pin counters.
     int quiesceBeforeDeregister(void* addr, int64_t timeout_ms = 5000);
 
     // Containing registered base for addr, or nullopt if unregistered.
     std::optional<uintptr_t> findContainingRegionBaseLocked(
         uintptr_t addr) const;
 
-    // Pin overlapping regions for a submit. Fails with ERR_BATCH_BUSY when
-    // any overlapping region is releasing. pinned_bases lists unique bases
-    // that must be passed to unpinSubmitBases after spans are published.
-    int pinSubmitSources(const std::vector<TransferRequest>& entries,
-                         std::vector<uintptr_t>* pinned_bases);
-    void unpinSubmitBases(const std::vector<uintptr_t>& pinned_bases);
+    // Run publish_fn under shared_lock after confirming no source overlaps a
+    // releasing region. Fail with BatchBusy if draining.
+    Status withSubmitAdmission(const std::vector<TransferRequest>& entries,
+                               const std::function<Status()>& publish_fn);
 
     void clearSkipRegistrationLocked(void* addr);
 

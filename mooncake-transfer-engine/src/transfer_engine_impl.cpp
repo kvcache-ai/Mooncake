@@ -235,21 +235,12 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
-    // Close waitMemoryIdle → dereg_mr TOCTOU: pin before publish, unpin
-    // after spans are visible; unregister sets releasing and waits for pins.
-    multi_transports_->setSubmitPinHooks(
+    // Close waitMemoryIdle → dereg_mr TOCTOU with a shared_lock around
+    // admission + span publish (no per-submit unique pin/unpin).
+    multi_transports_->setSubmitAdmission(
         [this](const std::vector<TransferRequest>& entries,
-               std::vector<uintptr_t>* pinned_bases) -> Status {
-            const int rc = pinSubmitSources(entries, pinned_bases);
-            if (rc == ERR_BATCH_BUSY)
-                return Status::BatchBusy(
-                    "submit refused: local memory region is draining for "
-                    "unregister");
-            if (rc) return Status::InvalidArgument("submit pin failed");
-            return Status::OK();
-        },
-        [this](const std::vector<uintptr_t>& pinned_bases) {
-            unpinSubmitBases(pinned_bases);
+               const std::function<Status()>& publish_fn) {
+            return withSubmitAdmission(entries, publish_fn);
         });
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
@@ -1399,43 +1390,24 @@ std::optional<uintptr_t> TransferEngineImpl::findContainingRegionBaseLocked(
     return std::nullopt;
 }
 
-int TransferEngineImpl::pinSubmitSources(
+Status TransferEngineImpl::withSubmitAdmission(
     const std::vector<TransferRequest>& entries,
-    std::vector<uintptr_t>* pinned_bases) {
-    if (!pinned_bases) return ERR_INVALID_ARGUMENT;
-    pinned_bases->clear();
-    std::unique_lock<std::shared_mutex> lock(mutex_);
+    const std::function<Status()>& publish_fn) {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     for (const auto& entry : entries) {
         if (!entry.source) continue;
         auto base = findContainingRegionBaseLocked(
             reinterpret_cast<uintptr_t>(entry.source));
         if (!base) continue;
-        auto& region = local_memory_regions_.at(*base);
-        if (region.releasing) {
-            for (uintptr_t b : *pinned_bases) {
-                auto it = local_memory_regions_.find(b);
-                if (it != local_memory_regions_.end() &&
-                    it->second.submit_pins > 0)
-                    --it->second.submit_pins;
-            }
-            pinned_bases->clear();
-            return ERR_BATCH_BUSY;
+        if (local_memory_regions_.at(*base).releasing) {
+            return Status::BatchBusy(
+                "submit refused: local memory region is draining for "
+                "unregister");
         }
-        ++region.submit_pins;
-        pinned_bases->push_back(*base);
     }
-    return 0;
-}
-
-void TransferEngineImpl::unpinSubmitBases(
-    const std::vector<uintptr_t>& pinned_bases) {
-    if (pinned_bases.empty()) return;
-    std::unique_lock<std::shared_mutex> lock(mutex_);
-    for (uintptr_t base : pinned_bases) {
-        auto it = local_memory_regions_.find(base);
-        if (it == local_memory_regions_.end()) continue;
-        if (it->second.submit_pins > 0) --it->second.submit_pins;
-    }
+    // Hold the shared_lock across publish so set-releasing (unique) cannot
+    // finish and observe idle until spans are installed.
+    return publish_fn();
 }
 
 int TransferEngineImpl::quiesceBeforeDeregister(void* addr,
@@ -1457,37 +1429,34 @@ int TransferEngineImpl::quiesceBeforeDeregister(void* addr,
         region_length = it->second.length;
     }
 
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));
-    for (;;) {
-        bool pinned = false;
-        {
-            std::shared_lock<std::shared_mutex> lock(mutex_);
+    // Any in-flight submit either holds shared_lock (blocked our unique until
+    // spans were published) or will see releasing and refuse. Only need to
+    // wait for live batch references.
+    Status st = multi_transports_->waitMemoryIdle(
+        addr, static_cast<size_t>(region_length), timeout_ms);
+    if (st.IsBatchBusy()) {
+        if (set_releasing) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
             auto it =
                 local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
-            if (it == local_memory_regions_.end()) return 0;
-            pinned = it->second.submit_pins != 0;
+            if (it != local_memory_regions_.end()) it->second.releasing = false;
         }
-        if (!pinned && !multi_transports_->memoryBusy(
-                           addr, static_cast<size_t>(region_length))) {
-            return 0;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            if (set_releasing) {
-                std::unique_lock<std::shared_mutex> lock(mutex_);
-                auto it = local_memory_regions_.find(
-                    reinterpret_cast<uintptr_t>(addr));
-                if (it != local_memory_regions_.end())
-                    it->second.releasing = false;
-            }
-            LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
-                          "refusing deregister addr="
-                       << addr;
-            return ERR_BATCH_BUSY;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
+                      "refusing deregister addr="
+                   << addr;
+        return ERR_BATCH_BUSY;
     }
+    if (!st.ok()) {
+        if (set_releasing) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            auto it =
+                local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+            if (it != local_memory_regions_.end()) it->second.releasing = false;
+        }
+        LOG(WARNING) << "unregisterLocalMemory waitMemoryIdle: "
+                     << st.ToString();
+    }
+    return 0;
 }
 
 bool TransferEngineImpl::lookupLocalRegionLength(void* addr, uint64_t* length) {

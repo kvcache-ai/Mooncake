@@ -636,108 +636,103 @@ Status MultiTransport::submitTransfer(
     if (!select_status.ok()) return select_status;
 
     if (entries.empty()) return Status::OK();
-    // Pin overlapping registered regions before publish so unregister that
-    // has set releasing cannot observe idle and dereg mid-admit.
-    std::vector<uintptr_t> pinned_bases;
-    if (submit_pin_) {
-        auto pin_status = submit_pin_(entries, &pinned_bases);
-        if (!pin_status.ok()) return pin_status;
-    }
-    auto unpin = [&] {
-        if (submit_unpin_ && !pinned_bases.empty()) {
-            submit_unpin_(pinned_bases);
-            pinned_bases.clear();
-        }
-    };
-    // Publishing stays set until spans are installed, so a concurrent
-    // unregister treats this batch as busy instead of reading task_list
-    // while it grows.
-    beginQuiescePublish(batch_id);
-    auto& task_list = batch_desc.task_list;
-    const bool all_counter = std::all_of(
-        transports.begin(), transports.end(),
-        [](Transport* t) { return t->supportsBatchCompletionCounter(); });
-    if (batch_desc.event_enabled && !all_counter) {
-        cancelQuiescePublish(batch_id);
-        unpin();
-        return Status::CompletionNotificationUnsupported(
-            "event-enabled batch requires a transport that publishes "
-            "completion without foreground polling");
-    }
-    batch_desc.counter_eligible =
-        (task_list.empty() || batch_desc.counter_eligible) && all_counter;
-    batch_desc.status_cached.store(false, std::memory_order_relaxed);
-    batch_desc.is_finished.store(false, std::memory_order_relaxed);
-    batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
 
-    const size_t task_base = task_list.size();
-    task_list.reserve(task_list.size() + entries.size());
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
-    if (task_sizes) task_sizes->reserve(entries.size());
-    for (size_t i = 0; i < entries.size();) {
-        size_t count = 1;
-        const auto group_id = entries[i].task_group_id;
-        if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
-            transports[i]->supportsGroupedScatter()) {
-            while (i + count < entries.size() &&
-                   entries[i + count].task_group_id == group_id &&
-                   entries[i + count].opcode == entries[i].opcode &&
-                   transports[i + count] == transports[i])
-                ++count;
+    auto publish = [&]() -> Status {
+        // Publishing stays set until spans are installed, so a concurrent
+        // unregister treats this batch as busy instead of reading task_list
+        // while it grows. Under submit_admission_ this runs while TE holds a
+        // shared_lock so releasing cannot observe idle mid-admit.
+        beginQuiescePublish(batch_id);
+        auto& task_list = batch_desc.task_list;
+        const bool all_counter = std::all_of(
+            transports.begin(), transports.end(),
+            [](Transport* t) { return t->supportsBatchCompletionCounter(); });
+        if (batch_desc.event_enabled && !all_counter) {
+            cancelQuiescePublish(batch_id);
+            return Status::CompletionNotificationUnsupported(
+                "event-enabled batch requires a transport that publishes "
+                "completion without foreground polling");
         }
-        auto& task = task_list.emplace_back();
-        task.batch_id = batch_id;
-        task.transport_ = transports[i];
-#ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
-#else
-        task.request = &entries[i];
-#endif
-        task.request_count = count;
-        if (transports[i]->supportsBatchCompletionCounter())
-            Transport::Slice::unsealTaskSubmission(&task);
-#ifdef USE_EVENT_DRIVEN_COMPLETION
-        if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
-#endif
-        recordTaskStart(task, entries[i]);
-        submit_tasks[transports[i]].push_back(&task);
-        if (task_sizes) task_sizes->push_back(count);
-        i += count;
-    }
-    {
-        // Four inline spans cover the usual single-request submit without a
-        // heap allocation. Larger submits allocate once, outside the shard
-        // lock.
-        constexpr size_t kInlineSpans = 4;
-        BatchDesc::QuiesceSpan inline_spans[kInlineSpans];
-        std::vector<BatchDesc::QuiesceSpan> heap_spans;
-        size_t span_count = 0;
-        size_t req_i = 0;
-        for (size_t ti = task_base; ti < task_list.size(); ++ti) {
-            for (size_t k = 0; k < task_list[ti].request_count; ++k, ++req_i) {
-                const auto& req = entries[req_i];
-                BatchDesc::QuiesceSpan span{
-                    reinterpret_cast<uintptr_t>(req.source), req.length, ti};
-                if (heap_spans.empty() && span_count < kInlineSpans) {
-                    inline_spans[span_count++] = span;
-                    continue;
-                }
-                if (heap_spans.empty()) {
-                    heap_spans.reserve(entries.size());
-                    heap_spans.insert(heap_spans.end(), inline_spans,
-                                      inline_spans + span_count);
-                }
-                heap_spans.push_back(span);
-                span_count = heap_spans.size();
+        batch_desc.counter_eligible =
+            (task_list.empty() || batch_desc.counter_eligible) && all_counter;
+        batch_desc.status_cached.store(false, std::memory_order_relaxed);
+        batch_desc.is_finished.store(false, std::memory_order_relaxed);
+        batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
+
+        const size_t task_base = task_list.size();
+        task_list.reserve(task_list.size() + entries.size());
+        submit_tasks.clear();
+        if (task_sizes) task_sizes->reserve(entries.size());
+        for (size_t i = 0; i < entries.size();) {
+            size_t count = 1;
+            const auto group_id = entries[i].task_group_id;
+            if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
+                transports[i]->supportsGroupedScatter()) {
+                while (i + count < entries.size() &&
+                       entries[i + count].task_group_id == group_id &&
+                       entries[i + count].opcode == entries[i].opcode &&
+                       transports[i + count] == transports[i])
+                    ++count;
             }
+            auto& task = task_list.emplace_back();
+            task.batch_id = batch_id;
+            task.transport_ = transports[i];
+#ifdef USE_ASCEND_HETEROGENEOUS
+            task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
+#else
+            task.request = &entries[i];
+#endif
+            task.request_count = count;
+            if (transports[i]->supportsBatchCompletionCounter())
+                Transport::Slice::unsealTaskSubmission(&task);
+#ifdef USE_EVENT_DRIVEN_COMPLETION
+            if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
+#endif
+            recordTaskStart(task, entries[i]);
+            submit_tasks[transports[i]].push_back(&task);
+            if (task_sizes) task_sizes->push_back(count);
+            i += count;
         }
-        const BatchDesc::QuiesceSpan* published =
-            heap_spans.empty() ? inline_spans : heap_spans.data();
-        commitQuiesceSpans(batch_id, published, span_count);
+        {
+            constexpr size_t kInlineSpans = 4;
+            BatchDesc::QuiesceSpan inline_spans[kInlineSpans];
+            std::vector<BatchDesc::QuiesceSpan> heap_spans;
+            size_t span_count = 0;
+            size_t req_i = 0;
+            for (size_t ti = task_base; ti < task_list.size(); ++ti) {
+                for (size_t k = 0; k < task_list[ti].request_count;
+                     ++k, ++req_i) {
+                    const auto& req = entries[req_i];
+                    BatchDesc::QuiesceSpan span{
+                        reinterpret_cast<uintptr_t>(req.source), req.length,
+                        ti};
+                    if (heap_spans.empty() && span_count < kInlineSpans) {
+                        inline_spans[span_count++] = span;
+                        continue;
+                    }
+                    if (heap_spans.empty()) {
+                        heap_spans.reserve(entries.size());
+                        heap_spans.insert(heap_spans.end(), inline_spans,
+                                          inline_spans + span_count);
+                    }
+                    heap_spans.push_back(span);
+                    span_count = heap_spans.size();
+                }
+            }
+            const BatchDesc::QuiesceSpan* published =
+                heap_spans.empty() ? inline_spans : heap_spans.data();
+            commitQuiesceSpans(batch_id, published, span_count);
+        }
+        return Status::OK();
+    };
+    {
+        Status pub =
+            submit_admission_ ? submit_admission_(entries, publish) : publish();
+        if (!pub.ok()) return pub;
     }
-    // Spans are visible to memoryBusy; release admit pins.
-    unpin();
+    auto& task_list = batch_desc.task_list;
     if (task_sizes) batch_desc.batch_size = task_list.size();
     // Arm the completion latch before any submitTransferTask. A seal that
     // finishes inside submit can release tokens early; the extra +1 keeps
@@ -828,72 +823,69 @@ Status MultiTransport::mp_submitTransfer(
         transports.push_back(transport);
     }
 
-    std::vector<uintptr_t> pinned_bases;
-    if (submit_pin_) {
-        auto pin_status = submit_pin_(entries, &pinned_bases);
-        if (!pin_status.ok()) return pin_status;
-    }
-    auto unpin = [&] {
-        if (submit_unpin_ && !pinned_bases.empty()) {
-            submit_unpin_(pinned_bases);
-            pinned_bases.clear();
-        }
-    };
-
-    beginQuiescePublish(batch_id);
-    batch_desc.counter_eligible = false;
-    batch_desc.status_cached.store(false, std::memory_order_relaxed);
-    batch_desc.is_finished.store(false, std::memory_order_relaxed);
-    batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
-    size_t task_id = batch_desc.task_list.size();
-    const size_t task_base = task_id;
-    batch_desc.task_list.resize(task_id + entries.size());
-
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
-    for (size_t i = 0; i < entries.size(); ++i) {
-        auto& request = entries[i];
-        auto* transport = transports[i];
-        auto& task = batch_desc.task_list[task_id + i];
-        task.batch_id = batch_id;
-        task.transport_ = transport;
+    auto publish = [&]() -> Status {
+        beginQuiescePublish(batch_id);
+        batch_desc.counter_eligible = false;
+        batch_desc.status_cached.store(false, std::memory_order_relaxed);
+        batch_desc.is_finished.store(false, std::memory_order_relaxed);
+        batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
+        size_t task_id = batch_desc.task_list.size();
+        const size_t task_base = task_id;
+        batch_desc.task_list.resize(task_id + entries.size());
+
+        submit_tasks.clear();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            auto& request = entries[i];
+            auto* transport = transports[i];
+            auto& task = batch_desc.task_list[task_id + i];
+            task.batch_id = batch_id;
+            task.transport_ = transport;
 #ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<Transport::TransferRequest*>(&request);
+            task.request = const_cast<Transport::TransferRequest*>(&request);
 #else
-        task.request = &request;
+            task.request = &request;
 #endif
-        if (transport->supportsBatchCompletionCounter())
-            Transport::Slice::unsealTaskSubmission(&task);
-        recordTaskStart(task, request);
-        submit_tasks[transport].push_back(&task);
-    }
-    {
-        constexpr size_t kInlineSpans = 4;
-        BatchDesc::QuiesceSpan inline_spans[kInlineSpans];
-        std::vector<BatchDesc::QuiesceSpan> heap_spans;
-        size_t span_count = 0;
-        size_t req_i = 0;
-        for (size_t ti = task_base; ti < batch_desc.task_list.size(); ++ti) {
-            const auto& req = entries[req_i++];
-            BatchDesc::QuiesceSpan span{reinterpret_cast<uintptr_t>(req.source),
-                                        req.length, ti};
-            if (heap_spans.empty() && span_count < kInlineSpans) {
-                inline_spans[span_count++] = span;
-                continue;
-            }
-            if (heap_spans.empty()) {
-                heap_spans.reserve(entries.size());
-                heap_spans.insert(heap_spans.end(), inline_spans,
-                                  inline_spans + span_count);
-            }
-            heap_spans.push_back(span);
-            span_count = heap_spans.size();
+            if (transport->supportsBatchCompletionCounter())
+                Transport::Slice::unsealTaskSubmission(&task);
+            recordTaskStart(task, request);
+            submit_tasks[transport].push_back(&task);
         }
-        const BatchDesc::QuiesceSpan* published =
-            heap_spans.empty() ? inline_spans : heap_spans.data();
-        commitQuiesceSpans(batch_id, published, span_count);
+        {
+            constexpr size_t kInlineSpans = 4;
+            BatchDesc::QuiesceSpan inline_spans[kInlineSpans];
+            std::vector<BatchDesc::QuiesceSpan> heap_spans;
+            size_t span_count = 0;
+            size_t req_i = 0;
+            for (size_t ti = task_base; ti < batch_desc.task_list.size();
+                 ++ti) {
+                const auto& req = entries[req_i++];
+                BatchDesc::QuiesceSpan span{
+                    reinterpret_cast<uintptr_t>(req.source), req.length, ti};
+                if (heap_spans.empty() && span_count < kInlineSpans) {
+                    inline_spans[span_count++] = span;
+                    continue;
+                }
+                if (heap_spans.empty()) {
+                    heap_spans.reserve(entries.size());
+                    heap_spans.insert(heap_spans.end(), inline_spans,
+                                      inline_spans + span_count);
+                }
+                heap_spans.push_back(span);
+                span_count = heap_spans.size();
+            }
+            const BatchDesc::QuiesceSpan* published =
+                heap_spans.empty() ? inline_spans : heap_spans.data();
+            commitQuiesceSpans(batch_id, published, span_count);
+        }
+        return Status::OK();
+    };
+    {
+        Status pub =
+            submit_admission_ ? submit_admission_(entries, publish) : publish();
+        if (!pub.ok()) return pub;
     }
-    unpin();
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
