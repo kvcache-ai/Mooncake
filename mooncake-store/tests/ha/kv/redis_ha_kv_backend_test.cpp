@@ -137,7 +137,8 @@ class RedisOpLogBackendTest : public ::testing::Test {
         // Restore after the backend is done so its lazy connect still sees the
         // profile this fixture pinned.
         if (had_previous_profile_) {
-            ::setenv("MC_REDIS_DURABILITY_PROFILE", previous_profile_.c_str(), 1);
+            ::setenv("MC_REDIS_DURABILITY_PROFILE", previous_profile_.c_str(),
+                     1);
         } else {
             ::unsetenv("MC_REDIS_DURABILITY_PROFILE");
         }

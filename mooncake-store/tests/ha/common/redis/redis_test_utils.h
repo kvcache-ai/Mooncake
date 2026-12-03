@@ -153,13 +153,13 @@ class ScriptedRedisPeer {
                 if (legacy_probe) {
                     ++shards_probes_;
                     response =
-                        "-ERR unknown subcommand 'SHARDS'. Try CLUSTER HELP.\r\n";
+                        "-ERR unknown subcommand 'SHARDS'. Try CLUSTER "
+                        "HELP.\r\n";
                 } else {
                     commands_.push_back(std::move(args));
                 }
                 if (response == "ASK_VALUE") {
-                    response =
-                        "-ASK 5061 " + commands_.back().back() + "\r\n";
+                    response = "-ASK 5061 " + commands_.back().back() + "\r\n";
                 }
                 if (response == "OWNER") {
                     for (const auto& previous : commands_) {
@@ -188,8 +188,9 @@ class ScriptedRedisPeer {
                     std::this_thread::sleep_for(delays_[index]);
                 size_t sent = 0;
                 while (sent < response.size()) {
-                    const auto count = ::send(client, response.data() + sent,
-                                              response.size() - sent, MSG_NOSIGNAL);
+                    const auto count =
+                        ::send(client, response.data() + sent,
+                               response.size() - sent, MSG_NOSIGNAL);
                     if (count <= 0) break;
                     sent += static_cast<size_t>(count);
                 }

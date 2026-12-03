@@ -692,8 +692,9 @@ ErrorCode RedisLeaderCoordinator::ConnectLocked() {
             config->replication_ack_timeout_ms +
             (persistent ? config->aof_ack_timeout_ms : 0));
         if (ack_budget >= lease_ttl_ / 2) {
-            LOG(ERROR) << "Redis leadership acknowledgement budget must be less "
-                          "than half leader_lease_ttl_sec";
+            LOG(ERROR)
+                << "Redis leadership acknowledgement budget must be less "
+                   "than half leader_lease_ttl_sec";
             return ErrorCode::INVALID_PARAMS;
         }
     }
@@ -701,9 +702,9 @@ ErrorCode RedisLeaderCoordinator::ConnectLocked() {
     replication_ack_timeout_ =
         std::chrono::milliseconds(config->replication_ack_timeout_ms);
     aof_ack_timeout_ = std::chrono::milliseconds(config->aof_ack_timeout_ms);
-    reconciliation_timeout_ = std::min(
-        std::chrono::milliseconds(config->command_timeout_ms),
-        kMaxReconciliationTimeout);
+    reconciliation_timeout_ =
+        std::min(std::chrono::milliseconds(config->command_timeout_ms),
+                 kMaxReconciliationTimeout);
     auto client = std::make_unique<common::redis::RedisClusterClient>();
     const auto result = client->ConnectDetailed(
         spec_.connstring, spec_.ha_redis_expected_replicas_per_shard,

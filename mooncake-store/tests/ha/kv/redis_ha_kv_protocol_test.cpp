@@ -338,7 +338,8 @@ TEST_F(RedisHaKvProtocolTest,
         {kRedisVersion, kAofEnabled, kAofProbe,
          Bulk("role:master\r\nslave_repl_offset:ignored\r\n")});
     ha::common::redis::RedisClusterClient client;
-    EXPECT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    EXPECT_EQ(ErrorCode::OK,
+              client.Connect(primary.endpoint(), 1, false, true));
     primary.Join();
     ASSERT_EQ(4u, primary.commands().size());
     EXPECT_EQ((std::vector<std::string>{"INFO", "replication"}),
@@ -349,8 +350,8 @@ TEST_F(RedisHaKvProtocolTest,
        StandalonePersistentReconnectRevalidatesReplicaMembership) {
     ScriptedRedisPeer initial_replica(
         {kRedisVersion, kAofEnabled, kReplicaAofProbe});
-    ScriptedRedisPeer replacement_replica({kRedisVersion,
-                                           Bulk("aof_enabled:0\r\n")});
+    ScriptedRedisPeer replacement_replica(
+        {kRedisVersion, Bulk("aof_enabled:0\r\n")});
     ScriptedRedisPeer primary(
         {kRedisVersion, kAofEnabled, kAofProbe,
          Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" +
@@ -360,7 +361,8 @@ TEST_F(RedisHaKvProtocolTest,
               Port(replacement_replica) + ",state=online\r\n")},
         {}, false, false, 2);
     ha::common::redis::RedisClusterClient client;
-    ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    ASSERT_EQ(ErrorCode::OK,
+              client.Connect(primary.endpoint(), 1, false, true));
     {
         auto first = client.Execute({"SET", "key", "value"}, "key", true);
         EXPECT_NE(ErrorCode::OK, first.error);
@@ -389,7 +391,8 @@ TEST_F(RedisHaKvProtocolTest,
          "+OK\r\n", ":1\r\n", "-NOPERM WAITAOF denied\r\n", kRedisVersion,
          kAofEnabled, kAofProbe, "+OK\r\n"});
     Client client;
-    ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    ASSERT_EQ(ErrorCode::OK,
+              client.Connect(primary.endpoint(), 1, false, true));
     {
         auto lease = client.Execute({"SET", "key", "value"}, "key", true);
         ASSERT_EQ(ErrorCode::OK, lease.error);
@@ -419,13 +422,13 @@ TEST_F(RedisHaKvProtocolTest,
 TEST_F(RedisHaKvProtocolTest, WaitAofDroppedReplyIsTransport) {
     using Client = ha::common::redis::RedisClusterClient;
     ScriptedRedisPeer replica({kRedisVersion, kAofEnabled, kReplicaAofProbe});
-    ScriptedRedisPeer primary(
-        {kRedisVersion, kAofEnabled, kAofProbe,
-         Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" + Port(replica) +
-              ",state=online\r\n"),
-         "+OK\r\n", ":1\r\n", ""});
+    ScriptedRedisPeer primary({kRedisVersion, kAofEnabled, kAofProbe,
+                               Bulk("role:master\r\nslave0:ip=127.0.0.1,port=" +
+                                    Port(replica) + ",state=online\r\n"),
+                               "+OK\r\n", ":1\r\n", ""});
     Client client;
-    ASSERT_EQ(ErrorCode::OK, client.Connect(primary.endpoint(), 1, false, true));
+    ASSERT_EQ(ErrorCode::OK,
+              client.Connect(primary.endpoint(), 1, false, true));
     auto lease = client.Execute({"SET", "key", "value"}, "key", true);
     ASSERT_EQ(ErrorCode::OK, lease.error);
     ASSERT_NE(nullptr, lease.reply);
@@ -513,9 +516,9 @@ TEST_F(RedisHaKvProtocolTest,
     constexpr std::string_view replica_port = ":6000\r\n";
     unavailable_topology.replace(unavailable_topology.find(replica_port),
                                  replica_port.size(), ":1\r\n");
-    ScriptedRedisPeer primary(
-        {PersistentTopology(replica), kRedisVersion, kAofEnabled, kAofProbe,
-         unavailable_topology, Bulk("value")});
+    ScriptedRedisPeer primary({PersistentTopology(replica), kRedisVersion,
+                               kAofEnabled, kAofProbe, unavailable_topology,
+                               Bulk("value")});
     ha::common::redis::RedisClusterClient client;
     ASSERT_EQ(ErrorCode::OK,
               client.Connect("redis+cluster://" + primary.endpoint(), 1, false,

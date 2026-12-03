@@ -109,8 +109,7 @@ TEST_F(RedisLeaderPolicyTest, RejectsUnsafeLeaseBudgetBeforeConnecting) {
 TEST_F(RedisLeaderPolicyTest,
        ReadOnlyDiscoverySkipsPersistentWriteDurabilityChecks) {
     ASSERT_EQ(0, ::setenv("MC_REDIS_DURABILITY_PROFILE", "persistent", 1));
-    ASSERT_EQ(0, ::setenv("MC_REDIS_REPLICATION_ACK_TIMEOUT_MS", "3000",
-                          1));
+    ASSERT_EQ(0, ::setenv("MC_REDIS_REPLICATION_ACK_TIMEOUT_MS", "3000", 1));
     ASSERT_EQ(0, ::setenv("MC_REDIS_AOF_ACK_TIMEOUT_MS", "3000", 1));
     ScriptedRedisPeer peer({"*3\r\n$-1\r\n$-1\r\n$-1\r\n"});
     auto spec = MakeRedisBackendSpec(peer.endpoint(), "read-only");
@@ -167,10 +166,10 @@ TEST_F(RedisLeaderPolicyTest, WriteDeadlineScalesWithLeaseTtl) {
 
 TEST_F(RedisLeaderPolicyTest, ReconciliationUsesShortCommandTimeout) {
     ASSERT_EQ(0, ::setenv("MC_REDIS_COMMAND_TIMEOUT_MS", "100", 1));
-    ScriptedRedisPeer peer({"*2\r\n:1\r\n:7\r\n", ":0\r\n", "OWNER"},
-                           {std::chrono::milliseconds(0),
-                            std::chrono::milliseconds(0),
-                            std::chrono::milliseconds(150)});
+    ScriptedRedisPeer peer(
+        {"*2\r\n:1\r\n:7\r\n", ":0\r\n", "OWNER"},
+        {std::chrono::milliseconds(0), std::chrono::milliseconds(0),
+         std::chrono::milliseconds(150)});
     Coordinator coordinator(MakeRedisBackendSpec(peer.endpoint(), "reconcile"));
     ASSERT_EQ(ErrorCode::OK, coordinator.Connect());
     EXPECT_FALSE(coordinator.TryAcquireLeadership("leader"));

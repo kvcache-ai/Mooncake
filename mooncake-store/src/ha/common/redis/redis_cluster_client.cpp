@@ -332,9 +332,9 @@ ErrorCode RedisClusterClient::ConnectLocked(std::string connstring,
     if (cluster_) connstring.erase(0, scheme.size());
     const auto config = RedisConnectionConfig::FromEnvironment();
     if (!config) return config.error();
-    require_aof_ = require_aof ||
-                   (!read_only_ && config->durability_profile ==
-                                       RedisDurabilityProfile::kPersistent);
+    require_aof_ =
+        require_aof || (!read_only_ && config->durability_profile ==
+                                           RedisDurabilityProfile::kPersistent);
     command_timeout_ms_ = config->command_timeout_ms;
     topology_refresh_ms_ = config->topology_refresh_ms;
     max_redirects_ = config->max_redirects;
