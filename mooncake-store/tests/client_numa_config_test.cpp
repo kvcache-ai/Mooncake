@@ -93,5 +93,64 @@ TEST_F(ClientNumaConfigTest, EachConfigReadsCurrentEnvironment) {
     EXPECT_EQ(second.socket_id, 2);
 }
 
+class NumaFallbackConfigTest : public ClientNumaConfigTest {
+   protected:
+    void SetUp() override {
+        ClientNumaConfigTest::SetUp();
+        if (const char* value = std::getenv(kFallbackVariable)) {
+            original_fallback_ = value;
+        }
+        unsetenv(kFallbackVariable);
+    }
+
+    void TearDown() override {
+        if (original_fallback_) {
+            setenv(kFallbackVariable, original_fallback_->c_str(), 1);
+        } else {
+            unsetenv(kFallbackVariable);
+        }
+        ClientNumaConfigTest::TearDown();
+    }
+
+    void SetFallback(const char* value) {
+        ASSERT_EQ(setenv(kFallbackVariable, value, 1), 0);
+    }
+
+    static constexpr const char* kFallbackVariable =
+        "MC_STORE_NUMA_ALLOW_FALLBACK";
+    std::optional<std::string> original_fallback_;
+};
+
+TEST_F(NumaFallbackConfigTest, DefaultsToStrictBinding) {
+    EXPECT_FALSE(ClientNumaConfig::FromEnvironment().allow_fallback);
+}
+
+TEST_F(NumaFallbackConfigTest, EnablesAndDisablesFallback) {
+    SetFallback("true");
+    EXPECT_TRUE(ClientNumaConfig::FromEnvironment().allow_fallback);
+    SetFallback("false");
+    EXPECT_FALSE(ClientNumaConfig::FromEnvironment().allow_fallback);
+}
+
+TEST_F(NumaFallbackConfigTest, InvalidValuesWarnAndKeepStrictBinding) {
+    for (const char* value : {"", "invalid"}) {
+        SCOPED_TRACE(value);
+        SetFallback(value);
+        ::testing::internal::CaptureStderr();
+        EXPECT_FALSE(ClientNumaConfig::FromEnvironment().allow_fallback);
+        EXPECT_NE(
+            ::testing::internal::GetCapturedStderr().find(kFallbackVariable),
+            std::string::npos);
+    }
+}
+
+TEST_F(NumaFallbackConfigTest, IndependentOfSocketOverride) {
+    Set("7");
+    SetFallback("true");
+    const auto config = ClientNumaConfig::FromEnvironment();
+    EXPECT_EQ(config.socket_id, 7);
+    EXPECT_TRUE(config.allow_fallback);
+}
+
 }  // namespace
 }  // namespace mooncake
