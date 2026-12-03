@@ -4782,7 +4782,7 @@ RealClient::batch_get_buffer_internal(
                         for (const auto &r : op.query_result.replicas) {
                             if (r.is_local_disk_replica() &&
                                 r.get_local_disk_descriptor()
-                                        .transport_endpoint == endpoint) {
+                                        .transport_endpoint == *read.endpoint) {
                                 failed_replica = &r;
                                 break;
                             }
