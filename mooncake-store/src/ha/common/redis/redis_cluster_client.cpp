@@ -1167,13 +1167,36 @@ RedisClusterClient::Lease RedisClusterClient::Execute(
 tl::expected<size_t, ErrorCode> RedisClusterClient::Wait(
     Lease& lease, size_t replicas, std::chrono::milliseconds timeout) {
 #ifdef STORE_USE_REDIS
+    if (timeout.count() < 1 || timeout.count() > 60000) {
+        lease.routing_error = RoutingError::InvalidConfiguration;
+        return tl::make_unexpected(kError);
+    }
     if (replicas != expected_replicas_) return tl::make_unexpected(kError);
     auto reply =
         Acknowledge(lease, {"WAIT", std::to_string(replicas)}, timeout);
-    if (!reply || reply->type != REDIS_REPLY_INTEGER || reply->integer < 0 ||
+    if (!reply) {
+        lease.routing_error = RoutingError::Transport;
+        return tl::make_unexpected(kError);
+    }
+    if (const auto permission = PermissionRoutingError(reply.get())) {
+        lease.routing_error = *permission;
+        return tl::make_unexpected(kError);
+    }
+    if (reply->type == REDIS_REPLY_ERROR) {
+        const bool unknown_command =
+            reply->str != nullptr &&
+            std::string_view(reply->str, reply->len)
+                    .rfind("ERR unknown command", 0) == 0;
+        if (unknown_command)
+            lease.routing_error = RoutingError::DurabilityUnsupported;
+        else
+            lease.routing_error = RoutingError::ServerError;
+        return tl::make_unexpected(kError);
+    }
+    if (reply->type != REDIS_REPLY_INTEGER || reply->integer < 0 ||
         static_cast<unsigned long long>(reply->integer) >
             std::numeric_limits<size_t>::max()) {
-        lease.routing_error = RoutingError::Transport;
+        lease.routing_error = RoutingError::InvalidDurabilityResponse;
         return tl::make_unexpected(kError);
     }
     HAMetricManager::instance().observe_redis_replica_acks(reply->integer);
@@ -1193,6 +1216,10 @@ tl::expected<size_t, ErrorCode> RedisClusterClient::Wait(
 tl::expected<std::pair<size_t, size_t>, ErrorCode> RedisClusterClient::WaitAof(
     Lease& lease, size_t replicas, std::chrono::milliseconds timeout) {
 #ifdef STORE_USE_REDIS
+    if (timeout.count() < 1 || timeout.count() > 60000) {
+        lease.routing_error = RoutingError::InvalidConfiguration;
+        return tl::make_unexpected(kError);
+    }
     if (!require_aof_ || replicas != expected_replicas_)
         return tl::make_unexpected(kError);
     auto reply =
@@ -1214,7 +1241,7 @@ tl::expected<std::pair<size_t, size_t>, ErrorCode> RedisClusterClient::WaitAof(
             lease.routing_error = RoutingError::ServerError;
         }
         // A runtime capability failure means the startup probe no longer
-        // describes this node; force the next operation to re-validate it.
+        // describes this node; force the next write to re-validate it.
         if (!lease.endpoint.empty()) {
             auto state = connections_.find(lease.endpoint);
             if (state != connections_.end())
@@ -1244,7 +1271,7 @@ RedisReplyPtr RedisClusterClient::Acknowledge(
 #ifdef STORE_USE_REDIS
     if (!lease.context || !lease.lock.owns_lock() ||
         lease.lock.mutex() != &mutex_ || !LeaseConnectionValid(lease) ||
-        lease.context->err || timeout.count() < 1 || timeout.count() > 60000)
+        lease.context->err)
         return {};
     auto wait_ms = timeout.count();
     auto socket_ms = wait_ms + kAcknowledgeSocketHeadroom.count();
