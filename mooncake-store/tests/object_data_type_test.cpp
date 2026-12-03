@@ -188,29 +188,13 @@ TEST_F(ObjectDataTypeTest, PerKeyKindsSplitWithTheBatch) {
               std::string::npos);
 }
 
-struct LegacyReplicateConfigWithoutKind {
+// Main's aggregate wire layout, including shared NVMe and placement, before
+// the optional kind extension.
+struct PreKindReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
-    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
-    std::optional<uint64_t> soft_pin_ttl_ms;
-    bool with_hard_pin{false};
-    std::vector<std::string> preferred_segments;
-    std::string preferred_segment;
-    std::vector<std::string> preferred_nof_segments;
-    bool prefer_alloc_in_same_node{false};
-    ObjectDataType data_type{ObjectDataType::UNKNOWN};
-    std::string host_id;
-    std::optional<std::vector<std::string>> group_ids;
-};
-
-// Main's ReplicateConfig after physical placement (compatible version 5) and
-// before kv_cache_kinds. The kind field must stay a later extension so these
-// bytes still decode.
-struct PlacementReplicateConfig {
-    size_t replica_num{1};
-    size_t nof_replica_num{0};
-    size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms;
     bool with_hard_pin{false};
@@ -232,13 +216,15 @@ struct PlacementReplicateConfig {
 };
 
 TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
-    LegacyReplicateConfigWithoutKind legacy;
+    PreKindReplicateConfig legacy;
     legacy.data_type = ObjectDataType::KVCACHE;
     legacy.preferred_segments = {"seg"};
+    legacy.shared_nvme_kv_replica_num = 1;
     auto decoded = struct_pack::deserialize<ReplicateConfig>(
         struct_pack::serialize(legacy));
     ASSERT_TRUE(decoded);
     EXPECT_FALSE(decoded->kv_cache_kinds);
+    EXPECT_EQ(decoded->shared_nvme_kv_replica_num, 1u);
     EXPECT_EQ(decoded->data_type, ObjectDataType::KVCACHE);
     EXPECT_EQ(decoded->KVCacheKindForKey(0), KVCacheKind::UNSPECIFIED);
 
@@ -250,16 +236,16 @@ TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
     ASSERT_TRUE(current->kv_cache_kinds);
     EXPECT_EQ(*current->kv_cache_kinds, *decoded->kv_cache_kinds);
 
-    auto old_reader =
-        struct_pack::deserialize<LegacyReplicateConfigWithoutKind>(
-            struct_pack::serialize(*current));
+    auto old_reader = struct_pack::deserialize<PreKindReplicateConfig>(
+        struct_pack::serialize(*current));
     ASSERT_TRUE(old_reader);
     EXPECT_EQ(old_reader->data_type, ObjectDataType::KVCACHE);
+    EXPECT_EQ(old_reader->shared_nvme_kv_replica_num, 1u);
     EXPECT_EQ(old_reader->preferred_segments, legacy.preferred_segments);
 
     EXPECT_EQ(struct_pack::get_type_code<ReplicateConfig>(),
-              struct_pack::get_type_code<PlacementReplicateConfig>());
-    PlacementReplicateConfig placement;
+              struct_pack::get_type_code<PreKindReplicateConfig>());
+    PreKindReplicateConfig placement;
     placement.data_type = ObjectDataType::KVCACHE;
     placement.session_ids = std::vector<std::string>{"session"};
     placement.requester_self_id = "rack1.host1#g3";
@@ -283,7 +269,7 @@ TEST_F(ObjectDataTypeTest, KindFieldIsWireCompatibleAndRoundTrips) {
         std::vector<KVCacheKind>{KVCacheKind::MAMBA};
     const auto placement_bytes = struct_pack::serialize(*from_placement);
     auto placement_reader =
-        struct_pack::deserialize<PlacementReplicateConfig>(placement_bytes);
+        struct_pack::deserialize<PreKindReplicateConfig>(placement_bytes);
     ASSERT_TRUE(placement_reader);
     EXPECT_EQ(placement_reader->session_ids, placement.session_ids);
     EXPECT_EQ(placement_reader->requester_self_id, placement.requester_self_id);

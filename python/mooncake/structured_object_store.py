@@ -6911,8 +6911,13 @@ _WRITE_CONFIG_COPY_FIELDS = (
     "data_type",
     "kv_cache_kinds",
     "dfs_replica_num",
+    "shared_nvme_kv_replica_num",
     "group_ids",
     "session_ids",
+    "residency_affinity_ids",
+    "requester_self_id",
+    "fabric_domain",
+    "requester_placement",
     "preferred_hca_names",
     "per_key_preferred_hca_names",
     "nof_replica_num",
@@ -6940,18 +6945,17 @@ def _config_for_grouped_keys(config: Any, key_count: int) -> Any:
         if key_count != 1:
             config = _copy_write_config(config)
             config.kv_cache_kinds = [kinds[0]] * key_count
-    session_ids = getattr(config, "session_ids", None)
-    if session_ids is not None:
-        session_ids = (
-            [session_ids] if isinstance(session_ids, str) else list(session_ids)
-        )
-        if len(session_ids) != 1:
-            raise ValueError(
-                "config.session_ids must contain exactly one logical session id"
-            )
-        if key_count != 1 or isinstance(config.session_ids, str):
+    for field_name in ("session_ids", "residency_affinity_ids"):
+        ids = getattr(config, field_name, None)
+        if ids is None:
+            continue
+        single_string = isinstance(ids, str)
+        ids = [ids] if single_string else list(ids)
+        if len(ids) != 1:
+            raise ValueError(f"config.{field_name} must contain exactly one logical id")
+        if key_count != 1 or single_string:
             config = _copy_write_config(config)
-            config.session_ids = session_ids * key_count
+            setattr(config, field_name, ids * key_count)
     hca_hints = getattr(config, "per_key_preferred_hca_names", None)
     if hca_hints is not None:
         if len(hca_hints) != 1:

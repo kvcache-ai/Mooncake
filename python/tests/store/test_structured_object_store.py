@@ -5318,7 +5318,17 @@ def test_kv_kind_survives_structured_physical_key_expansion(group_ids):
     config = Config()
     config.group_ids = group_ids
     config.kv_cache_kinds = ["MAMBA"]
+    config.shared_nvme_kv_replica_num = 1
+    config.residency_affinity_ids = ["pool"]
+    config.requester_self_id = "host#g3"
+    config.fabric_domain = "fabric"
+    config.requester_placement = object()
     expanded = sos._config_for_grouped_keys(config, 3)
+    assert expanded.shared_nvme_kv_replica_num == 1
+    assert expanded.residency_affinity_ids == ["pool"] * 3
+    assert expanded.requester_self_id == config.requester_self_id
+    assert expanded.fabric_domain == config.fabric_domain
+    assert expanded.requester_placement is config.requester_placement
     assert expanded.kv_cache_kinds == ["MAMBA"] * 3
     assert expanded.group_ids == (group_ids * 3 if group_ids else None)
     assert config.kv_cache_kinds == ["MAMBA"]
