@@ -127,8 +127,9 @@ stateDiagram-v2
 ```
 
 - **`ssd_prefetch_dedup_ttl_sec` (default 30 s)**: Suppresses re-triggering for
-  healthy states (`kCompleted`, `kAlreadyResident`, `kDelegated`) at trigger
-  time, preventing metadata-query storms on DRAM-resident keys.
+  all non-failed states (`kTriggered`, `kInFlight`, `kCompleted`,
+  `kAlreadyResident`, `kDelegated`) at trigger time, preventing metadata-query
+  storms on DRAM-resident or in-flight keys.
 - **`ssd_prefetch_cooldown_sec` (default 5 s)**: Shorter retry window for
   `kFailed` keys, and global backoff when `PromotionAllocStart` returns
   `NO_AVAILABLE_HANDLE` so prefetch yields DRAM to eviction/offload (`0`
@@ -211,7 +212,9 @@ update `SsdMetric.prefetch_complete/fail_total` and `PrefetchThrottle`.
 |---|---|---|
 | `get_buffer` (Python `get`, `get_tensor`; `DummyClient::get_buffer` shared-buffer fallback) | Yes (prefetch-enabled `RealClient`) | Yes |
 | `batch_get_into_multi_buffers` (C / Python / `DummyClient` wrappers) | Yes (prefetch-enabled `RealClient`) | Yes |
-| `batch_get_buffer` (Python `get_batch`, `batch_get_tensor`), `batch_get_into`, single-object `get_into` (`get_tensor_into`, `mooncake_store_get_into`), `batch_get_into_cuda_ipc`, `get_into_ranges*`, `batch_get_into_multi_buffer_ranges` | No | Yes |
+| `batch_get_buffer` (Python `get_batch`, `batch_get_tensor`), `batch_get_into`, single-object `get_into` (`get_tensor_into`, `mooncake_store_get_into`), `batch_get_into_cuda_ipc`, `batch_get_into_multi_buffer_ranges` | No | Yes |
+| `get_into_ranges` | No | Yes, when querying the master |
+| `get_into_ranges_from_snapshot` | No | No |
 
 ---
 
