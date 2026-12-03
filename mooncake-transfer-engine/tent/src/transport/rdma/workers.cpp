@@ -1201,12 +1201,12 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
         bool remote_gdr_err = (wc.status == IBV_WC_REM_ACCESS_ERR ||
                                wc.status == IBV_WC_REM_OP_ERR);
         if (local_gdr_err && slice->source_gpu_ordinal >= 0 &&
-            slice->source_nic_name && slice->source_nic_name[0] != 0) {
+            !slice->source_nic_name.empty()) {
             GdrReachability::instance().reportLocalFailure(
                 slice->source_nic_name, slice->source_gpu_ordinal);
         } else if (remote_gdr_err && slice->target_gpu_ordinal >= 0 &&
-                   slice->target_nic_name && slice->target_nic_name[0] != 0 &&
-                   slice->target_machine_id) {
+                   !slice->target_nic_name.empty() &&
+                   !slice->target_machine_id.empty()) {
             GdrReachability::instance().reportRemoteFailure(
                 slice->target_machine_id, slice->target_nic_name,
                 slice->target_gpu_ordinal);
@@ -1262,12 +1262,13 @@ void Workers::handleCompletion(WorkerContext& worker, RdmaContext& context,
         // entirely until something has actually been excluded.
         if (GdrReachability::hasAnyExclusion()) {
             auto& gdr = GdrReachability::instance();
-            if (slice->source_gpu_ordinal >= 0 && slice->source_nic_name &&
-                slice->source_nic_name[0] != 0)
+            if (slice->source_gpu_ordinal >= 0 &&
+                !slice->source_nic_name.empty())
                 gdr.reportLocalSuccess(slice->source_nic_name,
                                        slice->source_gpu_ordinal);
-            if (slice->target_gpu_ordinal >= 0 && slice->target_nic_name &&
-                slice->target_nic_name[0] != 0 && slice->target_machine_id)
+            if (slice->target_gpu_ordinal >= 0 &&
+                !slice->target_nic_name.empty() &&
+                !slice->target_machine_id.empty())
                 gdr.reportRemoteSuccess(slice->target_machine_id,
                                         slice->target_nic_name,
                                         slice->target_gpu_ordinal);
@@ -1295,7 +1296,16 @@ void Workers::asyncPollCq() {
     int num_contexts = (int)transport_->context_set_.size();
     int num_cq_list = transport_->params_->device.num_cq_list;
 
-    expireTimedOutSlices(worker, getCurrentTimeInNano());
+    if (!worker.inflight_slice_set.empty()) {
+        const uint64_t now_ns = getCurrentTimeInNano();
+        const uint64_t check_interval_ns =
+            std::min<uint64_t>(slice_timeout_ns_ / 4, 1'000'000ULL);
+        if (check_interval_ns == 0 ||
+            now_ns - worker.last_timeout_check_ns >= check_interval_ns) {
+            worker.last_timeout_check_ns = now_ns;
+            expireTimedOutSlices(worker, now_ns);
+        }
+    }
 
     for (int index = 0; index < num_contexts; index++) {
         auto& context = transport_->context_set_[index];
@@ -1645,49 +1655,46 @@ Status Workers::getRouteHint(RouteHint& hint, SegmentID segment_id,
         hint.uniform_regions && hint.topo_entry) {
         return Status::OK();
     }
-    BufferDesc* prev_buffer =
-        (hint.has_segment && hint.segment_id == segment_id && hint.pin &&
-         hint.segment)
-            ? hint.buffer
-            : nullptr;
+    SegmentDescRef resolved_pin;
+    SegmentDesc* resolved_segment = nullptr;
+    BufferDesc* resolved_buffer = nullptr;
     if (hint.has_segment && hint.segment_id == segment_id && hint.pin &&
         hint.segment && hint.segment->type == SegmentType::Memory) {
-        if (prev_buffer && prev_buffer->contains(addr, length)) {
-            hint.buffer = prev_buffer;
+        resolved_pin = hint.pin;
+        resolved_segment = hint.segment;
+        if (hint.buffer && hint.buffer->contains(addr, length)) {
+            resolved_buffer = hint.buffer;
         } else {
-            hint.buffer = hint.segment->findBuffer(addr, length);
+            resolved_buffer = resolved_segment->findBuffer(addr, length);
         }
-    } else {
-        hint.buffer = nullptr;
     }
-    if (!hint.buffer) {
+    if (!resolved_buffer) {
         auto& segment_manager = transport_->metadata_->segmentManager();
         CHECK_STATUS(segment_manager.withCachedSegment(
-            segment_id, hint.pin, [&](SegmentDesc* segment) {
-                hint.segment = segment;
-                hint.buffer = segment->findBuffer(addr, length);
-                if (!hint.buffer)
+            segment_id, resolved_pin, [&](SegmentDesc* segment) {
+                resolved_segment = segment;
+                resolved_buffer = segment->findBuffer(addr, length);
+                if (!resolved_buffer)
                     return Status::NeedsRefreshCache(
                         "No matched buffer in given address range" LOC_MARK);
 
-                if (hint.segment->type != SegmentType::Memory)
+                if (resolved_segment->type != SegmentType::Memory)
                     return Status::NeedsRefreshCache(
                         "Segment type not memory" LOC_MARK);
                 return Status::OK();
             }));
-        hint.segment_id = segment_id;
-        hint.has_segment = true;
     }
 
-    hint.topo = &std::get<MemorySegmentDesc>(hint.segment->detail).topology;
-    hint.uniform_regions = hint.buffer->regions.empty();
-    std::string location = hint.buffer->location;
-    if (!hint.buffer->regions.empty()) {
-        size_t offset = hint.buffer->addr;
+    const Topology* resolved_topo =
+        &std::get<MemorySegmentDesc>(resolved_segment->detail).topology;
+    const bool resolved_uniform_regions = resolved_buffer->regions.empty();
+    std::string location = resolved_buffer->location;
+    if (!resolved_buffer->regions.empty()) {
+        size_t offset = resolved_buffer->addr;
         size_t best_overlap = 0;
         size_t target_start = addr;
         size_t target_end = addr + length;
-        for (auto& entry : hint.buffer->regions) {
+        for (auto& entry : resolved_buffer->regions) {
             size_t region_start = offset;
             size_t region_end = offset + entry.size;
             size_t overlap_start = std::max(region_start, target_start);
@@ -1702,12 +1709,22 @@ Status Workers::getRouteHint(RouteHint& hint, SegmentID segment_id,
             offset += entry.size;
         }
     }
-    auto mem_id = hint.topo->getMemId(location);
-    if (mem_id < 0) mem_id = hint.topo->getMemId(kWildcardLocation);
-    hint.topo_entry = hint.topo->getMemEntry(mem_id);
-    if (!hint.topo_entry)
+    auto mem_id = resolved_topo->getMemId(location);
+    if (mem_id < 0) mem_id = resolved_topo->getMemId(kWildcardLocation);
+    const Topology::MemEntry* resolved_topo_entry =
+        resolved_topo->getMemEntry(mem_id);
+    if (!resolved_topo_entry)
         return Status::DeviceNotFound(
             "Unknown memory topology location" LOC_MARK);
+
+    hint.pin = std::move(resolved_pin);
+    hint.segment = resolved_segment;
+    hint.buffer = resolved_buffer;
+    hint.topo = resolved_topo;
+    hint.topo_entry = resolved_topo_entry;
+    hint.uniform_regions = resolved_uniform_regions;
+    hint.segment_id = segment_id;
+    hint.has_segment = true;
     hint.location = std::move(location);
     hint.gpu_ordinal = gdrOrdinal(LocationParser(hint.location));
     return Status::OK();
@@ -2065,15 +2082,9 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // ownership token across route resolution or fallback selection.
     slice->rail_monitor.reset();
     slice->rail_probe_token = 0;
-    thread_local RdmaTransport* tl_cached_transport = nullptr;
-    thread_local RouteHint tl_source_hint, tl_target_hint;
-    if (tl_cached_transport != transport_) {
-        tl_cached_transport = transport_;
-        tl_source_hint = RouteHint{};
-        tl_target_hint = RouteHint{};
-    }
-    RouteHint& source = tl_source_hint;
-    RouteHint& target = tl_target_hint;
+    auto& worker = worker_context_[tl_wid];
+    RouteHint& source = worker.source_hint;
+    RouteHint& target = worker.target_hint;
     if (source.pin &&
         source.pin != transport_->metadata_->segmentManager().getLocal()) {
         source = RouteHint{};
@@ -2103,7 +2114,6 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     bool same_name_pinned = false;
     if (slice->retry_count != 0 && dest_device_affinity_ &&
         slice->source_dev_id >= 0 && target.segment) {
-        auto& worker = worker_context_[tl_wid];
         auto rail = getOrCreateRail(worker.rails, target.segment->machine_id);
         if (!rail->ready() || source.topo != rail->local() ||
             target.topo != rail->remote()) {
@@ -2124,8 +2134,10 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // must be able to cancel only this slice's token. Assigning this after the
     // check left rail_monitor null on the OOB path, stranding a Half-Open
     // trial.
-    slice->rail_monitor = getOrCreateRail(worker_context_[tl_wid].rails,
-                                          target.segment->machine_id);
+    if (!slice->rail_monitor) {
+        slice->rail_monitor =
+            getOrCreateRail(worker.rails, target.segment->machine_id);
+    }
     // Keys are NicID-indexed. A peer running an older build publishes a
     // compacted rkey vector, so a NicID from its device_list can point past the
     // end; fail the slice instead of reading out of bounds.
@@ -2145,11 +2157,20 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     {
         slice->source_gpu_ordinal = source.gpu_ordinal;
         slice->target_gpu_ordinal = target.gpu_ordinal;
-        const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
-        const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
-        slice->source_nic_name = lnic ? lnic->name.c_str() : nullptr;
-        slice->target_nic_name = rnic ? rnic->name.c_str() : nullptr;
-        slice->target_machine_id = target.segment->machine_id.c_str();
+        if (slice->source_gpu_ordinal >= 0) {
+            const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
+            slice->source_nic_name = lnic ? lnic->name : std::string{};
+        } else {
+            slice->source_nic_name.clear();
+        }
+        if (slice->target_gpu_ordinal >= 0) {
+            const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
+            slice->target_nic_name = rnic ? rnic->name : std::string{};
+            slice->target_machine_id = target.segment->machine_id;
+        } else {
+            slice->target_nic_name.clear();
+            slice->target_machine_id.clear();
+        }
     }
     if (transport_->params_->log_slice_affinity) {
         const auto* local_nic = source.topo->getNicEntry(slice->source_dev_id);

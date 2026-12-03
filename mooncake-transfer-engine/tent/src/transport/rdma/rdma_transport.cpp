@@ -579,15 +579,14 @@ Status RdmaTransport::submitTransferTasks(
         metadata_ ? metadata_->segmentManager().getLocal() : nullptr;
     BufferDesc* last_local_buf = nullptr;
     MemoryType last_local_mtype = MTYPE_UNKNOWN;
-    auto parse_mem_type = [](const std::string& loc) -> MemoryType {
-        auto type = LocationParser(loc).type();
-        if (type == "cpu" || type == "*") return MTYPE_CPU;
-        if (type == "cuda" || type == "npu") return MTYPE_CUDA;
-        if (isAmdGpuLocationType(type)) return MTYPE_ROCM;
-        if (type == "tpu") return MTYPE_TPU;
-        if (type == "xpu") return MTYPE_XPU;
-        if (type == "mlu") return MTYPE_MLU;
-        return MTYPE_UNKNOWN;
+    auto classify_uniform_buffer = [](const BufferDesc* buf) -> MemoryType {
+        if (!buf || !buf->regions.empty() ||
+            buf->location == kWildcardLocation) {
+            return MTYPE_UNKNOWN;
+        }
+        auto type = LocationParser(buf->location).type();
+        if (type == kWildcardLocation) return MTYPE_UNKNOWN;
+        return getTypeEnum(type);
     };
     Workers::RouteHint source_route_cache, target_route_cache;
     std::vector<int> slice_dev_ids;
@@ -614,7 +613,7 @@ Status RdmaTransport::submitTransferTasks(
                     local_seg->findBuffer(src_addr, request.length);
                 if (buf) {
                     last_local_buf = buf;
-                    last_local_mtype = parse_mem_type(buf->location);
+                    last_local_mtype = classify_uniform_buffer(buf);
                     type = last_local_mtype;
                 }
             }

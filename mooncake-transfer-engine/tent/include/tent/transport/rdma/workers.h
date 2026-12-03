@@ -392,6 +392,12 @@ class Workers {
 
         // Next time to check for priority promotions (nanoseconds)
         uint64_t next_promotion_check_ns = 0;
+        // Last time this lane swept inflight_slice_set for software timeouts
+        uint64_t last_timeout_check_ns = 0;
+
+        // Per-lane route lookup caches owned by this worker context
+        RouteHint source_hint;
+        RouteHint target_hint;
 
         // Tick-internal re-enqueues that found their target queue full
         // (target priority, entry). Parked items stay counted in

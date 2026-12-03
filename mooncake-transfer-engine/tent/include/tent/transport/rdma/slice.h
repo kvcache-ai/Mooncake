@@ -148,9 +148,9 @@ struct RdmaSlice {
     // asynchronous completion handling has finished with the slice.
     int source_gpu_ordinal = -1;
     int target_gpu_ordinal = -1;
-    const char* source_nic_name = nullptr;
-    const char* target_nic_name = nullptr;
-    const char* target_machine_id = nullptr;
+    std::string source_nic_name;
+    std::string target_nic_name;
+    std::string target_machine_id;
 
     std::weak_ptr<RdmaEndPoint> ep_weak_ptr;
     // Whether this slice's posted WR generates a CQE during normal operation.

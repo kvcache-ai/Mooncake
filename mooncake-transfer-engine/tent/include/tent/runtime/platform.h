@@ -15,6 +15,8 @@
 #ifndef PLATFORM_H
 #define PLATFORM_H
 
+#include "tent/common/utils/string_builder.h"
+#include "tent/runtime/amd_location.h"
 #include "tent/runtime/topology.h"
 
 namespace mooncake {
@@ -39,6 +41,16 @@ enum MemoryType {
 inline bool isGpuMemoryType(MemoryType t) {
     return t == MTYPE_CUDA || t == MTYPE_ROCM || t == MTYPE_TPU ||
            t == MTYPE_XPU || t == MTYPE_MLU;
+}
+
+inline MemoryType getTypeEnum(const std::string &type) {
+    if (type == "cpu" || type == "*") return MTYPE_CPU;
+    if (type == "cuda" || type == "npu") return MTYPE_CUDA;
+    if (isAmdGpuLocationType(type)) return MTYPE_ROCM;
+    if (type == "tpu") return MTYPE_TPU;
+    if (type == "xpu") return MTYPE_XPU;
+    if (type == "mlu") return MTYPE_MLU;
+    return MTYPE_UNKNOWN;
 }
 
 // A device allocation exported as a Linux dma-buf so a NIC can register it

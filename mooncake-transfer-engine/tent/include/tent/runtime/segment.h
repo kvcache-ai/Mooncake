@@ -85,8 +85,8 @@ struct BufferDesc {
     std::shared_ptr<const uint8_t> mnnvl_host_pin;
 
     bool contains(uint64_t base, uint64_t len) const {
-        if (base < addr || len > length) return false;
-        return base - addr <= length - len;
+        if (base + len < base || addr + length < addr) return false;
+        return addr <= base && len <= addr + length - base;
     }
 
    public:
