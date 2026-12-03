@@ -417,7 +417,7 @@ class TransferEngineImpl {
         size_t count = 0;
         for (auto& shard : batch_shards_) {
             std::lock_guard<std::recursive_mutex> lk(shard.mtx);
-            count += shard.alive_batches.size();
+            count += shard.active_batches.size();
         }
         return count;
     }
@@ -788,7 +788,6 @@ class TransferEngineImpl {
     struct BatchShard {
         std::recursive_mutex mtx;
         std::unordered_set<Batch*> active_batches;
-        std::unordered_set<BatchID> alive_batches;
     };
     BatchShard& batchShard(BatchID batch_id) {
         // Batches come from a slab in sizeof(Batch) steps, so the low address
@@ -814,12 +813,13 @@ class TransferEngineImpl {
     // an already-held lock. In queue mode the caller holds progress_mutex_
     // and we take the shard briefly (progress -> shard order is allowed).
     bool isBatchAlive(BatchID batch_id) {
+        Batch* batch = reinterpret_cast<Batch*>(batch_id);
         BatchShard& shard = batchShard(batch_id);
         if (runtime_queue_config_.enabled) {
             std::lock_guard<std::recursive_mutex> lk(shard.mtx);
-            return shard.alive_batches.count(batch_id) != 0;
+            return shard.active_batches.count(batch) != 0;
         }
-        return shard.alive_batches.count(batch_id) != 0;
+        return shard.active_batches.count(batch) != 0;
     }
     std::array<BatchShard, kBatchLockShards> batch_shards_;
     // Deferred-free queue, guarded by progress_mutex_. Only used when the

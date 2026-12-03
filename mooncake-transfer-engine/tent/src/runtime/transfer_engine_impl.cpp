@@ -80,6 +80,8 @@ struct Batch {
     size_t max_size;
     size_t runtime_refs{0};
     bool free_requested{false};
+    bool all_tasks_completed{false};
+    size_t completed_bytes{0};
     uint64_t queue_token{0};
     // Consecutive lazyFreeBatch passes that failed to reclaim this batch
     // (poll error or queue retire error). Reset when a pass observes the
@@ -729,7 +731,6 @@ Status TransferEngineImpl::deconstruct() {
             std::lock_guard<std::recursive_mutex> shard_lk(shard.mtx);
             for (auto* batch : shard.active_batches) release_batch(batch);
             shard.active_batches.clear();
-            shard.alive_batches.clear();
         }
         for (auto* batch : batch_freelist_) release_batch(batch);
         batch_freelist_.clear();
@@ -1451,7 +1452,6 @@ BatchID TransferEngineImpl::allocateBatch(size_t batch_size) {
         BatchShard& shard = batchShard(batch_id);
         std::lock_guard<std::recursive_mutex> lk(shard.mtx);
         shard.active_batches.insert(batch);
-        shard.alive_batches.insert(batch_id);
     }
     return batch_id;
 }
@@ -1522,7 +1522,6 @@ Status TransferEngineImpl::freeBatch(BatchID batch_id) {
                     std::lock_guard<std::recursive_mutex> shard_reg_lk(
                         shard.mtx);
                     shard.active_batches.erase(batch);
-                    shard.alive_batches.erase(batch_id);
                 }
                 Slab<Batch>::Get().deallocate(batch);
                 return Status::OK();
@@ -1670,7 +1669,6 @@ Status TransferEngineImpl::lazyFreeBatch() {
                 BatchShard& shard = batchShard(batch_id);
                 std::lock_guard<std::recursive_mutex> shard_reg_lk(shard.mtx);
                 shard.active_batches.erase(batch);
-                shard.alive_batches.erase(batch_id);
             }
             Slab<Batch>::Get().deallocate(batch);
         }
@@ -1747,7 +1745,6 @@ void TransferEngineImpl::adoptDeferredStageTeardown(
         BatchShard& shard = batchShard(batch_id);
         std::lock_guard<std::recursive_mutex> shard_lk(shard.mtx);
         shard.active_batches.erase(batch);
-        shard.alive_batches.erase(batch_id);
         auto it =
             std::find(batch_freelist_.begin(), batch_freelist_.end(), batch);
         if (it != batch_freelist_.end()) batch_freelist_.erase(it);
@@ -2936,43 +2933,9 @@ Status TransferEngineImpl::prepareSubmit(
     for (const auto& request : merged.request_list) {
         PreparedSubmit::Owner owner;
         owner.request = request;
-<<<<<<< HEAD
         owner.unreachable = unreachable.count(owner.request.target_id) != 0;
         if (owner.unreachable) {
             owner.route = SelectionResult{};
-=======
-        if (!has_last_target_seg ||
-            owner.request.target_id != last_target_seg_id || !target_seg_hint) {
-            target_seg_hint.reset();
-            last_target_buf_hint = nullptr;
-            has_cached_route = false;
-            if (owner.request.target_id == LOCAL_SEGMENT_ID) {
-                target_seg_hint = local_seg_hint;
-            } else if (metadata_) {
-                metadata_->segmentManager().getRemoteCached(
-                    target_seg_hint, owner.request.target_id);
-            }
-            last_target_seg_id = owner.request.target_id;
-            has_last_target_seg = (target_seg_hint != nullptr);
-        }
-        const uint64_t src_addr =
-            reinterpret_cast<uint64_t>(owner.request.source);
-        if (has_cached_route && cached_route_local_buf &&
-            cached_route_target_buf &&
-            cached_route_local_buf->regions.empty() &&
-            cached_route_target_buf->regions.empty() &&
-            cached_route_local_buf->contains(src_addr, owner.request.length) &&
-            cached_route_target_buf->contains(owner.request.target_offset,
-                                              owner.request.length) &&
-            owner.request.opcode == cached_route_req.opcode &&
-            owner.request.target_id == cached_route_req.target_id &&
-            owner.request.length == cached_route_req.length &&
-            owner.request.transport_hint == cached_route_req.transport_hint &&
-            owner.request.priority == cached_route_req.priority &&
-            owner.request.intent_type == cached_route_req.intent_type &&
-            owner.request.policy_name == cached_route_req.policy_name) {
-            owner.route = cached_route_result;
->>>>>>> 9fc7f0e ([TENT] Format changed C++ lines with clang-format-20)
         } else {
             if (!has_last_target_seg ||
                 owner.request.target_id != last_target_seg_id ||
@@ -3009,11 +2972,10 @@ Status TransferEngineImpl::prepareSubmit(
                 owner.request.policy_name == cached_route_req.policy_name) {
                 owner.route = cached_route_result;
             } else {
-                owner.route = resolveTransport(owner.request, 0, true,
-                                               &local_seg_hint,
-                                               &last_local_buf_hint,
-                                               &target_seg_hint,
-                                               &last_target_buf_hint);
+                owner.route =
+                    resolveTransport(owner.request, 0, true, &local_seg_hint,
+                                     &last_local_buf_hint, &target_seg_hint,
+                                     &last_target_buf_hint);
                 if (!target_seg_hint) {
                     has_last_target_seg = false;
                     has_cached_route = false;
@@ -3775,6 +3737,7 @@ Status TransferEngineImpl::submitTransfer(
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
+        batch_ref.get()->all_tasks_completed = false;
         const size_t start_task_id = batch_ref.get()->task_list.size();
         PreparedSubmit prepared;
         CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
@@ -4452,6 +4415,14 @@ Status TransferEngineImpl::getTransferStatus(
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
     Batch* batch = (Batch*)(batch_id);
     status_list.clear();
+    status_list.reserve(batch->task_list.size());
+    if (batch->all_tasks_completed) {
+        for (const auto& task : batch->task_list) {
+            status_list.push_back(
+                TransferStatus{COMPLETED, task.public_length});
+        }
+        return Status::OK();
+    }
     for (size_t task_id = 0; task_id < batch->task_list.size(); ++task_id) {
         TransferStatus task_status;
         CHECK_STATUS(getTransferStatus(batch_id, task_id, task_status));
@@ -4467,8 +4438,13 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
     std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
     if (!isBatchAlive(batch_id))
         return Status::InvalidArgument("Batch is not alive" LOC_MARK);
-    CHECK_STATUS(refillDispatchWindow());
     Batch* batch = (Batch*)(batch_id);
+    if (batch->all_tasks_completed && batch->submit_hooks.empty()) {
+        overall_status.s = COMPLETED;
+        overall_status.transferred_bytes = batch->completed_bytes;
+        return Status::OK();
+    }
+    CHECK_STATUS(refillDispatchWindow());
     overall_status.s = PENDING;
     overall_status.transferred_bytes = 0;
     size_t success_tasks = 0;
@@ -4560,6 +4536,10 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
     // otherwise PENDING (some tasks still running).
     if (success_tasks == total_tasks) {
         overall_status.s = COMPLETED;
+        if (total_tasks > 0) {
+            batch->all_tasks_completed = true;
+            batch->completed_bytes = overall_status.transferred_bytes;
+        }
     } else if (success_tasks + failed_tasks == total_tasks) {
         overall_status.s = worst_failure;
     }

@@ -862,49 +862,59 @@ PYBIND11_MODULE(tent, m) {
                                              kUnsafeReuseWarning;
                             }
                         } else {
-                            std::vector<TransferStatus> status_list;
                             auto wait_status = self.waitTransfer(
-                                batch_id, &status_list, timeout_ms);
-                            if (!wait_status.ok()) {
-                                wait_error = "waitTransfer failed: " +
-                                             wait_status.ToString();
-                                if (!settle()) {
-                                    wait_error += kUnsafeReuseWarning;
-                                }
-                            } else if (status_list.size() != count) {
-                                wait_error =
-                                    "waitTransfer returned " +
-                                    std::to_string(status_list.size()) +
-                                    " statuses for " + std::to_string(count) +
-                                    " descriptors";
-                                if (!settle()) {
-                                    wait_error += kUnsafeReuseWarning;
-                                }
-                                wait_error += LOC_MARK;
+                                batch_id, nullptr, timeout_ms);
+                            if (wait_status.ok()) {
+                                std::fill(states, states + count,
+                                          static_cast<uint8_t>(
+                                              TransferStatusEnum::COMPLETED));
                             } else {
-                                Status settle_err;
-                                if (!AllTerminal(status_list, count) &&
-                                    !settle(&status_list, &settle_err)) {
+                                std::vector<TransferStatus> status_list;
+                                auto status_rc = self.getTransferStatus(
+                                    batch_id, status_list);
+                                if (!status_rc.ok()) {
+                                    wait_error = "waitTransfer failed: " +
+                                                 wait_status.ToString();
+                                    if (!settle()) {
+                                        wait_error += kUnsafeReuseWarning;
+                                    }
+                                } else if (status_list.size() != count) {
                                     wait_error =
-                                        timeout_ms != 0
-                                            ? "waitTransfer timed out after " +
-                                                  std::to_string(timeout_ms) +
-                                                  " ms"
-                                            : "waitTransfer returned pending "
-                                              "descriptors";
-                                    if (!settle_err.ok()) {
-                                        wait_error += " (settle failed: " +
-                                                      settle_err.ToString() +
-                                                      ")";
+                                        "waitTransfer returned " +
+                                        std::to_string(status_list.size()) +
+                                        " statuses for " +
+                                        std::to_string(count) + " descriptors";
+                                    if (!settle()) {
+                                        wait_error += kUnsafeReuseWarning;
                                     }
-                                    wait_error += kUnsafeReuseWarning;
-                                    if (settle_err.ok()) {
-                                        wait_error += LOC_MARK;
-                                    }
+                                    wait_error += LOC_MARK;
                                 } else {
-                                    for (size_t i = 0; i < count; ++i) {
-                                        states[i] = static_cast<uint8_t>(
-                                            status_list[i].s);
+                                    Status settle_err;
+                                    if (!AllTerminal(status_list, count) &&
+                                        !settle(&status_list, &settle_err)) {
+                                        wait_error =
+                                            timeout_ms != 0
+                                                ? "waitTransfer timed out "
+                                                  "after " +
+                                                      std::to_string(
+                                                          timeout_ms) +
+                                                      " ms"
+                                                : "waitTransfer returned "
+                                                  "pending descriptors";
+                                        if (!settle_err.ok()) {
+                                            wait_error +=
+                                                " (settle failed: " +
+                                                settle_err.ToString() + ")";
+                                        }
+                                        wait_error += kUnsafeReuseWarning;
+                                        if (settle_err.ok()) {
+                                            wait_error += LOC_MARK;
+                                        }
+                                    } else {
+                                        for (size_t i = 0; i < count; ++i) {
+                                            states[i] = static_cast<uint8_t>(
+                                                status_list[i].s);
+                                        }
                                     }
                                 }
                             }

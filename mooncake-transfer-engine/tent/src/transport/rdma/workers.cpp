@@ -1295,7 +1295,17 @@ void Workers::asyncPollCq() {
     int num_contexts = (int)transport_->context_set_.size();
     int num_cq_list = transport_->params_->device.num_cq_list;
 
-    expireTimedOutSlices(worker, getCurrentTimeInNano());
+    if (!worker.inflight_slice_set.empty()) {
+        const uint64_t now_ns = getCurrentTimeInNano();
+        thread_local uint64_t last_timeout_check_ns = 0;
+        const uint64_t check_interval_ns =
+            std::min<uint64_t>(slice_timeout_ns_ / 4, 1'000'000ULL);
+        if (check_interval_ns == 0 ||
+            now_ns - last_timeout_check_ns >= check_interval_ns) {
+            last_timeout_check_ns = now_ns;
+            expireTimedOutSlices(worker, now_ns);
+        }
+    }
 
     for (int index = 0; index < num_contexts; index++) {
         auto& context = transport_->context_set_[index];
