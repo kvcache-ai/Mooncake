@@ -324,6 +324,7 @@ ErrorCode RedisClusterClient::ConnectLocked(std::string connstring,
     shards_snapshot_ = false;
     topology_valid_ = false;
     deadline_ = std::chrono::steady_clock::time_point::max();
+    seeds_.clear();
     standalone_validated_generation_ = 0;
     expected_replicas_ = expected_replicas;
     read_only_ = read_only;
