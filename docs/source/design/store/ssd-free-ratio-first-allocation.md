@@ -88,7 +88,7 @@ Candidates are sorted by SSD free ratio in descending order so segments with mor
 
 ### Fallback scan
 
-If the ranked pass still leaves replicas unallocated (e.g., top candidates lack DRAM space), `AllocateRanked` runs an inline random-start scan across the full segment list rather than calling `RandomAllocationStrategy`. Missing-metric segments already score `1.0` during ranking and do not trigger fallback on their own.
+If the ranked pass still leaves replicas unallocated (e.g., top candidates lack DRAM space), `AllocateRanked` runs an inline random-start scan (up to `kMaxRetryLimit = 100` serving segments) rather than calling `RandomAllocationStrategy`. Missing-metric segments already score `1.0` during ranking and do not trigger fallback on their own.
 
 ---
 

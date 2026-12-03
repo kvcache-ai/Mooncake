@@ -47,7 +47,7 @@ classDiagram
     class MasterService {
         +RegisterPrefetchTask(client_id, key, tenant_id)
         +NotifyPromotionSuccess(client_id, key, tenant_id)
-        -promotion_tasks
+        -ObjectState.promotion_task
     }
     class Client {
         +RegisterPrefetchTask(key)
@@ -157,12 +157,13 @@ flowchart TD
     G -- no --> X5[INVALID_PARAMS]
     G -- yes --> H{promotion_in_flight<br/>queue limit?}
     H -- full --> X6[KEYS_ULTRA_LIMIT]
-    H -- pass --> I[pin source refcnt<br/>emplace PromotionTask from_prefetch=true]
+    H -- pass --> I[pin source ReplicaPin<br/>emplace PromotionTask from_prefetch=true]
 ```
 
 - Skips promotion-on-hit's frequency sketch, DRAM watermark gate, and heartbeat
   mailbox, but **shares** `promotion_in_flight_` / `promotion_queue_limit_` and
-  per-key `promotion_tasks` so the two paths cannot double-promote a key.
+  per-key `ObjectState::promotion_task` so the two paths cannot double-promote
+  a key.
 - `NotifyPromotionSuccess` on a `from_prefetch` task grants the standard
   `default_kv_lease_ttl` read lease so the promoted replica survives until the
   follow-up `get()`.
