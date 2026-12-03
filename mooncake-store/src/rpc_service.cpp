@@ -125,6 +125,20 @@ void WrappedMasterService::SetBatchOpLogTerminalCallback(
     master_service_.SetBatchOpLogTerminalCallback(std::move(callback));
 }
 
+ErrorCode WrappedMasterService::StartBatchOpLogPruningWorker(
+    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
+    return master_service_.StartBatchOpLogPruningWorker(chunk_batch_count,
+                                                        max_batches_per_second);
+}
+
+void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
+    master_service_.RequestStopBatchOpLogPruningWorker();
+}
+
+void WrappedMasterService::StopBatchOpLogPruningWorker() {
+    master_service_.StopBatchOpLogPruningWorker();
+}
+
 void WrappedMasterService::StopBatchOpLogWriter() {
     master_service_.StopBatchOpLogWriter();
 }
@@ -1406,6 +1420,52 @@ tl::expected<void, ErrorCode> WrappedMasterService::MoveRevoke(
         [] { MasterMetricManager::instance().inc_move_revoke_failures(); });
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchRevokeSharedKv(
+    const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
+    ReplicaType replica_type, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchRevokeSharedKv");
+    MasterMetricManager::instance().inc_batch_put_revoke_requests(
+        objects.size());
+    timer.LogRequest("client_id=", client_id,
+                     ", objects_count=", objects.size());
+    auto results = WithRequestTenantBatch(
+        tenant_id, objects.size(), [&](const TenantId& tenant) {
+            std::vector<tl::expected<void, ErrorCode>> results;
+            results.reserve(objects.size());
+            for (const auto& object : objects) {
+                results.push_back(master_service_.PutRevoke(
+                    client_id, object.key, tenant, replica_type,
+                    object.allocation_id));
+                if (!results.back())
+                    MasterMetricManager::instance()
+                        .inc_batch_put_revoke_failures(1);
+            }
+            return results;
+        });
+    timer.LogResponse("result=", results.size(), " operations");
+    return results;
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::InvalidateSharedKv(
+    const std::string& key, const std::string& tenant_id,
+    uint64_t expected_allocation_id) {
+    return execute_rpc(
+        "InvalidateSharedKv",
+        [&] {
+            return WithRequestTenant(tenant_id, [&](const TenantId& resolved) {
+                return master_service_.InvalidateSharedKv(
+                    key, resolved, expected_allocation_id);
+            });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("key=", key, ", tenant_id=", tenant_id,
+                             ", allocation_id=", expected_allocation_id);
+        },
+        // TODO: add request and failure counters for InvalidateSharedKv.
+        [] {}, [] {});
+}
+
 tl::expected<void, ErrorCode> WrappedMasterService::EvictDiskReplica(
     const UUID& client_id, const std::string& key, const std::string& tenant_id,
     ReplicaType replica_type) {
@@ -1557,6 +1617,15 @@ tl::expected<QueryTaskResponse, ErrorCode> WrappedMasterService::QueryTask(
         [] { MasterMetricManager::instance().inc_query_task_failures(); });
 }
 
+tl::expected<ListTasksResponse, ErrorCode> WrappedMasterService::ListTasks(
+    const TaskListRequest& request) {
+    auto scoped_request = request;
+    if (!master_service_.IsTenantQuotaEnabled()) {
+        scoped_request.tenant_id = TenantId::kDefaultValue;
+    }
+    return master_service_.ListTasks(scoped_request);
+}
+
 tl::expected<std::vector<TaskAssignment>, ErrorCode>
 WrappedMasterService::FetchTasks(const UUID& client_id, size_t batch_size) {
     return execute_rpc(
@@ -1580,6 +1649,26 @@ tl::expected<void, ErrorCode> WrappedMasterService::MarkTaskToComplete(
         },
         [] { MasterMetricManager::instance().inc_update_task_requests(); },
         [] { MasterMetricManager::instance().inc_update_task_failures(); });
+}
+
+tl::expected<ListDrainJobsResponse, ErrorCode>
+WrappedMasterService::ListDrainJobs(const DrainJobListRequest& request) {
+    return master_service_.ListDrainJobs(request);
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::CancelTask(
+    const UUID& task_id, const std::string& tenant_id) {
+    return WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved) {
+            return master_service_.CancelTask(task_id, resolved);
+        });
+}
+
+tl::expected<bool, ErrorCode> WrappedMasterService::IsTaskCancellationRequested(
+    const UUID& client_id, const UUID& task_id) {
+    return master_service_.IsTaskCancellationRequested(client_id, task_id);
 }
 
 tl::expected<std::string, ErrorCode> WrappedMasterService::GetFsdir() {
@@ -1879,6 +1968,11 @@ tl::expected<UUID, ErrorCode> WrappedMasterService::CreateDrainJob(
     return master_service_.CreateDrainJob(request);
 }
 
+tl::expected<UUID, ErrorCode> WrappedMasterService::CreateTimedDrainJob(
+    const CreateDrainJobRequest& request, uint64_t timeout_ms) {
+    return master_service_.CreateTimedDrainJob(request, timeout_ms);
+}
+
 tl::expected<QueryJobResponse, ErrorCode> WrappedMasterService::QueryDrainJob(
     const UUID& job_id) {
     return master_service_.QueryDrainJob(job_id);
@@ -1951,6 +2045,16 @@ WrappedMasterService::ListWeightRevisions(
         request, tenant_id, master_service_.IsTenantQuotaEnabled(), false,
         [this](const auto& bound) {
             return master_service_.ListWeightRevisions(bound);
+        });
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WrappedMasterService::UpdateWeightPolicy(
+    const UpdateWeightPolicyRequest& request, const std::string& tenant_id) {
+    return WithWeightRequestTenant(
+        request, tenant_id, master_service_.IsTenantQuotaEnabled(), true,
+        [this](const auto& bound) {
+            return master_service_.UpdateWeightPolicy(bound);
         });
 }
 
@@ -2067,6 +2171,11 @@ void RegisterPooledHandlers(coro_rpc::coro_rpc_server& server,
 
 }  // namespace
 
+EngramControlResponse WrappedMasterService::EngramControl(
+    const EngramControlRequest& request) {
+    return engram_coordinator_.Handle(request);
+}
+
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                         WrappedMasterService& wrapped_master_service,
                         RpcWorkerPool* worker_pool) {
@@ -2077,8 +2186,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                             &WrappedMasterService::ServiceReady>(
         &wrapped_master_service);
     RegisterPooledHandlers<
-        &WrappedMasterService::ExistKey, &WrappedMasterService::ProbeKey,
-        &WrappedMasterService::BatchQueryIp,
+        &WrappedMasterService::EngramControl, &WrappedMasterService::ExistKey,
+        &WrappedMasterService::ProbeKey, &WrappedMasterService::BatchQueryIp,
         &WrappedMasterService::BatchReplicaClear,
         &WrappedMasterService::GetReplicaListByRegex,
         &WrappedMasterService::GetReplicaList,
@@ -2093,6 +2202,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::BatchUpsertEnd,
         &WrappedMasterService::BatchUpsertRevoke, &WrappedMasterService::Remove,
         &WrappedMasterService::RemoveByRegex, &WrappedMasterService::RemoveAll,
+        &WrappedMasterService::BatchUpdateSoftPin,
         &WrappedMasterService::BatchRemove, &WrappedMasterService::MountSegment,
         &WrappedMasterService::MountNoFSegment,
         &WrappedMasterService::ReMountSegment,
@@ -2125,12 +2235,20 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::DynamicReplicaCopyRevoke,
         &WrappedMasterService::MoveStart, &WrappedMasterService::MoveEnd,
         &WrappedMasterService::MoveRevoke,
+        &WrappedMasterService::BatchRevokeSharedKv,
+        &WrappedMasterService::InvalidateSharedKv,
         &WrappedMasterService::EvictDiskReplica,
         &WrappedMasterService::EvictDiskReplicaIfCurrent,
         &WrappedMasterService::BatchEvictDiskReplica,
         &WrappedMasterService::PollRemoveAll,
         &WrappedMasterService::CreateCopyTask,
         &WrappedMasterService::CreateMoveTask, &WrappedMasterService::QueryTask,
+        &WrappedMasterService::CreateDrainJob,
+        &WrappedMasterService::CreateTimedDrainJob,
+        &WrappedMasterService::QueryDrainJob,
+        &WrappedMasterService::CancelDrainJob, &WrappedMasterService::ListTasks,
+        &WrappedMasterService::ListDrainJobs, &WrappedMasterService::CancelTask,
+        &WrappedMasterService::IsTaskCancellationRequested,
         &WrappedMasterService::FetchTasks,
         &WrappedMasterService::MarkTaskToComplete,
         &WrappedMasterService::BeginWeightImport,
@@ -2138,6 +2256,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::AbortWeightImport,
         &WrappedMasterService::GetWeightRevision,
         &WrappedMasterService::ListWeightRevisions,
+        &WrappedMasterService::UpdateWeightPolicy,
         &WrappedMasterService::AcquireWeightRevisionLease,
         &WrappedMasterService::RenewWeightRevisionLease,
         &WrappedMasterService::ReleaseWeightRevisionLease,

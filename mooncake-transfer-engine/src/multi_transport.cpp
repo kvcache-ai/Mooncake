@@ -127,7 +127,7 @@ MultiTransport::~MultiTransport() {
     }
     // pop leaves the newest node as the tail. It is not inside a batch.
     if (completion_tail_ != nullptr && completion_tail_ != completion_stub_) {
-        releaseCompletionRecord(completion_tail_);
+        CompletionRecord::release(completion_tail_);
     }
     delete completion_stub_;
     completion_stub_ = nullptr;
@@ -169,6 +169,9 @@ Status MultiTransport::freeBatchID(BatchID batch_id) {
 
 Status MultiTransport::freeBatchID(BatchID batch_id,
                                    const std::function<void()>& before_delete) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     std::lock_guard<std::mutex> guard(deferred_cleanup_mutex_);
     if (deferred_cleanup_batches_.count(batch_id) != 0) {
         return Status::BatchCleanupDeferred(
@@ -200,6 +203,9 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
 
 Status MultiTransport::tryFreeBatchID(
     BatchID batch_id, const std::function<void()>& before_delete) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     auto& batch_desc = *((BatchDesc*)(batch_id));
     const size_t task_count = batch_desc.task_list.size();
     bool busy = false;
@@ -284,19 +290,10 @@ void MultiTransport::suppressCompletion(BatchDesc* batch) {
     // Open means drain has not copied the id. Suppressed makes that copy
     // lose the claim. Delivered means the id is already out; deleting the
     // descriptor does not change the record the queue still owns.
-    uint32_t expected_claim = CompletionRecord::kOpen;
-    record->claim.compare_exchange_strong(
-        expected_claim, CompletionRecord::kSuppressed,
-        std::memory_order_acq_rel, std::memory_order_acquire);
+    record->suppress();
     batch->completion_queue_state.store(BatchDesc::kCompletionSuppressed,
                                         std::memory_order_release);
-    releaseCompletionRecord(record);
-}
-
-void MultiTransport::releaseCompletionRecord(CompletionRecord* record) {
-    if (record->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete record;
-    }
+    CompletionRecord::release(record);
 }
 
 void MultiTransport::pushCompletion(CompletionRecord* node) {
@@ -326,11 +323,14 @@ bool MultiTransport::popCompletion(BatchCompletion& out) {
     }
     CompletionRecord* old = completion_tail_;
     completion_tail_ = next;
-    if (old != completion_stub_) releaseCompletionRecord(old);
+    if (old != completion_stub_) CompletionRecord::release(old);
     return true;
 }
 
 Status MultiTransport::enableBatchCompletionNotification(BatchID batch_id) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     if (completion_fd_ < 0) {
         return Status::CompletionNotificationUnsupported(
             "completion eventfd is not available");
@@ -569,6 +569,35 @@ bool MultiTransport::metricsEnabled() { return false; }
 
 #endif  // WITH_METRICS
 
+bool MultiTransport::supportsParallelBatchSubmit(Transport::SegmentID peer) {
+    auto segment = metadata_->getSegmentDescByID(peer);
+    if (!segment) return false;
+#ifdef ENABLE_MULTI_PROTOCOL
+    if (segment->protocol.find(',') != std::string::npos) {
+        // Addresses can choose different protocols. Cover this peer's whole
+        // advertised set, not unrelated installed transports or only address 0.
+        std::istringstream protocols(segment->protocol);
+        std::string protocol;
+        bool found = false;
+        while (std::getline(protocols, protocol, ',')) {
+            auto it = transport_map_.find(protocol);
+            if (it == transport_map_.end() || !it->second ||
+                !it->second->supportsParallelBatchSubmit())
+                return false;
+            found = true;
+        }
+        return found;
+    }
+#endif
+    // Homogeneous routing is address independent. Reuse the native resolver,
+    // including its aliases and platform mappings, for this single peer.
+    TransferRequest route{};
+    route.target_id = peer;
+    Transport* transport = nullptr;
+    return selectTransport(route, transport).ok() && transport &&
+           transport->supportsParallelBatchSubmit();
+}
+
 Status MultiTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     return submitTransfer(batch_id, entries, nullptr);
@@ -577,6 +606,9 @@ Status MultiTransport::submitTransfer(
 Status MultiTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     std::vector<size_t>* task_sizes) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     auto& batch_desc = *((BatchDesc*)(batch_id));
     if (!task_sizes &&
         batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
@@ -697,7 +729,7 @@ Status MultiTransport::submitScatter(
     if (entries.empty())
         return Status::InvalidArgument("scatter transfer is empty");
     submission.batch_id = allocateBatchID(0);
-    if (submission.batch_id == static_cast<BatchID>(-1))
+    if (!Transport::isValidBatchID(submission.batch_id))
         return Status::InvalidArgument(
             "failed to allocate scatter transfer batch");
     return submitTransfer(submission.batch_id, entries, &submission.task_sizes);
@@ -707,6 +739,9 @@ Status MultiTransport::submitScatter(
 Status MultiTransport::mp_submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries,
     std::string& proto) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     auto& batch_desc = *((BatchDesc*)(batch_id));
     if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
         return Status::TooManyRequests(
@@ -714,12 +749,26 @@ Status MultiTransport::mp_submitTransfer(
     }
 
     if (entries.empty()) return Status::OK();
+
     // Explicit-protocol dispatch retains transport-specific polling and is
     // not a polling-free eventfd path.
     if (batch_desc.event_enabled) {
         return Status::CompletionNotificationUnsupported(
             "event-enabled batch does not support mp_submitTransfer");
     }
+
+    // Resolve every route before adding tasks so a rejected request leaves the
+    // batch available for a corrected submission.
+    std::vector<Transport*> transports;
+    transports.reserve(entries.size());
+    for (const auto& request : entries) {
+        Transport* transport = nullptr;
+        auto status = mp_selectTransport(request, transport, proto);
+        if (!status.ok()) return status;
+        assert(transport);
+        transports.push_back(transport);
+    }
+
     batch_desc.counter_eligible = false;
     batch_desc.status_cached.store(false, std::memory_order_relaxed);
     batch_desc.is_finished.store(false, std::memory_order_relaxed);
@@ -729,12 +778,10 @@ Status MultiTransport::mp_submitTransfer(
 
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
-    for (auto& request : entries) {
-        Transport* transport = nullptr;
-        auto status = mp_selectTransport(request, transport, proto);
-        if (!status.ok()) return status;
-        assert(transport);
-        auto& task = batch_desc.task_list[task_id];
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto& request = entries[i];
+        auto* transport = transports[i];
+        auto& task = batch_desc.task_list[task_id + i];
         task.batch_id = batch_id;
         task.transport_ = transport;
 #ifdef USE_ASCEND_HETEROGENEOUS
@@ -745,7 +792,6 @@ Status MultiTransport::mp_submitTransfer(
         if (transport->supportsBatchCompletionCounter())
             Transport::Slice::unsealTaskSubmission(&task);
         recordTaskStart(task, request);
-        ++task_id;
         submit_tasks[transport].push_back(&task);
     }
     Status overall_status = Status::OK();
@@ -768,6 +814,9 @@ Status MultiTransport::mp_submitTransfer(
 
 Status MultiTransport::getTransferStatus(BatchID batch_id, size_t task_id,
                                          TransferStatus& status) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     auto& batch_desc = *((BatchDesc*)(batch_id));
     const size_t task_count = batch_desc.task_list.size();
     if (task_id >= task_count) {
@@ -843,8 +892,8 @@ Status MultiTransport::getTransferStatus(BatchID batch_id, size_t task_id,
 
 static Status lookupTask(BatchID batch_id, size_t task_id,
                          const Transport::TransferTask*& task) {
-    if (batch_id == 0 || batch_id == static_cast<BatchID>(-1))
-        return Status::InvalidArgument("Invalid Batch ID");
+    if (!Transport::isValidBatchID(batch_id))
+        return Status::InvalidArgument("Invalid batch ID");
     const auto& batch_desc = Transport::toBatchDesc(batch_id);
     if (task_id >= batch_desc.task_list.size())
         return Status::InvalidArgument("Task ID out of range");
@@ -920,6 +969,9 @@ Status MultiTransport::getTaskCongestionDetail(
 Status MultiTransport::getScatterRequestStatuses(
     BatchID batch_id, size_t task_id,
     std::vector<TransferStatusEnum>& request_statuses) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     auto& batch_desc = *((BatchDesc*)(batch_id));
     if (task_id >= batch_desc.task_list.size())
         return Status::InvalidArgument("Task ID out of range");
@@ -957,6 +1009,9 @@ Status MultiTransport::getScatterRequestStatuses(
 Status MultiTransport::getBatchTransferStatus(BatchID batch_id,
                                               TransferStatus& status,
                                               bool walk_tasks) {
+    if (!Transport::isValidBatchID(batch_id)) {
+        return Status::InvalidArgument("Invalid batch ID");
+    }
     auto& batch_desc = *((BatchDesc*)(batch_id));
     const size_t task_count = batch_desc.task_list.size();
     status.transferred_bytes = 0;

@@ -21,6 +21,7 @@ namespace mooncake {
 
 template <auto Method>
 struct RpcNameTraits;
+
 template <>
 struct RpcNameTraits<&store::GatherReadDirectory::Publish> {
     static constexpr const char* value = "PublishGatherEndpoint";
@@ -163,6 +164,11 @@ struct RpcNameTraits<&WrappedMasterService::RemoveByRegex> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::RemoveAll> {
     static constexpr const char* value = "RemoveAll";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchUpdateSoftPin> {
+    static constexpr const char* value = "BatchUpdateSoftPin";
 };
 
 template <>
@@ -348,6 +354,46 @@ struct RpcNameTraits<&WrappedMasterService::QueryTask> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::ListTasks> {
+    static constexpr const char* value = "ListTasks";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::CreateDrainJob> {
+    static constexpr const char* value = "CreateDrainJob";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::CreateTimedDrainJob> {
+    static constexpr const char* value = "CreateTimedDrainJob";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::QueryDrainJob> {
+    static constexpr const char* value = "QueryDrainJob";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::CancelDrainJob> {
+    static constexpr const char* value = "CancelDrainJob";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::ListDrainJobs> {
+    static constexpr const char* value = "ListDrainJobs";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::CancelTask> {
+    static constexpr const char* value = "CancelTask";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::IsTaskCancellationRequested> {
+    static constexpr const char* value = "IsTaskCancellationRequested";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::FetchTasks> {
     static constexpr const char* value = "FetchTasks";
 };
@@ -355,6 +401,16 @@ struct RpcNameTraits<&WrappedMasterService::FetchTasks> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::MarkTaskToComplete> {
     static constexpr const char* value = "MarkTaskToComplete";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchRevokeSharedKv> {
+    static constexpr const char* value = "BatchRevokeSharedKv";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::InvalidateSharedKv> {
+    static constexpr const char* value = "InvalidateSharedKv";
 };
 
 template <>
@@ -388,6 +444,7 @@ DEFINE_WEIGHT_RPC_NAME(CommitWeightImport);
 DEFINE_WEIGHT_RPC_NAME(AbortWeightImport);
 DEFINE_WEIGHT_RPC_NAME(GetWeightRevision);
 DEFINE_WEIGHT_RPC_NAME(ListWeightRevisions);
+DEFINE_WEIGHT_RPC_NAME(UpdateWeightPolicy);
 DEFINE_WEIGHT_RPC_NAME(AcquireWeightRevisionLease);
 DEFINE_WEIGHT_RPC_NAME(RenewWeightRevisionLease);
 DEFINE_WEIGHT_RPC_NAME(ReleaseWeightRevisionLease);
@@ -396,6 +453,11 @@ DEFINE_WEIGHT_RPC_NAME(QueryWeightOperation);
 DEFINE_WEIGHT_RPC_NAME(DeleteWeightRevision);
 
 #undef DEFINE_WEIGHT_RPC_NAME
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::EngramControl> {
+    static constexpr const char* value = "EngramControl";
+};
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
@@ -548,6 +610,8 @@ DEFINE_WEIGHT_CLIENT_METHOD(GetWeightRevision, GetWeightRevisionRequest,
                             WeightRevisionView)
 DEFINE_WEIGHT_CLIENT_METHOD(ListWeightRevisions, ListWeightRevisionsRequest,
                             ListWeightRevisionsResponse)
+DEFINE_WEIGHT_CLIENT_METHOD(UpdateWeightPolicy, UpdateWeightPolicyRequest,
+                            WeightRevisionMetadata)
 DEFINE_WEIGHT_CLIENT_METHOD(AcquireWeightRevisionLease,
                             AcquireWeightRevisionLeaseRequest,
                             WeightRevisionLease)
@@ -854,7 +918,17 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
 }
 
 tl::expected<void, ErrorCode> MasterClient::PutRevoke(
-    const std::string& key, ReplicaType replica_type) {
+    const std::string& key, ReplicaType replica_type,
+    uint64_t shared_allocation_id) {
+    if (shared_allocation_id != 0) {
+        auto results =
+            BatchPutRevoke({key}, replica_type, {shared_allocation_id});
+        if (results.size() != 1) {
+            return tl::unexpected(ErrorCode::RPC_FAIL);
+        }
+
+        return results[0];
+    }
     ScopedVLogTimer timer(1, "MasterClient::PutRevoke");
     timer.LogRequest("key=", key);
 
@@ -865,9 +939,26 @@ tl::expected<void, ErrorCode> MasterClient::PutRevoke(
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
-    const std::vector<std::string>& keys, ReplicaType replica_type) {
+    const std::vector<std::string>& keys, ReplicaType replica_type,
+    const std::vector<uint64_t>& shared_allocation_ids) {
     ScopedVLogTimer timer(1, "MasterClient::BatchPutRevoke");
     timer.LogRequest("keys_count=", keys.size());
+
+    if (!shared_allocation_ids.empty()) {
+        if (shared_allocation_ids.size() != keys.size())
+            return std::vector<tl::expected<void, ErrorCode>>(
+                keys.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+        std::vector<SharedKvObjectRef> objects;
+        objects.reserve(keys.size());
+        for (size_t i = 0; i < keys.size(); ++i)
+            objects.push_back({keys[i], shared_allocation_ids[i]});
+        auto result =
+            invoke_batch_rpc<&WrappedMasterService::BatchRevokeSharedKv, void>(
+                keys.size(), client_id_, objects, replica_type,
+                tenant_id_.value());
+        timer.LogResponse("result=", result.size(), " operations");
+        return result;
+    }
 
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutRevoke, void>(
         keys.size(), client_id_, keys, replica_type, tenant_id_.value());
@@ -994,6 +1085,17 @@ tl::expected<long, ErrorCode> MasterClient::RemoveAll(bool force) {
     auto result = invoke_rpc<&WrappedMasterService::RemoveAll, long>(
         force, tenant_id_.value());
     timer.LogResponseExpected(result);
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpdateSoftPin(
+    const std::vector<std::string>& keys, uint64_t ttl_ms) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchUpdateSoftPin");
+    timer.LogRequest("keys_count=", keys.size(), ", ttl_ms=", ttl_ms);
+    auto result =
+        invoke_batch_rpc<&WrappedMasterService::BatchUpdateSoftPin, void>(
+            keys.size(), keys, ttl_ms, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
 
@@ -1418,6 +1520,77 @@ tl::expected<QueryTaskResponse, ErrorCode> MasterClient::QueryTask(
     return result;
 }
 
+tl::expected<ListTasksResponse, ErrorCode> MasterClient::ListTasks(
+    TaskListRequest request) {
+    request.tenant_id = tenant_id_.value();
+    ScopedVLogTimer timer(1, "MasterClient::ListTasks");
+    timer.LogRequest("tenant_id=", request.tenant_id,
+                     ", limit=", request.limit);
+    auto result =
+        invoke_rpc<&WrappedMasterService::ListTasks, ListTasksResponse>(
+            request);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<UUID, ErrorCode> MasterClient::CreateDrainJob(
+    const CreateDrainJobRequest& request) {
+    ScopedVLogTimer timer(1, "MasterClient::CreateDrainJob");
+    timer.LogRequest("segments_count=", request.segments.size(),
+                     ", target_segments_count=", request.target_segments.size(),
+                     ", max_concurrency=", request.max_concurrency);
+    auto result =
+        invoke_rpc<&WrappedMasterService::CreateDrainJob, UUID>(request);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<UUID, ErrorCode> MasterClient::CreateTimedDrainJob(
+    const CreateDrainJobRequest& request, uint64_t timeout_ms) {
+    if (timeout_ms == 0) {
+        return CreateDrainJob(request);
+    }
+    return invoke_rpc<&WrappedMasterService::CreateTimedDrainJob, UUID>(
+        request, timeout_ms);
+}
+
+tl::expected<QueryJobResponse, ErrorCode> MasterClient::QueryDrainJob(
+    const UUID& job_id) {
+    ScopedVLogTimer timer(1, "MasterClient::QueryDrainJob");
+    timer.LogRequest("job_id=", job_id);
+    auto result =
+        invoke_rpc<&WrappedMasterService::QueryDrainJob, QueryJobResponse>(
+            job_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::CancelDrainJob(const UUID& job_id) {
+    ScopedVLogTimer timer(1, "MasterClient::CancelDrainJob");
+    timer.LogRequest("job_id=", job_id);
+    auto result =
+        invoke_rpc<&WrappedMasterService::CancelDrainJob, void>(job_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<ListDrainJobsResponse, ErrorCode> MasterClient::ListDrainJobs(
+    const DrainJobListRequest& request) {
+    return invoke_rpc<&WrappedMasterService::ListDrainJobs,
+                      ListDrainJobsResponse>(request);
+}
+
+tl::expected<void, ErrorCode> MasterClient::CancelTask(const UUID& task_id) {
+    return invoke_rpc<&WrappedMasterService::CancelTask, void>(
+        task_id, tenant_id_.value());
+}
+
+tl::expected<bool, ErrorCode> MasterClient::IsTaskCancellationRequested(
+    const UUID& task_id) {
+    return invoke_rpc<&WrappedMasterService::IsTaskCancellationRequested, bool>(
+        client_id_, task_id);
+}
+
 tl::expected<void, ErrorCode> MasterClient::CopyEnd(const std::string& key) {
     return CopyEnd(key, tenant_id_.value());
 }
@@ -1550,6 +1723,18 @@ tl::expected<void, ErrorCode> MasterClient::MarkTaskToComplete(
     return result;
 }
 
+tl::expected<void, ErrorCode> MasterClient::InvalidateSharedKv(
+    const std::string& key, uint64_t expected_allocation_id) {
+    ScopedVLogTimer timer(1, "MasterClient::InvalidateSharedKv");
+    timer.LogRequest("key=", key, ", tenant_id=", tenant_id_.value(),
+                     ", allocation_id=", expected_allocation_id);
+
+    auto result = invoke_rpc<&WrappedMasterService::InvalidateSharedKv, void>(
+        key, tenant_id_.value(), expected_allocation_id);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<void, ErrorCode> MasterClient::EvictDiskReplica(
     const std::string& key, ReplicaType replica_type) {
     return EvictDiskReplica(key, tenant_id_.value(), replica_type);
@@ -1611,4 +1796,10 @@ tl::expected<std::string, ErrorCode> MasterClient::ResolveGatherEndpoint(
     const std::string& owner) {
     return invoke_rpc<&store::GatherReadDirectory::Resolve, std::string>(owner);
 }
+tl::expected<EngramControlResponse, ErrorCode> MasterClient::EngramControl(
+    const EngramControlRequest& request) {
+    return invoke_rpc<&WrappedMasterService::EngramControl,
+                      EngramControlResponse>(request);
+}
+
 }  // namespace mooncake
