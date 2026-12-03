@@ -225,8 +225,10 @@ if(TARGET asio_shared)
   target_link_libraries(transfer_engine_config_override_test
                         PRIVATE asio_shared)
 endif()
-target_include_directories(transfer_engine_config_override_test
-                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_include_directories(
+  transfer_engine_config_override_test
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+          ${TENT_REPOSITORY_ROOT}/mooncake-common/include)
 add_test(NAME transfer_engine_config_override_test
          COMMAND transfer_engine_config_override_test)
 if(TARGET metastore_http)
@@ -1023,9 +1025,15 @@ target_include_directories(tent_segment_desc_retry_test
 add_test(NAME tent_segment_desc_retry_test COMMAND tent_segment_desc_retry_test)
 
 if(USE_MEMFABRIC)
-  add_executable(tent_memfabric_transport_test memfabric_transport_test.cpp)
-  target_link_libraries(tent_memfabric_transport_test PRIVATE gtest gtest_main
-                                                              tent_link_group)
+  # Supply the real trans API and mock GVA API before the production archive.
+  add_executable(
+    tent_memfabric_transport_test
+    memfabric_transport_test.cpp
+    ../src/transport/memfabric/memfabric_under_api.cpp)
+  target_compile_definitions(tent_memfabric_transport_test
+                             PRIVATE TENT_MEMFABRIC_TEST_GVA_API)
+  target_link_libraries(tent_memfabric_transport_test
+                        PRIVATE gtest gtest_main tent_link_group glog::glog)
   target_include_directories(
     tent_memfabric_transport_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
                                           ${CMAKE_CURRENT_SOURCE_DIR}/mock_acl)

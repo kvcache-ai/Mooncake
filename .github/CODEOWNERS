@@ -7,6 +7,7 @@
 # PG: @UNIDY2002 UNIDY2002@outlook.com
 
 .github @stmatengss @ykwd @Ann-1024 @luketong777 @Aionw
+/README.md @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen
 /docs @ShangmingCai @stmatengss @ykwd @UNIDY2002 @alogfans @staryxchen
 /mooncake-ep @UNIDY2002 @ympcMark @yuechen-sys @caozhanhao
 /mooncake-integration/transfer_engine @ShangmingCai @alogfans
@@ -34,8 +35,13 @@
 /mooncake-transfer-engine/tent/include/tent/transport/nvlink/ @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/nvlink-allocator/ @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/include/gpu_vendor/intra_nvlink.h @alogfans @staryxchen @TTThanos
+/mooncake-transfer-engine/include/gpu_vendor/supa.h @alogfans @staryxchen @cyqmonkey
 /mooncake-transfer-engine/tests/nvlink_* @alogfans @staryxchen @TTThanos
 /mooncake-transfer-engine/tent/tests/nvlink_* @alogfans @staryxchen @TTThanos
+/mooncake-transfer-engine/tent/src/transport/memfabric/ @alogfans @staryxchen @memfabric-king
+/mooncake-transfer-engine/tent/include/tent/transport/memfabric/ @alogfans @staryxchen @memfabric-king
+/mooncake-transfer-engine/include/memfabric_allocator.h @alogfans @staryxchen @memfabric-king
+/mooncake-transfer-engine/tent/tests/memfabric_* @alogfans @staryxchen @memfabric-king
 /mooncake-wheel @ShangmingCai @stmatengss @zxpdemonio
 /scripts/tone_tests @luketong777
 /scripts/rocm_tests @andyluo7
