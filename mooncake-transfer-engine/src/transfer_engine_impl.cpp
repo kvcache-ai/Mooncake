@@ -20,6 +20,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <netdb.h>
 #include <set>
 #include <string>
 #include <sys/resource.h>
@@ -169,19 +170,80 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         metadata_conn_string == P2PHANDSHAKE) {
         rpc_binding_method = "legacy/P2P";
         desc.ip_or_host_name = host_name;
+        // Record a resolvable IP rather than the local hostname: peers cannot
+        // look up a name like a K8s pod id, and BarexTransport's TCP connector
+        // only accepts numeric addresses. Only barex needs this, so every other
+        // transport keeps publishing the name the caller supplied.
+        if (use_barex_) {
+            struct in_addr tmp_addr;
+            struct in6_addr tmp_addr6;
+            bool is_ip =
+                inet_pton(AF_INET, host_name.c_str(), &tmp_addr) == 1 ||
+                inet_pton(AF_INET6, host_name.c_str(), &tmp_addr6) == 1;
+            if (!is_ip) {
+                struct addrinfo hints, *res = nullptr;
+                memset(&hints, 0, sizeof(hints));
+                hints.ai_family = AF_UNSPEC;
+                hints.ai_socktype = SOCK_STREAM;
+                bool resolved = false;
+                if (getaddrinfo(host_name.c_str(), nullptr, &hints, &res) ==
+                        0 &&
+                    res) {
+                    // Prefer IPv4, then fall back to IPv6.
+                    const struct addrinfo *pick = nullptr;
+                    for (auto *p = res; p && !pick; p = p->ai_next)
+                        if (p->ai_family == AF_INET) pick = p;
+                    for (auto *p = res; p && !pick; p = p->ai_next)
+                        if (p->ai_family == AF_INET6) pick = p;
+                    char ipstr[INET6_ADDRSTRLEN];
+                    if (pick) {
+                        const void *src =
+                            pick->ai_family == AF_INET
+                                ? (const void *)&((struct sockaddr_in *)
+                                                      pick->ai_addr)
+                                       ->sin_addr
+                                : (const void *)&((struct sockaddr_in6 *)
+                                                      pick->ai_addr)
+                                       ->sin6_addr;
+                        if (inet_ntop(pick->ai_family, src, ipstr,
+                                      sizeof(ipstr))) {
+                            desc.ip_or_host_name = ipstr;
+                            resolved = true;
+                        }
+                    }
+                    freeaddrinfo(res);
+                }
+                if (resolved) {
+                    LOG(INFO) << "Resolved hostname " << host_name << " to IP "
+                              << desc.ip_or_host_name;
+                } else {
+                    auto ip_list = findLocalIpAddresses();
+                    if (!ip_list.empty()) {
+                        desc.ip_or_host_name = ip_list[0];
+                        LOG(INFO) << "Cannot resolve hostname " << host_name
+                                  << ", using local IP "
+                                  << desc.ip_or_host_name;
+                    } else {
+                        LOG(WARNING) << "Cannot resolve hostname " << host_name
+                                     << " and no local IP found";
+                    }
+                }
+            }
+        }
         desc.rpc_port = port;
         desc.sockfd = -1;
 #ifdef USE_BAREX
+        desc.tmp_sockfd = -1;
         if (use_barex_) {
-            int tmp_fd = -1;
-            desc.barex_port = findAvailableTcpPort(tmp_fd, true);
+            // Keep the probe socket bound so nobody else can take the port
+            // while the RDMA resources are being set up. BarexTransport
+            // releases it just before XListener binds the port.
+            desc.barex_port = findAvailableTcpPort(desc.tmp_sockfd, true);
             if (desc.barex_port == 0) {
                 LOG(ERROR)
                     << "Barex: No valid port found for local barex service.";
                 return -1;
             }
-            close(tmp_fd);
-            tmp_fd = -1;
         }
 #endif
         if (metadata_conn_string == P2PHANDSHAKE) {
@@ -189,6 +251,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
             desc.rpc_port = findAvailableTcpPort(desc.sockfd);
             if (desc.rpc_port == 0) {
                 LOG(ERROR) << "P2P: No valid port found for local TCP service.";
+#ifdef USE_BAREX
+                // metadata_ does not exist yet, so release the barex port
+                // reservation here.
+                if (desc.tmp_sockfd >= 0) close(desc.tmp_sockfd);
+#endif
                 return -1;
             }
             local_server_name_ = maybeWrapIpV6(desc.ip_or_host_name) + ":" +
@@ -231,6 +298,14 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
               << "";
 
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
+    // init() has many failure exits, and barex may never start at all, so
+    // release the reserved port on every path out of here. When barex does
+    // start, startHandshakeDaemon() has already closed the fd before binding
+    // it, and closeTmpFd() is idempotent, so this is then a no-op.
+    struct TmpFdGuard {
+        std::shared_ptr<TransferMetadata> metadata;
+        ~TmpFdGuard() { metadata->closeTmpFd(); }
+    } tmp_fd_guard{metadata_};
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
