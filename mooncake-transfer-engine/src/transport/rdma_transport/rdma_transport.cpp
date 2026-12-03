@@ -232,23 +232,15 @@ static std::atomic<KfdPinAnchorState> &kfdPinAnchorState() {
 
 static constexpr size_t kKfdPinProbeBytes = 64ull << 20;
 
-// Strip trailing device index digits so mixed-vendor hosts (e.g. mlx5_0 +
-// ionic_0..7) probe one context per HCA driver family rather than repeating
-// identical probes across every port of the same driver.
-static std::string kfdPinProbeHcaFamily(const std::string &name) {
-    size_t end = name.size();
-    while (end > 0 && name[end - 1] >= '0' && name[end - 1] <= '9') --end;
-    return name.substr(0, end);
-}
-
-// Pins one page of a private, never-pinned allocation through dma-buf on one
-// context per HCA driver family: a fixed driver keeps KFD free VRAM flat, one
-// that charges dma-buf pins twice drops it by the whole allocation. Mixed-HCA
-// hosts (e.g. a dynamic-dmabuf mlx5 NIC listed before static-pin ionic NICs)
-// must probe each family, because any static-pinning HCA triggers the KFD
-// double-charge. A caller's buffer cannot serve, as it may already be pinned or
-// exceed the free VRAM that hipMemGetInfo clamps at 0. Anything else, e.g. a
-// concurrent allocation, leaves the decision to the next registration.
+// Pins one page of a private, never-pinned allocation through dma-buf on each
+// RDMA context until one triggers the double-charge: a fixed driver keeps KFD
+// free VRAM flat, one that charges dma-buf pins twice drops it by the whole
+// allocation. Mixed-HCA hosts (e.g. a dynamic-dmabuf mlx5 NIC listed before
+// static-pin ionic NICs) must probe past the first context, because any
+// static-pinning HCA triggers the KFD double-charge. A caller's buffer cannot
+// serve, as it may already be pinned or exceed the free VRAM that
+// hipMemGetInfo clamps at 0. Anything else, e.g. a concurrent allocation,
+// leaves the decision to the next registration.
 static KfdPinAnchorState probeKfdPin(
     const std::vector<std::pair<std::string, ibv_pd *>> &probe_pds,
     int device) {
@@ -1599,13 +1591,8 @@ bool RdmaTransport::acquireKfdPinAnchor(void *addr, const DmabufExport &exp) {
     if (!exp.alloc_base || state.load() == kKfdPinNoAnchor) return false;
     if (state.load() == kKfdPinUnprobed) {
         std::vector<std::pair<std::string, ibv_pd *>> probe_pds;
-        std::set<std::string> seen_families;
         for (auto &context : context_list_) {
-            ibv_pd *pd = context->pd();
-            if (!pd) continue;
-            if (seen_families
-                    .insert(kfdPinProbeHcaFamily(context->deviceName()))
-                    .second)
+            if (ibv_pd *pd = context->pd())
                 probe_pds.emplace_back(context->deviceName(), pd);
         }
         if (probe_pds.empty()) return false;
