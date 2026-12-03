@@ -16,13 +16,14 @@
 
 namespace mooncake {
 
-// Frozen wire layout from main bf3b95a9 (#5646), before the strict allowlist.
+// Frozen wire layout from main 813b6f6 (#4726), before the strict allowlist.
 // Keep this independent of ReplicateConfig so extension-version collisions
 // cannot pass a same-type round trip unnoticed.
-struct FabricReplicateConfigV5 {
+struct SharedKvReplicateConfigV5 {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -60,6 +61,8 @@ Config FabricConfig() {
 
 template <typename Actual, typename Expected>
 void ExpectFabricConfig(const Actual& actual, const Expected& expected) {
+    EXPECT_EQ(actual.shared_nvme_kv_replica_num,
+              expected.shared_nvme_kv_replica_num);
     EXPECT_EQ(actual.session_ids, expected.session_ids);
     EXPECT_EQ(actual.preferred_hca_names, expected.preferred_hca_names);
     EXPECT_EQ(actual.per_key_preferred_hca_names,
@@ -81,7 +84,8 @@ auto DecodeRpcConfig(const Source& config) {
 }
 
 TEST(VariadicSerializationTest, FabricV5DecodesWithoutStrictAllowlist) {
-    const auto old = FabricConfig<FabricReplicateConfigV5>();
+    auto old = FabricConfig<SharedKvReplicateConfigV5>();
+    old.shared_nvme_kv_replica_num = 1;
     auto decoded = DecodeRpcConfig<ReplicateConfig>(old);
     ASSERT_TRUE(decoded);
     const auto& actual = std::get<3>(*decoded);
@@ -96,7 +100,7 @@ TEST(VariadicSerializationTest, StrictExtensionPreservesFabricV5Fields) {
         if (strict) {
             config.allowed_memory_segments = std::vector<std::string>{"home"};
         }
-        auto old = DecodeRpcConfig<FabricReplicateConfigV5>(config);
+        auto old = DecodeRpcConfig<SharedKvReplicateConfigV5>(config);
         ASSERT_TRUE(old);
         ExpectFabricConfig(std::get<3>(*old), config);
         auto current = DecodeRpcConfig<ReplicateConfig>(config);

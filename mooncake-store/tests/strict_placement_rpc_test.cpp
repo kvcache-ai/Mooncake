@@ -187,6 +187,11 @@ TEST_F(StrictPlacementRpc, SinglePutUsesLogicalNamesAndValidatesTheList) {
     ASSERT_FALSE(mixed);
     EXPECT_EQ(mixed.error(), ErrorCode::INVALID_PARAMS);
     config.dfs_replica_num = 0;
+    config.shared_nvme_kv_replica_num = 1;
+    auto shared_kv = client.PutStart("key", {kMiB}, config);
+    ASSERT_FALSE(shared_kv);
+    EXPECT_EQ(shared_kv.error(), ErrorCode::INVALID_PARAMS);
+    config.shared_nvme_kv_replica_num = 0;
     auto upsert = client.UpsertStart("key", {kMiB}, config);
     ASSERT_FALSE(upsert);
     EXPECT_EQ(upsert.error(), ErrorCode::INVALID_PARAMS);
