@@ -333,6 +333,11 @@ class MooncakeCommunicator {
     std::array<void*, 2> recv_buffer_{};
     std::array<int32_t*, 2> cpu_sync_send_region_{};
     std::array<int32_t*, 2> cpu_sync_recv_region_{};
+    // Runs of each buffer half that started before the last admission: what
+    // TransferGroupMeta::bufferHalfRuns held at each restart, added up. The
+    // host worker counts a run as it starts, a replayed one too, and every
+    // run is read once.
+    std::array<uint32_t, 2> admission_half_runs_{};
     std::shared_ptr<TransferGroupMeta> meta_;
 
     // P2P async infrastructure. p2p_proxy_ is created by this communicator but
