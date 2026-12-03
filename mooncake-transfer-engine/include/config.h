@@ -208,6 +208,11 @@ struct GlobalConfig {
     // Set via MC_HIP_KFD_PIN_FIX=0|1|force.
     HipKfdPinFix hip_kfd_pin_fix = HipKfdPinFix::PROBE;
     size_t eic_max_block_size = 64UL * 1024 * 1024;
+    // Maximum number of slices per transfer request. BarexTransport slices a
+    // request with a small fixed block size (64KB) so that it spreads over
+    // several NICs; this caps the resulting slice count and lets the block
+    // size grow back when a request is very large.
+    size_t eic_max_slices = 64;
     EndpointStoreType endpoint_store_type = EndpointStoreType::SIEVE;
     int ib_traffic_class = -1;
     // InfiniBand Service Level (SL), 0-15. -1 = use default (0).
