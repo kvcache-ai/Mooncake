@@ -55,7 +55,9 @@
 #include "promotion_candidate_tracker.h"
 #include "rpc_types.h"
 #include "replica.h"
+#include "shared_nvme_kv_id_allocator.h"
 #include "ha/ha_types.h"
+#include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
@@ -468,7 +470,8 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
-                   const TenantId& tenant_id, ReplicaType replica_type)
+                   const TenantId& tenant_id, ReplicaType replica_type,
+                   uint64_t expected_shared_allocation_id = 0)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -544,6 +547,10 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchUpsertRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id);
+
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, const TenantId& tenant_id,
+        uint64_t expected_allocation_id);
 
     /**
      * @brief Evict a disk replica for a key (triggered by client-side disk
@@ -1137,11 +1144,14 @@ class MasterService {
     // A standby object whose replicas are built and that waits to be
     // published under its own tenant and key.
     struct PreparedObject;
-    // Publishes each of `objects` and records the publication in `installed`.
+    // Publishes each of `objects`, records the publication in `installed`, and
+    // indexes live memory replicas onto their matching orphaned segments.
     // Publishes nothing if a key already holds an object when it starts.
     tl::expected<void, ErrorCode> PublishRestoredObjects(
         std::vector<PreparedObject>& objects,
-        std::vector<std::pair<TenantId, route::ObjectRef>>& installed);
+        std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
+        const std::unordered_map<std::string, OrphanedSegment*>&
+            orphan_by_alias);
 
     // Shared lookup path for ExistKey/ProbeKey (and their batch variants).
     // When grant_lease is false, the check acquires no read lease and is a
@@ -1582,12 +1592,11 @@ class MasterService {
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr);
 
-    // Cancels the offload task on `object_id`, releasing the source refcnt
-    // and dropping the task marker along with its mirrors. Returns false
+    // Cancels the offload task on `object_id`, dropping the task marker
+    // (releasing its source ReplicaPin) along with its mirrors. Returns false
     // without touching the task if any mirror has already been drained by a
     // store worker.
-    bool CancelQueuedOffloadTask(ObjectMetadata& metadata,
-                                 route::ObjectState& state,
+    bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
 
     struct GracefulUnmountDeadlineRecord {
@@ -1672,6 +1681,8 @@ class MasterService {
     std::atomic<bool> eviction_running_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
+
+    SharedNvmeKvIdAllocator shared_kv_id_allocator_;
 
     // Task cleanup thread related members
     std::thread task_cleanup_thread_;
@@ -1939,8 +1950,12 @@ class MasterService {
     };
 
     // What ExistKey answers for an object: whether it has a replica to read,
-    // granting it a read lease if it does and `grant_lease` is set.
-    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    // extending its read lease to `lease_deadline` when set.
+    bool ReadExistence(const ObjectMetadata& metadata,
+                       std::optional<std::chrono::system_clock::time_point>
+                           lease_deadline) const;
+    std::optional<std::chrono::system_clock::time_point> MakeReadLeaseDeadline(
+        bool grant_lease) const;
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
@@ -2399,22 +2414,52 @@ class MasterService {
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
 
-    // Standby-restored memory endpoints remain unreadable until the owning
-    // Client has successfully remounted them.
-    std::unordered_set<std::string> invalid_replica_endpoints_;
+    // Guarded by master_state_mutex_.
+    OrphanedSegments orphaned_segments_;
+    // Keeps the allocators behind restored NoF replicas alive. No remount
+    // adopts them, so they last until the next restore.
+    std::vector<std::shared_ptr<BufferAllocatorBase>> restored_nof_allocators_;
 
-    // Keep DummyBufferAllocator alive after standby restore.
-    // Key: transport_endpoint, Value: allocator.
-    std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>
-        standby_allocator_keepalive_;
-    std::vector<StandbySegmentInfo> standby_memory_segments_;
-    std::unordered_map<std::string, uint64_t> standby_accounted_memory_bytes_;
+    struct RemountSegmentPlan {
+        struct ReplicaTarget {
+            TenantId tenant_id;
+            route::ObjectRef object;
+            ReplicaID replica_id = 0;
+        };
 
-    ErrorCode ValidateStandbyRemountSegment(const Segment& segment) const;
+        Segment segment;
+        std::shared_ptr<BufferAllocatorBase> old_allocator;
+        bool expects_orphan = false;
+        std::vector<ReplicaTarget> targets;
+        std::vector<AllocatedBuffer::Descriptor> descriptors;
+        // Declared before `buffers` so unwinding destroys buffers (returning
+        // their allocations) before releasing the allocator.
+        std::shared_ptr<BufferAllocatorBase> restored_allocator;
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+    };
+    enum class RemountPrepareStatus {
+        kAlreadyRemounted,
+        kCommittedFastPath,
+        kNeedsImport,
+    };
+    static ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan,
+                                            BufferAllocatorType allocator_type);
+    // Phase 1 of ReMountSegment under shared master_state_mutex_: validates
+    // segments, finishes immediately for already-remounted or non-orphan
+    // clients, or populates `plans` with surviving standby descriptors for
+    // lock-free allocator import.
+    tl::expected<RemountPrepareStatus, ErrorCode> PrepareRemountPlans(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        ClientSessionRegistry::Registration& remount,
+        std::vector<RemountSegmentPlan>& plans);
+    // Phase 3 of ReMountSegment under exclusive master_state_mutex_: returns
+    // true once committed, or false if concurrent state changes require a
+    // retry from Phase 1.
+    tl::expected<bool, ErrorCode> CommitRemountPlans(
+        const std::vector<Segment>& segments,
+        ClientSessionRegistry::Registration& remount,
+        std::vector<RemountSegmentPlan>& plans);
 
-    // True while the replica sits on an endpoint in
-    // invalid_replica_endpoints_. The read path asks only this, never the set.
-    bool IsAwaitingRemount(const Replica& replica) const;
     bool TryGetReadableReplicaDescriptor(const Replica& replica,
                                          Replica::Descriptor& descriptor) const;
     std::vector<Replica::Descriptor> GetReadableReplicaDescriptors(
