@@ -49,6 +49,63 @@ check_success() {
     fi
 }
 
+# Install MessagePack C++ from the pinned source on openEuler.
+install_msgpack_from_source() (
+    local msgpack_tag="cpp-6.1.1"
+    local expected_commit="44c0f705c9a60217d7e07de844fb13ce4c1c1e6e"
+    local include_dir="/usr/local/include"
+    local source_dir="$1"
+    local work_dir actual_commit source_status installed_version
+
+    if [ -z "$source_dir" ] && [ -f "$include_dir/msgpack.hpp" ] &&
+        [ -f "$include_dir/msgpack/version_master.hpp" ]; then
+        installed_version=$(awk '/^#define MSGPACK_VERSION_(MAJOR|MINOR|REVISION)[[:space:]]/ { print $3 }' \
+            "$include_dir/msgpack/version_master.hpp")
+        if [ "$installed_version" = $'6\n1\n1' ]; then
+            print_success "MessagePack C++ 6.1.1 is already installed"
+            return 0
+        fi
+    fi
+
+    print_section "Installing MessagePack C++ from source"
+    work_dir=$(mktemp -d) || print_error "Failed to create temporary directory"
+    trap 'rm -rf -- "$work_dir"' EXIT
+
+    if [ -n "$source_dir" ]; then
+        [ -e "$source_dir/.git" ] || \
+            print_error "MSGPACK_SOURCE_DIR must be a msgpack-c Git checkout: $source_dir"
+        source_status=$(git -C "$source_dir" status --porcelain --untracked-files=all) || \
+            print_error "Failed to inspect msgpack-c checkout: $source_dir"
+        [ -z "$source_status" ] || \
+            print_error "MSGPACK_SOURCE_DIR must point to a clean Git checkout: $source_dir"
+    else
+        source_dir="$work_dir/msgpack-c"
+        git clone --depth 1 --branch "$msgpack_tag" \
+            "${GITHUB_PROXY%/}/msgpack/msgpack-c.git" "$source_dir" || \
+            print_error "Failed to clone msgpack-c. Set MSGPACK_SOURCE_DIR to a clean checkout of $msgpack_tag to skip the download."
+    fi
+
+    actual_commit=$(git -C "$source_dir" rev-parse HEAD) || \
+        print_error "Failed to read the msgpack-c commit: $source_dir"
+    [ "$actual_commit" = "$expected_commit" ] || \
+        print_error "Unexpected msgpack-c commit: $actual_commit (expected $expected_commit)"
+
+    cmake -S "$source_dir" -B "$work_dir/build" \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DMSGPACK_BUILD_DOCS=OFF \
+        -DMSGPACK_BUILD_EXAMPLES=OFF \
+        -DMSGPACK_BUILD_TESTS=OFF || print_error "Failed to configure msgpack-c"
+    cmake --build "$work_dir/build" --parallel "$(nproc)" || \
+        print_error "Failed to build msgpack-c"
+    cmake --install "$work_dir/build" || print_error "Failed to install msgpack-c"
+
+    [ -f "$include_dir/msgpack.hpp" ] || \
+        print_error "MessagePack header installation verification failed"
+    print_success "MessagePack C++ installed successfully"
+    exit 0
+)
+
 # Detect ScaleFabric SHCA (shca-tools).
 has_shca_tools() {
     if command -v dpkg-query >/dev/null 2>&1; then
@@ -113,6 +170,8 @@ for arg in "$@"; do
             echo -e "  -y, --yes       Skip confirmation and install all dependencies"
             echo -e "  --with-spdk     Install SPDK for NVMe-oF support"
             echo -e "  -h, --help      Show this help message and exit"
+            echo -e "\nEnvironment (openEuler):"
+            echo -e "  MSGPACK_SOURCE_DIR  Clean Git checkout of msgpack-c cpp-6.1.1 (skip its download)"
             exit 0
             ;;
     esac
@@ -233,7 +292,6 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
                      hiredis-devel \
                      liburing-devel \
                      jemalloc-devel \
-                     msgpack-devel \
                      zeromq-devel \
                      libzstd-devel \
                      pkgconf-pkg-config \
@@ -246,6 +304,12 @@ elif [ "$OS" = "centos" ] || [ "$OS" = "rhel" ] || [ "$OS" = "rocky" ] || [ "$OS
     if has_shca_tools; then
         SYSTEM_PACKAGES=$(echo $SYSTEM_PACKAGES | sed 's/rdma-core-devel//g')
         echo -e "${GREEN}shca-tools package detected. Skipping rdma-core-devel (provided by shca-tools).${NC}"
+    fi
+
+    if [ "$OS" = "openeuler" ]; then
+        SYSTEM_PACKAGES="$SYSTEM_PACKAGES cppzmq-devel"
+    else
+        SYSTEM_PACKAGES="$SYSTEM_PACKAGES msgpack-devel"
     fi
 
     yum install -y $SYSTEM_PACKAGES
@@ -313,6 +377,10 @@ else
 fi
 
 print_success "System packages installed successfully"
+
+if [ "$OS" = "openeuler" ]; then
+    install_msgpack_from_source "${MSGPACK_SOURCE_DIR:-}" || exit 1
+fi
 
 # Initialize and update git submodules
 print_section "Initializing Git Submodules"
