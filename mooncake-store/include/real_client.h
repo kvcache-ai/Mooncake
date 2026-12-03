@@ -1051,8 +1051,20 @@ class RealClient : public PyClient {
                      std::vector<std::string> &out_segment_ids);
 
     /**
+     * @brief Mount a caller-owned buffer, such as device memory lent by an
+     *        inference engine, and return segment ids. Protocols with a
+     *        registration limit split larger buffers. The caller keeps the
+     *        buffer alive until unmountSegment() returns for every id.
+     */
+    int mountSegment(void *buffer, size_t size, const std::string &protocol,
+                     const std::string &location,
+                     std::vector<std::string> &out_segment_ids);
+
+    /**
      * @brief Unmount segments by their ids and clean up local mmap/fd.
      * @param grace_period_seconds 0 = immediate unmount (legacy behavior).
+     *        Caller-owned buffers reject a positive grace period, since the
+     *        caller would free them while the store may still read them.
      */
     int unmountSegment(const std::vector<std::string> &segment_ids,
                        uint64_t grace_period_seconds = 0);
@@ -1088,6 +1100,8 @@ class RealClient : public PyClient {
         void *mmap_base = nullptr;
         size_t size = 0;
         std::string path;
+        // A caller-owned buffer has no mapping for the store to release.
+        bool caller_owned = false;
     };
 
     struct AllocatedSegmentRecord {

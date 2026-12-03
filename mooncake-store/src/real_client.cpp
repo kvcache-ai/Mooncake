@@ -2416,6 +2416,13 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
                 if (first_error == 0) first_error = -1;
                 continue;
             }
+            if (grace_period_ms != 0 && it->second.caller_owned) {
+                LOG(ERROR) << "caller-owned segment " << segment_id
+                           << " cannot be unmounted with a grace period: its "
+                              "owner may free it while it is still read";
+                if (first_error == 0) first_error = -1;
+                continue;
+            }
 
             to_unmount.push_back({segment_id, id});
         }
@@ -2458,6 +2465,58 @@ int RealClient::unmountSegment(const std::vector<std::string> &segment_ids,
     }
 
     return first_error;
+}
+
+int RealClient::mountSegment(void *buffer, size_t size,
+                             const std::string &protocol,
+                             const std::string &location,
+                             std::vector<std::string> &out_segment_ids) {
+    if (!client_) {
+        LOG(ERROR) << "Client not initialized";
+        return -1;
+    }
+    if (!buffer || size == 0) {
+        LOG(ERROR) << "invalid buffer " << buffer << " of size " << size;
+        return -1;
+    }
+
+    const auto split_limit = GetTransportRegistrationLimit(protocol);
+    std::vector<std::string> mounted_ids;
+    size_t offset = 0;
+    while (offset < size) {
+        const size_t chunk_size = GetNextSegmentSize(
+            size - offset, split_limit, facebook::cachelib::Slab::kSize);
+        if (chunk_size == 0) break;
+        auto result =
+            client_->MountSegmentAndGetId(static_cast<char *>(buffer) + offset,
+                                          chunk_size, protocol, location);
+        if (!result.has_value()) {
+            LOG(ERROR) << "MountSegmentAndGetId failed for buffer " << buffer
+                       << " at offset " << offset << ": "
+                       << toString(result.error());
+            break;
+        }
+        mounted_ids.push_back(UuidToString(result.value()));
+        offset += chunk_size;
+    }
+
+    if (offset < size) {
+        for (const auto &segment_id : mounted_ids) {
+            UUID id;
+            if (StringToUuid(segment_id, id)) client_->UnmountSegmentById(id);
+        }
+        out_segment_ids.clear();
+        return -1;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mounted_segment_records_mutex_);
+        for (const auto &segment_id : mounted_ids) {
+            mounted_segment_records_[segment_id].caller_owned = true;
+        }
+    }
+    out_segment_ids = std::move(mounted_ids);
+    return 0;
 }
 
 int RealClient::allocateAndMountSegment(
@@ -4537,6 +4596,7 @@ RealClient::batch_get_buffer_internal(
                 << "file I/O cannot write to GPU memory — read will fail. "
                 << "Ensure client_buffer_allocator_ returns host memory.";
         }
+
         valid_ops.emplace_back(KeyOp{
             .original_index = i,
             .key = key,
@@ -5159,7 +5219,8 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         auto runtime_accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
         void *dst = static_cast<char *>(buffer) + dst_offset;
-        if (runtime_accelerator.FindDeviceForPointer(dst) &&
+        if (!replica.is_shared_kv_replica() &&
+            runtime_accelerator.FindDeviceForPointer(dst) &&
             ((!client_->CanUseLocalMemcpy(replica) &&
               !can_use_direct_memory_read(replica, dst, total_size)) ||
              client_->IsHotCacheEnabled())) {
@@ -8352,6 +8413,12 @@ std::vector<int> RealClient::batch_put_session_start(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
 
+    // Session writes do not yet assemble and store shared KV values.
+    if (config.shared_nvme_kv_replica_num > 0) {
+        return std::vector<int>(
+            keys.size(), static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED)));
+    }
+
     const auto write_mode = DetermineReplicaWriteMode(config);
     if (config.nof_replica_num > 0 &&
         write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
@@ -9011,10 +9078,10 @@ RealClient::batch_get_into_multi_buffers_internal(
         std::vector<Slice> key_slices;
         key_slices.reserve(buffers.size());
         if (replica.is_memory_replica() || replica.is_nof_replica() ||
+            replica.is_shared_kv_replica() ||
             (replica.is_dfs_replica() &&
              can_use_direct_dfs_read(replica, buffers))) {
-            // MEMORY / NOF: RDMA directly to the user buffers. DFS into host
-            // memory: the fs adapter reads directly to the user buffers.
+            // Pass caller buffers directly to Client::BatchGet.
             for (size_t j = 0; j < buffers.size(); ++j) {
                 key_slices.emplace_back(Slice{buffers[j], sizes[j]});
             }
