@@ -4,7 +4,7 @@ NoF is a remote persistence data plane attached below Cold Tier. It reuses Moonc
 replica lifecycle, offload path, restore admission and batching, heartbeat ownership, cached health
 state, and replica selection.
 
-The included provider is the KVCS 0.4.0 C API executor. `KvcsCapiExecutor::new()` reads process
+The included provider is the KVCS 0.6.0 C API executor. `KvcsCapiExecutor::new()` reads process
 environment for a single target. For multiple Low-Level targets, one `KvcsLowLevelClient` owns the
 SDK client for an EFC socket and creates lightweight executors bound to different mountpoint
 indices. The selected mode exposes only the traits supported by that mode. Both KVCS modes are
@@ -166,7 +166,7 @@ the same cold-object manifest shape used by local Cold Tier recovery, so the cur
 can feed recovered objects into the existing Cold Tier manifest-recovery path.
 
 KVCS targets must therefore be configured consistently on clients that share a route namespace.
-Changing a target set does not create a metadata migration. Because KVCS 0.4.0 has no listing API,
+Changing a target set does not create a metadata migration. Because KVCS has no listing API,
 Mooncake cannot enumerate or reclaim provider records that are unreachable from a current logical
 route and target configuration.
 
@@ -298,7 +298,7 @@ The configured single-value limit is also passed to the SDK client:
 export MOONCAKE_KVCS_MAX_VALUE_SIZE=3221225472 # 3 GiB
 ```
 
-KVCS 0.4.0 has no runtime getter for this limit. Unset uses the documented 4 MiB SDK default; valid
+KVCS 0.6.0 has no runtime getter for this limit. Unset uses the documented 4 MiB SDK default; valid
 configured values are 1 byte through 4 GiB. The value must remain stable for a target because it is
 part of the Low-Level private layout.
 
@@ -402,16 +402,17 @@ request paths consume its cached result:
 - owner reassignment occurs through the fenced membership rebalance described above, explicit
   drain, or authoritative client lease expiry.
 
-KVCS Low-Level health uses the public existence query and reports no capacity because the 0.4.0 ABI
-has no capacity call. Standard exposes no KVCS health capability, so the framework treats a
-configured Standard target as available and does not probe it. Health is never checked per object
-request.
+KVCS Low-Level health uses the public existence query and reports no capacity because this
+executor does not consume the SDK 0.6.0 mountpoint capacity API. Standard exposes no KVCS health
+capability, so the framework treats a configured Standard target as available and does not probe
+it. Health is never checked per object request.
 
 ## KVCS maintenance boundary
 
-The public KVCS 0.4.0 Low-Level API exposes put, get/get-into, delete, and existence query. It does
-not expose key listing, capacity, disk lifecycle, GC, watermarks, compaction, recovery, rebuild, or
-a separate durability barrier. KVCS/EFC owns those responsibilities. Mooncake does not scan KVCS,
+The public KVCS 0.6.0 Low-Level API exposes put, get/get-into, delete, existence query, and
+mountpoint capacity. This executor uses the first four operations and leaves capacity reporting
+empty; the API does not expose key listing, disk lifecycle, GC, watermarks, compaction, recovery,
+rebuild, or a separate durability barrier. KVCS/EFC owns those responsibilities. Mooncake does not scan KVCS,
 reconcile provider disks, rebuild provider metadata, or call private maintenance APIs.
 
 

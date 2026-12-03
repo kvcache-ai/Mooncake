@@ -18,6 +18,6 @@ fn incomplete_is_not_mapped_to_not_found() {
 
 #[test]
 fn capi_config_layout_matches_the_extended_sdk_abi() {
-    assert_eq!(std::mem::size_of::<KvcsClientConfig>(), 96);
-    assert_eq!(std::mem::size_of::<KvcsLlConfig>(), 72);
+    assert_eq!(std::mem::size_of::<KvcsClientConfig>(), 104);
+    assert_eq!(std::mem::size_of::<KvcsLlConfig>(), 80);
 }

@@ -99,7 +99,7 @@ impl KvcsLowLevelClient {
             "low-level",
             || {
                 let raw = KvcsLlConfig {
-                    // Public SDK 0.4.0 rejects NULL/empty for the low-level client.
+                    // Public SDK 0.6.0 rejects NULL/empty for the low-level client.
                     efc_socket: self.inner.efc_socket.as_ptr(),
                     max_value_size: self.inner.max_value_size as i64,
                     ..KvcsLlConfig::default()
@@ -437,6 +437,7 @@ mod standard {
             let options = KvcsQueryOptions {
                 renew: 0,
                 with_shards: c_int::from(with_shards),
+                kvstore_fallback: 0,
             };
             let mut results = QueryResults::new(1);
             let count = unsafe {
@@ -1140,6 +1141,7 @@ mod low_level {
                     count,
                     native_results.as_mut_ptr(),
                     count,
+                    0,
                     &options,
                 )
             };

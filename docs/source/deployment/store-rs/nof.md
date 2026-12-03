@@ -39,7 +39,7 @@ rollback; ExtentStore alone owns extent alignment and record layout.
 
 ## Install KVCS SDK and EFC
 
-The supported SDK version is **0.4.0**. Official entry points:
+The supported SDK version is **0.6.0**. Official entry points:
 
 - [KVCacheStore quick start](https://www.alibabacloud.com/help/en/kvcachestore/quick-start)
 - [KVCS installation script](https://kvcachestore.oss-accelerate.aliyuncs.com/scripts/install-kvcs.sh)
@@ -61,11 +61,11 @@ SDK-only archives:
 
 | Architecture | Download | SHA-256 |
 | --- | --- | --- |
-| x86_64 | [kvcs-sdk-0.4.0-x86_64.tar.gz](https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-0.4.0-x86_64.tar.gz) | `61b1cee7c0e87975d8e3d723c1e3335cabc46a6af2efeced233918f688f2b3c9` |
-| aarch64 | [kvcs-sdk-0.4.0-aarch64.tar.gz](https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-0.4.0-aarch64.tar.gz) | `22159a8fa911799857db6c8d084220efc4d6ac9adc79302a7e35371a71d1fd6c` |
+| x86_64 | [kvcs-sdk-0.6.0-x86_64.tar.gz](https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-0.6.0-x86_64.tar.gz) | `87d9ea69997bd359a14670ec4192fcd7ad95fe7a2638e4254becdfeb99f3e424` |
+| aarch64 | [kvcs-sdk-0.6.0-aarch64.tar.gz](https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-0.6.0-aarch64.tar.gz) | `75a17418e1974d664bb6c0f2df1880075b1db7e756bd2be8d8517b8b70a47c16` |
 
 ```shell
-KVCS_VERSION=0.4.0
+KVCS_VERSION=0.6.0
 KVCS_ARCH="$(uname -m)" # x86_64 or aarch64
 curl -fL \
   "https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-${KVCS_VERSION}-${KVCS_ARCH}.tar.gz" \
@@ -80,10 +80,10 @@ EFC packages for manual provisioning:
 
 | Format | x86_64 / amd64 | aarch64 / arm64 |
 | --- | --- | --- |
-| RPM | [x86_64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc-0.4.0-1.x86_64.rpm) | [aarch64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc-0.4.0-1.aarch64.rpm) |
-| DEB | [amd64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc_0.4.0_amd64.deb) | [arm64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc_0.4.0_arm64.deb) |
+| RPM | [x86_64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc-0.6.0-1.x86_64.rpm) | [aarch64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc-0.6.0-1.aarch64.rpm) |
+| DEB | [amd64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc_0.6.0_amd64.deb) | [arm64](https://kvcachestore.oss-accelerate.aliyuncs.com/packages/kvcs-efc_0.6.0_arm64.deb) |
 
-The installer also supports a deploy-tarball package type, but a direct public 0.4.0 deploy-tarball
+The installer also supports a deploy-tarball package type, but a direct public 0.6.0 deploy-tarball
 URL is not currently published. Use the installer or the RPM/DEB links above instead of guessing a
 tarball path.
 
@@ -91,7 +91,7 @@ tarball path.
 
 The default feature set has no KVCS dependency. `kvcs-capi` links the public shared C API and uses
 the installed SDK's generated `rust/src/ffi.rs`; Mooncake does not build the vendor C++ sources,
-run bindgen, or add the vendor Rust wrapper to the Cargo graph. SDK 0.4.0 omits
+run bindgen, or add the vendor Rust wrapper to the Cargo graph. SDK 0.6.0 omits
 `kvcs_ll_client_destroy` from that generated Rust file, so Mooncake declares that one function
 from the installed public C header until the SDK binding includes it.
 
@@ -177,7 +177,7 @@ export MOONCAKE_KVCS_MAX_VALUE_SIZE=3221225472
 
 ### Static target registration
 
-KVCS 0.4.0 does not enumerate Low-Level mountpoints or expose a mountpoint change stream. The
+KVCS 0.6.0 can report mountpoint capacity, but this executor does not consume it or expose a mountpoint change stream. The
 deployment inventory is therefore the target-list authority. The same inventory must generate the
 server-side EFC mountpoints and the Mooncake application configuration. It supplies a stable
 `target_id` and the corresponding local `mountpoint_index`; an index is not a stable target ID.
