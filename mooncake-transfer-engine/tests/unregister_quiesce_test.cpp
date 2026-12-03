@@ -122,12 +122,12 @@ class TransferEngineImplTestPeer {
         std::unique_lock<std::shared_mutex> lock(te.mutex_);
         te.local_memory_regions_[reinterpret_cast<uintptr_t>(addr)] =
             TransferEngineImpl::MemoryRegion{
-                addr, length, "cpu:0", /*remote_accessible=*/true,
+                addr,        length,
+                "cpu:0",     /*remote_accessible=*/true,
                 /*users=*/0, /*releasing=*/false};
     }
 
-    static int quiesce(TransferEngineImpl& te, void* addr,
-                       int64_t timeout_ms) {
+    static int quiesce(TransferEngineImpl& te, void* addr, int64_t timeout_ms) {
         return te.quiesceBeforeDeregister(addr, timeout_ms);
     }
 
@@ -248,8 +248,8 @@ class QuiesceHoldTransport : public Transport {
                 __atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE);
             __atomic_store_n(&task->success_slice_count, posted,
                              __ATOMIC_RELEASE);
-            __atomic_store_n(&task->failed_slice_count, static_cast<uint64_t>(0),
-                             __ATOMIC_RELEASE);
+            __atomic_store_n(&task->failed_slice_count,
+                             static_cast<uint64_t>(0), __ATOMIC_RELEASE);
         }
         held.clear();
     }
@@ -759,16 +759,16 @@ TEST_F(QuiesceE2E, SubmitTransferBlocksUnregisterUntilReleased) {
     transport->on_submit = [&] { submitted.set_value(); };
 
     Status submit_st = Status::OK();
-    std::thread submitter([&] {
-        submit_st = multi->submitTransfer(batch_id, entries);
-    });
+    std::thread submitter(
+        [&] { submit_st = multi->submitTransfer(batch_id, entries); });
     submitted.get_future().wait();
     submitter.join();
     ASSERT_TRUE(submit_st.ok());
 
     // Short budget: still in flight → ERR_BATCH_BUSY (releasing cleared).
-    EXPECT_EQ(TransferEngineImplTestPeer::quiesce(te, region, /*timeout_ms=*/30),
-              ERR_BATCH_BUSY);
+    EXPECT_EQ(
+        TransferEngineImplTestPeer::quiesce(te, region, /*timeout_ms=*/30),
+        ERR_BATCH_BUSY);
 
     transport->release();
     EXPECT_EQ(TransferEngineImplTestPeer::unregisterMemory(te, region), 0);
@@ -787,15 +787,16 @@ TEST_F(QuiesceE2E, MidSubmitWatermarkFlushStillBlocksUnregister) {
     ASSERT_NE(batch_id, static_cast<BatchID>(ERR_MEMORY));
 
     Status submit_st = Status::OK();
-    std::thread submitter([&] {
-        submit_st = multi->submitTransfer(batch_id, entries);
-    });
+    std::thread submitter(
+        [&] { submit_st = multi->submitTransfer(batch_id, entries); });
     early.wait();
     // Early watermark slices completed, but submitTransferTask has not
     // returned — quiesce_settled is still 0, so unregister must block.
-    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(*multi, region, sizeof(region)));
-    EXPECT_EQ(TransferEngineImplTestPeer::quiesce(te, region, /*timeout_ms=*/30),
-              ERR_BATCH_BUSY);
+    EXPECT_TRUE(
+        UnregisterQuiesceTestPeer::busy(*multi, region, sizeof(region)));
+    EXPECT_EQ(
+        TransferEngineImplTestPeer::quiesce(te, region, /*timeout_ms=*/30),
+        ERR_BATCH_BUSY);
 
     continue_promise.set_value();
     submitter.join();
