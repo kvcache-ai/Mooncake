@@ -1627,6 +1627,7 @@ Do not run binaries from before and after checksum support was introduced in the
 | `MC_DISABLE_MMAP_ARENA` | unset | Disable arena, fall back to per-call `mmap()`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
 | `MC_STORE_REGISTER_SPDK` | unset | Set `1` to register `ShmHelper`-allocated shared memory (host pool, dummy local buffer) with SPDK for NoF zero-copy transfers. Forces HugeTLB backing for those allocations, defaulting to 2MB hugepages when `MC_STORE_USE_HUGEPAGE` is unset. Must be set on BOTH the dummy and the real process (SPDK registration is per-process) |
 | `MC_STORE_MADV_HUGEPAGE` | unset (off) | Set `1` to back the RDMA client (local) buffer with transparent huge pages (`madvise(MADV_HUGEPAGE)`), like the RDMA global segment. Ignored when `MC_STORE_USE_HUGEPAGE` is set. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
+| `MC_STORE_NUMA_ALLOW_FALLBACK` | `false` | Allow segmented global-memory allocations to prefer each region's NUMA node (`MPOL_PREFERRED`) instead of requiring it (`MPOL_BIND`). Accepts case-insensitive `1`/`true`/`yes`/`on`/`enable` and `0`/`false`/`no`/`off`/`disable`, with surrounding whitespace ignored. Invalid values warn and retain strict binding |
 
 Without `MC_STORE_USE_HUGEPAGE`, the RDMA global segment is an anonymous
 mapping advised with `madvise(MADV_HUGEPAGE)`, so it is backed by transparent
@@ -1638,6 +1639,24 @@ register more than a few GiB. THP backing is best effort: under memory
 fragmentation part of the mapping may stay base-page backed; use
 `MC_STORE_USE_HUGEPAGE` to guarantee huge pages. Dummy-client shared-memory
 buffers are not covered.
+
+`MC_STORE_NUMA_ALLOW_FALLBACK=1` is useful when a preferred NUMA node lacks
+memory but another node allowed by the process's cpuset has capacity. It applies
+only to the segmented global-memory allocation path, leaving local transfer
+buffers and other allocation paths unchanged. Set it before starting the client.
+An explicit task `MPOL_BIND` policy, such as `numactl --membind`, retains strict
+per-region binding even when fallback is requested. Failure to inspect the task
+policy also retains strict binding and logs a warning. The allocation log reports
+the effective policy.
+The policy is installed before pages are populated. HugeTLB allocations retain
+their requested page size, including 2MB, 512MB, and 1GB; they never retry with
+ordinary pages when the hugepage pool is exhausted.
+
+Fallback can place pages on nodes without a local NIC. The original segment
+location hints remain preferences and do not report actual physical placement;
+cross-NUMA traffic can therefore increase. Available hugepages, cpuset and
+cgroup limits, and memory-registration limits still apply. A successful virtual
+mapping does not prove that all physical pages have been allocated.
 
 RDMA Store segments backed by HugeTLB are populated in parallel immediately
 before transfer-engine registration. No additional population-mode setting is
