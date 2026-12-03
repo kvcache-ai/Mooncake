@@ -68,30 +68,31 @@ Master offload flags default to `--enable_offload=false` and `--offload_on_evict
 - **Deferred until memory eviction (`--offload_on_evict=true`)**: `PutEnd` skips enqueueing; instead, `OffloadingReclaimer` queues objects selected by memory eviction. Do not combine `--offload_on_evict=true` with `--enable_oplog=true`, because memory eviction prioritizes `OpLogReclaimer` over `OffloadingReclaimer`, leaving both normal offload enqueue paths inactive.
 
 ```
-Heartbeat Thread          Master                  Local Memory Segment
-      │                     │                             │
-      │─ OffloadObjectHB ──▶│                             │
-      │◀─ [OffloadTaskItem]─│  (queued at PutEnd or       │
-      │                     │   memory eviction)          │
-      │                     │                             │
-      │─ BatchQuery(keys) ───────────────────────────────▶│
-      │◀─ {key→Slice} ────────────────────────────────────│
-      │                     │                             │
-      │  [PrepareEviction: remove old buckets, notify master via BatchEvictDiskReplica]
-      │─ BatchEvictDiskReplica(evicted_keys) ────────────▶│ (master removes stale replicas)
-      │  [FinalizeEviction: delete evicted files]
-      │                     │                             │
-      │  BatchOffload(slices) → StorageBackend → SSD      │
-      │                     │                             │
-      │─ NotifyOffloadSuccess(keys, metadata) ───────────▶│
-      │                     │  (master adds LOCAL_DISK    │
-      │                     │   replica to object entry)  │
+Heartbeat Thread                                     Master                     Local Memory Segment
+      │                                                │                                  │
+      │─ OffloadObjectHB ─────────────────────────────▶│                                  │
+      │◀─ [OffloadTaskItem] ───────────────────────────│  (queued at PutEnd or            │
+      │                                                │   memory eviction)               │
+      │                                                │                                  │
+      │─ BatchQueryReadOnly(keys) ────────────────────▶│                                  │
+      │◀─ {key→Slice} ─────────────────────────────────│                                  │
+      │                                                │                                  │
+      │  [PrepareEviction: remove old buckets, notify master via BatchEvictDiskReplica]   │
+      │─ BatchEvictDiskReplica(evicted_keys) ─────────▶│  (master removes stale replicas) │
+      │  [FinalizeEviction: delete evicted files]                                         │
+      │                                                │                                  │
+      │  BatchOffload(slices) ← read slices ──────────────────────────────────────────────│
+      │  → StorageBackend → SSD                        │                                  │
+      │                                                │                                  │
+      │─ NotifyOffloadSuccess(keys, metadata) ────────▶│                                  │
+      │                                                │  (master adds LOCAL_DISK         │
+      │                                                │   replica to object entry)       │
 ```
 
 Step by step:
 
 1. **Heartbeat**: Every `MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS` seconds, the heartbeat thread calls `client_->OffloadObjectHeartbeat(enable_offloading_, offloading_objects)`. The master returns a list of `OffloadTaskItem` entries (`{tenant_id, key, size}`) queued for this client.
-2. **Read slices from memory**: `FileStorage::OffloadObjects` groups the keys into buckets (for `BucketStorageBackend`) and calls `BatchQuerySegmentSlices` to obtain `{key → Slice}` from the local memory segment via `client_->BatchQuery`.
+2. **Read slices from memory**: `FileStorage::OffloadObjects` groups the keys into buckets (for `BucketStorageBackend`) and calls `BatchQuerySegmentSlices` to obtain `{key → Slice}` metadata via `client_->BatchQueryReadOnly` (without extending read leases) and read slice payloads from the local memory segment.
 3. **Write-time eviction** (when enabled and capacity is reached): Before writing, the backend selects eviction candidates, invokes `eviction_handler` (`client_->BatchEvictDiskReplica`) to remove stale `LOCAL_DISK` replicas from the master in one batched RPC, and then frees the corresponding on-disk storage.
 4. **Write to SSD**: `StorageBackend::BatchOffload` serializes and writes the key-value data to disk.
 5. **Notify master**: On success, `complete_handler` calls `client_->NotifyOffloadSuccess(keys, metadatas)`. The master adds a `LOCAL_DISK` replica entry (carrying the real client's RPC address as `transport_endpoint`) to the object's replica list.
