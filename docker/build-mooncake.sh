@@ -9,7 +9,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 short_sha=$(git rev-parse --short HEAD)
 pybind11_commit=$(git rev-parse HEAD:extern/pybind11)
 
-# Docker provides these proxy build arguments without ARG/ENV declarations.
+# These predefined Docker build args read their values from the host environment.
+# The HTTP and HTTPS settings select a proxy. no_proxy lists hosts to reach directly.
+# Pass lowercase and uppercase spellings for tools that read different names.
 exec docker build -f docker/mooncake.Dockerfile \
     -t mooncake:from-source -t "mooncake:${short_sha}" \
     --build-arg "PYBIND11_COMMIT=${pybind11_commit}" \
