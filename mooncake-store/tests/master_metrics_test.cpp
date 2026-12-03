@@ -167,6 +167,9 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     WrappedMasterServiceConfig service_config;
     service_config.default_kv_lease_ttl = default_kv_lease_ttl;
     service_config.enable_metric_reporting = true;
+    // Exercise delayed revoke reclamation without the default ten-minute grace.
+    service_config.put_start_discard_timeout_sec = 1;
+    service_config.put_start_release_timeout_sec = 2;
     WrappedMasterService service_(service_config);
 
     constexpr size_t kBufferAddress = 0x300000000;
@@ -219,10 +222,25 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     ASSERT_TRUE(put_revoke_result.has_value());
     ASSERT_EQ(metrics.get_key_count(), 0);
     refresh_storage();
-    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
-    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
+    // The key is gone, but the revoked writer's buffer is still allocated
+    // during the grace period and must remain visible in both storage gauges.
+    ASSERT_EQ(metrics.get_allocated_mem_size(), value_length);
+    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name),
+              value_length);
     ASSERT_EQ(metrics.get_put_revoke_requests(), 1);
     ASSERT_EQ(metrics.get_put_revoke_failures(), 0);
+
+    // Wait for the background sweep to reclaim the buffer before the remaining
+    // requests. This also checks that the hold does not leak its allocation.
+    const auto revoke_release_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (metrics.get_allocated_mem_size() != 0 &&
+           std::chrono::steady_clock::now() < revoke_release_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        refresh_storage();
+    }
+    ASSERT_EQ(metrics.get_allocated_mem_size(), 0);
+    ASSERT_EQ(metrics.get_segment_allocated_mem_size(segment.name), 0);
 
     // Test PutStart and PutEnd request
     auto put_start_result2 =
