@@ -97,7 +97,8 @@ class AllocatedBuffer {
 
     [[nodiscard]] std::size_t size() const noexcept { return this->size_; }
 
-    [[nodiscard]] bool isAllocatorValid() const {
+    [[nodiscard]] bool isAllocatorValid()
+        const {  // 同时判断 allocator 和 segment_liftime 是否有效
         return !allocator_.expired() && segment_lifetime_.isAvailable();
     }
 
@@ -105,6 +106,13 @@ class AllocatedBuffer {
         return allocator_.lock();
     }
 
+    /**
+     * @brief 综合判断 allocator 是否 expired、segment 是否准备释放、client 是否
+     * alive
+     *
+     * @return true
+     * @return false
+     */
     [[nodiscard]] bool isAvailable() const {
         if (!isAllocatorValid()) {
             return false;

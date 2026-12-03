@@ -349,6 +349,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
         }
     }
 
+    // 检查自己是否还是 snapshot 的 maintenaner
     auto lease = lease_factory_();
     if (!lease) {
         HAMetricManager::instance().record_snapshot_skip(Skip::LeaseBusy);
@@ -414,6 +415,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
         return result;
     }
 
+    // 发起 Snapshot Capture 请求
     auto capture = standby_.BeginBatchOpLogSnapshotCapture();
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -422,6 +424,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
             capture_active_ = false;
         }
     }
+    // 未协调开始处理 Snapshot 任务或者相较于原有进度未更新则不再处理
     if (!capture || capture->last_included_batch_id <= *reread_latest) {
         HAMetricManager::instance().record_snapshot_skip(
             capture ? Skip::NoNewBatch : Skip::CaptureUnavailable);
@@ -444,6 +447,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
         return ErrorCode::OK;
     }
 
+    // 生成当前的快照 ID
     const std::string snapshot_id =
         std::to_string(capture->last_included_batch_id) + "-" +
         lease->owner_token();
@@ -457,7 +461,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
         ha::BuildBatchOpLogSnapshotArtifactPrefix(config_.snapshot_root,
                                                   snapshot_id);
 
-    BatchOpLogSnapshotWriter writer(object_store_);
+    BatchOpLogSnapshotWriter writer(object_store_);  // !实际写快照的位置
     auto descriptor =
         writer.Write(standby_, *capture, config_.snapshot_root, snapshot_id,
                      config_.chunk_object_count, CurrentTimeMs());
@@ -494,6 +498,7 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
     {
         HAMetricManager::SnapshotOperationTimer timer(
             HAMetricManager::SnapshotOperation::Publish);
+        // 推进快照集元信息
         publish_error =
             publisher.Publish(*lease, *descriptor, &expected_fallback);
         timer.error = static_cast<int64_t>(publish_error);

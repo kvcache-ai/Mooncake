@@ -34,6 +34,7 @@ ShardedTenantQuotaTable<NumShards>::DisableTenantPolicyIfEmpty(
     return shard.table.DisableTenantPolicyIfEmpty(tenant_id);
 }
 
+// 根据最新的策略直接重建 ShardedTenantQuotaTable
 template <size_t NumShards>
 TenantQuotaResult ShardedTenantQuotaTable<NumShards>::ApplyTenantPolicies(
     const TenantQuotaPolicyMap& policies, uint64_t allocatable_capacity_bytes) {

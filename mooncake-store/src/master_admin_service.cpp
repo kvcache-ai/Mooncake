@@ -286,7 +286,7 @@ bool MasterAdminServer::Start() {
     }
 
     started_.store(true);
-    if (enable_metric_reporting_) {
+    if (enable_metric_reporting_) {  // metric 指标上报
         metric_report_running_.store(true);
         metric_report_thread_ = std::thread([this]() {
             while (metric_report_running_.load()) {

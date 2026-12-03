@@ -867,6 +867,7 @@ ErrorCode Client::SwitchLeader(const ha::MasterView& target_view) {
     return ErrorCode::OK;
 }
 
+// HA 模式下的 Master 变更监控，若发生 Master 的切换则及时 SwitchLeader
 void Client::LeaderMonitorThreadMain() {
     // WaitForViewChange now blocks on a backend watch and returns as soon as
     // leadership actually changes, so this timeout no longer drives polling
@@ -1022,6 +1023,7 @@ ErrorCode Client::InitTransferEngine(
         return ErrorCode::OK;
     }
 
+    // 当前仅支持 transport 的手动注入不支持 auto_discover 功能
     if (!auto_discover) {
         LOG(INFO) << "Transfer engine auto discovery is disabled for protocol: "
                   << protocol;
@@ -3072,6 +3074,7 @@ void Client::WaitForTransfers(std::vector<PutOperation>& ops) {
     }
 }
 
+// 写入 dfs replicas
 std::vector<ErrorCode> Client::WriteDfsReplicas(
     const std::vector<std::string>& keys,
     const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -3223,6 +3226,7 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     return results;
 }
 
+// 提交 dfs 写入
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     std::vector<std::string> keys;
     std::vector<const std::vector<Slice>*> slice_lists;
@@ -3283,6 +3287,7 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     }
 }
 
+// 根据各副本结果，通知 Master 提交或撤销
 void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     struct BatchFinalizeGroup {
         std::vector<std::string> keys;
@@ -4034,6 +4039,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
     {
         std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
 
+        // 第一层已注册重叠 segment 的检查
         // Check if the segment overlaps with any existing segment
         for (auto& it : mounted_segments_) {
             auto& mtseg = it.second;
@@ -4049,6 +4055,8 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             }
         }
 
+        // 本地预留注册 segment
+        // 将注册的 segment 信息进一步注册到 meta service 中
         int rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
                                                        location, true, true);
         if (rc != 0) {
@@ -4075,6 +4083,7 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             segment.te_endpoint = local_hostname_;
         }
 
+        // 想 Master 注册当前 segment 段的信息
         auto mount_result = master_client_.MountSegment(segment);
         if (!mount_result) {
             ErrorCode err = mount_result.error();
@@ -4246,11 +4255,23 @@ tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     return result;
 }
 
+/**
+ * @brief
+ *
+ * @param key
+ * @return tl::expected<bool, ErrorCode>
+ */
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
     auto result = master_client_.ProbeKey(key);
     return result;
 }
 
+/**
+ * @brief 批量检查 key 是否都存在
+ *
+ * @param keys
+ * @return std::vector<tl::expected<bool, ErrorCode>>
+ */
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys) {
     auto response = master_client_.BatchExistKey(keys);
@@ -5486,6 +5507,11 @@ void Client::SubmitTask(const TaskAssignment& assignment) {
         [this, client_task]() { ExecuteTask(client_task); });
 }
 
+/**
+ * @brief 执行某个 client_task，执行成功后调用 MarkTaskToComplete
+ *
+ * @param client_task
+ */
 void Client::ExecuteTask(const ClientTask& client_task) {
     const auto& assignment = client_task.assignment;
     ErrorCode result = ErrorCode::OK;

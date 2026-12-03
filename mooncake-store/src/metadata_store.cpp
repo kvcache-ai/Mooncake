@@ -2,6 +2,13 @@
 
 namespace mooncake {
 
+/**
+ * @brief 整体按照 segments_by_endpoint_ -> transport_endpoint -> segmentInfo
+ * 的方式管理注册的 segment
+ *
+ * @param info
+ */
+
 void StandbySegmentRegistry::OnSegmentMount(const StandbySegmentInfo& info) {
     std::lock_guard<std::shared_mutex> lock(mutex_);
     segments_by_endpoint_[info.transport_endpoint] = info;
@@ -35,6 +42,7 @@ std::optional<StandbySegmentInfo> StandbySegmentRegistry::GetSegment(
     return it->second;
 }
 
+// 获取注册的所有 segment
 std::vector<StandbySegmentInfo> StandbySegmentRegistry::GetAllSegments() const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     std::vector<StandbySegmentInfo> result;

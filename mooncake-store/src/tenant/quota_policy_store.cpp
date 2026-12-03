@@ -336,6 +336,7 @@ YamlTenantQuotaPolicyStore::Load() {
     return ParseTenantQuotaPolicyYaml(buffer.str());
 }
 
+// 保存当前租户配额状态
 tl::expected<void, std::string> YamlTenantQuotaPolicyStore::Save(
     const TenantQuotaPolicySnapshot& snapshot) {
     std::lock_guard<std::mutex> lock(mutex_);

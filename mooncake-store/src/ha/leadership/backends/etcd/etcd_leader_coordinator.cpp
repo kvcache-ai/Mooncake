@@ -206,6 +206,7 @@ EtcdLeaderCoordinator::ReadCurrentView() {
                    .view_version = view_version}};
 }
 
+// 申请成为新 leader
 tl::expected<AcquireLeadershipResult, ErrorCode>
 EtcdLeaderCoordinator::TryAcquireLeadership(const std::string& leader_address) {
     auto err = EnsureConnected();

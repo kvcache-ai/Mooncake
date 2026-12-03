@@ -42,6 +42,8 @@ constexpr char kLeaderAddressField[] = "leader_address";
 constexpr char kViewVersionField[] = "view_version";
 constexpr char kOwnerTokenField[] = "owner_token";
 
+// leadership申请的 lua 脚本
+// 核心就是检查
 constexpr char kAcquireLeadershipScript[] = R"LUA(
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return {0}
@@ -336,6 +338,7 @@ RedisLeaderCoordinator::ReadCurrentView() {
     }};
 }
 
+// 对于 redis 的话就是利用 lua 脚本的特性执行组续约的检查和注册
 tl::expected<AcquireLeadershipResult, ErrorCode>
 RedisLeaderCoordinator::TryAcquireLeadership(
     const std::string& leader_address) {
@@ -579,6 +582,7 @@ RedisLeaderCoordinator::WaitForViewChange(
     }
 }
 
+// leadership 监听
 tl::expected<std::unique_ptr<LeadershipMonitorHandle>, ErrorCode>
 RedisLeaderCoordinator::StartLeadershipMonitor(
     const LeadershipSession& session,

@@ -90,7 +90,14 @@ void ClientOffboardingWorker::DropJob(const ClientOffboardingJob& job,
                << ", reason=" << reason << ", retry_count=" << job.retry_count;
 }
 
+<<<<<<< HEAD
 // 离线后台任务处理线程
+=======
+/**
+ * @brief Client 离线清理任务
+ *
+ */
+>>>>>>> e1587361 (add commit on mooncake store)
 void ClientOffboardingWorker::ThreadFunc() {
     LOG(INFO) << "Client offboarding worker started";
     while (true) {

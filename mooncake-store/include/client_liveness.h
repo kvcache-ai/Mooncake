@@ -101,7 +101,11 @@ class ClientLivenessRecord {
         return ObserveAndRun(now, [] { return true; });
     }
 
+<<<<<<< HEAD
     // 记录 client 的存活记录
+=======
+    // 检查 Client 的存活状态，若存活则执行 operation
+>>>>>>> e1587361 (add commit on mooncake store)
     template <typename Operation>
     [[nodiscard]] ClientLivenessObservation ObserveAndRun(
         TimePoint now, Operation&& operation) {

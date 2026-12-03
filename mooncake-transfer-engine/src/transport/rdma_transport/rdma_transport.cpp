@@ -493,7 +493,8 @@ int RdmaTransport::registerLocalMemoryInternal(void* addr, size_t length,
     // max_mr_size into chunks of <= max_mr_size, register each as its own MR,
     // and publish one BufferDesc per chunk (the per-context rkey/lkey lookups
     // are address-range based, so each chunk gets the correct key).
-    size_t chunk_limit = (size_t)globalConfig().max_mr_size;
+    size_t chunk_limit =
+        (size_t)globalConfig().max_mr_size;  // 对齐 chunk_limit
     // Round the chunk limit down to the buffer's page size before splitting,
     // but ONLY for HugeTLB-backed buffers (page size larger than the base
     // page). A non-page-aligned effective max_mr_size (e.g. a hand-set
@@ -553,6 +554,8 @@ int RdmaTransport::registerLocalMemoryInternal(void* addr, size_t length,
     }
 #endif
     std::vector<std::pair<void*, size_t>> chunks;
+    // 有 chunk_limit 则按照 chunk_limit 进行切分，其中考虑额外的对齐空间
+    // 若无 chunk_limit 则直接整段注册
     if (chunk_limit > 0) {
         size_t offset = 0;
         do {
@@ -691,6 +694,7 @@ int RdmaTransport::registerLocalMemoryInternal(void* addr, size_t length,
                 }
             }
         } else {
+            // 为所有的 rdma device 上都注册上这段内存
             for (size_t i = 0; i < context_list_.size(); ++i) {
                 int ret = context_list_[i]->registerMemoryRegion(
                     chunk_addr, chunk_len, access_rights, chunk_dmabuf_exp);
@@ -729,6 +733,7 @@ int RdmaTransport::registerLocalMemoryInternal(void* addr, size_t length,
             resolved_name = entries[0].location;
         }
 
+        // 汇总记录当前 buffer 的 name、addr、length
         // Collect per-context keys for THIS chunk (address-range lookup).
         BufferDesc buffer_desc;
         for (auto& context : context_list_) {

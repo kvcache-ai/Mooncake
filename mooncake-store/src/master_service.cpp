@@ -168,7 +168,16 @@ struct MasterService::MemoryEviction {
               allow_soft_pinned_(allow_soft_pinned),
               kind_(kind) {}
 
+<<<<<<< HEAD
         //   制定驱逐计划
+=======
+        /**
+         * @brief 进一步决定驱逐当前 key 分配的哪些 replica
+         *
+         * @param candidate
+         * @return tl::expected<eviction::Plan, eviction::SkipReason>
+         */
+>>>>>>> e1587361 (add commit on mooncake store)
         tl::expected<eviction::Plan, eviction::SkipReason> Decide(
             const eviction::Candidate& candidate) const override {
             // A managed weight leaves memory only through its manager.
@@ -189,6 +198,9 @@ struct MasterService::MemoryEviction {
             }
             eviction::Plan plan;
             for (const Replica& replica : candidate.metadata.GetAllReplicas()) {
+                // memory 的 replica 则进一步单独判断
+                // dfs 的 replica 则仅被用于中转缓存传输使用，等使用完毕则可
+                // evict
                 const bool evictable =
                     kind_ == ReplicaKind::kMemory
                         ? service_.IsEvictableMemoryReplica(replica)
@@ -329,6 +341,7 @@ struct MasterService::MemoryEviction {
        public:
         explicit OffloadQueue(MasterService& service) : service_(service) {}
 
+        // 推送到后台的 offload 队列
         bool Push(const TenantId& tenant_id, const std::string& key,
                   Replica& source, std::vector<UUID>* mirror_clients) override {
             return service_
@@ -385,6 +398,14 @@ struct MasterService::MemoryEviction {
                       : static_cast<eviction::Reclaimer&>(immediate),
                   Observers(settings)) {}
 
+    /**
+     * @brief 判断当前的 replica 是否在被驱逐的 plan 内
+     *
+     * @param plan
+     * @param replica
+     * @return true
+     * @return false
+     */
     static bool InPlan(const eviction::Plan& plan, const Replica& replica) {
         return std::find(plan.release.begin(), plan.release.end(),
                          replica.id()) != plan.release.end();
@@ -1082,6 +1103,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
                 return mount_result == ErrorCode::OK ||
                        mount_result == ErrorCode::SEGMENT_ALREADY_EXISTS;
             });
+
         if (observation == ClientLivenessObservation::REJECTED_OFFLINE) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -1105,7 +1127,10 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
                          "signal=memory_mount";
         }
     }
-
+    /**
+     * @brief 记录 Mount 后的 OpLog 这里不保证持久化
+     *
+     */
     if (mount_result == ErrorCode::OK && enable_oplog_ &&
         ordered_oplog_writer_) {
         SegmentMountOp op;
@@ -1639,6 +1664,7 @@ void MasterService::NotifyPolicyRestored() {
     }
 }
 
+// 更新 tenant policy
 void MasterService::NotifyPolicyCapacityChanged() {
     if (policy_ != nullptr) {
         policy_->OnCapacityChanged();
@@ -2502,7 +2528,11 @@ void MasterService::ClearInvalidHandles() {
     client_lock.unlock();
     ClearInvalidHandles(retaining_clients);
 }
-
+/**
+ * @brief 清理失效的 replica
+ *
+ * @param retaining_clients
+ */
 void MasterService::ClearInvalidHandles(
     const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients) {
     (void)ClearStaleHandles([&retaining_clients](const Replica& replica) {
@@ -2512,7 +2542,11 @@ void MasterService::ClearInvalidHandles(
                replica.is_completed();
     });
 }
-
+/**
+ * @brief 清理本地失效的 SSD replica
+ *
+ * @param owner
+ */
 void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
     (void)ClearStaleHandles([&owner](const Replica& replica) {
         return replica.is_local_disk_replica() && replica.is_completed() &&
@@ -2520,6 +2554,12 @@ void MasterService::ClearLocalDiskHandlesOwnedBy(const UUID& owner) {
     });
 }
 
+/**
+ * @brief 遍历失效需要清理的 replica 然后执行清理
+ *
+ * @param is_stale
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
     const std::function<bool(const Replica&)>& is_stale) {
     std::optional<ErrorCode> first_persist_error;
@@ -2531,6 +2571,7 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
         std::vector<route::ObjectRef> to_sweep;
         for (auto object : ns.objects.ReadCursor()) {
             const auto& metadata = object.metadata();
+            // 筛选出所有 stale 需要清理的 replica
             if (metadata.HasReplica(is_stale) || !metadata.IsValid()) {
                 to_sweep.push_back(object.ref());
             }
@@ -2593,6 +2634,13 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
     return {};
 }
 
+/**
+ * @brief 处理 Client Offboard 任务
+ *
+ * @param job
+ * @return true
+ * @return false
+ */
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     bool quota_recompute_needed = false;
     {
@@ -2606,12 +2654,13 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 SegmentStatus status = SegmentStatus::UNDEFINED;
                 const auto status_err =
                     segment_access.GetSegmentStatusById(it->segment_id, status);
-                if (status_err == ErrorCode::SEGMENT_NOT_FOUND) {
+                if (status_err ==
+                    ErrorCode::SEGMENT_NOT_FOUND) {  // unmount 成功继续往后
                     it = job.pending_prepare_segments.erase(it);
                     continue;
                 }
                 if (status_err == ErrorCode::OK &&
-                    status == SegmentStatus::UNMOUNTING) {
+                    status == SegmentStatus::UNMOUNTING) {  // 已经处于 unmount
                     ++it;
                     continue;
                 }
@@ -2619,7 +2668,8 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 size_t metrics_dec_capacity = 0;
                 const auto err = segment_access.PrepareUnmountSegment(
                     it->segment_id, metrics_dec_capacity);
-                if (err == ErrorCode::OK) {
+                if (err == ErrorCode::OK) {  // 追加到 prepared_segments
+                                             // 需要重新执行 unmount
                     job.prepared_segments.push_back(
                         {.segment_id = it->segment_id,
                          .segment_name = it->segment_name,
@@ -2643,25 +2693,27 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             }
         }
 
-        if (!job.metadata_cleanup_accepted) {
-            const auto cleanup_result =
-                ClearStaleHandles([&job](const Replica& replica) {
-                    if (!replica.is_completed()) {
-                        return false;
-                    }
-                    if (replica.is_local_disk_replica()) {
-                        return replica.get_local_disk_client_id() ==
-                               job.client_id;
-                    }
-                    return replica.is_memory_replica() &&
-                           replica.isAffiliatedWith(job.liveness);
-                });
+        if (!job.metadata_cleanup_accepted) {  // 清理属于该 Client 的 COMPLETE
+                                               // 副本
+            const auto cleanup_result = ClearStaleHandles([&job](const Replica&
+                                                                     replica) {
+                if (!replica.is_completed()) {  // 跳过未传传输完毕的 replica
+                    return false;
+                }
+                if (replica.is_local_disk_replica()) {  // 仅判断目标 client_id
+                    return replica.get_local_disk_client_id() == job.client_id;
+                }
+                return replica.is_memory_replica() &&
+                       replica.isAffiliatedWith(job.liveness);
+            });
             if (!cleanup_result) {
                 LOG(ERROR) << "client_id=" << job.client_id
                            << ", action=queue_client_offboarding_metadata"
                            << ", error=" << toString(cleanup_result.error());
                 return false;
             }
+
+            // 检查是否还存在属于该 Client 的 PROCESSING replica
             bool unfinished_affiliated_replica = false;
             VisitNamespaces([&](const TenantId& /*tenant_id*/,
                                 metadata::Namespace& ns) {
@@ -2679,7 +2731,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                     }
                 }
             });
-            if (unfinished_affiliated_replica) {
+            if (unfinished_affiliated_replica) {  // 存在未处理完毕的 segment
                 LOG(ERROR)
                     << "client_id=" << job.client_id
                     << ", action=wait_client_offboarding_processing_replica";
@@ -2698,6 +2750,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             job.local_ssd_unregistered = true;
         }
 
+        // 清理准备好的这些副本
         for (auto it = job.prepared_segments.begin();
              it != job.prepared_segments.end();) {
             ScopedSegmentAccess segment_access =
@@ -4804,7 +4857,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
     // present but at least one LOCAL_DISK replica is. Decided here while
     // the key is held; the actual enqueue happens once it is released, to
     // avoid lock-upgrade complexity.
-    if (promotion_on_hit_) {
+    if (promotion_on_hit_) {  // 允许预取
         const bool any_memory =
             std::any_of(replica_list.begin(), replica_list.end(),
                         [](const auto& descriptor) {
@@ -4819,7 +4872,7 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
             follow_ups.Promote(tenant_id, key);
         }
     }
-    if (dynamic_replication_.Enabled()) {
+    if (dynamic_replication_.Enabled()) {  // 统计对象访问热度，达到阈值后入队
         const size_t memory_replicas =
             std::count_if(replica_list.begin(), replica_list.end(),
                           [](const auto& descriptor) {
@@ -4835,6 +4888,11 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                                   metadata.GetPart(0).checksum());
 }
 
+/**
+ * @brief 记录触发 Read 相关任务
+ *
+ * @param service
+ */
 void MasterService::ReadFollowUps::Run(MasterService& service) const {
     for (const auto& object_id : promotions_) {
         service.TryPushPromotionQueue(object_id);
@@ -4993,6 +5051,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 config.preferred_hca_names.value_or(
                     std::vector<std::string>{}));
         }
+        // 分配 MEMORY Replica
         auto allocation_result = allocation_strategy_->Allocate(
             allocator_snapshot, value_length, config.replica_num,
             preferred_segments, std::set<std::string>(), ReplicaType::MEMORY);
@@ -5080,7 +5139,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     // the degradation so callers and operators can detect the reduced
     // redundancy instead of failing silently.
     if (allocated_memory_replicas < config.replica_num ||
-        allocated_nof_replicas < config.nof_replica_num) {
+        allocated_nof_replicas < config.nof_replica_num) {  // 分配不足
         MasterMetricManager::instance().inc_put_start_partial_allocations();
         LOG(WARNING) << "key=" << key << ", action=put_start_partial_allocation"
                      << ", requested_memory_replicas=" << config.replica_num
@@ -5200,6 +5259,22 @@ auto MasterService::InsertMetadata(
     return replica_list;
 }
 
+/**
+ * @brief 分配并插入元信息
+ *
+ * @param accessor
+ * @param client_id
+ * @param value_length
+ * @param config
+ * @param writer_host_id
+ * @param group_id
+ * @param residency_affinity_id
+ * @param now
+ * @param soft_pin_request
+ * @param committed_soft_pin_timeout
+ * @param dfs_allocation_failed
+ * @return tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+ */
 auto MasterService::AllocateAndInsertMetadata(
     MetadataAccessorRW& accessor, const UUID& client_id, uint64_t value_length,
     const ReplicateConfig& config, const std::string& writer_host_id,
@@ -5447,6 +5522,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 }
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
+            // 旧写入超过 discard_time 清理 processing 过程中的 replica
             if (enable_oplog_ && ordered_oplog_writer_) {
                 auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
                                               object_id.tenant_id, key);
@@ -7428,6 +7504,14 @@ auto MasterService::RemoveObject(const std::string& key,
     return {};
 }
 
+/**
+ * @brief 执行移除并确保持久化
+ *
+ * @param tenant_id
+ * @param key
+ * @param metadata
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> MasterService::MarkRemovedAndPersist(
     const TenantId& tenant_id, const std::string& key,
     ObjectMetadata& metadata) {
@@ -8360,7 +8444,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
                    << client_id;
         return tl::make_unexpected(pending.error());
     }
-    if (enable_offloading) {
+    if (enable_offloading) {  // 提交 pending 的 offload task
         return std::move(*pending);
     }
     // Offloading is disabled: clear the pending queue to prevent unbounded
@@ -8864,6 +8948,11 @@ size_t MasterService::RunPromotionCandidateRetry() {
     return queued;
 }
 
+/**
+ * @brief 触发动态复制任务
+ *
+ * @param object_id
+ */
 void MasterService::TrySubmitDynamicReplicaProposal(
     const ObjectIdentity& object_id) {
     if (!dynamic_replication_.Enforcing() ||
@@ -8992,6 +9081,7 @@ MasterService::SubmitReplicaActionProposalLocked(
         state, object_id.tenant_id, object_id.user_key, proposal, *plan,
         version_epoch, now_ms);
 
+    // 提交动态复制任务
     auto task = SubmitDynamicReplicaCopyTask(object_id, *plan, lease.lease_id,
                                              version_epoch);
     if (!task.has_value()) {
@@ -9006,6 +9096,15 @@ MasterService::SubmitReplicaActionProposalLocked(
     return lease;
 }
 
+/**
+ * @brief 根据 copy task plan 提交动态迁移任务
+ *
+ * @param object_id
+ * @param plan
+ * @param lease_id
+ * @param version_epoch
+ * @return tl::expected<UUID, ErrorCode>
+ */
 tl::expected<UUID, ErrorCode> MasterService::SubmitDynamicReplicaCopyTask(
     const ObjectIdentity& object_id,
     const DynamicReplicationController::Plan& plan, const UUID& lease_id,
@@ -9666,6 +9765,10 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     return {};
 }
 
+/**
+ * @brief 感知各种类型资源的使用水位，对于达到水位的执行 Eviction
+ *
+ */
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
@@ -9765,6 +9868,12 @@ void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_stopped";
 }
 
+/**
+ * @brief
+ *
+ * @param ns
+ * @param now
+ */
 void MasterService::DiscardExpiredProcessingReplicas(
     const metadata::Namespace& ns,
     const std::chrono::system_clock::time_point& now) {
@@ -9779,6 +9888,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
     // holds now.
     const auto keys = ns.InFlightKeys();
 
+    //
     for (const auto& key : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
@@ -9801,7 +9911,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
 
         const auto ttl =
             metadata.put_start_time + put_start_release_timeout_sec_;
-        if (ttl < now) {
+        if (ttl < now) {  //
             const route::ObjectRef object = accessor.GetRef();
             const bool had_complete_replica =
                 metadata.HasReplica(&Replica::fn_is_completed);
@@ -9852,6 +9962,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
         }
     }
 
+    // replication
     for (const auto& key : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
@@ -9943,6 +10054,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
         }
     }
 
+    // offload
     for (const auto& key : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
@@ -9966,6 +10078,7 @@ void MasterService::DiscardExpiredProcessingReplicas(
         task.reset();
     }
 
+    // promotion
     for (const auto& key : keys) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
@@ -10006,6 +10119,12 @@ void MasterService::DiscardExpiredProcessingReplicas(
     }
 }
 
+/**
+ * @brief 移除 discarded_replicas_ 中标记已经删除的 replicas
+ *
+ * @param now
+ * @return uint64_t
+ */
 uint64_t MasterService::ReleaseExpiredDiscardedReplicas(
     const std::chrono::system_clock::time_point& now) {
     uint64_t released_cnt = 0;
@@ -10874,6 +10993,13 @@ tl::expected<QueryTaskResponse, ErrorCode> MasterService::QueryTask(
     return QueryTaskResponse(task_option.value());
 }
 
+/**
+ * @brief 拉取 Master 侧规划生成的各种类型任务
+ *
+ * @param client_id
+ * @param batch_size
+ * @return tl::expected<std::vector<TaskAssignment>, ErrorCode>
+ */
 tl::expected<std::vector<TaskAssignment>, ErrorCode> MasterService::FetchTasks(
     const UUID& client_id, size_t batch_size) {
     const auto liveness = FindClientRecord(client_id);
@@ -10998,6 +11124,12 @@ tl::expected<UUID, ErrorCode> MasterService::CreateDrainJob(
     return job->id;
 }
 
+/**
+ * @brief 查询 drain 任务
+ *
+ * @param job_id
+ * @return tl::expected<QueryJobResponse, ErrorCode>
+ */
 tl::expected<QueryJobResponse, ErrorCode> MasterService::QueryDrainJob(
     const UUID& job_id) {
     std::shared_ptr<DrainJob> job;
@@ -11033,6 +11165,12 @@ tl::expected<QueryJobResponse, ErrorCode> MasterService::QueryDrainJob(
     return response;
 }
 
+/**
+ * @brief 停止 drain 任务
+ *
+ * @param job_id
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> MasterService::CancelDrainJob(
     const UUID& job_id) {
     std::shared_ptr<DrainJob> job;
@@ -11123,7 +11261,11 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
     return best_target;
 }
 
+<<<<<<< HEAD
 // 刷新任务状态
+=======
+// 刷新 drain 任务的状态
+>>>>>>> e1587361 (add commit on mooncake store)
 void MasterService::RefreshDrainJobTasks(DrainJob& job) {
     auto read_access = task_manager_.get_read_access();
     std::vector<UUID> finished_task_ids;
@@ -11841,6 +11983,7 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
     writer_config.initial_durable_prefix = durable_prefix;
     OpLogBatchStorage* storage_ptr = storage.get();
     const ViewVersionId producer_view_version = view_version_;
+    // 为 oplog_writer 注入 write_batch
     OrderedOpLogWriter::WriteBatchFn write_batch =
         [storage_ptr, require_fenced_writer, producer_view_version](
             const OpLogBatchRecord& batch,
@@ -11872,6 +12015,7 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
     return ErrorCode::OK;
 }
 
+// 追加写入 opLo
 tl::expected<uint64_t, ErrorCode>
 MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
                                                const std::string& tenant_id,
@@ -11970,6 +12114,17 @@ MasterService::AppendOpLogBatchWithDurableFinalize(
     return pending.value().back().sequence_id();
 }
 
+/**
+ * @brief 提交 OpLog 持久化操作，持久化后触发传入的 callback 回调
+ *
+ * @param reservation
+ * @param type
+ * @param tenant_id
+ * @param key
+ * @param payload
+ * @param callback opLog 持久化后会被触发
+ * @return tl::expected<OpLogEntry, ErrorCode>
+ */
 tl::expected<OpLogEntry, ErrorCode>
 MasterService::AppendReservedOpLogWithDurableFinalize(
     OrderedOpLogWriter::Reservation&& reservation, OpType type,

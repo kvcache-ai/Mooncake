@@ -403,6 +403,7 @@ void ApplyCurrentView(MasterAdminServer& admin_server,
                          wait_result.current_view);
 }
 
+// 提交 master view
 ErrorCode ClaimProducerViewForServing(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
     ViewVersionId view_version) {
@@ -445,6 +446,7 @@ void EnterStandbyMode(MasterAdminServer& admin_server,
     SetRuntimeState(admin_server, standby_controller.GetStandbyRuntimeState());
 }
 
+// 启动 HA 模式的高可用监听
 int RunSupervisorLoop(const HABackendSpec& spec,
                       const MasterServiceSupervisorConfig& config,
                       MasterAdminServer& admin_server,
@@ -490,6 +492,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 "standby", ShutdownLease{.prior_release = released_last_term});
         }
         released_last_term.reset();
+        // Leader 协调者读取
         auto coordinator = CreateLeaderCoordinator(spec);
         if (!coordinator) {
             if (HandleSupervisorError("create leader coordinator",
@@ -502,6 +505,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto& leader_coordinator = *coordinator.value();
         std::optional<LeadershipSession> leadership_session;
 
+        // !竞选循环
         while (!leadership_session.has_value()) {
             if (ShutdownObserved(shutdown_requested)) {
                 return shutdown_exit("candidate", ShutdownLease{});
@@ -528,6 +532,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 if (ShutdownObserved(shutdown_requested)) {
                     return shutdown_exit("candidate", ShutdownLease{});
                 }
+                // 根据不同的 backend 执行尝试申请成为 leader
                 auto acquire = leader_coordinator.TryAcquireLeadership(
                     config.local_hostname);
                 if (!acquire) {
@@ -548,7 +553,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     UpdateObservedLeader(admin_server, *standby_controller,
                                          acquire->observed_view);
                 }
-
+                // 拿到 ACQUIRED 和 LeadershipSession 离开候选循环
                 if (acquire->status == AcquireLeadershipStatus::ACQUIRED &&
                     acquire->session.has_value()) {
                     leadership_session = *acquire->session;
@@ -556,6 +561,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     break;
                 }
 
+                // 未申请到则继续进入 standbymode然后更新 MasterView
                 if (ShutdownObserved(shutdown_requested)) {
                     return shutdown_exit("candidate", ShutdownLease{});
                 }
@@ -583,6 +589,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                              accept_standby_runtime_updates,
                              current_view.value());
             const auto& known_view = current_view.value().value();
+            // standby 模式内部监听 master view change
             auto wait = leader_coordinator.WaitForViewChange(
                 known_view.view_version, kAcquireRetryInterval);
             if (!wait) {
@@ -646,6 +653,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
 
         accept_standby_runtime_updates.store(false, std::memory_order_release);
+        // 做一次日志追平
         auto promotion_ctx = standby_controller->PromoteStandbyAndExport();
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("promotion", term_lease);
@@ -673,6 +681,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     promotion_ctx->applied_cursor.last_seq != 0) {
                     const uint64_t applied_seq =
                         promotion_ctx->applied_cursor.last_seq;
+                    // 升主失败回退回 Standby 模式
                     auto restore_err =
                         standby_controller->RestorePromotionBaseline(
                             std::move(*promotion_ctx));
@@ -841,6 +850,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
+        // ! LeaderWarmpup 阶段
+        // 在 warmup 阶段进一步确保 日志已经追平、leadership 准备过程中依然有效
         SetRuntimeState(admin_server, MasterRuntimeState::kLeaderWarmup);
 
         auto serve_preflight =
@@ -884,6 +895,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session, [&server, &admin_server, &serving_state,
                                   &label_reconciler](auto reason) {
+                // leader 丢失的情况
                 serving_state.RequestShutdown([&]() {
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
@@ -978,6 +990,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                     if (ShutdownObserved(shutdown_requested)) {
                         return;
                     }
+                    // 此处才激活 admin_server 的服务状态
                     ActivateServingState(admin_server, wrapped_master_service,
                                          label_reconciler);
                     // Serving owns the restored index now; drop the handoff
@@ -1018,6 +1031,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
+        // 成功选上主后等待服务
         auto server_err = std::move(ec.value()).get();
         shutdown_trigger.Stop();
         // Finish the calls the workers still hold before the term's OpLog
@@ -1072,6 +1086,7 @@ int MasterServiceSupervisor::Start() {
 
     std::unique_ptr<StandbyController> standby_controller;
     try {
+        // 先做备机
         standby_controller = CreateStandbyController(*spec, config_);
     } catch (const std::exception& error) {
         LOG(ERROR) << "Standby dependency initialization failed: "

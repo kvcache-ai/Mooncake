@@ -87,6 +87,13 @@ BatchOpLogPruningCoordinator::BatchOpLogPruningCoordinator(
       cluster_id_(std::move(cluster_id)),
       snapshot_root_(std::move(snapshot_root)) {}
 
+/**
+ * @brief 校验元数据并推进 floor_key 后执行 opLog 的清理
+ *
+ * @param lease
+ * @param cancelled
+ * @return ErrorCode
+ */
 ErrorCode BatchOpLogPruningCoordinator::Run(
     const SnapshotMaintenanceLease& lease,
     const std::function<bool()>& cancelled) {

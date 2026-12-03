@@ -256,6 +256,7 @@ std::string BuildControlKey(const std::string& cluster_id,
     return "/oplog/" + normalized + "/snapshot/" + std::string(name);
 }
 
+// 拼接暂存 snapshot 的路径前缀
 std::string BuildArtifactPrefix(const std::string& snapshot_root,
                                 std::string_view snapshot_id) {
     uint64_t ignored_batch_id = 0;

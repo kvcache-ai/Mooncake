@@ -41,6 +41,14 @@ std::unique_ptr<HotStandbyService> CreateStandbyService(
     });
 }
 
+/**
+ * @brief 生成备机模式的能力配置，主要是启动时是否需要使用 oplog，是否需要追随
+ * oplog；是否追随还要根据 storage backend 确定
+ *
+ * @param spec
+ * @param config
+ * @return StandbyRuntimeCapabilities
+ */
 StandbyRuntimeCapabilities BuildStandbyRuntimeCapabilities(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config) {
     StandbyRuntimeCapabilities capabilities;
@@ -276,6 +284,7 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             return promote_error;
         }
 
+        // 尝试提升为 leader
         ErrorCode err = standby_service_->Promote();
         if (err != ErrorCode::OK) {
             standby_service_->MarkAppliedCursorForRestart();
@@ -385,6 +394,11 @@ class CapabilityDrivenStandbyController final : public StandbyController {
         NotifyRuntimeStateIfChanged();
     }
 
+    /**
+     * @brief 获取当前 Standby 服务状态
+     *
+     * @return MasterRuntimeState
+     */
     MasterRuntimeState GetStandbyRuntimeState() const override {
         std::optional<MasterView> observed_leader;
         bool standby_running = false;
@@ -400,6 +414,12 @@ class CapabilityDrivenStandbyController final : public StandbyController {
                                       observed_leader, capabilities_);
     }
 
+    /**
+     * @brief 重新使用原有的热备元信息状态
+     *
+     * @param context
+     * @return ErrorCode
+     */
     ErrorCode RestorePromotionBaseline(PromotionContext context) override {
         if (!context.metadata_store) {
             return ErrorCode::OK;
@@ -409,6 +429,11 @@ class CapabilityDrivenStandbyController final : public StandbyController {
             context.producer_view_version, std::move(context.segments));
     }
 
+    /**
+     * @brief 设置 standby runtime state 改变的 callback
+     *
+     * @param callback
+     */
     void SetStandbyRuntimeStateCallback(
         RuntimeStateCallback callback) override {
         {
@@ -424,6 +449,7 @@ class CapabilityDrivenStandbyController final : public StandbyController {
         NotifyRuntimeStateIfChanged(GetStandbyRuntimeState());
     }
 
+    // 若发生 runtimeState 的变更则触发回调函数
     void NotifyRuntimeStateIfChanged(MasterRuntimeState runtime_state) {
         RuntimeStateCallback callback;
         {

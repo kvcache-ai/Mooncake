@@ -269,6 +269,7 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
         }
     }
 
+    // 重新将分配后有剩余空间的 buffer 重新 insert
     // Push back reminder N elements to a lower bin
     uint32 reminderSize = nodeTotalSize - roundupSize;
     if (reminderSize > 0) {
@@ -288,6 +289,12 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
     return OffsetAllocation(node.dataOffset, nodeIndex);
 }
 
+/**
+ * @brief 释放时做上下区间的合并
+ *
+ * @param allocation
+ * @return uint32
+ */
 uint32 __Allocator::free(OffsetAllocation allocation) {
     ASSERT(allocation.metadata != OffsetAllocation::NO_SPACE);
     if (m_nodes.empty()) return 0;

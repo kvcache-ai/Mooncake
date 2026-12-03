@@ -4,6 +4,13 @@
 
 - Before modifying files under `docs/`, read `docs/AGENTS.md`.
 
+## Project Skills
+
+- For guided source-code deep dives or code-reading reports, use
+  [source-code-deep-dive](.claude/skills/source-code-deep-dive/SKILL.md): start
+  with the module skeleton, then trace real flows and explain core methods
+  with source evidence. Scale the workflow to the requested depth.
+
 ## Pull Request Guidelines
 
 - Follow `CONTRIBUTING.md` for PR title prefixes, RFC expectations, and

@@ -49,6 +49,12 @@ ErrorCode OpLogBatchStandbyReader::SetBaselineCursor(
     return ErrorCode::OK;
 }
 
+/**
+ * @brief 执行一次 OpLog 的追随和 Apply
+ *
+ * @param max_batches
+ * @return OpLogBatchStandbyPollResult
+ */
 OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
     size_t max_batches) {
     OpLogBatchStandbyPollResult result;
@@ -89,6 +95,13 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollOnce(
     return result;
 }
 
+/**
+ * @brief 从 storage_ 中读取出来后续的 oplog record 然后 aplly
+ *
+ * @param max_batches
+ * @param floor
+ * @return OpLogBatchStandbyPollResult
+ */
 OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
     size_t max_batches, uint64_t floor) {
     OpLogBatchStandbyPollResult result;
@@ -148,7 +161,8 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
         SetPollError(result, err, IsRetryableBackendError(err));
         return result;
     }
-    if (target_batch.last_seq != prefix.last_seq) {
+    if (target_batch.last_seq !=
+        prefix.last_seq) {  // 检查是否完成前缀 oplog 的追随
         SetPollError(result, ErrorCode::INCOMPLETE_OPLOG_CATCH_UP, false);
         return result;
     }

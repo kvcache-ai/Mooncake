@@ -21,6 +21,7 @@ void TenantQuotaManager::OpenPolicyStore(const std::string& type,
     policy_store_ = std::move(store.value());
 }
 
+// 加载租户配额 snapshot
 void TenantQuotaManager::LoadPoliciesOrThrow() {
     if (!policy_store_) {
         throw std::runtime_error(
@@ -157,6 +158,11 @@ TenantQuotaPolicySnapshot TenantQuotaManager::BuildPolicySnapshot() const {
     return snapshot;
 }
 
+/**
+ * @brief 应用 snapshot 重建 tenant policy
+ *
+ * @param snapshot
+ */
 void TenantQuotaManager::ApplyPolicies(
     const TenantQuotaPolicySnapshot& snapshot) {
     TenantQuotaPolicyMap policies;

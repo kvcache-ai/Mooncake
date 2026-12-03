@@ -54,18 +54,19 @@ bool HasProcessingMemoryReplica(const ObjectMetadata& metadata) {
 // upsert replaced under the key still owes until the new write settles.
 constexpr uint64_t kWriteBegun = 1ULL << 63;
 static_assert(TenantQuotaAccount::kMaxChargedBytes < kWriteBegun);
-
+// 获取持有的写入 bytes 消耗
 uint64_t Held(const PolicyContext& ctx) {
     return ctx.guard.owner_state().policy_words[0] & ~kWriteBegun;
 }
+// 标记上写入状态以及写入 bytes
 void SetHeld(const PolicyContext& ctx, uint64_t bytes) {
     uint64_t& word = ctx.guard.owner_state().policy_words[0];
     word = (word & kWriteBegun) | bytes;
 }
-bool WriteBegun(const PolicyContext& ctx) {
+bool WriteBegun(const PolicyContext& ctx) {  // 检查写入状态
     return ctx.guard.owner_state().policy_words[0] & kWriteBegun;
 }
-void SetWriteBegun(const PolicyContext& ctx, bool begun) {
+void SetWriteBegun(const PolicyContext& ctx, bool begun) {  // 设置写入状态
     uint64_t& word = ctx.guard.owner_state().policy_words[0];
     word = begun ? word | kWriteBegun : word & ~kWriteBegun;
 }
@@ -130,6 +131,12 @@ uint64_t TenantQuotaPolicy::AllocatableCapacityBytes() const {
     return store_.AllocatableMemoryBytes();
 }
 
+/**
+ * @brief 当前 object 消耗的 bytes 额度
+ *
+ * @param metadata
+ * @return uint64_t
+ */
 uint64_t TenantQuotaPolicy::MemoryCharge(const ObjectMetadata& metadata) {
     // A replica being written already holds the memory it was allocated, and
     // a removed one keeps its memory until the removal is durable and the
@@ -220,6 +227,7 @@ void TenantQuotaPolicy::OnTearDown(const PolicyContext& ctx) {
     Carried(ctx) = 0;
 }
 
+// 对象的 replica evict 时释放 quota
 void TenantQuotaPolicy::OnWriteRelease(const PolicyContext& ctx) {
     TenantQuotaAccount& account = AccountOf(ctx);
     const uint64_t held = Held(ctx);
@@ -255,6 +263,7 @@ void TenantQuotaPolicy::OnWriteRelease(const PolicyContext& ctx) {
     }
 }
 
+// 重新加载各个 tenant 的 quota 使用情况
 void TenantQuotaPolicy::OnRestored() {
     // No write is in flight, so every key's words and every account can be set
     // to what the restored objects owe.
@@ -303,7 +312,7 @@ void TenantQuotaPolicy::OnMaintenance() {
         const double used_ratio =
             static_cast<double>(snapshot.charged_bytes) /
             static_cast<double>(snapshot.effective_quota_bytes);
-        if (used_ratio <= watermark) {
+        if (used_ratio <= watermark) {  // 跳过对水位线之下的处理
             continue;
         }
         const double excess_ratio = used_ratio - target_ratio;

@@ -42,7 +42,7 @@ ErrorCode BatchOpLogSnapshotPublisher::Publish(
 
 ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     std::string_view owner_token, std::string_view descriptor_json,
-    const SnapshotMaintenanceLease& lease,
+    const SnapshotMaintenanceLease& lease,  // 快照 maintenance 的 lease 锁
     std::optional<std::string>* expected_fallback) {
     if (owner_token.empty() || !lease.IsHeld() || !backend_.SupportsTxn() ||
         cluster_id_.empty()) {
@@ -63,12 +63,15 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
         ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
     const std::string fallback_key =
         ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_);
-    const std::string maintenance_key =
+    const std::string maintenance_key =  // 快照维护持有者的 maintenance_key
+                                         // 避免多个 standby
+                                         // 同时做快照的生成、发布快照和执行清理
         ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_);
     if (latest_key.empty() || fallback_key.empty() || maintenance_key.empty()) {
         return ErrorCode::INVALID_PARAMS;
     }
 
+    // 读取两代的 snapshot key
     std::string latest;
     std::string fallback;
     bool latest_exists = false;

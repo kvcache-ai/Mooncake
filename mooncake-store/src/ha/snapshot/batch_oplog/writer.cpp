@@ -52,6 +52,20 @@ tl::expected<void, std::string> VerifyObject(SnapshotObjectStore& object_store,
 
 }  // namespace
 
+/**
+ * @brief 内存快照元信息的批量导出写入核心函数
+ * 1. 负责捕获导出内存中所有的 segments、object、weight_meta 信息
+ * 2. 告知 snapshot capture 结束，从而可以进一步 OpLog 的同步
+ * 3. 上传 snapshot 捕获编码后的信息
+ *
+ * @param standby
+ * @param capture
+ * @param snapshot_root
+ * @param snapshot_id
+ * @param chunk_object_count
+ * @param created_at_ms
+ * @return tl::expected<std::string, std::string>
+ */
 tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     HotStandbyService& standby, BatchOpLogSnapshotCapture& capture,
     const std::string& snapshot_root, const std::string& snapshot_id,
@@ -65,6 +79,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
 
     auto end_capture = [&] {
         if (capture_active) {
+            // 完成 capture 后运行继续执行 replication
             standby.EndBatchOpLogSnapshotCapture(capture);
             capture_active = false;
         }
@@ -148,6 +163,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         std::vector<uint8_t>().swap(weights);
     }
 
+    // 批量拷贝复制
     uint64_t chunk_index = 0;
     while (!capture.done()) {
         std::vector<StandbyObjectEntry> objects;
@@ -239,6 +255,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     if (!upload) {
         return fail("Failed to upload snapshot descriptor: " + upload.error());
     }
+
     verify = VerifyObject(
         object_store_, descriptor_key, descriptor_json.size(),
         Crc32cValue(descriptor_json.data(), descriptor_json.size()));

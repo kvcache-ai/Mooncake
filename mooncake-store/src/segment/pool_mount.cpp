@@ -8,6 +8,12 @@
 namespace mooncake {
 namespace {
 
+/**
+ * @brief 区分 CXL 和 MEMORY 返回 Region 类型
+ *
+ * @param segment
+ * @return RegionKind
+ */
 RegionKind ClassifyRegion(const Segment& segment) {
     return segment.protocol == "cxl" ? RegionKind::CXL
                                      : RegionKind::HOST_MEMORY;

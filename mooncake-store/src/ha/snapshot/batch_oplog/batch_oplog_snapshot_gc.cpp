@@ -42,12 +42,27 @@ ErrorCode BatchOpLogSnapshotGc::Run(
     return Run(lease, published, expected_fallback, {});
 }
 
+/**
+ * @brief 一次快照 GC 的入口
+ * 每次保留 latest、fallback
+ * latest 用于当前最新、优先用于恢复的快照
+ * fallback 作为上一个成功的快照，作为备用恢复基线
+ * 当前 GC 的逻辑就是保留这两部分快照然后删除其余的 snapshot 文件
+ *
+ * @param lease
+ * @param published
+ * @param expected_fallback
+ * @param cancelled
+ * @return ErrorCode
+ */
 ErrorCode BatchOpLogSnapshotGc::Run(
     const SnapshotMaintenanceLease& lease, std::string_view published,
     const std::optional<std::string>& expected_fallback,
     const std::function<bool()>& cancelled) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Gc);
+
+    // 2. 检查执行资格
     if (!lease.IsHeld() || (cancelled && cancelled()))
         return ErrorCode::ETCD_TRANSACTION_FAIL;
 
@@ -59,6 +74,7 @@ ErrorCode BatchOpLogSnapshotGc::Run(
 
     // Phase 1: validate pointer state and every referenced artifact.
     for (const auto& key : {latest_key, fallback_key}) {
+        // 先获取对应的 snapshot descriptor
         std::string pointer;
         const ErrorCode error = backend_.Get(key, pointer);
         const bool latest = key == latest_key;
@@ -88,6 +104,8 @@ ErrorCode BatchOpLogSnapshotGc::Run(
             Crc32cValue(manifest_json.data(), manifest_json.size()) !=
                 descriptor->manifest_crc32c)
             return ErrorCode::INTERNAL_ERROR;
+
+        // 整体对当前的 snapshot manifest 进行校验
         auto manifest = ha::DecodeBatchOpLogSnapshotManifest(manifest_json);
         if (!manifest ||
             manifest->schema_version != descriptor->schema_version ||
@@ -100,6 +118,7 @@ ErrorCode BatchOpLogSnapshotGc::Run(
                           manifest->segments.stored_size,
                           manifest->segments.crc32c))
             return ErrorCode::INTERNAL_ERROR;
+
         for (size_t i = 0; i < manifest->object_chunks.size(); ++i) {
             const auto& chunk = manifest->object_chunks[i];
             if (chunk.chunk_index != i || chunk.stored_size == 0 ||
@@ -109,6 +128,7 @@ ErrorCode BatchOpLogSnapshotGc::Run(
                               chunk.crc32c))
                 return ErrorCode::INTERNAL_ERROR;
         }
+
         if (manifest->weight_metadata) {
             const auto& weights = *manifest->weight_metadata;
             if (weights.key != ha::BuildBatchOpLogSnapshotWeightMetadataKey(
@@ -121,6 +141,7 @@ ErrorCode BatchOpLogSnapshotGc::Run(
     }
 
     // Phase 2: derive candidate attempt prefixes from the batch-oplog root.
+    // 扫描得到目录信息，然后去除 protected_prefixes 后做删除
     if (!lease.IsHeld() || (cancelled && cancelled()))
         return ErrorCode::ETCD_TRANSACTION_FAIL;
     const std::string namespace_prefix = root_ + "/batch-oplog/";

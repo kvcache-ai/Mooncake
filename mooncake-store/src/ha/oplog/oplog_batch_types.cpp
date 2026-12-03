@@ -13,6 +13,7 @@ void SetReason(std::string* reason, const std::string& value) {
     }
 }
 
+// 构造用于半开区间查询的右区间字符串
 std::string PrefixEnd(std::string prefix) {
     for (int i = static_cast<int>(prefix.size()) - 1; i >= 0; --i) {
         unsigned char c = static_cast<unsigned char>(prefix[i]);

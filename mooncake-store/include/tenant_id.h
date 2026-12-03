@@ -75,6 +75,7 @@ class TenantId final {
     static constexpr unsigned char kDeleteAscii = 0x7f;
     static constexpr char kScopedKeySeparator = '\0';
 
+    // 可直接理解为租户 name，默认值为 default
     std::string value_;
 };
 

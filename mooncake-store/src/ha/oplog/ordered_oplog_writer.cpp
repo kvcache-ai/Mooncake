@@ -79,6 +79,8 @@ struct OrderedOpLogWriter::Impl {
         }
     }
 
+    // 进一步封装提交到 committed_entries 的 oplog，
+    // 按批次大小提交到 ready_entries 中
     void SealCommittedEntriesIfIdle() {
         if (batch_busy || committed_entries.empty()) {
             return;
@@ -326,14 +328,17 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     entry.timestamp_ms = 0;
     entry.checksum = ComputeOpLogChecksum(entry.payload);
     entry.prefix_hash = 0;
-    entry.sequence_id = impl_->next_sequence_id++;
+    entry.sequence_id =
+        impl_->next_sequence_id++;  // 持有锁确保分配到顺序的 sequnce id，区别于
+                                    // reservation id
     const uint64_t sequence_id = entry.sequence_id;
     Impl::PendingEntry pending{.entry = std::move(entry),
                                .callback = std::move(callback)};
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
     pending.committed_at = Impl::Clock::now();
 #endif
-    impl_->committed_entries.push_back(std::move(pending));
+    impl_->committed_entries.push_back(
+        std::move(pending));  // committed entries 追加
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
     HAMetricManager::instance().set_batch_record_committed_queue_depth(
         impl_->committed_entries.size() + impl_->ready_entries.size());
@@ -532,6 +537,7 @@ void OrderedOpLogWriter::Start() {
                     .set_batch_record_committed_queue_depth(
                         impl_->committed_entries.size());
 #endif
+                // 记录当前批次取出准备暂存的 oplog
                 expected_prefix = impl_->durable_prefix;
                 impl_->stuck_range =
                     std::make_pair(expected_prefix.last_seq + 1,
@@ -618,7 +624,8 @@ void OrderedOpLogWriter::Start() {
                             entries[i].entry = batch.entries[i];
                             impl_->callback_entries.push_back(
                                 std::move(entries[i]));
-                        }
+                        }  // 对已经持久化的 oplog entry 追加到额外的线程执行
+                           // callback
 #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
                         auto& metrics = HAMetricManager::instance();
                         metrics.inc_batch_record_durable_batches();

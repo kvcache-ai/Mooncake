@@ -73,6 +73,7 @@ struct Report {
     // An OpLog write failed and cut the run short.
     bool stopped = false;
 
+    // 获取某种去向
     [[nodiscard]] uint64_t Count(Outcome outcome) const {
         return outcomes[static_cast<size_t>(outcome)];
     }

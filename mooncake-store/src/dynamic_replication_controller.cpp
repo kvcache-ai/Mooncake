@@ -77,6 +77,7 @@ uint32_t DynamicReplicationController::AdmissionMinHits() const {
     return std::max<uint32_t>(1, static_cast<uint32_t>(hits));
 }
 
+// 清理非热点访问记录
 void DynamicReplicationController::CleanupWindowsLocked(
     std::chrono::steady_clock::time_point now, std::chrono::seconds window) {
     size_t scanned = 0;
@@ -95,6 +96,14 @@ void DynamicReplicationController::CleanupWindowsLocked(
     }
 }
 
+/**
+ * @brief 判断当前 key 是否达到访问阈值
+ *
+ * @param tenant_id
+ * @param key
+ * @return true
+ * @return false
+ */
 bool DynamicReplicationController::ObserveAccess(const TenantId& tenant_id,
                                                  const std::string& key) {
     if (!Enabled()) {
@@ -108,7 +117,7 @@ bool DynamicReplicationController::ObserveAccess(const TenantId& tenant_id,
     if (windows_.size() >= kWindowEntryLimit && now >= next_window_cleanup_) {
         next_window_cleanup_ = now + kWindowCleanupInterval;
         CleanupWindowsLocked(now, window);
-    }
+    }  // 达到阈值时执行窗口清理
 
     auto counter_it = windows_.find(admission_key);
     if (counter_it == windows_.end()) {
@@ -129,6 +138,14 @@ bool DynamicReplicationController::ObserveAccess(const TenantId& tenant_id,
     return counter.hits == AdmissionMinHits();
 }
 
+/**
+ * @brief 检验当前 key 是否达到热点阈值
+ *
+ * @param tenant_id
+ * @param key
+ * @return true
+ * @return false
+ */
 bool DynamicReplicationController::HeatAdmitted(const TenantId& tenant_id,
                                                 const std::string& key) {
     if (!Enabled()) {
@@ -283,6 +300,16 @@ DynamicReplicationController::FindReusableLease(
     return existing_lease;
 }
 
+/**
+ * @brief 生成动态复制计划，挑选 source replica、target segment
+ *
+ * @param segment_access
+ * @param metadata
+ * @param is_readable
+ * @param preferred_target_segment
+ * @param target_domain
+ * @return std::optional<DynamicReplicationController::Plan>
+ */
 std::optional<DynamicReplicationController::Plan>
 DynamicReplicationController::SelectPlan(
     ScopedSegmentAccess& segment_access, const ObjectMetadata& metadata,

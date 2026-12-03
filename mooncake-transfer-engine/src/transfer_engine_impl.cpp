@@ -40,6 +40,7 @@
 namespace mooncake {
 
 namespace {
+// 检查 buffer region 是否
 bool overlapWithRegion(uintptr_t addr, uint64_t length, void* region_addr,
                        uint64_t region_length) {
     return overlap(reinterpret_cast<void*>(addr), length, region_addr,
@@ -797,6 +798,7 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
         return ERR_INVALID_ARGUMENT;
     }
 
+    // 检查并预先注册本地内存，避免内存出现重叠
     std::vector<MemoryRegion> regions = {
         {addr, length, location, remote_accessible}};
     if (!tryReserveMemoryRegions(regions)) {
@@ -808,6 +810,7 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
     std::vector<Transport*> attempted_transports;
     for (auto transport : multi_transports_->listTransports()) {
         attempted_transports.push_back(transport);
+        // 进一步将这片内存注册到对应的 transport 方式上
         int ret = transport->registerLocalMemory(
             addr, length, location, remote_accessible, update_metadata);
         if (ret < 0) {
@@ -1059,6 +1062,15 @@ bool TransferEngineImpl::hasOverlapLocked(uintptr_t addr,
            hasOverlapInMapLocked(registering_memory_regions_, addr, length);
 }
 
+/**
+ * @brief
+ *
+ * @param regions 现有 regions
+ * @param addr 待注册 mem region 的基础信息
+ * @param length
+ * @return true
+ * @return false
+ */
 bool TransferEngineImpl::hasOverlapInMapLocked(const MemoryRegionMap& regions,
                                                uintptr_t addr,
                                                uint64_t length) const {
@@ -1084,6 +1096,13 @@ bool TransferEngineImpl::hasOverlapInMapLocked(const MemoryRegionMap& regions,
     return false;
 }
 
+/**
+ * @brief 检查是否与已注册内存发生重叠
+ *
+ * @param regions 待 注册内存 region
+ * @return true
+ * @return false
+ */
 bool TransferEngineImpl::tryReserveMemoryRegions(
     const std::vector<MemoryRegion>& regions) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -1092,7 +1111,9 @@ bool TransferEngineImpl::tryReserveMemoryRegions(
 
     for (const auto& region : regions) {
         auto addr = reinterpret_cast<uintptr_t>(region.addr);
-        if (hasOverlapLocked(addr, region.length)) {
+        if (hasOverlapLocked(addr,
+                             region.length)) {  // 和现有注册的 memory region
+                                                // 发生重叠则取消当前注册
             for (auto reserved_addr : reserved) {
                 registering_memory_regions_.erase(reserved_addr);
             }
@@ -1104,6 +1125,8 @@ bool TransferEngineImpl::tryReserveMemoryRegions(
     return true;
 }
 
+// 将当前注册的 memory region 注册进一步从
+// registering_memory_regions_ 移除然后注册到 local_memory_regions_
 void TransferEngineImpl::commitMemoryRegions(
     const std::vector<MemoryRegion>& regions) {
     std::unique_lock<std::shared_mutex> lock(mutex_);

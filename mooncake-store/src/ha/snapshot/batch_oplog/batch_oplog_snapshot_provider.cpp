@@ -181,6 +181,20 @@ AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
     }
 }
 
+/**
+ * @brief 根据 snapshot 的恢复元数据信息
+ *
+ * @param cluster_id
+ * @param backend
+ * @param object_store
+ * @param snapshot_root
+ * @param pointer_bytes
+ * @param metadata
+ * @param registry
+ * @param supplied_applier
+ * @param cancelled
+ * @return AttemptResult
+ */
 AttemptResult RestorePointer(
     const std::string& cluster_id, HaKvBackend& backend,
     SnapshotObjectStore& object_store, const std::string& snapshot_root,
@@ -403,6 +417,7 @@ BatchOpLogSnapshotProvider::BatchOpLogSnapshotProvider(
       object_store_(object_store),
       snapshot_root_(std::move(snapshot_root)) {}
 
+//   选择一个 snpashot 然后触发重建
 tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode>
 BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
                                             StandbySegmentRegistry& registry,
@@ -418,6 +433,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     OpLogBatchStorage storage(cluster_id_, backend_);
+    // 清理的基线
     uint64_t floor = 0;
     const auto floor_error = storage.ReadCompactionFloor(floor);
     if (floor_error != ErrorCode::OK &&
@@ -432,6 +448,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         });
     }
 
+    // 分别获取最新和上一次的快照 key
     for (const std::string& pointer_key :
          {ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
           ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_)}) {
@@ -456,6 +473,7 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
             return tl::make_unexpected(pointer_error);
         }
 
+        // 加载进度
         auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(pointer_bytes);
         HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
             (latest ? metrics.latest_created_at_ms
@@ -473,8 +491,10 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
                                       snapshot_root_, pointer_bytes, metadata,
                                       registry, applier, cancelled);
         if (attempt.disposition == AttemptDisposition::kSuccess) {
+            // 成功加载元数据
             return metric_timer.Success(attempt.value);
         }
+
         metadata.Clear();
         registry.Clear();
         if (applier != nullptr) {

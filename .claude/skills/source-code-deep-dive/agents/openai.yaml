@@ -1,0 +1,4 @@
+interface:
+  display_name: "源码深入阅读"
+  short_description: "从模块骨架和真实调用链出发，解释核心实现、状态变化与设计约束"
+  default_prompt: "使用 $source-code-deep-dive 带我深入阅读当前项目的 tenant 模块，先梳理整体骨架，再解析核心方法，形成可用于代码解读报告的内容。"

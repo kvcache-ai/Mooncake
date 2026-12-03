@@ -813,7 +813,7 @@ int TransferMetadata::updateSegmentDesc(const std::string& segment_name,
     return publishSegmentDesc(segment_name, versioned_desc);
 }
 
-// 存储发布 segment desc
+// 像 meta_storage 服务注册发布 meta desc 信息
 int TransferMetadata::publishSegmentDesc(const std::string& segment_name,
                                          const SegmentDesc& desc) {
     if (p2p_handshake_mode_) {
@@ -1797,6 +1797,7 @@ TransferMetadata::SegmentID TransferMetadata::getSegmentID(
     return id;
 }
 
+// 更新本地的 segment desc 信息
 int TransferMetadata::updateLocalSegmentDesc(uint64_t segment_id) {
     uint64_t published_version = 0;
     std::string segment_name;
@@ -1858,6 +1859,7 @@ int TransferMetadata::removeLocalSegment(const std::string& segment_name) {
     return 0;
 }
 
+// 更新记录到本地的 transfer meta data 种
 int TransferMetadata::addLocalMemoryBuffer(const BufferDesc& buffer_desc,
                                            bool update_metadata) {
     {

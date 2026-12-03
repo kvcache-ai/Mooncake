@@ -772,6 +772,12 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     return {};
 }
 
+/**
+ * @brief 主动通知 master 移除 master 上的 localDisk Replica
+ *
+ * @param evicted_keys
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
     const std::vector<std::string>& evicted_keys) {
     if (evicted_keys.empty()) return {};
@@ -821,6 +827,11 @@ tl::expected<void, ErrorCode> FileStorage::NotifyEvictedDiskReplicas(
     return {};
 }
 
+/**
+ * @brief 执行磁盘水位的淘汰
+ *
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> FileStorage::RunDiskWatermarkEviction() {
     if (!config_.enable_disk_watermark_eviction) {
         return {};
@@ -855,6 +866,13 @@ tl::expected<bool, ErrorCode> FileStorage::IsEnableOffloading() {
     return enable_offloading;
 }
 
+/**
+ * @brief 执行 Local SSD 相关的 Client 侧的后台任务
+ * 1. 预取任务拉取
+ * 2. 根据磁盘水位淘汰
+ *
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     if (client_ == nullptr) {
         LOG(ERROR) << "client is nullptr";
@@ -1093,6 +1111,15 @@ class PromotionStateGuard {
 
 }  // namespace
 
+/**
+ * @brief Client 发起本机的预取任务
+ *
+ * @param key
+ * @param tenant_id
+ * @param size
+ * @param dram_pressure
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
     const std::string& key, const std::string& tenant_id, int64_t size,
     bool* dram_pressure) {

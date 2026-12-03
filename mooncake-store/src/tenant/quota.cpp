@@ -92,6 +92,7 @@ TenantQuotaChargeResult TenantQuotaAccount::TryCharge(uint64_t bytes) {
     }
 
     for (;;) {
+        // 读取策略版本
         const uint64_t sequence_before =
             policy_sequence_.load(std::memory_order_acquire);
         if (sequence_before & 1) {
@@ -99,6 +100,7 @@ TenantQuotaChargeResult TenantQuotaAccount::TryCharge(uint64_t bytes) {
         }
 
         uint64_t expected = charged_state_.load(std::memory_order_acquire);
+        // 检查准入是否关闭
         if (expected & kAdmissionClosed) {
             const uint64_t sequence_after =
                 policy_sequence_.load(std::memory_order_acquire);
@@ -108,6 +110,7 @@ TenantQuotaChargeResult TenantQuotaAccount::TryCharge(uint64_t bytes) {
             continue;
         }
 
+        // 检查配额是否足够
         const uint64_t charged_bytes = expected & kChargedBytesMask;
         const uint64_t effective_quota_bytes =
             effective_quota_bytes_.load(std::memory_order_acquire);
@@ -242,6 +245,7 @@ bool TenantQuotaAccount::AdmissionClosed() const {
     return charged_state_.load(std::memory_order_acquire) & kAdmissionClosed;
 }
 
+// 更新 tenant quota 配额策略
 void TenantQuotaAccount::BeginPolicyUpdate() {
     const uint64_t previous =
         policy_sequence_.fetch_add(1, std::memory_order_acq_rel);
@@ -289,6 +293,7 @@ std::map<TenantId, uint64_t> TenantQuotaTable::BuildEffectiveQuotaAssignments(
                                               allocatable_capacity_bytes);
 }
 
+// 租户配额更新
 TenantQuotaResult TenantQuotaTable::UpsertTenantPolicy(
     const TenantId& tenant_id, uint64_t requested_quota_bytes) {
     if (requested_quota_bytes == 0 ||
@@ -329,6 +334,7 @@ TenantQuotaResult TenantQuotaTable::DisableTenantPolicyIfEmpty(
     return {};
 }
 
+// 生效租户配额策略
 TenantQuotaResult TenantQuotaTable::ApplyTenantPolicies(
     const TenantQuotaPolicyMap& policies) {
     for (const auto& [_, requested_quota_bytes] : policies) {
@@ -452,6 +458,13 @@ TenantQuotaAccount& TenantQuotaTable::GetOrCreateAccount(
     return *it->second;
 }
 
+/**
+ * @brief 获取 tenant quota 使用现状
+ *
+ * @param tenant_id
+ * @param account
+ * @return TenantQuotaSnapshot
+ */
 TenantQuotaSnapshot TenantQuotaTable::MakeSnapshot(
     const TenantId& tenant_id, const TenantQuotaAccount& account) const {
     const uint64_t charged_bytes = account.ChargedBytes();

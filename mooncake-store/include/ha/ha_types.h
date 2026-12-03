@@ -38,6 +38,13 @@ inline std::string HABackendTypeToString(HABackendType type) {
     return "unknown";
 }
 
+/**
+ * @brief 根据 haBackendType 判断是否能支持 oplog
+ *
+ * @param type
+ * @return true
+ * @return false
+ */
 inline bool HaBackendSupportsOpLog(HABackendType type) {
     switch (type) {
         case HABackendType::ETCD:

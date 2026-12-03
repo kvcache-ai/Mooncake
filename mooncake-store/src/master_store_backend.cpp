@@ -60,6 +60,8 @@ MasterStoreBackend::AppendOpLogWithDurableFinalize(OpType type,
             master_.ordered_oplog_writer_->AwaitDurable(appended->sequence_id)
                 .thenValue([finalize = std::move(finalize)](ErrorCode error) {
                     if (error != ErrorCode::OK) {
+                        // 执行失败则需要额外执行 finalize
+                        // 操作，否则会被自动回收触发 finalize
                         finalize(tl::make_unexpected(error));
                     }
                 });
@@ -67,6 +69,13 @@ MasterStoreBackend::AppendOpLogWithDurableFinalize(OpType type,
     return appended;
 }
 
+/**
+ * @brief 获取 member 对应的 snapshot 快照
+ *
+ * @param identity
+ * @param payload_group_id
+ * @return WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
+ */
 WeightMetadataStore::Result<std::vector<WeightGroupMemberSnapshot>>
 MasterStoreBackend::SnapshotWeightGroup(
     const WeightRevisionIdentity& identity,

@@ -188,6 +188,7 @@ ErrorCode OpLogBatchStorage::ReadCompactionFloor(uint64_t& floor) const {
     return ErrorCode::OK;
 }
 
+// 声明本任期的 oplog producer_view
 ErrorCode OpLogBatchStorage::ClaimProducerView(
     ViewVersionId producer_view_version) {
     if (!IsValidClusterId() || producer_view_version <= 0 ||
@@ -336,6 +337,16 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefix(
                                           &producer_view_version);
 }
 
+/**
+ * @brief 把一个 OpLog batch 写入持久化
+ * backend，并原子地把已持久化到哪里推进到这个 batch；在 HA
+ * 模式下，同时阻止旧主写入
+ *
+ * @param batch
+ * @param expected_prefix
+ * @param producer_view_version
+ * @return ErrorCode
+ */
 ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
     const OpLogBatchRecord& batch, const DurablePrefix& expected_prefix,
     const ViewVersionId* producer_view_version) {
@@ -374,7 +385,7 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
         encoded_batch.size());
 #endif
     KvTxn txn;
-    if (producer_view_version != nullptr) {
+    if (producer_view_version != nullptr) {  // !避免旧主写入
         txn.compares.push_back(
             {.key = BuildProducerViewKey(cluster_id_),
              .kind = KvCompareKind::kValueEquals,
@@ -435,6 +446,13 @@ ErrorCode OpLogBatchStorage::WriteBatchAndAdvancePrefixImpl(
     return ErrorCode::OK;
 }
 
+/**
+ * @brief 根据 batch_id 读取出 OpLogBatch
+ *
+ * @param batch_id
+ * @param batch
+ * @return ErrorCode
+ */
 ErrorCode OpLogBatchStorage::ReadBatch(uint64_t batch_id,
                                        OpLogBatchRecord& batch) {
     if (!IsValidClusterId()) {

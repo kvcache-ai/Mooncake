@@ -656,6 +656,7 @@ DistributedStorageBackend::BatchWrite(
         return results;
     }
 
+    // 使用对象存储后端
     if (UsesObjectStorage()) {
         std::vector<ObjectPutRequest> object_requests;
         std::vector<std::vector<iovec>> iov_storage;
@@ -682,7 +683,7 @@ DistributedStorageBackend::BatchWrite(
                 {request.key, iovs.data(), static_cast<int>(iovs.size())});
             request_indices.push_back(index);
         }
-
+        // 写入对象存储后端
         auto object_results =
             object_storage_adapter_->PutBatch(object_requests);
         if (object_results.size() != object_requests.size()) {
@@ -980,6 +981,12 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     return results;
 }
 
+/**
+ * @brief 批量删除 obejct
+ *
+ * @param logical_keys
+ * @return ObjectStorageIoResults
+ */
 ObjectStorageIoResults DistributedStorageBackend::BatchDeleteObjects(
     std::span<const std::string> logical_keys) {
     if (!initialized_ || !UsesObjectStorage() || !object_storage_adapter_) {
@@ -1038,6 +1045,12 @@ tl::expected<bool, ErrorCode> DistributedStorageBackend::IsEnableOffloading() {
     return UsesObjectStorage();
 }
 
+/**
+ * @brief 批量扫描存储的 key
+ *
+ * @param handler
+ * @return tl::expected<void, ErrorCode>
+ */
 tl::expected<void, ErrorCode> DistributedStorageBackend::ScanMeta(
     const std::function<
         ErrorCode(const std::vector<std::string>& keys,

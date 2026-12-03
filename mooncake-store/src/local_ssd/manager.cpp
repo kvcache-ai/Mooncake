@@ -10,6 +10,8 @@ namespace mooncake {
 LocalSsdTaskMailbox::LocalSsdTaskMailbox(bool enable_offloading)
     : enable_offloading_(enable_offloading) {}
 
+// 追加 offload 任务到 pending_offloads_ 中等待 Client 被取走
+// 通过 limit 来控制 offload 任务梳理
 ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
                                               size_t limit) {
     MutexLocker lock(&mutex_);
@@ -26,6 +28,7 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
     return ErrorCode::OK;
 }
 
+// pop 出 pending 中的 offload task
 std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
     bool enabled) {
     MutexLocker lock(&mutex_);
@@ -45,6 +48,7 @@ bool LocalSsdTaskMailbox::RemoveOffload(const TenantId& tenant_id,
     return pending_offloads_.erase(tenant_id.MakeScopedKey(key)) != 0;
 }
 
+// 将任务放入 promotion 队列中
 ErrorCode LocalSsdTaskMailbox::EnqueuePromotion(PromotionTaskItem task) {
     MutexLocker lock(&mutex_);
     auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
@@ -162,6 +166,7 @@ void LocalSsdManager::WaitForOperations(const ClientMap& clients) {
     }
 }
 
+// 取消注册 Client
 std::optional<int64_t> LocalSsdManager::UnregisterClient(
     const UUID& client_id) {
     std::shared_ptr<ClientRecord> record;
@@ -217,6 +222,7 @@ bool LocalSsdManager::AdjustUsedBytes(const UUID& client_id, int64_t delta) {
     return true;
 }
 
+// 追加到
 ErrorCode LocalSsdManager::EnqueueOffload(const UUID& client_id,
                                           OffloadTaskItem task, size_t limit) {
     auto client = FindClient(client_id);
@@ -226,6 +232,13 @@ ErrorCode LocalSsdManager::EnqueueOffload(const UUID& client_id,
     return client->record->mailbox.EnqueueOffload(std::move(task), limit);
 }
 
+/**
+ * @brief 拉取 offloading task
+ *
+ * @param client_id
+ * @param enabled
+ * @return tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+ */
 tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
 LocalSsdManager::SetOffloadingAndTakePending(const UUID& client_id,
                                              bool enabled) {

@@ -73,6 +73,7 @@ enum class WeightManagementError : uint8_t {
     DURABILITY_FAILED = 9,
 };
 
+// 模型权重信息
 struct WeightRevisionIdentity {
     std::string tenant_id{"default"};
     std::string name_space;

@@ -43,7 +43,7 @@ class Namespace final : private route::RouteObserver {
                        std::unique_ptr<PolicyAttachment> attachment = nullptr,
                        std::unique_ptr<EvictionIndex> eviction_index = nullptr)
         // The route is built first, so it reads the index before it moves.
-        : objects(this, eviction_index != nullptr &&
+        : objects(this, eviction_index != nullptr &&  // 显示将自己作为 observer
                             eviction_index->observes_reads()),
           id_(std::move(id)),
           policy_(policy),
@@ -120,7 +120,9 @@ class Namespace final : private route::RouteObserver {
         return PolicyContext{id_, attachment_.get(), guard};
     }
 
-    void OnWriteRelease(const route::WriteGuard& guard) override {
+    void
+
+    OnWriteRelease(const route::WriteGuard& guard) override {
         SyncInFlight(guard);
         eviction_index_->OnWrite(guard);
         if (policy_ != nullptr) {

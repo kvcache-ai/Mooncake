@@ -73,7 +73,7 @@ class Evictor::Pass {
     void Run() {
         while (!report_.stopped && !Met(/*fallback=*/false)) {
             std::optional<Entry> entry = cursor_->Next();
-            if (!entry) {
+            if (!entry) {  // 当前 cursor 排空后也退出当前循环
                 break;
             }
             deferred_.emplace_back();
@@ -87,6 +87,7 @@ class Evictor::Pass {
                 deferred_.pop_back();
             }
         }
+
         for (const std::vector<route::ObjectRef>& refs : deferred_) {
             if (report_.stopped || Met(/*fallback=*/true)) {
                 break;
@@ -117,6 +118,7 @@ class Evictor::Pass {
         if (!hold) {
             return;
         }
+        // 在此处完成 writeGuard 的释放，从而 release replica
         // Freed as this returns, after the lock is let go.
         const std::vector<Replica> detached = EvictLocked(*hold, entry);
         hold.reset();
@@ -152,6 +154,7 @@ class Evictor::Pass {
         return std::move(effect->detached);
     }
 
+    // 判断当前的 key 的去留
     // The plan for the object `hold` holds, or why it is skipped. An object
     // the policy defers on the walk is kept for the fallback.
     tl::expected<Plan, SkipReason> Judge(const route::WriteGuard& hold,

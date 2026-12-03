@@ -118,11 +118,14 @@ class LeaseEvictionIndex final : public EvictionIndex {
             entries_.clear();
         }
 
-        // Starts an entry; the keys added until the next one are its.
+        // 一个 entry 中会记录多个 key，通过 key location 索引区分，同时包含
+        // group 信息 Starts an entry; the keys added until the next one are
+        // its.
         void StartEntry(Rank rank, uint64_t group) {
             entries_.push_back(Filed{key_ends_.size(), rank, group});
         }
 
+        // 标记追加写入 key，以及 key 的位置
         void AddKey(const std::string& key) {
             bytes_.append(key);
             key_ends_.push_back(bytes_.size());
@@ -247,6 +250,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
             DropIfEmpty(it);
         }
 
+        // 读取编码 from - last 桶中的所有 key 信息组织到 out 中
         // Copies the entries of the first bucket in [from, last] into `out`
         // and returns the bucket after it; returns `last + 1` when there is
         // none.
@@ -291,12 +295,13 @@ class LeaseEvictionIndex final : public EvictionIndex {
               last_(last),
               total_(index.size_.load(std::memory_order_relaxed)) {}
 
+        //  按照桶顺序遍历
         std::optional<Entry> Next() override {
             if (pos_ == copy_.size()) {
                 pos_ = 0;
                 next_ = index_.ReadBucket(next_, last_, copy_);
             }
-            if (pos_ == copy_.size()) {
+            if (pos_ == copy_.size()) {  // 读到空桶则说明读取结束
                 return std::nullopt;
             }
             return copy_[pos_++];
