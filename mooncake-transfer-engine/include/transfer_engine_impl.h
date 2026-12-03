@@ -559,6 +559,11 @@ class TransferEngineImpl {
 #endif
     }
 
+    // True when the caller explicitly requested TCP via the protocol hint.
+    bool autoDiscoverUsesTcp() const {
+        return auto_discover_config_.protocol == "tcp";
+    }
+
     // Discover topology and install transports automatically when enabled.
     AutoDiscoverConfig auto_discover_config_;
     std::vector<std::string> filter_;
