@@ -527,8 +527,9 @@ class TransferEngineImpl {
 
     // Returns ERR_BATCH_BUSY when transfers still reference this registered
     // region. Unknown addresses return 0 and leave the transport's own
-    // not-registered result in place.
-    int quiesceBeforeDeregister(void* addr);
+    // not-registered result in place. timeout_ms is the remaining budget
+    // for this address (batch unregister shares one deadline).
+    int quiesceBeforeDeregister(void* addr, int64_t timeout_ms = 5000);
 
     void clearSkipRegistrationLocked(void* addr);
 

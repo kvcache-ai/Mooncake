@@ -2,14 +2,14 @@
 // Licensed under the Apache License, Version 2.0.
 //
 // Unit coverage for #5482 / #5481 unregister quiesce:
-// - full registered length (not a one-byte probe) must see interior WRs
+// - full registered length must see interior WRs; empty length is idle
 // - scan reads owned QuiesceSpan, never a freed caller TransferRequest
 // - publish and scan share the shard lock; publishing batches are busy
+// - mid-submit (settled==0) stays busy even if posted slices already done
 // - settled / completed tasks prune and stop blocking unregister
 // - waitMemoryIdle returns OK when idle, BatchBusy on timeout, and
 //   succeeds once in-flight work settles
-// - shared-lock first pass + publish epoch bumps must not report idle
-//   while a live span remains on the wire
+// - concurrent scanners must not report idle while a live span is on wire
 // - aligned BatchDesc addresses spread across the 64 live-batch shards
 
 #include <gtest/gtest.h>
@@ -73,6 +73,10 @@ class UnregisterQuiesceTestPeer {
                            int64_t timeout_ms) {
         return mt.waitMemoryIdle(addr, length, timeout_ms);
     }
+
+    static bool onWire(const Transport::TransferTask& task) {
+        return MultiTransport::taskStillOnWire(task);
+    }
 };
 
 namespace {
@@ -109,7 +113,7 @@ void destroyBatch(MultiTransport& mt, Transport::BatchDesc* batch) {
     delete batch;
 }
 
-TEST(UnregisterQuiesce, OneByteProbeMissesInteriorInFlightRange) {
+TEST(UnregisterQuiesce, FullRegionSeesInteriorInFlightRange) {
     std::string name = "unregister-quiesce";
     MultiTransport mt(nullptr, name);
     auto* batch = newBatch();
@@ -121,13 +125,41 @@ TEST(UnregisterQuiesce, OneByteProbeMissesInteriorInFlightRange) {
     markPosted(batch, 0, 1);
     UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
 
-    // length==0 only matches [addr, addr+1). Interior WR must not be seen.
+    // Empty length is an empty interval and must not block unregister.
     EXPECT_FALSE(UnregisterQuiesceTestPeer::referenced(mt, batch->id, region,
                                                        /*length=*/0));
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, /*length=*/0));
     // Full registered length (unregister path) must see the interior WR.
     EXPECT_TRUE(UnregisterQuiesceTestPeer::referenced(mt, batch->id, region,
                                                       /*length=*/4096));
     EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    destroyBatch(mt, batch);
+}
+
+TEST(UnregisterQuiesce, MidSubmitStaysBusyEvenIfPostedSlicesCompleted) {
+    // RdmaTransport can flush a watermark of slices and complete them while
+    // submitTransferTask is still posting. Until quiesce_settled is set,
+    // the span must stay on-wire.
+    std::string name = "unregister-quiesce";
+    MultiTransport mt(nullptr, name);
+    auto* batch = newBatch();
+    UnregisterQuiesceTestPeer::track(mt, batch->id);
+
+    alignas(4096) unsigned char region[4096];
+    Transport::BatchDesc::QuiesceSpan span{
+        reinterpret_cast<uintptr_t>(region + 256), 64, 0};
+    markPosted(batch, 0, 2);
+    markCompleted(batch, 0, /*ok=*/2, /*bad=*/0);
+    UnregisterQuiesceTestPeer::commit(mt, batch->id, &span, 1);
+
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::onWire(batch->task_list[0]));
+    EXPECT_TRUE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+
+    markSettled(batch, 0);
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::onWire(batch->task_list[0]));
+    EXPECT_FALSE(UnregisterQuiesceTestPeer::busy(mt, region, 4096));
+    EXPECT_TRUE(batch->quiesce_spans.empty());
 
     destroyBatch(mt, batch);
 }
@@ -449,9 +481,8 @@ TEST(UnregisterQuiesce, ConcurrentScansNeverMissLivePostedSpan) {
 }
 
 TEST(UnregisterQuiesce, PublishWindowsAreVisibleToConcurrentScanners) {
-    // Odd generation => begin..commit/cancel critical section is live.
-    // A scanner that samples the same odd generation must observe busy;
-    // otherwise shared-lock first pass + epoch confirm missed the publish.
+    // Odd generation => begin..commit critical section is live.
+    // A scanner that samples the same odd generation must observe busy.
     std::string name = "unregister-quiesce";
     MultiTransport mt(nullptr, name);
     auto* batch = newBatch();

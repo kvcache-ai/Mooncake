@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -931,8 +932,15 @@ int TransferEngineImpl::unregisterReusableMemory(
 
 int TransferEngineImpl::releaseReusableRegions(
     const std::vector<void*>& regions) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
     for (auto addr : regions) {
-        if (int busy = quiesceBeforeDeregister(addr)) return busy;
+        const auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now())
+                .count();
+        if (remaining_ms <= 0) return ERR_BATCH_BUSY;
+        if (int busy = quiesceBeforeDeregister(addr, remaining_ms)) return busy;
     }
     // On retry, some transports may have already unregistered the region.
     auto transports = multi_transports_->listTransports();
@@ -1130,6 +1138,8 @@ int TransferEngineImpl::mp_unregisterLocalMemory(
     std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
         buffer_map) {
     if (memory_registration_reuse_) return ERR_NOT_IMPLEMENTED;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
     for (const auto& buffer_entry : buffer_map) {
         const std::string& protocol = buffer_entry.first;
         const std::vector<RegisteredBuffer>& buffer_list = buffer_entry.second;
@@ -1141,6 +1151,14 @@ int TransferEngineImpl::mp_unregisterLocalMemory(
         }
 
         for (const auto& buffer : buffer_list) {
+            const auto remaining_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now())
+                    .count();
+            if (remaining_ms <= 0) return ERR_BATCH_BUSY;
+            if (int busy = quiesceBeforeDeregister(buffer.addr, remaining_ms)) {
+                return busy;
+            }
             int ret = transport->unregisterLocalMemory(buffer.addr,
                                                        buffer.update_metadata);
             if (ret) {
@@ -1257,8 +1275,15 @@ int TransferEngineImpl::unregisterLocalMemoryBatch(
 
 int TransferEngineImpl::unregisterLocalMemoryBatchImpl(
     const std::vector<void*>& addr_list) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
     for (auto* addr : addr_list) {
-        if (int busy = quiesceBeforeDeregister(addr)) return busy;
+        const auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now())
+                .count();
+        if (remaining_ms <= 0) return ERR_BATCH_BUSY;
+        if (int busy = quiesceBeforeDeregister(addr, remaining_ms)) return busy;
     }
     int first_error = 0;
     for (auto transport : multi_transports_->listTransports()) {
@@ -1346,13 +1371,14 @@ void TransferEngineImpl::releaseMemoryRegions(
     }
 }
 
-int TransferEngineImpl::quiesceBeforeDeregister(void* addr) {
+int TransferEngineImpl::quiesceBeforeDeregister(void* addr,
+                                                int64_t timeout_ms) {
     if (!multi_transports_ || !addr) return 0;
     uint64_t region_length = 0;
     // Unknown addresses keep the transport's own not-registered contract.
     if (!lookupLocalRegionLength(addr, &region_length)) return 0;
     Status st = multi_transports_->waitMemoryIdle(
-        addr, static_cast<size_t>(region_length), /*timeout_ms=*/5000);
+        addr, static_cast<size_t>(region_length), timeout_ms);
     if (st.IsBatchBusy()) {
         LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
                       "refusing deregister addr="

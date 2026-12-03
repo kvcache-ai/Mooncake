@@ -58,6 +58,7 @@ class MultiTransport {
     using TransferStatus = Transport::TransferStatus;
     using TransferStatusEnum = Transport::TransferStatusEnum;
     using BatchDesc = Transport::BatchDesc;
+    using TransferTask = Transport::TransferTask;
 
     MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                    std::string &local_server_name);
@@ -129,13 +130,6 @@ class MultiTransport {
 
     std::vector<Transport *> listTransports();
 
-    // Block until no live/deferred batch still references [addr,
-    // addr+length). Used by unregisterLocalMemory so ibv_dereg_mr
-    // cannot race outstanding RDMA WRs (local protection → sticky
-    // Device-not-active). length==0 matches exact source pointer.
-    // Returns BatchBusy if timeout_ms elapses while still busy.
-    Status waitMemoryIdle(void *addr, size_t length, int64_t timeout_ms);
-
     void *getBaseAddr();
 
     // Conservative peer routes, without constructing/routing a descriptor
@@ -189,10 +183,13 @@ class MultiTransport {
     // hold a unique lock so settled spans can be dropped.
     bool memoryReferencedByBatch(BatchID batch_id, void *addr, size_t length,
                                  bool prune);
-    // First pass shares shard locks with other scanners; confirm takes
-    // unique locks and can prune. Skips the second walk when the epoch is
-    // unchanged under those unique locks.
+    // Scans each live-batch shard under a unique lock (cold unregister path).
     bool memoryBusy(void *addr, size_t length);
+    // Block until no live batch still references [addr, addr+length).
+    // Used by TransferEngineImpl::quiesceBeforeDeregister so ibv_dereg_mr
+    // cannot race outstanding RDMA WRs. Empty length is idle. Returns
+    // BatchBusy if timeout_ms elapses while still busy.
+    Status waitMemoryIdle(void *addr, size_t length, int64_t timeout_ms);
 
     // Stop a future or already-published event record from being delivered.
     // Does not delete the batch.
@@ -221,16 +218,12 @@ class MultiTransport {
     // Sharded so concurrent allocate/free only contend on one stripe;
     // waitMemoryIdle (unregister) is the only full scan.
     static constexpr size_t kLiveBatchShards = 64;
-    struct LiveBatchShard {
-        // shared: unregister scanners; unique: track/untrack/publish/prune.
+    struct alignas(64) LiveBatchShard {
+        // unique: track/untrack/publish/prune and unregister scans.
         mutable std::shared_mutex mu;
         std::unordered_set<BatchID> batches;
     };
     std::array<LiveBatchShard, kLiveBatchShards> live_batch_shards_{};
-    // Bumped on track/untrack/publish before membership or span changes.
-    // memoryBusy uses it under the all-shard unique confirm locks to skip
-    // a second walk after a clean shared first pass.
-    std::atomic<uint64_t> live_batch_epoch_{0};
     // BatchID is a BatchDesc address. Drop alignment bits and mix the
     // rest so 16-byte allocation does not collapse onto 4 of 64 shards.
     static size_t liveBatchShard(BatchID batch_id) {
@@ -245,10 +238,14 @@ class MultiTransport {
     void commitQuiesceSpans(BatchID batch_id,
                             const BatchDesc::QuiesceSpan *spans,
                             size_t span_count);
+    // True while submit has not settled or slices are still outstanding.
+    // quiesce_settled must be checked before slice counters so a mid-submit
+    // flush that completes early cannot look idle.
+    static bool taskStillOnWire(const TransferTask &task);
     // Caller holds a unique shard lock. Drops spans whose tasks are off-wire.
     void pruneSettledQuiesceSpans(BatchDesc &batch_desc);
-    // Marks tasks whose submit has returned. One release store per task,
-    // on the submit thread, after post. Not on the completion path.
+    // Marks tasks whose submit has returned. Call on the submit thread
+    // after submitTransferTask returns and before sealTaskSubmission.
     void settleQuiesceTasks(BatchID batch_id, size_t task_base);
     void cancelQuiescePublish(BatchID batch_id);
     std::condition_variable deferred_cleanup_cv_;

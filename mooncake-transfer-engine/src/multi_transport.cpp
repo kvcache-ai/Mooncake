@@ -160,7 +160,6 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
     batch_desc_set_[batch_desc->id] = batch_desc;
     batch_desc_lock_.unlock();
 #endif
-    if (batch_size > 0) batch_desc->quiesce_spans.reserve(batch_size);
     trackLiveBatch(batch_desc->id);
     return batch_desc->id;
 }
@@ -734,7 +733,11 @@ Status MultiTransport::submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
+        // Settle before seal: under USE_EVENT_DRIVEN_COMPLETION a seal can
+        // wake a waiter that frees the batch before this loop returns.
         for (auto* task : entry.second) {
+            __atomic_store_n(&task->quiesce_settled, static_cast<uint64_t>(1),
+                             __ATOMIC_RELEASE);
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
                  Transport::Slice::kCompletionSealBit) == 0)
                 Transport::Slice::sealTaskSubmission(task);
@@ -746,7 +749,6 @@ Status MultiTransport::submitTransfer(
             overall_status = status;
         }
     }
-    settleQuiesceTasks(batch_id, task_base);
     // Non-event batches stop here. They never touch the latch.
     if (!batch_desc.event_enabled) return overall_status;
     // A failed submit leaves the extra token held so the latch never
@@ -867,6 +869,8 @@ Status MultiTransport::mp_submitTransfer(
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
         for (auto* task : entry.second) {
+            __atomic_store_n(&task->quiesce_settled, static_cast<uint64_t>(1),
+                             __ATOMIC_RELEASE);
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
                  Transport::Slice::kCompletionSealBit) == 0)
                 Transport::Slice::sealTaskSubmission(task);
@@ -877,7 +881,6 @@ Status MultiTransport::mp_submitTransfer(
             overall_status = status;
         }
     }
-    settleQuiesceTasks(batch_id, task_base);
     return overall_status;
 }
 #endif
@@ -1601,26 +1604,18 @@ void* MultiTransport::getBaseAddr() {
 void MultiTransport::trackLiveBatch(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
-    // Bump before the insert so a concurrent memoryBusy that already
-    // scanned this shard observes the epoch change under the confirm locks.
-    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     shard.batches.insert(batch_id);
 }
 
 void MultiTransport::untrackLiveBatch(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
-    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     shard.batches.erase(batch_id);
 }
 
 void MultiTransport::beginQuiescePublish(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
-    // Bump so a shared-lock memoryBusy first pass that already scanned
-    // this shard cannot treat an unchanged epoch as proof the publish
-    // was visible.
-    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     batch_desc.quiesce_publishing = true;
 }
@@ -1630,7 +1625,6 @@ void MultiTransport::commitQuiesceSpans(BatchID batch_id,
                                         size_t span_count) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
-    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     pruneSettledQuiesceSpans(batch_desc);
     if (span_count > 0) {
@@ -1640,27 +1634,28 @@ void MultiTransport::commitQuiesceSpans(BatchID batch_id,
     batch_desc.quiesce_publishing = false;
 }
 
+bool MultiTransport::taskStillOnWire(const TransferTask& task) {
+    // Unsettled submit is always on-wire, even if an early watermark flush
+    // already completed every slice posted so far.
+    if (__atomic_load_n(&task.quiesce_settled, __ATOMIC_ACQUIRE) == 0)
+        return true;
+    const uint64_t posted =
+        __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
+    if (posted == 0) return false;
+    const uint64_t ok =
+        __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
+    const uint64_t bad =
+        __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+    return ok + bad < posted;
+}
+
 void MultiTransport::pruneSettledQuiesceSpans(BatchDesc& batch_desc) {
     auto& spans = batch_desc.quiesce_spans;
     size_t keep = 0;
     for (size_t i = 0; i < spans.size(); ++i) {
         const auto span = spans[i];
         if (span.task_index >= batch_desc.task_list.size()) continue;
-        const auto& task = batch_desc.task_list[span.task_index];
-        const uint64_t posted =
-            __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
-        bool on_wire = true;
-        if (posted == 0) {
-            on_wire =
-                __atomic_load_n(&task.quiesce_settled, __ATOMIC_ACQUIRE) == 0;
-        } else {
-            const uint64_t ok =
-                __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
-            const uint64_t bad =
-                __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
-            on_wire = ok + bad < posted;
-        }
-        if (!on_wire) continue;
+        if (!taskStillOnWire(batch_desc.task_list[span.task_index])) continue;
         spans[keep++] = span;
     }
     if (keep != spans.size()) spans.resize(keep);
@@ -1677,7 +1672,6 @@ void MultiTransport::settleQuiesceTasks(BatchID batch_id, size_t task_base) {
 void MultiTransport::cancelQuiescePublish(BatchID batch_id) {
     auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
     std::unique_lock<std::shared_mutex> guard(shard.mu);
-    live_batch_epoch_.fetch_add(1, std::memory_order_release);
     auto& batch_desc = *((BatchDesc*)(batch_id));
     batch_desc.quiesce_publishing = false;
 }
@@ -1692,73 +1686,29 @@ bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
     if (batch_desc.quiesce_publishing) return true;
     if (prune) pruneSettledQuiesceSpans(batch_desc);
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(addr);
-    const uintptr_t a1 = length ? (a0 + length) : (a0 + 1);
+    const uintptr_t a1 = a0 + length;
     for (const auto& span : batch_desc.quiesce_spans) {
         if (span.task_index >= batch_desc.task_list.size()) continue;
         const auto& task = batch_desc.task_list[span.task_index];
         // Slice counters and quiesce_settled are only published with atomic
         // builtins. is_finished is assigned from status polls; loading it
         // here races those stores.
-        const uint64_t posted =
-            __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
-        bool on_wire = true;
-        if (posted == 0) {
-            on_wire =
-                __atomic_load_n(&task.quiesce_settled, __ATOMIC_ACQUIRE) == 0;
-        } else {
-            const uint64_t ok =
-                __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
-            const uint64_t bad =
-                __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
-            on_wire = ok + bad < posted;
-        }
-        if (!on_wire) continue;
-        const uintptr_t s1 = span.addr + (span.length ? span.length : 1);
+        if (!taskStillOnWire(task)) continue;
+        const uintptr_t s1 = span.addr + span.length;
         if (span.addr < a1 && a0 < s1) return true;
     }
     return false;
 }
 
 bool MultiTransport::memoryBusy(void* addr, size_t length) {
-    const uint64_t epoch_before =
-        live_batch_epoch_.load(std::memory_order_acquire);
-    auto shard_hits_shared = [&](LiveBatchShard& shard) {
-        for (BatchID batch_id : shard.batches) {
-            if (memoryReferencedByBatch(batch_id, addr, length,
-                                        /*prune=*/false))
-                return true;
-        }
-        return false;
-    };
-    auto shard_hits_unique = [&](LiveBatchShard& shard) {
+    if (length == 0) return false;
+    for (auto& shard : live_batch_shards_) {
+        std::unique_lock<std::shared_mutex> guard(shard.mu);
         for (BatchID batch_id : shard.batches) {
             if (memoryReferencedByBatch(batch_id, addr, length,
                                         /*prune=*/true))
                 return true;
         }
-        return false;
-    };
-    for (auto& shard : live_batch_shards_) {
-        std::shared_lock<std::shared_mutex> guard(shard.mu);
-        if (shard_hits_shared(shard)) return true;
-    }
-    // Unique locks so track/untrack/publish cannot race the epoch check,
-    // and so prune is allowed. Unchanged epoch (including publish bumps)
-    // => the shared first pass already observed every live batch and
-    // every installed span; only prune while we hold the locks.
-    std::unique_lock<std::shared_mutex> locks[kLiveBatchShards];
-    for (size_t i = 0; i < kLiveBatchShards; ++i) {
-        locks[i] =
-            std::unique_lock<std::shared_mutex>(live_batch_shards_[i].mu);
-    }
-    if (live_batch_epoch_.load(std::memory_order_relaxed) == epoch_before) {
-        for (auto& shard : live_batch_shards_) {
-            (void)shard_hits_unique(shard);
-        }
-        return false;
-    }
-    for (auto& shard : live_batch_shards_) {
-        if (shard_hits_unique(shard)) return true;
     }
     return false;
 }
@@ -1766,25 +1716,14 @@ bool MultiTransport::memoryBusy(void* addr, size_t length) {
 Status MultiTransport::waitMemoryIdle(void* addr, size_t length,
                                       int64_t timeout_ms) {
     if (!addr) return Status::InvalidArgument("addr is null");
+    if (length == 0) return Status::OK();
     const auto deadline =
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));
     for (;;) {
-        bool busy = false;
-        busy = memoryBusy(addr, length);
-        if (!busy) {
-            std::lock_guard<std::mutex> def_guard(deferred_cleanup_mutex_);
-            for (const auto& entry : deferred_cleanup_batches_) {
-                auto& shard = live_batch_shards_[liveBatchShard(entry.first)];
-                std::unique_lock<std::shared_mutex> live_guard(shard.mu);
-                if (memoryReferencedByBatch(entry.first, addr, length,
-                                            /*prune=*/true)) {
-                    busy = true;
-                    break;
-                }
-            }
-        }
-        if (!busy) return Status::OK();
+        // Deferred batches stay in live_batch_shards_ until tryFreeBatchID
+        // untracks them immediately before delete, so memoryBusy covers them.
+        if (!memoryBusy(addr, length)) return Status::OK();
         if (std::chrono::steady_clock::now() >= deadline) {
             return Status::BatchBusy(
                 "unregisterLocalMemory blocked: transfers still reference "
