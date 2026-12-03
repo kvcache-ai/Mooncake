@@ -123,7 +123,7 @@ static_assert(SupportsThen<ReadableObjects>);
 
 MasterServiceConfig ContractOffloadConfig() {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
     return config;
 }
@@ -395,6 +395,32 @@ TEST(MasterScenarioContractTest, CollectionFailureIdentifiesObjectKey) {
             .Given(Objects({"present"}).Size(1_KB).CompleteOn("memory"))
             .Then(Objects({"present", "missing"}).AreReadable()),
         "Object(missing) is not readable: OBJECT_NOT_FOUND");
+}
+
+TEST(MasterScenarioContractTest, ReportsBatchProbeResultCountMismatch) {
+    EXPECT_NONFATAL_FAILURE(
+        MasterScenario("batch probe result count mismatch")
+            .Given(MemoryNode("memory"))
+            .Then(BatchProbe({"present", "missing"}).Returns({false})),
+        "BatchProbe returned 2 results; expected 1");
+}
+
+TEST(MasterScenarioContractTest, ReportsUnexpectedBatchProbeResult) {
+    EXPECT_NONFATAL_FAILURE(
+        MasterScenario("unexpected batch probe result")
+            .Given(MemoryNode("memory"))
+            .Given(Objects({"present"}).Size(1_KB).CompleteOn("memory"))
+            .Then(BatchProbe({"present", "missing"}).Returns({true, true})),
+        "BatchProbe returned an unexpected result for key missing");
+}
+
+TEST(MasterScenarioContractTest, ReportsBatchProbePolicyRejection) {
+    EXPECT_NONFATAL_FAILURE(
+        MasterScenario("batch probe policy rejection")
+            .Given(MemoryNode("memory"))
+            .Given(Objects({"key"}).Size(1_KB).CompleteOn("memory"))
+            .Then(BatchProbe({"key"}).LastHitOnly(0).Returns({true})),
+        "BatchProbe failed for key key: INVALID_PARAMS");
 }
 
 TEST(MasterScenarioContractTest, ReportsUnexpectedMountLocalDiskError) {

@@ -4,6 +4,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -42,7 +44,7 @@ class MasterServiceSSDTest : public ::testing::Test {
 
 std::unique_ptr<MasterService> CreateSsdAwareOffloadService() {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
     config.allocation_strategy_type =
         AllocationStrategyType::SSD_FREE_RATIO_FIRST;
@@ -354,7 +356,7 @@ TEST_F(MasterServiceSSDTest,
         [&](AllocationStrategyType strategy, bool with_ssd, size_t base_start,
             const std::string& tag) -> std::unique_ptr<MasterService> {
         MasterServiceConfig config;
-        config.enable_offload = with_ssd;
+        config.offload_config.enable_offload = with_ssd;
         config.default_kv_lease_ttl = 10000;
         config.allocation_strategy_type = strategy;
         auto svc = std::make_unique<MasterService>(config);
@@ -458,7 +460,7 @@ class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
     static void DeregisterHalf(MasterService& service, const UUID& client_id) {
         std::unique_lock<std::shared_mutex> snapshot_lock(
-            MasterServiceTestPeer::SnapshotMutex(service));
+            MasterServiceTestPeer::MasterStateMutex(service));
         MasterServiceTestPeer::LocalSsdManager(service).UnregisterClient(
             client_id);
     }
@@ -484,7 +486,7 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     DeregisterHalf(*service, leaving);
 
     // The interleaving under test: another store mounts and registers a
-    // replica before the sweep reaches its shard. Whether the client monitor
+    // replica before the sweep reaches its key. Whether the client monitor
     // has admitted `late` to the alive set yet does not matter to an
     // owner-targeted sweep -- while a liveness-complement sweep taken before
     // this mount would classify the replica stale and erase it, and with it
@@ -518,6 +520,50 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     EXPECT_TRUE(late_replicas.value().replicas[0].is_local_disk_replica());
 }
 
+// The replica-sweep half runs after UnmountLocalDiskSegment releases its
+// exclusive deregistration lock. It must still take master_state_mutex_
+// shared so it cannot erase or shift replicas while an exclusive state holder
+// (ReMountSegment, snapshot export, or standby restore) walks and mutates
+// object metadata.
+TEST_F(LocalDiskUnmountInterleavingTest,
+       SweepHalfWaitsForExclusiveMasterStateLock) {
+    auto service = CreateSsdAwareOffloadService();
+    UUID client_id = generate_uuid();
+    const std::string segment = "ssd_interleave_state_lock_segment";
+    const std::string key = "ssd_interleave_state_lock_key";
+    MountMemoryAndLocalDisk(*service, client_id, segment, 0x1500000000);
+    PutAndOffload(*service, client_id, key, 1024, segment);
+
+    DeregisterHalf(*service, client_id);
+
+    std::unique_lock<std::shared_mutex> state_lock(
+        MasterServiceTestPeer::MasterStateMutex(*service));
+    auto sweeping =
+        std::async(std::launch::async, [&] { SweepHalf(*service, client_id); });
+    EXPECT_EQ(std::future_status::timeout,
+              sweeping.wait_for(std::chrono::milliseconds(250)));
+
+    // Inspect the key directly under its shard read lock while
+    // master_state_mutex_ is held exclusively: the sweep must not have
+    // mutated or removed the LOCAL_DISK replica yet.
+    {
+        auto object = MasterServiceTestPeer::ReadObject(
+            *service,
+            MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
+        ASSERT_TRUE(object.has_value());
+        EXPECT_TRUE(
+            object->metadata().HasReplica(&Replica::fn_is_local_disk_replica));
+    }
+
+    state_lock.unlock();
+    sweeping.get();
+
+    auto replicas = service->GetReplicaList(key, TenantId::Default());
+    ASSERT_TRUE(replicas.has_value());
+    ASSERT_EQ(1u, replicas.value().replicas.size());
+    EXPECT_TRUE(replicas.value().replicas[0].is_memory_replica());
+}
+
 // Regression test for issue #2997.
 //
 // PushOffloadingQueue has two no-op paths that used to return a silent success
@@ -529,10 +575,10 @@ TEST_F(LocalDiskUnmountInterleavingTest,
 //      buffer is absent or has an invalid allocator, so get_segment_names()
 //      yields a single nullopt entry and the loop body is skipped for it.
 //
-// In both cases the caller's `if (result)` branch fired and executed
-// inc_refcnt() and recorded an offloading task for work that was never
-// submitted, leaking the source replica's refcount until the 600s TTL reaper
-// cleared the phantom task. The fix returns UNABLE_OFFLOADING from both paths.
+// In both cases the caller's `if (result)` branch fired, pinned the source
+// replica, and recorded an offloading task for work that was never submitted,
+// leaking the source pin until the 600s TTL reaper cleared the phantom task.
+// The fix returns UNABLE_OFFLOADING from both paths.
 //
 // These two states cannot arise from the public PutStart/PutEnd path — that
 // path always produces a MEMORY replica with a valid buffer, whose

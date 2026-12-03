@@ -2,14 +2,24 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <vector>
 #include <string>
 
 #include "offset_allocator/offset_allocator.h"
 #include "types.h"
 #include "replica.h"
+#include "nof/dma_buffer_allocator.h"
 
 namespace mooncake {
+
+struct ContiguousSliceRange {
+    void* ptr = nullptr;
+    size_t size = 0;
+};
+
+std::optional<ContiguousSliceRange> GetContiguousSliceRange(
+    std::span<const Slice> slices);
 
 class BufferHandle;
 
@@ -30,7 +40,8 @@ class ClientBufferAllocator
     // Create for heap-allocated memory
     static std::shared_ptr<ClientBufferAllocator> create(
         size_t size, const std::string& protocol = "",
-        bool use_hugepage = false, bool use_spdk_dma = false);
+        bool use_hugepage = false,
+        std::shared_ptr<DmaBufferAllocator> dma_allocator = nullptr);
 
     // Create for shared memory
     static std::shared_ptr<ClientBufferAllocator> create(
@@ -62,13 +73,17 @@ class ClientBufferAllocator
 
    private:
     ClientBufferAllocator(size_t size, const std::string& protocol,
-                          bool use_hugepage, bool use_spdk_dma);
+                          bool use_hugepage,
+                          std::shared_ptr<DmaBufferAllocator> dma_allocator);
 
     std::shared_ptr<offset_allocator::OffsetAllocator> allocator_;
 
     std::string protocol;
     bool is_external_memory_ = false;
-    bool use_spdk_dma_ = false;
+    std::shared_ptr<DmaBufferAllocator> dma_allocator_;  // was use_spdk_dma_
+    // Size of the THP mapping backing an RDMA buffer (see
+    // allocate_buffer_thp()); 0 when the buffer is not THP backed.
+    size_t thp_mapped_size_ = 0;
 };
 
 /**

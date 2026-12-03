@@ -1,6 +1,23 @@
 """Public contracts for framework-neutral model-weight resharding."""
 
+from .tiled_coo import (
+    BoundTiledCOOReadPlan,
+    TiledCOODenseFragment,
+    TiledCOOIndexRange,
+    TiledCOOLayout,
+    TiledCOOPayloadRange,
+    TiledCOOReadPlan,
+    TiledCOORecord,
+    TiledCOOTileRun,
+    plan_tiled_coo_read,
+)
+from .tiled_coo_structured import (
+    TiledCOOStructuredMembers,
+    tiled_coo_directory_ranges,
+    tiled_coo_payload_ranges,
+)
 from .manifest import (
+    FlatSplitAxis,
     OwnershipAxis,
     ParallelRank,
     ParallelTopology,
@@ -17,6 +34,7 @@ from .manifest import (
     validate_runtime_bindings,
 )
 from .serde import weight_placement_from_json, weight_placement_to_json
+from .flat import flat_interval_fragments
 from .planner import (
     BoundWeightFragment,
     ExecutableTransferOperation,
@@ -67,8 +85,24 @@ from .te import (
     WeightAllocationGuardProvider,
     WeightAllocationGuardProviders,
 )
+from .plan_cache import WeightTransferPlanCache
+from .inplace import InplaceWeightResharder
 
 __all__ = [
+    "WeightTransferPlanCache",
+    "InplaceWeightResharder",
+    "BoundTiledCOOReadPlan",
+    "TiledCOODenseFragment",
+    "TiledCOOIndexRange",
+    "TiledCOOLayout",
+    "TiledCOOPayloadRange",
+    "TiledCOOReadPlan",
+    "TiledCOORecord",
+    "TiledCOOTileRun",
+    "plan_tiled_coo_read",
+    "TiledCOOStructuredMembers",
+    "tiled_coo_directory_ranges",
+    "tiled_coo_payload_ranges",
     "ParallelRank",
     "ParallelTopology",
     "PlacementFragment",
@@ -77,6 +111,8 @@ __all__ = [
     "RuntimeBindingFragment",
     "WeightRuntimeBindingManifest",
     "SplitAxis",
+    "FlatSplitAxis",
+    "flat_interval_fragments",
     "ReplicatedAxis",
     "OwnershipAxis",
     "TensorDescriptor",
