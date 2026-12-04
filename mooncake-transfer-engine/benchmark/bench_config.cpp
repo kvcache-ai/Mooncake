@@ -152,6 +152,22 @@ bool validateDeadlineAndIntent(const BenchConfig& config, std::string* error) {
         return fail(error,
                     "deadline tagging is supported only by the tent backend");
     }
+    if ((XferBenchConfig::deadline_aware ||
+         XferBenchConfig::mlu_local_threshold != 0.0) &&
+        XferBenchConfig::backend != "tent") {
+        return fail(error,
+                    "--deadline_aware and --mlu_local_threshold are "
+                    "supported only by the tent backend");
+    }
+    if (!std::isfinite(XferBenchConfig::mlu_local_threshold) ||
+        XferBenchConfig::mlu_local_threshold < 0.0) {
+        return fail(error,
+                    "mlu_local_threshold must be finite and non-negative");
+    }
+    if (XferBenchConfig::mlu_local_threshold > 0.0 &&
+        !XferBenchConfig::deadline_aware) {
+        return fail(error, "--mlu_local_threshold requires --deadline_aware");
+    }
     if (!workload_classes.empty() &&
         XferBenchConfig::tent_intent_type != "unspec") {
         return fail(error,
