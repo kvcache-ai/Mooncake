@@ -259,17 +259,23 @@ fn remove_nonexistent_returns_not_found_or_ok() {
 }
 
 #[test]
-fn overwrite_updates_data() {
+fn duplicate_put_is_rejected_and_preserves_original_data() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("ow-seg"));
     let client = make_writer(&meta, &transport);
     client.register_local_memory().expect("register");
 
     client.put("key", b"first").expect("first put");
-    client.put("key", b"second").expect("second put");
+    let error = client
+        .put("key", b"second")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
 
     let got = client.get("key").expect("get");
-    assert_eq!(got, b"second", "overwrite must update the stored value");
+    assert_eq!(
+        got, b"first",
+        "duplicate put must preserve the stored value"
+    );
 }
 
 #[test]
@@ -1356,19 +1362,21 @@ fn data_integrity_repeated_pattern() {
 }
 
 #[test]
-fn data_integrity_multiple_overwrites_preserve_latest() {
+fn repeated_duplicate_puts_preserve_first_value() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("ow-int-seg"));
     let client = make_writer(&meta, &transport);
     client.register_local_memory().expect("register");
 
-    for i in 0..10 {
-        client
+    client.put("ow-key", b"iter-0").expect("initial put");
+    for i in 1..10 {
+        let error = client
             .put("ow-key", format!("iter-{i}").as_bytes())
-            .expect("put");
+            .expect_err("duplicate put must fail");
+        assert!(matches!(error, StoreError::Conflict(_)));
     }
     let got = client.get("ow-key").expect("get");
-    assert_eq!(got, b"iter-9", "last overwrite must win");
+    assert_eq!(got, b"iter-0", "first put must remain authoritative");
 }
 
 // ===========================================================================
@@ -1420,23 +1428,25 @@ fn multi_tenant_remove_in_tenant_does_not_affect_other() {
 }
 
 // ===========================================================================
-// Additional stress — overwrite burst, multi-tenant fanout
+// Additional stress — duplicate put burst, multi-tenant fanout
 // ===========================================================================
 
 #[test]
-fn stress_rapid_overwrite_100_times() {
+fn stress_rapid_duplicate_put_100_times() {
     let meta = Arc::new(InMemoryMetadataBackend::new());
     let transport = Arc::new(TestTransport::new("ow-stress-seg"));
     let client = make_writer(&meta, &transport);
     client.register_local_memory().expect("register");
 
-    for i in 0..100 {
-        client
+    client.put("burst-key", b"v0").expect("initial put");
+    for i in 1..100 {
+        let error = client
             .put("burst-key", format!("v{i}").as_bytes())
-            .expect("put");
+            .expect_err("duplicate put must fail");
+        assert!(matches!(error, StoreError::Conflict(_)));
     }
     let got = client.get("burst-key").expect("get");
-    assert_eq!(got, b"v99", "after 100 overwrites latest value wins");
+    assert_eq!(got, b"v0", "duplicate puts must preserve the first value");
 }
 
 #[test]
@@ -1474,4 +1484,28 @@ fn stress_concurrent_multi_tenant_writes() {
             );
         }
     }
+}
+
+#[test]
+fn batch_put_statuses_keep_first_duplicate_and_continue_other_keys() {
+    let meta = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-duplicate-status-seg"));
+    let client = make_writer(&meta, &transport);
+    client.register_local_memory().expect("register");
+
+    let requests = [
+        PutRequest::new("duplicate", b"first"),
+        PutRequest::new("duplicate", b"second"),
+        PutRequest::new("independent", b"third"),
+    ];
+    let statuses = client.batch_put_statuses(&requests);
+
+    assert!(statuses[0].is_ok());
+    assert!(matches!(statuses[1], Err(StoreError::Conflict(_))));
+    assert!(statuses[2].is_ok());
+    assert_eq!(client.get("duplicate").expect("get duplicate"), b"first");
+    assert_eq!(
+        client.get("independent").expect("get independent"),
+        b"third"
+    );
 }

@@ -2958,7 +2958,9 @@ fn cold_overwrite_during_settlement_enqueues_new_backing() {
     let original = wait_for_materialized_cold_backing(&client, key);
 
     let updated = b"replacement payload";
-    client.put(key, updated).unwrap();
+    client
+        .put_object_with_mode(&ObjectRef::new(key), updated, None, false)
+        .unwrap();
     let route = client.query_route(key).unwrap().unwrap();
     let queue = client
         .storage_owner

@@ -4541,7 +4541,10 @@ fn observability_metrics_render_fast_batch_put_stages() {
     let metrics = render_prometheus_metrics();
     assert!(metrics.contains("operation=\"batch_put_stage_rank\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_reserve\",status=\"ok\""));
-    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+    assert!(
+        !metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""),
+        "quota-free batch put should skip the route preload"
+    );
     assert!(metrics.contains("operation=\"batch_put_stage_write\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_route_cas\",status=\"ok\""));
 }
@@ -4591,7 +4594,10 @@ fn observability_metrics_render_fast_batch_put_stages_for_shared_policy() {
     let metrics = render_prometheus_metrics();
     assert!(metrics.contains("operation=\"batch_put_stage_rank\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_reserve\",status=\"ok\""));
-    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+    assert!(
+        !metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""),
+        "quota-free shared-policy batch put should skip the route preload"
+    );
     assert!(metrics.contains("operation=\"batch_put_stage_write\",status=\"ok\""));
     assert!(metrics.contains("operation=\"batch_put_stage_route_cas\",status=\"ok\""));
 }
@@ -8680,6 +8686,9 @@ fn embedded_wrh_query_route_repairs_divergent_authorities_from_old_authority() {
     assert_eq!(stale_route.version, RouteVersion(1));
 
     writer
+        .remove("route-repair-stale-old", false)
+        .expect("remove before recreate should succeed");
+    writer
         .put_with_policy(
             "route-repair-stale-old",
             b"route-repair-stale-old-v2",
@@ -8927,7 +8936,7 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         .register_local_memory()
         .expect("storage memory should register");
 
-    let router = StoreClientBuilder::new(metadata.clone(), "router-hot-batch")
+    let mut router = StoreClientBuilder::new(metadata.clone(), "router-hot-batch")
         .state(ClientLifecycleState::Active)
         .label("pool", "pool-a")
         .label("storage", "false")
@@ -8958,6 +8967,9 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         .expect("reader memory should register");
 
     wait_for_membership_convergence(&[&storage, &router, &reader]);
+
+    let route_directory = Arc::new(CountingRouteDirectory::new(router.route_directory.clone()));
+    router.route_directory = route_directory.clone();
 
     let first = router
         .batch_put(&[
@@ -8999,7 +9011,43 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         ]
     );
 
-    let second = router
+    let route_reads_before = route_directory.get_object_routes_calls();
+    let duplicate_statuses = router.batch_put_statuses(&[
+        PutRequest::new("hot-batch-duplicate", b"first")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+        PutRequest::new("hot-batch-duplicate", b"second")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+        PutRequest::new("hot-batch-independent", b"third")
+            .tenant("tenant-a")
+            .replication(ReplicationPolicy::new().prefer_local(false)),
+    ]);
+    assert!(duplicate_statuses[0].is_ok());
+    assert!(matches!(
+        duplicate_statuses[1],
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(duplicate_statuses[2].is_ok());
+    assert_eq!(
+        route_directory.get_object_routes_calls() - route_reads_before,
+        0,
+        "quota-free duplicate filtering should keep unique items off route lookup"
+    );
+    assert_eq!(
+        reader
+            .get_in_tenant("tenant-a", "hot-batch-duplicate")
+            .expect("reader should see first duplicate payload"),
+        b"first"
+    );
+    assert_eq!(
+        reader
+            .get_in_tenant("tenant-a", "hot-batch-independent")
+            .expect("reader should see independent payload"),
+        b"third"
+    );
+
+    let error = router
         .batch_put(&[
             PutRequest::new("hot-batch-a", b"alpha-1")
                 .tenant("tenant-a")
@@ -9011,8 +9059,8 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
                 .tenant("tenant-a")
                 .replication(ReplicationPolicy::new().prefer_local(false)),
         ])
-        .expect("overwrite batch routed put should succeed");
-    assert_eq!(second.len(), 3);
+        .expect_err("duplicate batch routed put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
 
     let mut buf_a = [0u8; 7];
     let mut buf_b = [0u8; 7];
@@ -9025,13 +9073,13 @@ fn routed_batch_io_works_when_metadata_hot_paths_are_disabled() {
         ])
         .expect("reader batch_get_into should succeed");
     assert_eq!(sizes, vec![7, 7, 7]);
-    assert_eq!(&buf_a, b"alpha-1");
-    assert_eq!(&buf_b, b"beta-11");
-    assert_eq!(&buf_c, b"gamma-1");
+    assert_eq!(&buf_a, b"alpha-0");
+    assert_eq!(&buf_b, b"beta-00");
+    assert_eq!(&buf_c, b"gamma-0");
 }
 
 #[test]
-fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
+fn routed_batch_put_from_returns_conflict_to_the_losing_writer() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
         inner,
@@ -9142,18 +9190,14 @@ fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
         );
         blocking.release_blocked_cas();
 
-        let routes_a = writer_a_result
-            .join()
-            .expect("writer-a thread should join")
-            .expect("writer-a conflict loser should still succeed");
-        let routes_b = writer_b_result
-            .join()
-            .expect("writer-b thread should join")
-            .expect("writer-b conflict loser should still succeed");
-        assert_eq!(routes_a.len(), 1);
-        assert_eq!(routes_b.len(), 1);
-        assert_eq!(routes_a[0].key, routes_b[0].key);
-        assert_eq!(routes_a[0].version, routes_b[0].version);
+        let result_a = writer_a_result.join().expect("writer-a thread should join");
+        let result_b = writer_b_result.join().expect("writer-b thread should join");
+        assert_eq!(result_a.is_ok() as usize + result_b.is_ok() as usize, 1);
+        let conflict = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .expect("one conflict");
+        assert!(matches!(conflict, StoreError::Conflict(_)));
     });
 
     let value = reader
@@ -9166,7 +9210,7 @@ fn routed_batch_put_from_treats_route_conflicts_as_per_key_success() {
 }
 
 #[test]
-fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
+fn routed_batch_put_from_returns_conflict_when_cas_omits_current() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let blocking = Arc::new(BlockingCasMetadataBackend::new(
         inner,
@@ -9283,18 +9327,14 @@ fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
         );
         blocking.release_blocked_cas();
 
-        let routes_a = writer_a_result
-            .join()
-            .expect("writer-a thread should join")
-            .expect("writer-a conflict loser should still succeed after recheck");
-        let routes_b = writer_b_result
-            .join()
-            .expect("writer-b thread should join")
-            .expect("writer-b conflict loser should still succeed after recheck");
-        assert_eq!(routes_a.len(), 1);
-        assert_eq!(routes_b.len(), 1);
-        assert_eq!(routes_a[0].key, routes_b[0].key);
-        assert_eq!(routes_a[0].version, routes_b[0].version);
+        let result_a = writer_a_result.join().expect("writer-a thread should join");
+        let result_b = writer_b_result.join().expect("writer-b thread should join");
+        assert_eq!(result_a.is_ok() as usize + result_b.is_ok() as usize, 1);
+        let conflict = result_a
+            .err()
+            .or_else(|| result_b.err())
+            .expect("one conflict");
+        assert!(matches!(conflict, StoreError::Conflict(_)));
     });
 
     let value = reader
@@ -9307,7 +9347,7 @@ fn routed_batch_put_from_rechecks_active_route_when_conflict_omits_current() {
 }
 
 #[test]
-fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
+fn routed_batch_put_from_rejects_an_existing_route() {
     let inner = Arc::new(InMemoryMetadataBackend::new());
     let metadata: Arc<dyn MetadataBackend> = inner.clone();
     let storage_transport = Arc::new(TestTransport::new(
@@ -9394,7 +9434,7 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
     writer
         .register_buffer(source.as_mut_ptr().cast(), source.len())
         .expect("writer source buffer should register");
-    let routes = writer
+    let error = writer
         .batch_put_from(&[
             PutFromRequest::new(key, source.as_ptr().cast(), source.len()).replication(
                 ReplicationPolicy::new()
@@ -9403,16 +9443,15 @@ fn routed_batch_put_from_uses_bounded_recheck_for_empty_conflict() {
                     .preferred_storage_owner(storage.runtime_id().storage_key()),
             ),
         ])
-        .expect("empty conflict should use bounded recheck to find active route");
+        .expect_err("existing route must reject put");
 
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].version, RouteVersion(1));
-    assert_eq!(empty_conflict_route_directory.bounded_reads(), 1);
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert_eq!(empty_conflict_route_directory.bounded_reads(), 0);
     assert!(
         writer
             .batch_is_exist(&[ObjectRef::new(key)])
             .expect("exist check should succeed")[0],
-        "active route found by bounded conflict recheck must stay visible"
+        "existing active route must stay visible"
     );
 }
 
@@ -11105,7 +11144,7 @@ fn local_only_batch_put_from_uses_registered_batch_write_path() {
     assert_eq!(
         route_directory.get_object_routes_calls(),
         0,
-        "accept-existing batch_put_from should skip the publish-stage route preload"
+        "quota-free create-only batch_put_from should skip route preload"
     );
 
     let metrics = render_prometheus_metrics();
@@ -14701,7 +14740,7 @@ fn dynamic_max_objects_shrink_allows_non_worsening_overwrite() {
     }
 
     client
-        .put("seed-00", b"x")
+        .put_object_with_mode(&ObjectRef::new("seed-00"), b"x", None, false)
         .expect("overwriting an existing object should remain admissible after shrink");
 
     let quota_after_overwrite = metadata
@@ -14815,10 +14854,10 @@ fn namespace_quota_overwrite_uses_committed_delta() {
         .put("key", b"1234")
         .expect("initial put should succeed");
     client
-        .put("key", b"12345")
+        .put_object_with_mode(&ObjectRef::new("key"), b"12345", None, false)
         .expect("same object should grow by one byte within quota");
     let error = client
-        .put("key", b"123456")
+        .put_object_with_mode(&ObjectRef::new("key"), b"123456", None, false)
         .expect_err("same object should fail once growth exceeds remaining quota");
     assert!(matches!(
         error,
@@ -18272,10 +18311,10 @@ fn stale_route_checksum_mismatch_refreshes_to_latest_route() {
         .put(key, b"aaaaaaaa")
         .expect("first overwrite put should succeed");
     let _route_v2 = store
-        .put(key, b"bbbbbbbb")
+        .put_object_with_mode(&ObjectRef::new(key), b"bbbbbbbb", None, false)
         .expect("second overwrite put should succeed");
     let route_v3 = store
-        .put(key, b"cccccccc")
+        .put_object_with_mode(&ObjectRef::new(key), b"cccccccc", None, false)
         .expect("third overwrite put should succeed");
     assert_eq!(
         route_v3.replicas[0].segment_offset, route_v1.replicas[0].segment_offset,
@@ -18389,13 +18428,16 @@ fn stale_route_transport_failure_refreshes_to_republished_route() {
     assert_eq!(route_v1.replicas[0].owner, *store_a.runtime_id());
 
     let route_v2 = writer
-        .put_with_policy(
-            "refresh-route-key",
+        .put_object_with_mode(
+            &ObjectRef::new("refresh-route-key"),
             b"route-b",
-            &ReplicationPolicy::new()
-                .replica_count(1)
-                .prefer_local(false)
-                .preferred_storage_owners([store_b.runtime_id().storage_key()]),
+            Some(
+                &ReplicationPolicy::new()
+                    .replica_count(1)
+                    .prefer_local(false)
+                    .preferred_storage_owners([store_b.runtime_id().storage_key()]),
+            ),
+            false,
         )
         .expect("overwrite route should land on store-b");
     assert_eq!(route_v2.replicas[0].owner, *store_b.runtime_id());
@@ -20868,7 +20910,7 @@ fn single_get_still_returns_not_found_for_missing_key() {
 }
 
 #[test]
-fn batch_put_from_overwrites_stale_route_when_readable_filter_excludes_replica_owner() {
+fn batch_put_from_rejects_stale_route_when_readable_filter_excludes_replica_owner() {
     let metadata = Arc::new(InMemoryMetadataBackend::new());
     let dead_transport = Arc::new(TestTransport::new("stale-overwrite-dead-segment"));
     let writer_transport = Arc::new(dead_transport.peer("stale-overwrite-writer-segment"));
@@ -20935,24 +20977,26 @@ fn batch_put_from_overwrites_stale_route_when_readable_filter_excludes_replica_o
         .expect("new source buffer should register");
 
     let local_policy = ReplicationPolicy::new().prefer_local(true);
-    let new_routes = writer
+    let error = writer
         .batch_put_from(&[PutFromRequest::new(
             "stale-overwrite-key",
             new_source.as_ptr().cast(),
             new_source.len(),
         )
         .replication(local_policy)])
-        .expect("put with stale route should succeed via stale overwrite");
-    assert_eq!(new_routes.len(), 1);
+        .expect_err("stale unreadable route must still reject duplicate put");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    let current = metadata
+        .get_object_route(&initial_routes[0].key)
+        .expect("raw route lookup should succeed")
+        .expect("stale route should remain present");
     assert_eq!(
-        new_routes[0].replicas[0].owner,
-        *writer.runtime_id(),
-        "stale route should be overwritten to point to writer's local storage"
+        current.replicas[0].owner,
+        *dead_store.runtime_id(),
+        "duplicate put must preserve the stale route owner"
     );
-    assert!(
-        new_routes[0].version > initial_routes[0].version,
-        "overwritten route version should be higher than stale version"
-    );
+    assert_eq!(current.version, initial_routes[0].version);
+    mooncake_store_route::update_readable_filter(&namespace, None);
 }
 
 #[test]
@@ -22710,7 +22754,12 @@ fn overwrite_uses_delete_pending_before_releasing_replaced_allocation() {
     };
 
     let replacement = client
-        .put("overwrite-delete-pending", b"fedcba9876543210")
+        .put_object_with_mode(
+            &ObjectRef::new("overwrite-delete-pending"),
+            b"fedcba9876543210",
+            None,
+            false,
+        )
         .expect("replacement put should succeed");
     let replacement_replica = replacement
         .replicas
@@ -23847,3 +23896,263 @@ mod public_placement_rollback_tests;
 mod publication_failure_tests;
 mod readable_filter_baseline_tests;
 mod write_scratch_lifetime_tests;
+
+#[test]
+fn duplicate_put_preserves_original_allocation_without_pending_delete() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("duplicate-put-segment"));
+    let mut local_memory = storage_config_with_bytes(64);
+    local_memory.eviction_poll_interval = Duration::ZERO;
+    let client = StoreClientBuilder::new(metadata, "duplicate-put")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(local_memory)
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    client
+        .register_local_memory()
+        .expect("client memory should register");
+
+    let original = client
+        .put("duplicate-put", b"0123456789abcdef")
+        .expect("original put should succeed");
+    let original_replica = original.replicas.first().expect("original replica");
+    let original_identity = AllocationIdentity {
+        segment_name: original_replica.segment_name.clone(),
+        offset_bytes: original_replica.segment_offset,
+        length_bytes: original_replica.length,
+        allocation_id: original_replica.allocation_id.expect("allocation id"),
+    };
+    let original_allocation = AllocationSpan {
+        segment_name: original_identity.segment_name.clone(),
+        offset_bytes: original_identity.offset_bytes,
+        length_bytes: original_identity.length_bytes,
+    };
+
+    let error = client
+        .put("duplicate-put", b"fedcba9876543210")
+        .expect_err("duplicate put must fail");
+    assert!(matches!(error, StoreError::Conflict(_)));
+    assert!(client
+        .storage_owner
+        .pending_deletes
+        .lock()
+        .entries
+        .is_empty());
+    assert_eq!(
+        client
+            .allocator
+            .lock()
+            .allocation_identity(&original_allocation),
+        Some(original_identity)
+    );
+    assert_eq!(
+        client.get("duplicate-put").expect("read original"),
+        b"0123456789abcdef"
+    );
+}
+
+#[test]
+fn namespace_quota_duplicate_put_is_rejected_before_reservation() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    metadata
+        .put_tenant_policy(
+            &TenantPolicy {
+                scope: TenantPolicyScope::new("tenant-a", None::<String>, None::<String>),
+                spec: TenantPolicySpec {
+                    quota: Some(TenantQuotaPolicy {
+                        max_bytes: Some(5),
+                        max_objects: Some(1),
+                    }),
+                    routing: Some(TenantRoutePolicy {
+                        route_topk: Some(2),
+                    }),
+                    ..TenantPolicySpec::default()
+                },
+                version: 1,
+                updated_at_ms: 10,
+                updated_by: "admin".to_string(),
+            },
+            None,
+        )
+        .expect("tenant quota policy should store");
+    let transport = Arc::new(TestTransport::new("overwrite-quota-segment"));
+    let client = StoreClientBuilder::new(metadata.clone(), "overwrite-quota-client")
+        .tenant("tenant-a")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(10_000)
+        .expect("quota client should build");
+
+    client
+        .put("key", b"1234")
+        .expect("initial put should succeed");
+    let error = client
+        .put("key", b"12345")
+        .expect_err("same object must reject duplicate put");
+    assert!(matches!(error, StoreError::Conflict(_)));
+
+    let quota = metadata
+        .get_tenant_quota_state(&TenantPolicyScope::new(
+            "tenant-a",
+            None::<String>,
+            None::<String>,
+        ))
+        .expect("quota state should load")
+        .expect("quota state should exist");
+    assert_eq!(quota.used_bytes, 4);
+    assert_eq!(quota.used_objects, 1);
+
+    let accounting = metadata
+        .get_tenant_object_accounting(&ObjectKey::new("tenant-a::key"))
+        .expect("object accounting should load")
+        .expect("object accounting should exist");
+    assert_eq!(accounting.committed_length, 4);
+}
+
+#[test]
+fn batch_duplicate_identity_includes_domain_and_object_set() {
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("batch-identity-segment"));
+    let client = StoreClientBuilder::new(metadata, "batch-identity")
+        .state(ClientLifecycleState::Active)
+        .transport(transport)
+        .local_memory(storage_config())
+        .build(test_future_expiry_ms())
+        .expect("client should build");
+    let requests = [
+        PutRequest::new("key", b"a")
+            .tenant("tenant")
+            .domain("domain-a")
+            .object_set("set"),
+        PutRequest::new("key", b"b")
+            .tenant("tenant")
+            .domain("domain-b")
+            .object_set("set"),
+        PutRequest::new("key", b"c")
+            .tenant("tenant")
+            .domain("domain-a")
+            .object_set("other-set"),
+    ];
+    let items = requests
+        .iter()
+        .map(BatchPutItem::from_put_request)
+        .collect::<Vec<_>>();
+
+    client
+        .validate_unique_requests(&items)
+        .expect("distinct domain/object_set identities must be accepted");
+
+    let duplicate = [
+        BatchPutItem::from_put_request(&requests[0]),
+        BatchPutItem::from_put_request(&requests[0]),
+    ];
+    assert!(matches!(
+        client.validate_unique_requests(&duplicate),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn concurrent_single_put_preserves_create_only_and_upsert_semantics() {
+    for upsert in [false, true] {
+        let key = "concurrent-single-put";
+        let object_key = ObjectKey::from_scope(
+            &NamespaceScope::with_defaults(Some("default"), None, None),
+            key,
+        );
+        let metadata = Arc::new(BlockingCasMetadataBackend::new(
+            Arc::new(InMemoryMetadataBackend::new()),
+            &object_key.0,
+        ));
+        let client = Arc::new(
+            StoreClientBuilder::new(metadata.clone(), "concurrent-single-put")
+                .state(ClientLifecycleState::Active)
+                .route_control(RouteControlMode::MetadataOnly)
+                .transport(Arc::new(TestTransport::new("concurrent-single-put")))
+                .local_memory(storage_config())
+                .build(test_future_expiry_ms())
+                .expect("client should build"),
+        );
+        client
+            .register_local_memory()
+            .expect("memory should register");
+        metadata.arm_blocked_cas();
+        let tasks = [b"first".as_slice(), b"other".as_slice()].map(|payload| {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                if upsert {
+                    let buffers = [payload];
+                    let request = MultiBufferPutRequest::new(key, &buffers);
+                    client
+                        .batch_upsert_from_multi_buffers(&[request])
+                        .map(|_| ())
+                } else {
+                    client
+                        .put_request(&PutRequest::new(key, payload))
+                        .map(|_| ())
+                }
+            })
+        });
+        let both_blocked = metadata.wait_until_blocked_count(2, Duration::from_secs(5));
+        metadata.release_blocked_cas();
+        let results = tasks.map(|task| task.join().expect("writer should not panic"));
+        assert!(
+            both_blocked,
+            "both writers must reach CAS before publication"
+        );
+        let winners = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(winners, if upsert { 2 } else { 1 }, "upsert={upsert}");
+        if !upsert {
+            assert!(results
+                .iter()
+                .any(|result| matches!(result, Err(StoreError::Conflict(_)))));
+        }
+        let payload = client.get(key).expect("published payload should read");
+        if !upsert {
+            let winner = results.iter().position(|result| result.is_ok()).unwrap();
+            assert_eq!(payload, [b"first".as_slice(), b"other".as_slice()][winner]);
+        } else {
+            assert!([b"first".as_slice(), b"other".as_slice()].contains(&payload.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn observability_metrics_render_quota_batch_put_route_preload() {
+    let _guard = metrics_test_lock().lock();
+    reset_metrics();
+    let metadata = Arc::new(InMemoryMetadataBackend::new());
+    let transport = Arc::new(TestTransport::new("metrics-quota-batch-segment"));
+    publish_storage_node(
+        &metadata,
+        &transport,
+        "metrics-quota-storage",
+        "metrics-quota-storage-seg",
+        "pool-a",
+    );
+    let writer = StoreClientBuilder::new(metadata.clone(), "metrics-quota-writer")
+        .state(ClientLifecycleState::Active)
+        .label("pool", "pool-a")
+        .label("storage", "false")
+        .transport(transport)
+        .local_memory(storage_config())
+        .namespace_quota(NamespaceQuota::new().max_bytes(1024).max_objects(8))
+        .routed_writes(
+            PlacementPlanner::new(metadata).require_label("storage", "true"),
+            1,
+        )
+        .build(test_future_expiry_ms())
+        .expect("writer build should succeed");
+
+    writer
+        .batch_put(&[
+            PutRequest::new("quota-batch-a", b"left"),
+            PutRequest::new("quota-batch-b", b"right"),
+        ])
+        .expect("quota batch put should succeed");
+
+    let metrics = render_prometheus_metrics();
+    assert!(metrics.contains("operation=\"batch_put_stage_load_routes\",status=\"ok\""));
+}
