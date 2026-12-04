@@ -4,6 +4,7 @@ import warnings
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, List, Optional, Sequence, Tuple, Union
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -442,6 +443,7 @@ class ElasticBuffer:
     _NUM_MAX_INFLIGHT_AGRS = 32
     _NCCL_UNIQUE_ID_WORDS = 32
     _store_collectives: Optional[TCPStoreCollectives] = None
+    _nccl_inplace_membership = False
 
     def __init__(
         self,
@@ -619,6 +621,7 @@ class ElasticBuffer:
         capacity_ranks: Optional[int] = None,
         active_members: Optional[Sequence[int]] = None,
         previous_members: Sequence[int] = (),
+        inplace_membership: bool = False,
         _prepared_membership: bool = False,
         _required_transport: Optional[str] = None,
         _tcp_store_owner: Optional[dist.TCPStore] = None,
@@ -637,7 +640,14 @@ class ElasticBuffer:
         session, even if its owner leaves active membership.
         Existing ranks use ``prepare_membership`` and ``commit_membership`` or
         the synchronous ``set_membership`` wrapper. IBGDA keeps its quiescent
-        transition path. This API does not provide rank-failure recovery.
+        transition path.
+
+        With ``inplace_membership=True``, the initial ranks fill all reserved
+        slots, so ``num_ranks`` equals ``capacity_ranks``. Joining ranks use the
+        same Store namespace and capacity. They pass the survivor set as
+        ``previous_members`` and the target set as ``active_members``.
+        Survivors call ``set_membership(active_members)`` while the new ranks
+        construct their buffers.
         """
         on_xpu = _ep_device_type() == "xpu"
         if not allow_multiple_reduction:
@@ -673,13 +683,27 @@ class ElasticBuffer:
             raise ValueError("invalid Store namespace, timeout, or previous members")
         if tcp_store_group is None:
             raise RuntimeError("ElasticBuffer.create_elastic requires a TCPStore.")
+        if inplace_membership:
+            members.sort()
+            previous.sort()
+            if _prepared_membership or (not previous and num_ranks != capacity):
+                raise ValueError(
+                    "initial in-place NCCL ranks must fill all reserved slots"
+                )
+            if previous and not (set(previous) < set(members) and rank not in previous):
+                raise ValueError(
+                    "a joining rank needs the old survivor set and the target membership"
+                )
         planned_scaling = (
             capacity_ranks is not None or active_members is not None or bool(previous)
         )
         self = cls.__new__(cls)
         self.group = None
-        self.rank_idx = members.index(rank)
-        self.num_ranks = len(members)
+        self.rank_idx, self.num_ranks, self._nccl_inplace_membership = (
+            (rank, capacity, True)
+            if inplace_membership
+            else (members.index(rank), len(members), False)
+        )
         self._device_index = _current_device_index()
         self._planned_scaling = planned_scaling
         self._capacity_ranks = capacity
@@ -713,7 +737,7 @@ class ElasticBuffer:
         self.use_fp8_dispatch = use_fp8_dispatch
         self._store_collectives = TCPStoreCollectives(
             self._tcp_store,
-            self.rank_idx,
+            members.index(rank),
             len(members),
             store_namespace,
             store_timeout_secs,
@@ -738,16 +762,20 @@ class ElasticBuffer:
         (
             self.num_scaleout_ranks,
             self.num_scaleup_ranks,
-        ) = cls._calculate_logical_domain_size(num_ranks, allow_hybrid_mode)
+        ) = cls._calculate_logical_domain_size(self.num_ranks, allow_hybrid_mode)
         self.scaleout_rank_idx = self.rank_idx // self.num_scaleup_ranks
         self.scaleup_rank_idx = self.rank_idx % self.num_scaleup_ranks
         self.num_rdma_ranks, self.num_nvlink_ranks = (
-            cls._calculate_physical_domain_size(num_ranks)
+            cls._calculate_physical_domain_size(self.num_ranks)
         )
         self.backend = None
         self._generation: Optional[Tuple[int, ...]] = None
 
         from mooncake import ep
+
+        if inplace_membership:
+            self._initialize_nccl_inplace(ep, previous)
+            return self
 
         if previous and _required_transport is None:
             required_key = self._membership_transition_key(
@@ -1460,6 +1488,8 @@ class ElasticBuffer:
         ep: Any,
         nccl_unique_id: List[int],
         init_status_callback: Optional[Any] = None,
+        *,
+        is_nccl_inplace_joiner: bool = False,
     ):
         args = (
             self._transport_rank,
@@ -1481,10 +1511,17 @@ class ElasticBuffer:
             self.num_gpu_timeout_secs,
             self.transport,
             nccl_unique_id,
-            self._members,
+            list(range(self._capacity_ranks))
+            if self._nccl_inplace_membership
+            else self._members,
         )
         if _ep_device_type() == "xpu":
             return ep.ElasticBuffer(*args, stream_ptr=_native_current_stream_ptr())
+        if self._nccl_inplace_membership:
+            inplace_config = ep.NcclInplaceConfig(
+                self.num_nvlink_ranks, is_nccl_inplace_joiner
+            )
+            return ep.ElasticBuffer(*args, init_status_callback, inplace_config)
         if init_status_callback is None:
             return ep.ElasticBuffer(*args)
         return ep.ElasticBuffer(*args, init_status_callback)
@@ -1634,15 +1671,184 @@ class ElasticBuffer:
             )
         self.set_membership(target, store_namespace)
 
+    def _inplace_collectives(self, operation, members):
+        slots = ",".join(map(str, members))
+        return TCPStoreCollectives(
+            clone_tcp_store(self._tcp_store),
+            members.index(self._transport_rank),
+            len(members),
+            f"{self._store_namespace}/inplace/{operation}/{slots}",
+            self._store_timeout_secs,
+        )
+
+    def _publish_inplace_membership(self, members, collectives, generation):
+        self._members = members
+        self._store_collectives = collectives
+        self._generation = generation
+        active = set(members)
+        self._active_ranks = torch.tensor(
+            [int(rank in active) for rank in range(self._capacity_ranks)],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        self._active_ranks_ready = None
+        torch.cuda.synchronize()
+        collectives.barrier("inplace-membership-ready")
+        self._active = True
+
+    def _check_inplace_status(self, collectives, operation, error):
+        errors = collectives.all_gather(operation, error)
+        error = next((value for value in errors if value is not None), None)
+        if error is not None:
+            raise RuntimeError(f"{operation}: {error}")
+
+    def _nccl_grow_rendezvous(self, previous, target):
+        collectives = self._inplace_collectives("grow", target)
+        plan = (
+            tuple(previous),
+            tuple(target),
+            self.num_bytes,
+            self.num_nvlink_ranks,
+            self.allow_hybrid_mode,
+            self.num_allocated_qps,
+        )
+        if any(
+            view != plan for view in collectives.all_gather("inplace-grow-plan", plan)
+        ):
+            raise RuntimeError(
+                "in-place NCCL ranks disagree on the grow plan or layout"
+            )
+        leader = previous[0]
+        result = None
+        if self._transport_rank == leader:
+            try:
+                # The NCCL admission ID can be reused. Give each grow a new
+                # Store namespace and handle generation.
+                result = (self.runtime.create_nccl_admission_id(), uuid4().hex, None)
+            except Exception as exc:
+                result = (None, None, str(exc))
+        admission_id, generation, error = collectives.broadcast(
+            "inplace-nccl-admission-id", result, root=target.index(leader)
+        )
+        if error is not None:
+            raise RuntimeError(f"NCCL admission ID creation failed: {error}")
+        return (
+            self._inplace_collectives(f"grow/{generation}", target),
+            admission_id,
+            tuple(bytes.fromhex(generation)),
+        )
+
+    def _initialize_nccl_inplace(self, ep, previous):
+        if self.requested_transport not in {"auto", "nccl"}:
+            raise RuntimeError("in-place membership requires the NCCL transport")
+        self.transport = "nccl"
+        if previous:
+            self._grow_nccl_inplace(previous, self._members, ep=ep)
+            return
+
+        self._select_store_transport(ep, required_transport="nccl")
+        unique_id = self._exchange_nccl_unique_id_from_store(ep)
+        status = self._inplace_collectives("initial-status", self._members)
+        with torch.cuda.device(self._device_index):
+            self.runtime = self._construct_capacity_runtime(
+                ep, unique_id, _make_nccl_init_status_callback(status)
+            )
+            self._refresh_topology_from_runtime()
+            self._publish_inplace_membership(
+                self._members, self._store_collectives, tuple(unique_id)
+            )
+
+    def _grow_nccl_inplace(self, previous, target, *, ep=None):
+        joining = ep is not None
+        with torch.cuda.device(self._device_index):
+            torch.cuda.synchronize()
+            collectives, admission_id, generation = self._nccl_grow_rendezvous(
+                previous, target
+            )
+            error = None
+            if joining:
+                try:
+                    self.runtime = self._construct_capacity_runtime(
+                        ep, admission_id, bool, is_nccl_inplace_joiner=True
+                    )
+                except Exception as exc:
+                    error = str(exc)
+            self._check_inplace_status(collectives, "inplace-joiner-setup", error)
+
+            self._active = False
+            try:
+                if joining:
+                    self.runtime.nccl_joiner_ready()
+                else:
+                    self.runtime.grow_nccl_inplace(
+                        admission_id, sorted(set(target) - set(previous))
+                    )
+            except Exception as exc:
+                error = str(exc)
+            self._check_inplace_status(collectives, "inplace-nccl-grow", error)
+            self._refresh_topology_from_runtime()
+            self._publish_inplace_membership(target, collectives, generation)
+
     def set_membership(
-        self, active_members: Sequence[int], store_namespace: str
+        self, active_members: Sequence[int], store_namespace: str = ""
     ) -> None:
-        """Synchronously commit a planned transition; NCCL prepares first."""
-        if self.transport == "nccl":
+        """Synchronously change membership to the target stable slots.
+
+        In-place NCCL uses the buffer's Store namespace. Pause dispatch and
+        combine at a round boundary before calling. Every surviving rank passes
+        the same target list, including its own slot. Failed ranks can be absent.
+        For grow, new ranks call ``create_elastic`` with the old and target lists
+        as ``previous_members`` and ``active_members``. To remove and add slots,
+        shrink first, then grow.
+
+        For other membership changes, pass a fresh ``store_namespace``.
+        """
+        if self.transport != "nccl":
+            self._set_membership_ibgda(active_members, store_namespace)
+            return
+        if not self._nccl_inplace_membership:
             prepared = self.prepare_membership(active_members, store_namespace)
             self.commit_membership(prepared)
             return
-        self._set_membership_ibgda(active_members, store_namespace)
+
+        if not self._active or self.runtime is None:
+            raise RuntimeError(
+                "set_membership() requires an active in-place NCCL buffer"
+            )
+        old_members, target, _, leaving, joining = resolve_membership_transition(
+            self._members,
+            sorted(active_members),
+            self._capacity_ranks,
+        )
+        if self._transport_rank not in target:
+            raise ValueError("active_members must include the local stable slot")
+        if leaving and joining:
+            raise ValueError("shrink and grow require separate membership changes")
+        if joining:
+            self._grow_nccl_inplace(old_members, target)
+            return
+        if not leaving:
+            return
+
+        collectives = self._inplace_collectives(f"shrink/{self._generation}", target)
+        with torch.cuda.device(self._device_index):
+            torch.cuda.synchronize()
+            old_view = tuple(old_members)
+            if any(
+                view != old_view
+                for view in collectives.all_gather("inplace-shrink-ready", old_view)
+            ):
+                raise RuntimeError("survivors disagree on the old NCCL membership")
+            self._active = False
+            error = None
+            try:
+                self.runtime.shrink_nccl_inplace(leaving)
+            except Exception as exc:
+                error = str(exc)
+            self._check_inplace_status(collectives, "inplace-nccl-shrink", error)
+            self._publish_inplace_membership(
+                target, collectives, (*self._generation, -1)
+            )
 
     def prepare_membership(
         self, active_members: Sequence[int], store_namespace: str
@@ -1659,6 +1865,8 @@ class ElasticBuffer:
             raise RuntimeError(
                 "overlapped membership preparation currently requires NCCL"
             )
+        if self._nccl_inplace_membership:
+            raise RuntimeError("in-place NCCL buffers use set_membership()")
         if not self._planned_scaling or not self._active:
             raise RuntimeError(
                 "prepare_membership() requires an active capacity-aware Store buffer"
@@ -1981,6 +2189,8 @@ class ElasticBuffer:
             _synchronize_device()
 
     def update_ep_member(self) -> None:
+        if self._nccl_inplace_membership:
+            raise RuntimeError("in-place NCCL buffers use set_membership()")
         if self._planned_scaling:
             raise RuntimeError(
                 "capacity-aware buffers use set_membership() for planned changes"
