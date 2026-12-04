@@ -32,6 +32,7 @@
 #include "adxl_compat.h"
 
 #include "transport/transport.h"
+#include "transport/ascend_transport/ascend_direct_transport/hal_local_copy.h"
 #include "transfer_metadata.h"
 
 namespace mooncake {
@@ -143,7 +144,8 @@ class TransferExecutorBase {
     bool resolveLocalCopyDestinations(
         const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
         const std::vector<Transport::Slice*>& slice_list,
-        std::vector<void*>& dest_addrs, void* acl_context = nullptr);
+        std::vector<void*>& dest_addrs, void* acl_context = nullptr,
+        int32_t device_id = -1);
 
     // Async executor waits until every submitted task has finished and the
     // query thread has returned from its follow-up Disconnect. The sync
@@ -201,10 +203,15 @@ class TransferExecutorBase {
 
     void rollbackRegisteredMem(
         void* addr, const std::vector<EngineMemHandle>& registered_mem_handles);
+    void pinHostMemoryForEngines(void* addr, size_t length,
+                                 const std::vector<size_t>& engine_indices);
+    void releaseHostPinsLocked(void* addr);
+    void releaseAllHostPins();
     // Polls device-copy groups until none remain. Call only after every
     // Copy() counted in transfer_lifecycle_state_ has returned.
     void drainLocalCopies();
     std::map<void*, std::vector<EngineMemHandle>> addr_to_mem_handles_;
+    std::map<void*, std::vector<HostPinHandle>> addr_to_host_pins_;
 };
 
 }  // namespace mooncake

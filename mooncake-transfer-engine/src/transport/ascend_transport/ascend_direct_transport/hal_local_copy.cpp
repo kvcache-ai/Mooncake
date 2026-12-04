@@ -39,6 +39,13 @@ constexpr int32_t kDrvErrorBusy = 13;
 constexpr int32_t kDrvErrorWaitTimeout = 16;
 constexpr int32_t kDrvErrorNotSupport = 0xFFFE;
 
+constexpr uint32_t kDvMemUserMalloc = 0x0080U;
+constexpr uint32_t kDvMemUserRegister = 0x0100U;
+constexpr uint32_t kHalMemRegisterHostPinned = 0x20000000U;  // 1U << 29
+constexpr uint32_t kAclHostRegisterMapped = 0U;
+constexpr uint32_t kAclHostRegPinned = 0x10000000U;
+constexpr int32_t kAclErrorHostMemAlreadyRegistered = 507910;
+
 constexpr uint32_t kDefaultParallelShards = 6U;
 constexpr size_t kMinOpsForParallel = 256U;
 constexpr size_t kMinOpsPerShard = 128U;
@@ -288,6 +295,16 @@ struct alignas(64) StarsSqe {
 };
 static_assert(sizeof(StarsSqe) == 64, "StarsSqe must be 64 bytes");
 
+struct HalDvAttribute {
+    uint32_t memType;
+    uint32_t resv1;
+    uint32_t resv2;
+    uint32_t devId;
+    uint32_t pageSize;
+    uint32_t resv[8];
+};
+static_assert(sizeof(HalDvAttribute) == 52, "HalDvAttribute size mismatch");
+
 struct HalApiOps {
     int32_t (*jetty_create)(uint32_t, HalAsyncDmaJettyCreateIn*,
                             HalAsyncDmaJettyCreateOut*) = nullptr;
@@ -311,6 +328,10 @@ struct HalApiOps {
     int32_t (*cq_report_recv)(uint32_t, HalReportRecvInfo*) = nullptr;
     int32_t (*mem_alloc)(void**, size_t, uint64_t) = nullptr;
     int32_t (*mem_free)(void*) = nullptr;
+    int32_t (*mem_get_attr)(uint64_t, HalDvAttribute*) = nullptr;
+    int32_t (*host_register)(void*, uint64_t, uint32_t, uint32_t,
+                             void**) = nullptr;
+    int32_t (*host_unregister)(void*, uint32_t) = nullptr;
 
     int32_t (*memcpy_batch)(uint64_t*, uint64_t*, size_t*, size_t) = nullptr;
 };
@@ -322,6 +343,10 @@ struct RuntimeStreamOps {
     int32_t (*acl_stream_get_id)(void*, int32_t*) = nullptr;
     int32_t (*acl_ctx_get)(void**) = nullptr;
     int32_t (*acl_ctx_set)(void*) = nullptr;
+    int32_t (*acl_get_device)(int32_t*) = nullptr;
+    int32_t (*acl_host_register_v2)(void*, uint64_t, uint32_t) = nullptr;
+    int32_t (*acl_host_register)(void*, uint64_t, uint32_t, void**) = nullptr;
+    int32_t (*acl_host_unregister)(void*) = nullptr;
     int32_t (*rt_stream_get_sqid)(const void*, uint32_t*) = nullptr;
     int32_t (*rt_stream_get_cqid)(const void*, uint32_t*, uint32_t*) = nullptr;
 };
@@ -404,6 +429,18 @@ const RuntimeStreamOps* ResolveRuntimeStreamOps() {
         ldr.rt_ops.acl_ctx_set =
             LoadSymWithFallback<decltype(ldr.rt_ops.acl_ctx_set)>(
                 ldr.acl_handle, "aclrtSetCurrentContext");
+        ldr.rt_ops.acl_get_device =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_get_device)>(
+                ldr.acl_handle, "aclrtGetDevice");
+        ldr.rt_ops.acl_host_register_v2 =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_host_register_v2)>(
+                ldr.acl_handle, "aclrtHostRegisterV2");
+        ldr.rt_ops.acl_host_register =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_host_register)>(
+                ldr.acl_handle, "aclrtHostRegister");
+        ldr.rt_ops.acl_host_unregister =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_host_unregister)>(
+                ldr.acl_handle, "aclrtHostUnregister");
         ldr.rt_ops.rt_stream_get_sqid =
             LoadSymWithFallback<decltype(ldr.rt_ops.rt_stream_get_sqid)>(
                 ldr.rt_handle, "rtStreamGetSqid");
@@ -460,6 +497,13 @@ const HalApiOps* ResolveHalOps() {
                 ldr.handle, "halMemAlloc");
             ldr.ops.mem_free = LoadSym<decltype(ldr.ops.mem_free)>(
                 ldr.handle, "halMemFree");
+            ldr.ops.mem_get_attr = LoadSym<decltype(ldr.ops.mem_get_attr)>(
+                ldr.handle, "drvMemGetAttribute");
+            ldr.ops.host_register = LoadSym<decltype(ldr.ops.host_register)>(
+                ldr.handle, "halHostRegister");
+            ldr.ops.host_unregister =
+                LoadSym<decltype(ldr.ops.host_unregister)>(
+                    ldr.handle, "halHostUnregister");
 
             ldr.ops.memcpy_batch = LoadSym<decltype(ldr.ops.memcpy_batch)>(
                 ldr.handle, "halMemcpyBatch");
@@ -1417,7 +1461,7 @@ HalCopyStatus HalLocalCopyEngine::CopySync(
 }
 
 HalCopyStatus HalLocalCopyEngine::CopyWithUbDma(
-    int32_t device_id, adxl::LocalCopyDirection /*direction*/,
+    int32_t device_id, adxl::LocalCopyDirection direction,
     adxl::TransferOp operation, const std::vector<adxl::TransferOpDesc>& op_descs,
     int32_t timeout_ms, bool strict_mode) {
     const HalApiOps* ops = ResolveHalOps();
@@ -1427,6 +1471,37 @@ HalCopyStatus HalLocalCopyEngine::CopyWithUbDma(
             return HalCopyStatus::kFailed;
         }
         return HalCopyStatus::kUnsupported;
+    }
+
+    // Pre-check host pointers via drvMemGetAttribute before invoking
+    // halAsyncDmaWqeConvert so unregistered user-malloc/mmap memory
+    // (DV_MEM_USER_MALLOC=128) cleanly falls back without triggering driver
+    // trs_err logs or partial parallel shard execution.
+    if (ops->mem_get_attr != nullptr && !op_descs.empty()) {
+        const bool is_read = (operation == adxl::READ);
+        const bool host_is_src = (direction == adxl::LOCAL_COPY_H2D);
+        auto host_va_of = [is_read, host_is_src](
+                              const adxl::TransferOpDesc& desc) -> uint64_t {
+            const uint64_t src = is_read ? desc.remote_addr : desc.local_addr;
+            const uint64_t dst = is_read ? desc.local_addr : desc.remote_addr;
+            return host_is_src ? src : dst;
+        };
+        const uint64_t first_host_va = host_va_of(op_descs.front());
+        const uint64_t last_host_va = host_va_of(op_descs.back());
+        const uint64_t check_vas[2] = {first_host_va, last_host_va};
+        const size_t check_cnt = (last_host_va == first_host_va) ? 1U : 2U;
+        for (size_t i = 0U; i < check_cnt; ++i) {
+            HalDvAttribute attr{};
+            if (ops->mem_get_attr(check_vas[i], &attr) == kDrvErrorNone &&
+                attr.memType == kDvMemUserMalloc) {
+                LOG_FIRST_N(WARNING, 3)
+                    << "HAL UBDMA skipped unregistered host mem "
+                       "(DV_MEM_USER_MALLOC=128) dev="
+                    << device_id << " va=0x" << std::hex << check_vas[i]
+                    << std::dec << ", falling back to ACL stream copy";
+                return HalCopyStatus::kUnregisteredMem;
+            }
+        }
     }
 
     const RuntimeStreamOps* r_ops = ResolveRuntimeStreamOps();
@@ -1465,6 +1540,195 @@ HalCopyStatus HalLocalCopyEngine::CopyWithHalBatch(
         [ops, operation, &op_descs](Slot& slot, size_t begin, size_t end) {
             return slot.RunHalBatch(ops, operation, op_descs, begin, end);
         });
+}
+
+bool EnsureHostMemoryPinned(void* addr, uint64_t length, void* acl_context,
+                            int32_t device_id, HostPinHandle* out_handle) {
+    if (out_handle != nullptr) {
+        *out_handle = HostPinHandle{};
+    }
+    if (addr == nullptr || length == 0U) {
+        return false;
+    }
+
+    const HalApiOps* hal_ops = ResolveHalOps();
+    const RuntimeStreamOps* rt_ops = ResolveRuntimeStreamOps();
+    const uint64_t va = reinterpret_cast<uint64_t>(addr);
+
+    // If driver reports this VA is already SVM-managed (e.g. aclrtMallocHost ->
+    // DV_MEM_LOCK_HOST, or device memory -> DV_MEM_LOCK_DEV), HAL UB DMA
+    // already accepts it natively and halHostRegister(HOST_PINNED) is invalid.
+    if (hal_ops != nullptr && hal_ops->mem_get_attr != nullptr) {
+        HalDvAttribute attr{};
+        if (hal_ops->mem_get_attr(va, &attr) == kDrvErrorNone &&
+            attr.memType != kDvMemUserMalloc &&
+            attr.memType != kDvMemUserRegister) {
+            return true;
+        }
+    }
+
+    void* saved_ctx = nullptr;
+    bool ctx_changed = false;
+    void* target_ctx = acl_context;
+    if (rt_ops != nullptr && rt_ops->acl_ctx_get != nullptr) {
+        if (rt_ops->acl_ctx_get(&saved_ctx) != 0) {
+            saved_ctx = nullptr;
+        }
+        if (target_ctx == nullptr) {
+            target_ctx = saved_ctx;
+        }
+    }
+    if (target_ctx != nullptr && rt_ops != nullptr &&
+        rt_ops->acl_ctx_set != nullptr && saved_ctx != target_ctx &&
+        rt_ops->acl_ctx_set(target_ctx) == 0) {
+        ctx_changed = true;
+    }
+    auto restore_ctx = [&]() {
+        if (ctx_changed && saved_ctx != nullptr && rt_ops != nullptr &&
+            rt_ops->acl_ctx_set != nullptr) {
+            (void)rt_ops->acl_ctx_set(saved_ctx);
+        }
+    };
+
+    int32_t target_dev = device_id;
+    if (target_dev < 0 && rt_ops != nullptr &&
+        rt_ops->acl_get_device != nullptr) {
+        if (rt_ops->acl_get_device(&target_dev) != 0) {
+            target_dev = -1;
+        }
+    }
+
+    bool attempted = false;
+    int32_t v2_ret = -1;
+    int32_t hal_ret = -1;
+    int32_t v1_ret = -1;
+
+    // 1. Preferred: aclrtHostRegisterV2(ACL_HOST_REG_PINNED).
+    // Uses the current ACL context's driver device ID (honors
+    // ASCEND_RT_VISIBLE_DEVICES) and on SVM v3/UB invokes svm_dma_register
+    // directly without consuming device VA / SMM page tables.
+    if (rt_ops != nullptr && rt_ops->acl_host_register_v2 != nullptr) {
+        attempted = true;
+        v2_ret = rt_ops->acl_host_register_v2(addr, length, kAclHostRegPinned);
+        if (v2_ret == kAclErrorHostMemAlreadyRegistered) {
+            restore_ctx();
+            return true;
+        }
+        if (v2_ret == 0) {
+            // Verify driver actually registered the VA (older CANN runtimes
+            // without driver pin support only record PINNED in a runtime
+            // software table without calling halHostRegister).
+            bool driver_registered = true;
+            if (hal_ops != nullptr && hal_ops->mem_get_attr != nullptr) {
+                HalDvAttribute verify_attr{};
+                if (hal_ops->mem_get_attr(va, &verify_attr) == kDrvErrorNone &&
+                    verify_attr.memType == kDvMemUserMalloc) {
+                    driver_registered = false;
+                }
+            }
+            if (driver_registered) {
+                if (out_handle != nullptr) {
+                    out_handle->addr = addr;
+                    out_handle->acl_context = target_ctx;
+                    out_handle->device_id = target_dev;
+                    out_handle->backend = HostPinBackend::kAcl;
+                }
+                restore_ctx();
+                return true;
+            }
+            if (rt_ops->acl_host_unregister != nullptr) {
+                (void)rt_ops->acl_host_unregister(addr);
+            }
+            v2_ret = -2;  // software-only pin; fall through to driver register
+        }
+    }
+
+    // 2. Fallback: direct halHostRegister(MEM_REGISTER_HOST_PINNED).
+    if (hal_ops != nullptr && hal_ops->host_register != nullptr &&
+        target_dev >= 0) {
+        attempted = true;
+        hal_ret = hal_ops->host_register(
+            addr, length, kHalMemRegisterHostPinned,
+            static_cast<uint32_t>(target_dev), nullptr);
+        if (hal_ret == kDrvErrorBusy) {
+            restore_ctx();
+            return true;
+        }
+        if (hal_ret == kDrvErrorNone) {
+            if (out_handle != nullptr) {
+                out_handle->addr = addr;
+                out_handle->acl_context = target_ctx;
+                out_handle->device_id = target_dev;
+                out_handle->backend = HostPinBackend::kHal;
+            }
+            restore_ctx();
+            return true;
+        }
+    }
+
+    // 3. Last resort: aclrtHostRegister(ACL_HOST_REGISTER_MAPPED).
+    if (rt_ops != nullptr && rt_ops->acl_host_register != nullptr) {
+        attempted = true;
+        void* dev_ptr = nullptr;
+        v1_ret = rt_ops->acl_host_register(addr, length, kAclHostRegisterMapped,
+                                           &dev_ptr);
+        if (v1_ret == kAclErrorHostMemAlreadyRegistered) {
+            restore_ctx();
+            return true;
+        }
+        if (v1_ret == 0) {
+            if (out_handle != nullptr) {
+                out_handle->addr = addr;
+                out_handle->acl_context = target_ctx;
+                out_handle->device_id = target_dev;
+                out_handle->backend = HostPinBackend::kAcl;
+            }
+            restore_ctx();
+            return true;
+        }
+    }
+
+    restore_ctx();
+    if (attempted) {
+        LOG(WARNING) << "Failed to pin-register host memory addr=" << addr
+                     << " length=" << length << " dev=" << target_dev
+                     << " acl_v2_ret=" << v2_ret << " hal_ret=" << hal_ret
+                     << " acl_v1_ret=" << v1_ret;
+    }
+    return false;
+}
+
+void ReleaseHostMemoryPin(const HostPinHandle& handle) {
+    if (!handle.owned() || handle.addr == nullptr) {
+        return;
+    }
+    if (handle.backend == HostPinBackend::kHal) {
+        const HalApiOps* hal_ops = ResolveHalOps();
+        if (hal_ops != nullptr && hal_ops->host_unregister != nullptr &&
+            handle.device_id >= 0) {
+            (void)hal_ops->host_unregister(
+                handle.addr, static_cast<uint32_t>(handle.device_id));
+        }
+        return;
+    }
+    const RuntimeStreamOps* rt_ops = ResolveRuntimeStreamOps();
+    if (rt_ops == nullptr || rt_ops->acl_host_unregister == nullptr) {
+        return;
+    }
+    void* saved_ctx = nullptr;
+    bool ctx_changed = false;
+    if (handle.acl_context != nullptr && rt_ops->acl_ctx_get != nullptr &&
+        rt_ops->acl_ctx_set != nullptr) {
+        (void)rt_ops->acl_ctx_get(&saved_ctx);
+        if (saved_ctx != handle.acl_context &&
+            rt_ops->acl_ctx_set(handle.acl_context) == 0) {
+            ctx_changed = true;
+        }
+    }
+    (void)rt_ops->acl_host_unregister(handle.addr);
+    if (ctx_changed && saved_ctx != nullptr) {
+        (void)rt_ops->acl_ctx_set(saved_ctx);
+    }
 }
 
 }  // namespace mooncake

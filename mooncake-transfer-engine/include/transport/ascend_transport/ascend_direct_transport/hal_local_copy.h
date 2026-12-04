@@ -42,6 +42,42 @@ enum class HalCopyStatus {
     kFailed,
 };
 
+enum class HostPinBackend : uint8_t {
+    kNone = 0,
+    kAcl = 1,
+    kHal = 2,
+};
+
+struct HostPinHandle {
+    void* addr = nullptr;
+    void* acl_context = nullptr;
+    int32_t device_id = -1;
+    HostPinBackend backend = HostPinBackend::kNone;
+
+    bool owned() const { return backend != HostPinBackend::kNone; }
+};
+
+// Ensures a non-SVM host memory range [addr, addr + length) is DMA-pinned /
+// registered on the device bound to `acl_context` (or `device_id`) so that
+// halAsyncDmaWqeConvert sees DV_MEM_USER_REGISTER instead of DV_MEM_USER_MALLOC
+// (mem_type=128).
+//
+// Prefers ACL_HOST_REG_PINNED (aclrtHostRegisterV2) / MEM_REGISTER_HOST_PINNED
+// (halHostRegister) which only pins and registers the URMA local segment
+// without consuming device VA / SMM page tables, falling back to
+// aclrtHostRegister(ACL_HOST_REGISTER_MAPPED) only when pinned registration is
+// unavailable.
+//
+// Returns true if the address is usable by HAL UB DMA (already SVM/registered,
+// or newly registered — in which case `out_handle->owned()` is true and the
+// caller must pair it with ReleaseHostMemoryPin). Returns false if
+// registration was attempted and failed (or HAL/ACL symbols are unavailable).
+bool EnsureHostMemoryPinned(void* addr, uint64_t length, void* acl_context,
+                            int32_t device_id, HostPinHandle* out_handle);
+
+// Releases a pin previously acquired by EnsureHostMemoryPinned.
+void ReleaseHostMemoryPin(const HostPinHandle& handle);
+
 // Pure-Host HAL local H2D/D2H batch copy engine for Ascend A5.
 // Supports two HAL paths:
 //  - kUbDma: allocates standalone TS SQ/CQ + UB DMA Jettys directly via
