@@ -213,7 +213,7 @@ void ClassicRdmaCongestionControl::prepare(Transport::Slice *slice,
     rebind(slice, route(peer_nic_path));
 }
 
-void ClassicRdmaCongestionControl::prepare(SliceList &slices,
+void ClassicRdmaCongestionControl::prepare(const RdmaPendingSlices &slices,
                                            const std::string &peer_nic_path) {
     if (!enabled() || slices.empty()) return;
     auto *next_route = static_cast<RouteState *>(
@@ -261,7 +261,7 @@ void ClassicRdmaCongestionControl::retireEndpoint(
     state->endpoint.store(nullptr, std::memory_order_release);
 }
 
-size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
+size_t ClassicRdmaCongestionControl::gate(RdmaPendingSlices &queued) {
     if (!enabled() || queued.empty()) return queued.size();
     size_t admitted_count = 0;
     size_t cursor = 0;
@@ -1098,9 +1098,8 @@ void WorkerPool::resetContextBreaker(bool context_active) {
     context_.set_active(context_active);
 }
 
-void WorkerPool::trackPostedSlices(
-    const std::vector<Transport::Slice *> &slice_list, size_t first,
-    size_t count) {
+void WorkerPool::trackPostedSlices(const RdmaPendingSlices &slice_list,
+                                   size_t first, size_t count) {
     if (!globalConfig().track_rdma_posted_slices) return;
 
     std::lock_guard<std::mutex> lock(posted_slices_mutex_);
@@ -1108,9 +1107,8 @@ void WorkerPool::trackPostedSlices(
         posted_slices_.insert(slice_list[i]);
 }
 
-void WorkerPool::untrackPostedSlices(
-    const std::vector<Transport::Slice *> &slice_list, size_t first,
-    size_t count) {
+void WorkerPool::untrackPostedSlices(const RdmaPendingSlices &slice_list,
+                                     size_t first, size_t count) {
     if (!globalConfig().track_rdma_posted_slices) return;
 
     std::lock_guard<std::mutex> lock(posted_slices_mutex_);
@@ -1184,9 +1182,8 @@ void WorkerPool::performPostSend(int thread_id) {
     // problem. Move queued work to another local RNIC while preserving the
     // already selected peer rail.
     if (!context_.active()) {
-        auto local_slice_queue_clone = local_slice_queue;
-        local_slice_queue.clear();
-        for (auto &entry : local_slice_queue_clone) {
+        auto detached_queue = std::exchange(local_slice_queue, {});
+        for (auto &entry : detached_queue) {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
             if (adaptive_congestion_control_.enabled()) {
                 const auto local_nic_path = context_.nicPath();
@@ -1197,7 +1194,8 @@ void WorkerPool::performPostSend(int thread_id) {
                         TaskCongestionReason::kNoUsablePath);
             }
 #endif
-            redispatch(entry.second, thread_id, true);
+            SliceList slices(entry.second.begin(), entry.second.end());
+            redispatch(slices, thread_id, true);
         }
         return;
     }
@@ -1208,11 +1206,12 @@ void WorkerPool::performPostSend(int thread_id) {
         redispatch_counter_.load(std::memory_order_relaxed)) {
         tl_redispatch_counter =
             redispatch_counter_.load(std::memory_order_relaxed);
-        auto local_slice_queue_clone = local_slice_queue;
-        local_slice_queue.clear();
+        auto detached_queue = std::exchange(local_slice_queue, {});
         bool handoff_to_local_worker = !context_.active();
-        for (auto &entry : local_slice_queue_clone)
-            redispatch(entry.second, thread_id, handoff_to_local_worker);
+        for (auto &entry : detached_queue) {
+            SliceList slices(entry.second.begin(), entry.second.end());
+            redispatch(slices, thread_id, handoff_to_local_worker);
+        }
         return;
     }
 

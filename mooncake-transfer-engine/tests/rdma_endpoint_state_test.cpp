@@ -245,8 +245,8 @@ class WorkerPoolTestPeer {
         WorkerPool &pool, const std::string &path) {
         const auto &queue = pool.collective_slice_queue_[0];
         auto entry = queue.find(path);
-        return entry == queue.end() ? std::vector<Transport::Slice *>{}
-                                    : entry->second;
+        if (entry == queue.end()) return {};
+        return {entry->second.begin(), entry->second.end()};
     }
 
     static uint64_t lastPollTs(const WorkerPool &pool) {
@@ -332,7 +332,7 @@ class RdmaEndPointTestPeer {
         }
 
         size_t calls = 0;
-        std::vector<Transport::Slice *> posted;
+        RdmaPendingSlices posted;
 
        private:
         static int postSend(ibv_qp *qp, ibv_send_wr *first, ibv_send_wr **bad) {
@@ -635,7 +635,7 @@ TEST_F(RdmaEndPointStateTest, ConnectedIsReadyToSend) {
 TEST_F(RdmaEndPointStateTest, LimitedSubmitLeavesDeferredSuffixQueued) {
     Transport::Slice first{};
     Transport::Slice deferred{};
-    std::vector<Transport::Slice *> queued{&first, &deferred};
+    RdmaPendingSlices queued{&first, &deferred};
     std::vector<Transport::Slice *> failed;
 
     endpoint_->submitPostSendLimited(queued, failed, 1);
@@ -1112,7 +1112,8 @@ TEST_F(PendingHandshakeTest, ConstructedPrefixGetsCurrentCompletionContext) {
         SCOPED_TRACE(recovery_enabled);
         char payload[64]{};
         Transport::Slice candidates[3]{};
-        std::vector<Transport::Slice *> pending, failed;
+        RdmaPendingSlices pending;
+        std::vector<Transport::Slice *> failed;
         for (auto &slice : candidates) {
             slice.source_addr = payload;
             slice.length = sizeof(payload);
@@ -1127,16 +1128,25 @@ TEST_F(PendingHandshakeTest, ConstructedPrefixGetsCurrentCompletionContext) {
         selection.selection_epoch = 7;
         RdmaEndPointTestPeer::FakePostSend posting(
             *endpoint, *peers[0].worker_pool, selection);
+        const auto first_pending_slot =
+            reinterpret_cast<uintptr_t>(&pending[1]);
         endpoint->submitPostSend(pending, failed);
 
         EXPECT_EQ(posting.calls, 1u);
-        EXPECT_EQ(posting.posted,
-                  (std::vector<Transport::Slice *>{&candidates[0]}));
+        EXPECT_EQ(posting.posted, (RdmaPendingSlices{&candidates[0]}));
         EXPECT_EQ(candidates[0].status, Transport::Slice::POSTED);
-        EXPECT_EQ(pending, (std::vector<Transport::Slice *>{&candidates[1],
-                                                            &candidates[2]}));
+        ASSERT_EQ(pending, (RdmaPendingSlices{&candidates[1], &candidates[2]}));
+        // Posting a prefix must not move the queue slots of slices left behind.
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(&pending.front()),
+                  first_pending_slot);
         EXPECT_TRUE(failed.empty());
         EXPECT_EQ(peers[0].context->cqOutstandingCount(0)->load(), 1);
+
+        // The QP is now full, although the CQ still has credits.
+        endpoint->submitPostSend(pending, failed);
+        EXPECT_EQ(posting.calls, 1u);
+        EXPECT_TRUE(failed.empty());
+        ASSERT_EQ(pending, (RdmaPendingSlices{&candidates[1], &candidates[2]}));
         for (auto *slice : pending) {
             EXPECT_EQ(slice->status, Transport::Slice::PENDING);
             EXPECT_EQ(slice->rdma.endpoint, nullptr);
@@ -1607,8 +1617,7 @@ class MetadataRetryTest : public PendingHandshakeTest {
             RdmaEndPointTestPeer::FakePostSend posting(*healthy_ep,
                                                        *peers[0].worker_pool);
             post(0);
-            EXPECT_EQ(posting.posted,
-                      (std::vector<Transport::Slice *>{&healthy}));
+            EXPECT_EQ(posting.posted, (RdmaPendingSlices{&healthy}));
             EXPECT_EQ(healthy.status, Transport::Slice::POSTED);
         }
         EXPECT_EQ(slices[0].rdma.dest_rkey, 111u);

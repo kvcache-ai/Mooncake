@@ -26,6 +26,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -42,6 +43,9 @@
 #include "transport/transport.h"
 
 namespace mooncake {
+
+// Peer queues consume posted prefixes without moving the pending suffix.
+using RdmaPendingSlices = std::deque<Transport::Slice *>;
 
 // The historical Mooncake value for outstanding RDMA READ/atomic operations
 // per QP (the IB default most HCAs advertise).
@@ -376,10 +380,10 @@ class RdmaContext {
    public:
     int submitPostSend(const std::vector<Transport::Slice *> &slice_list);
 
-    void trackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
-                           size_t first, size_t count);
-    void untrackPostedSlices(const std::vector<Transport::Slice *> &slice_list,
-                             size_t first, size_t count);
+    void trackPostedSlices(const RdmaPendingSlices &slice_list, size_t first,
+                           size_t count);
+    void untrackPostedSlices(const RdmaPendingSlices &slice_list, size_t first,
+                             size_t count);
 
    private:
     const std::string device_name_;
