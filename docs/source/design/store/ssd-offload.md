@@ -142,6 +142,16 @@ Step by step:
 4. **Transfer data**: Remote restores use the Transfer Engine (RDMA or TCP). The same-process pinned branch submits H2D copies from the local restore arena and supports per-object source offsets for tensor payloads.
 5. **Release buffer**: Remote restores call `release_offload_buffer(batch_id)` and retain TTL GC as a failure fallback. A same-process allocation is held by an RAII owner through the synchronous H2D operation and released automatically on success or failure; it is never published in the remote batch map.
 
+`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client offload read RPC
+worker pool size (default `clamp(hardware_concurrency, 8, 32)`, valid range
+1–128), initialized lazily on first offload read RPC
+(`batch_get_offload_object`, `batch_get_offload_object_ranges`). Replica
+existence/eviction checks (`verify_disk_replica`) run on a separate lazy
+2-thread pool so slow Master RPCs cannot starve SSD data reads. Both pools
+replace the detached, process-wide `coro_io` global block pool with
+per-client `asio::io_context` worker pools whose queued work is drained and
+joined before `FileStorage::Shutdown()`.
+
 ### Failed-Disk Tier Fencing
 
 When a local SSD fails at runtime, `FileStorage` can fence the client's `LOCAL_DISK` tier so the master stops routing reads or offload work to the dead disk. Currently, only `BucketStorageBackend` wires disk I/O errors into `NotifyDiskError`.
