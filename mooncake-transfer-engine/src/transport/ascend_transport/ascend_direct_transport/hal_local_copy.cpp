@@ -75,9 +75,11 @@ constexpr uint32_t kDrvAsyncDmaJettyPiModeRelatively = 1U;
 constexpr uint32_t kTrsAsyncJettyHostDevice = 0U;
 
 constexpr uint8_t kStarsSqeTypeUbDma = 9U;
+constexpr uint8_t kStarsSqeTypeAsyncDma = 10U;
 constexpr uint8_t kA5DefaultCredit = 253U;
 constexpr uint32_t kCqeReportBatch = 32U;
 constexpr uint8_t kCqeErrorMask = 0x3FU;
+constexpr uint32_t kUbDmaCqeStatusMask = 0xFFU;
 
 constexpr uint64_t kRtKisSimtWarpStkSize = 0x2000ULL;
 constexpr uint64_t kRtKisSimtDvgWarpStkSize = 1024ULL;
@@ -1084,15 +1086,32 @@ struct HalLocalCopyEngine::Slot {
             }
             for (uint32_t i = 0U; i < recv.report_cqe_num; ++i) {
                 last_task = reports[i].taskId;
-                if (reports[i].errorCode != 0U ||
-                    (reports[i].errorType & kCqeErrorMask) != 0U) {
+                // For StarsV2 UBDMA/ASYNCDMA CQEs (rtStarsUbdmaStatus_t word3),
+                // errorCode packs: [7:0]=status (0=OK), [9:8]=dieId0,
+                // [11:10]=dieId1, [22:16]=functionId0, [30:24]=functionId1.
+                // Only the low 8 bits indicate UBDMA completion status; upper
+                // bits are non-zero whenever dieId0 or functionId0 is non-zero.
+                const bool is_ubdma_cqe =
+                    (reports[i].sqeType == kStarsSqeTypeUbDma ||
+                     reports[i].sqeType == kStarsSqeTypeAsyncDma ||
+                     reports[i].sqeType == 0U);
+                const uint32_t cqe_err_status =
+                    is_ubdma_cqe ? (reports[i].errorCode & kUbDmaCqeStatusMask)
+                                 : reports[i].errorCode;
+                const uint8_t cqe_err_type =
+                    reports[i].errorType & kCqeErrorMask;
+                if (cqe_err_status != 0U || cqe_err_type != 0U) {
                     LOG(ERROR) << "HAL UBDMA CQE error dev=" << device_id
                                << " stream=" << stream_id
                                << " sq=" << sq_id
                                << " task=" << reports[i].taskId
-                               << " errCode=" << reports[i].errorCode
-                               << " errType="
-                               << static_cast<uint32_t>(reports[i].errorType);
+                               << " sqeType="
+                               << static_cast<uint32_t>(reports[i].sqeType)
+                               << " status=0x" << std::hex << cqe_err_status
+                               << " rawErrCode=0x" << reports[i].errorCode
+                               << " errType=0x"
+                               << static_cast<uint32_t>(reports[i].errorType)
+                               << " flags=0x" << reports[i].flags << std::dec;
                     return false;
                 }
             }
