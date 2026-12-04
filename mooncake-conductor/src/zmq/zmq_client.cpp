@@ -36,6 +36,11 @@ bool ReplayEnabled(const ZMQClientConfig& config) {
            !config.replay_endpoint.empty();
 }
 
+bool SnapshotEnabled(const ZMQClientConfig& config) {
+    return config.publisher_kind == common::PublisherKind::kMooncake &&
+           config.replay_endpoint.starts_with("http://");
+}
+
 }  // namespace
 
 std::string ValidateConfig(const ZMQClientConfig& config) {
@@ -59,7 +64,13 @@ std::string ValidateConfig(const ZMQClientConfig& config) {
 
 ZMQClient::ZMQClient(ZMQClientConfig config,
                      std::shared_ptr<EventHandler> handler)
-    : config_(std::move(config)), event_handler_(std::move(handler)) {}
+    : config_(std::move(config)), event_handler_(std::move(handler)) {
+    auto& tenants = config_.snapshot_tenants;
+    if (std::find(tenants.begin(), tenants.end(), config_.tenant_id) ==
+        tenants.end()) {
+        tenants.push_back(config_.tenant_id);
+    }
+}
 
 ZMQClient::~ZMQClient() { Stop(); }
 
@@ -69,6 +80,9 @@ std::string ZMQClient::Start() {
         return "initial connection failed: " + err;
     }
 
+    if (SnapshotEnabled(config_)) {
+        RequestSnapshot("source started");
+    }
     loop_thread_ = std::thread([this] { Loop(); });
 
     LOG(INFO) << "ZMQ client started service=" << config_.cache_pool_key
@@ -107,7 +121,10 @@ void ZMQClient::Loop() {
             continue;
         }
 
-        // 2. If connected, consume events
+        // 2. Rebuild a Mooncake source from the master when one is due
+        MaybeRebuildFromSnapshot();
+
+        // 3. If connected, consume events
         if (auto err = Consume(); !err.empty()) {
             LOG(ERROR) << "Consumption error service=" << config_.cache_pool_key
                        << " error=" << err;
@@ -135,6 +152,10 @@ void ZMQClient::HandleReconnect() {
     if (auto err = Connect(); !err.empty()) {
         LOG(ERROR) << "Reconnect failed service=" << config_.cache_pool_key
                    << " error=" << err;
+        return;
+    }
+    if (SnapshotEnabled(config_)) {
+        RequestSnapshot("connection was interrupted", config_.poll_timeout);
         return;
     }
 
@@ -199,11 +220,14 @@ std::string ZMQClient::Connect() {
               << config_.cache_pool_key << " endpoint=" << config_.endpoint
               << " publisher_kind="
               << common::PublisherKindName(config_.publisher_kind)
-              << " live_only=" << !ReplayEnabled(config_);
-    if (!config_.replay_endpoint.empty() && !ReplayEnabled(config_)) {
+              << " live_only="
+              << (!ReplayEnabled(config_) && !SnapshotEnabled(config_));
+    if (!config_.replay_endpoint.empty() && !ReplayEnabled(config_) &&
+        !SnapshotEnabled(config_)) {
         LOG(WARNING) << "Ignoring replay_endpoint for publisher kind="
                      << common::PublisherKindName(config_.publisher_kind)
-                     << "; replay is supported only for vLLM and SGLang";
+                     << "; a Mooncake source takes the master's http:// "
+                        "admin endpoint";
     }
 
     return "";
@@ -227,6 +251,7 @@ std::string ZMQClient::Consume() {
         const int rc =
             detail::Check(zmq_poll(items, 1, config_.poll_timeout.count()));
         if (rc == 0) {
+            CheckSnapshotStatus(true);
             return AttemptRecovery();
         }
         if (!(items[0].revents & ZMQ_POLLIN)) {
@@ -236,6 +261,7 @@ std::string ZMQClient::Consume() {
         return std::string("poll error: ") + e.what();
     }
 
+    CheckSnapshotStatus(false);
     if (auto err = ProcessMessage(); !err.empty()) {
         return "failed to process message: " + err;
     }
@@ -299,6 +325,12 @@ std::string ZMQClient::ProcessMessage() {
         VLOG(1) << "Dropping event from stale source service="
                 << config_.cache_pool_key << " seq=" << seq;
         return "";
+    }
+
+    if (SnapshotEnabled(config_)) {
+        return ProcessSnapshotSourceMessage(
+            topic, seq, static_cast<const char*>(payload_msg.data()),
+            payload_msg.size());
     }
 
     const bool new_gap = last_live_seq != -1 &&
@@ -637,6 +669,268 @@ void ZMQClient::MarkStale(const std::string& reason) {
     if (event_handler_ != nullptr) {
         event_handler_->OnSourceStale(config_.cache_pool_key, metadata, reason);
     }
+}
+
+std::string ZMQClient::ProcessSnapshotSourceMessage(const std::string& topic,
+                                                    int64_t sequence,
+                                                    const char* payload,
+                                                    size_t payload_size) {
+    int64_t last_seq;
+    int64_t last_received;
+    bool pending;
+    {
+        std::unique_lock lock(mu_);
+        last_seq = last_seq_;
+        last_received = last_live_seq_;
+        pending = snapshot_pending_;
+        last_live_seq_ = sequence;
+    }
+    // The stream is ordered, so a sequence below the previous one comes from
+    // a publisher that restarted with a new counter.
+    if (last_received != -1 && sequence < last_received) {
+        RequestSnapshot("sequence moved backwards from " +
+                        std::to_string(last_received) + " to " +
+                        std::to_string(sequence));
+        return "";
+    }
+    // A message read before the snapshot is taken was sent before its
+    // sequence, so the snapshot already covers it.
+    if (pending || sequence <= last_seq) {
+        return "";
+    }
+    if (sequence > last_seq + 1) {
+        const int64_t missed = sequence - last_seq - 1;
+        const int64_t total = dropped_events_.fetch_add(missed) + missed;
+        const int64_t gaps = gap_count_.fetch_add(1) + 1;
+        LOG(WARNING) << "Event gap detected service=" << config_.cache_pool_key
+                     << " missed=" << missed << " last=" << last_seq
+                     << " current=" << sequence
+                     << " cumulative_dropped=" << total << " gaps=" << gaps;
+        RequestSnapshot("sequence gap");
+        return "";
+    }
+    if (auto err = DispatchMessage(topic, sequence, payload, payload_size);
+        !err.empty()) {
+        // The handler may have applied only part of the batch.
+        RequestSnapshot("failed to dispatch live sequence " +
+                        std::to_string(sequence) + ": " + err);
+        return "";
+    }
+    UpdateLastSequence(sequence);
+    return "";
+}
+
+void ZMQClient::RequestSnapshotForTenant(const std::string& tenant_id) {
+    if (!SnapshotEnabled(config_)) return;
+    std::unique_lock lock(mu_);
+    auto& tenants = config_.snapshot_tenants;
+    if (std::find(tenants.begin(), tenants.end(), tenant_id) == tenants.end()) {
+        tenants.push_back(tenant_id);
+    } else if (snapshot_pending_ && snapshot_waiting_for_first_page_) {
+        return;
+    }
+    RequestSnapshotLocked("an engine registered the context", {});
+}
+
+void ZMQClient::RequestSnapshot(const std::string& reason,
+                                std::chrono::milliseconds delay) {
+    if (!SnapshotEnabled(config_)) {
+        return;
+    }
+    std::unique_lock lock(mu_);
+    RequestSnapshotLocked(reason, delay);
+}
+
+void ZMQClient::RequestSnapshotLocked(const std::string& reason,
+                                      std::chrono::milliseconds delay) {
+    ++snapshot_request_generation_;
+    if (snapshot_pending_) return;
+    snapshot_pending_ = true;
+    next_snapshot_attempt_ = std::chrono::steady_clock::now() + delay;
+    LOG(INFO) << "Rebuilding source from the master snapshot service="
+              << config_.cache_pool_key << " reason=" << reason;
+}
+
+void ZMQClient::CheckSnapshotStatus(bool idle) {
+    const auto now = std::chrono::steady_clock::now();
+    if (snapshot_publisher_id_.empty() || now < next_status_check_) return;
+    {
+        std::shared_lock lock(mu_);
+        if (snapshot_pending_) return;
+    }
+    // Keep draining the SUB socket while the admin endpoint answers.
+    next_status_check_ = now + config_.poll_timeout;
+    if (!status_probe_.valid()) {
+        status_probe_rebuild_ = snapshot_rebuilds_.load();
+        status_probe_ =
+            std::async(std::launch::async, ReadStorePublisherStatus,
+                       config_.replay_endpoint, config_.replay_timeout);
+        return;
+    }
+    if (status_probe_.wait_for(std::chrono::milliseconds::zero()) !=
+        std::future_status::ready)
+        return;
+    const auto status = status_probe_.get();
+    next_status_check_ = now + config_.snapshot_status_interval;
+    if (status_probe_rebuild_ != snapshot_rebuilds_.load()) return;
+    if (!status.error.empty()) {
+        LOG(WARNING) << "Could not check publisher status service="
+                     << config_.cache_pool_key << " error=" << status.error;
+        return;
+    }
+    if (status.id != snapshot_publisher_id_) {
+        snapshot_publisher_id_.clear();
+        RequestSnapshot("master publisher changed");
+        return;
+    }
+    if (!idle) return;
+    const auto applied = GetLastSequence();
+    if (status.sequence <= applied) {
+        idle_watermark_.reset();
+    } else if (idle_watermark_ && applied < *idle_watermark_) {
+        // Nothing caught up to the previous watermark. A later live frame is
+        // not required to discover a missing final event.
+        RequestSnapshot("idle stream has not reached the master's sequence");
+    } else {
+        // A healthy publisher can assign a sequence just before the frame
+        // becomes readable. Allow an interval to receive it.
+        idle_watermark_ = status.sequence;
+    }
+}
+
+void ZMQClient::MaybeRebuildFromSnapshot() {
+    uint64_t generation;
+    std::vector<std::string> tenants;
+    {
+        std::shared_lock lock(mu_);
+        if (!snapshot_pending_ ||
+            std::chrono::steady_clock::now() < next_snapshot_attempt_) {
+            return;
+        }
+    }
+    {
+        std::unique_lock lock(mu_);
+        generation = snapshot_request_generation_;
+        tenants = config_.snapshot_tenants;
+        snapshot_waiting_for_first_page_ = true;
+    }
+    // Live updates are skipped while rebuilding. Withdraw the old entries
+    // before waiting for the layout or the master's first page.
+    ResetSourceForSnapshot("rebuilding from the master snapshot");
+    if (event_handler_ && !event_handler_->ReadyForSnapshot()) {
+        std::unique_lock lock(mu_);
+        next_snapshot_attempt_ =
+            std::chrono::steady_clock::now() + config_.reconnect_delay;
+        return;
+    }
+    if (auto err = RebuildFromSnapshot(tenants); !err.empty()) {
+        LOG(WARNING) << "Snapshot rebuild failed service="
+                     << config_.cache_pool_key << " error=" << err
+                     << " retry_in_ms=" << config_.reconnect_delay.count();
+        // A later page may have failed after earlier pages were applied.
+        ResetSourceForSnapshot("snapshot unavailable: " + err);
+        std::unique_lock lock(mu_);
+        next_snapshot_attempt_ =
+            std::chrono::steady_clock::now() + config_.reconnect_delay;
+    } else {
+        std::unique_lock lock(mu_);
+        snapshot_pending_ = snapshot_request_generation_ != generation;
+    }
+}
+
+void ZMQClient::ResetSourceForSnapshot(const std::string& reason) {
+    if (snapshot_source_reset_ || event_handler_ == nullptr) {
+        return;
+    }
+    snapshot_source_reset_ = true;
+    event_handler_->OnSourceReset(config_.cache_pool_key,
+                                  {.publisher_kind = config_.publisher_kind,
+                                   .endpoint = config_.endpoint,
+                                   .topic = "",
+                                   .sequence = GetLastSequence()},
+                                  reason);
+}
+
+std::string ZMQClient::RebuildFromSnapshot(
+    const std::vector<std::string>& tenants) {
+    const auto started = std::chrono::steady_clock::now();
+    if (!event_handler_) return "event handler is nil";
+    // Discard frames still queued on the previous publisher's SUB socket. A
+    // new publisher can reuse any sequence, including the old high water.
+    if (snapshot_publisher_id_.empty()) {
+        auto status = ReadStorePublisherStatus(config_.replay_endpoint,
+                                               config_.replay_timeout);
+        if (!status.error.empty()) return status.error;
+        if (status.id.empty()) return "master publisher is disabled";
+        MarkDisconnected();
+        if (auto err = Connect(); !err.empty()) return err;
+        snapshot_publisher_id_ = std::move(status.id);
+        std::unique_lock lock(mu_);
+        last_live_seq_ = -1;
+    }
+
+    std::optional<int64_t> anchor;
+    int64_t previous_sequence = -1;
+    size_t pages = 0;
+    size_t events = 0;
+    for (const auto& tenant : tenants) {
+        StoreSnapshotReader reader(config_.replay_endpoint, tenant,
+                                   config_.replay_timeout,
+                                   config_.replay_recovery_timeout);
+        std::optional<uint64_t> cursor = 0;
+        while (cursor) {
+            if (stop_requested_.load()) return "client is stopping";
+            StoreSnapshotPage page;
+            if (auto error = reader.ReadPage(*cursor, page); !error.empty()) {
+                return error;
+            }
+            if (page.publisher_id != snapshot_publisher_id_) {
+                snapshot_publisher_id_.clear();
+                return "master publisher changed during snapshot";
+            }
+            if (page.sequence < previous_sequence) {
+                return "the master's sequence moved backwards between pages";
+            }
+            if (page.next_cursor && *page.next_cursor <= *cursor) {
+                return "snapshot cursor did not advance";
+            }
+            previous_sequence = page.sequence;
+            if (!anchor) {
+                std::unique_lock lock(mu_);
+                snapshot_waiting_for_first_page_ = false;
+                anchor = page.sequence;
+            }
+            snapshot_source_reset_ = false;
+            events += page.batch.events.size();
+            if (auto error = event_handler_->HandleBatch(
+                    std::move(page.batch),
+                    {.publisher_kind = config_.publisher_kind,
+                     .endpoint = config_.endpoint,
+                     .topic = "",
+                     .sequence = *anchor});
+                !error.empty()) {
+                return "failed to apply snapshot page: " + error;
+            }
+            ++pages;
+            cursor = page.next_cursor;
+        }
+    }
+    {
+        std::unique_lock lock(mu_);
+        last_seq_ = *anchor;
+    }
+    next_status_check_ =
+        std::chrono::steady_clock::now() + config_.snapshot_status_interval;
+    idle_watermark_.reset();
+    snapshot_rebuilds_.fetch_add(1);
+    LOG(INFO) << "Rebuilt source from the master snapshot service="
+              << config_.cache_pool_key << " pages=" << pages
+              << " events=" << events << " sequence=" << *anchor
+              << " elapsed_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - started)
+                     .count();
+    return "";
 }
 
 ZMQClient::ReplayResult ZMQClient::RequestReplay(

@@ -224,7 +224,9 @@ curl http://localhost:9003/kv_events/status
   "published_batches": 1024,
   "published_events": 65536,
   "dropped_events": 0,
-  "skipped_unparsed_keys": 3
+  "skipped_keyless_events": 3,
+  "publisher_id": "9383919142533681033-7548609661209866992",
+  "last_sequence": 1024
 }
 ```
 
@@ -233,7 +235,46 @@ curl http://localhost:9003/kv_events/status
 - `published_batches` (integer): Total published event batches
 - `published_events` (integer): Total published events
 - `dropped_events` (integer): Events dropped due to queue pressure
-- `skipped_unparsed_keys` (integer): Events skipped because the key could not be parsed
+- `skipped_keyless_events` counts per-object announcements suppressed because their key is unavailable or key emission is disabled.
+- `publisher_id` identifies this instance of the publisher. A new instance gets a new ID even when it starts on the same endpoint.
+- `last_sequence` is the highest sequence reserved for a batch leaving the queue or for an event dropped on overflow. It starts at zero. A batch can still be in transit when this value is read.
+
+#### `/kv_events/snapshot`
+Return the currently available CPU and disk media for a tenant's objects as
+pages of `stored` events. A replica pending durable removal is excluded.
+With `kv_events_emit_object_key=false`, the master returns one empty page with
+the current publisher ID and sequence.
+
+**Method**: `GET`
+**Parameters** (query):
+- `tenant_id` (optional, default `default`)
+- `cursor` (optional, default `0`): where the page starts; pass the previous
+  page's `Kv-Events-Next-Cursor`
+- `limit` is the target number of objects per page. It defaults to `50000`
+  and is capped at `200000`. The master finishes the current metadata stripe,
+  so a response can contain more objects than requested.
+
+**Content-Type**: `application/msgpack`
+**Response**: One batch in the KV event stream's encoding. Every event has
+`event_id` 0.
+
+**Headers**:
+- `Kv-Events-Publisher-Id` identifies the publisher that supplied this page.
+  Use pages from the same publisher throughout a rebuild.
+- `Kv-Events-Sequence` gives the publisher's `last_sequence` before this page
+  was listed. Apply the pages, then replay live messages above the **first**
+  page's value.
+- `Kv-Events-Objects` counts distinct objects represented in the page. An
+  object with both CPU and disk events counts once.
+- `Kv-Events-Next-Cursor`: Cursor of the next page; absent on the last page
+
+Returns `400` for a malformed `cursor` or `limit` and `409` when KV events are
+disabled.
+
+**Example**:
+```bash
+curl -sD - -o page0.msgpack "http://localhost:9003/kv_events/snapshot?tenant_id=default&cursor=0"
+```
 
 ### Data Management Endpoints
 

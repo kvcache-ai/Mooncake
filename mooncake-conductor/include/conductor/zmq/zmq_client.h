@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "conductor/store_snapshot_reader.h"
 #include "conductor/zmq/transport.h"
 #include "conductor/zmq/event_type.h"
 
@@ -35,12 +37,27 @@ class EventHandler {
     virtual void OnSourceStale(const std::string& cache_pool_key,
                                const MessageMetadata& metadata,
                                const std::string& reason) = 0;
+
+    // A grouped source needs the engine's deployment layout to index a page.
+    virtual bool ReadyForSnapshot() const { return true; }
+
+    // Called before this source is rebuilt from a snapshot of the publisher's
+    // state. Implementations drop the entries attributed to this source and
+    // stay available: the snapshot and the live stream after it follow.
+    // metadata.sequence is the last sequence applied before the reset.
+    virtual void OnSourceReset(const std::string& cache_pool_key,
+                               const MessageMetadata& metadata,
+                               const std::string& reason) = 0;
 };
 
 struct ZMQClientConfig {
     std::string cache_pool_key;
     std::string endpoint;
+    // vLLM and SGLang: the ZMQ replay endpoint. Mooncake: the master's admin
+    // endpoint (http://host:port), from which the source is rebuilt.
     std::string replay_endpoint;
+    // Tenant whose objects a Mooncake snapshot lists.
+    std::string tenant_id = "default";
     common::PublisherKind publisher_kind = common::PublisherKind::kVllm;
     std::chrono::milliseconds poll_timeout{100};
     std::chrono::milliseconds replay_timeout{5000};
@@ -53,6 +70,9 @@ struct ZMQClientConfig {
     size_t max_recovery_buffered_bytes = 64 * 1024 * 1024;
     // SUB receive high-water mark. Zero leaves the ZeroMQ default unchanged.
     int rcv_hwm = 200000;
+    // Includes additional registered tenants served by an ordinary vLLM source.
+    std::vector<std::string> snapshot_tenants;
+    std::chrono::milliseconds snapshot_status_interval{5000};
 };
 
 // Returns empty string when valid, error message otherwise.
@@ -85,6 +105,18 @@ class ZMQClient {
     // Cumulative counts inferred from transport sequence gaps.
     int64_t GetDroppedEvents() const { return dropped_events_.load(); }
     int64_t GetGapCount() const { return gap_count_.load(); }
+    int64_t GetSnapshotRebuilds() const { return snapshot_rebuilds_.load(); }
+
+    // A pending walk covers a newly registered engine if it includes the
+    // tenant and has not started applying pages.
+    void RequestSnapshotForTenant(const std::string& tenant_id);
+    // Mooncake source with a master admin endpoint: rebuild it from a fresh
+    // snapshot after `delay`. Messages read before then are covered by the
+    // snapshot and dropped. A request made during a walk schedules another
+    // walk.
+    void RequestSnapshot(
+        const std::string& reason,
+        std::chrono::milliseconds delay = std::chrono::milliseconds::zero());
 
    private:
     friend class ZMQClientTestPeer;
@@ -131,6 +163,16 @@ class ZMQClient {
     void StartRecovery(const std::string& reason);
     std::string AttemptRecovery();
     void MarkStale(const std::string& reason);
+    std::string ProcessSnapshotSourceMessage(const std::string& topic,
+                                             int64_t sequence,
+                                             const char* payload,
+                                             size_t payload_size);
+    void MaybeRebuildFromSnapshot();
+    void RequestSnapshotLocked(const std::string& reason,
+                               std::chrono::milliseconds delay);
+    void CheckSnapshotStatus(bool idle);
+    std::string RebuildFromSnapshot(const std::vector<std::string>& tenants);
+    void ResetSourceForSnapshot(const std::string& reason);
 
     ZMQClientConfig config_;
     std::shared_ptr<EventHandler> event_handler_;
@@ -152,6 +194,21 @@ class ZMQClient {
     std::chrono::steady_clock::time_point recovery_deadline_{};
     bool stale_ = false;
     std::string stale_reason_;
+    // Snapshot rebuilds of a Mooncake source.
+    bool snapshot_pending_ = false;
+    bool snapshot_waiting_for_first_page_ = false;
+    uint64_t snapshot_request_generation_ = 0;
+    std::chrono::steady_clock::time_point next_snapshot_attempt_{};
+    // Only the loop thread reads the publisher identity and status deadline.
+    std::string snapshot_publisher_id_;
+    std::chrono::steady_clock::time_point next_status_check_{};
+    std::future<StorePublisherStatus> status_probe_;
+    int64_t status_probe_rebuild_ = -1;
+    std::optional<int64_t> idle_watermark_;
+    // Loop thread only: the source's entries were retracted and no snapshot
+    // page has been applied since.
+    bool snapshot_source_reset_ = false;
+    std::atomic<int64_t> snapshot_rebuilds_{0};
     // Counters updated when a transport sequence skips one or more events.
     std::atomic<int64_t> dropped_events_{0};
     std::atomic<int64_t> gap_count_{0};

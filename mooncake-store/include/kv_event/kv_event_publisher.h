@@ -30,6 +30,7 @@ class KvEventPublisher {
     KvEventPublisher& operator=(const KvEventPublisher&) = delete;
 
     bool enabled() const { return config_.enabled; }
+    bool emits_object_keys() const { return config_.emit_object_key; }
 
     // Enqueues removed tiers ("cpu", "disk") followed by stored tiers directly
     // from route-tracked bitmasks, into a bounded queue that drops the oldest
@@ -54,10 +55,27 @@ class KvEventPublisher {
         uint64_t published_events{0};
         uint64_t dropped_events{0};
         uint64_t skipped_keyless_events{0};
+        uint64_t last_sequence{0};
+        std::string publisher_id;
     };
     Stats GetStats() const;
 
+    // One object of a snapshot and its available media.
+    struct SnapshotObject {
+        std::string object_key;
+        std::string group_id;
+        std::string session_id;
+        uint8_t media{0};
+    };
+
+    // Encodes `objects` as one batch of `stored` events, one per available
+    // medium, in the format of the live stream. Event ids are 0 because the
+    // events are not part of the stream.
+    std::string EncodeStoredSnapshot(
+        std::string_view tenant_id, const std::vector<SnapshotObject>& objects);
+
    private:
+    friend struct KvEventPublisherTestPeer;
     enum class EventKind { kStored, kRemoved, kCleared };
 
     struct PendingEvent {
@@ -70,11 +88,17 @@ class KvEventPublisher {
     };
 
     void PushEventLocked(PendingEvent&& event);
+    // Reserves the batch's sequence before a producer can drop a later event.
+    uint64_t TakeBatchLocked(std::vector<PendingEvent>& batch);
     void WorkerLoop();
-    void PublishBatch(const std::vector<PendingEvent>& batch);
-    void DrainRemainingQueue(std::vector<PendingEvent>& batch);
+    // Live batches take event ids from the stream; snapshot batches use 0.
+    void PackBatch(const std::vector<PendingEvent>& batch, bool live,
+                   std::string* payload);
+    void PublishBatch(const std::vector<PendingEvent>& batch,
+                      uint64_t sequence);
 
     KvEventConfig config_;
+    std::string publisher_id_;
     void* zmq_context_{nullptr};
     void* zmq_socket_{nullptr};
 
@@ -105,6 +129,7 @@ class KvEventPublisher {
         : config_(std::move(config)) {}
 
     bool enabled() const { return false; }
+    bool emits_object_keys() const { return false; }
 
     void PublishTransition(std::string_view, std::string_view, std::string_view,
                            std::string_view, uint8_t, uint8_t) {}
@@ -120,8 +145,21 @@ class KvEventPublisher {
         uint64_t published_events{0};
         uint64_t dropped_events{0};
         uint64_t skipped_keyless_events{0};
+        uint64_t last_sequence{0};
+        std::string publisher_id;
     };
     Stats GetStats() const { return {}; }
+
+    struct SnapshotObject {
+        std::string object_key;
+        std::string group_id;
+        std::string session_id;
+        uint8_t media{0};
+    };
+    std::string EncodeStoredSnapshot(std::string_view,
+                                     const std::vector<SnapshotObject>&) {
+        return {};
+    }
 
    private:
     KvEventConfig config_;

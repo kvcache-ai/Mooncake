@@ -52,11 +52,18 @@ class KVEventHandler : public zmq::EventHandler {
 
     std::string HandleBatch(const zmq::DecodedBatch& batch,
                             const zmq::MessageMetadata& metadata) override;
+    bool ReadyForSnapshot() const override;
 
     // The source cannot be recovered to a gap-free sequence, so everything it
     // contributed is retracted: the handler stops admitting batches and
     // invalidates its index entries until a full resynchronization arrives.
     void OnSourceStale(const std::string& cache_pool_key,
+                       const zmq::MessageMetadata& metadata,
+                       const std::string& reason) override;
+
+    // The source is about to be rebuilt from a snapshot: retract what it
+    // contributed but keep admitting batches.
+    void OnSourceReset(const std::string& cache_pool_key,
                        const zmq::MessageMetadata& metadata,
                        const std::string& reason) override;
 
@@ -130,6 +137,7 @@ class KVEventHandler : public zmq::EventHandler {
     std::string ClearMooncakeBindings(
         const std::optional<std::string>& backend_id,
         const std::optional<std::string>& tenant_id);
+    std::string RetractIndexEntries();
 
     std::string HandleGroupedVllmStored(const zmq::VllmStoredEvent& event);
     std::string HandleGroupedVllmRemoved(const zmq::VllmRemovedEvent& event);

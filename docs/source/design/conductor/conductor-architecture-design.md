@@ -52,6 +52,7 @@ flowchart TD
 | `EventManager` | Owns the process lifecycle, the HTTP server, the RPC server, and the active service map. Creates one `ZMQClient` and `KVEventHandler` per registered service. |
 | `ConductorService` | Implements `Query`, `Register`, `Unregister`, `GetGlobalView`, and `ListServices`. The HTTP routes and the RPC methods share one instance, so both channels behave the same. |
 | `ZMQClient` | Subscribes to one publisher endpoint, validates frames, tracks sequence numbers, and recovers gaps through the replay endpoint when one is configured. |
+| `StoreSnapshotReader` | Reads the publisher status and paged snapshots of a Mooncake source from the master's admin endpoint. `ZMQClient` uses it to rebuild a source. |
 | `KVEventHandler` | Applies decoded vLLM, SGLang, or Mooncake events to the prefix table using the service's registration metadata and hash profile. |
 | `PrefixCacheTable` | Holds per-context prefix entries with per-tier owners, binds each context to one hash profile, and computes query-time hits. |
 | `ConductorClient` | RPC client in C++ (`conductor/client`), with a C ABI used by the Python (`mooncake.conductor`) and Rust bindings. |
@@ -141,8 +142,20 @@ empty.
   range in order. The replay stream ends with sequence `UINT64_MAX` and an empty
   payload. Recovery is bounded to 30 seconds and to a 10000-message / 64 MiB
   buffer.
-- Without a replay endpoint, and for every Mooncake publisher (the master has
-  no replay service), a gap cannot be recovered.
+- A Mooncake source uses the master's admin endpoint (`http://host:port`) as
+  its `replay_endpoint`. On startup, a gap, or a publisher change, the client
+  retracts that source's entries and reads `GET /kv_events/snapshot` for the
+  tenants it serves. It applies all pages from one publisher, then consumes
+  live messages above the first page's sequence. Queries during the walk see
+  the entries applied so far. A newly registered engine context can use the
+  current walk if its tenant is included and the first page has yet to be
+  applied. Otherwise the client schedules another walk. Grouped models wait
+  for their deployment layout before applying pages. Failed walks are
+  retracted and retried.
+  Periodic reads of `/kv_events/status` detect publisher replacement and a
+  missing final event when the live stream goes quiet.
+- Without a replay endpoint, and for a Mooncake publisher without the master's
+  admin endpoint, a gap cannot be recovered.
 
 When recovery is impossible, the source is marked stale: its entries are
 removed from the index and further events from it are dropped until the
@@ -278,6 +291,7 @@ mooncake-conductor/
 |   +-- prefixindex/     # PrefixCacheTable and hash strategies
 |   +-- zmq/             # ZMQ client, transport, msgpack decoding
 |   +-- main.cpp         # mooncake_conductor entry point
+|   +-- store_snapshot_reader.cpp  # Store snapshot pages and publisher status over HTTP
 +-- rust/                # Rust client crate
 +-- tests/
 +-- CMakeLists.txt

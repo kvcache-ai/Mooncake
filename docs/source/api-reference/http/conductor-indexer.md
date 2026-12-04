@@ -140,7 +140,7 @@ Registers a KV event publisher and starts consuming its events.
 | `block_size` | Yes | Positive KV block size in tokens. |
 | `dp_rank` | Yes | Data-parallel rank, `0` or greater. |
 | `hash_profile` | Yes | Map with `strategy`, `algorithm`, `index_projection`, and `python_hash_seed`, as described under Hash profiles above. |
-| `replay_endpoint` | No | ZMQ replay endpoint for gap recovery. Used by vLLM and SGLang; ignored for Mooncake. |
+| `replay_endpoint` | No | vLLM and SGLang: ZMQ replay endpoint for gap recovery. Mooncake: the master's admin endpoint (`http://host:port`); the source is then rebuilt from the master's snapshot on start, on a gap, and after a master restart. |
 | `lora_name` | No | LoRA adapter name. Defaults to empty (base model). |
 | `tenant_id` | No | Defaults to `default`. |
 | `cache_group` | No | Integer or nil. Only `0` is supported. |
@@ -315,8 +315,9 @@ events are rejected.
 | `SGLang` | `type` = `BlockStored`, `BlockRemoved`, `AllBlocksCleared` | Indexes `gpu`, `cpu_pinned`, and `disk`. `AllBlocksCleared` clears all of the engine's tiers. |
 | `Mooncake` | `event_type` = `stored`, `removed`, `cleared` | The Mooncake Store master stream described below. |
 
-A sequence gap is recovered through `replay_endpoint` when one is registered
-(vLLM and SGLang). Otherwise the source is marked stale: its entries are
+A sequence gap is recovered through `replay_endpoint` when one is registered:
+vLLM and SGLang replay the missing range, and a Mooncake source is rebuilt from
+the master's snapshot. Otherwise the source is marked stale: its entries are
 dropped from the index, and its events are ignored until the service is
 registered again. See the [architecture](../../design/conductor/conductor-architecture-design.md)
 for details.

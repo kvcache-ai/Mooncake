@@ -300,6 +300,41 @@ TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
     admin.Stop();
 }
 
+TEST_F(MasterAdminServerTest, SnapshotAndStatusIdentifyTheActivePublisher) {
+    int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    std::string previous_id;
+    for (int incarnation = 0; incarnation < 2; ++incarnation) {
+        WrappedMasterServiceConfig config;
+        config.default_kv_lease_ttl = 5000;
+        config.enable_metric_reporting = false;
+        config.enable_kv_events = true;
+        config.kv_events_backend_id = "test-backend";
+        config.kv_events_bind_endpoint = "inproc://snapshot-admin-publisher";
+        auto service = std::make_shared<WrappedMasterService>(config);
+        if (!service->KvEventsEnabled()) GTEST_SKIP() << "KV events disabled";
+        admin.SetServiceDelegate(service);
+        admin.SetServiceAvailable(true);
+        coro_http::coro_http_client client;
+        auto page = client.get(BaseUrl(port) + "/kv_events/snapshot");
+        ASSERT_EQ(page.status, 200);
+        std::string publisher_id;
+        for (const auto& header : page.resp_headers) {
+            if (header.name == "Kv-Events-Publisher-Id")
+                publisher_id = header.value;
+        }
+        ASSERT_FALSE(publisher_id.empty());
+        EXPECT_NE(publisher_id, previous_id);
+        const auto status = HttpGet(port, "/kv_events/status");
+        ASSERT_EQ(status.http_status, 200);
+        EXPECT_NE(status.body.find("\"publisher_id\":\"" + publisher_id + "\""),
+                  std::string::npos);
+        previous_id = std::move(publisher_id);
+    }
+}
+
 TEST_F(MasterAdminServerTest, DfsExpansionKeepsHttpResponsiveAndDrainsOnStop) {
     DfsAdminEnvironment env(true);
     WrappedMasterServiceConfig config;
@@ -734,6 +769,10 @@ TEST_F(MasterAdminServerTest, ServiceEndpointsReturn503WhenServiceUnavailable) {
     auto batch = HttpGet(port, "/batch_query_keys?keys=foo");
     EXPECT_EQ(batch.http_status, 503);
     EXPECT_NE(batch.body.find(unavailable_msg), std::string::npos);
+
+    auto snapshot = HttpGet(port, "/kv_events/snapshot");
+    EXPECT_EQ(snapshot.http_status, 503);
+    EXPECT_NE(snapshot.body.find(unavailable_msg), std::string::npos);
 
     auto seg_status = HttpGet(port, "/api/v1/segments/status?segment=foo");
     EXPECT_EQ(seg_status.http_status, 503);

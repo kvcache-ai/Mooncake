@@ -462,6 +462,9 @@ class WrappedMasterService {
 
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;
+    tl::expected<MasterService::KvEventSnapshot, ErrorCode>
+    GetKvEventSnapshotForAdmin(const std::string& tenant_id,
+                               size_t first_stripe, size_t max_objects);
 
    private:
     MasterService master_service_;
