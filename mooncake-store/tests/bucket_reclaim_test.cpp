@@ -29,10 +29,10 @@ class BucketReclaimTest : public ::testing::Test {
         fs::remove_all(data_path_);
     }
 
-    void Restart() {
+    void Restart(const BucketBackendConfig& bucket_config = {}) {
         backend_.reset();
-        backend_ = std::make_unique<BucketStorageBackend>(
-            config_, BucketBackendConfig{});
+        backend_ =
+            std::make_unique<BucketStorageBackend>(config_, bucket_config);
         ASSERT_TRUE(backend_->Init());
     }
 
@@ -144,6 +144,143 @@ TEST_F(BucketReclaimTest, UnmappedKeyMapsToNewestCopy) {
                   1u);
         EXPECT_EQ(Load(key, new_value.size()), new_value) << key;
     }
+}
+
+TEST_F(BucketReclaimTest, RestartPreservesQuotaForShadowedKeys) {
+    constexpr int kKeys = 8;
+    const std::string old_value(4096, 'o');
+    const std::string new_value(8192, 'n');
+    std::vector<int64_t> old_buckets;
+
+    for (int i = 0; i < kKeys; ++i) {
+        const std::string key = "k" + std::to_string(i);
+        const std::string live = "live" + std::to_string(i);
+        const int64_t old_bucket =
+            Offload({{key, old_value}, {live, old_value}});
+        backend_->UnmapKeys({{old_bucket, {key}}});
+        const int64_t new_bucket = Offload({{key, new_value}});
+        ASSERT_GT(new_bucket, old_bucket);
+        old_buckets.push_back(old_bucket);
+    }
+
+    auto pre_restart_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(pre_restart_meta.has_value());
+    const int64_t expected_total = pre_restart_meta->total_size;
+    ASSERT_GT(expected_total, 0);
+
+    // Rewrite half the stale buckets so recovery encounters both
+    // older-before-newer and newer-before-older scan orders.
+    backend_.reset();
+    for (int i = 0; i < kKeys; i += 2) {
+        RecreateFiles(old_buckets[i]);
+    }
+    Restart();
+
+    auto post_restart_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(post_restart_meta.has_value());
+    EXPECT_EQ(post_restart_meta->total_size, expected_total);
+
+    backend_->RemoveAll();
+    auto empty_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(empty_meta.has_value());
+    EXPECT_EQ(empty_meta->total_size, 0);
+}
+
+TEST_F(BucketReclaimTest, RestartMultiDiskShadowedKeysPreservesPerDiskQuota) {
+    const std::string dir0 = data_path_ + "/disk0";
+    const std::string dir1 = data_path_ + "/disk1";
+    fs::create_directories(dir0);
+    fs::create_directories(dir1);
+
+    const std::string old_value(6144, 'o');
+    const std::string new_value(8192, 'n');
+
+    config_.storage_filepath = dir0 + "," + dir1;
+    BucketBackendConfig bucket_cfg;
+    bucket_cfg.bucket_size_limit = 24 * 1024;
+    bucket_cfg.max_total_size_per_disk = {64 * 1024, 64 * 1024};
+    Restart(bucket_cfg);
+
+    // Round-robin places old_bucket on dir0 and new_bucket on dir1.
+    const int64_t old_bucket =
+        Offload({{"k1", old_value}, {"live1", old_value}});
+    backend_->UnmapKeys({{old_bucket, {"k1"}}});
+    const int64_t new_bucket = Offload({{"k1", new_value}});
+    ASSERT_GT(new_bucket, old_bucket);
+    ASSERT_TRUE(fs::exists(dir0 + "/" + std::to_string(old_bucket) + ".meta"));
+    ASSERT_TRUE(fs::exists(dir1 + "/" + std::to_string(new_bucket) + ".meta"));
+
+    auto pre_restart_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(pre_restart_meta.has_value());
+    const int64_t expected_total = pre_restart_meta->total_size;
+
+    // Reverse disk scan order first: newer bucket (dir1) scanned before older
+    // bucket (dir0).
+    config_.storage_filepath = dir1 + "," + dir0;
+    Restart(bucket_cfg);
+    auto reversed_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(reversed_meta.has_value());
+    EXPECT_EQ(reversed_meta->total_size, expected_total);
+
+    // Original disk scan order: older bucket (dir0) scanned before newer bucket
+    // (dir1), exercising cross-disk deduction when the newer bucket supersedes
+    // the shadowed key.
+    BucketBackendConfig tight_cfg;
+    tight_cfg.bucket_size_limit = 12 * 1024;
+    tight_cfg.max_total_size_per_disk = {12 * 1024, 12 * 1024};
+    tight_cfg.eviction_policy = BucketEvictionPolicy::NONE;
+    config_.storage_filepath = dir0 + "," + dir1;
+    Restart(tight_cfg);
+    auto forward_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(forward_meta.has_value());
+    EXPECT_EQ(forward_meta->total_size, expected_total);
+
+    backend_->RemoveAll();
+    auto empty_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(empty_meta.has_value());
+    EXPECT_EQ(empty_meta->total_size, 0);
+
+    // With eviction disabled and a 12 KiB quota per disk, two 8 KiB writes can
+    // only both succeed if neither disk retained leaked bytes from old_bucket.
+    const std::string fresh_value(8192, 'f');
+    ASSERT_GE(Offload({{"fresh0", fresh_value}}), 0);
+    ASSERT_GE(Offload({{"fresh1", fresh_value}}), 0);
+    EXPECT_EQ(Load("fresh0", fresh_value.size()), fresh_value);
+    EXPECT_EQ(Load("fresh1", fresh_value.size()), fresh_value);
+}
+
+TEST_F(BucketReclaimTest, RestartedEmptyBackendAcceptsWritesUnderTightQuota) {
+    BucketBackendConfig bucket_cfg;
+    bucket_cfg.bucket_size_limit = 24 * 1024;
+    bucket_cfg.max_total_size = 32 * 1024;
+    bucket_cfg.eviction_policy = BucketEvictionPolicy::LRU;
+    Restart(bucket_cfg);
+
+    const std::string stale_value(4096, 's');
+    const std::string small_value(2048, 'a');
+    for (int i = 0; i < 4; ++i) {
+        const std::string key = "k" + std::to_string(i);
+        const std::string live = "live" + std::to_string(i);
+        const int64_t old_bucket =
+            Offload({{key, stale_value}, {live, small_value}});
+        backend_->UnmapKeys({{old_bucket, {key}}});
+        const int64_t new_bucket = Offload({{key, small_value}});
+        ASSERT_GT(new_bucket, old_bucket);
+    }
+
+    Restart(bucket_cfg);
+    backend_->RemoveAll();
+
+    auto empty_meta = backend_->GetStoreMetadata();
+    ASSERT_TRUE(empty_meta.has_value());
+    EXPECT_EQ(empty_meta->total_size, 0);
+
+    // A 20 KiB payload fits comfortably in the 32 KiB quota of an empty
+    // backend, but fails if the 16 KiB of shadowed keys leaked across restart.
+    const std::string fresh_value(20 * 1024, 'f');
+    const int64_t fresh_bucket = Offload({{"fresh", fresh_value}});
+    ASSERT_GE(fresh_bucket, 0);
+    EXPECT_EQ(Load("fresh", fresh_value.size()), fresh_value);
 }
 
 }  // namespace mooncake
