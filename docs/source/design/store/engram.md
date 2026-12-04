@@ -184,9 +184,10 @@ is in-memory Master state; surviving a Master restart is outside this backend.
 The compatibility `populate_shard_and_sync` entry point retains the previous
 explicit HTTP-rendezvous path; configured stores use `populate_and_sync`.
 
-`backend="local"` uses `local_dir` and `persistent`; remote allocations are
-process-lifetime CPU memory and do not use these file settings. Other backend
-names, including the planned MNNVL and UB paths, fail until implemented.
+`backend="local"` uses `local_dir` and `persistent`; remote allocations do not
+use these file settings. DeepEP keeps process-lifetime CPU rows, while
+MemFabric GVA keeps the rows in SHM HBM. Other backend names, including the
+planned MNNVL and UB paths, fail until implemented.
 
 ## Model coverage
 
@@ -231,3 +232,54 @@ Eight-caller storage tests checked byte correctness, shared CPU allocations,
 graph replay, whole-group restart and SIGKILL recovery with retained placement.
 Real Master RPC tests additionally checked expired owners in partial groups.
 These checks validate functionality under the tested configurations.
+
+## MemFabric GVA lookup on Ascend supernodes
+
+`backend="memfabric_gva"` uses MemFabric SHM's AICore MTE path to read
+immutable byte rows directly from the global HBM address. It targets A3
+supernodes and A5 single nodes, and requires `memfabric_hybrid`, `torch_npu`,
+CANN's `bisheng` compiler, the MemFabric SHM device headers
+(`MEMFABRIC_HYBRID_HOME_PATH`), and a running MemFabric config store. The
+backend detects the current NPU SoC and compiles for its AscendC target on
+first use. It does not use TENT's host-initiated MemFabric GVA copy path.
+
+```python
+config = EngramStoreConfig(
+    backend="memfabric_gva", assignment="auto", group_size=2,
+    node_id=runtime_node_id, model_key=checkpoint_identity,
+    caller_id=local_caller_id, num_callers=local_caller_count,
+    max_lookup_rows=maximum_submitted_ids,
+    memfabric_store_url="tcp://config-store:8570",
+    memfabric_shm_id=layer_unique_id,
+)
+store = EngramStore(tables=all_head_specs, namespace=layer_namespace, config=config)
+store.populate_and_sync(local_tables, table_owners=head_owners)
+store.lookup(head_names, npu_ids, npu_output, offsets=head_offsets,
+             stream=torch.npu.current_stream().npu_stream)
+```
+
+The runtime supplies a distinct SHM object ID in `[0,64)` for each live
+Engram namespace. `memfabric_start_store=True` may be set only for SHM rank 0
+when that rank starts the MemFabric config store; otherwise start it separately.
+Every node must have the same `num_callers`. The backend assigns each caller a
+SHM rank and distributes its node's tables among those ranks. SHM requires an
+equal HBM allocation on every rank: the backend rounds the largest rank's table
+payload up to 2 MiB, with a current 4 GiB per-rank cap. MemFabric rounds each
+rank's GVA stride up to 1 GiB. Rows wider than 8192
+bytes are rejected. Publication, lookup and close are collective lifecycle
+operations; destroy captured graphs before closing the Store. Warm each table
+combination before graph capture.
+
+This path has source-level and CPU contract coverage only. A3/A5 hardware
+validation must confirm kernel compilation, byte correctness, replay behavior,
+topology reachability and random-read latency before production use. A5
+cross-node direct reads are not yet established. The Python SHM binding does not
+return the reachability bitmask from `topology_can_reach`, so the current
+backend does not verify MTE reachability at startup. See the
+[design RFC](https://github.com/kvcache-ai/Mooncake/issues/6038) for the
+provider choice and validation gates.
+
+On a configured A3/A5 node, run the opt-in smoke test with
+`MOONCAKE_TEST_ENGRAM_GVA=1`, `MOONCAKE_TEST_ENGRAM_GVA_STORE_URL`, and
+`MOONCAKE_MASTER` set:
+`pytest -q scripts/test_engram_memfabric_gva.py`.
