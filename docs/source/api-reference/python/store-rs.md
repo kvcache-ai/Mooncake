@@ -464,6 +464,18 @@ Important notes:
 
 ### Basic I/O
 
+Public puts create a new object. Putting an existing scoped key reports a failed
+write and preserves the original payload. After a successful remove, a new put
+can create that key again.
+
+`batch_put` returns one integer status per input key in the original order.
+The first occurrence of a new scoped key can succeed. Later duplicates receive
+a negative status, and unrelated keys can still succeed.
+
+Parallel tensor writers can share a manifest when its bytes match exactly.
+An incompatible manifest reports a conflict. The explicit parallel tensor
+upsert APIs replace the selected shard and manifest routes using per-key CAS.
+
 - `put`, `get`, `remove`
 - `batch_put`, `batch_get`, `batch_remove`
 - `query_route`, `is_exist`, `get_size`
@@ -486,7 +498,7 @@ The Python compatibility API treats KV cache data-plane failures as best-effort 
 - `get(...)` and `batch_get(...)` return empty byte payloads on soft failures
 - `get_into(...)`, `batch_get_into(...)`, and `batch_get_into_multi_buffers(...)` return copied lengths and use `-1` for soft misses
 - `put(...)`, `put_from(...)`, `batch_put_from(...)`, and related buffer write APIs return `-1` or per-item negative statuses on true write failures
-- `batch_put_from(...)` reports per-key best-effort statuses; route-CAS conflicts are success, preserving insert-if-absent cache semantics under concurrent writers, and use one exact bounded recheck only when the CAS response omits the already-published active route
+- `batch_put_from(...)` reports per-key best-effort statuses; an existing object or a lost concurrent create race returns the conflict status for that key while unrelated keys can still succeed
 - `batch_is_exist(...)` returns `1` for hit, `0` for miss, and negative status codes for soft backend failures
 - soft-fail downgrade covers transient native exceptions, including metadata and transport errors, at the Python compatibility boundary
 

@@ -210,7 +210,7 @@ The e2e binary validates:
 - single and batch I/O
 - replication policy handling
 - routed remote writes
-- overwrite reclaim and delete reclaim
+- duplicate-put rejection and reuse of deleted objects' allocation space
 - multi-tenant behavior
 - dynamic membership and elastic segment changes
 - hot-upgrade handoff flows
