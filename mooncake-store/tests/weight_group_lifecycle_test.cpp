@@ -203,8 +203,8 @@ TEST_F(WeightGroupLifecycleTest,
        MixedOperationKeepsEveryAffinityWholeAndReportsActualRatio) {
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 0;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     const auto context = PrepareSimpleSegment(service);
     ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
@@ -1054,8 +1054,8 @@ TEST_F(WeightGroupLifecycleTest,
        PublicLeaseAllowsMigrationButPreventsPhysicalDemotion) {
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 0;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     const auto context = PrepareSimpleSegment(service);
     ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
@@ -1118,8 +1118,8 @@ TEST_F(WeightGroupLifecycleTest, PendingReplicationDoesNotAdmitManagedOffload) {
         SCOPED_TRACE(move);
         MasterServiceConfig config;
         config.default_kv_lease_ttl = 0;
-        config.enable_offload = true;
-        config.offload_on_evict = true;
+        config.offload_config.enable_offload = true;
+        config.offload_config.offload_on_evict = true;
         MasterService service(config);
         const auto source = PrepareSimpleSegment(service);
         ASSERT_TRUE(service.MountLocalDiskSegment(source.client_id, true));
@@ -1159,8 +1159,8 @@ TEST_F(WeightGroupLifecycleTest, PendingReplicationDoesNotAdmitManagedOffload) {
 TEST_F(WeightGroupLifecycleTest, OffloadFailureSurvivesLaterBatchTenantError) {
     auto config = MakeStrictTenantConfig({"default"});
     config.default_kv_lease_ttl = 0;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     const auto source = PrepareSimpleSegment(service);
     ASSERT_TRUE(service.MountLocalDiskSegment(source.client_id, true));
@@ -1193,8 +1193,8 @@ TEST_F(WeightGroupLifecycleTest,
        ColdOperationOffloadsOnlyWeightsAndWaitsForLeaseBeforeDemotion) {
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 0;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     const auto context = PrepareSimpleSegment(service);
     ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
@@ -1262,8 +1262,8 @@ TEST_F(WeightGroupLifecycleTest,
        ColdWriteFailureStaysReadyAndOperationRemainsRetryable) {
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 0;
-    config.enable_offload = true;
-    config.offload_on_evict = true;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
     MasterService service(config);
     const auto context = PrepareSimpleSegment(service);
     ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
@@ -1375,8 +1375,8 @@ TEST_F(WeightGroupLifecycleTest,
                          << "leased=" << leased << ", budget=" << budget);
             MasterServiceConfig config;
             config.default_kv_lease_ttl = 0;
-            config.enable_offload = true;
-            config.offload_on_evict = true;
+            config.offload_config.enable_offload = true;
+            config.offload_config.offload_on_evict = true;
             config.weight_migration_max_members_per_round = budget == 0 ? 1 : 2;
             config.weight_migration_max_bytes_per_round =
                 budget == 1 ? 1024 : 2048;
@@ -1439,8 +1439,8 @@ TEST_F(WeightGroupLifecycleTest,
         SCOPED_TRACE(first_member_bytes);
         MasterServiceConfig config;
         config.default_kv_lease_ttl = 0;
-        config.enable_offload = true;
-        config.offload_on_evict = true;
+        config.offload_config.enable_offload = true;
+        config.offload_config.offload_on_evict = true;
         config.weight_migration_max_members_per_round = 1;
         config.weight_migration_max_bytes_per_round = 1000;
         MasterService service(config);
@@ -1510,7 +1510,7 @@ TEST_F(WeightGroupLifecycleTest,
 TEST_F(WeightGroupLifecycleTest, BatchedColdEvictionRespectsByteBudget) {
     MasterServiceConfig config;
     config.default_kv_lease_ttl = 0;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.weight_migration_max_members_per_round = 3;
     config.weight_migration_max_bytes_per_round = 2048;
     MasterService service(config);

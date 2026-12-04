@@ -262,6 +262,7 @@ class Transport {
                                     // transport
                 int cuda_device;    // device that owns cuda_stream
                 void *cuda_event;  // shared completion boundary for CUDA copies
+                void *mapping;      // NVLink peer mapping pinned by the copy
                 void *hip_event;    // completion event of the async HIP
                                     // transport (see hip_transport.cpp)
             } local;

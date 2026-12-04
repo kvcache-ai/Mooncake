@@ -159,7 +159,8 @@ inline void record(const std::vector<Transport::Slice*>& slices,
                              __ATOMIC_RELEASE);
 }
 
-inline void poll(Transport::Slice* slice) {
+inline void poll(Transport::Slice* slice,
+                 void (*on_success)(Transport::Slice*) = nullptr) {
     auto* completion = take(slice);
     if (!completion) return;
     auto result = completion->result.load(std::memory_order_acquire);
@@ -177,10 +178,12 @@ inline void poll(Transport::Slice* slice) {
     }
     // A waiter may destroy the slice once the counter is published.
     // Keep only the separately owned completion after marking it terminal.
-    if (result == cudaSuccess)
+    if (result == cudaSuccess) {
+        if (on_success) on_success(slice);
         slice->markSuccess();
-    else
+    } else {
         slice->markFailed();
+    }
     release(completion);
 }
 }  // namespace mooncake::cuda_completion
