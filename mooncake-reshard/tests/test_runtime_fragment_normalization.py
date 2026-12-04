@@ -2,9 +2,10 @@ import gc
 import weakref
 
 import pytest
-import torch
 
 from mooncake.reshard.contracts import RuntimeBindingFragment
+
+torch = pytest.importorskip("torch")
 
 
 def binding(owner, **changes):

@@ -1,7 +1,6 @@
 import math
 
 import pytest
-import torch
 
 from mooncake.reshard.weight import (
     ParallelRank,
@@ -17,6 +16,8 @@ from mooncake.reshard.weight.stream_chunks import (
     chunk_table,
 )
 from .test_stream_chunks import OwnedShard
+
+torch = pytest.importorskip("torch")
 
 
 def test_explicit_boundaries_preserve_partial_source_alias_and_ownership():
