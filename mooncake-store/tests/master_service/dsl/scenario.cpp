@@ -419,6 +419,10 @@ MasterScenario& MasterScenario::Given(ObjectsSpec<> objects) {
         if (!objects.group_id.empty()) {
             put.InGroup(objects.group_id);
         }
+        if (objects.prefix_position_base.has_value()) {
+            put.AtPrefixPosition(*objects.prefix_position_base +
+                                 objects.prefix_position_step * offset);
+        }
         if (objects.with_soft_pin) {
             put.WithSoftPin();
         }
@@ -459,6 +463,10 @@ MasterScenario& MasterScenario::WhenPutStart(PutStartActionData action) {
     config.with_hard_pin = action.with_hard_pin;
     if (action.group_ids.has_value()) {
         config.group_ids = std::move(action.group_ids);
+    }
+    if (action.prefix_position.has_value()) {
+        config.prefix_positions =
+            std::vector<uint64_t>{*action.prefix_position};
     }
     const auto actor_id = ActorId(action.actor);
     const TenantId tenant_id(action.tenant);

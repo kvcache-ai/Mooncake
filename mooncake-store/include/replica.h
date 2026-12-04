@@ -147,7 +147,8 @@ struct ReplicateConfig {
 
     bool HasPerKeyHints() const {
         return group_ids || session_ids || residency_affinity_ids ||
-               per_key_preferred_hca_names || kv_cache_kinds;
+               per_key_preferred_hca_names || kv_cache_kinds ||
+               prefix_positions;
     }
 
     bool ValidKVCacheKinds(size_t key_count) const {
@@ -172,7 +173,8 @@ struct ReplicateConfig {
                 residency_affinity_ids->size() == key_count) &&
                (!per_key_preferred_hca_names ||
                 per_key_preferred_hca_names->size() == key_count) &&
-               ValidKVCacheKinds(key_count);
+               ValidKVCacheKinds(key_count) &&
+               (!prefix_positions || prefix_positions->size() == key_count);
     }
 
     ReplicateConfig ForKeySubset(const std::vector<size_t>& indices) const {
@@ -192,6 +194,11 @@ struct ReplicateConfig {
             result.session_ids = std::vector<std::string>{};
             for (auto index : indices)
                 result.session_ids->push_back(session_ids->at(index));
+        }
+        if (prefix_positions) {
+            result.prefix_positions = std::vector<uint64_t>{};
+            for (auto index : indices)
+                result.prefix_positions->push_back(prefix_positions->at(index));
         }
         if (per_key_preferred_hca_names) {
             result.per_key_preferred_hca_names =
@@ -232,6 +239,9 @@ struct ReplicateConfig {
     // Version 5 is physical placement on main, so the kind is the next
     // extension and stays behind those fields on the wire.
     struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+    // Per-key token offset of the object within the prefix it caches, for
+    // prefix KV pages whose later pages are useless without earlier ones.
+    struct_pack::compatible<std::vector<uint64_t>, 7> prefix_positions;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -256,6 +266,12 @@ struct ReplicateConfig {
         return session_ids && !session_ids->empty() ? session_ids->front() : "";
     }
 
+    uint64_t PrefixPosition() const {
+        return prefix_positions && !prefix_positions->empty()
+                   ? prefix_positions->front()
+                   : 0;
+    }
+
     // Reuse a copy of the batch config; select metadata from the original
     // batch.
     void SetKeyIds(const ReplicateConfig& batch_config, size_t key_index) {
@@ -266,6 +282,10 @@ struct ReplicateConfig {
         if (batch_config.session_ids) {
             session_ids = std::vector<std::string>{
                 batch_config.session_ids->at(key_index)};
+        }
+        if (batch_config.prefix_positions) {
+            prefix_positions = std::vector<uint64_t>{
+                batch_config.prefix_positions->at(key_index)};
         }
         if (batch_config.per_key_preferred_hca_names) {
             preferred_hca_names =

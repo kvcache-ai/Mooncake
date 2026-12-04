@@ -918,7 +918,7 @@ uint16_t LeaseEvictionIndex::ShardForGroupLease(const Lease* group_lease) {
 }
 
 Rank LeaseEvictionIndex::RankOf(const ObjectMetadata& metadata) {
-    return BucketOf(metadata.EvictionDeadline());
+    return BucketOf(metadata.EvictionDeadline() - metadata.eviction_age);
 }
 
 Rank LeaseEvictionIndex::BucketOf(Clock::time_point deadline) {
