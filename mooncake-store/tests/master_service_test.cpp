@@ -1250,6 +1250,18 @@ TEST_F(MasterServiceTest, RejectsTooManyEvictionWorkerThreads) {
     EXPECT_THROW(MasterService service(invalid_config), std::invalid_argument);
 }
 
+TEST_F(MasterServiceTest, RejectsANegativeOrNonFiniteEvictionAgePerToken) {
+    for (double ms : {-1.0, std::numeric_limits<double>::quiet_NaN(),
+                      std::numeric_limits<double>::infinity()}) {
+        auto invalid_config = MasterServiceConfig::builder()
+                                  .set_eviction_age_ms_per_prefix_token(ms)
+                                  .build();
+        EXPECT_THROW(MasterService service(invalid_config),
+                     std::invalid_argument)
+            << ms;
+    }
+}
+
 TEST_F(MasterServiceTest, SoftPinDeadlineCalculationSaturatesAtMaximum) {
     using Clock = std::chrono::system_clock;
 
