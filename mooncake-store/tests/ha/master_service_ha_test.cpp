@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
@@ -8747,6 +8748,90 @@ TEST_F(MasterServiceHATest,
     EXPECT_NE("completed", pending->message);
     service.StopBatchOpLogWriter();
     verify_restored(*pending);
+}
+
+// PutRevoke's oplog callback is still blocked. A same-key UpsertStart must not
+// observe the revoked buffer as free: a successful read of the new replica has
+// to stay the bytes that upsert committed, including after the revoked writer
+// delivers its transfer into the old address.
+TEST_F(MasterServiceHATest, RevokedBufferStaysHeldUntilDurableCallback) {
+    constexpr size_t kObjectSize = 1024 * 1024;
+    void* raw = nullptr;
+    ASSERT_EQ(::posix_memalign(&raw, 4096, kObjectSize), 0);
+    std::unique_ptr<void, void (*)(void*)> arena(raw, std::free);
+
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("revoke_hold_before_durable")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(writer, nullptr);
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter* writer;
+        MasterService* service;
+        ~ResumeOnExit() {
+            writer->ResumeCallbacks();
+            service->StopBatchOpLogWriter();
+        }
+    } resume{writer, &service};
+    ASSERT_TRUE(writer->PauseCallbacksAfter(0));
+
+    const auto context = PrepareSimpleSegment(
+        service, "revoke_hold", reinterpret_cast<size_t>(arena.get()),
+        kObjectSize);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto first = service.PutStart(context.client_id, "revoked_key",
+                                  kDefaultTenant, kObjectSize, replicate);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), 1u);
+    const auto old_address =
+        (*first)[0].get_memory_descriptor().buffer_descriptor.buffer_address_;
+    const auto arena_base = reinterpret_cast<uintptr_t>(arena.get());
+    ASSERT_GE(old_address, arena_base);
+    ASSERT_LE(old_address + kObjectSize, arena_base + kObjectSize);
+    auto* old_bytes = reinterpret_cast<char*>(old_address);
+    std::fill(old_bytes, old_bytes + kObjectSize, static_cast<char>(0x11));
+
+    ASSERT_TRUE(service
+                    .PutRevoke(context.client_id, "revoked_key", kDefaultTenant,
+                               ReplicaType::MEMORY)
+                    .has_value());
+
+    auto upsert = service.UpsertStart(context.client_id, "revoked_key",
+                                      kDefaultTenant, kObjectSize, replicate);
+    if (!upsert.has_value()) {
+        std::fill(old_bytes, old_bytes + kObjectSize, static_cast<char>(0x33));
+        EXPECT_FALSE(service.GetReplicaList("revoked_key", kDefaultTenant));
+        return;
+    }
+
+    ASSERT_EQ(upsert->size(), 1u);
+    const auto new_address =
+        (*upsert)[0].get_memory_descriptor().buffer_descriptor.buffer_address_;
+    ASSERT_NE(new_address, old_address);
+    auto* new_bytes = reinterpret_cast<char*>(new_address);
+    std::fill(new_bytes, new_bytes + kObjectSize, static_cast<char>(0x22));
+    ASSERT_TRUE(service
+                    .UpsertEnd(context.client_id,
+                               ObjectMeta{"revoked_key", std::nullopt},
+                               kDefaultTenant, ReplicaType::MEMORY)
+                    .has_value());
+    std::fill(old_bytes, old_bytes + kObjectSize, static_cast<char>(0x33));
+
+    auto listed = service.GetReplicaList("revoked_key", kDefaultTenant);
+    ASSERT_TRUE(listed.has_value());
+    ASSERT_EQ(listed->replicas.size(), 1u);
+    const auto readable = listed->replicas[0]
+                              .get_memory_descriptor()
+                              .buffer_descriptor.buffer_address_;
+    auto* readable_bytes = reinterpret_cast<char*>(readable);
+    EXPECT_TRUE(std::all_of(readable_bytes, readable_bytes + kObjectSize,
+                            [](char byte) { return byte == 0x22; }))
+        << "successful read observed bytes written by the revoked writer";
 }
 
 }  // namespace mooncake::test
