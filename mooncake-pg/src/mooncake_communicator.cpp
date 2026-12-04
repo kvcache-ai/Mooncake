@@ -696,8 +696,8 @@ PGResult<void> MooncakeCommunicator::initialize(
                                              meta_->activeRanks, 0));
         std::fill_n(meta_->activeRanks, max_group_size_, false);
     }
-    meta_->halfReads =
-        reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])->halfReads;
+    meta_->halfReads = reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
+                           ->readCounts.halfReads;
     if (is_cpu_) {
         meta_->halfReadsDevice = meta_->halfReads;
     } else {
@@ -1867,8 +1867,26 @@ void MooncakeCommunicator::applyGroupState(
                             !previous_active_ranks[local_rank];
         }
         if (any_admitted) {
-            for (auto& runs : meta_->bufferHalfRuns) {
-                runs.store(0, std::memory_order_relaxed);
+            // A rank admitted here took no part in the runs before, and a peer
+            // may still be reading some of them. It learns how many reads the
+            // peer must reach first from the runs the peer had started when
+            // it applied this view, which the restart of the counts hands
+            // over. A view's epoch is never 0.
+            const uint32_t tag = static_cast<uint32_t>(view.epoch);
+            auto& counts =
+                reinterpret_cast<HalfSendSync*>(cpu_sync_send_region_[0])
+                    ->readCounts;
+            for (int half = 0; half < 2; ++half) {
+                admission_half_runs_[half] +=
+                    meta_->bufferHalfRuns[half].exchange(
+                        0, std::memory_order_relaxed);
+                std::atomic_ref<uint64_t>(counts.admissionHalfRuns[half])
+                    .store(syncFlagWord(tag, admission_half_runs_[half]),
+                           std::memory_order_release);
+            }
+            // The founding members of a group take part in all its runs.
+            if (self_admitted && mode != CollectiveExtensionState::Isolated) {
+                meta_->admissionTag.store(tag, std::memory_order_release);
             }
         }
     }
