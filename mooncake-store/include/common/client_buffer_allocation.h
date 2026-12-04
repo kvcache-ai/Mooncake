@@ -80,8 +80,10 @@ void free_buffer_mmap_memory(void* ptr, size_t total_size);
 // seccomp profile that blocks get_mempolicy blocks mbind too).
 std::vector<int> FilterNumaNodesToAllowed(const std::vector<int>& nodes);
 
-// One region per node, each bound to its node. With base pages the mapping is
-// advised for THP and total_size must be a multiple of 2MB * numa_nodes.size().
+// One region per node, bound to its node by default. Setting
+// MC_STORE_NUMA_ALLOW_FALLBACK selects MPOL_PREFERRED instead, without changing
+// the requested page size. With base pages the mapping is advised for THP and
+// total_size must be a multiple of 2MB * numa_nodes.size().
 void* allocate_buffer_numa_segments(size_t total_size,
                                     const std::vector<int>& numa_nodes,
                                     size_t page_size = 0);

@@ -70,6 +70,10 @@ if(USE_MLU)
   endforeach()
 endif()
 add_store_test(real_client_shutdown_test real_client_shutdown_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_store_test(numa_segment_integration_test
+                 numa_segment_integration_test.cpp)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
   target_compile_definitions(real_client_shutdown_test
                              PRIVATE MOONCAKE_TEST_WRAP_UNREGISTER)
@@ -550,6 +554,17 @@ add_test(
   COMMAND
     ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
     $<TARGET_FILE:mooncake_master>)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+  add_store_test(numa_segment_policy_test numa_segment_policy_test.cpp)
+  target_link_options(
+    numa_segment_policy_test
+    PRIVATE
+    "-Wl,--wrap=mmap"
+    "-Wl,--wrap=munmap"
+    "-Wl,--wrap=mbind"
+    "-Wl,--wrap=numa_num_possible_nodes"
+    "-Wl,--wrap=get_mempolicy")
+endif()
 add_subdirectory(e2e)
 
 add_executable(high_availability_test ha/leadership/high_availability_test.cpp)

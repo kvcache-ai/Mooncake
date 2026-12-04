@@ -6,6 +6,7 @@ namespace mooncake {
 
 struct ClientNumaConfig {
     std::optional<int> socket_id;
+    bool allow_fallback = false;
 
     static ClientNumaConfig FromEnvironment();
 };
