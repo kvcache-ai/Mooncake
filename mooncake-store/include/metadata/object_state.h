@@ -29,6 +29,10 @@ struct ObjectState {
     // REMOVED replica still retains their tier. Consumed on write release.
     bool kv_content_invalidated{false};
 
+    bool HasWorkInFlight() const noexcept {
+        return is_processing || replication_task() || offloading_task() ||
+               promotion_task();
+    }
     bool HasTaskFields() const noexcept { return tasks_.has_value(); }
 
     const ReplicationTask* replication_task() const noexcept {
@@ -184,10 +188,6 @@ struct ObjectState {
                  std::chrono::steady_clock::now())) {
             tasks_.reset();
         }
-    }
-    bool HasWorkInFlight() const noexcept {
-        return is_processing || replication_task() || offloading_task() ||
-               promotion_task();
     }
 };
 
