@@ -1,13 +1,36 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <atomic>
+#include <cerrno>
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <vector>
+
+#include <unistd.h>
 
 #include "real_client.h"
 #include "file_storage.h"
 #include "test_server_helpers.h"
+
+namespace {
+std::atomic<bool> fail_cold_pwrite{false};
+std::atomic<unsigned> failed_cold_pwrite_calls{0};
+}  // namespace
+
+extern "C" ssize_t __real_pwrite(int fd, const void* data, size_t size,
+                                 off_t offset);
+
+extern "C" ssize_t __wrap_pwrite(int fd, const void* data, size_t size,
+                                 off_t offset) {
+    if (fail_cold_pwrite.exchange(false)) {
+        failed_cold_pwrite_calls.fetch_add(1);
+        errno = EIO;
+        return -1;
+    }
+    return __real_pwrite(fd, data, size, offset);
+}
 
 namespace mooncake::testing {
 namespace {
@@ -43,6 +66,10 @@ class WeightColdWriteTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        fail_cold_pwrite = false;
+        if (source_registered_) {
+            EXPECT_EQ(owner_->unregister_buffer(source_buffer_.data()), 0);
+        }
         owner_.reset();
         writer_.reset();
         server_.Stop();
@@ -96,6 +123,8 @@ class WeightColdWriteTest : public ::testing::Test {
     ColdWriteRequest request_;
     std::string endpoint_;
     std::filesystem::path directory_;
+    std::vector<char> source_buffer_;
+    bool source_registered_{false};
 };
 
 TEST(ColdWriteBufferTest, EnforcesAndReleasesDiskBudgetOnEveryPath) {
@@ -234,6 +263,33 @@ TEST_F(WeightColdWriteTest,
     EXPECT_LT(std::chrono::steady_clock::now() - started,
               std::chrono::seconds(2));
     EXPECT_TRUE(requester.cold_write_cancel(endpoint_, first));
+}
+
+TEST_F(WeightColdWriteTest, FailedRangedChunksReleaseAdmissionWithoutCancel) {
+    source_buffer_.assign(4096, 'c');
+    ASSERT_EQ(
+        owner_->register_buffer(source_buffer_.data(), source_buffer_.size()),
+        0);
+    source_registered_ = true;
+    failed_cold_pwrite_calls = 0;
+    ClientRequester requester;
+    // Exceed the eight slots without waiting for deadlines or sending Cancel.
+    for (unsigned index = 0; index < 9; ++index) {
+        SCOPED_TRACE(index);
+        ASSERT_NO_FATAL_FAILURE(Reserve(NowMs() + 60000, index));
+        request_.ranged = true;
+        auto begun = requester.cold_write_begin(endpoint_, request_);
+        ASSERT_TRUE(begun.has_value());
+        ColdWriteChunk chunk{request_, owner_->get_hostname(),
+                             reinterpret_cast<uint64_t>(source_buffer_.data()),
+                             0, source_buffer_.size()};
+        fail_cold_pwrite = true;
+        auto written = requester.cold_write_chunk(endpoint_, chunk);
+        fail_cold_pwrite = false;
+        ASSERT_FALSE(written.has_value());
+        EXPECT_EQ(written.error(), ErrorCode::FILE_WRITE_FAIL);
+        EXPECT_EQ(failed_cold_pwrite_calls.load(), index + 1);
+    }
 }
 
 }  // namespace

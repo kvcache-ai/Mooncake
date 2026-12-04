@@ -10195,12 +10195,16 @@ struct RealClient::ColdWriteSession {
     bool transfer_unknown{false};
     size_t staging_slot{kColdWriteSlots};
     std::thread worker;
+    void ReleaseStaging() {
+        if (staging_slot == kColdWriteSlots || transfer_unknown) return;
+        auto &pool = ColdPool(false);
+        std::lock_guard lock(pool.mutex);
+        pool.slots[staging_slot].busy = false;
+        staging.reset();
+        staging_slot = kColdWriteSlots;
+    }
     ~ColdWriteSession() {
-        if (request.ranged && staging_slot != kColdWriteSlots) {
-            auto &pool = ColdPool(false);
-            std::lock_guard lock(pool.mutex);
-            pool.slots[staging_slot].busy = false;
-        }
+        if (request.ranged) ReleaseStaging();
         if (worker.joinable()) {
             if (worker.get_id() == std::this_thread::get_id())
                 worker.detach();
@@ -10338,12 +10342,7 @@ RealClient::cold_write_begin(const ColdWriteRequest &request) {
                 std::lock_guard lock(session->mutex);
                 if (!result) session->error = result.error();
                 session->completed = true;
-                if (session->staging_slot != kColdWriteSlots) {
-                    auto &pool = ColdPool(false);
-                    std::lock_guard pool_lock(pool.mutex);
-                    pool.slots[session->staging_slot].busy = false;
-                    session->staging.reset();
-                }
+                session->ReleaseStaging();
                 session->cv.notify_all();
             });
         }
@@ -10454,6 +10453,12 @@ RealClient::cold_write_chunk(const ColdWriteChunk &chunk) {
         if (!written) {
             session->error = written.error();
             session->finish = true;
+            if (session->request.ranged) {
+                session->fd = -1;
+                session->spool.reset();
+                session->completed = true;
+                session->ReleaseStaging();
+            }
             session->cv.notify_all();
             return written;
         }
@@ -10501,13 +10506,7 @@ RealClient::cold_write_cancel(const ColdWriteRequest &request) {
         if (session->request.ranged) {
             session->fd = -1;
             session->spool.reset();
-            if (session->staging_slot != kColdWriteSlots) {
-                auto &pool = ColdPool(false);
-                std::lock_guard pool_lock(pool.mutex);
-                pool.slots[session->staging_slot].busy = false;
-                session->staging.reset();
-                session->staging_slot = kColdWriteSlots;
-            }
+            session->ReleaseStaging();
             auto cleaned =
                 storage->CancelUnpublishedColdWrite(session->request);
             if (!cleaned) return cleaned;
@@ -10591,13 +10590,7 @@ RealClient::cold_write_finish(const ColdWriteRequest &request) {
             session->completed = true;
             session->fd = -1;
             session->spool.reset();
-            if (session->staging_slot != kColdWriteSlots) {
-                auto &pool = ColdPool(false);
-                std::lock_guard pool_lock(pool.mutex);
-                pool.slots[session->staging_slot].busy = false;
-                session->staging.reset();
-                session->staging_slot = kColdWriteSlots;
-            }
+            session->ReleaseStaging();
         }
         session->finish = true;
         session->cv.notify_all();
