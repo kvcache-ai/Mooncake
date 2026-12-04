@@ -10,7 +10,7 @@ from mooncake.reshard.weight.stream_chunks import (
     plan_chunks,
 )
 
-torch = pytest.importorskip("torch", reason="Stream chunk tensor tests require PyTorch")
+torch = pytest.importorskip("torch")
 
 
 @dataclass(frozen=True)
