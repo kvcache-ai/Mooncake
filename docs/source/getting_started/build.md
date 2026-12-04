@@ -450,7 +450,7 @@ cd /Mooncake-main/build/mooncake-transfer-engine/example
 ./transfer_engine_bench --device_name=ibp6s0 --metadata_server=10.1.101.3:2379 --mode=target --local_server_name=10.1.100.3
 ```
 
-To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build downloads and checksum-verifies KVCS SDK 0.6.0 for x86_64 or aarch64 and installs it under `/opt/kvcs-sdk`.
+To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build downloads and checksum-verifies KVCS SDK 0.6.0 for x86_64 or aarch64 and installs it under `/opt/kvcs-sdk`. The build fails if CMake cannot find the SDK or the built wheel does not link `libkvcs`; the runtime image keeps the default environment unchanged and registers the SDK library with `ldconfig`. The SDK tarball is a vendor binary distributed under its own terms, not the Mooncake license.
 
 ```bash
 sudo docker build -f docker/mooncake.Dockerfile --build-arg WITH_KVCS=1 -t mooncake:kvcs .

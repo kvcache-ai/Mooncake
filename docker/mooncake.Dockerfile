@@ -93,15 +93,15 @@ RUN if [ "${WITH_KVCS}" = "1" ]; then \
         mkdir -p /opt/kvcs-sdk; \
     fi
 
-ENV KVCS_SDK_ROOT=/opt/kvcs-sdk \
-    PKG_CONFIG_PATH=/opt/kvcs-sdk/C \
-    LD_LIBRARY_PATH=/opt/kvcs-sdk/lib
-
 # Configure and build the wheel in one layer, then remove build/ only after
 # auditwheel has resolved libraries from it. The large intermediate tree is
 # therefore not retained in the builder image or BuildKit cache.
-RUN mkdir -p build && \
-    cd build && \
+RUN bash -c 'set -euxo pipefail; \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        source /opt/kvcs-sdk/env.sh; \
+    fi; \
+    mkdir -p build; \
+    cd build; \
     cmake -G Ninja .. \
         -DBUILD_UNIT_TESTS=OFF \
         -DUSE_HTTP=ON \
@@ -111,23 +111,33 @@ RUN mkdir -p build && \
         -DWITH_CONDUCTOR=ON \
         -DSTORE_USE_ETCD=ON \
         -DPython3_EXECUTABLE=/usr/bin/python${PYTHON_VERSION} \
-        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} && \
-    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH && \
-    cmake --build . --parallel "${BUILD_JOBS}" && \
-    cd /workspace && \
-    export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH && \
-    export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH && \
-    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH && \
-    mkdir -p build/mooncake-transfer-engine/nvlink-allocator && \
-    cd mooncake-transfer-engine/nvlink-allocator && \
-    bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/ && \
-    cd /workspace && \
-    OUTPUT_DIR=dist ./scripts/build_wheel.sh && \
-    python${PYTHON_VERSION} -m pip install --no-cache-dir mooncake-wheel/dist/*.whl && \
-    ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 && \
-    python${PYTHON_VERSION} -m mooncake.pg --prebuild && \
+        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} 2>&1 | tee /tmp/mooncake-cmake.log; \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        grep -Fq "KVCS SDK 0.6.0+ found" /tmp/mooncake-cmake.log; \
+    fi; \
+    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH; \
+    cmake --build . --parallel "${BUILD_JOBS}"; \
+    cd /workspace; \
+    export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH; \
+    export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH; \
+    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH; \
+    mkdir -p build/mooncake-transfer-engine/nvlink-allocator; \
+    cd mooncake-transfer-engine/nvlink-allocator; \
+    bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/; \
+    cd /workspace; \
+    OUTPUT_DIR=dist ./scripts/build_wheel.sh; \
+    python${PYTHON_VERSION} -m pip install --no-cache-dir mooncake-wheel/dist/*.whl; \
+    ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1; \
+    python${PYTHON_VERSION} -m mooncake.pg --prebuild; \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then \
         rm -rf build; \
+    fi'
+
+# Verify that the installed wheel really links the KVCS library. auditwheel
+# renames bundled libraries, so match the generic libkvcs prefix.
+RUN if [ "${WITH_KVCS}" = "1" ]; then \
+        store_ext=$(python${PYTHON_VERSION} -c "import glob, os, mooncake; print(glob.glob(os.path.join(os.path.dirname(mooncake.__file__), '_store*.so'))[0])"); \
+        ldd "${store_ext}" | grep -Fq "libkvcs"; \
     fi
 
 ###############################################################################
@@ -143,6 +153,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 ARG PYTHON_VERSION=3.10
 ARG TORCH_VERSION=2.14.1
 ARG PYPA_INDEX_URL=https://bootstrap.pypa.io
+ARG WITH_KVCS=0
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 # Install runtime dependencies and the requested Python version
@@ -175,8 +186,14 @@ COPY --from=builder /opt/kvcs-sdk /opt/kvcs-sdk
 COPY --from=builder /workspace/mooncake-wheel/dist /tmp/mooncake-wheel
 COPY --from=builder /root/.cache/mooncake/pg_jit /root/.cache/mooncake/pg_jit
 COPY --chmod=755 scripts/check_hicache_hugepage_requirements.py /usr/local/bin/mooncake-hicache-sizing
-ENV KVCS_SDK_ROOT=/opt/kvcs-sdk \
-    LD_LIBRARY_PATH=/opt/kvcs-sdk/lib
+
+# Keep the default runtime environment unchanged. When KVCS is enabled,
+# register the SDK library with the dynamic linker instead of replacing the
+# base image's LD_LIBRARY_PATH.
+RUN if [ "${WITH_KVCS}" = "1" ]; then \
+        printf '%s\n' /opt/kvcs-sdk/lib > /etc/ld.so.conf.d/kvcs.conf && \
+        ldconfig; \
+    fi
 
 RUN python${PYTHON_VERSION} -m pip install --no-cache-dir /tmp/mooncake-wheel/*.whl && rm -rf /tmp/mooncake-wheel /root/.cache/pip
 
