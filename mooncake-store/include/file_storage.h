@@ -14,6 +14,8 @@
 #include "common/read_singleflight.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
+#include "ssd_pipeline_io.h"
+#include <shared_mutex>
 #include "pinned_buffer_pool.h"
 
 namespace mooncake {
@@ -68,6 +70,22 @@ class FileStorage {
         uint64_t batch_id;
         std::vector<uint64_t> pointers;
     };
+
+    struct LocalReadRequest {
+        std::string storage_key;
+        // Size of the complete persisted object, before range selection.
+        uint64_t expected_size{0};
+        uint64_t source_offset{0};
+        std::vector<Slice> destinations;
+    };
+    bool SupportsLocalStreamingRead() const;
+    // Destinations are writable CPU memory, held exclusively through return.
+    // Their sizes select a continuous source range in destination order.
+    // Destinations across the whole batch must not overlap. An I/O error can
+    // partially modify them; publish only after whole-batch success. Every
+    // return drains accepted I/O before releasing staging or source leases.
+    tl::expected<void, ErrorCode> ReadLocalStreaming(
+        const std::vector<LocalReadRequest>& requests);
 
     struct LocalBatchResult {
         std::vector<uint64_t> pointers;
@@ -415,6 +433,17 @@ class FileStorage {
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
+    // Lazily initializes the streaming read executor while caller holds
+    // streaming_mutex_ (shared); serialized internally by
+    // streaming_init_mutex_.
+    ssd_offload::BoundedExecutor* GetOrCreateStreamingReadsLocked();
+
+    mutable std::shared_mutex streaming_mutex_;
+    mutable std::mutex streaming_init_mutex_;
+    bool streaming_bucket_ready_{false};
+    bool streaming_stopped_{false};
+    std::unique_ptr<ssd_offload::BoundedExecutor> streaming_reads_;
+    std::atomic<size_t> active_streaming_sources_{0};
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
     // which the destructor must unregister before the buffer is freed.
     bool uring_buffer_registered_ = false;
@@ -437,6 +466,8 @@ class FileStorage {
     ClientBufferShard& ShardFor(uint64_t batch_id) {
         return client_buffer_shards_[batch_id % kClientBufferShards];
     }
+
+    void ReapExpiredClientBuffers();
 
     std::atomic<uint64_t> next_batch_id_{1};
 

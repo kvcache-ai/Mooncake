@@ -110,6 +110,22 @@ size_t GetNextSegmentSize(size_t remaining,
                     DivideRoundUp(balanced_size, alignment) * alignment);
 }
 
+bool CanUseLocalStreamingRestore(
+    const FileStorage *storage, const std::string &local_rpc_addr,
+    const std::string &target_rpc_addr,
+    const RealClient::LocalDiskOffloadObjects &objects) {
+    if (!storage || local_rpc_addr.empty() ||
+        target_rpc_addr != local_rpc_addr ||
+        !storage->SupportsLocalStreamingRead())
+        return false;
+    auto accelerators = device::GetAcceleratorRegistry().RuntimeAccelerators();
+    for (const auto &[key, slices] : objects)
+        for (const auto &slice : slices)
+            if (slice.size && accelerators.FindDeviceForPointer(slice.ptr))
+                return false;
+    return true;
+}
+
 bool IsHostStoreSegmentProtocol(const std::string &protocol) {
     return protocol.empty() || protocol == "tcp" || protocol == "rdma" ||
            protocol == "efa" || protocol == "cxi" || protocol == "rpc_only";
@@ -1682,6 +1698,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             });
     }
     client_requester_ = std::make_shared<ClientRequester>();
+    local_streaming_enabled_.store(
+        file_storage_ && file_storage_->SupportsLocalStreamingRead(),
+        std::memory_order_release);
     if (enable_ssd_prefetch_) {
         // Prefetch needs the master-facing client for metadata and task
         // registration; local promotion additionally needs file_storage_.
@@ -1953,6 +1972,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
+    local_streaming_enabled_.store(false, std::memory_order_release);
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
@@ -5314,13 +5334,45 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
             return static_cast<int64_t>(size);
         }
 
+        bool tried_local_streaming = false;
+        if (local_streaming_enabled_.load(std::memory_order_acquire)) {
+            RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+            if (!inflight.ok() || !client_) {
+                return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            auto storage = file_storage_;
+            auto client = client_;
+            if (CanUseLocalStreamingRestore(storage.get(), local_rpc_addr,
+                                            endpoint, objects)) {
+                tried_local_streaming = true;
+                const TenantId tenant_id(client->tenant_id());
+                auto result = storage->ReadLocalStreaming({{
+                    tenant_id.MakeScopedKey(key),
+                    uint64_t(read_range.object_size),
+                    read_range.source_offset,
+                    objects.at(key),
+                }});
+                if (result) {
+                    local_streaming_read_count_.fetch_add(
+                        1, std::memory_order_relaxed);
+                    return static_cast<int64_t>(size);
+                }
+                if (result.error() != ErrorCode::NO_AVAILABLE_HANDLE &&
+                    result.error() != ErrorCode::NOT_SUPPORTED) {
+                    local_streaming_read_count_.fetch_add(
+                        1, std::memory_order_relaxed);
+                    return tl::unexpected(result.error());
+                }
+            }
+        }
         return partial_disk_read(
             [&](void *tmp_buf) -> tl::expected<void, ErrorCode> {
                 std::unordered_map<std::string, std::vector<Slice>> objects;
                 objects.emplace(key, std::vector<Slice>{
                                          {static_cast<char *>(tmp_buf), size}});
-                return batch_get_into_offload_object_internal(endpoint, objects,
-                                                              &read_range);
+                return batch_get_into_offload_object_internal(
+                    endpoint, objects, &read_range,
+                    /*allow_local_streaming=*/!tried_local_streaming);
             },
             size);
     }
@@ -10190,7 +10242,7 @@ tl::expected<void, ErrorCode>
 RealClient::batch_get_into_offload_object_internal(
     const std::string &target_rpc_service_addr,
     std::unordered_map<std::string, std::vector<Slice>> &objects,
-    const OffloadReadRange *read_range) {
+    const OffloadReadRange *read_range, bool allow_local_streaming) {
     std::vector<std::string> keys;
     std::vector<int64_t> sizes;
     if (read_range && objects.size() != 1) {
@@ -10222,6 +10274,40 @@ RealClient::batch_get_into_offload_object_internal(
             }
         }
         sizes.emplace_back(storage_size);
+    }
+
+    if (allow_local_streaming &&
+        local_streaming_enabled_.load(std::memory_order_acquire)) {
+        RpcDrainGuard::ScopedCall local_inflight(offload_rpc_drain_);
+        if (!local_inflight.ok()) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        auto storage = file_storage_;
+        auto client = client_;
+        if (!client) {
+            return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        if (CanUseLocalStreamingRestore(storage.get(), local_rpc_addr,
+                                        target_rpc_service_addr, objects)) {
+            const TenantId tenant_id(client->tenant_id());
+            std::vector<FileStorage::LocalReadRequest> requests;
+            requests.reserve(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) {
+                requests.push_back({tenant_id.MakeScopedKey(keys[i]),
+                                    read_range
+                                        ? uint64_t(read_range->object_size)
+                                        : uint64_t(sizes[i]),
+                                    read_range ? read_range->source_offset : 0,
+                                    objects.at(keys[i])});
+            }
+            auto result = storage->ReadLocalStreaming(requests);
+            if (result || (result.error() != ErrorCode::NO_AVAILABLE_HANDLE &&
+                           result.error() != ErrorCode::NOT_SUPPORTED)) {
+                local_streaming_read_count_.fetch_add(
+                    1, std::memory_order_relaxed);
+                return result;
+            }
+        }
     }
 
     std::vector<int64_t> value_offsets;

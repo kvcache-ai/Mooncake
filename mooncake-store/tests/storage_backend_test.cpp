@@ -7729,6 +7729,132 @@ TEST_F(StorageBackendTest, BucketIndexGrowthPreservesRollbackAndRecovery) {
     EXPECT_EQ(recovered.GetStoreMetadata()->total_keys, keys_per_bucket);
 }
 
+TEST_F(StorageBackendTest,
+       AcquireReadSourcesPreservesEvictionOrderAndSurvivesConcurrentUnlink) {
+    for (auto policy :
+         {BucketEvictionPolicy::FIFO, BucketEvictionPolicy::LRU}) {
+        const std::string sub =
+            data_path +
+            (policy == BucketEvictionPolicy::FIFO ? "/fifo_pin" : "/lru_pin");
+        ASSERT_TRUE(fs::create_directories(sub));
+        FileStorageConfig config;
+        config.storage_filepath = sub;
+        BucketBackendConfig bucket_config;
+        bucket_config.eviction_policy = policy;
+        bucket_config.bucket_size_limit = 4096;
+        // Two 4096-byte buckets (~8.3 KiB with metadata) fit under 10000 bytes,
+        // while a third bucket (~12.4 KiB) deterministically forces eviction.
+        bucket_config.max_total_size = 10000;
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+
+        std::string val_a(4096, 'a'), val_b(4096, 'b'), val_c(4096, 'c');
+        ASSERT_TRUE(backend.BatchOffload(
+            {{"pin_a", {{val_a.data(), val_a.size()}}}}, nullptr));
+        ASSERT_TRUE(backend.BatchOffload(
+            {{"pin_b", {{val_b.data(), val_b.size()}}}}, nullptr));
+
+        // Acquire an open ReadSource on pin_a. Because BucketReadGuard is
+        // released right after open()/fstat(), pin_a's eviction eligibility and
+        // eviction order under both FIFO and LRU remain 100% unchanged, and
+        // eviction unlinks pin_a's files immediately without waiting 10s while
+        // the already-open POSIX fd continues serving pread cleanly.
+        auto acquired_a = backend.AcquireReadSources(
+            {{"pin_a", val_a.size()}}, [](size_t) { return true; });
+        ASSERT_TRUE(acquired_a.has_value());
+        ASSERT_EQ(acquired_a->sources.size(), 1u);
+        ASSERT_EQ(acquired_a->locations.size(), 1u);
+
+        if (policy == BucketEvictionPolicy::LRU) {
+            std::string tmp_b(val_b.size(), '\0');
+            std::unordered_map<std::string, Slice> load_b{
+                {"pin_b", {tmp_b.data(), tmp_b.size()}}};
+            ASSERT_TRUE(backend.BatchLoad(load_b));
+            EXPECT_EQ(tmp_b, val_b);
+        }
+
+        std::vector<std::string> evicted_keys;
+        const auto evict_start = std::chrono::steady_clock::now();
+        auto third = backend.BatchOffload(
+            {{"pin_c", {{val_c.data(), val_c.size()}}}}, nullptr,
+            [&](const std::vector<std::string>& keys)
+                -> tl::expected<void, ErrorCode> {
+                evicted_keys.insert(evicted_keys.end(), keys.begin(),
+                                    keys.end());
+                return {};
+            });
+        const auto evict_elapsed =
+            std::chrono::steady_clock::now() - evict_start;
+        ASSERT_TRUE(third.has_value()) << third.error();
+        EXPECT_LT(evict_elapsed, std::chrono::seconds(2));
+        EXPECT_EQ(evicted_keys, std::vector<std::string>{"pin_a"});
+        EXPECT_FALSE(*backend.IsExist("pin_a"));
+        EXPECT_TRUE(*backend.IsExist("pin_b"));
+        EXPECT_TRUE(*backend.IsExist("pin_c"));
+
+        // Even after pin_a's .bucket file has been unlinked by eviction, the
+        // open PosixReadSource reads the exact 4096 'a' bytes cleanly.
+        std::vector<std::byte> read_after_evict(val_a.size());
+        auto read_a = acquired_a->sources[0]->ReadAt(
+            read_after_evict, acquired_a->locations[0].value_file_offset);
+        ASSERT_EQ(read_a.error, ssd_offload::Error::kOk);
+        ASSERT_EQ(read_a.bytes, val_a.size());
+        EXPECT_EQ(
+            std::memcmp(read_after_evict.data(), val_a.data(), val_a.size()),
+            0);
+        acquired_a->sources.clear();
+
+        // Admission rejection (reserve_credits == false) and partial batch
+        // lookup failure roll back cleanly without leaking guards.
+        auto rejected = backend.AcquireReadSources(
+            {{"pin_c", val_c.size()}}, [](size_t) { return false; });
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+        auto partial_fail = backend.AcquireReadSources(
+            {{"pin_c", val_c.size()}, {"missing_key", 4096}},
+            [](size_t) { return true; });
+        ASSERT_FALSE(partial_fail.has_value());
+        EXPECT_EQ(partial_fail.error(), ErrorCode::INVALID_KEY);
+
+        // Concurrent DeleteBucket while an open ReadSource is held unlinks
+        // both .meta and .bucket immediately with zero orphan files on disk.
+        auto acquired_b = backend.AcquireReadSources(
+            {{"pin_b", val_b.size()}}, [](size_t) { return true; });
+        ASSERT_TRUE(acquired_b.has_value());
+        std::unordered_map<std::string, StorageObjectMetadata> meta_b;
+        ASSERT_TRUE(backend.BatchQuery({"pin_b"}, meta_b));
+        const int64_t bucket_id_b = meta_b.at("pin_b").bucket_id;
+
+        const auto del_start = std::chrono::steady_clock::now();
+        ASSERT_TRUE(backend.DeleteBucket(bucket_id_b));
+        EXPECT_LT(std::chrono::steady_clock::now() - del_start,
+                  std::chrono::seconds(2));
+        EXPECT_FALSE(*backend.IsExist("pin_b"));
+
+        std::vector<std::byte> read_after_delete(val_b.size());
+        auto read_b = acquired_b->sources[0]->ReadAt(
+            read_after_delete, acquired_b->locations[0].value_file_offset);
+        ASSERT_EQ(read_b.error, ssd_offload::Error::kOk);
+        ASSERT_EQ(read_b.bytes, val_b.size());
+        EXPECT_EQ(
+            std::memcmp(read_after_delete.data(), val_b.data(), val_b.size()),
+            0);
+        acquired_b->sources.clear();
+
+        // Only pin_c's .bucket and .meta should remain in the directory (zero
+        // orphan files from pin_a or pin_b).
+        size_t bucket_files = 0;
+        size_t meta_files = 0;
+        for (const auto& entry : fs::directory_iterator(sub)) {
+            if (entry.path().extension() == ".bucket") ++bucket_files;
+            if (entry.path().extension() == ".meta") ++meta_files;
+        }
+        EXPECT_EQ(bucket_files, 1u);
+        EXPECT_EQ(meta_files, 1u);
+    }
+}
+
 TEST_F(StorageBackendTest, StreamRollbackKeepsAccountingWhenUnlinkFails) {
     auto root = fs::path(data_path) / "rollback-permissions";
     fs::create_directory(root);
