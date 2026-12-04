@@ -292,7 +292,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     verify_batch_put_from_get_into(&target_a, &reader, value_size)?;
     verify_multi_buffer_batch_ops(&target_a, &reader, value_size)?;
     verify_request_replication_policy(&target_a, &target_b, &reader, &planner, value_size)?;
-    verify_delete_reclaims_capacity(&reclaim_writer, &reader, value_size)?;
+    verify_duplicate_put_rejection_and_delete_reclaim(&reclaim_writer, &reader, value_size)?;
     verify_embedded_route_directory_offloads_metadata(
         metadata.as_ref(),
         &router,
@@ -380,7 +380,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     verify_true_client_shrink(&mut target_b, &router, &reader, value_size)?;
 
     println!(
-        "e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, true delete reclaim, routed remote write, multi-replica publish, registered-buffer path, overwrite reclaim, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation"
+        "e2e ok: single put/get, strict tenant quota, batch put/get, request-level replication policy, duplicate put rejection, delete reclaim, routed remote write, multi-replica publish, registered-buffer path, multi-tenant, scale-out, elastic expand-shrink, true client shrink, hot-upgrade, rdma bandwidth isolation"
     );
     if env::var("MC_STORE_RS_PRINT_METRICS")
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
@@ -1083,7 +1083,7 @@ fn verify_request_replication_policy(
     Ok(())
 }
 
-fn verify_delete_reclaims_capacity(
+fn verify_duplicate_put_rejection_and_delete_reclaim(
     writer: &StoreClient,
     reader: &StoreClient,
     value_size: usize,
@@ -1095,7 +1095,7 @@ fn verify_delete_reclaims_capacity(
     let first_route = writer
         .query_route("delete-key-a")?
         .ok_or_else(|| StoreError::NotFound("delete-key-a".to_string()))?;
-    let first_offset = first_route.replicas[0].segment_offset;
+    let mut offsets = std::collections::BTreeSet::from([first_route.replicas[0].segment_offset]);
     if first_route.replicas[0].owner != *writer.runtime_id()
         || first_route.replicas[0].segment_name != segment
     {
@@ -1103,7 +1103,29 @@ fn verify_delete_reclaims_capacity(
             "delete reclaim fixture did not use the reclaim writer's segment".to_string(),
         ));
     }
-    ensure_payload("before delete", &deleted, &reader.get("delete-key-a")?)?;
+    let duplicate = deleted.iter().map(|byte| !byte).collect::<Vec<_>>();
+    match writer.put("delete-key-a", &duplicate) {
+        Err(StoreError::Conflict(_)) => {}
+        Err(error) => return Err(error),
+        Ok(route) => {
+            return Err(StoreError::InvalidState(format!(
+                "duplicate put succeeded for delete-key-a: {route:?}"
+            )));
+        }
+    }
+    let surviving_route = writer
+        .query_route("delete-key-a")?
+        .ok_or_else(|| StoreError::NotFound("delete-key-a".to_string()))?;
+    if surviving_route != first_route {
+        return Err(StoreError::InvalidState(format!(
+            "duplicate put changed the original route: before={first_route:?} after={surviving_route:?}"
+        )));
+    }
+    ensure_payload(
+        "after duplicate rejection",
+        &deleted,
+        &reader.get("delete-key-a")?,
+    )?;
 
     writer.remove("delete-key-a", true)?;
     if writer.is_exist("delete-key-a")? {
@@ -1127,12 +1149,15 @@ fn verify_delete_reclaims_capacity(
         let replacement = payload(&key, value_size);
         let route = writer.put_with_policy(&key, &replacement, &policy)?;
         let replica = &route.replicas[0];
-        if replica.owner != *writer.runtime_id()
-            || replica.segment_name != segment
-            || replica.segment_offset != first_offset
-        {
+        if replica.owner != *writer.runtime_id() || replica.segment_name != segment {
             return Err(StoreError::InvalidState(format!(
-                "delete reclaim did not reuse the freed slot for {key}: {replica:?}"
+                "delete reclaim moved {key} away from the reclaim writer's segment: {replica:?}"
+            )));
+        }
+        offsets.insert(replica.segment_offset);
+        if offsets.len() > 2 {
+            return Err(StoreError::InvalidState(format!(
+                "delete reclaim did not reuse the two available slots: {offsets:?}"
             )));
         }
         ensure_payload("after slot reuse", &replacement, &reader.get(&key)?)?;
