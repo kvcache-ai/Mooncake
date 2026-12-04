@@ -252,6 +252,10 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
     };
     if (!layout->unavailable_reason.empty() || blocks_.empty())
         return zero_results();
+    const auto extra_key_format =
+        DependsOnExtraKeyFormat(state.profile, context, salt)
+            ? state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged)
+            : VllmExtraKeyFormat::kUntagged;
     layout_lock.unlock();
     ContextKey hash_context = context;
     hash_context.block_size = layout->hash_unit_tokens;
@@ -267,7 +271,7 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         std::string error;
         auto strategy =
             CreateHashStrategy(state.profile, &error, HashDomain::kRaw,
-                               std::nullopt, state.ExtraKeyFormat());
+                               std::nullopt, extra_key_format);
         if (strategy)
             raw_chain =
                 strategy->CreateChain(hash_context, token_ids, salt, &error);

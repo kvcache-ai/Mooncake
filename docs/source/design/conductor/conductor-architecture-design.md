@@ -99,15 +99,14 @@ a `hash_profile` that tells Conductor how the publisher hashes token blocks, and
 SGLang strategies have no seed; their root depends only on the optional
 `cache_salt`.
 
-vLLM 0.31 and later hashes `cache_salt` as a tagged tuple
+vLLM 0.31.0rc3 and later hashes `cache_salt` as a tagged tuple
 `("cache_salt", salt)`. Conductor uses that encoding for a `vllm_v1` context when
-the engine version detected at startup is 0.31 or later (see
+the engine version detected at startup is 0.31.0rc3 or later (see
 [Configuration](#configuration)). A service without a detected version, such as
 one registered through `POST /register`, uses its context's encoding, or the
-0.29 encoding in a new context. Services detected on both sides of 0.31 cannot
-share a context.
-LoRA contexts keep the 0.29 encoding, because vLLM 0.31 also hashes the adapter
-path.
+older encoding in a new context. Services detected on both sides of 0.31.0rc3
+cannot share a context. LoRA contexts keep the older encoding, because vLLM
+0.31.0rc3 and later also hashes the adapter path.
 
 Engine block hashes are projected to the 64-bit index key with the profile's
 projection. For Mooncake Store events, the key is derived from the object key or

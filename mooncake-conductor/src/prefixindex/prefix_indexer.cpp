@@ -956,12 +956,38 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
                                     instance_filter);
     }
 
+    // Resolve the optional filter and copy rank sets before probing. The copies
+    // remain valid while the probe releases and reacquires state.mutex.
+    std::map<std::string, std::set<int64_t>> selected_instances;
+    auto extra_key_format = VllmExtraKeyFormat::kUntagged;
+    const bool needs_extra_key_format =
+        DependsOnExtraKeyFormat(state->profile, context, cache_salt);
+    {
+        std::shared_lock select_lock(state->mutex);
+        if (instance_filter.has_value()) {
+            auto instance = state->instance_ranks.find(*instance_filter);
+            if (instance == state->instance_ranks.end()) {
+                return results;
+            }
+            selected_instances.emplace(instance->first, instance->second);
+        } else {
+            selected_instances = state->instance_ranks;
+        }
+        if (needs_extra_key_format) {
+            extra_key_format =
+                state->extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
+        }
+    }
+    if (selected_instances.empty()) {
+        return results;
+    }
+
     // The profile is immutable, and the shared_ptr keeps state alive while the
     // hash strategy and chain are built without holding state.mutex.
     std::string strategy_error;
     auto strategy =
         CreateHashStrategy(state->profile, &strategy_error, HashDomain::kRaw,
-                           std::nullopt, state->ExtraKeyFormat());
+                           std::nullopt, extra_key_format);
     if (!strategy) {
         LOG(ERROR) << "Registered hash profile became invalid: "
                    << strategy_error;
@@ -984,25 +1010,6 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
         (state->profile.strategy == "sglang_bigram" && !token_ids.empty())
             ? token_ids.size() - 1
             : token_ids.size();
-
-    // Resolve the optional filter and copy rank sets before probing. The copies
-    // remain valid while the probe releases and reacquires state.mutex.
-    std::map<std::string, std::set<int64_t>> selected_instances;
-    {
-        std::shared_lock select_lock(state->mutex);
-        if (instance_filter.has_value()) {
-            auto instance = state->instance_ranks.find(*instance_filter);
-            if (instance == state->instance_ranks.end()) {
-                return results;
-            }
-            selected_instances.emplace(instance->first, instance->second);
-        } else {
-            selected_instances = state->instance_ranks;
-        }
-    }
-    if (selected_instances.empty()) {
-        return results;
-    }
 
     // Probe indexed block presence in chunks. Hashing runs outside the lock;
     // each chunk holds a shared lock only for table lookups.

@@ -158,12 +158,18 @@ TEST(EngineVersion, DetectedVllmVersionSelectsTaggedExtraKeys) {
         std::array<uint32_t, 3> release;
         prefixindex::VllmExtraKeyFormat expected;
     };
-    for (const Case& test_case :
-         {Case{
-              "0.30.2", {0, 30, 2}, prefixindex::VllmExtraKeyFormat::kUntagged},
-          Case{"0.31.0",
-               {0, 31, 0},
-               prefixindex::VllmExtraKeyFormat::kTagged}}) {
+    constexpr auto kUntagged = prefixindex::VllmExtraKeyFormat::kUntagged;
+    constexpr auto kTagged = prefixindex::VllmExtraKeyFormat::kTagged;
+    // vLLM 0.31.0rc1 and rc2 still hash the bare salt; rc3 hashes the tuple.
+    const Case cases[] = {
+        {"0.30.2", {0, 30, 2}, kUntagged},
+        {"0.31.0.dev7+ascend", {0, 31, 0}, kUntagged},
+        {"0.31.0rc1", {0, 31, 0}, kUntagged},
+        {"0.31.0rc2", {0, 31, 0}, kUntagged},
+        {"0.31.0rc3", {0, 31, 0}, kTagged},
+        {"0.31.0", {0, 31, 0}, kTagged},
+    };
+    for (const Case& test_case : cases) {
         SCOPED_TRACE(test_case.version);
         EventManager manager({startup.service}, 0, 0);
         manager.Start({{{MakeServiceKey("startup", "default", 0),

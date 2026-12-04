@@ -599,26 +599,20 @@ TEST(Registration, TaggedFormatMatchesVllmSaltedBlockHashes) {
     registration.extra_key_format = VllmExtraKeyFormat::kTagged;
     RegisterOrFail(table, registration);
 
-    // The block hashes vLLM's own hash_block_tokens publishes for this
-    // request, pinned in the tagged golden fixture (sha256, seed "0").
+    // The block hashes vLLM 0.31.0rc3+ publishes for this request, pinned in
+    // the sha256 golden fixture.
     const Json::Value fixture = mooncake::conductor::test::LoadJsonFixture(
-        "hash_golden_vectors_vllm_tagged.json");
+        "hash_golden_vectors_sha256.json");
     const Json::Value* salted = nullptr;
-    for (const auto& suite : fixture["suites"]) {
-        if (suite["profile"]["algorithm"].asString() != "sha256" ||
-            suite["profile"]["python_hash_seed"].asString() != "0") {
-            continue;
-        }
-        for (const auto& test_case : suite["cases"]) {
-            if (test_case["name"].asString() == "salt_first_block_only") {
-                salted = &test_case;
-            }
+    for (const auto& test_case : fixture["cases"]) {
+        if (test_case["name"].asString() == "salt_first_block_only") {
+            salted = &test_case;
         }
     }
     ASSERT_NE(salted, nullptr);
     ASSERT_EQ((*salted)["cache_salt"].asString(), "tenant-salt");
     std::vector<ProjectedPrefix> published;
-    for (const auto& block : (*salted)["expected"]) {
+    for (const auto& block : (*salted)["expected_tagged"]) {
         published.push_back(ProjectedPrefix{
             mooncake::conductor::test::ParseU64(block["projected_decimal"])});
     }

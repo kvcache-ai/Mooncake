@@ -77,12 +77,6 @@ struct ContextState {
     int64_t evicted_by_capacity = 0;
     // Allocated only for contexts requiring grouped KV matching.
     std::shared_ptr<HybridIndex> hybrid;
-
-    // Takes a shared lock on mutex.
-    VllmExtraKeyFormat ExtraKeyFormat() const {
-        std::shared_lock lock(mutex);
-        return extra_key_format.value_or(VllmExtraKeyFormat::kUntagged);
-    }
 };
 
 struct RankCacheHitResult {

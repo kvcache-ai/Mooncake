@@ -1283,6 +1283,13 @@ std::unique_ptr<HashStrategy> CreateHashStrategy(
         DecodeRootDigest(profile.root_digest));
 }
 
+bool DependsOnExtraKeyFormat(const HashProfile& profile,
+                             const ContextKey& context,
+                             const std::optional<std::string>& cache_salt) {
+    return profile.strategy == "vllm_v1" && context.lora_name.empty() &&
+           cache_salt.has_value() && !cache_salt->empty();
+}
+
 std::string DigestToHex(const std::array<uint8_t, 32>& digest) {
     static constexpr char kHexDigits[] = "0123456789abcdef";
     std::string result;

@@ -76,7 +76,12 @@ std::string ValidateHashProfile(const HashProfile& profile);
 // unsupported. This consumes the derived root without hashing the seed again.
 // The default preserves native hashes. SGLang storage/event namespaces select
 // their producer's root/projection rules; they do not depend on cache layout.
-// extra_key_format only affects vllm_v1 contexts without LoRA.
+// True when extra_key_format changes the hashes for this query: a non-empty
+// cache_salt on a vllm_v1 context without LoRA.
+bool DependsOnExtraKeyFormat(const HashProfile& profile,
+                             const ContextKey& context,
+                             const std::optional<std::string>& cache_salt);
+
 std::unique_ptr<HashStrategy> CreateHashStrategy(
     const HashProfile& profile, std::string* error,
     HashDomain domain = HashDomain::kRaw,

@@ -4,6 +4,7 @@
 #include "conductor/kvevent/conductor_service.h"
 #include "conductor/kvevent/rpc_service.h"
 #include "http_body_limit.h"
+#include "integer_parser.h"
 
 #include <glog/logging.h>
 #include <msgpack.hpp>
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <limits>
 #include <optional>
+#include <regex>
 #include <set>
 #include <utility>
 
@@ -711,16 +713,37 @@ void PackServiceConfig(MsgpackPacker& packer,
     PackHashProfile(packer, svc.hash_profile);
 }
 
-// vLLM v0.31 and later hashes tagged extra keys. A fallback version is not
-// evidence of the engine's format, so the context's format applies instead.
+// vLLM hashes tagged extra keys from 0.31.0rc3; rc1 and rc2 still hash the
+// bare salt. Orders the versions ParseVersion accepts as PEP 440 does.
+bool HashesTaggedExtraKeys(const EngineVersionInfo& version) {
+    constexpr std::array<uint32_t, 3> kRelease{0, 31, 0};
+    constexpr uint32_t kFirstRc = 3;
+    if (version.release != kRelease) return version.release > kRelease;
+    static const std::regex kSuffix(
+        R"(v?[0-9]+\.[0-9]+\.[0-9]+(?:(a|b|rc)([0-9]+))?(\.post[0-9]+)?)"
+        R"((\.dev[0-9]+)?(?:\+.*)?)");
+    std::smatch match;
+    if (!std::regex_match(version.effective_version, match, kSuffix)) {
+        return false;
+    }
+    const bool post = match[3].matched;
+    const bool dev = match[4].matched;
+    if (!match[1].matched) return post || !dev;  // 0.31.0.devN precedes rc1
+    if (match[1] != "rc") return false;
+    const auto rc = TryParseInteger<uint32_t>(match[2].str());
+    // A post release follows its rc; a dev release precedes it.
+    return !rc || *rc > kFirstRc || (*rc == kFirstRc && (post || !dev));
+}
+
+// A fallback version is not evidence of the engine's format, so the
+// context's format applies instead.
 std::optional<prefixindex::VllmExtraKeyFormat> ExtraKeyFormatFor(
     const common::ServiceConfig& svc, const EngineVersionInfo* version) {
-    constexpr std::array<uint32_t, 3> kTaggedSince{0, 31, 0};
     if (svc.publisher_kind != common::PublisherKind::kVllm || !version ||
         version->source != EngineVersionSource::kDetected) {
         return std::nullopt;
     }
-    return version->release >= kTaggedSince
+    return HashesTaggedExtraKeys(*version)
                ? prefixindex::VllmExtraKeyFormat::kTagged
                : prefixindex::VllmExtraKeyFormat::kUntagged;
 }
