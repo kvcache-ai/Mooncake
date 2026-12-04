@@ -5390,6 +5390,13 @@ auto MasterService::PrepareWriteStart(
     if (!affinity_id) {
         return tl::make_unexpected(affinity_id.error());
     }
+    if (config.placement_affinity_ids &&
+        config.placement_affinity_ids->size() != 1) {
+        LOG(ERROR) << "placement_affinity_ids.size()="
+                   << config.placement_affinity_ids->size()
+                   << ", key_count=1, error=invalid_placement_affinity_ids";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     return WriteStartPlan{.soft_pin_request = std::move(*soft_pin_request),
                           .writer_host_id = std::move(writer_host_id),
                           .group_id = std::move(*group_id),

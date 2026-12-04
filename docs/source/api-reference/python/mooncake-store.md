@@ -855,8 +855,9 @@ string means no affinity. Keys that share a non-empty ID rank the eligible
 memory segments by the same rendezvous hash, so they are placed on one segment
 while it has room, spill together to the next one when it is full, and move
 only when their top-ranked segment leaves. Explicit `preferred_segments` are
-tried first, and the affinity replaces `LOCAL_FIRST` host ordering for that
-key. Use it to keep objects that are only useful together, such as the pages
+tried first. The affinity replaces `LOCAL_FIRST` host ordering for that key and
+is tried before the requester's physical placement tiers; with a fabric domain
+it ranks only that domain's segments. Use it to keep objects that are only useful together, such as the pages
 of one KV-cache prefix, in one failure domain.
 
 ```python

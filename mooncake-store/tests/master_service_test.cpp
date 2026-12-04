@@ -2502,6 +2502,44 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(recorder->names, (std::vector<std::string>{"A"}));
 }
 
+TEST_F(MasterServiceTest, PlacementAffinityReplacesLocalFirstHostOrder) {
+    MasterServiceConfig config;
+    config.memory_allocator = BufferAllocatorType::OFFSET;
+    config.allocation_strategy_type = AllocationStrategyType::LOCAL_FIRST;
+    MasterService service(config);
+    auto recorder = std::make_shared<PreferredSequenceRecorder>();
+    MasterServiceTestPeer::AllocationStrategy(service) = recorder;
+    const UUID owner{1, 1};
+    for (size_t i = 0; i < 3; ++i) {
+        auto segment = MakeSegment(std::string(1, 'A' + i),
+                                   kDefaultSegmentBase + i * 65536, 65536);
+        segment.host_id = "host-" + std::string(1, 'a' + i);
+        ASSERT_TRUE(service.MountSegment(segment, owner));
+    }
+    ReplicateConfig incoming;
+    incoming.placement_affinity_ids = std::vector<std::string>{"prefix"};
+    std::vector<std::string> affinity_order;
+    for (const std::string host : {"host-a", "host-b", "host-c"}) {
+        SCOPED_TRACE(host);
+        incoming.host_id = host;
+        const auto key = "affinity-" + host;
+        ASSERT_TRUE(
+            service.PutStart(owner, key, TenantId::Default(), 4096, incoming));
+        if (affinity_order.empty()) affinity_order = recorder->names;
+        EXPECT_EQ(recorder->names, affinity_order);
+        ASSERT_TRUE(service.PutRevoke(owner, key, TenantId::Default(),
+                                      ReplicaType::MEMORY));
+    }
+    EXPECT_EQ(affinity_order.size(), 3u);
+
+    incoming.placement_affinity_ids =
+        std::vector<std::string>{"prefix", "prefix"};
+    auto result = service.PutStart(owner, "two-affinities", TenantId::Default(),
+                                   4096, incoming);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+}
+
 TEST_F(MasterServiceTest,
        LocalFirstMergePreservesPreferencesWithoutAutomaticCandidates) {
     for (bool local_first : {false, true}) {
