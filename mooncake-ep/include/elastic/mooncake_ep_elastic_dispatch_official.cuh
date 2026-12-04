@@ -36,6 +36,7 @@ struct DispatchKernelArgs {
     void* workspace;
     void* mapped_host_workspace;
     int rank_idx;
+    ElasticKernelFault fault;
 };
 
 template <typename Ops, bool kIsScaleupNVLink, bool kDoCPUSync,
@@ -51,6 +52,7 @@ template <typename Ops, bool kIsScaleupNVLink, bool kDoCPUSync,
               kIsScaleupNVLink, transport::ScaleupTeam, transport::WorldTeam>>
 __device__ __forceinline__ void dispatch_kernel_impl(
     const DispatchKernelArgs<Ops>& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     static_assert(std::is_trivially_copyable<DispatchKernelArgs<Ops>>::value,
                   "DispatchKernelArgs must be trivially copyable");
 
@@ -94,10 +96,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     // memory)
     extern __shared__ __align__(ptx::kNumTMAAlignBytes) int8_t smem[];
     constexpr int kNumSmemBytesForNotify =
-        kNumNotifyThreads > 0 ? math::constexpr_align(kNumRanks + kNumExperts,
-                                                      kNumNotifyThreads) *
-                                    sizeof(int)
-                              : 0;
+        kNumNotifyThreads > 0
+            ? math::constexpr_align(kNumRanks + kNumExperts + 1,
+                                    kNumNotifyThreads) *
+                  sizeof(int)
+            : 0;
     EP_STATIC_ASSERT(kNumSmemBytesForNotify % ptx::kNumTMAAlignBytes == 0,
                      "Invalid TMA alignment");
 
@@ -114,10 +117,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(
         Ops(comm_ctx, qp_idx, sharing_mode, kNumQPs, 0, 0, 0, kNumRanks);
 
     // Barrier without TMA store flush, without prologue grid sync
-    comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs, kNumThreads,
-                      kNumQPs, kNumTimeoutCycles, comm::kDispatchTag0, false,
-                      false, true>(gin, workspace_layout, 0, rank_idx, sm_idx,
-                                   thread_idx);
+    if (comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs,
+                          kNumThreads, kNumQPs, kNumTimeoutCycles,
+                          comm::kDispatchTag0, false, false, true>(
+            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, fault))
+        return;
 
     // Different warp roles
     if (warp_idx < kNumNotifyWarps) {
@@ -142,10 +146,14 @@ __device__ __forceinline__ void dispatch_kernel_impl(
              i += kNumNotifyWarps * kNumSMs) {
             // Expert choice can not be redundant
             // NOTES: no assertions here as they are expensive
-            const auto dst_expert_idx =
-                lane_idx < kNumTopk ? static_cast<int>(__ldg(
-                                          topk_idx + i * kNumTopk + lane_idx))
-                                    : -1;
+            auto dst_expert_idx = lane_idx < kNumTopk
+                                      ? static_cast<int>(__ldg(
+                                            topk_idx + i * kNumTopk + lane_idx))
+                                      : -1;
+            if (dst_expert_idx >= 0 &&
+                !(fault.active_su_mask &
+                  (uint64_t{1} << (dst_expert_idx / kNumExpertsPerRank))))
+                dst_expert_idx = -1;
             if (dst_expert_idx >= 0)
                 atomicAdd_block(expert_count + dst_expert_idx, 1);
 
@@ -169,50 +177,65 @@ __device__ __forceinline__ void dispatch_kernel_impl(
 
         // Do the remaining work by SM 0
         if (sm_idx == 0) {
+            const auto notify_aborted = [&]() {
+                if (!fault.state) return false;
+                if (thread_idx == 0)
+                    rank_expert_count[kNumRanks + kNumExperts] =
+                        comm::aborted(fault);
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                const bool stop =
+                    rank_expert_count[kNumRanks + kNumExperts] != 0;
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                return stop;
+            };
+            do {
 // Reduce all SM's count
 // Wait all SMs' arrival
 #pragma unroll
             for (int i = thread_idx; i < kNumRanks + kNumExperts;
                  i += kNumNotifyThreads) {
-                comm::timeout_while<
-                    kNumTimeoutCycles>(true, [=](const bool& is_last_check) {
-                    const auto status = ptx::ld_volatile<int64_t>(
-                        workspace_layout.get_notify_reduction_workspace_ptr() +
-                        i);
-                    if ((status >> 32) == kNumSMs) {
-                        // Write into shared memory
-                        // Write into send buffer if with RDMA
-                        const auto encoded = math::encode_decode_positive(
-                            static_cast<int>(status & 0xffffffffll));
-                        rank_expert_count[i] = encoded;
-                        if constexpr (not kIsScaleupNVLink)
+                comm::timeout_while_abortable<kNumTimeoutCycles>(
+                    fault, true, [=](const bool& is_last_check) {
+                        const auto status = ptx::ld_volatile<int64_t>(
                             workspace_layout
-                                .get_scaleup_rank_expert_count_ptr<true>()[i] =
-                                encoded;
+                                .get_notify_reduction_workspace_ptr() +
+                            i);
+                        if ((status >> 32) == kNumSMs) {
+                            // Write into shared memory
+                            // Write into send buffer if with RDMA
+                            const auto encoded = math::encode_decode_positive(
+                                static_cast<int>(status & 0xffffffffll));
+                            rank_expert_count[i] = encoded;
+                            if constexpr (not kIsScaleupNVLink)
+                                workspace_layout
+                                    .get_scaleup_rank_expert_count_ptr<
+                                        true>()[i] = encoded;
 
-                        // Clean for the next usage
-                        workspace_layout
-                            .get_notify_reduction_workspace_ptr()[i] = 0;
-                        return true;
-                    }
+                            // Clean for the next usage
+                            workspace_layout
+                                .get_notify_reduction_workspace_ptr()[i] = 0;
+                            return true;
+                        }
 
-                    if (is_last_check) {
-                        printf(
-                            "DeepEP notify (GPU reduction) timeout, rank: "
-                            "%d/%d, "
-                            "thread: %d, status: %d | %d, expected: %d\n",
-                            rank_idx, kNumRanks, thread_idx,
-                            static_cast<int>(status >> 32),
-                            static_cast<int>(status & 0xffffffff), kNumSMs);
-                    }
-                    return false;
-                });
+                        if (is_last_check) {
+                            printf(
+                                "DeepEP notify (GPU reduction) timeout, rank: "
+                                "%d/%d, "
+                                "thread: %d, status: %d | %d, expected: %d\n",
+                                rank_idx, kNumRanks, thread_idx,
+                                static_cast<int>(status >> 32),
+                                static_cast<int>(status & 0xffffffff), kNumSMs);
+                        }
+                        return false;
+                    });
             }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+            if (notify_aborted()) break;
 
             // TODO: for further optimization, we can fuse rank and expert
             // counters Issue scaleup rank count writes to peers
             for (int i = thread_idx; i < kNumRanks; i += kNumNotifyThreads) {
+                if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
                 // Rank counters
                 const auto dst_rank_counter =
                     workspace_layout.get_scaleup_rank_count_ptr<false>() +
@@ -230,6 +253,9 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 // different
                 for (int i = thread_idx; i < kNumExperts;
                      i += kNumNotifyThreads) {
+                    if (!(fault.active_su_mask &
+                          (uint64_t{1} << (i / kNumExpertsPerRank))))
+                        continue;
                     const auto idx = kNumExpertsPerRank * rank_idx +
                                      (i % kNumExpertsPerRank);
                     gin.template put_value<team_t>(
@@ -242,6 +268,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 // RDMA bulk copy
                 for (int i = thread_idx; i < kNumRanks;
                      i += kNumNotifyThreads) {
+                    if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
                     const auto src_ptr =
                         workspace_layout.get_scaleup_expert_count_ptr<true>() +
                         kNumExpertsPerRank * i;
@@ -257,12 +284,20 @@ __device__ __forceinline__ void dispatch_kernel_impl(
             // This is necessary, as the waited results will rewrite the shared
             // memory
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+            if (notify_aborted()) break;
 
             // Wait for rank and expert count
             const auto start_clock = clock64();
             for (int i = thread_idx; i < kNumRanks + kNumExperts;
                  i += kNumNotifyThreads) {
-                comm::timeout_while<kNumTimeoutCycles>(
+                const int peer =
+                    i < kNumRanks ? i : (i - kNumRanks) / kNumExpertsPerRank;
+                if (!(fault.active_su_mask & (uint64_t{1} << peer))) {
+                    rank_expert_count[i] = 0;
+                    continue;
+                }
+                comm::timeout_while_abortable<kNumTimeoutCycles>(
+                    fault,
                     [=](const bool& is_last_check) {
                         // NOTES: the global memory type has 64 bits
                         const auto count = static_cast<
@@ -287,9 +322,10 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                                 rank_idx, i, decoded);
                         return false;
                     },
-                    start_clock);
+                    comm::FailedTeam::kScaleup, peer, start_clock);
             }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+            if (notify_aborted()) break;
 
             // Reduce expert count and add stats
             for (int i = thread_idx; i < kNumExpertsPerRank;
@@ -305,6 +341,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                     atomicAdd(cumulative_local_expert_recv_stats + i, sum);
             }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+            if (notify_aborted()) break;
 
             // Write host workspace
             if constexpr (kDoCPUSync) {
@@ -348,6 +385,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 do_psum(expert_count, psum_num_recv_tokens_per_expert,
                         kNumExpertsPerRank, 1);
             }
+            } while (false);
         }
     } else {
         const int dispatch_warp_idx = warp_idx - kNumNotifyWarps;
@@ -425,8 +463,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(
             if (lane_idx < kNumTopk) {
                 const auto uncasted_dst_expert_idx =
                     __ldg(topk_idx + token_idx * kNumTopk + lane_idx);
-                const auto dst_expert_idx =
-                    static_cast<int>(uncasted_dst_expert_idx);
+                auto dst_expert_idx = static_cast<int>(uncasted_dst_expert_idx);
+                if (dst_expert_idx >= 0 &&
+                    !(fault.active_su_mask &
+                      (uint64_t{1} << (dst_expert_idx / kNumExpertsPerRank))))
+                    dst_expert_idx = -1;
                 stored_dst_rank_idx = dst_expert_idx >= 0
                                           ? dst_expert_idx / kNumExpertsPerRank
                                           : -1;
@@ -458,6 +499,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                                           ? (stored_dst_slot_idx -
                                              rank_idx * kNumMaxTokensPerRank)
                                           : -1;
+                if (stored_dst_rank_idx < 0) stored_dst_slot_idx = -1;
             } else {
                 if (ptx::deduplicate(stored_dst_rank_idx, lane_idx) and
                     stored_dst_rank_idx >= 0)
@@ -532,10 +574,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     }
 
     // Barrier to ensure data arrival
-    comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs, kNumThreads,
-                      kNumQPs, kNumTimeoutCycles, comm::kDispatchTag1, true,
-                      true, false>(gin, workspace_layout, 0, rank_idx, sm_idx,
-                                   thread_idx);
+    if (comm::gpu_barrier<Ops, kIsScaleupNVLink, 1, kNumRanks, kNumSMs,
+                          kNumThreads, kNumQPs, kNumTimeoutCycles,
+                          comm::kDispatchTag1, true, true, false>(
+            gin, workspace_layout, 0, rank_idx, sm_idx, thread_idx, fault))
+        return;
 
     // Trigger the copy epilogue kernel
 #if !defined(MOONCAKE_EP_USE_MUSA) && defined(__CUDA_ARCH__) && \

@@ -6,9 +6,11 @@
 #include <type_traits>
 
 #include <elastic/mooncake_ep_elastic_compiled.cuh>
+#include <elastic/mooncake_ep_elastic_launch.cuh>
 #include <elastic/mooncake_ep_elastic_layout.cuh>
 #include <elastic/mooncake_ep_elastic_math.cuh>
 #include <elastic/mooncake_ep_elastic_ptx.cuh>
+#include <elastic/mooncake_ep_elastic_transport.cuh>
 
 namespace mooncake::elastic {
 
@@ -28,6 +30,7 @@ struct DispatchCopyEpilogueKernelArgs {
     int recv_sf_hidden_stride;
     int scaleout_rank_idx;
     int scaleup_rank_idx;
+    ElasticKernelFault fault;
 };
 
 static_assert(std::is_trivially_copyable<DispatchCopyEpilogueKernelArgs>::value,
@@ -46,6 +49,7 @@ template <
     bool kDoCreateLinkedList = (kNumScaleoutRanks > 1 and not kCachedMode)>
 __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
     const DispatchCopyEpilogueKernelArgs& args) {
+    const auto fault = resolve_kernel_fault(args.fault);
     void* buffer = args.buffer;
     void* workspace = args.workspace;
     int* psum_num_recv_tokens_per_scaleup_rank =
@@ -101,6 +105,7 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
     (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
+    if (fault_detail::aborted(fault)) return;
 
     // For no CPU sync case, the number of received tokens should be read from
     // the GPU tensor
@@ -157,8 +162,15 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
         // Validate target expert indices and store for non-expand mode
         const auto in_range = expert_start_idx <= dst_expert_idx and
                               dst_expert_idx < expert_end_idx;
+        const auto in_range_mask = ptx::gather(in_range);
+        if (fault.state && in_range_mask == 0) {
+            if (ptx::elect_one_sync())
+                ptx::mbarrier_wait_and_flip_phase(mbarrier_ptr, phase);
+            __syncwarp();
+            continue;
+        }
         const auto master_src_topk_idx =
-            ptx::get_master_lane_idx(ptx::gather(in_range));
+            ptx::get_master_lane_idx(in_range_mask);
         dst_expert_idx = in_range ? dst_expert_idx - expert_start_idx : -1;
         EP_DEVICE_ASSERT(ptx::deduplicate(dst_expert_idx, lane_idx) or
                          dst_expert_idx == -1);
@@ -296,7 +308,9 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
 #pragma unroll
             for (int j = 0; j < kNumScaleupRanksPerLane; ++j) {
                 if (const auto k = j * 32 + lane_idx;
-                    j < (kNumScaleupRanksPerLane - 1) or k < kNumScaleupRanks) {
+                    (j < (kNumScaleupRanksPerLane - 1) or
+                     k < kNumScaleupRanks) &&
+                    (fault.active_su_mask & (uint64_t{1} << k))) {
                     channel_linked_list
                         [*workspace_layout.get_channel_scaleup_tail_ptr(i, k)] =
                             -1;

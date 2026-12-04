@@ -55,7 +55,11 @@ __device__ __forceinline__ void compute_topk_slots(
     for (int k = 0; k < kNumValidTopk; ++k) {
         const int lowest_idx = __ffs(mask) - 1;
         // Here we perform the exchange unconditionally to avoid `BRA.DIV`
+#ifdef MOONCAKE_EP_USE_MUSA
         const auto fetched = fetch_func(lowest_idx);
+#else
+        const auto fetched = fetch_func(lowest_idx < 0 ? 0 : lowest_idx);
+#endif
         mask &= mask - 1;
         topk_slot_idx[k] = lowest_idx >= 0 ? fetched : -1;
     }

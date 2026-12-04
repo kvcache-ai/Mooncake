@@ -27,8 +27,8 @@
 
 #include "transport/device/nccl_device_transport.h"
 
-#if NCCL_VERSION_CODE < 23004
-#error "Mooncake NCCL DeviceTransport requires NCCL 2.30.4 or newer"
+#if NCCL_VERSION_CODE < 23102
+#error "Mooncake NCCL DeviceTransport requires NCCL 2.31.2 or newer"
 #endif
 
 // NCCL device code uses version-specific Device API definitions and layouts
@@ -242,13 +242,56 @@ class NcclGinHandle {
                     ncclCoopThread{});
     }
 
+    template <NcclGinTeam Team>
+    __device__ __forceinline__ void signalAddWithCounterContext(
+        int context, int dst_rank, uint64_t* signal_ptr, uint64_t value,
+        uint32_t counter_id) const {
+        const size_t offset = pointerOffset(signal_ptr);
+        ncclGin(comm_, context, NCCL_GIN_RESOURCE_SHARING_CTA)
+            .put(team<Team>(), dst_rank, window_, offset, window_, offset, 0,
+                 detail::NcclStrongVaSignalAdd{window_, offset, value},
+                 ncclGin_CounterInc{static_cast<ncclGinCounter_t>(counter_id)},
+                 ncclCoopThread{});
+    }
+
+    __device__ __forceinline__ uint64_t
+    readCounterContext(int context, uint32_t counter_id) const {
+        return ncclGin(comm_, context, NCCL_GIN_RESOURCE_SHARING_CTA)
+            .readCounter(static_cast<ncclGinCounter_t>(counter_id), 56,
+                         cuda::memory_order_acquire);
+    }
+
     __device__ __forceinline__ void resetSignal(uint64_t* signal_ptr) const {
         gin_.resetSignal(window_, pointerOffset(signal_ptr));
+    }
+
+    __device__ __forceinline__ void resetSignalContext(
+        int context, uint64_t* signal_ptr) const {
+        ncclGin(comm_, context, NCCL_GIN_RESOURCE_SHARING_CTA)
+            .resetSignal(window_, pointerOffset(signal_ptr));
     }
 
     __device__ __forceinline__ uint64_t
     readSignal(const uint64_t* signal_ptr) const {
         return gin_.readSignal(window_, pointerOffset(signal_ptr));
+    }
+
+    __device__ __forceinline__ uint64_t
+    readSignalContext(int context, const uint64_t* signal_ptr) const {
+        return ncclGin(comm_, context, NCCL_GIN_RESOURCE_SHARING_CTA)
+            .readSignal(window_, pointerOffset(signal_ptr));
+    }
+
+    template <NcclGinTeam Team>
+    __device__ __forceinline__ void flushAsyncPeer(
+        int peer, ncclGinRequest_t* request) const {
+        gin_.flushAsync(team<Team>(), peer, request, ncclCoopThread{});
+    }
+
+    __device__ __forceinline__ ncclResult_t
+    testFlush(ncclGinRequest_t& request) const {
+        return gin_.wait(request, ncclCoopThread{}, ncclGin_None{},
+                         cuda::memory_order_acquire, uint64_t{0});
     }
 
     __device__ __forceinline__ void flushWarp() const {
@@ -274,6 +317,13 @@ class NcclGinHandle {
         ncclGin barrier(comm_, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
         return ++(*barrier.getSignalShadowPtr(
             static_cast<ncclGinSignal_t>(signal_id)));
+    }
+
+    __device__ __forceinline__ void syncSignalShadowContext0(
+        int signal_id) const {
+        ncclGin barrier(comm_, 0, NCCL_GIN_RESOURCE_SHARING_CTA);
+        const auto sig = static_cast<ncclGinSignal_t>(signal_id);
+        *barrier.getSignalShadowPtr(sig) = barrier.readSignal(sig);
     }
 
     __device__ __forceinline__ uint64_t

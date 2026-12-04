@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import inspect
 import subprocess
 import sys
+import threading
 import types
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -25,6 +28,7 @@ from mooncake.mooncake_elastic_buffer import (
     _select_transport,
     _select_transport_for_group,
 )
+from mooncake.mooncake_ep_tcpstore import MaskFaultReport, project_2d_hybrid_masks
 
 
 def test_legacy_buffer_requires_explicit_size() -> None:
@@ -557,6 +561,48 @@ def test_xpu_store_rdma_agrees_through_the_store(monkeypatch) -> None:
     assert gathered == ["xpu-rdma-status"]
 
 
+@pytest.mark.parametrize("device_type", ["xpu", "cuda"])
+def test_capacity_runtime_uses_device_specific_constructor(
+    monkeypatch, device_type
+) -> None:
+    monkeypatch.setattr(elastic_buffer_module, "_ep_device_type", lambda: device_type)
+    monkeypatch.setattr(
+        elastic_buffer_module, "_native_current_stream_ptr", lambda: 123
+    )
+    token, callback = object(), object()
+    buffer = types.SimpleNamespace(
+        _transport_rank=0,
+        _capacity_ranks=2,
+        rank_idx=0,
+        num_ranks=2,
+        num_bytes=4096,
+        num_max_tokens_per_rank=4,
+        hidden=16,
+        num_topk=1,
+        use_fp8_dispatch=False,
+        deterministic=False,
+        allow_hybrid_mode=True,
+        allow_multiple_reduction=True,
+        prefer_overlap_with_compute=True,
+        sl_idx=3,
+        num_allocated_qps=0,
+        num_cpu_timeout_secs=30,
+        num_gpu_timeout_secs=30,
+        transport="ipc" if device_type == "xpu" else "nccl",
+        _members=[0, 1],
+        _init_deadline_ms=500,
+        _init_cancel_token=token,
+    )
+    ep = types.SimpleNamespace(ElasticBuffer=lambda *args, **kwargs: (args, kwargs))
+    args, kwargs = ElasticBuffer._construct_capacity_runtime(buffer, ep, [42], callback)
+    if device_type == "xpu":
+        assert args[-2:] == ([42], [0, 1])
+        assert kwargs == {"stream_ptr": 123}
+    else:
+        assert args[-3:] == ([42], [0, 1], callback)
+        assert kwargs == {"init_deadline_ms": 500, "init_cancel_token": token}
+
+
 @pytest.mark.parametrize("backend_name", ["gloo", "mooncake-cpu"])
 def test_nccl_unique_id_exchange_uses_cpu_metadata(monkeypatch, backend_name) -> None:
     buffer = object.__new__(ElasticBuffer)
@@ -661,3 +707,222 @@ def test_expanded_dispatch_output_includes_alignment_padding(monkeypatch) -> Non
 
     assert recv_x.shape[0] >= 9
     assert recv_topk_weights.shape[0] == recv_x.shape[0]
+
+
+@pytest.fixture
+def gate_buffer(monkeypatch):
+    runtime, collectives = Mock(), Mock()
+    runtime.dispatch.return_value = runtime.combine.return_value = None
+    runtime.query_fault_status.return_value = (False, 0, 0, 0)
+    runtime.run_recovery_fence.return_value = True
+    runtime.cleanup_and_apply_masks.return_value = 1
+    collectives.all_gather.side_effect = lambda name, value: [value]
+    monkeypatch.setattr(elastic_buffer_module, "_native_current_stream_ptr", lambda: 0)
+    monkeypatch.setattr(elastic_buffer_module, "clone_tcp_store", lambda store: store)
+    monkeypatch.setattr(
+        elastic_buffer_module, "TCPStoreCollectives", lambda *args: collectives
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    buffer = object.__new__(ElasticBuffer)
+    buffer.runtime, buffer._active, buffer._pending_membership = runtime, True, None
+    buffer._members, buffer._tcp_store, buffer._store_timeout_secs = [0], object(), 3
+    buffer._device_index = buffer._transport_rank = buffer._generation = 0
+    buffer.scaleup_rank_idx = buffer.scaleout_rank_idx = 0
+    buffer.num_ranks = buffer.num_scaleup_ranks = buffer.num_scaleout_ranks = 1
+    buffer._active_ranks = torch.ones(1, dtype=torch.int32)
+    buffer._initialize_fault_state()
+    return buffer
+
+
+def _gate_dispatch(buffer, sync=False):
+    x = torch.zeros((2, 4), dtype=torch.bfloat16)
+    topk = torch.zeros((2, 1), dtype=torch.int64)
+    return buffer.dispatch(
+        x,
+        topk_idx=topk,
+        num_experts=1,
+        num_max_tokens_per_rank=2,
+        num_sms=1,
+        do_cpu_sync=sync,
+    )
+
+
+@pytest.mark.parametrize(
+    "operation", ["dispatch", "combine", "query_async", "query_sync"]
+)
+@pytest.mark.parametrize("transition", ["recovery", "abort"])
+@pytest.mark.parametrize("condition", [True, False])
+def test_transition_drains_inflight_launch_or_fault_query(
+    gate_buffer, operation, transition, condition
+):
+    buffer, runtime = gate_buffer, gate_buffer.runtime
+    handle = _gate_dispatch(buffer)[3]
+    entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+    original_wait = buffer._wait_for_launches
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        assert not runtime.abort.called
+        return (False, 0, 0, 0) if operation.startswith("query") else None
+
+    def observe_wait():
+        waiting.set()
+        original_wait()
+
+    native_method = "query_fault_status" if operation.startswith("query") else operation
+    getattr(runtime, native_method).side_effect = blocked
+    buffer._wait_for_launches = observe_wait
+    if not condition:
+        buffer._launch_done = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if operation == "combine":
+            launch = pool.submit(
+                buffer.combine, torch.zeros((2, 4), dtype=torch.bfloat16), handle
+            )
+        else:
+            launch = pool.submit(_gate_dispatch, buffer, operation == "query_sync")
+        assert entered.wait(5)
+        change = pool.submit(
+            buffer.recover_in_place
+            if transition == "recovery"
+            else buffer.abort_and_destroy,
+            *((1, 1, "recovery", [0]) if transition == "recovery" else ()),
+        )
+        assert waiting.wait(5) and not change.done()
+        assert not runtime.abort.called and not runtime.run_recovery_fence.called
+        release.set()
+        error = launch.exception(timeout=5)
+        assert error is None or (
+            isinstance(error, RuntimeError) and "ElasticBuffer" in str(error)
+        )
+        change.result(timeout=5)
+    assert buffer._inflight_launches == 0
+    if transition == "recovery":
+        assert runtime.run_recovery_fence.called and buffer._recovery_epoch == 1
+        with pytest.raises(RuntimeError, match="obsolete recovery epoch"):
+            buffer.combine(torch.zeros((2, 4), dtype=torch.bfloat16), handle)
+    else:
+        assert runtime.abort.called and buffer._ft_state == "DESTROYED"
+
+
+def test_combine_native_fault_guard_and_mock_fallback(gate_buffer):
+    buffer, runtime = gate_buffer, gate_buffer.runtime
+    handle = _gate_dispatch(buffer)[3]
+    x = torch.zeros((2, 4), dtype=torch.bfloat16)
+    lock = buffer._transition_lock
+
+    class CheckedLock:
+        def __enter__(self):
+            assert buffer._inflight_launches == 0
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    buffer._transition_lock, buffer._launch_done = CheckedLock(), None
+    runtime.query_fault_status.return_value = (True, 0, 0, 0)
+    with pytest.raises(RuntimeError, match="FAULTED"):
+        buffer.combine(x, handle)
+    assert buffer._ft_state == "FAULTED"
+    buffer._ft_state, buffer._native_combine_checks_fault = "ACTIVE", True
+    runtime.query_fault_status.reset_mock()
+    buffer.combine(x, handle)
+    runtime.query_fault_status.assert_not_called()
+    runtime.combine.side_effect = RuntimeError("ElasticBuffer data path is FAULTED")
+    with pytest.raises(RuntimeError, match="FAULTED"):
+        buffer.combine(x, handle)
+    assert buffer._ft_state == "FAULTED" and buffer._inflight_launches == 0
+
+
+@pytest.mark.parametrize("change", ["abort", "recovery", "fault", "fault_cleared"])
+def test_synchronizing_dispatch_handles_concurrent_transition(
+    gate_buffer, monkeypatch, change
+):
+    buffer, runtime = gate_buffer, gate_buffer.runtime
+    entered, release = threading.Event(), threading.Event()
+
+    def synchronize():
+        entered.set()
+        assert release.wait(5)
+
+    runtime.abort.side_effect = release.set
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda *_: types.SimpleNamespace(synchronize=synchronize),
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        launch = pool.submit(_gate_dispatch, buffer, True)
+        assert entered.wait(5) and buffer._inflight_launches == 0
+        if change == "abort":
+            pool.submit(buffer.abort_and_destroy).result(timeout=5)
+            assert runtime.abort.called
+        elif change == "recovery":
+            pool.submit(buffer.recover_in_place, 1, 1, "recovery", [0]).result(
+                timeout=5
+            )
+            assert buffer.runtime is runtime and buffer._recovery_epoch == 1
+        else:
+            runtime.query_fault_status.return_value = (True, 0, 0, 0)
+            assert buffer.query_fault_status()["state"] == "FAULTED"
+            if change == "fault_cleared":
+                runtime.query_fault_status.return_value = (False, 0, 0, 0)
+        release.set()
+        if change == "fault":
+            recv_x, recv_topk, weights, handle, _ = launch.result(timeout=5)
+            assert recv_x.shape == (0, 4) and recv_topk.shape == (0, 1)
+            assert weights is None and handle is None
+        else:
+            message = (
+                "FAULTED"
+                if change == "fault_cleared"
+                else "changed while dispatch was running"
+            )
+            with pytest.raises(RuntimeError, match=message):
+                launch.result(timeout=5)
+            if change in ("abort", "recovery"):
+                runtime.query_fault_status.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("missing", "so_faults", "su_faults", "expected_su"),
+    [
+        (
+            15,
+            {rank: 0x2 for rank in range(8)},
+            [(rank, 0x80) for rank in range(8, 15)],
+            0x7F,
+        ),
+        (None, {0: 0x2, 8: 0x1}, [], 0xFE),
+        (15, {0: 0x2, 8: 0x1}, [(8, 0x80)], 0x7E),
+        (None, {}, [(0, 0x2), (0, 0x4)], 0xF9),
+    ],
+    ids=("cascade", "rail", "mixed", "duplicate-su"),
+)
+def test_hybrid_rail_projection(missing, so_faults, su_faults, expected_su):
+    reports = [
+        MaskFaultReport(rank, failed_so_mask=so_faults.get(rank, 0))
+        for rank in range(16)
+        if rank != missing
+    ]
+    reports += [MaskFaultReport(rank, failed_su_mask=mask) for rank, mask in su_faults]
+
+    def project(reports):
+        return project_2d_hybrid_masks(range(16), 2, 8, 0x3, 0xFF, reports, "rail")
+
+    alive, so, su, active = project(reports)
+    assert (alive, so, su, active) == project(list(reversed(reports)))
+    assert alive == tuple(rank for rank in range(16) if rank != missing)
+    assert (so, su) == (0x3, expected_su)
+    assert active == tuple(
+        int(bool(expected_su & (1 << (rank % 8)))) for rank in range(16)
+    )
+
+
+def test_hybrid_projection_ors_duplicate_scaleout_masks():
+    reports = [MaskFaultReport(rank) for rank in range(6)]
+    reports += [MaskFaultReport(0, failed_so_mask=bit) for bit in (0x2, 0x4)]
+    assert project_2d_hybrid_masks(range(6), 3, 2, 0x7, 0x3, reports, "node")[1] == 0x1

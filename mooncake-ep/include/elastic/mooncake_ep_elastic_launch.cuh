@@ -10,6 +10,58 @@
 
 namespace mooncake {
 
+struct ElasticFaultState {
+    int sticky_abort;
+    uint64_t failed_so_mask;
+    uint64_t failed_su_mask;
+    int fence_ok;
+};
+
+struct ElasticDeviceFaultState {
+    int sticky_abort;
+    int phase_snapshots[4];
+    uint64_t active_so_mask;
+    uint64_t active_su_mask;
+};
+
+struct ElasticKernelFault {
+    uint64_t active_so_mask;
+    uint64_t active_su_mask;
+    int64_t timeout_cycles;
+    ElasticFaultState* state;
+    ElasticDeviceFaultState* device_state;
+    bool check_host_abort_at_start;
+};
+
+__device__ __forceinline__ uint64_t
+resolve_active_so_mask(const ElasticKernelFault& fault) {
+#ifdef USE_NCCL_DEVICE
+    if (fault.device_state != nullptr)
+        return fault.device_state->active_so_mask;
+#endif
+    return fault.active_so_mask;
+}
+
+__device__ __forceinline__ uint64_t
+resolve_active_su_mask(const ElasticKernelFault& fault) {
+#ifdef USE_NCCL_DEVICE
+    if (fault.device_state != nullptr)
+        return fault.device_state->active_su_mask;
+#endif
+    return fault.active_su_mask;
+}
+
+__device__ __forceinline__ ElasticKernelFault
+resolve_kernel_fault(ElasticKernelFault fault) {
+#ifdef USE_NCCL_DEVICE
+    if (fault.device_state != nullptr) {
+        fault.active_so_mask = fault.device_state->active_so_mask;
+        fault.active_su_mask = fault.device_state->active_su_mask;
+    }
+#endif
+    return fault;
+}
+
 enum class ElasticTransportBackend : uint8_t {
     kIbgda = 0,
     kNccl = 1,
@@ -45,6 +97,7 @@ struct ElasticLaunchContext {
     const void* rdma_recv_signal_buffer = nullptr;
     void* buffer = nullptr;
     void* workspace = nullptr;
+    void* recovery_signals = nullptr;
     void* mapped_host_workspace = nullptr;
     int rank = 0;
     int num_ranks = 1;
@@ -57,13 +110,29 @@ struct ElasticLaunchContext {
     bool is_scaleup_nvlink = true;
     int num_qps = 1;
     int64_t timeout_cycles = -1;
+    uint64_t active_so_mask = ~uint64_t{0};
+    uint64_t active_su_mask = ~uint64_t{0};
+    ElasticFaultState* fault_state = nullptr;
+    ElasticDeviceFaultState* device_fault_state = nullptr;
+    bool check_host_abort_at_start = false;
 };
+
+void launch_nccl_elastic_recovery_fence(const ElasticLaunchContext& ctx,
+                                        uint64_t alive_so_mask,
+                                        uint64_t recovery_epoch,
+                                        cudaStream_t stream);
+void launch_nccl_elastic_recovery_cleanup(const ElasticLaunchContext& ctx,
+                                          uint64_t fenced_so_mask,
+                                          uint64_t active_so_mask,
+                                          uint64_t active_su_mask,
+                                          int max_channels_used,
+                                          cudaStream_t stream);
 
 void launch_elastic_dispatch_deterministic_prologue(
     const int64_t* topk_idx, int* rank_count_buffer, int* dst_buffer_slot_idx,
     int num_tokens, int num_max_tokens_per_rank, int num_experts, int num_topk,
     int scaleup_rank_idx, int num_scaleup_ranks, int num_sms,
-    int num_smem_bytes, cudaStream_t stream);
+    int num_smem_bytes, const ElasticLaunchContext& ctx, cudaStream_t stream);
 
 void launch_mooncake_elastic_dispatch(
     void* x, void* sf, int64_t* topk_idx, float* topk_weights,
