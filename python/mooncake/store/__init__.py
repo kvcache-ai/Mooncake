@@ -11,6 +11,7 @@ _CPP_EXPORTS = frozenset(
         "RangedReadSnapshot",
         "KeyProber",
         "ObjectDataType",
+        "KVCacheKind",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",

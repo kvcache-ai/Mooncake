@@ -42,6 +42,7 @@ add_store_test(engram_coordinator_test engram_coordinator_test.cpp)
 add_store_test(weight_management_contract_test
                weight_management_contract_test.cpp)
 add_store_test(weight_metadata_store_test weight_metadata_store_test.cpp)
+add_store_test(weight_residency_planner_test weight_residency_planner_test.cpp)
 add_store_test(weight_revision_lease_test weight_revision_lease_test.cpp)
 add_store_test(region_driver_test region_driver_test.cpp)
 add_store_test(replica_allocator_test replica_allocator_test.cpp)
@@ -94,6 +95,13 @@ add_store_test(client_session_event_dispatcher_test
 add_store_test(client_session_expiry_test client_session_expiry_test.cpp)
 add_store_test(replica_selection_test replica_selection_test.cpp
                replica_selection_config_test.cpp)
+add_store_test(shared_nvme_kv_master_test shared_nvme_kv_master_test.cpp)
+add_store_test(shared_nvme_kv_id_allocator_test
+               shared_nvme_kv_id_allocator_test.cpp)
+add_store_test(shared_nvme_kv_config_test shared_nvme_kv_config_test.cpp)
+add_store_test(shared_nvme_kv_client_test shared_nvme_kv_client_test.cpp)
+add_store_test(shared_nvme_kv_object_store_test
+               shared_nvme_kv_object_store_test.cpp)
 set_tests_properties(replica_selection_test
                      PROPERTIES ENVIRONMENT "MC_STORE_REPLICA_SCORING=0")
 add_test(
@@ -125,6 +133,9 @@ add_store_test(master_service_probe_policy_test
 add_store_test(master_service_weight_management_test
                master_service_weight_management_test.cpp)
 add_store_test(weight_group_lifecycle_test weight_group_lifecycle_test.cpp)
+add_store_test(weight_manual_residency_e2e_test
+               weight_manual_residency_e2e_test.cpp)
+set_tests_properties(weight_manual_residency_e2e_test PROPERTIES TIMEOUT 420)
 add_store_test(weight_reconciliation_test weight_reconciliation_test.cpp)
 add_store_test(weight_management_rpc_test weight_management_rpc_test.cpp)
 add_store_test(master_service_group_test master_service_group_test.cpp)
@@ -134,6 +145,7 @@ add_store_test(master_service_tenant_iteration_test
                master_service_tenant_iteration_test.cpp)
 add_store_test(master_service_batch_read_test
                master_service_batch_read_test.cpp)
+add_store_test(eviction_coordinator_test eviction_coordinator_test.cpp)
 add_ha_test(master_service_evict_scenario_test
             master_service_evict_scenario_test.cpp)
 target_link_libraries(master_service_evict_scenario_test
@@ -232,7 +244,7 @@ add_test(
   NAME object_checksum_client_test
   COMMAND
     client_integration_test
-    "--gtest_filter=ObjectChecksumTest.*:ClientIntegrationTest.ObjectChecksumRejectsCorruptedObject:ClientIntegrationTest.BatchPutPreservesObjectChecksumPairing:ClientIntegrationTest.TaggedBatchWritesSkipChecksumFailures"
+    "--gtest_filter=ObjectChecksumTest.*:ClientIntegrationTest.ObjectChecksumRejectsCorruptedObject:ClientIntegrationTest.BatchPutPreservesObjectChecksumPairing:ClientIntegrationTest.*BatchWritesSkipChecksumFailures"
 )
 set_tests_properties(object_checksum_client_test
                      PROPERTIES ENVIRONMENT "MOONCAKE_STORE_CHECKSUM=1")
@@ -306,6 +318,7 @@ add_store_test(tenant_id_test tenant_id_test.cpp)
 add_store_test(object_part_test object_part_test.cpp)
 add_store_test(object_route_test object_route_test.cpp)
 add_store_test(heap_optional_test heap_optional_test.cpp)
+add_store_test(replica_pin_test replica_pin_test.cpp)
 add_store_test(dynamic_replication_controller_test
                dynamic_replication_controller_test.cpp)
 add_store_test(promotion_candidate_tracker_test
@@ -469,6 +482,7 @@ add_store_test(nvme_kv_io_concurrency_config_test
                nvme_kv/io_concurrency_config_test.cpp)
 add_store_test(nvme_kv_storage_backend_test nvme_kv/storage_backend_test.cpp)
 add_store_test(nvme_kv_object_store_test nvme_kv/object_store_test.cpp)
+add_store_test(shared_nvme_kv_key_test shared_nvme_kv_key_test.cpp)
 add_store_test(storage_backend_test storage_backend_test.cpp)
 add_store_test(sharded_map_test sharded_map_test.cpp)
 add_store_test(bucket_direct_write_test bucket_direct_write_test.cpp)
@@ -496,6 +510,7 @@ add_store_test(file_storage_test file_storage_test.cpp)
 add_store_test(file_storage_config_test file_storage_config_test.cpp)
 add_store_test(fileread_worker_pool_test fileread_worker_pool_test.cpp
                fileread_worker_pool_config_test.cpp)
+add_store_test(nof_slice_coalescing_test nof_slice_coalescing_test.cpp)
 if(MOONCAKE_OSS_ADAPTER_ENABLED)
   target_compile_definitions(file_storage_test PRIVATE HAVE_OSS_ADAPTER)
 endif()
@@ -529,6 +544,12 @@ add_store_test(http_metadata_server_test http_metadata_server_test.cpp)
 add_store_test(mmap_arena_test mmap_arena_test.cpp)
 add_store_test(mmap_arena_config_test mmap_arena_config_test.cpp)
 add_store_test(mmap_arena_fallback_test mmap_arena_fallback_test.cpp)
+add_store_test(object_data_type_test object_data_type_test.cpp)
+add_test(
+  NAME kv_cache_kind_cli_test
+  COMMAND
+    ${PYTHON_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/kv_cache_kind_cli_test.py
+    $<TARGET_FILE:mooncake_master>)
 add_subdirectory(e2e)
 
 add_executable(high_availability_test ha/leadership/high_availability_test.cpp)

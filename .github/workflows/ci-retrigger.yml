@@ -28,15 +28,19 @@ permissions:
 # Serialize real approval and CI completion reconciliations for the same SHA,
 # while isolating ignored runs into unique groups so skipped events never evict
 # a pending reconciliation from the concurrency queue.
+# Match `workflow_run.path` rather than `workflow_run.name` because workflows
+# with a dynamic `run-name` (like `ci-on-approval-signal.yml`) populate
+# `workflow_run.name` with the evaluated `run-name` instead of the static
+# workflow `name`.
 concurrency:
   group: >-
     ${{
-      ((github.event.workflow_run.name == 'CI Approval Signal' &&
+      ((github.event.workflow_run.path == '.github/workflows/ci-on-approval-signal.yml' &&
         github.event.workflow_run.event == 'pull_request_review' &&
         github.event.workflow_run.conclusion == 'success' &&
         startsWith(github.event.workflow_run.display_title, 'ci-approval:')) ||
-       ((github.event.workflow_run.name == 'Build & Test (Linux)' ||
-         github.event.workflow_run.name == 'Build (macOS)') &&
+       ((github.event.workflow_run.path == '.github/workflows/ci.yml' ||
+         github.event.workflow_run.path == '.github/workflows/ci-macos.yml') &&
         github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.conclusion == 'failure')) &&
       format('ci-retrigger-{0}', github.event.workflow_run.head_sha) ||
@@ -47,12 +51,12 @@ concurrency:
 jobs:
   retrigger:
     if: >-
-      (github.event.workflow_run.name == 'CI Approval Signal' &&
+      (github.event.workflow_run.path == '.github/workflows/ci-on-approval-signal.yml' &&
        github.event.workflow_run.event == 'pull_request_review' &&
        github.event.workflow_run.conclusion == 'success' &&
        startsWith(github.event.workflow_run.display_title, 'ci-approval:')) ||
-      ((github.event.workflow_run.name == 'Build & Test (Linux)' ||
-        github.event.workflow_run.name == 'Build (macOS)') &&
+      ((github.event.workflow_run.path == '.github/workflows/ci.yml' ||
+        github.event.workflow_run.path == '.github/workflows/ci-macos.yml') &&
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
@@ -62,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
+          TRIGGER_WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
           DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
           WORKFLOW_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
@@ -72,12 +76,13 @@ jobs:
         run: |
           set -euo pipefail
 
+          APPROVAL_SIGNAL_PATH=".github/workflows/ci-on-approval-signal.yml"
           pr_number=""
           head_sha=""
           base_ref=""
           pr_author=""
 
-          if [ "$TRIGGER_WORKFLOW" = "CI Approval Signal" ]; then
+          if [ "$TRIGGER_WORKFLOW_PATH" = "$APPROVAL_SIGNAL_PATH" ]; then
             if [[ ! "$DISPLAY_TITLE" =~ ^ci-approval:([0-9]+):([0-9a-f]{40})$ ]]; then
               echo "::error::Unexpected approval signal title: ${DISPLAY_TITLE}"
               exit 1
@@ -204,9 +209,20 @@ jobs:
               printf '%s\n' "$jobs_json" | jq -s -e '
                 [.[].jobs[]] as $jobs
                 | ($jobs | map(select(.name == "Check CI approval")) | first) as $ap
-                | ($jobs | map(select(.name != "Check CI approval"))) as $heavy
-                | ($ap != null and ($ap.conclusion // "") == "failure")
+                | ($jobs | map(select(.name == "macOS Gate")) | first) as $gate
+                | ($jobs | map(select(
+                    ((.name // "") | IN("Check CI approval", "macOS Gate") | not)
+                  ))) as $heavy
+                | (($heavy | length) > 0)
                   and ($heavy | all((.conclusion // "") == "skipped"))
+                  and (
+                    if $gate == null then
+                      ($ap != null and ($ap.conclusion // "") == "failure")
+                    else
+                      ($ap != null and ($ap.conclusion // "") == "success"
+                        and ($gate.conclusion // "") == "failure")
+                    end
+                  )
               ' >/dev/null
             fi
           }
@@ -244,12 +260,12 @@ jobs:
             fi
 
             if [ "$conclusion" = "cancelled" ]; then
-              if [ "$TRIGGER_WORKFLOW" != "CI Approval Signal" ]; then
+              if [ "$TRIGGER_WORKFLOW_PATH" != "$APPROVAL_SIGNAL_PATH" ]; then
                 echo "[${wf}] Run ${run_id} was cancelled; skipping completion reconciliation."
                 return 0
               fi
             else
-              if [ "$TRIGGER_WORKFLOW" != "CI Approval Signal" ] && [ "$run_attempt" -ge 3 ]; then
+              if [ "$TRIGGER_WORKFLOW_PATH" != "$APPROVAL_SIGNAL_PATH" ] && [ "$run_attempt" -ge 3 ]; then
                 echo "::warning::[${wf}] Run ${run_id} already attempted ${run_attempt} times; refusing further auto-reruns."
                 return 0
               fi
