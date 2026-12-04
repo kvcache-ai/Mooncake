@@ -86,12 +86,14 @@ struct ObjectMetadata {
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "",
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : client_id(client_id_),
           put_start_time(put_start_time_),
           group_id(std::move(group_id_)),
           residency_affinity_id(std::move(residency_affinity_id_)),
           data_type(data_type_),
+          kv_cache_kind(kv_cache_kind_),
           key_group(
               MasterMetricManager::instance().classify_key_group(key_.value)),
           hard_pinned(enable_hard_pin),
@@ -114,11 +116,12 @@ struct ObjectMetadata {
                    bool enable_hard_pin = false,
                    ObjectDataType data_type_ = ObjectDataType::UNKNOWN,
                    std::string group_id_ = "",
-                   std::string residency_affinity_id_ = "")
+                   std::string residency_affinity_id_ = "",
+                   KVCacheKind kv_cache_kind_ = KVCacheKind::UNSPECIFIED)
         : ObjectMetadata(KeyView{}, client_id_, put_start_time_, value_length,
                          std::move(reps), std::move(committed_soft_pin_timeout),
                          enable_hard_pin, data_type_, std::move(group_id_),
-                         std::move(residency_affinity_id_)) {}
+                         std::move(residency_affinity_id_), kv_cache_kind_) {}
 
     ObjectMetadata(const ObjectMetadata&) = delete;
     ObjectMetadata& operator=(const ObjectMetadata&) = delete;
@@ -129,6 +132,8 @@ struct ObjectMetadata {
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
     std::chrono::system_clock::time_point put_start_time;
+    // Fence completion/revocation even after the shared replica is removed.
+    uint64_t shared_kv_allocation_id = 0;
     const std::string group_id;
     const std::string residency_affinity_id;
 
@@ -169,7 +174,10 @@ struct ObjectMetadata {
     }
 
     mutable SpinLock lock;
-    const ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    // Same-size upsert may reclassify a KV cache object.
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    // Meaningful for KVCACHE objects. UNSPECIFIED keeps legacy eviction.
+    KVCacheKind kv_cache_kind{KVCacheKind::UNSPECIFIED};
     const uint8_t key_group;
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
@@ -340,8 +348,10 @@ struct ObjectMetadata {
         return num_visited;
     }
 
-    bool HasReplica(const std::function<bool(const Replica&)>& pred_fn) const {
-        return std::ranges::any_of(GetPart(0).replicas(), pred_fn);
+    template <typename Pred>
+    bool HasReplica(Pred&& pred_fn) const {
+        return std::ranges::any_of(GetPart(0).replicas(),
+                                   std::forward<Pred>(pred_fn));
     }
 
     bool AllReplicas(const std::function<bool(const Replica&)>& pred_fn) const {
@@ -388,6 +398,15 @@ struct ObjectMetadata {
     void GrantReadLease(std::chrono::milliseconds ttl) const {
         SpinLocker locker(&lock);
         lease_->GrantReadLease(ttl);
+    }
+
+    // Extend the read lease to a precomputed deadline while the caller holds
+    // the key's route lock (shared or exclusive). `lease_` is only reassigned
+    // under the key's exclusive write lock (PublishLocked / RebuildGroupState)
+    // and Lease::ExtendTo is lock-free atomic.
+    void ExtendReadLeaseTo(std::chrono::system_clock::time_point deadline) const
+        NO_THREAD_SAFETY_ANALYSIS {
+        lease_->ExtendTo(deadline);
     }
 
     // Whether the authoritative lease is expired.

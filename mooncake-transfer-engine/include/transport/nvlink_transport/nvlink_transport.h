@@ -5,12 +5,15 @@
 
 #include "cuda_alike.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <utility>
@@ -104,6 +107,8 @@ class NvlinkTransport : public Transport {
 
     // Release active and retired peer mappings. The caller must fence all
     // transfers and prevent concurrent submissions or resets.
+    // Returns -1 if a mapping is still pinned or failed to unmap. Retry
+    // after draining copies. Successfully released mappings stay released.
     int resetPeerMappingsQuiescent(uint64_t peer_id);
 
     Status submitTransfer(BatchID batch_id,
@@ -122,6 +127,18 @@ class NvlinkTransport : public Transport {
    protected:
     NvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy,
                     bool use_fabric_mem);
+
+    // A peer buffer mapped into this process. Each slice pins the mapping it
+    // copies through until the copy completes; reclaim skips pinned entries.
+    struct OpenedShmEntry {
+        void* shm_addr;
+        uint64_t length;
+        int device_id{-1};
+        // Device whose context holds the mapping; unmapped from it too.
+        int context_device{-1};
+        std::atomic<uint64_t> last_used_ns{0};
+        std::atomic<uint32_t> pin_count{0};
+    };
 
     int install(std::string& local_server_name,
                 std::shared_ptr<TransferMetadata> meta,
@@ -142,8 +159,19 @@ class NvlinkTransport : public Transport {
     int unregisterLocalMemoryBatch(
         const std::vector<void*>& addr_list) override;
 
+    // On success *mapping is the peer mapping dest_addr now points into,
+    // pinned until unpinMapping().
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
-                                    uint64_t target_id, int src_device = -1);
+                                    uint64_t target_id, int src_device,
+                                    OpenedShmEntry** mapping);
+
+    static void unpinMapping(OpenedShmEntry* mapping);
+
+    // Unmaps peer buffers that are unpinned and unused for at least idle_ns,
+    // and replaced ones as soon as they are unpinned. A mapping keeps the
+    // peer's memory allocated, so a peer that exits or unmounts a segment
+    // gets it back only after every importer unmaps it.
+    void reclaimIdleMappings(uint64_t idle_ns);
 
     const char* getName() const override { return policy_->protocol(); }
 
@@ -152,30 +180,41 @@ class NvlinkTransport : public Transport {
 
     std::atomic_bool running_;
 
-    struct OpenedShmEntry {
-        void* shm_addr;
-        uint64_t length;
-        int device_id{-1};
-    };
+    using RemapKey = std::pair<uint64_t, uint64_t>;
 
     struct PeerMapping {
         std::string shm_name;
         uint64_t length{0};
-        std::unordered_map<int, OpenedShmEntry> by_device;
+        std::unordered_map<int, std::unique_ptr<OpenedShmEntry>> by_device;
     };
 
     struct RetiredShmEntry {
         uint64_t target_id;
-        void* shm_addr;
-        int device_id{-1};
+        std::unique_ptr<OpenedShmEntry> mapping;
     };
 
-    std::unordered_map<std::pair<uint64_t, uint64_t>, PeerMapping, PairHash>
-        remap_entries_;
-    // Replaced allocations stay mapped until quiescence/destruction so an
-    // in-flight copy can never observe an unmapped old address.
+    OpenedShmEntry* pinMapping(const RemapKey& key, const std::string& shm_name,
+                               uint64_t length, int mapping_device);
+    static void attachMapping(Slice* slice, OpenedShmEntry* mapping);
+    static void unpinSliceMapping(Slice* slice);
+    bool reclaimMappings(uint64_t idle_ns, std::optional<uint64_t> peer_id);
+    // Returns false if the buffer is still mapped.
+    bool unmapPeerBuffer(const OpenedShmEntry& entry);
+
+    std::unordered_map<RemapKey, PeerMapping, PairHash> remap_entries_;
+    // A replaced allocation leaves the lookup at once but stays mapped until
+    // no copy pins it, so an in-flight copy never sees it unmapped.
     std::vector<RetiredShmEntry> retired_remap_entries_;
     RWSpinlock remap_lock_;
+    // Serializes imports with reclaim, so their driver calls run outside
+    // remap_lock_ and a buffer is never re-imported while it is unmapped.
+    std::mutex import_mutex_;
+
+    uint64_t remap_idle_ns_;
+    std::thread reclaim_thread_;
+    std::mutex reclaim_mutex_;
+    std::condition_variable reclaim_cv_;
+    bool reclaim_stop_{false};
     bool use_fabric_mem_;
     std::shared_ptr<GpuIpcTransportPolicy> policy_;
 
