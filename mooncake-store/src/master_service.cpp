@@ -4954,7 +4954,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
         {
             ScopedAllocatorAccess allocator_access =
                 segment_manager_.getAllocatorAccess();
-            if (!writer_host_id.empty() && !config.fabric_domain &&
+            // Host order covers every segment, so it would shadow the
+            // caller's placement affinity.
+            if (!writer_host_id.empty() &&
+                config.PlacementAffinityId().empty() && !config.fabric_domain &&
                 !config.requester_placement && !config.requester_self_id) {
                 auto host_ordered_segments =
                     allocator_access.GetHostOrderedSegments(writer_host_id,
@@ -5386,6 +5389,13 @@ auto MasterService::PrepareWriteStart(
     auto affinity_id = GetResidencyAffinityIdForKey(config, 1, 0);
     if (!affinity_id) {
         return tl::make_unexpected(affinity_id.error());
+    }
+    if (config.placement_affinity_ids &&
+        config.placement_affinity_ids->size() != 1) {
+        LOG(ERROR) << "placement_affinity_ids.size()="
+                   << config.placement_affinity_ids->size()
+                   << ", key_count=1, error=invalid_placement_affinity_ids";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return WriteStartPlan{.soft_pin_request = std::move(*soft_pin_request),
                           .writer_host_id = std::move(writer_host_id),
