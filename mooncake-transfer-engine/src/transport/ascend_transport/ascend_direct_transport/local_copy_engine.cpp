@@ -519,6 +519,13 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
             (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
 
         if (use_hal_local_copy_.load(std::memory_order_relaxed)) {
+            ContextGuard hal_ctx_guard(context_);
+            if (!hal_ctx_guard.ok()) {
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
+            }
             const auto hal_status = hal_local_copy_.CopySync(
                 device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_,
                 hal_copy_mode_, strict_hal_local_copy_);

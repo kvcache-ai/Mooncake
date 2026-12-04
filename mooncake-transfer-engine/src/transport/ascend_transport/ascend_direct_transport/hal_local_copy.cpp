@@ -31,6 +31,8 @@ namespace mooncake {
 namespace {
 
 constexpr const char* kLibAscendHalSo = "libascend_hal.so";
+constexpr const char* kLibAscendClSo = "libascendcl.so";
+constexpr const char* kLibRuntimeSo = "libruntime.so";
 constexpr int32_t kDrvErrorNone = 0;
 constexpr int32_t kDrvErrorBusy = 13;
 constexpr int32_t kDrvErrorWaitTimeout = 16;
@@ -42,6 +44,7 @@ constexpr size_t kMinOpsPerShard = 128U;
 constexpr uint32_t kFirstChunkWqeBudget = 512U;
 constexpr uint32_t kDefaultTimeoutMs = 30000U;
 constexpr size_t kHalMemcpyBatchMaxCount = 4096U;
+constexpr uint32_t kAclStreamFastFlags = 0x3U;  // FAST_LAUNCH | FAST_SYNC
 
 constexpr uint32_t kUbDmaWqeSize = 64U;
 constexpr uint32_t kUbDmaPreferredJettyDepth = 32768U;
@@ -56,6 +59,7 @@ constexpr uint32_t kDrvStreamId = 0U;
 constexpr uint32_t kDrvStreamBindLogicCq = 0U;
 constexpr uint32_t kDrvSqcqPropSqHead = 1U;
 constexpr uint32_t kDrvSqcqPropSqCqeStatus = 4U;
+constexpr uint32_t kDrvSqcqPropSqDepth = 7U;
 
 constexpr uint32_t kDrvAsyncDmaTypeBatch = 3U;
 constexpr uint32_t kDrvAsyncDmaJettyTypeNormal = 1U;
@@ -310,13 +314,36 @@ struct HalApiOps {
     int32_t (*memcpy_batch)(uint64_t*, uint64_t*, size_t*, size_t) = nullptr;
 };
 
+struct RuntimeStreamOps {
+    int32_t (*acl_stream_create)(void**, uint32_t, uint32_t) = nullptr;
+    int32_t (*acl_stream_destroy)(void*) = nullptr;
+    int32_t (*acl_stream_abort)(void*) = nullptr;
+    int32_t (*acl_stream_get_id)(void*, int32_t*) = nullptr;
+    int32_t (*acl_ctx_get)(void**) = nullptr;
+    int32_t (*acl_ctx_set)(void*) = nullptr;
+    int32_t (*rt_stream_get_sqid)(const void*, uint32_t*) = nullptr;
+    int32_t (*rt_stream_get_cqid)(const void*, uint32_t*, uint32_t*) = nullptr;
+};
+
 struct HalLoader {
     std::mutex mu;
     void* handle = nullptr;
+    void* acl_handle = nullptr;
+    void* rt_handle = nullptr;
     bool probed = false;
+    bool rt_probed = false;
     HalApiOps ops{};
+    RuntimeStreamOps rt_ops{};
 
     ~HalLoader() {
+        if (rt_handle != nullptr) {
+            (void)dlclose(rt_handle);
+            rt_handle = nullptr;
+        }
+        if (acl_handle != nullptr) {
+            (void)dlclose(acl_handle);
+            acl_handle = nullptr;
+        }
         if (handle != nullptr) {
             (void)dlclose(handle);
             handle = nullptr;
@@ -334,6 +361,64 @@ Fn LoadSym(void* handle, const char* name) {
     Fn sym = reinterpret_cast<Fn>(dlsym(handle, name));
     (void)dlerror();
     return sym;
+}
+
+template <typename Fn>
+Fn LoadSymWithFallback(void* handle, const char* name) {
+    Fn sym = LoadSym<Fn>(RTLD_DEFAULT, name);
+    if (sym == nullptr && handle != nullptr) {
+        sym = LoadSym<Fn>(handle, name);
+    }
+    return sym;
+}
+
+const RuntimeStreamOps* ResolveRuntimeStreamOps() {
+    HalLoader& ldr = GetHalLoader();
+    std::lock_guard<std::mutex> lock(ldr.mu);
+    if (!ldr.rt_probed) {
+        ldr.rt_probed = true;
+        ldr.acl_handle = dlopen(kLibAscendClSo, RTLD_LAZY | RTLD_NOLOAD);
+        if (ldr.acl_handle == nullptr) {
+            (void)dlerror();
+        }
+        ldr.rt_handle = dlopen(kLibRuntimeSo, RTLD_NOW);
+        if (ldr.rt_handle == nullptr) {
+            (void)dlerror();
+        }
+        ldr.rt_ops.acl_stream_create =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_stream_create)>(
+                ldr.acl_handle, "aclrtCreateStreamWithConfig");
+        ldr.rt_ops.acl_stream_destroy =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_stream_destroy)>(
+                ldr.acl_handle, "aclrtDestroyStream");
+        ldr.rt_ops.acl_stream_abort =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_stream_abort)>(
+                ldr.acl_handle, "aclrtStreamAbort");
+        ldr.rt_ops.acl_stream_get_id =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_stream_get_id)>(
+                ldr.acl_handle, "aclrtStreamGetId");
+        ldr.rt_ops.acl_ctx_get =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_ctx_get)>(
+                ldr.acl_handle, "aclrtGetCurrentContext");
+        ldr.rt_ops.acl_ctx_set =
+            LoadSymWithFallback<decltype(ldr.rt_ops.acl_ctx_set)>(
+                ldr.acl_handle, "aclrtSetCurrentContext");
+        ldr.rt_ops.rt_stream_get_sqid =
+            LoadSymWithFallback<decltype(ldr.rt_ops.rt_stream_get_sqid)>(
+                ldr.rt_handle, "rtStreamGetSqid");
+        ldr.rt_ops.rt_stream_get_cqid =
+            LoadSymWithFallback<decltype(ldr.rt_ops.rt_stream_get_cqid)>(
+                ldr.rt_handle, "rtStreamGetCqid");
+    }
+    return &ldr.rt_ops;
+}
+
+bool HasRuntimeStreamOps(const RuntimeStreamOps* ops) {
+    return ops != nullptr && ops->acl_stream_create != nullptr &&
+           ops->acl_stream_destroy != nullptr &&
+           ops->acl_stream_get_id != nullptr &&
+           ops->rt_stream_get_sqid != nullptr &&
+           ops->rt_stream_get_cqid != nullptr;
 }
 
 const HalApiOps* ResolveHalOps() {
@@ -413,12 +498,16 @@ size_t ResolveParallelShards() {
 struct HalLocalCopyEngine::Slot {
     int32_t device_id{-1};
     const HalApiOps* ops{nullptr};
+    const RuntimeStreamOps* rt_ops{nullptr};
     bool ready{false};
 
     // TS SQ / CQ resources
+    void* acl_stream{nullptr};
+    void* acl_ctx{nullptr};
     uint32_t stream_id{UINT32_MAX};
     uint32_t sq_id{0U};
     uint32_t cq_id{0U};
+    uint32_t sq_depth{kSqcqDepth};
     bool sqcq_allocated{false};
     uint32_t logic_sq_id{0U};
     uint32_t logic_cq_id{0U};
@@ -447,13 +536,35 @@ struct HalLocalCopyEngine::Slot {
 
     void Destroy() {
         const uint32_t dev = static_cast<uint32_t>(device_id);
-        if (ops != nullptr && device_id >= 0) {
-            if (jetty_handle != nullptr) {
-                HalAsyncJettyDestroyPara para{};
-                para.jettyHandle = jetty_handle;
-                (void)ops->jetty_destroy(dev, &para);
-                jetty_handle = nullptr;
+        if (ops != nullptr && device_id >= 0 && jetty_handle != nullptr) {
+            HalAsyncJettyDestroyPara para{};
+            para.jettyHandle = jetty_handle;
+            (void)ops->jetty_destroy(dev, &para);
+            jetty_handle = nullptr;
+        }
+        if (acl_stream != nullptr && rt_ops != nullptr &&
+            rt_ops->acl_stream_destroy != nullptr) {
+            void* saved_ctx = nullptr;
+            bool ctx_changed = false;
+            if (acl_ctx != nullptr && rt_ops->acl_ctx_get != nullptr &&
+                rt_ops->acl_ctx_set != nullptr) {
+                (void)rt_ops->acl_ctx_get(&saved_ctx);
+                if (saved_ctx != acl_ctx) {
+                    (void)rt_ops->acl_ctx_set(acl_ctx);
+                    ctx_changed = true;
+                }
             }
+            if (rt_ops->acl_stream_abort != nullptr) {
+                (void)rt_ops->acl_stream_abort(acl_stream);
+            }
+            (void)rt_ops->acl_stream_destroy(acl_stream);
+            if (ctx_changed && saved_ctx != nullptr) {
+                (void)rt_ops->acl_ctx_set(saved_ctx);
+            }
+            acl_stream = nullptr;
+            acl_ctx = nullptr;
+            stream_id = UINT32_MAX;
+        } else if (ops != nullptr && device_id >= 0) {
             if (sqcq_allocated) {
                 HalSqCqFreeInfo info{};
                 info.type = kDrvNormalType;
@@ -486,6 +597,7 @@ struct HalLocalCopyEngine::Slot {
             }
         }
         ready = false;
+        sq_depth = kSqcqDepth;
         sq_head = 0U;
         sq_tail = 0U;
         last_task_id = 0U;
@@ -493,7 +605,87 @@ struct HalLocalCopyEngine::Slot {
         jetty_write_idx = 0U;
     }
 
+    bool TryInitRuntimeStream(uint32_t dev, const RuntimeStreamOps* r_ops,
+                              void* active_ctx, bool strict_mode) {
+        if (!HasRuntimeStreamOps(r_ops) || active_ctx == nullptr) {
+            return false;
+        }
+        if (r_ops->acl_ctx_set != nullptr) {
+            (void)r_ops->acl_ctx_set(active_ctx);
+        }
+        void* stm = nullptr;
+        int32_t acl_ret = r_ops->acl_stream_create(&stm, 0U, kAclStreamFastFlags);
+        if (acl_ret != 0 || stm == nullptr) {
+            stm = nullptr;
+            acl_ret = r_ops->acl_stream_create(&stm, 0U, 0U);
+        }
+        if (acl_ret != 0 || stm == nullptr) {
+            if (strict_mode) {
+                LOG(WARNING) << "aclrtCreateStreamWithConfig failed dev=" << dev
+                             << " ret=" << acl_ret << ", falling back to HAL SQCQ";
+            }
+            return false;
+        }
+
+        int32_t stm_id = -1;
+        uint32_t q_sq_id = 0U;
+        uint32_t q_cq_id = 0U;
+        uint32_t q_logic_cq_id = 0U;
+        const int32_t id_ret = r_ops->acl_stream_get_id(stm, &stm_id);
+        const int32_t sq_ret = r_ops->rt_stream_get_sqid(stm, &q_sq_id);
+        const int32_t cq_ret =
+            r_ops->rt_stream_get_cqid(stm, &q_cq_id, &q_logic_cq_id);
+        if (id_ret != 0 || stm_id < 0 || sq_ret != 0 || cq_ret != 0) {
+            if (strict_mode) {
+                LOG(WARNING) << "Runtime stream SQ/CQ query failed dev=" << dev
+                             << " id_ret=" << id_ret << " sq_ret=" << sq_ret
+                             << " cq_ret=" << cq_ret
+                             << ", falling back to HAL SQCQ";
+            }
+            (void)r_ops->acl_stream_destroy(stm);
+            return false;
+        }
+
+        acl_stream = stm;
+        acl_ctx = active_ctx;
+        rt_ops = r_ops;
+        stream_id = static_cast<uint32_t>(stm_id);
+        sq_id = q_sq_id;
+        cq_id = q_cq_id;
+        logic_cq_id = q_logic_cq_id;
+        sq_depth = kSqcqDepth;
+
+        HalSqCqQueryInfo depth_q{};
+        depth_q.type = kDrvNormalType;
+        depth_q.tsId = 0U;
+        depth_q.sqId = sq_id;
+        depth_q.prop = kDrvSqcqPropSqDepth;
+        if (ops->sqcq_query(dev, &depth_q) == kDrvErrorNone &&
+            depth_q.value[0] > 0U && depth_q.value[0] <= 65536U) {
+            sq_depth = depth_q.value[0];
+        }
+
+        sq_head = 0U;
+        sq_tail = 0U;
+        HalSqCqQueryInfo head_q{};
+        head_q.type = kDrvNormalType;
+        head_q.tsId = 0U;
+        head_q.sqId = sq_id;
+        head_q.prop = kDrvSqcqPropSqHead;
+        if (ops->sqcq_query(dev, &head_q) == kDrvErrorNone) {
+            const uint32_t head = head_q.value[0] & 0xFFFFU;
+            if (head < sq_depth) {
+                sq_head = head;
+                sq_tail = head;
+            }
+        }
+        last_task_id = 0U;
+        ready = true;
+        return true;
+    }
+
     HalCopyStatus EnsureReady(int32_t dev_id, const HalApiOps* api_ops,
+                              const RuntimeStreamOps* r_ops, void* active_ctx,
                               bool strict_mode) {
         if (ready) {
             return HalCopyStatus::kSuccess;
@@ -508,6 +700,7 @@ struct HalLocalCopyEngine::Slot {
         }
         device_id = dev_id;
         ops = api_ops;
+        rt_ops = r_ops;
         const uint32_t dev = static_cast<uint32_t>(dev_id);
         auto fail_init = [this, strict_mode](const char* api_name,
                                              int32_t ret_val) {
@@ -557,6 +750,10 @@ struct HalLocalCopyEngine::Slot {
         func_id = q_out.funcId;
         jetty_id = q_out.jettyId;
 
+        if (TryInitRuntimeStream(dev, r_ops, active_ctx, strict_mode)) {
+            return HalCopyStatus::kSuccess;
+        }
+
         HalResourceIdInputInfo res_in{};
         HalResourceIdOutputInfo res_out{};
         res_in.type = kDrvStreamId;
@@ -583,8 +780,7 @@ struct HalLocalCopyEngine::Slot {
         sinfo->shareSqId = UINT32_MAX;
 
         HalRtStreamInfoExMsg info_ex{};
-        ret = ops->sqcq_alloc(dev, &sq_in, &sq_out);
-        if (ret != kDrvErrorNone && ops->mem_alloc != nullptr) {
+        if (ops->mem_alloc != nullptr) {
             const uint64_t stack_size =
                 72ULL * 64ULL * (kRtKisSimtWarpStkSize + kRtKisSimtDvgWarpStkSize) +
                 kRtStkAlignLen;
@@ -605,18 +801,20 @@ struct HalLocalCopyEngine::Slot {
                     static_cast<uint32_t>(kRtKisSimtDvgWarpStkSize);
                 sq_in.ext_info = &info_ex;
                 sq_in.ext_info_len = sizeof(info_ex);
-                ret = ops->sqcq_alloc(dev, &sq_in, &sq_out);
-            } else if (strict_mode) {
-                LOG(ERROR) << "HAL halMemAlloc(SIMT_STACK) failed dev=" << dev
-                           << " ret=0x" << std::hex << mem_ret << std::dec
-                           << " (" << mem_ret << ")";
             }
+        }
+        ret = ops->sqcq_alloc(dev, &sq_in, &sq_out);
+        if (ret != kDrvErrorNone && sq_in.ext_info != nullptr) {
+            sq_in.ext_info = nullptr;
+            sq_in.ext_info_len = 0U;
+            ret = ops->sqcq_alloc(dev, &sq_in, &sq_out);
         }
         if (ret != kDrvErrorNone) {
             return fail_init("halSqCqAllocate(NORMAL)", ret);
         }
         sq_id = sq_out.sqId;
         cq_id = sq_out.cqId;
+        sq_depth = kSqcqDepth;
         sqcq_allocated = true;
 
         HalSqCqInputInfo logic_in{};
@@ -777,8 +975,8 @@ struct HalLocalCopyEngine::Slot {
             return false;
         }
         last_task_id = task_id;
-        const uint32_t sent_pos = info.pos < kSqcqDepth ? info.pos : sq_tail;
-        sq_tail = (sent_pos + 1U) % kSqcqDepth;
+        const uint32_t sent_pos = info.pos < sq_depth ? info.pos : sq_tail;
+        sq_tail = (sent_pos + 1U) % sq_depth;
         return true;
     }
 
@@ -867,7 +1065,7 @@ struct HalLocalCopyEngine::Slot {
             uint32_t last_task = UINT16_MAX;
             if (head_ret == kDrvErrorNone) {
                 const uint32_t head = head_q.value[0] & 0xFFFFU;
-                if (head >= kSqcqDepth) {
+                if (head >= sq_depth) {
                     LOG(ERROR) << "HAL halSqCqQuery(SQ_HEAD) invalid dev="
                                << device_id << " sq=" << sq_id
                                << " raw_head=" << head_q.value[0];
@@ -913,11 +1111,13 @@ struct HalLocalCopyEngine::Slot {
     }
 
     HalCopyStatus RunUbDma(int32_t dev_id, const HalApiOps* api_ops,
+                           const RuntimeStreamOps* r_ops, void* active_ctx,
                            adxl::TransferOp operation,
                            const std::vector<adxl::TransferOpDesc>& op_descs,
                            size_t begin, size_t end, int32_t timeout_ms,
                            bool strict_mode) {
-        const auto init_ret = EnsureReady(dev_id, api_ops, strict_mode);
+        const auto init_ret =
+            EnsureReady(dev_id, api_ops, r_ops, active_ctx, strict_mode);
         if (init_ret != HalCopyStatus::kSuccess) {
             return init_ret;
         }
@@ -1021,13 +1221,18 @@ struct HalLocalCopyEngine::DeviceState {
 
     ~DeviceState() { Destroy(); }
 
-    void EnsureWorkers(size_t worker_count) {
+    void EnsureWorkers(size_t worker_count, const RuntimeStreamOps* r_ops,
+                       void* active_ctx) {
         std::lock_guard<std::mutex> lock(worker_mu);
         if (stop) {
             return;
         }
         while (workers.size() < worker_count) {
-            workers.emplace_back([this]() {
+            workers.emplace_back([this, r_ops, active_ctx]() {
+                if (active_ctx != nullptr && r_ops != nullptr &&
+                    r_ops->acl_ctx_set != nullptr) {
+                    (void)r_ops->acl_ctx_set(active_ctx);
+                }
                 while (true) {
                     std::function<void()> task;
                     {
@@ -1077,7 +1282,8 @@ struct HalLocalCopyEngine::DeviceState {
     }
 
     template <typename SlotFn>
-    HalCopyStatus RunParallel(size_t op_count, SlotFn&& run_slot) {
+    HalCopyStatus RunParallel(size_t op_count, const RuntimeStreamOps* r_ops,
+                              void* active_ctx, SlotFn&& run_slot) {
         static const size_t kConfiguredShards = ResolveParallelShards();
         size_t shard_count = 1U;
         if (op_count >= kMinOpsForParallel && kConfiguredShards > 1U) {
@@ -1091,7 +1297,7 @@ struct HalLocalCopyEngine::DeviceState {
             return run_slot(*slots[0], 0U, op_count);
         }
 
-        EnsureWorkers(shard_count - 1U);
+        EnsureWorkers(shard_count - 1U, r_ops, active_ctx);
         std::array<HalCopyStatus, kMaxParallelShards> statuses{};
         statuses.fill(HalCopyStatus::kSuccess);
         std::mutex done_mu;
@@ -1201,14 +1407,20 @@ HalCopyStatus HalLocalCopyEngine::CopyWithUbDma(
         return HalCopyStatus::kUnsupported;
     }
 
+    const RuntimeStreamOps* r_ops = ResolveRuntimeStreamOps();
+    void* active_ctx = nullptr;
+    if (r_ops != nullptr && r_ops->acl_ctx_get != nullptr) {
+        (void)r_ops->acl_ctx_get(&active_ctx);
+    }
+
     auto state = GetOrCreateDeviceState(device_id);
     std::lock_guard<std::mutex> run_lock(state->run_mu);
     return state->RunParallel(
-        op_descs.size(),
-        [device_id, ops, operation, &op_descs, timeout_ms, strict_mode](
-            Slot& slot, size_t begin, size_t end) {
-            return slot.RunUbDma(device_id, ops, operation, op_descs, begin,
-                                 end, timeout_ms, strict_mode);
+        op_descs.size(), r_ops, active_ctx,
+        [device_id, ops, r_ops, active_ctx, operation, &op_descs, timeout_ms,
+         strict_mode](Slot& slot, size_t begin, size_t end) {
+            return slot.RunUbDma(device_id, ops, r_ops, active_ctx, operation,
+                                 op_descs, begin, end, timeout_ms, strict_mode);
         });
 }
 
@@ -1227,7 +1439,7 @@ HalCopyStatus HalLocalCopyEngine::CopyWithHalBatch(
     auto state = GetOrCreateDeviceState(device_id);
     std::lock_guard<std::mutex> run_lock(state->run_mu);
     return state->RunParallel(
-        op_descs.size(),
+        op_descs.size(), nullptr, nullptr,
         [ops, operation, &op_descs](Slot& slot, size_t begin, size_t end) {
             return slot.RunHalBatch(ops, operation, op_descs, begin, end);
         });
