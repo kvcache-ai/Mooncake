@@ -14,6 +14,7 @@
 
 #include "transfer_engine_py.h"
 #include "batch_submit.h"
+#include "config.h"
 
 #include <algorithm>
 #include <cassert>
@@ -659,8 +660,9 @@ int TransferEnginePy::batchTransferSyncWrite(
     const char* target_hostname, std::vector<uintptr_t> buffers,
     std::vector<uintptr_t> peer_buffer_addresses, std::vector<size_t> lengths,
     const std::string& transport_hint, const std::string& nic_hint) {
-    return batchTransferSync(target_hostname, buffers, peer_buffer_addresses,
-                             lengths, TransferOpcode::WRITE, nullptr,
+    return batchTransferSync(target_hostname, std::move(buffers),
+                             std::move(peer_buffer_addresses),
+                             std::move(lengths), TransferOpcode::WRITE, nullptr,
                              transport_hint, nic_hint);
 }
 
@@ -668,8 +670,9 @@ int TransferEnginePy::batchTransferSyncRead(
     const char* target_hostname, std::vector<uintptr_t> buffers,
     std::vector<uintptr_t> peer_buffer_addresses, std::vector<size_t> lengths,
     const std::string& transport_hint, const std::string& nic_hint) {
-    return batchTransferSync(target_hostname, buffers, peer_buffer_addresses,
-                             lengths, TransferOpcode::READ, nullptr,
+    return batchTransferSync(target_hostname, std::move(buffers),
+                             std::move(peer_buffer_addresses),
+                             std::move(lengths), TransferOpcode::READ, nullptr,
                              transport_hint, nic_hint);
 }
 
@@ -917,6 +920,11 @@ int TransferEnginePy::batchTransferSyncPages(
     const size_t total = arrays.buffers.size();
     if (total == 0) return 0;
     const size_t step = max_batch_size == 0 ? total : max_batch_size;
+    if (step >= total)
+        return batchTransferSync(target_hostname, std::move(arrays.buffers),
+                                 std::move(arrays.peer_buffer_addresses),
+                                 std::move(arrays.lengths), opcode, nullptr,
+                                 transport_hint, nic_hint);
     for (size_t start = 0; start < total; start += step) {
         const size_t stop = std::min(total, start + step);
         int ret = batchTransferSync(
@@ -1137,6 +1145,9 @@ int TransferEnginePy::batchTransferSync(
     auto batch_size = buffers.size();
     const int nic_hint_id = resolveNicHint(nic_hint);
     const int hint = parseTransportHint(transport_hint);
+    const size_t task_group = mooncake::globalConfig().py_task_group;
+    // submitScatter rejects an empty batch, and one request gains nothing.
+    const bool grouped = !notify && task_group > 1 && batch_size > 1;
     const bool try_parallel_batch =
         !notify && engine_->isBatchSubmitEligible(batch_size) &&
         independentTransferDestinations(
@@ -1169,6 +1180,8 @@ int TransferEnginePy::batchTransferSync(
                 entry.advise_retry_cnt = 0;
                 entry.transport_hint = hint;
                 entry.nic_hint = attempt_nic_hint;
+                entry.task_group_id = grouped ? 1 + i / task_group
+                                              : TransferRequest::kNoTaskGroup;
                 requests.push_back(std::move(entry));
             }
             return requests;
@@ -1199,20 +1212,25 @@ int TransferEnginePy::batchTransferSync(
         else
             for (auto& entry : entries) entry.nic_hint = attempt_nic_hint;
         if (Clock::now() >= deadline) return -1;
-        auto batch_id = engine_->allocateBatchID(batch_size);
-        if (batch_id == INVALID_BATCH_ID) return -1;
-        Status s =
-            notify
-                ? engine_->submitTransferWithNotify(
-                      batch_id, entries,
-                      TransferMetadata::NotifyDesc{notify->name, notify->msg})
-                : engine_->submitTransfer(batch_id, entries);
+        auto batch_id = INVALID_BATCH_ID;
+        Status s;
+        if (grouped) {
+            s = engine_->submitGroupedTransfer(entries, batch_id);
+        } else {
+            batch_id = engine_->allocateBatchID(batch_size);
+            if (batch_id == INVALID_BATCH_ID) return -1;
+            s = notify ? engine_->submitTransferWithNotify(
+                             batch_id, entries,
+                             TransferMetadata::NotifyDesc{notify->name,
+                                                          notify->msg})
+                       : engine_->submitTransfer(batch_id, entries);
+        }
         if (!s.ok()) {
             LOG(ERROR) << "batchTransferSync: submitTransfer failed for "
                        << target_hostname << " (batch of " << batch_size
                        << " requests, " << total_length
                        << " bytes): " << s.ToString();
-            engine_->freeBatchID(batch_id);
+            if (batch_id != INVALID_BATCH_ID) engine_->freeBatchID(batch_id);
             evictStaleSegment(target_hostname, handle);
             return -1;
         }

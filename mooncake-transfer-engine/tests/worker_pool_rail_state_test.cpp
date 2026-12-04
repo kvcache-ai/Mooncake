@@ -233,6 +233,20 @@ class WorkerPoolTestPeer {
     static int contextFailureThreshold() {
         return WorkerPool::kLocalCompletionFailureThreshold;
     }
+
+    static int submitPrepared(WorkerPool &pool,
+                              const std::vector<Transport::Slice *> &slices) {
+        return pool.submitPreparedPostSend(slices);
+    }
+
+    static std::vector<Transport::Slice *> queued(WorkerPool &pool,
+                                                  const std::string &path) {
+        const auto &queues =
+            pool.worker_slice_queue_[pool.postingThreadForPeer(path)];
+        auto it = queues.find(path);
+        return it == queues.end() ? std::vector<Transport::Slice *>{}
+                                  : it->second;
+    }
 };
 
 }  // namespace mooncake
@@ -1050,5 +1064,28 @@ TEST_F(WorkerPoolRailStateTest, PortPollLeavesArmedEventRecoveryAlone) {
     EXPECT_EQ(WorkerPoolTestPeer::recoveryActivateAfter(*worker_pool_), armed);
 }
 #endif
+
+// Routing caches the owner and queue for a run of slices with the same
+// interned path; a copied path with equal contents must join the same queue.
+TEST_F(WorkerPoolRailStateTest, PreparedSlicesKeepPerPathOrder) {
+    const std::string interned_a = kPeerA;
+    std::vector<Transport::Slice> slices(12);
+    std::vector<Transport::Slice *> all, expect_a, expect_b;
+    for (size_t i = 0; i < slices.size(); ++i) {
+        auto &slice = slices[i];
+        if (i % 3 == 2)
+            slice.peer_nic_path = kPeerB;
+        else if (i % 4 == 3)
+            slice.peer_nic_path = kPeerA;
+        else
+            slice.interned_peer_nic_path = &interned_a;
+        all.push_back(&slice);
+        (i % 3 == 2 ? expect_b : expect_a).push_back(&slice);
+    }
+
+    ASSERT_EQ(WorkerPoolTestPeer::submitPrepared(*worker_pool_, all), 0);
+    EXPECT_EQ(WorkerPoolTestPeer::queued(*worker_pool_, kPeerA), expect_a);
+    EXPECT_EQ(WorkerPoolTestPeer::queued(*worker_pool_, kPeerB), expect_b);
+}
 
 }  // namespace

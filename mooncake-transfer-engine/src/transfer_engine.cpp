@@ -240,6 +240,17 @@ Status TransferEngine::submitTransfer(
     return impl_->submitTransfer(batch_id, entries);
 }
 
+Status TransferEngine::submitGroupedTransfer(
+    const std::vector<TransferRequest>& entries, BatchID& batch_id) {
+    batch_id = INVALID_BATCH_ID;
+    if (hasProducerEvent(entries))
+        return Status::NotImplemented("producer_event requires TENT");
+    MultiTransport::ScatterSubmission submission;
+    Status status = impl_->submitScatter(entries, submission);
+    batch_id = submission.batch_id;
+    return status;
+}
+
 Status TransferEngine::submitScatterTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     if (hasProducerEvent(entries))
@@ -1039,6 +1050,23 @@ Status TransferEngine::submitTransfer(
             return Status::NotImplemented("producer_event requires TENT");
         return impl_->submitTransfer(batch_id, entries);
     }
+}
+
+Status TransferEngine::submitGroupedTransfer(
+    const std::vector<TransferRequest>& entries, BatchID& batch_id) {
+    if (use_tent_) {
+        batch_id = allocateBatchID(entries.size());
+        if (batch_id == INVALID_BATCH_ID)
+            return Status::InvalidArgument("failed to allocate batch");
+        return submitTransfer(batch_id, entries);
+    }
+    batch_id = INVALID_BATCH_ID;
+    if (hasProducerEvent(entries))
+        return Status::NotImplemented("producer_event requires TENT");
+    MultiTransport::ScatterSubmission submission;
+    Status status = impl_->submitScatter(entries, submission);
+    batch_id = submission.batch_id;
+    return status;
 }
 
 Status TransferEngine::submitTransferWithNotify(

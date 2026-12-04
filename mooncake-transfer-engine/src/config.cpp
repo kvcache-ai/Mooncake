@@ -361,6 +361,27 @@ void loadGlobalConfig(GlobalConfig& config) {
                 << "Ignore value from environment variable MC_SLICE_SIZE";
     }
 
+    const char* slice_cache_capacity_env =
+        std::getenv("MC_SLICE_CACHE_CAPACITY");
+    if (slice_cache_capacity_env) {
+        const auto val = TryParseInteger<size_t>(slice_cache_capacity_env);
+        if (val && *val > 0 && *val <= (size_t{1} << 24))
+            config.slice_cache_capacity = *val;
+        else
+            LOG(WARNING) << "Ignore value from environment variable "
+                            "MC_SLICE_CACHE_CAPACITY";
+    }
+
+    const char* py_task_group_env = std::getenv("MC_TE_PY_TASK_GROUP");
+    if (py_task_group_env) {
+        const auto val = TryParseInteger<size_t>(py_task_group_env);
+        if (val && *val <= (size_t{1} << 24))
+            config.py_task_group = *val;
+        else
+            LOG(WARNING) << "Ignore value from environment variable "
+                            "MC_TE_PY_TASK_GROUP";
+    }
+
     const char* min_reg_size_env = std::getenv("MC_MIN_REG_SIZE");
     if (min_reg_size_env) {
         size_t val = atoll(min_reg_size_env);
@@ -1043,6 +1064,8 @@ void dumpGlobalConfig() {
                       ? std::to_string(config.max_dest_rd_atomic)
                       : std::string("<unset, device default>"));
     LOG(INFO) << "rdma_signal_interval = " << config.rdma_signal_interval;
+    LOG(INFO) << "slice_cache_capacity = " << config.slice_cache_capacity;
+    LOG(INFO) << "py_task_group = " << config.py_task_group;
     LOG(INFO) << "max_inline = " << config.max_inline;
     LOG(INFO) << "mtu_length = " << mtuLengthToString(config.mtu_length);
     LOG(INFO) << "parallel_reg_mr = " << config.parallel_reg_mr;
