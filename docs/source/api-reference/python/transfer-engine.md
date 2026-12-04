@@ -135,7 +135,9 @@ Gets the RPC port that the transfer engine is listening on.
 allocate_managed_buffer(length)
 ```
 
-Allocates a managed buffer of the specified size using a buddy allocation system for efficient memory management.
+Allocates a buffer from the managed pool when `length` is at most the smaller
+of the configured refill size (`MC_MANAGED_BUFFER_CAPACITY`) and 256 MiB.
+Larger requests each allocate and register a separate buffer.
 
 **Parameters:**
 - `length` (int): The size of the buffer to allocate in bytes
@@ -752,6 +754,13 @@ blacklist).
 The Transfer Engine respects the following environment variables:
 
 - `MC_TRANSFER_TIMEOUT`: Sets the transfer timeout in seconds (default: 30)
+- `MC_MANAGED_BUFFER_CAPACITY` sets how many bytes the Python engine adds each
+  time its managed buffer pool needs a refill. The default is 2 GiB. To change
+  it, set the byte count before starting Python (for example, `67108864` for
+  64 MiB). Valid sizes are powers of two from 8 KiB through 256 MiB, or larger
+  multiples of 256 MiB.
+  Invalid values cause `initialize()` and `initialize_ext()` to fail. The
+  pool can grow beyond this size through additional refills.
 - `MC_METADATA_SERVER`: Default metadata server address
 - `MC_LEGACY_RPC_PORT_BINDING`: Enables legacy RPC port binding behavior
 - `MC_TCP_BIND_ADDRESS`: Specifies the TCP bind address
