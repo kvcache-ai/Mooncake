@@ -18,14 +18,12 @@ Successful route queries and reads count as hot-object access. The client report
 to the storage owners best-effort, so storage-owner CLOCK eviction sees prefix probes and completed
 reads before later pressure arrives. Existence checks stay boolean probes and do not report hits.
 
-With tenant quota policy configured, single-object `put` uses metadata-backed reserve/finalize/abort semantics and `remove` applies the matching refund when the delete becomes authoritative. This gives create, overwrite, and delete a tenant-root quota state that survives concurrent writers better than the older best-effort namespace scan.
+With tenant quota policy configured, single-object `put` uses metadata-backed reserve/finalize/abort semantics and `remove` applies the matching refund when the delete becomes authoritative. Public puts are create-only, so an existing object fails with conflict before quota admission. This gives create and delete a tenant-root quota state that survives concurrent writers better than the older best-effort namespace scan.
 
-When an operator shrinks a tenant's strict quota below its current usage, quota admission only
-rejects further positive growth on the constrained dimensions. Non-growing updates and same-tenant
-deletes stay admissible while the tenant is already over limit, so follow-up writes can still
-recover by deleting older objects within that same tenant and converge the namespace back under
-the new `max_bytes` / `max_objects` boundary instead of deadlocking on the already-over-limit
-state.
+When an operator shrinks a tenant's strict quota below its current usage, quota admission rejects
+new objects on the constrained dimensions. Same-tenant deletes stay admissible, so operators can
+remove older objects and converge the namespace back under the new `max_bytes` / `max_objects`
+boundary.
 
 `remove` and `batch_remove` also retry when route delete CAS observes a fresher still-active
 current route that metadata can prove is the same hot-upgrade or standby-promotion successor
@@ -69,10 +67,9 @@ Remote read behavior:
 - `batch_put_from` uses the same registered-buffer batch writer in both default local-write mode and explicit routed-write mode when the batch has a shared replication policy
 - routed `batch_put_from` refreshes membership and re-ranks placement candidates on retry, so rollout-era write failures can fall forward onto newly visible live storage runtimes instead of reusing only the stale pre-retry ranking
 - routed `batch_put_from` applies the same retry envelope to reserve-stage placement gaps, so brief hot-upgrade windows with no active `storage=true` owner wait for successor promotion instead of failing the batch immediately
-- routed `batch_put_from` handles concurrent cache writers per key by treating route-CAS conflicts as successful cache insert races when an active route is already published; when the CAS response omits that active route, the client uses one exact bounded recheck for the conflicted key before surfacing a write failure
-- Python compatibility `batch_put_from` reports best-effort per-key statuses; route-CAS conflicts are success, while true per-key write failures stay isolated to the affected item
-- routed `batch_put_from` skips the pre-publish route preload on the accept-existing cache-write path when no tenant quota policy needs previous-route accounting; route CAS still resolves active conflicts and version-floor retries through the route authorities
-- Python compatibility `batch_put_from` reports best-effort per-key statuses produced by the Rust batch writer; route-CAS conflicts with an active published route are success, while true per-key write failures stay isolated to the affected item without replaying the batch serially in Python
+- routed `batch_put_from` preloads routes before reservation and rejects every key that already exists
+- concurrent routed writers use create-only route CAS; one writer publishes the object and each losing writer receives `StoreError::Conflict` after releasing its temporary reservation
+- Python compatibility `batch_put_from` reports best-effort per-key statuses produced by the Rust batch writer; existing-key and lost-race conflicts are negative statuses, while unrelated keys stay isolated and can succeed
 - Python compatibility registered-buffer batch restores also report best-effort per-key statuses; a route miss or dead storage owner for one entry does not poison other entries in the same restore batch
 - compatibility `get_into_ranges` accepts a request-scoped route-query cache from higher-level planners, so tensor reconstruction can reuse one batch route lookup across prefix reads and final range reads instead of resolving the same shard keys repeatedly
 - remote storage segment announcements publish explicit storage target chunks, and writers translate allocator segment offsets through those chunks instead of inferring storage from backend buffer ordering

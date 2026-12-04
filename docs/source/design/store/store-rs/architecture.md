@@ -149,6 +149,10 @@ The membership snapshot is runtime cache, not protocol configuration:
 ## Write Path
 
 A write is split into route resolution, allocation, transfer, and route publication.
+For a public put, route publication uses create-only CAS. If concurrent writers
+try to create the same scoped key, the winner publishes its payload. A loser
+releases its reservation and reports a conflict. After deletion, a later create
+can publish a new version of the same key.
 
 For routed batch writes, remote replica transfers are coalesced by tenant and scratch-window
 capacity before route publication. Large same-tenant batches therefore pay one transfer-completion
@@ -312,7 +316,7 @@ The Python host allocator uses shared `memfd` + `mmap`, and can also request hug
 
 Reclaim is explicit and route-aware.
 
-- overwrites schedule release for the old replicas
+- internal route replacements schedule release for the old replicas
 - deletes schedule reclaim after route removal
 - `reclaim_grace_ms` controls scheduled delayed release behavior
 - remote release uses batched allocator RPC
