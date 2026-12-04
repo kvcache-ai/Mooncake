@@ -27,9 +27,14 @@
 namespace mooncake {
 namespace barex {
 
-// Planning granularity. A request is cut into blocks of roughly this size so
-// that one large transfer can spread over several NICs. Unrelated to
+// Default planning granularity. A request is cut into blocks of roughly this
+// size so that one large transfer can spread over several NICs. Unrelated to
 // eic_max_block_size, which only bounds registration chunks.
+//
+// The transport passes globalConfig().slice_size (MC_SLICE_SIZE) here, so the
+// grid can be widened exactly like the RDMA transport's. It matters a lot: the
+// per-message cost of the SDK is fixed, so 1 MiB posted as 16 x 64 KiB messages
+// reaches only about half the bandwidth of the same bytes in one message.
 constexpr size_t kPlanningBlockSize = 65536;
 
 // Blocks are rounded up to this so consecutive slices stay aligned.
@@ -43,19 +48,23 @@ struct SlicePlan {
     size_t slice_count = 0;
 };
 
-// Cut `length` into blocks of about kPlanningBlockSize, using at most
-// `max_slices` of them. `reg_chunk_max` is the size of one registered buffer
-// chunk (eic_max_block_size): device selection resolves a range spanning at
-// most two chunks, so the block size is capped there. The cap can push the
-// slice count above `max_slices` for very large requests - correctness of the
-// device lookup wins over the planning target.
+// Cut `length` into blocks of about `planning_block`, using at most
+// `max_slices` of them. `planning_block` defaults to the built-in 64 KiB grid;
+// the transport passes the configured slice size instead. `reg_chunk_max` is
+// the size of one registered buffer chunk (eic_max_block_size): device
+// selection resolves a range spanning at most two chunks, so the block size is
+// capped there. The cap can push the slice count above `max_slices` for very
+// large requests - correctness of the device lookup wins over the planning
+// target.
 inline SlicePlan planSlices(uint64_t length, size_t max_slices,
-                            size_t reg_chunk_max) {
+                            size_t reg_chunk_max,
+                            size_t planning_block = kPlanningBlockSize) {
     SlicePlan plan;
     if (length == 0) return plan;
+    if (planning_block == 0) planning_block = kPlanningBlockSize;
 
     size_t num_slices = static_cast<size_t>(
-        (length + kPlanningBlockSize - 1) / kPlanningBlockSize);
+        (length + planning_block - 1) / planning_block);
     if (max_slices > 0) num_slices = std::min(num_slices, max_slices);
     num_slices = std::max<size_t>(1, num_slices);
 
