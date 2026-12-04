@@ -15,9 +15,10 @@ ctest --test-dir /tmp/mooncake-cuda-driver-test --output-on-failure
 
 The subprocess scenarios verify lazy shared-library import, driver load failure,
 missing symbols, safe error messages, successful calls, concurrent first use,
-and CUDA header-selected ABI aliases. The unavailable-driver case places an
-invalid library first in the search path so it also works on hosts with a real
-driver. The missing-symbol fixture exports the legacy `cuMemGetAddressRange`
+and CUDA header-selected ABI aliases. Each case prepends its fixture to the
+inherited library search path. The unavailable-driver fixture has an unresolved
+dependency so loading fails even when a working driver is also on the path.
+The missing-symbol fixture exports the legacy `cuMemGetAddressRange`
 while withholding `cuMemGetAddressRange_v2`, ensuring no unsafe ABI fallback.
 The executable and consumer shared library are also checked for direct CUDA
 driver symbol references and driver library dependencies.

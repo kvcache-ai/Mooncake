@@ -387,7 +387,6 @@ fn main() {
         "glog",
         "gflags",
         "pthread",
-        "dl",
         "xxhash",
         "numa",
         "ibverbs",
@@ -397,6 +396,9 @@ fn main() {
         "m",
     ] {
         println!("cargo:rustc-link-lib={library}");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
     }
 
     for (link_name, candidates) in [

@@ -13,8 +13,8 @@ def run_case(args, scenario, library_dir, work_dir):
     marker = work_dir / f"{scenario}.loaded"
     env = os.environ.copy()
     env["MOONCAKE_TEST_CUDA_LOAD_MARKER"] = str(marker)
-    env["LD_LIBRARY_PATH"] = str(library_dir)
-    env["DYLD_LIBRARY_PATH"] = str(library_dir)
+    for name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+        env[name] = os.pathsep.join(filter(None, (str(library_dir), env.get(name))))
     command = [args.probe, scenario]
     if scenario == "import":
         command.append(args.import_library)
@@ -49,18 +49,13 @@ def check_dependencies(binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("probe", "import-library", "complete", "missing"):
+    for option in ("probe", "import-library", "complete", "missing", "unavailable"):
         parser.add_argument(f"--{option}", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mooncake-cuda-driver-") as directory:
         work_dir = Path(directory)
-        unavailable = work_dir / "unavailable"
-        unavailable.mkdir()
-        # An invalid first candidate makes load failure deterministic even when
-        # the test host has a real driver in its default library search path.
-        (unavailable / "libcuda.so.1").write_text("not a shared library\n")
         run_case(args, "import", args.complete, work_dir)
-        run_case(args, "unavailable", unavailable, work_dir)
+        run_case(args, "unavailable", args.unavailable, work_dir)
         run_case(args, "missing", args.missing, work_dir)
         run_case(args, "complete", args.complete, work_dir)
     check_dependencies(args.probe)

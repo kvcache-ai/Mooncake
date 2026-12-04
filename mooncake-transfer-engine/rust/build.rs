@@ -277,7 +277,6 @@ fn main() {
             println!("cargo:rustc-link-arg=-ltent_metrics");
         }
         println!("cargo:rustc-link-arg=-Wl,--end-group");
-        println!("cargo:rustc-link-lib=dl");
         if has_library(&search_dirs, "uring") {
             println!("cargo:rustc-link-lib=uring");
         }
@@ -340,10 +339,13 @@ fn main() {
         }
     }
 
-    if flag_on("MOONCAKE_WITH_CUDA") || has_library(&search_dirs, "cudart") {
+    let link_cuda = flag_on("MOONCAKE_WITH_CUDA") || has_library(&search_dirs, "cudart");
+    if link_cuda {
         println!("cargo:rustc-link-lib=cudart");
-        println!("cargo:rustc-link-lib=dl");
         println!("cargo:rustc-link-lib=rt");
+    }
+    if (link_tent || link_cuda) && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
     }
 
     for name in ["hiredis", "mlx5"] {
