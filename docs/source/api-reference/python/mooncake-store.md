@@ -817,6 +817,27 @@ publish session tags. Upgrade the Store client and Master to enable attribution.
 A storage node's disk scan alone cannot reconstruct metadata tags after all
 Master metadata is lost; preserve the metadata recovery artifacts as well.
 
+#### prefix_positions
+**Type:** `Optional[List[int]]`
+**Default:** `None`
+
+Optional per-key token offset of each object within the prefix it caches, for
+prefix KV pages whose later pages are useless without the earlier ones. Supply
+one non-negative entry per input key. Eviction ranks an object as
+`eviction_age_ms_per_prefix_token` (Master flag, default 16) ms older per token
+of its position, so the deeper pages of a prefix are evicted before its head.
+Objects written without positions rank by lease deadline alone.
+
+```python
+config = ReplicateConfig()
+config.prefix_positions = [0, 256, 512]  # Token offsets of three KV pages
+store.batch_put_from(keys, buffer_ptrs, buffer_sizes, config)
+```
+
+Upsert replaces the position; an omitted field resets it to 0. Positions are
+not persisted in snapshots or the HA OpLog, so restored objects rank by lease
+deadline alone.
+
 #### residency_affinity_ids
 **Type:** `Optional[List[str]]`
 **Default:** `None`

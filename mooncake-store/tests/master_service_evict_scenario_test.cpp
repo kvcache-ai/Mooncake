@@ -305,6 +305,50 @@ TEST_P(MasterServiceEvictScenarioTest, EvictsExactOldestObjectsAtLowRatio) {
         .Then(IndexedObjects(kExpectedEvicted, kObjectCount).AreReadable());
 }
 
+// Each object is 1 ms newer and 10 tokens deeper than the previous one; at
+// 16 ms per token depth outweighs recency, so the deepest go first.
+TEST_P(MasterServiceEvictScenarioTest, EvictsDeepestPrefixPositionsFirst) {
+    constexpr size_t kObjectCount = 400;
+    constexpr size_t kExpectedEvicted = 20;
+
+    auto config = EvictConfig();
+    config.eviction_age_ms_per_prefix_token = 16.0;
+    MasterScenario scenario("evict deepest prefix positions first", config);
+    scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
+        .Given(IndexedObjects(0, kObjectCount)
+                   .Size(kObjectSize)
+                   .CompleteOn("memory")
+                   .AtPrefixPositionsFrom(0, 10)
+                   .ExpiredFrom(ExpiredBase(), std::chrono::milliseconds(1)))
+        .When(EvictMemory(0.05))
+        .Then(ReadableCount(IndexedObjects(0, kObjectCount),
+                            kObjectCount - kExpectedEvicted))
+        .Then(IndexedObjects(0, kObjectCount - kExpectedEvicted).AreReadable())
+        .Then(IndexedObjects(kObjectCount - kExpectedEvicted, kObjectCount)
+                  .DoNotExist());
+}
+
+TEST_P(MasterServiceEvictScenarioTest, ZeroAgePerPrefixTokenKeepsLeaseOrder) {
+    constexpr size_t kObjectCount = 400;
+    constexpr size_t kExpectedEvicted = 20;
+
+    auto config = EvictConfig();
+    config.eviction_age_ms_per_prefix_token = 0.0;
+    MasterScenario scenario("zero age per prefix token keeps lease order",
+                            config);
+    scenario.Given(MemoryNode("memory").Capacity(256 * 1024 * 1024))
+        .Given(IndexedObjects(0, kObjectCount)
+                   .Size(kObjectSize)
+                   .CompleteOn("memory")
+                   .AtPrefixPositionsFrom(0, 10)
+                   .ExpiredFrom(ExpiredBase(), std::chrono::milliseconds(1)))
+        .When(EvictMemory(0.05))
+        .Then(ReadableCount(IndexedObjects(0, kObjectCount),
+                            kObjectCount - kExpectedEvicted))
+        .Then(IndexedObjects(0, kExpectedEvicted).DoNotExist())
+        .Then(IndexedObjects(kExpectedEvicted, kObjectCount).AreReadable());
+}
+
 // A put of an object the store already holds renews its lease, as a read does:
 // the oldest object, put again, is no longer the first to go.
 TEST_P(MasterServiceEvictScenarioTest, PutOfHeldObjectRenewsItsEvictionRank) {

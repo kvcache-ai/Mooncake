@@ -112,6 +112,9 @@ static constexpr double DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 // that range overrides the automatic choice.
 static constexpr uint32_t DEFAULT_EVICTION_WORKER_THREADS = 0;
 static constexpr uint32_t MAX_EVICTION_WORKER_THREADS = 64;
+// Eviction ranks an object that reports its token position in a prefix as
+// if it were this many ms older per token, so deeper prefix pages go first.
+static constexpr double DEFAULT_EVICTION_AGE_MS_PER_PREFIX_TOKEN = 16.0;
 static constexpr double DEFAULT_NOF_EVICTION_RATIO = 0.05;
 static constexpr double DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 static constexpr int64_t DEFAULT_MASTER_VIEW_LEASE_TTL_SEC = 5;  // in seconds
