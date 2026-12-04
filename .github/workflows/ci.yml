@@ -5,6 +5,9 @@ on:
     branches:
       - "main"
       - "release/**"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   pull_request:
     branches:
       - "main"
@@ -54,9 +57,10 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       id: filter
       with:
-        # PRs use their base branch; pushes compare against the previous push
-        # on this ref, including release branches.
-        base: ${{ github.event_name == 'push' && github.ref || '' }}
+        # Queue builds compare the entire group between its recorded base and head.
+        # Branch pushes compare against the previous push on the same ref.
+        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
+        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
         filters: |
           src:
             - 'mooncake-common/**'
@@ -155,11 +159,15 @@ jobs:
         EVENT_NAME: ${{ github.event_name }}
         PR_BASE_REF: ${{ github.base_ref }}
         EVENT_BEFORE: ${{ github.event.before }}
+        MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
         if [ "${EVENT_NAME}" = "pull_request" ]; then
           # For PRs: compare against the target branch.
           base_ref="origin/${PR_BASE_REF}"
+        elif [ "${EVENT_NAME}" = "merge_group" ]; then
+          # Include changes from every PR in the group, not just HEAD^.
+          base_ref="${MERGE_GROUP_BASE_SHA:?Missing merge group base SHA}"
         elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
           # Manual runs have no previous push SHA.
           base_ref="origin/${DEFAULT_BRANCH}"
