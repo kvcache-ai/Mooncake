@@ -584,10 +584,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
     weight_manager_.SetImportIdleTimeoutMs(
         config.weight_import_idle_timeout_ms);
 
-    // Initialize the HTTP metadata key prefix from its component-owned
-    // startup configuration.
+    // Initialize the HTTP metadata key prefix from startup-frozen config when
+    // supplied, otherwise from its component-owned environment loader.
     http_metadata_prefix_ =
-        MasterMetadataConfig::FromEnvironment().HttpMetadataPrefix();
+        config.http_metadata_prefix.has_value()
+            ? *config.http_metadata_prefix
+            : MasterMetadataConfig::FromEnvironment().HttpMetadataPrefix();
     if (allocation_strategy_type_ == AllocationStrategyType::LOCAL_FIRST) {
         LOG(INFO) << "Local-first allocation strategy enabled";
     }
@@ -866,11 +868,15 @@ tl::expected<int, ErrorCode> MasterService::ExpandDfsShards(int shard_count) {
 
 void MasterService::InitDfsAllocatorFromEnvironment(
     const MasterServiceConfig& config) {
-    const auto dfs_config = DistributedStorageConfig::FromEnvironment();
+    const auto dfs_config = config.distributed_storage.has_value()
+                                ? *config.distributed_storage
+                                : DistributedStorageConfig::FromEnvironment();
     // KVCS is an object-storage backend and does not use the filesystem DFS
     // allocator, but it still enables the distributed-storage path.
-    enable_dfs_ =
-        DfsEnablementConfig::FromEnvironment().enabled || dfs_config.UsesKvcs();
+    enable_dfs_ = config.dfs_enabled.has_value()
+                      ? *config.dfs_enabled
+                      : (DfsEnablementConfig::FromEnvironment().enabled ||
+                         dfs_config.UsesKvcs());
     if (!enable_dfs_) return;
 
     const bool recovery_enabled = enable_oplog_;

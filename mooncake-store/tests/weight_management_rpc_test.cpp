@@ -39,8 +39,8 @@ TEST(WeightManagementRpcTest,
     const auto ports = getFreeTcpPorts(1);
     ASSERT_EQ(1u, ports.size());
     WrappedMasterServiceConfig config;
-    config.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
-    config.enable_metric_reporting = false;
+    config.master.lease.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
+    config.master.metrics.bootstrap.enabled = false;
     // Reverse destruction stops the server before draining the pool and
     // service.
     WrappedMasterService service(config);

@@ -41,15 +41,17 @@ constexpr char kLeaderLabelKey[] = "mooncake.io/store-role";
 constexpr char kLeaderLabelValue[] = "leader";
 
 bool HasPodIdentity(const MasterServiceSupervisorConfig& config) {
-    return !config.pod_name.empty() && !config.pod_namespace.empty() &&
-           config.ha_backend_type == "k8s";
+    return !config.master.ha.pod_name.empty() &&
+           !config.master.ha.pod_namespace.empty() &&
+           config.master.ha.backend_type == "k8s";
 }
 
 LeaderLabelReconciler MakeLeaderLabelReconciler(
     const MasterServiceSupervisorConfig& config) {
     return LeaderLabelReconciler(
         HasPodIdentity(config),
-        [ns = config.pod_namespace, pod = config.pod_name](bool desired) {
+        [ns = config.master.ha.pod_namespace,
+         pod = config.master.ha.pod_name](bool desired) {
             return desired ? K8sLeaseHelper::SetPodLabel(
                                  ns, pod, kLeaderLabelKey, kLeaderLabelValue)
                            : K8sLeaseHelper::ClearPodLabel(ns, pod,
@@ -60,14 +62,14 @@ LeaderLabelReconciler MakeLeaderLabelReconciler(
 
 std::string ResolveHABackendConnstring(
     const MasterServiceSupervisorConfig& config) {
-    return ResolveConfiguredHABackendConnstring(config.ha_backend_type,
-                                                config.ha_backend_connstring,
-                                                config.etcd_endpoints);
+    return ResolveConfiguredHABackendConnstring(
+        config.master.ha.backend_type, config.master.ha.backend_connstring,
+        config.master.ha.etcd_endpoints);
 }
 
 tl::expected<HABackendSpec, ErrorCode> BuildHABackendSpec(
     const MasterServiceSupervisorConfig& config) {
-    auto backend_type = ParseHABackendType(config.ha_backend_type);
+    auto backend_type = ParseHABackendType(config.master.ha.backend_type);
     if (!backend_type.has_value()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -85,10 +87,10 @@ tl::expected<HABackendSpec, ErrorCode> BuildHABackendSpec(
     return HABackendSpec{
         .type = backend_type.value(),
         .connstring = connstring,
-        .cluster_namespace = config.cluster_id,
-        .leader_lease_ttl_sec = config.ha_leader_lease_ttl_sec,
+        .cluster_namespace = config.master.ha.cluster_id,
+        .leader_lease_ttl_sec = config.master.ha.leader_lease_ttl_sec,
         .ha_redis_expected_replicas_per_shard =
-            config.ha_redis_expected_replicas_per_shard,
+            config.master.ha.redis_expected_replicas_per_shard,
     };
 }
 
@@ -408,7 +410,8 @@ void ApplyCurrentView(MasterAdminServer& admin_server,
 ErrorCode ClaimProducerViewForServing(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config,
     ViewVersionId view_version) {
-    if (!config.enable_oplog || config.cluster_id.empty()) {
+    if (!config.master.oplog.enable_oplog ||
+        config.master.ha.cluster_id.empty()) {
         return ErrorCode::OK;
     }
     if (!HaBackendSupportsOpLog(spec.type)) {
@@ -425,7 +428,7 @@ ErrorCode ClaimProducerViewForServing(
     if (!backend) {
         return backend.error();
     }
-    OpLogBatchStorage storage(config.cluster_id, *backend.value());
+    OpLogBatchStorage storage(config.master.ha.cluster_id, *backend.value());
     return storage.ClaimProducerView(view_version);
 }
 
@@ -729,9 +732,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         LOG(INFO) << "Starting serve phase...";
         coro_rpc::coro_rpc_server server(
-            config.rpc_thread_num, config.rpc_port, config.rpc_address,
-            config.rpc_conn_timeout, config.rpc_enable_tcp_no_delay);
-        if (RpcProtocolConfig::FromEnvironment().use_rdma) {
+            config.master.rpc.thread_num, config.master.rpc.port,
+            config.master.rpc.address,
+            std::chrono::seconds(config.master.rpc.conn_timeout_seconds),
+            config.master.rpc.enable_tcp_no_delay);
+        const RpcProtocolConfig rpc_protocol =
+            config.has_frozen_env ? config.master.rpc.protocol
+                                  : RpcProtocolConfig::FromEnvironment();
+        if (rpc_protocol.use_rdma) {
 #ifdef YLT_ENABLE_IBV
             server.init_ibv();
 #else
@@ -749,7 +757,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         detail::ServingStateGate serving_state;
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
-            config.http_metadata_remote_url);
+            config.master.http_metadata.remote_url);
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
@@ -819,7 +827,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                       *promotion_ctx->metadata_store,
                       promotion_ctx->applied_cursor, promotion_ctx->segments,
                       promotion_ctx->max_replica_id,
-                      static_cast<size_t>(config.snapshot_chunk_object_count))
+                      static_cast<size_t>(
+                          config.master.oplog.snapshot_chunk_object_count))
                 : wrapped_master_service->RestoreFromStandby(
                       promotion_ctx->objects, promotion_ctx->applied_seq_id,
                       promotion_ctx->segments, promotion_ctx->weight_metadata);
@@ -892,11 +901,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        if (config.enable_oplog_snapshot) {
+        if (config.master.oplog.enable_snapshot) {
             const ErrorCode pruning_error =
                 wrapped_master_service->StartBatchOpLogPruningWorker(
-                    config.oplog_prune_chunk_batch_count,
-                    config.oplog_prune_max_batches_per_second);
+                    config.master.oplog.prune_chunk_batch_count,
+                    config.master.oplog.prune_max_batches_per_second);
             if (pruning_error != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
                            << toString(pruning_error);
@@ -914,15 +923,15 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 continue;
             }
             LOG(INFO) << "Batch OpLog pruning worker started, chunk_batches="
-                      << config.oplog_prune_chunk_batch_count
+                      << config.master.oplog.prune_chunk_batch_count
                       << ", max_batches_per_second="
-                      << config.oplog_prune_max_batches_per_second;
+                      << config.master.oplog.prune_max_batches_per_second;
         }
 
         worker_pool = std::make_unique<RpcWorkerPool>(
-            config.handler_worker_thread_num != 0
-                ? config.handler_worker_thread_num
-                : config.rpc_thread_num);
+            config.master.rpc.handler_worker_thread_num != 0
+                ? config.master.rpc.handler_worker_thread_num
+                : config.master.rpc.thread_num);
         mooncake::RegisterRpcService(server, *wrapped_master_service,
                                      worker_pool.get());
 
@@ -1117,7 +1126,7 @@ int MasterServiceSupervisor::Start() {
     if (!spec) {
         LOG(ERROR) << "Failed to parse HA backend config: "
                    << toString(spec.error())
-                   << ", backend_type=" << config_.ha_backend_type;
+                   << ", backend_type=" << config_.master.ha.backend_type;
         return -1;
     }
 
@@ -1132,7 +1141,7 @@ int MasterServiceSupervisor::Start() {
         return -1;
     }
 
-    const auto metrics = config_.metrics.Get();
+    const auto& metrics = config_.master.metrics.bootstrap;
     mooncake::MasterAdminServer admin_server(
         static_cast<uint16_t>(metrics.port), metrics.enabled, metrics.host);
     if (!admin_server.Start()) {

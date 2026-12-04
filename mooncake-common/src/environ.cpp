@@ -33,8 +33,8 @@ void MapEnvironSource::Unset(std::string_view name) {
     }
 }
 
-double Environ::GetDouble(const char* name, double default_value) {
-    const auto value = Process().Get(name);
+double Environ::GetDoubleOr(const char* name, double default_value) const {
+    const auto value = Get(name);
     if (!value.has_value() || value->empty()) {
         return default_value;
     }
@@ -45,6 +45,10 @@ double Environ::GetDouble(const char* name, double default_value) {
     std::cerr << "[Mooncake] Warning: invalid value '" << *value << "' for env "
               << name << ", using default " << default_value << std::endl;
     return default_value;
+}
+
+double Environ::GetDouble(const char* name, double default_value) {
+    return Process().GetDoubleOr(name, default_value);
 }
 
 const Environ& Environ::Process() {

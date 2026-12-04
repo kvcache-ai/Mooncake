@@ -980,19 +980,23 @@ void MasterMetricManager::observe_value_size(int64_t size) {
 
 int64_t MasterMetricManager::get_key_count() { return key_count_.value(); }
 
-void MasterMetricManager::configure_key_groups(const std::string& spec) {
+std::optional<std::string> MasterMetricManager::ParseKeyGroupsSpec(
+    const std::string& spec, ParsedKeyGroups* out) {
     std::vector<KeyGroupRule> rules;
     std::vector<std::string> names;
     std::stringstream ss(spec);
     std::string rule;
     while (std::getline(ss, rule, ',')) {
         const size_t first = rule.find(':');
+        if (first == std::string::npos) {
+            return "invalid metrics_key_groups rule: " + rule;
+        }
         const size_t second = rule.find(':', first + 1);
+        if (second == std::string::npos) {
+            return "invalid metrics_key_groups rule: " + rule;
+        }
         const std::string group = rule.substr(0, first);
-        const std::string match =
-            second == std::string::npos
-                ? ""
-                : rule.substr(first + 1, second - first - 1);
+        const std::string match = rule.substr(first + 1, second - first - 1);
         KeyGroupRule parsed;
         if (match == "prefix") {
             parsed.match = KeyGroupRule::Match::kPrefix;
@@ -1001,18 +1005,16 @@ void MasterMetricManager::configure_key_groups(const std::string& spec) {
         } else if (match == "contains") {
             parsed.match = KeyGroupRule::Match::kContains;
         } else {
-            throw std::invalid_argument("invalid metrics_key_groups rule: " +
-                                        rule);
+            return "invalid metrics_key_groups rule: " + rule;
         }
         parsed.pattern = rule.substr(second + 1);
         if (group.empty() || group == "other" || parsed.pattern.empty()) {
-            throw std::invalid_argument("invalid metrics_key_groups rule: " +
-                                        rule);
+            return "invalid metrics_key_groups rule: " + rule;
         }
         auto it = std::find(names.begin(), names.end(), group);
         if (it == names.end()) {
             if (names.size() == kMaxKeyGroups) {
-                throw std::invalid_argument("too many metrics_key_groups");
+                return "too many metrics_key_groups";
             }
             it = names.insert(names.end(), group);
         }
@@ -1022,13 +1024,30 @@ void MasterMetricManager::configure_key_groups(const std::string& spec) {
     if (!rules.empty()) {
         names.push_back("other");
     }
+    if (out != nullptr) {
+        out->rules = std::move(rules);
+        out->names = std::move(names);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> MasterMetricManager::ValidateKeyGroupsSpec(
+    const std::string& spec) {
+    return ParseKeyGroupsSpec(spec, nullptr);
+}
+
+void MasterMetricManager::configure_key_groups(const std::string& spec) {
+    ParsedKeyGroups parsed;
+    if (auto error = ParseKeyGroupsSpec(spec, &parsed)) {
+        throw std::invalid_argument(*error);
+    }
 
     for (const auto& name : key_group_names_) {
         key_count_by_group_.remove_label_value({{"group", name}});
         value_bytes_by_group_.remove_label_value({{"group", name}});
     }
-    key_group_rules_ = std::move(rules);
-    key_group_names_ = std::move(names);
+    key_group_rules_ = std::move(parsed.rules);
+    key_group_names_ = std::move(parsed.names);
     for (const auto& name : key_group_names_) {
         key_count_by_group_.update({name}, 0);
         value_bytes_by_group_.update({name}, 0);

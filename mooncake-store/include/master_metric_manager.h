@@ -150,6 +150,8 @@ class MasterMetricManager {
     // Key Group Metrics
     // spec: "group:prefix|suffix|contains:pattern,...", must be set before
     // any object is created.
+    static std::optional<std::string> ValidateKeyGroupsSpec(
+        const std::string& spec);
     void configure_key_groups(const std::string& spec);
     uint8_t classify_key_group(std::string_view key) const;
     void inc_key_group(uint8_t group, int64_t value_bytes);
@@ -643,6 +645,12 @@ class MasterMetricManager {
         std::string pattern;
         uint8_t group;
     };
+    struct ParsedKeyGroups {
+        std::vector<KeyGroupRule> rules;
+        std::vector<std::string> names;
+    };
+    static std::optional<std::string> ParseKeyGroupsSpec(
+        const std::string& spec, ParsedKeyGroups* out);
     std::vector<KeyGroupRule> key_group_rules_;
     // The last entry is "other".
     std::vector<std::string> key_group_names_;

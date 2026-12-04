@@ -58,11 +58,12 @@ TEST(BatchReplicaClearTenantRpcTest, UsesClientTenantAndKeepsTenantsIsolated) {
     }
 
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = 0;
-    service_config.enable_metric_reporting = false;
-    service_config.enable_multi_tenants = true;
-    service_config.tenant_quota_connector_type = "file";
-    service_config.tenant_quota_connector_uri = policy_file.path().string();
+    service_config.master.lease.default_kv_lease_ttl = 0;
+    service_config.master.metrics.bootstrap.enabled = false;
+    service_config.master.storage.enable_multi_tenants = true;
+    service_config.master.storage.tenant_quota_connector_type = "file";
+    service_config.master.storage.tenant_quota_connector_uri =
+        policy_file.path().string();
     auto service = std::make_shared<WrappedMasterService>(service_config);
 
     const auto ports = getFreeTcpPorts(1);

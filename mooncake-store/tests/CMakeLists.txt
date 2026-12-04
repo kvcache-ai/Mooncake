@@ -195,7 +195,7 @@ target_link_libraries(master_service_concurrent_scenario_test
                       PRIVATE master_service_test_dsl)
 add_store_test(config_helper_test config_helper_test.cpp)
 add_store_test(master_service_config_test master_service_config_test.cpp
-               master_config_test.cpp)
+               master_config_test.cpp master_config_stage_test.cpp)
 add_store_test(
   store_config_test
   master_metadata_config_test.cpp

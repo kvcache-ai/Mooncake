@@ -64,7 +64,7 @@ TEST(StandbyControllerTest, OplogEnablementControlsReaderController) {
     ASSERT_NE(disabled, nullptr);
     EXPECT_EQ(ErrorCode::OK, disabled->PromoteStandby());
 
-    config.enable_oplog = true;
+    config.master.oplog.enable_oplog = true;
     auto enabled = ha::CreateStandbyController(spec, config);
     ASSERT_NE(enabled, nullptr);
     EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
@@ -88,8 +88,8 @@ TEST(StandbyControllerTest, PromotionReportsStandbyStartFailure) {
     ha::HABackendSpec spec{};
     spec.type = ha::HABackendType::ETCD;
     MasterServiceSupervisorConfig config;
-    config.cluster_id = "promotion-start-failure-test";
-    config.enable_oplog = true;
+    config.master.ha.cluster_id = "promotion-start-failure-test";
+    config.master.oplog.enable_oplog = true;
 
     auto controller = ha::CreateStandbyController(
         spec, config, [] { return ErrorCode::INVALID_PARAMS; });
@@ -111,8 +111,8 @@ TEST(StandbyControllerTest, ShutdownPredicatePreventsStandbyStartup) {
     ha::HABackendSpec spec{};
     spec.type = ha::HABackendType::ETCD;
     MasterServiceSupervisorConfig config;
-    config.enable_oplog = true;
-    config.cluster_id = "cancelled-standby-start";
+    config.master.oplog.enable_oplog = true;
+    config.master.ha.cluster_id = "cancelled-standby-start";
     auto controller =
         ha::CreateStandbyController(spec, config, {}, [] { return true; });
     ASSERT_NE(nullptr, controller);
@@ -127,13 +127,13 @@ TEST(StandbyControllerTest, BatchSnapshotDependencyFailureThrowsBeforeStart) {
     ha::HABackendSpec spec{};
     spec.type = ha::HABackendType::ETCD;
     MasterServiceSupervisorConfig config;
-    config.enable_oplog = true;
-    config.enable_oplog_snapshot = true;
-    config.snapshot_object_store_type = "invalid";
+    config.master.oplog.enable_oplog = true;
+    config.master.oplog.enable_snapshot = true;
+    config.master.oplog.snapshot_object_store_type = "invalid";
     EXPECT_THROW(ha::CreateStandbyController(spec, config), std::runtime_error);
 
     // The same unused snapshot setting must not prevent pure OpLog startup.
-    config.enable_oplog_snapshot = false;
+    config.master.oplog.enable_snapshot = false;
     EXPECT_NO_THROW(ha::CreateStandbyController(spec, config));
 }
 
@@ -142,12 +142,13 @@ TEST(StandbyControllerTest, BatchSnapshotRepeatedStartStopAndPromotion) {
     if (!endpoints) GTEST_SKIP() << "Run with the real-etcd snapshot smoke";
     ScopedSnapshotLocalPath local_path("batch-lifecycle-");
     MasterServiceSupervisorConfig config;
-    config.cluster_id = "batch-lifecycle-" + UuidToString(generate_uuid());
-    config.enable_oplog = true;
-    config.enable_oplog_snapshot = true;
-    config.snapshot_object_store_type = "local";
-    config.ha_backend_connstring = endpoints;
-    config.snapshot_interval_seconds = 1;
+    config.master.ha.cluster_id =
+        "batch-lifecycle-" + UuidToString(generate_uuid());
+    config.master.oplog.enable_oplog = true;
+    config.master.oplog.enable_snapshot = true;
+    config.master.oplog.snapshot_object_store_type = "local";
+    config.master.ha.backend_connstring = endpoints;
+    config.master.oplog.snapshot_interval_seconds = 1;
     ha::HABackendSpec spec{};
     spec.type = ha::HABackendType::ETCD;
     auto controller = ha::CreateStandbyController(spec, config);
@@ -172,7 +173,7 @@ TEST(StandbyControllerTest, HaWithoutOplogPromotesWithEmptyContext) {
         .cluster_namespace = "ha-without-oplog-test",
     };
     MasterServiceSupervisorConfig config;
-    config.enable_oplog = false;
+    config.master.oplog.enable_oplog = false;
 
     auto controller = ha::CreateStandbyController(spec, config);
     ASSERT_EQ(ErrorCode::OK, controller->StartStandby(std::nullopt));

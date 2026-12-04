@@ -25,8 +25,11 @@ set(MOONCAKE_STORE_SHARED_SOURCES
 set(MOONCAKE_STORE_MASTER_SOURCES
     allocation_strategy.cpp
     allocator.cpp
+    config/config_schema.cpp
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
+    config/master_config_domains.cpp
+    config/master_config_stage.cpp
     config/master_metadata_config.cpp
     config/local_file_snapshot_config.cpp
     config/metrics_bootstrap_config_loader.cpp
@@ -854,7 +857,6 @@ target_link_libraries(
           mooncake_common
           glog::glog
           gflags::gflags
-          JsonCpp::JsonCpp
           yalantinglibs::yalantinglibs
           ${ETCD_WRAPPER_LIB}
           ${ALLOCATOR_LIBS}

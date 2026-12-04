@@ -384,42 +384,44 @@ bool WaitForServing(SupervisorChildProcess& child, int admin_port,
 
 int RunSupervisorChild() {
     MasterServiceSupervisorConfig config;
-    config.metrics = MetricsBootstrapConfig{
+    config.master.metrics.bootstrap = MetricsBootstrapConfig{
         .enabled = false,
         .port = static_cast<uint32_t>(FLAGS_ha_supervisor_admin_port),
         .host = "127.0.0.1",
     };
-    config.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
-    config.default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
-    config.allow_evict_soft_pinned_objects = true;
-    config.eviction_ratio = DEFAULT_EVICTION_RATIO;
-    config.eviction_high_watermark_ratio =
+    config.master.lease.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
+    config.master.lease.default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
+    config.master.eviction.allow_evict_soft_pinned_objects = true;
+    config.master.eviction.eviction_ratio = DEFAULT_EVICTION_RATIO;
+    config.master.eviction.eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
-    config.nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
-    config.nof_eviction_high_watermark_ratio =
+    config.master.eviction.nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
+    config.master.eviction.nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
-    config.client_active_ttl_sec = FLAGS_ha_supervisor_client_live_ttl_sec;
-    config.client_suspicion_ttl_sec =
+    config.master.lease.client_active_ttl_sec =
+        FLAGS_ha_supervisor_client_live_ttl_sec;
+    config.master.lease.client_suspicion_ttl_sec =
         FLAGS_ha_supervisor_client_suspicion_ttl_sec;
-    config.nof_heartbeat_interval_sec = DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
-    config.nof_heartbeat_probe_timeout_ms =
+    config.master.eviction.nof_heartbeat_interval_sec =
+        DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
+    config.master.eviction.nof_heartbeat_probe_timeout_ms =
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;
-    config.nof_heartbeat_failures_threshold =
+    config.master.eviction.nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
-    config.enable_offload = false;
-    config.rpc_address = "127.0.0.1";
-    config.rpc_port = FLAGS_ha_supervisor_rpc_port;
-    config.rpc_thread_num = 1;
-    config.local_hostname =
-        config.rpc_address + ":" + std::to_string(FLAGS_ha_supervisor_rpc_port);
-    config.ha_backend_type = "etcd";
-    config.ha_backend_connstring = FLAGS_etcd_endpoints;
-    config.etcd_endpoints = FLAGS_etcd_endpoints;
-    config.cluster_id = FLAGS_ha_supervisor_cluster_id;
-    config.enable_oplog = FLAGS_ha_supervisor_enable_oplog;
+    config.master.offload_and_promotion.offload.enable_offload = false;
+    config.master.rpc.address = "127.0.0.1";
+    config.master.rpc.port = FLAGS_ha_supervisor_rpc_port;
+    config.master.rpc.thread_num = 1;
+    config.local_hostname = config.master.rpc.address + ":" +
+                            std::to_string(FLAGS_ha_supervisor_rpc_port);
+    config.master.ha.backend_type = "etcd";
+    config.master.ha.backend_connstring = FLAGS_etcd_endpoints;
+    config.master.ha.etcd_endpoints = FLAGS_etcd_endpoints;
+    config.master.ha.cluster_id = FLAGS_ha_supervisor_cluster_id;
+    config.master.oplog.enable_oplog = FLAGS_ha_supervisor_enable_oplog;
     if (!FLAGS_ha_supervisor_snapshot_local_path.empty()) {
-        config.enable_oplog_snapshot = true;
-        config.snapshot_object_store_type = "local";
+        config.master.oplog.enable_snapshot = true;
+        config.master.oplog.snapshot_object_store_type = "local";
         if (setenv("MOONCAKE_SNAPSHOT_LOCAL_PATH",
                    FLAGS_ha_supervisor_snapshot_local_path.c_str(), 1) != 0) {
             return 1;
@@ -454,30 +456,35 @@ TEST_F(HighAvailabilityTest, AcquiredViewFlowsIntoServingMasterService) {
     ASSERT_TRUE(acquired->session.has_value());
 
     MasterServiceSupervisorConfig supervisor_config;
-    supervisor_config.default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
-    supervisor_config.default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
-    supervisor_config.allow_evict_soft_pinned_objects = true;
-    supervisor_config.metrics = MetricsBootstrapConfig{
+    supervisor_config.master.lease.default_kv_lease_ttl =
+        DEFAULT_DEFAULT_KV_LEASE_TTL;
+    supervisor_config.master.lease.default_kv_soft_pin_ttl =
+        DEFAULT_KV_SOFT_PIN_TTL_MS;
+    supervisor_config.master.eviction.allow_evict_soft_pinned_objects = true;
+    supervisor_config.master.metrics.bootstrap = MetricsBootstrapConfig{
         .enabled = false,
         .port = 0,
         .host = std::string(MetricsBootstrapConfig::kDefaultHost),
     };
-    supervisor_config.eviction_ratio = DEFAULT_EVICTION_RATIO;
-    supervisor_config.eviction_high_watermark_ratio =
+    supervisor_config.master.eviction.eviction_ratio = DEFAULT_EVICTION_RATIO;
+    supervisor_config.master.eviction.eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
-    supervisor_config.nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
-    supervisor_config.nof_eviction_high_watermark_ratio =
+    supervisor_config.master.eviction.nof_eviction_ratio =
+        DEFAULT_NOF_EVICTION_RATIO;
+    supervisor_config.master.eviction.nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
-    supervisor_config.client_active_ttl_sec = DEFAULT_CLIENT_LIVE_TTL_SEC;
-    supervisor_config.client_suspicion_ttl_sec =
+    supervisor_config.master.lease.client_active_ttl_sec =
+        DEFAULT_CLIENT_LIVE_TTL_SEC;
+    supervisor_config.master.lease.client_suspicion_ttl_sec =
         DEFAULT_CLIENT_SUSPICION_TTL_SEC;
-    supervisor_config.nof_heartbeat_interval_sec =
+    supervisor_config.master.eviction.nof_heartbeat_interval_sec =
         DEFAULT_NOF_HEARTBEAT_INTERVAL_SEC;
-    supervisor_config.nof_heartbeat_probe_timeout_ms =
+    supervisor_config.master.eviction.nof_heartbeat_probe_timeout_ms =
         DEFAULT_NOF_HEARTBEAT_PROBE_TIMEOUT_MS;
-    supervisor_config.nof_heartbeat_failures_threshold =
+    supervisor_config.master.eviction.nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
-    supervisor_config.enable_offload = false;
+    supervisor_config.master.offload_and_promotion.offload.enable_offload =
+        false;
 
     WrappedMasterServiceConfig serving_config(
         supervisor_config, acquired->session->view.view_version);

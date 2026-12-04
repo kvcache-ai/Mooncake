@@ -148,18 +148,18 @@ TEST_F(MetricsBootstrapConfigTest, RejectsOutOfRangeCommandLinePort) {
 
 TEST(MasterServiceConfigTest, StandbyPollPageSizeDefaultsAndPropagates) {
     MasterConfig master_config{};
-    EXPECT_EQ(256u, master_config.oplog_standby_max_batches_per_poll);
+    EXPECT_EQ(256u, master_config.oplog.standby_max_batches_per_poll);
 
     MasterServiceSupervisorConfig defaults(master_config);
-    EXPECT_EQ(256u, defaults.oplog_standby_max_batches_per_poll);
+    EXPECT_EQ(256u, defaults.master.oplog.standby_max_batches_per_poll);
 
-    master_config.oplog_standby_max_batches_per_poll = 256;
+    master_config.oplog.standby_max_batches_per_poll = 256;
     MasterServiceSupervisorConfig configured(master_config);
-    EXPECT_EQ(256u, configured.oplog_standby_max_batches_per_poll);
+    EXPECT_EQ(256u, configured.master.oplog.standby_max_batches_per_poll);
 
     WrappedMasterServiceConfig wrapped(configured, 1);
     MasterServiceConfig service_config(wrapped);
-    EXPECT_EQ(256u, wrapped.oplog_standby_max_batches_per_poll);
+    EXPECT_EQ(256u, wrapped.master.oplog.standby_max_batches_per_poll);
     EXPECT_EQ(256u, service_config.oplog_standby_max_batches_per_poll);
 
     const auto built = MasterServiceConfig::builder()
@@ -170,17 +170,17 @@ TEST(MasterServiceConfigTest, StandbyPollPageSizeDefaultsAndPropagates) {
 
 TEST(MasterServiceConfigTest, OpLogPruningDefaultsPropagateToSupervisor) {
     MasterConfig master_config{};
-    EXPECT_EQ(10u, master_config.oplog_prune_chunk_batch_count);
-    EXPECT_EQ(50u, master_config.oplog_prune_max_batches_per_second);
+    EXPECT_EQ(10u, master_config.oplog.prune_chunk_batch_count);
+    EXPECT_EQ(50u, master_config.oplog.prune_max_batches_per_second);
 
     MasterServiceSupervisorConfig supervisor_config(master_config);
-    EXPECT_EQ(10u, supervisor_config.oplog_prune_chunk_batch_count);
-    EXPECT_EQ(50u, supervisor_config.oplog_prune_max_batches_per_second);
+    EXPECT_EQ(10u, supervisor_config.master.oplog.prune_chunk_batch_count);
+    EXPECT_EQ(50u, supervisor_config.master.oplog.prune_max_batches_per_second);
 
     WrappedMasterServiceConfig wrapped(supervisor_config, 1);
     MasterServiceConfig service_config(wrapped);
-    EXPECT_EQ(10u, wrapped.oplog_prune_chunk_batch_count);
-    EXPECT_EQ(50u, wrapped.oplog_prune_max_batches_per_second);
+    EXPECT_EQ(10u, wrapped.master.oplog.prune_chunk_batch_count);
+    EXPECT_EQ(50u, wrapped.master.oplog.prune_max_batches_per_second);
     EXPECT_EQ(10u, service_config.oplog_prune_chunk_batch_count);
     EXPECT_EQ(50u, service_config.oplog_prune_max_batches_per_second);
 
@@ -194,11 +194,11 @@ TEST(MasterServiceConfigTest, OpLogPruningDefaultsPropagateToSupervisor) {
 
 TEST(MasterServiceConfigTest, OplogSnapshotDefaultsAndOverridesPropagate) {
     MasterConfig master_config{};
-    EXPECT_FALSE(master_config.enable_oplog_snapshot);
-    EXPECT_EQ(1000000u, master_config.snapshot_chunk_object_count);
+    EXPECT_FALSE(master_config.oplog.enable_snapshot);
+    EXPECT_EQ(1000000u, master_config.oplog.snapshot_chunk_object_count);
 
-    master_config.enable_oplog_snapshot = true;
-    master_config.snapshot_chunk_object_count = 17;
+    master_config.oplog.enable_snapshot = true;
+    master_config.oplog.snapshot_chunk_object_count = 17;
     MasterServiceSupervisorConfig supervisor_config(master_config);
     WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
     MasterServiceConfig service_config(wrapped_config);
@@ -210,14 +210,14 @@ TEST(MasterServiceConfigTest, OplogSnapshotDefaultsAndOverridesPropagate) {
 TEST(MasterServiceConfigTest,
      WeightImportTimeoutPropagatesThroughConfiguration) {
     MasterConfig master_config{};
-    EXPECT_EQ(300'000u, master_config.weight_import_idle_timeout_ms);
-    master_config.weight_import_idle_timeout_ms = 1234;
+    EXPECT_EQ(300'000u, master_config.weight.import_idle_timeout_ms);
+    master_config.weight.import_idle_timeout_ms = 1234;
     MasterServiceSupervisorConfig supervisor_config(master_config);
     WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
     MasterServiceConfig service_config(wrapped_config);
     EXPECT_EQ(1234u, service_config.weight_import_idle_timeout_ms);
     EXPECT_EQ(1234u, WrappedMasterServiceConfig(master_config, 1)
-                         .weight_import_idle_timeout_ms);
+                         .master.weight.import_idle_timeout_ms);
     EXPECT_EQ(2345u, MasterServiceConfig::builder()
                          .set_weight_import_idle_timeout_ms(2345)
                          .build()
@@ -228,56 +228,58 @@ TEST(MasterServiceConfigTest, ValidatesOplogSnapshotConfiguration) {
     MasterConfig config{};
     EXPECT_FALSE(ValidateBatchOpLogSnapshotConfig(config).has_value());
 
-    config.enable_oplog_snapshot = true;
+    config.oplog.enable_snapshot = true;
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
-    config.enable_oplog = true;
-    config.enable_ha = true;
-    config.ha_backend_type = "etcd";
-    config.cluster_id = "snapshot-config-test";
-    config.snapshot_object_store_type = "local";
+    config.oplog.enable_oplog = true;
+    config.ha.enable_ha = true;
+    config.ha.backend_type = "etcd";
+    config.ha.cluster_id = "snapshot-config-test";
+    config.oplog.snapshot_object_store_type = "local";
     EXPECT_FALSE(ValidateBatchOpLogSnapshotConfig(config).has_value());
 
-    config.ha_backend_type = "redis";
+    config.ha.backend_type = "redis";
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
-    config.ha_backend_type = "etcd";
+    config.ha.backend_type = "etcd";
 
-    config.snapshot_chunk_object_count = 0;
+    config.oplog.snapshot_chunk_object_count = 0;
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
-    config.snapshot_chunk_object_count = 1;
-    config.oplog_prune_chunk_batch_count = 0;
+    config.oplog.snapshot_chunk_object_count = 1;
+    config.oplog.prune_chunk_batch_count = 0;
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
-    config.oplog_prune_chunk_batch_count = 10;
-    config.oplog_prune_max_batches_per_second = 0;
+    config.oplog.prune_chunk_batch_count = 10;
+    config.oplog.prune_max_batches_per_second = 0;
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
-    config.oplog_prune_max_batches_per_second = 50;
-    config.snapshot_object_store_type.clear();
+    config.oplog.prune_max_batches_per_second = 50;
+    config.oplog.snapshot_object_store_type.clear();
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
 }
 
 TEST(MasterServiceConfigTest, OplogEnablementPropagatesToServingConfig) {
     MasterConfig master_config{};
-    master_config.enable_oplog = true;
+    master_config.oplog.enable_oplog = true;
     MasterServiceSupervisorConfig supervisor_config(master_config);
 
     WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
     MasterServiceConfig service_config(wrapped_config);
 
-    EXPECT_TRUE(supervisor_config.enable_oplog);
-    EXPECT_TRUE(wrapped_config.enable_oplog);
+    EXPECT_TRUE(supervisor_config.master.oplog.enable_oplog);
+    EXPECT_TRUE(wrapped_config.master.oplog.enable_oplog);
     EXPECT_TRUE(service_config.enable_oplog);
 }
 
 TEST(MasterServiceConfigTest, WeightCapabilityConfirmationPropagates) {
     MasterConfig master_config{};
-    EXPECT_FALSE(master_config.weight_management_oplog_capability_confirmed);
+    EXPECT_FALSE(master_config.oplog.weight_management_capability_confirmed);
     EXPECT_FALSE(
         MasterServiceConfig{}.weight_management_oplog_capability_confirmed);
-    master_config.weight_management_oplog_capability_confirmed = true;
+    master_config.oplog.weight_management_capability_confirmed = true;
     MasterServiceSupervisorConfig supervisor_config(master_config);
     WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
     MasterServiceConfig service_config(wrapped_config);
-    EXPECT_TRUE(supervisor_config.weight_management_oplog_capability_confirmed);
-    EXPECT_TRUE(wrapped_config.weight_management_oplog_capability_confirmed);
+    EXPECT_TRUE(
+        supervisor_config.master.oplog.weight_management_capability_confirmed);
+    EXPECT_TRUE(
+        wrapped_config.master.oplog.weight_management_capability_confirmed);
     EXPECT_TRUE(service_config.weight_management_oplog_capability_confirmed);
     const auto built =
         MasterServiceConfig::builder()
@@ -298,29 +300,29 @@ TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
 
     MasterConfig master_config{};
     EXPECT_EQ(DEFAULT_EVICTION_WORKER_THREADS,
-              master_config.eviction_worker_threads);
-    master_config.eviction_worker_threads = 8;
+              master_config.eviction.eviction_worker_threads);
+    master_config.eviction.eviction_worker_threads = 8;
     const WrappedMasterServiceConfig from_master(master_config, 1);
     const MasterServiceSupervisorConfig supervisor_config(master_config);
     const WrappedMasterServiceConfig from_supervisor(supervisor_config, 1);
 
-    EXPECT_EQ(8u, supervisor_config.eviction_worker_threads);
-    EXPECT_EQ(8u, from_master.eviction_worker_threads);
-    EXPECT_EQ(8u, from_supervisor.eviction_worker_threads);
+    EXPECT_EQ(8u, supervisor_config.master.eviction.eviction_worker_threads);
+    EXPECT_EQ(8u, from_master.master.eviction.eviction_worker_threads);
+    EXPECT_EQ(8u, from_supervisor.master.eviction.eviction_worker_threads);
     EXPECT_EQ(8u, MasterServiceConfig(from_master).eviction_worker_threads);
     EXPECT_EQ(8u, MasterServiceConfig(from_supervisor).eviction_worker_threads);
 }
 
 TEST(MasterServiceConfigTest, MetricsBootstrapConfigPropagatesToSupervisor) {
     MasterConfig master_config{};
-    master_config.metrics = {
+    master_config.metrics.bootstrap = {
         .enabled = false,
         .port = 65535,
         .host = "127.0.0.7",
     };
 
     const MasterServiceSupervisorConfig supervisor_config(master_config);
-    const auto metrics = supervisor_config.metrics.Get();
+    const auto& metrics = supervisor_config.master.metrics.bootstrap;
 
     EXPECT_FALSE(metrics.enabled);
     EXPECT_EQ(metrics.port, 65535u);
@@ -328,19 +330,21 @@ TEST(MasterServiceConfigTest, MetricsBootstrapConfigPropagatesToSupervisor) {
 }
 
 TEST(MasterServiceConfigTest, HandlerWorkerThreadNumPropagatesToSupervisor) {
-    EXPECT_EQ(0u, MasterServiceSupervisorConfig{}.handler_worker_thread_num);
+    EXPECT_EQ(
+        0u,
+        MasterServiceSupervisorConfig{}.master.rpc.handler_worker_thread_num);
 
     MasterConfig master_config{};
-    master_config.handler_worker_thread_num = 7;
+    master_config.rpc.handler_worker_thread_num = 7;
     const MasterServiceSupervisorConfig supervisor_config(master_config);
 
-    EXPECT_EQ(7u, supervisor_config.handler_worker_thread_num);
+    EXPECT_EQ(7u, supervisor_config.master.rpc.handler_worker_thread_num);
 }
 
 TEST(MasterServiceConfigTest,
      MetricsBootstrapConfigPreservesWrappedCompatibility) {
     MasterConfig master_config{};
-    master_config.metrics = {
+    master_config.metrics.bootstrap = {
         .enabled = false,
         .port = 65535,
         .host = "127.0.0.8",
@@ -350,10 +354,12 @@ TEST(MasterServiceConfigTest,
     const MasterServiceSupervisorConfig supervisor_config(master_config);
     const WrappedMasterServiceConfig from_supervisor(supervisor_config, 1);
 
-    EXPECT_FALSE(from_master.enable_metric_reporting);
-    EXPECT_EQ(from_master.http_port, UINT16_MAX);
-    EXPECT_FALSE(from_supervisor.enable_metric_reporting);
-    EXPECT_EQ(from_supervisor.http_port, UINT16_MAX);
+    EXPECT_FALSE(from_master.master.metrics.bootstrap.enabled);
+    EXPECT_EQ(from_master.master.metrics.bootstrap.port, 65535u);
+    EXPECT_EQ(from_master.master.metrics.bootstrap.host, "127.0.0.8");
+    EXPECT_FALSE(from_supervisor.master.metrics.bootstrap.enabled);
+    EXPECT_EQ(from_supervisor.master.metrics.bootstrap.port, 65535u);
+    EXPECT_EQ(from_supervisor.master.metrics.bootstrap.host, "127.0.0.8");
 }
 
 }  // namespace mooncake::test
