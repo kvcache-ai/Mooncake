@@ -162,6 +162,13 @@ tl::expected<std::string, ErrorCode> GetResidencyAffinityIdForKey(
     return config.residency_affinity_ids->at(key_index);
 }
 
+// A completed memory replica whose allocator is gone has no transport endpoint,
+// so it stays out of a PUT_END payload until the stale-handle sweep removes it
+// (the rule PersistStaleHandleCleanupForHA applies).
+bool IsDeadAllocatorReplica(const Replica& replica) {
+    return replica.is_memory_replica() && replica.has_invalid_mem_handle();
+}
+
 }  // namespace
 
 // Defined unconditionally (CreateNofRuntime() exists in every build and
@@ -5783,6 +5790,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
             if (existing.status() != ReplicaStatus::COMPLETE) continue;
+            if (IsDeadAllocatorReplica(existing)) continue;
             if (replacing_existing &&
                 existing.type() == ReplicaType::LOCAL_DISK &&
                 existing.get_descriptor()
@@ -9884,7 +9892,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             const bool had_complete_replica =
                 metadata.HasReplica(&Replica::fn_is_completed);
             // Predict post-discard descriptors WITHOUT mutating: drop
-            // PROCESSING replicas; keep COMPLETE replicas.
+            // PROCESSING replicas; keep live COMPLETE replicas.
             auto post_descriptors = BuildRemainingReplicaDescriptors(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
@@ -9954,7 +9962,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                    replica_ids.end();
         };
         // Predict post-discard descriptor list WITHOUT mutating: drop
-        // task target replicas; keep the rest of the COMPLETE replicas.
+        // task target replicas; keep the rest of the live COMPLETE replicas.
         auto post_descriptors =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
@@ -12251,8 +12259,11 @@ MasterService::BuildRemainingReplicaDescriptors(
     const std::function<bool(const Replica&)>& should_remove) const {
     std::vector<Replica::Descriptor> remaining;
     for (const auto& replica : metadata.GetAllReplicas()) {
+        // Dead-allocator replicas stay out of the payload, so an object whose
+        // only complete replicas are dead is logged as REMOVE, not PUT_END([]).
         if (!should_remove(replica) &&
-            replica.status() == ReplicaStatus::COMPLETE) {
+            replica.status() == ReplicaStatus::COMPLETE &&
+            !IsDeadAllocatorReplica(replica)) {
             remaining.push_back(replica.get_descriptor());
         }
     }
