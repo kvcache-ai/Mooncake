@@ -34,6 +34,7 @@ constexpr const char* kLibAscendHalSo = "libascend_hal.so";
 constexpr const char* kLibAscendClSo = "libascendcl.so";
 constexpr const char* kLibRuntimeSo = "libruntime.so";
 constexpr int32_t kDrvErrorNone = 0;
+constexpr int32_t kDrvErrorUninit = 9;
 constexpr int32_t kDrvErrorBusy = 13;
 constexpr int32_t kDrvErrorWaitTimeout = 16;
 constexpr int32_t kDrvErrorNotSupport = 0xFFFE;
@@ -895,7 +896,9 @@ struct HalLocalCopyEngine::Slot {
     }
 
     bool ConvertAndFillBatch(size_t& elem_idx, uint32_t max_wqes,
-                             uint32_t& out_wqe_cnt) {
+                             uint32_t& out_wqe_cnt,
+                             bool& out_unregistered_mem) {
+        out_unregistered_mem = false;
         const uint32_t cap = jetty_depth - 1U;
         const uint32_t max_round_wqes =
             (max_wqes > 0U && max_wqes < cap) ? max_wqes : cap;
@@ -917,6 +920,15 @@ struct HalLocalCopyEngine::Slot {
         HalAsyncDmaWqeOutputPara out{};
         const uint32_t dev = static_cast<uint32_t>(device_id);
         const int32_t ret = ops->wqe_convert(dev, &in, &out);
+        if (ret == kDrvErrorUninit) {
+            LOG_FIRST_N(WARNING, 3)
+                << "HAL halAsyncDmaWqeConvert hit unregistered host mem "
+                   "(DRV_ERROR_UNINIT=9) dev="
+                << dev << " count=" << in.batch.count
+                << ", falling back to ACL stream copy";
+            out_unregistered_mem = true;
+            return false;
+        }
         if (ret != kDrvErrorNone || out.wqeCnt == 0U ||
             out.wqeCnt > max_round_wqes ||
             (out.fixedCnt == 0ULL && out.fixedSize == 0ULL)) {
@@ -1150,7 +1162,17 @@ struct HalLocalCopyEngine::Slot {
             first_chunk = false;
 
             uint32_t wqe_cnt = 0U;
-            if (!ConvertAndFillBatch(elem_idx, budget, wqe_cnt)) {
+            bool unregistered_mem = false;
+            if (!ConvertAndFillBatch(elem_idx, budget, wqe_cnt,
+                                     unregistered_mem)) {
+                if (unregistered_mem) {
+                    if (sq_head != sq_tail &&
+                        !WaitForSqIdle(eff_timeout, false)) {
+                        Destroy();
+                        return HalCopyStatus::kFailed;
+                    }
+                    return HalCopyStatus::kUnregisteredMem;
+                }
                 Destroy();
                 return HalCopyStatus::kFailed;
             }

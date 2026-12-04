@@ -439,6 +439,7 @@ void TransferExecutorBase::finalizeEngines() {
         }
     }
     local_copy_engines_.clear();
+    shared_host_mapper_.reset();
     for (auto& engine : adxl_engines_) {
         if (engine != nullptr) {
             engine->Finalize();
@@ -944,7 +945,7 @@ std::string TransferExecutorBase::resolveTargetAdxlEngineName(
 bool TransferExecutorBase::resolveLocalCopyDestinations(
     const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
     const std::vector<Transport::Slice*>& slice_list,
-    std::vector<void*>& dest_addrs) {
+    std::vector<void*>& dest_addrs, void* acl_context) {
     if (!shared_host_mapper_ || slice_list.empty()) {
         return false;
     }
@@ -954,7 +955,8 @@ bool TransferExecutorBase::resolveLocalCopyDestinations(
         void* local_addr = nullptr;
         if (!shared_host_mapper_->Translate(segment_desc,
                                             slice->ascend_direct.dest_addr,
-                                            slice->length, &local_addr)) {
+                                            slice->length, &local_addr,
+                                            acl_context)) {
             size_t shm_buffers = 0;
             for (const auto& buffer : segment_desc->buffers) {
                 if (!buffer.shm_name.empty()) {
@@ -1082,12 +1084,16 @@ void TransferExecutorBase::processGroupedSliceList(
         // shared its host segment, in which case the mapper gives us local
         // addresses for the same physical pages. Either way we memcpy instead
         // of going out through adxl.
+        aclrtContext copy_ctx =
+            local_engine_idx < local_engine_contexts_.size()
+                ? local_engine_contexts_[local_engine_idx]
+                : nullptr;
         std::vector<void*> local_dest_addrs;
         bool need_local_copy =
             !params_.use_fabric_mem &&
             (target_adxl_engine_name == local_engine_name ||
              resolveLocalCopyDestinations(target_segment_desc, slice_list,
-                                          local_dest_addrs));
+                                          local_dest_addrs, copy_ctx));
         auto* local_copy_engine =
             local_engine_idx < local_copy_engines_.size()
                 ? local_copy_engines_[local_engine_idx].get()

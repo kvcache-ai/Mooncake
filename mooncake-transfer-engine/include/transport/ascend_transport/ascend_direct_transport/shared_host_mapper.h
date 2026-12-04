@@ -56,7 +56,8 @@ class SharedHostMapper {
     // decision is taken from it, and the cache only avoids repeating the mmap.
     // That way a remount under a fresh handle is picked up immediately.
     bool Translate(const std::shared_ptr<SegmentDesc>& segment_desc,
-                   uint64_t dest_addr, uint64_t length, void** local_addr);
+                   uint64_t dest_addr, uint64_t length, void** local_addr,
+                   void* acl_context = nullptr);
 
    private:
     struct ImportedRegion {
@@ -65,13 +66,16 @@ class SharedHostMapper {
         // Owned mappings are unmapped on destruction. A handle exported by this
         // same process is used in place, so there is nothing to release.
         bool owns_mapping = false;
+        void* reg_ctx = nullptr;
+        bool host_registered = false;
     };
 
     // Returns the local base for `handle`, importing it on first use. Negative
     // results are cached too: a handle we cannot open will not become openable,
     // and retrying an open() per transfer would be costly.
     const ImportedRegion* ResolveHandle(const std::string& handle,
-                                        uint64_t remote_base, uint64_t length);
+                                        uint64_t remote_base, uint64_t length,
+                                        void* acl_context);
 
     // Keyed by the handle string, which already encodes the owner pid and fd.
     // A remounted segment therefore gets a new key rather than reusing a stale

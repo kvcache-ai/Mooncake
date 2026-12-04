@@ -143,7 +143,7 @@ class TransferExecutorBase {
     bool resolveLocalCopyDestinations(
         const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
         const std::vector<Transport::Slice*>& slice_list,
-        std::vector<void*>& dest_addrs);
+        std::vector<void*>& dest_addrs, void* acl_context = nullptr);
 
     // Async executor waits until every submitted task has finished and the
     // query thread has returned from its follow-up Disconnect. The sync

@@ -38,6 +38,7 @@ enum class HalCopyMode {
 enum class HalCopyStatus {
     kSuccess,
     kUnsupported,
+    kUnregisteredMem,
     kFailed,
 };
 

@@ -518,6 +518,7 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         const auto adxl_op =
             (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
 
+        bool hal_unregistered_mem = false;
         if (use_hal_local_copy_.load(std::memory_order_relaxed)) {
             ContextGuard hal_ctx_guard(context_);
             if (!hal_ctx_guard.ok()) {
@@ -542,18 +543,22 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                         << " ops=" << op_descs.size();
                 return;
             }
-            if (hal_status != HalCopyStatus::kUnsupported) {
-                LOG(ERROR) << "HAL LocalCopy failed";
-                for (auto* slice : slice_list) {
-                    slice->markFailed();
+            if (hal_status == HalCopyStatus::kUnregisteredMem) {
+                hal_unregistered_mem = true;
+            } else {
+                if (hal_status != HalCopyStatus::kUnsupported) {
+                    LOG(ERROR) << "HAL LocalCopy failed";
+                    for (auto* slice : slice_list) {
+                        slice->markFailed();
+                    }
+                    return;
                 }
-                return;
+                use_hal_local_copy_.store(false, std::memory_order_relaxed);
+                VLOG(1) << "HAL LocalCopy unsupported, falling back";
             }
-            use_hal_local_copy_.store(false, std::memory_order_relaxed);
-            VLOG(1) << "HAL LocalCopy unsupported, falling back";
         }
 
-        if (use_adxl_local_copy_) {
+        if (use_adxl_local_copy_ && !hal_unregistered_mem) {
             const auto status = adxl_engine_->LocalCopySync(
                 device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_);
             if (status == adxl::SUCCESS) {
