@@ -168,7 +168,8 @@ Status MultiTransport::freeBatchID(BatchID batch_id) {
 }
 
 Status MultiTransport::freeBatchID(BatchID batch_id,
-                                   const std::function<void()>& before_delete) {
+                                   const std::function<void()>& before_delete,
+                                   bool defer_if_busy) {
     if (!Transport::isValidBatchID(batch_id)) {
         return Status::InvalidArgument("Invalid batch ID");
     }
@@ -179,7 +180,7 @@ Status MultiTransport::freeBatchID(BatchID batch_id,
     }
 
     Status status = tryFreeBatchID(batch_id, before_delete);
-    if (!status.IsBatchBusy()) {
+    if (!defer_if_busy || !status.IsBatchBusy()) {
         return status;
     }
 

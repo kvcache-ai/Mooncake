@@ -39,6 +39,7 @@ namespace py = nanobind;
 using namespace mooncake;
 
 class ScatterTransferTicket;
+class PreparedTransferBatch;
 
 const static size_t kDefaultBufferCapacity = 2ull * 1024 * 1024 * 1024;
 const static size_t kSlabSizeKBTabLen = 16;
@@ -228,6 +229,17 @@ class TransferEnginePy {
         const std::string &transport_hint = "",
         const std::string &nic_hint = "",
         bool enable_completion_notification = false);
+
+    std::shared_ptr<PreparedTransferBatch> prepareBatch(
+        const std::string &target_hostname,
+        const std::vector<uintptr_t> &buffers,
+        const std::vector<uintptr_t> &peer_buffer_addresses,
+        const std::vector<size_t> &lengths, TransferOpcode opcode,
+        const std::string &transport_hint, const std::string &nic_hint);
+
+    int submitPreparedBatch(PreparedTransferBatch &batch);
+    int checkPreparedBatchStatus(PreparedTransferBatch &batch);
+    int freePreparedBatch(PreparedTransferBatch &batch);
 
     int getBatchTransferStatus(const std::vector<batch_id_t> &batch_ids);
 

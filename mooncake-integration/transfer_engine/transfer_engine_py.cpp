@@ -152,6 +152,114 @@ class ScatterTransferTicket {
     bool drained_ = false;
 };
 
+class PreparedTransferBatch {
+   public:
+    PreparedTransferBatch(std::shared_ptr<TransferEngine> engine,
+                          std::vector<TransferRequest> requests,
+                          std::chrono::nanoseconds timeout)
+        : engine_(std::move(engine)),
+          requests_(std::move(requests)),
+          timeout_(timeout) {}
+
+    ~PreparedTransferBatch() {
+        if (Transport::isValidBatchID(batch_id_)) {
+            // No caller remains to poll. Use the normal deferred cleanup.
+            engine_->freeBatchID(batch_id_);
+        }
+    }
+
+    bool belongsTo(const TransferEngine* engine) const {
+        return engine_.get() == engine;
+    }
+
+    int submit() {
+        std::unique_lock lock(mutex_);
+        if (closed_ || busy_ || Transport::isValidBatchID(batch_id_)) {
+            return -1;
+        }
+        busy_ = true;
+        lock.unlock();
+
+        const auto started = Clock::now();
+        auto id = engine_->allocateBatchID(requests_.size());
+        int result = -1;
+        if (Transport::isValidBatchID(id)) {
+            const auto status = engine_->submitTransfer(id, requests_);
+            if (status.ok()) {
+                result = 0;
+            } else if (!engine_->tryFreeBatchID(id).ok()) {
+                // An error return can still leave earlier tasks in flight.
+                result = -2;
+            } else {
+                id = INVALID_BATCH_ID;
+            }
+        }
+
+        lock.lock();
+        batch_id_ = id;
+        started_ = started;
+        last_status_ = result;
+        busy_ = false;
+        return result;
+    }
+
+    int checkStatus() {
+        std::unique_lock lock(mutex_);
+        if (closed_) return -1;
+        if (busy_) return last_status_ == -2 ? -2 : 0;
+        if (!Transport::isValidBatchID(batch_id_)) return last_status_;
+        busy_ = true;
+        const auto id = batch_id_;
+        const auto started = started_;
+        bool failed = last_status_ == -2;
+        lock.unlock();
+
+        TransferStatus status{};
+        if (!failed) {
+            const auto queried = engine_->getBatchTransferStatus(id, status);
+            failed =
+                !queried.ok() || (status.s != TransferStatusEnum::COMPLETED &&
+                                  (Clock::now() - started >= timeout_ ||
+                                   (status.s != TransferStatusEnum::WAITING &&
+                                    status.s != TransferStatusEnum::PENDING)));
+        }
+        const bool released =
+            (failed || status.s == TransferStatusEnum::COMPLETED) &&
+            engine_->tryFreeBatchID(id).ok();
+
+        lock.lock();
+        if (released) batch_id_ = INVALID_BATCH_ID;
+        last_status_ = failed ? (released ? -1 : -2) : (released ? 1 : 0);
+        busy_ = false;
+        return last_status_;
+    }
+
+    int release() {
+        std::vector<TransferRequest> requests;
+        std::lock_guard lock(mutex_);
+        if (closed_ || busy_ || Transport::isValidBatchID(batch_id_)) {
+            return -1;
+        }
+        closed_ = true;
+        requests.swap(requests_);
+        return 0;
+    }
+
+   private:
+    using Clock = std::chrono::steady_clock;
+    const std::shared_ptr<TransferEngine> engine_;
+    std::vector<TransferRequest> requests_;
+    const std::chrono::nanoseconds timeout_;
+    // Serialize submit / poll / release while allowing native operations
+    // outside the mutex. busy_ keeps release from clearing the plan.
+    std::mutex mutex_;
+    bool closed_ = false;
+    bool busy_ = false;
+    BatchID batch_id_ = INVALID_BATCH_ID;
+    int last_status_ = -1;
+    Clock::time_point started_{};
+};
+
 namespace {
 
 struct ScatterTransferSubmission {
@@ -1354,6 +1462,76 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     return batch_id;
 }
 
+std::shared_ptr<PreparedTransferBatch> TransferEnginePy::prepareBatch(
+    const std::string& target_hostname, const std::vector<uintptr_t>& buffers,
+    const std::vector<uintptr_t>& peer_buffer_addresses,
+    const std::vector<size_t>& lengths, TransferOpcode opcode,
+    const std::string& transport_hint, const std::string& nic_hint) {
+    const auto engine = engine_;
+    if (!engine || engine->isUsingTent() || !transport_hint.empty()) {
+        LOG(ERROR) << "Prepared batches require the classic Transfer Engine "
+                      "and an empty transport_hint";
+        return nullptr;
+    }
+    if (target_hostname.empty() || buffers.empty() ||
+        peer_buffer_addresses.size() != buffers.size() ||
+        lengths.size() != buffers.size()) {
+        LOG(ERROR) << "Prepared batch requires a peer and equally sized, "
+                      "nonempty range arrays";
+        return nullptr;
+    }
+    const auto nic = resolveNicHint(nic_hint);
+    py::gil_scoped_release release;
+    const auto handle = engine->openSegment(target_hostname);
+    if (handle == static_cast<SegmentHandle>(-1) ||
+        handle == static_cast<SegmentHandle>(ERR_INVALID_ARGUMENT)) {
+        return nullptr;
+    }
+
+    const auto native_opcode = opcode == TransferOpcode::WRITE
+                                   ? TransferRequest::WRITE
+                                   : TransferRequest::READ;
+    constexpr auto kMaxAddress = std::numeric_limits<uintptr_t>::max();
+    std::vector<TransferRequest> requests;
+    requests.reserve(buffers.size());
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        const auto length = lengths[i];
+        if (buffers[i] == 0 || peer_buffer_addresses[i] == 0 || length == 0 ||
+            buffers[i] > kMaxAddress - length ||
+            peer_buffer_addresses[i] > kMaxAddress - length) {
+            LOG(ERROR) << "Invalid prepared batch range at index " << i;
+            return nullptr;
+        }
+        TransferRequest request{};
+        request.opcode = native_opcode;
+        request.source = reinterpret_cast<void*>(buffers[i]);
+        request.target_id = handle;
+        request.target_offset = peer_buffer_addresses[i];
+        request.length = length;
+        request.nic_hint = nic;
+        requests.push_back(request);
+    }
+    return std::make_shared<PreparedTransferBatch>(
+        engine, std::move(requests),
+        std::chrono::nanoseconds(transfer_timeout_nsec_));
+}
+
+int TransferEnginePy::submitPreparedBatch(PreparedTransferBatch& batch) {
+    if (!batch.belongsTo(engine_.get())) return -1;
+    py::gil_scoped_release release;
+    return batch.submit();
+}
+
+int TransferEnginePy::checkPreparedBatchStatus(PreparedTransferBatch& batch) {
+    if (!batch.belongsTo(engine_.get())) return -1;
+    py::gil_scoped_release release;
+    return batch.checkStatus();
+}
+
+int TransferEnginePy::freePreparedBatch(PreparedTransferBatch& batch) {
+    return batch.belongsTo(engine_.get()) ? batch.release() : -1;
+}
+
 int TransferEnginePy::getBatchTransferStatus(
     const std::vector<batch_id_t>& batch_ids) {
     py::gil_scoped_release release;
@@ -1965,6 +2143,7 @@ NB_MODULE(engine, m) {
 
     py::exception<CompletionNotificationFallback>(
         m, "CompletionNotificationFallback");
+    py::class_<PreparedTransferBatch>(m, "PreparedTransferBatch");
 #ifdef USE_EFA
     m.attr("SUPPORT_EFA") = true;
 #else
@@ -2199,6 +2378,16 @@ NB_MODULE(engine, m) {
                  "complete without polling raises "
                  "CompletionNotificationFallback so the caller can poll. "
                  "Every other failure still returns 0.")
+            .def("prepare_batch", &TransferEnginePy::prepareBatch,
+                 py::arg("target_hostname"), py::arg("buffers"),
+                 py::arg("peer_buffer_addresses"), py::arg("lengths"),
+                 py::arg("opcode"), py::arg("transport_hint") = "",
+                 py::arg("nic_hint") = "", py::keep_alive<0, 1>())
+            .def("submit_prepared_batch",
+                 &TransferEnginePy::submitPreparedBatch)
+            .def("check_prepared_batch_status",
+                 &TransferEnginePy::checkPreparedBatchStatus)
+            .def("free_prepared_batch", &TransferEnginePy::freePreparedBatch)
 #ifdef USE_CUDA
             .def("transfer_write_on_cuda",
                  &TransferEnginePy::transferWriteOnCuda,

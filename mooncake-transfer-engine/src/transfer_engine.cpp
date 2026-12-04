@@ -1404,6 +1404,13 @@ std::string TransferEngine::showLinks(bool json) const {
 
 namespace mooncake {
 
+Status TransferEngine::tryFreeBatchID(BatchID batch_id) {
+    if (isUsingTent() || !impl_) {
+        return Status::NotImplemented("requires the classic Transfer Engine");
+    }
+    return impl_->freeBatchID(batch_id, /*defer_if_busy=*/false);
+}
+
 bool TransferEngine::isBatchSubmitEligible(size_t count) const {
 #ifdef USE_TENT
     if (use_tent_)
