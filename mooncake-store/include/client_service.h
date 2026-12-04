@@ -435,6 +435,10 @@ class Client {
     tl::expected<void, ErrorCode> Remove(const ObjectKey& key,
                                          bool force = false);
 
+    // Literal prefix union; empty prefixes are invalid.
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false);
+
     /**
      * @brief Removes objects from the store whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.

@@ -1,3 +1,4 @@
+#include "common/prefix_matcher.h"
 #include "local_hot_cache.h"
 
 #include <algorithm>
@@ -237,6 +238,21 @@ size_t LocalHotCache::RemoveHotKeys(const std::vector<std::string>& keys) {
         }
     }
     return removed;
+}
+
+size_t LocalHotCache::RemoveHotKeysByPrefixes(
+    const std::vector<std::string>& prefixes) {
+    if (prefixes.empty()) return 0;
+    const auto matcher = PrefixMatcher::Create(prefixes);
+    if (!matcher) return 0;
+    std::vector<std::string> matching_keys;
+    {
+        std::shared_lock<std::shared_mutex> lk(lru_mutex_);
+        for (const auto& [key, _] : key_to_lru_it_) {
+            if (matcher->Matches(key)) matching_keys.push_back(key);
+        }
+    }
+    return RemoveHotKeys(matching_keys);
 }
 
 size_t LocalHotCache::RemoveHotKeysByRegex(const std::string& regex_pattern) {

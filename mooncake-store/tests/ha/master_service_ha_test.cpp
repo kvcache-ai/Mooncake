@@ -7181,6 +7181,30 @@ TEST_F(MasterServiceHATest,
     ReadBatchEventually(storage, 2, batch);
 }
 
+TEST_F(MasterServiceHATest, RemoveByPrefixesReportsPartialOpLogFailure) {
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id("prefix_remove_partial_failure")
+                      .build();
+    MasterService service(config);
+    auto* writer = InstallRejectOnceWriter(
+        service, std::make_shared<FakeBatchHaKvBackend>());
+    ASSERT_NE(writer, nullptr);
+    const auto segment = PrepareSimpleSegment(service);
+    PutObject(service, segment.client_id, "prefix/a");
+    PutObject(service, segment.client_id, "prefix/b");
+
+    writer->RejectNextCommit();
+    auto result = service.RemoveByPrefixes({"prefix/"}, kDefaultTenant, true);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::PERSISTENT_FAIL);
+    // The other removal was accepted. Retrying should remove just one key.
+    auto retry = service.RemoveByPrefixes({"prefix/"}, kDefaultTenant, true);
+    ASSERT_TRUE(retry.has_value()) << toString(retry.error());
+    EXPECT_EQ(*retry, 1);
+}
+
 TEST_F(MasterServiceHATest, RemoveWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_remove_cluster";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();

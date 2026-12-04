@@ -134,6 +134,9 @@ class LocalHotCache {
      */
     size_t RemoveHotKeys(const std::vector<std::string>& keys);
 
+    // Literal prefix union; empty prefixes are invalid.
+    size_t RemoveHotKeysByPrefixes(const std::vector<std::string>& prefixes);
+
     /**
      * @brief Remove cached keys matching a regex from the hot cache.
      * Bumps key generation for matching published entries.

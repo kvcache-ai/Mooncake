@@ -3123,6 +3123,14 @@ long RealClient::removeByRegex(const std::string &str, bool force) {
     return to_py_ret(removeByRegex_internal(str, force));
 }
 
+long RealClient::removeByPrefixes(const std::vector<std::string> &prefixes,
+                                  bool force) {
+    if (!client_) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
+    return to_py_ret(client_->RemoveByPrefixes(prefixes, force));
+}
+
 tl::expected<int64_t, ErrorCode> RealClient::removeAll_internal(bool force) {
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";

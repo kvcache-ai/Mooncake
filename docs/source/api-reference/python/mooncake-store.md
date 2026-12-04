@@ -1586,6 +1586,26 @@ if count >= 0:
 
 ---
 
+#### remove_by_prefixes()
+
+Delete objects whose keys start with any of the supplied literal prefixes in
+the direct C++ Store client's tenant. For example, one call can remove the KV
+blocks of several completed sessions. The master scans the tenant once and
+counts each removed object once, including when prefixes overlap.
+
+```python
+count = store.remove_by_prefixes(["session/17/", "session/23/"], force=False)
+```
+
+An empty list returns zero. An empty string is invalid. As with `remove`,
+`force=True` skips lease and replication-task checks. The return value is the
+number removed or a negative error code. An error can follow a partial
+deletion, so callers can retry the same prefixes. Dummy clients and the KVCS
+backend do not implement prefix deletion. Upgrade the master before using this
+RPC from a new client. Existing clients can continue using their deletion APIs.
+
+---
+
 #### remove_all()
 Remove all objects from the storage system.
 

@@ -157,6 +157,11 @@ struct RpcNameTraits<&WrappedMasterService::Remove> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::RemoveByPrefixes> {
+    static constexpr const char* value = "RemoveByPrefixes";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::RemoveByRegex> {
     static constexpr const char* value = "RemoveByRegex";
 };
@@ -1063,6 +1068,16 @@ tl::expected<void, ErrorCode> MasterClient::Remove(const std::string& key,
 
     auto result = invoke_rpc<&WrappedMasterService::Remove, void>(
         key, force, tenant_id_.value());
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<long, ErrorCode> MasterClient::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    ScopedVLogTimer timer(1, "MasterClient::RemoveByPrefixes");
+    timer.LogRequest("prefix_count=", prefixes.size(), ", force=", force);
+    auto result = invoke_rpc<&WrappedMasterService::RemoveByPrefixes, long>(
+        prefixes, force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }

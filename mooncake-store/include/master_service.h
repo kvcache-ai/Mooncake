@@ -670,6 +670,11 @@ class MasterService {
     auto Remove(const std::string& key, const TenantId& tenant_id,
                 bool force = false) -> tl::expected<void, ErrorCode>;
 
+    // Literal prefix union; empty prefixes are invalid.
+    auto RemoveByPrefixes(const std::vector<std::string>& prefixes,
+                          const TenantId& tenant_id, bool force = false)
+        -> tl::expected<long, ErrorCode>;
+
     /**
      * @brief Removes objects from the master whose keys match a regex pattern.
      * @param str The regular expression string to match against object keys.
@@ -1445,6 +1450,7 @@ class MasterService {
         // behind (not removable, or its removal could not be queued).
         bool saw_object{false};
         bool skipped_object{false};
+        ErrorCode first_persist_error{ErrorCode::OK};
     };
     // Removes each of the tenant's objects whose key `matches_key` accepts
     // (every key, if unset), excluding managed weights and objects that
