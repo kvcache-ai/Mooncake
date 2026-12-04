@@ -101,6 +101,7 @@ inline std::string ResolveConfiguredHABackendConnstring(
 // The configuration for the master server
 struct MasterConfig {
     MetricsBootstrapConfig metrics;
+    double kv_cache_metrics_sample = 0;
     uint32_t rpc_port;
     uint32_t rpc_thread_num;
     uint32_t handler_worker_thread_num;
@@ -270,6 +271,7 @@ class MasterServiceSupervisorConfig {
     RequiredParam<size_t> rpc_thread_num{"rpc_thread_num"};
 
     // Parameters with default values (optional parameters)
+    double kv_cache_metrics_sample = 0;
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
@@ -374,6 +376,7 @@ class MasterServiceSupervisorConfig {
     MasterServiceSupervisorConfig(const MasterConfig& config) {
         // Set required parameters using RequiredParam
         metrics = config.metrics;
+        kv_cache_metrics_sample = config.kv_cache_metrics_sample;
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
@@ -598,6 +601,7 @@ class WrappedMasterServiceConfig {
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     bool enable_metric_reporting = true;
+    double kv_cache_metrics_sample = 0;
     uint16_t http_port = 9003;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio =
@@ -693,6 +697,7 @@ class WrappedMasterServiceConfig {
                                ViewVersionId view_version_param) {
         // Set required parameters using RequiredParam
         default_kv_lease_ttl = config.default_kv_lease_ttl;
+        kv_cache_metrics_sample = config.kv_cache_metrics_sample;
 
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
@@ -831,6 +836,7 @@ class WrappedMasterServiceConfig {
 
         // Set required parameters using assignment operator
         default_kv_lease_ttl = config.default_kv_lease_ttl;
+        kv_cache_metrics_sample = config.kv_cache_metrics_sample;
 
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
@@ -951,6 +957,7 @@ class MasterServiceConfigBuilder {
         DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects_ =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
+    double kv_cache_metrics_sample_ = 0;
     double eviction_ratio_ = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio_ =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
@@ -1053,6 +1060,11 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_kv_cache_kind_evict(std::string policy) {
         kv_cache_kind_evict_ = std::move(policy);
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kv_cache_metrics_sample(double rate) {
+        kv_cache_metrics_sample_ = rate;
         return *this;
     }
 
@@ -1351,6 +1363,7 @@ struct TaskManagerConfig {
 
 class MasterServiceConfig {
    public:
+    double kv_cache_metrics_sample = 0;
     // Parallel eviction workers. Callbacks that do not support concurrent
     // execution stay serial. Default 0 = ceil(filed keys / 16M), clamped
     // to [1, 64] each round; explicit counts [1, 64] override automatic sizing.
@@ -1458,6 +1471,7 @@ class MasterServiceConfig {
         auto cxl_allocator_type = BufferAllocatorType::CACHELIB;
 
         default_kv_lease_ttl = config.default_kv_lease_ttl;
+        kv_cache_metrics_sample = config.kv_cache_metrics_sample;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         weight_migration_max_members_per_round =
@@ -1577,6 +1591,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     }
 
     MasterServiceConfig config;
+    config.kv_cache_metrics_sample = kv_cache_metrics_sample_;
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;

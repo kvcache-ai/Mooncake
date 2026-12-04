@@ -123,6 +123,46 @@ The Store and TE endpoints can belong to the same process but remain independent
 
 Derived non-success ratios have no denominator when there is no terminal TE traffic, so Grafana displays **No data** instead of a misleading zero. All rate queries use `$__rate_interval`, and Prometheus handles counter resets. Aggregate metrics avoid request IDs, object keys, segment IDs, peer labels, and raw pointers.
 
+## 5. Cache entry lifetime in the store
+
+Start the master with `--kv_cache_metrics_sample=0.01` to independently sample
+1% of new entries. The flag accepts a finite floating-point rate in `0..1`:
+`0` disables tracking (the default), and `1` tracks every entry. Invalid rates
+are rejected. The rate is carried through `MasterServiceConfig` and validated
+when the service is constructed; each service keeps its own immutable rate.
+
+`master_cache_entry_lifetime_seconds{tier="store"}` measures the interval from
+an entry's first valid completed replica to eviction of its last valid completed
+replica, regardless of the storage tier. SSD offload, DRAM demotion and promotion
+preserve that lifetime while any valid copy remains. Partial replica eviction
+does not emit a lifetime observation. Administrative deletes and client loss
+also do not produce eviction samples.
+
+The `tier="store"` label is the only exported scope today. It keeps the store
+series stable if per-tier observations are added later; no per-tier timestamps
+or unused configuration options are tracked now.
+
+Example p50 lifetime by store (change `0.5` to `0.9` for p90):
+
+```promql
+histogram_quantile(0.5,
+  sum by (cluster, namespace, job, le) (
+    rate(master_cache_entry_lifetime_seconds_bucket{tier="store"}[5m])
+  )
+)
+```
+
+Filter the selected store before aggregating and avoid combining stores with
+different sampling rates. Histograms appear after real observations, including
+zero-valued lifetimes, with no synthetic samples. Counts describe sampled entries
+whose lifetime ended in eviction, not all currently resident entries.
+
+Tracking keeps one optional monotonic timestamp per sampled entry, plus one
+pointer per metadata entry. It does not instrument reads. Lifetime ends at
+logical removal from the master; HA physical reclamation may wait for OpLog
+durability. Restored entries are excluded until a fresh write replaces them.
+Snapshot and OpLog schemas are unchanged.
+
 Run the static dashboard contract checks after editing the JSON:
 
 ```bash

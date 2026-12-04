@@ -15,6 +15,7 @@
 #include "ylt/metric/histogram.hpp"
 
 #include "client_liveness.h"
+#include "cache_entry_metric_exporter.h"
 
 namespace mooncake {
 
@@ -25,6 +26,8 @@ class MasterMetricManager {
    public:
     // --- Singleton Access ---
     static MasterMetricManager& instance();
+
+    void observe_cache_entry_eviction(double lifetime_seconds);
 
     MasterMetricManager(const MasterMetricManager&) = delete;
     MasterMetricManager& operator=(const MasterMetricManager&) = delete;
@@ -634,6 +637,7 @@ class MasterMetricManager {
     ylt::metric::gauge_t key_count_;
     ylt::metric::gauge_t soft_pin_key_count_;
     ylt::metric::histogram_t value_size_distribution_;
+    CacheEntryMetricExporter cache_entry_metrics_;
 
     // Key Group Metrics
     static constexpr size_t kMaxKeyGroups = 32;

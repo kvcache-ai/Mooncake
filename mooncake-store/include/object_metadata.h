@@ -128,6 +128,40 @@ struct ObjectMetadata {
     ObjectMetadata(ObjectMetadata&&) = delete;
     ObjectMetadata& operator=(ObjectMetadata&&) = delete;
 
+    // Only fresh writes opt in. Restored entries have unknown lifetimes
+    // and must not acquire a fictitious short lifetime after master failover.
+    void StartCacheEntryMetrics(bool sampled) {
+        cache_entry_metrics_.reset();
+        if (sampled) cache_entry_metrics_.emplace();
+    }
+
+    bool HasCacheStoreReplica() const {
+        return HasReplica([](const Replica& replica) {
+            return replica.is_completed() &&
+                   !replica.has_invalid_mem_handle() &&
+                   !replica.has_invalid_nof_handle() &&
+                   !replica.has_stale_local_disk_client();
+        });
+    }
+
+    // Called on write-guard release, even when KV events are disabled. The
+    // disabled/unsampled path neither scans replicas nor reads the clock.
+    void SyncCacheEntryMetrics() const {
+        if (!cache_entry_metrics_) return;
+        cache_entry_metrics_->Sync(HasCacheStoreReplica(),
+                                   CacheEntryMetrics::Clock::now());
+    }
+
+    // A surviving replica in any tier keeps the store entry available.
+    // Call only for successful eviction, before write-guard release.
+    void RecordCacheEntryEviction() const {
+        if (!cache_entry_metrics_ || HasCacheStoreReplica()) return;
+        if (const auto lifetime =
+                cache_entry_metrics_->Evict(CacheEntryMetrics::Clock::now()))
+            MasterMetricManager::instance().observe_cache_entry_eviction(
+                *lifetime);
+    }
+
     // Updated by UpsertStart (Case B) to reflect the new writer.
     UUID client_id;
     // Updated by UpsertStart (Case B) to reset the discard timeout.
@@ -182,6 +216,9 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
+    // One pointer per object; the fixed-size tracking state exists only for
+    // sampled entries. All access needs the key's exclusive lock.
+    mutable HeapOptional<CacheEntryMetrics> cache_entry_metrics_;
     // Authoritative lease: ungrouped objects own one; grouped objects share
     // the group's. Never null after construction.
     mutable std::shared_ptr<Lease> lease_ GUARDED_BY(lock) =

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <future>
+#include <limits>
 #include <random>
 #include <thread>
 
@@ -73,4 +74,15 @@ TEST(RandomTest, RejectsInvalidBounds) {
     std::mt19937_64 engine(42);
     EXPECT_THROW(randomIndex(0, engine), std::invalid_argument);
     EXPECT_THROW(randomUniform(2, 1, engine), std::invalid_argument);
+}
+
+TEST(RandomTest, BernoulliProbabilityContract) {
+    RandomEngine engine(42);
+    EXPECT_FALSE(randomBernoulli(0, engine));
+    EXPECT_TRUE(randomBernoulli(1, engine));
+    for (double probability :
+         {-0.01, 1.01, std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::quiet_NaN()})
+        EXPECT_THROW(randomBernoulli(probability, engine),
+                     std::invalid_argument);
 }
