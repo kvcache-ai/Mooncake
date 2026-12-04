@@ -25,7 +25,24 @@ std::atomic<bool> block_cold_source_allocation{false};
 std::atomic<bool> cold_source_allocation_entered{false};
 std::atomic<bool> release_cold_source_allocation{false};
 std::atomic<bool> fail_blocked_cold_source_allocation{false};
+std::atomic<bool> block_cold_commit_read{false};
+std::atomic<bool> cold_commit_read_entered{false};
+std::atomic<bool> release_cold_commit_read{false};
 }  // namespace
+
+extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
+extern "C" ssize_t __wrap_pread(int fd, void* buffer, size_t size,
+                                off_t offset) {
+    if (size == 10 * 1024 && offset == 0 && block_cold_commit_read.load()) {
+        cold_commit_read_entered.store(true);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!release_cold_commit_read.load() &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return __real_pread(fd, buffer, size, offset);
+}
 
 extern "C" int __real_posix_memalign(void**, size_t, size_t);
 extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment,
@@ -86,6 +103,113 @@ class WeightColdImportE2ETest : public ::testing::Test {
         owner_.reset();
         server_.Stop();
         if (!directory_.empty()) std::filesystem::remove_all(directory_);
+    }
+
+    void CheckRangedCoverage(bool concurrent_finish) {
+        ASSERT_NO_FATAL_FAILURE(Start(64 * kMiB));
+        constexpr size_t size = 10 * 1024;
+        const auto writer_id = generate_uuid();
+        MasterClient writer(writer_id);
+        ASSERT_EQ(writer.Connect(server_.master_address()), ErrorCode::OK);
+        WeightRevisionIdentity identity{.tenant_id = "default",
+                                        .name_space = "range-coverage",
+                                        .resource_id = "weights",
+                                        .revision = "1",
+                                        .weight_generation = 1};
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {"range-payload", size, "tensor"}};
+        auto begin = writer.BeginWeightImport(
+            {.identity = identity,
+             .expected_payload_count = 1,
+             .expected_logical_bytes = size,
+             .policy = WeightStoragePolicy{.preferred_residency =
+                                               WeightResidencyState::COLD},
+             .affinity_summary = {.affinity_count = 1,
+                                  .affinity_digest =
+                                      ComputeWeightAffinityMappingSha256(
+                                          layout)},
+             .payload_layout = layout});
+        ASSERT_TRUE(begin && *begin);
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids =
+            std::vector<std::string>{(*begin)->manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{"tensor"};
+        auto replicas = writer.PutStart("range-payload", {size}, config);
+        ASSERT_TRUE(replicas);
+        ASSERT_EQ(replicas->size(), 1u);
+        const auto& disk = replicas->front().get_local_disk_descriptor();
+        const auto deadline_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count() +
+            30000;
+        ColdWriteRequest request{
+            writer_id,   disk.client_id,  replicas->front().id,
+            "default",   "range-payload", size,
+            deadline_ms, std::nullopt};
+        request.ranged = true;
+        ClientRequester rpc;
+        ASSERT_TRUE(rpc.cold_write_begin(disk.transport_endpoint, request));
+        payloads_.resize(2);
+        payloads_[0].resize(size);
+        for (size_t i = 0; i < size; ++i)
+            payloads_[0][i] = static_cast<char>(i % 251);
+        payloads_[1].assign(size, 'x');
+        for (auto& payload : payloads_) {
+            ASSERT_EQ(source_->register_buffer(payload.data(), size), 0);
+            registered_.push_back(payload.data());
+        }
+        const auto chunk = [&](size_t offset, size_t count, size_t index = 0) {
+            return ColdWriteChunk{
+                request, source_->get_hostname(),
+                reinterpret_cast<uint64_t>(payloads_[index].data() + offset),
+                offset, count};
+        };
+        ASSERT_TRUE(
+            rpc.cold_write_chunk(disk.transport_endpoint, chunk(0, 6 * 1024)));
+        ASSERT_TRUE(rpc.cold_write_chunk(disk.transport_endpoint,
+                                         chunk(4 * 1024, 4 * 1024)));
+        auto incomplete =
+            rpc.cold_write_finish(disk.transport_endpoint, request);
+        ASSERT_FALSE(incomplete);
+        EXPECT_EQ(incomplete.error(), ErrorCode::INVALID_WRITE);
+        ASSERT_TRUE(rpc.cold_write_chunk(disk.transport_endpoint,
+                                         chunk(4 * 1024, 6 * 1024)));
+        if (concurrent_finish) {
+            cold_commit_read_entered.store(false);
+            release_cold_commit_read.store(false);
+            block_cold_commit_read.store(true);
+            auto finishing = std::async(std::launch::async, [&] {
+                return rpc.cold_write_finish(disk.transport_endpoint, request);
+            });
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!cold_commit_read_entered.load() &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            EXPECT_TRUE(cold_commit_read_entered.load());
+            auto late = std::async(std::launch::async, [&] {
+                ClientRequester other;
+                return other.cold_write_chunk(disk.transport_endpoint,
+                                              chunk(0, size, 1));
+            });
+            EXPECT_EQ(late.wait_for(std::chrono::milliseconds(100)),
+                      std::future_status::timeout);
+            release_cold_commit_read.store(true);
+            EXPECT_TRUE(finishing.get());
+            EXPECT_FALSE(late.get());
+            block_cold_commit_read.store(false);
+        } else {
+            ASSERT_TRUE(
+                rpc.cold_write_finish(disk.transport_endpoint, request));
+        }
+        std::string actual(size, '\0');
+        ASSERT_EQ(source_->register_buffer(actual.data(), size), 0);
+        EXPECT_EQ(source_->get_into("range-payload", actual.data(), size),
+                  size);
+        EXPECT_EQ(actual, payloads_[0]);
+        EXPECT_EQ(source_->unregister_buffer(actual.data()), 0);
     }
 
     void Import(WeightResidencyState target, bool batch, bool local,
@@ -550,6 +674,14 @@ class WeightColdImportE2ETest : public ::testing::Test {
 
 TEST_F(WeightColdImportE2ETest, MixedRangedOverlapsHotWhileColdBlocked) {
     MixedOverlap(true, false, false);
+}
+
+TEST_F(WeightColdImportE2ETest, OverlappingRangesDoNotCountHolesAsWritten) {
+    CheckRangedCoverage(false);
+}
+
+TEST_F(WeightColdImportE2ETest, RangedFinishFencesConcurrentChunks) {
+    CheckRangedCoverage(true);
 }
 
 TEST_F(WeightColdImportE2ETest, MixedRangedColdFailureDrainsBeforeRevoke) {
