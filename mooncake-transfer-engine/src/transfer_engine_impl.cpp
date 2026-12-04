@@ -316,6 +316,23 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
     if (auto_discover_config_.enabled) {
+        if (autoDiscoverUsesTcp()) {
+#ifdef USE_TCP
+            Transport* tcp_transport =
+                multi_transports_->installTransport("tcp", nullptr);
+            if (!tcp_transport) {
+                LOG(ERROR) << "Failed to install TCP transport";
+                return -1;
+            }
+            LOG(INFO) << "protocol=tcp, using TCP transport";
+            maybeInstallShmTransport(multi_transports_.get(), local_topology_);
+            return 0;
+#else
+            LOG(ERROR)
+                << "protocol=tcp requested but USE_TCP is not compiled in";
+            return -1;
+#endif
+        }
         LOG(INFO) << "Auto-discovering topology...";
         // RDMA discovery drops EFA NICs (they expose SRD only, not the RC QPs
         // the RDMA transport needs), but EFA discovery must keep them.
