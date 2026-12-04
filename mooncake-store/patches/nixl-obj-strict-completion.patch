@@ -1,0 +1,409 @@
+diff --git a/src/plugins/obj/obj_backend.h b/src/plugins/obj/obj_backend.h
+index e37afbe..ed3d428 100644
+--- a/src/plugins/obj/obj_backend.h
++++ b/src/plugins/obj/obj_backend.h
+@@ -37,6 +37,14 @@ using check_object_callback_t = std::function<void(std::optional<bool> exists)>;
+ class iS3Client {
+ public:
+     virtual ~iS3Client() = default;
++    // A strict client classifies failed single-descriptor requests. The
++    // classifier stays valid across asynchronous completion.
++    using FailureClassifier = nixl_status_t (*)();
++
++    virtual FailureClassifier
++    strictFailureClassifier() const {
++        return nullptr;
++    }
+
+     /**
+      * Set the executor for async operations.
+diff --git a/src/plugins/obj/obj_plugin.cpp b/src/plugins/obj/obj_plugin.cpp
+index fbe6f37..fb33a76 100644
+--- a/src/plugins/obj/obj_plugin.cpp
++++ b/src/plugins/obj/obj_plugin.cpp
+@@ -17,6 +17,9 @@
+
+ #include "nixl_types.h"
+ #include "obj_backend.h"
++#ifdef HAVE_CUOBJ_CLIENT
++#include <cuobjclient.h>
++#endif
+ #include "backend/backend_plugin.h"
+ #include "common/nixl_log.h"
+
+@@ -35,15 +38,25 @@ static const nixl_mem_list_t supported_segments = {
+ #endif
+ };
+
++// An explicit capability keeps clients from accidentally running strict I/O
++// against an older plugin that ignores unfamiliar engine parameters.
++static const nixl_b_params_t obj_params = {
++#ifdef CU_OBJ_RDMA_RESET_TOKEN
++    {"rdma_strict_completion", "false"},
++#endif
++};
++
+ #ifdef STATIC_PLUGIN_OBJ
+ nixlBackendPlugin *
+ createStaticOBJPlugin() {
+-    return obj_plugin_t::create(NIXL_PLUGIN_API_VERSION, "OBJ", "0.10.0", {}, supported_segments);
++    return obj_plugin_t::create(
++        NIXL_PLUGIN_API_VERSION, "OBJ", "0.10.0", obj_params, supported_segments);
+ }
+ #else
+ extern "C" NIXL_PLUGIN_EXPORT nixlBackendPlugin *
+ nixl_plugin_init() {
+-    return obj_plugin_t::create(NIXL_PLUGIN_API_VERSION, "OBJ", "0.10.0", {}, supported_segments);
++    return obj_plugin_t::create(
++        NIXL_PLUGIN_API_VERSION, "OBJ", "0.10.0", obj_params, supported_segments);
+ }
+
+ extern "C" NIXL_PLUGIN_EXPORT void
+diff --git a/src/plugins/obj/s3/engine_impl.cpp b/src/plugins/obj/s3/engine_impl.cpp
+index 28f32ac..d01a618 100644
+--- a/src/plugins/obj/s3/engine_impl.cpp
++++ b/src/plugins/obj/s3/engine_impl.cpp
+@@ -309,9 +309,6 @@ DefaultObjEngineImpl::postXfer(const nixl_xfer_op_t &operation,
+             return NIXL_ERR_INVALID_PARAM;
+         }
+
+-        auto status_promise = std::make_shared<std::promise<nixl_status_t>>();
+-        req_h->statusFutures_.push_back(status_promise->get_future());
+-
+         uintptr_t data_ptr = local_desc.addr;
+         size_t data_len = local_desc.len;
+         size_t offset = remote_desc.addr;
+@@ -324,8 +321,15 @@ DefaultObjEngineImpl::postXfer(const nixl_xfer_op_t &operation,
+
+         // S3 client interface signals completion via a callback, but NIXL API polls request handle
+         // for the status code. Use future/promise pair to bridge the gap.
+-        auto status_callback = [status_promise](bool success) {
+-            status_promise->set_value(success ? NIXL_SUCCESS : NIXL_ERR_BACKEND);
++        auto classify = client->strictFailureClassifier();
++        if (classify && local.descCount() != 1) {
++            return NIXL_ERR_NOT_SUPPORTED;
++        }
++        auto status_promise = std::make_shared<std::promise<nixl_status_t>>();
++        req_h->statusFutures_.push_back(status_promise->get_future());
++        auto status_callback = [status_promise, classify](bool success) {
++            status_promise->set_value(success ? NIXL_SUCCESS :
++                                                (classify ? classify() : NIXL_ERR_BACKEND));
+         };
+
+         if (operation == NIXL_WRITE)
+diff --git a/src/plugins/obj/s3_accel/client.cpp b/src/plugins/obj/s3_accel/client.cpp
+index a09c006..2355dbc 100644
+--- a/src/plugins/obj/s3_accel/client.cpp
++++ b/src/plugins/obj/s3_accel/client.cpp
+@@ -50,6 +50,18 @@ awsS3AccelClient::rdmaReady() const {
+     return rdma_ != nullptr && rdmaCp_ != nullptr && executor_ != nullptr;
+ }
+
++iS3Client::FailureClassifier
++awsS3AccelClient::strictFailureClassifier() const {
++    if (!rdmaReady() || !rdmaCp_->strictCompletion()) {
++        return nullptr;
++    }
++    return []() {
++        // A drained failure leaves the remote write outcome unknown.
++        return nixl_obj_rdma::SharedCuObjClient::instance()->uncertain() ? NIXL_ERR_BACKEND :
++                                                                           NIXL_ERR_CANCELED;
++    };
++}
++
+ bool
+ awsS3AccelClient::supportsRdma() const {
+     return rdma_requested_ && rdmaReady();
+diff --git a/src/plugins/obj/s3_accel/client.h b/src/plugins/obj/s3_accel/client.h
+index 7133742..9d8e1e6 100644
+--- a/src/plugins/obj/s3_accel/client.h
++++ b/src/plugins/obj/s3_accel/client.h
+@@ -64,6 +64,8 @@ public:
+      */
+     [[nodiscard]] bool
+     supportsRdma() const;
++    FailureClassifier
++    strictFailureClassifier() const override;
+
+ private:
+     [[nodiscard]] bool
+diff --git a/src/utils/object/rdma/cuobj_client.cpp b/src/utils/object/rdma/cuobj_client.cpp
+index 12695d3..1aec948 100644
+--- a/src/utils/object/rdma/cuobj_client.cpp
++++ b/src/utils/object/rdma/cuobj_client.cpp
+@@ -50,6 +50,15 @@ namespace {
+             return client_.cuMemObjPutRDMAToken(desc_str);
+         }
+
++        cuObjErr_t
++        resetToken(char *token) override {
++#ifdef CU_OBJ_RDMA_RESET_TOKEN
++            return client_.cuMemObjPutRDMAToken(token, CU_OBJ_RDMA_RESET_TOKEN);
++#else
++            return CU_OBJ_FAIL;
++#endif
++        }
++
+     private:
+         CUObjIOOps ops_{};
+         cuObjClient client_;
+@@ -143,6 +152,9 @@ SharedCuObjClient::isDeviceMemory(const void *ptr) const {
+ char *
+ SharedCuObjClient::getToken(void *ptr, size_t size, cuObjOpType_t op) {
+     const std::lock_guard<std::mutex> lock(mutex_);
++    if (uncertain_ || draining_ != 0) {
++        return nullptr;
++    }
+     const auto addr = reinterpret_cast<uintptr_t>(ptr);
+     auto contains = [addr, size](const auto &reg) {
+         const auto &[base, registration] = reg;
+@@ -194,4 +206,36 @@ SharedCuObjClient::putToken(char *token) {
+     tokens_.erase(it);
+ }
+
++bool
++SharedCuObjClient::finishStrict(char *token, bool reset) {
++    // Reset can wait for another token on the same queue pair. Other
++    // operations must be able to return their tokens while the reset blocks.
++    uintptr_t base;
++    {
++        const std::lock_guard<std::mutex> lock(mutex_);
++        const auto it = tokens_.find(token);
++        if (it == tokens_.end()) {
++            uncertain_ = true;
++            return false;
++        }
++        base = it->second;
++        tokens_.erase(it);
++        if (reset) {
++            ++draining_;
++        }
++    }
++    const auto rc = reset ? client_->resetToken(token) : client_->cuMemObjPutRDMAToken(token);
++    const std::lock_guard<std::mutex> lock(mutex_);
++    if (reset) {
++        --draining_;
++    }
++    if (rc != CU_OBJ_SUCCESS) {
++        uncertain_ = true;
++        NIXL_ERROR << "cuObject could not fence the transfer; retain its registered buffer";
++        return false;
++    }
++    release(registrations_.find(base));
++    return true;
++}
++
+ } // namespace nixl_obj_rdma
+diff --git a/src/utils/object/rdma/cuobj_client.h b/src/utils/object/rdma/cuobj_client.h
+index 4745d4e..31b166e 100644
+--- a/src/utils/object/rdma/cuobj_client.h
++++ b/src/utils/object/rdma/cuobj_client.h
+@@ -11,6 +11,7 @@
+ // component that links libcuobjclient, so it is compiled only when that library
+ // is present.
+
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <map>
+@@ -44,6 +45,11 @@ public:
+
+     virtual cuObjErr_t
+     cuMemObjPutRDMAToken(char *desc_str) = 0;
++
++    virtual cuObjErr_t
++    resetToken(char *) {
++        return CU_OBJ_FAIL;
++    }
+ };
+
+ /**
+@@ -133,6 +139,15 @@ public:
+      */
+     void
+     putToken(char *token);
++    // In strict mode a failed submission must fence remote access before the
++    // allocation is reusable. A failed fence retains its registration.
++    [[nodiscard]] bool
++    finishStrict(char *token, bool reset);
++
++    [[nodiscard]] bool
++    uncertain() const {
++        return uncertain_.load();
++    }
+
+ private:
+     struct Registration {
+@@ -146,6 +161,8 @@ private:
+
+     std::unique_ptr<cuObjApi> client_;
+     bool connected_ = false;
++    std::atomic<bool> uncertain_{false};
++    unsigned draining_ = 0;
+     std::mutex mutex_;
+     std::map<uintptr_t, Registration> registrations_;
+     // Outstanding tokens and the registration each was minted from.
+diff --git a/src/utils/object/rdma/rdmaRetry.cpp b/src/utils/object/rdma/rdmaRetry.cpp
+index 173ef3c..9733e54 100644
+--- a/src/utils/object/rdma/rdmaRetry.cpp
++++ b/src/utils/object/rdma/rdmaRetry.cpp
+@@ -32,6 +32,9 @@ rdmaPutWithRetry(SharedCuObjClient &rdma,
+             continue; // transient mint failure: retry
+         }
+         ret = cp.rdmaPut(ctx, token, size);
++        if (cp.strictCompletion()) {
++            return rdma.finishStrict(token, ret != static_cast<ssize_t>(size)) ? ret : rdma_error;
++        }
+         rdma.putToken(token);
+         if (ret > 0 || ret == rdma_not_supported) {
+             break;
+@@ -61,6 +64,9 @@ rdmaGetWithRetry(SharedCuObjClient &rdma,
+             continue; // transient mint failure: retry
+         }
+         ret = cp.rdmaGet(ctx, token, size, offset);
++        if (cp.strictCompletion()) {
++            return rdma.finishStrict(token, ret != static_cast<ssize_t>(size)) ? ret : rdma_error;
++        }
+         rdma.putToken(token);
+         // ret >= 0 is success: 0 is a valid transfer (an empty object/range).
+         // Only a negative rdma_error is a transient failure worth retrying; a
+@@ -81,6 +87,11 @@ rdmaPutObject(SharedCuObjClient &rdma,
+     if (size <= rdma_max_request_size) {
+         return rdmaPutWithRetry(rdma, cp, ctx, buf, size);
+     }
++    // Strict writes are single HTTP submissions. The multipart control-plane
++    // client has its own retry policy.
++    if (cp.strictCompletion()) {
++        return rdma_error;
++    }
+     ctx.uploadId = cp.createMultipartUpload(ctx);
+     if (ctx.uploadId.empty()) {
+         return rdma_error;
+diff --git a/src/utils/object/rdma/s3_control_plane_http.cpp b/src/utils/object/rdma/s3_control_plane_http.cpp
+index 1fb3509..fa1e49d 100644
+--- a/src/utils/object/rdma/s3_control_plane_http.cpp
++++ b/src/utils/object/rdma/s3_control_plane_http.cpp
+@@ -17,6 +17,8 @@
+ #include <aws/core/auth/AWSCredentialsProvider.h>
+ #include <aws/core/auth/AWSCredentialsProviderChain.h>
+ #include <aws/core/client/ClientConfiguration.h>
++#include <optional>
++
+ #include <aws/core/http/HttpClient.h>
+ #include <aws/core/http/HttpClientFactory.h>
+ #include <aws/core/http/HttpRequest.h>
+@@ -174,6 +176,7 @@ struct S3RdmaControlPlane::Impl {
+     Aws::String region;
+     bool virtual_addressing = false;
+     std::shared_ptr<Aws::Http::HttpClient> http;
++    std::optional<Aws::Client::ClientConfiguration> strictHttpConfig;
+     Aws::String access_key;
+     Aws::String secret_key;
+     Aws::String session_token;
+@@ -197,7 +200,10 @@ struct S3RdmaControlPlane::Impl {
+         req->SetHeaderValue(amz_rdma_token, token);
+         set_op_headers(*req);
+         signV4(*req, access_key, secret_key, session_token, region);
+-        return http->MakeRequest(req);
++        // libcurl can replay an idempotent PUT on a broken reused connection.
++        // Give each strict token its own HTTP/1.1 connection pool.
++        auto client = strictHttpConfig ? Aws::Http::CreateHttpClient(*strictHttpConfig) : http;
++        return client ? client->MakeRequest(req) : nullptr;
+     }
+
+     // Build the request URI for a given object key, applying path-style or
+@@ -223,6 +229,8 @@ struct S3RdmaControlPlane::Impl {
+ };
+
+ S3RdmaControlPlane::S3RdmaControlPlane(const nixl_b_params_t *custom_params) : impl_(new Impl()) {
++    strict_ = custom_params && custom_params->count("rdma_strict_completion") &&
++        custom_params->at("rdma_strict_completion") == "true";
+     try {
+         nixl_s3_utils::initAWSSDK();
+
+@@ -274,6 +282,13 @@ S3RdmaControlPlane::S3RdmaControlPlane(const nixl_b_params_t *custom_params) : i
+
+         config.connectTimeoutMs = rdma_connect_timeout_secs * 1000;
+         config.requestTimeoutMs = rdma_timeout_secs * 1000;
++        if (strict_) {
++            config.maxConnections = 1;
++            config.httpRequestTimeoutMs = rdma_timeout_secs * 1000;
++            config.followRedirects = Aws::Client::FollowRedirectsPolicy::NEVER;
++            config.version = Aws::Http::Version::HTTP_VERSION_1_1;
++            impl_->strictHttpConfig = config;
++        }
+         impl_->http = Aws::Http::CreateHttpClient(config);
+         impl_->s3 = std::make_unique<Aws::S3::S3Client>(
+             creds,
+diff --git a/src/utils/object/rdma/s3_control_plane_http.h b/src/utils/object/rdma/s3_control_plane_http.h
+index a8bac1f..bbdf3ee 100644
+--- a/src/utils/object/rdma/s3_control_plane_http.h
++++ b/src/utils/object/rdma/s3_control_plane_http.h
+@@ -122,6 +122,13 @@ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
+     bool valid_ = false;
++    bool strict_ = false;
++
++public:
++    [[nodiscard]] bool
++    strictCompletion() const {
++        return strict_;
++    }
+ };
+
+ } // namespace nixl_obj_rdma
+diff --git a/test/gtest/plugins/obj_cuobj_plugin.cpp b/test/gtest/plugins/obj_cuobj_plugin.cpp
+index d029b67..a4df44e 100644
+--- a/test/gtest/plugins/obj_cuobj_plugin.cpp
++++ b/test/gtest/plugins/obj_cuobj_plugin.cpp
+@@ -704,6 +704,16 @@ public:
+         return CU_OBJ_SUCCESS;
+     }
+
++    cuObjErr_t
++    resetToken(char *token) override {
++        free(token);
++        ++resetCalls;
++        return resetResult;
++    }
++
++    cuObjErr_t resetResult = CU_OBJ_SUCCESS;
++    int resetCalls = 0;
++
+     [[nodiscard]] bool
+     isRegistered(void *ptr) {
+         const std::lock_guard<std::mutex> lock(mutex_);
+@@ -750,6 +760,32 @@ protected:
+     nixl_obj_rdma::SharedCuObjClient client_;
+ };
+
++TEST_F(sharedCuObjClientTest, StrictFailureDrainsBeforeReuse) {
++    ASSERT_TRUE(client_.registerBuffer(buf_.data(), len));
++    char *token = client_.getToken(buf_.data(), len, CUOBJ_PUT);
++    ASSERT_NE(token, nullptr);
++    EXPECT_TRUE(client_.finishStrict(token, true));
++    EXPECT_EQ(fake_->resetCalls, 1);
++    EXPECT_FALSE(client_.uncertain());
++    EXPECT_TRUE(canMintToken());
++    client_.deregisterBuffer(buf_.data());
++    EXPECT_FALSE(fake_->isRegistered(buf_.data()));
++}
++
++TEST_F(sharedCuObjClientTest, FailedFenceKeepsBufferRegisteredAndStopsNewTokens) {
++    fake_->resetResult = CU_OBJ_FAIL;
++    ASSERT_TRUE(client_.registerBuffer(buf_.data(), len));
++    char *token = client_.getToken(buf_.data(), len, CUOBJ_GET);
++    ASSERT_NE(token, nullptr);
++    const gtest::LogIgnoreGuard expected_fence_failure("cuObject could not fence the transfer");
++    EXPECT_FALSE(client_.finishStrict(token, true));
++    EXPECT_EQ(expected_fence_failure.getIgnoredCount(), 1u);
++    EXPECT_TRUE(client_.uncertain());
++    EXPECT_FALSE(canMintToken());
++    client_.deregisterBuffer(buf_.data());
++    EXPECT_TRUE(fake_->isRegistered(buf_.data()));
++}
++
+ TEST_F(sharedCuObjClientTest, LastOwnerReleasesRegistration) {
+     ASSERT_TRUE(client_.registerBuffer(buf_.data(), len));
+     ASSERT_TRUE(client_.registerBuffer(buf_.data(), len));

@@ -56,8 +56,12 @@ class RestObjectStorageAdapter : public ObjectStorageAdapter {
     tl::expected<size_t, ErrorCode> GetSize(const std::string& logical_key);
 
    protected:
-    // Shared by experimental payload transports using the same S3 namespace.
+    // All payload transports share this encoding of opaque logical keys.
     std::string LogicalToPhysicalKey(const std::string& logical_key) const;
+
+    // The literal slash reserves a physical directory that no encoded logical
+    // key can occupy. A crash during initialization can leave a probe here.
+    std::string CuObjectProbePrefix() const;
 
     // Returns complete "Name: value" header lines for one request, including
     // Authorization unless the adapter is anonymous. Called when the request

@@ -23,6 +23,12 @@ target_link_libraries(batch_get_replica_bench PRIVATE cachelib_memory_allocator
 add_executable(file_interface_bench file_interface_bench.cpp)
 target_link_libraries(file_interface_bench PRIVATE mooncake_store glog::glog)
 
+if(STORE_USE_NIXL_OBJ)
+  add_executable(store_s3_bench ../tests/cuobject_prototype/benchmark.cpp)
+  target_compile_definitions(store_s3_bench PRIVATE MOONCAKE_BENCH_NIXL)
+  target_link_libraries(store_s3_bench PRIVATE mooncake_store glog::glog)
+endif()
+
 # Add storage backend benchmark executable
 # This benchmark tests all storage backends (OffsetAllocator, Bucket, FilePerKey)
 # with realistic KV cache workloads for LLM inference scenarios

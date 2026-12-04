@@ -5,7 +5,10 @@ This standalone benchmark compares Store's existing S3 adapter with an
 experimental cuObject payload transport. It reuses S3 configuration, SigV4
 signing and key mapping. The caller registers host buffers once and reuses
 them; HTTP carries control requests while RDMA transfers the object bytes.
-It is built separately and is not enabled in the Store backend factory.
+The standalone target exercises the SDK directly. The Store target
+``store_s3_bench`` runs the same comparisons through the NIXL-backed S3
+adapter used for offload. See the NIXL cuObject section in
+``docs/source/deployment/object-storage-offload.md`` for setup.
 
 The purpose is to measure client CPU cost per GiB as well as throughput.
 Lower storage-client CPU demand could benefit a colocated application under

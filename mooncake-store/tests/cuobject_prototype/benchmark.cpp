@@ -1,4 +1,8 @@
+#ifdef MOONCAKE_BENCH_NIXL
+#include "storage/distributed/s3_adapter.h"
+#else
 #include "adapter.h"
+#endif
 
 #include <glog/logging.h>
 #include <unistd.h>
@@ -15,7 +19,9 @@
 #include <vector>
 
 using namespace mooncake;
+#ifndef MOONCAKE_BENCH_NIXL
 using namespace mooncake::cuobject_prototype;
+#endif
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -79,7 +85,13 @@ int main(int argc, char** argv) {
               "usage: cuobject_benchmark --sdk-smoke | --benchmark [bytes] "
               "[iterations]");
         const std::string mode = argv[1];
+#ifdef MOONCAKE_BENCH_NIXL
+        Check(mode == "--benchmark",
+              "usage: store_s3_bench --benchmark [bytes] [iterations] "
+              "[--reverse]");
+#else
         Check(mode == "--sdk-smoke" || mode == "--benchmark", "unknown mode");
+#endif
         const size_t bytes = argc > 2 ? std::stoull(argv[2]) : 4 * 1024 * 1024;
         const size_t iterations = argc > 3 ? std::stoull(argv[3]) : 32;
         const bool reverse = argc > 4 && std::string(argv[4]) == "--reverse";
@@ -91,6 +103,19 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < bytes; ++i)
             static_cast<unsigned char*>(source.data)[i] = (i * 31 + 17) & 255;
         std::memset(destination.data, 0, bytes);
+        const std::string prefix =
+            "mooncake-cuobject-bench/" + std::to_string(getpid()) + "-" +
+            std::to_string(Clock::now().time_since_epoch().count());
+        S3ObjectStorageAdapter tcp(prefix);
+#ifdef MOONCAKE_BENCH_NIXL
+        // Measure the adapter selected by the same factory as Store offload.
+        auto selected = CreateS3Adapter(prefix);
+        Check(selected && std::string((*selected)->GetName()) != tcp.GetName(),
+              "set MOONCAKE_S3_TRANSPORT=cuobject for this benchmark");
+        auto& rdma = **selected;
+        Check(bytes <= 16 * 1024 * 1024,
+              "size exceeds the NIXL staging buffer");
+#else
         // Client is destroyed before either allocation, including exceptions.
         auto client = CreateSdkClient();
         const auto register_start = Clock::now();
@@ -114,18 +139,15 @@ int main(int argc, char** argv) {
                       << " registration_ms=" << registration_ms << '\n';
             return 0;
         }
-        const std::string prefix =
-            "cuobject-prototype/" + std::to_string(getpid()) + "-" +
-            std::to_string(Clock::now().time_since_epoch().count());
-        S3ObjectStorageAdapter tcp(prefix);
         Adapter rdma(prefix, client);
+#endif
         Check(tcp.Init().has_value() && rdma.Init().has_value(),
               "S3 configuration invalid");
         struct Cleanup {
             S3ObjectStorageAdapter& tcp;
             ~Cleanup() {
                 auto result = tcp.Delete("payload");
-                if (!result) std::cerr << "Failed to delete prototype object\n";
+                if (!result) std::cerr << "Failed to delete benchmark object\n";
             }
         } cleanup{tcp};
         const auto payload =
@@ -147,8 +169,10 @@ int main(int argc, char** argv) {
         Check(get && *get == bytes &&
                   !std::memcmp(source.data, destination.data, bytes),
               "TCP verification of RDMA PUT failed");
+#ifndef MOONCAKE_BENCH_NIXL
         std::cout << "{\"registration_ms\":" << registration_ms
                   << ",\"concurrency\":1,\"registered_buffers\":2}\n";
+#endif
         // Match the serial request shape; use multiple independent runs in
         // alternating order before drawing throughput conclusions.
         std::vector<ObjectStorageAdapter*> adapters{&tcp, &rdma};
@@ -184,11 +208,13 @@ int main(int argc, char** argv) {
                       !std::memcmp(source.data, destination.data, bytes),
                   "PUT data mismatch");
         }
+#ifndef MOONCAKE_BENCH_NIXL
         client->Unregister(source.data);
         client->Unregister(destination.data);
+#endif
         return 0;
     } catch (const std::exception& e) {
-        std::cerr << "prototype: " << e.what() << '\n';
+        std::cerr << "cuobject benchmark: " << e.what() << '\n';
         return 1;
     }
 }
