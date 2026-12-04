@@ -41,7 +41,7 @@ class FakeGitHub:
             "changed_files": 1,
         }
         self.files = [{"filename": "mooncake-common/foo.cpp"}]
-        self.permission = {"permission": "read"}
+        self.permission = {"permission": "write"}
         self.statuses = []
         self.calls = []
         self.after_files = None
@@ -89,17 +89,23 @@ class CommentCITest(unittest.TestCase):
     def prepare(self, command="/ci"):
         return CI.prepare(self.api, event(command), FILTERS)
 
-    def test_any_commenter_can_run_ordinary_but_cannot_mark_heavy_passed(self):
+    def test_ci_requests_path_selected_jobs_and_both_statuses(self):
         request = self.prepare()
         self.assertTrue(request["accepted"])
-        self.assertFalse(request["run_heavy"])
+        self.assertTrue(request["src"])
+        self.assertFalse(request["store_rs"])
         self.assertEqual(request["sha"], HEAD)
         self.assertEqual(request["base_sha"], BASE)
-        self.assertEqual([s["context"] for s in self.api.statuses], [CI.ORDINARY])
-        self.assertFalse(any("collaborators/" in path for _, path, _ in self.api.calls))
+        self.assertEqual(
+            {s["context"] for s in self.api.statuses}, {CI.ORDINARY, CI.HEAVY}
+        )
+        self.assertTrue(all(s["state"] == "pending" for s in self.api.statuses))
+        self.assertIn(
+            ("GET", "collaborators/contributor/permission", None), self.api.calls
+        )
 
-    def test_heavy_and_all_require_effective_write_access(self):
-        for command in ("/ci heavy", "/ci all"):
+    def test_ci_and_all_require_effective_write_access(self):
+        for command in ("/ci", "/ci all"):
             for permission in ("none", "read", "triage", "moderate"):
                 with self.subTest(command=command, permission=permission):
                     self.api = FakeGitHub()
@@ -113,28 +119,33 @@ class CommentCITest(unittest.TestCase):
                 with self.subTest(command=command, permission=permission):
                     self.api = FakeGitHub()
                     self.api.permission = {"permission": permission}
-                    self.assertTrue(self.prepare(command)["run_heavy"])
+                    self.assertTrue(self.prepare(command)["accepted"])
 
     def test_team_and_custom_role_write_permissions_are_supported(self):
         self.api.permission = {
             "permission": "custom",
             "user": {"permissions": {"push": True}},
         }
-        self.assertTrue(self.prepare("/ci heavy")["accepted"])
+        self.assertTrue(self.prepare()["accepted"])
         self.assertIn(
             ("GET", "collaborators/contributor/permission", None), self.api.calls
         )
 
     def test_permission_lookup_fails_closed(self):
         self.api.permission = urllib.error.HTTPError("url", 404, "missing", {}, None)
-        self.assertEqual(self.prepare("/ci heavy"), {})
+        self.assertEqual(self.prepare(), {})
         self.api.permission = urllib.error.HTTPError("url", 403, "denied", {}, None)
         with self.assertRaises(urllib.error.HTTPError):
-            self.prepare("/ci heavy")
+            self.prepare()
         self.assertEqual(self.api.statuses, [])
 
     def test_commands_are_exact_and_issues_are_ignored(self):
-        for command in ("/ci heavy; echo injected", "please /ci", "/ci\n/ci heavy"):
+        for command in (
+            "/ci heavy",
+            "/ci; echo injected",
+            "please /ci",
+            "/ci\n/ci all",
+        ):
             self.assertEqual(self.prepare(command), {})
         issue_event = event()
         del issue_event["issue"]["pull_request"]
@@ -167,14 +178,22 @@ class CommentCITest(unittest.TestCase):
         self.api.files = [{"filename": "docs/source/index.rst"}]
         request = self.prepare()
         self.assertTrue(request["docs"])
-        self.assertFalse(request["src"])
+        self.assertFalse(any(request[group] for group in CI.GROUPS if group != "docs"))
         self.assertEqual(self.api.statuses[0]["context"], CI.HEAVY)
+        self.assertEqual(self.api.statuses[0]["state"], "pending")
+        CI.report(
+            self.api,
+            sha=HEAD,
+            number=7,
+            ordinary_result="success",
+            heavy_result="success",
+        )
         self.assertEqual(self.api.statuses[0]["state"], "success")
 
-    def test_all_forces_every_group_but_heavy_keeps_path_selection(self):
+    def test_all_forces_every_group_but_ci_keeps_path_selection(self):
         self.api.files = [{"filename": "docs/source/index.rst"}]
         self.api.permission = {"permission": "write"}
-        request = self.prepare("/ci heavy")
+        request = self.prepare()
         self.assertFalse(request["src"])
         request = self.prepare("/ci all")
         self.assertTrue(all(request[group] for group in CI.GROUPS))
@@ -186,25 +205,25 @@ class CommentCITest(unittest.TestCase):
             self.api,
             sha=HEAD,
             number=7,
-            heavy=False,
             ordinary_result="success",
             heavy_result="success",
         )
         self.assertTrue(all(item["sha"] == HEAD for item in self.api.statuses))
         self.assertEqual(self.api.statuses[0]["state"], "success")
-        self.assertFalse(any(item["context"] == CI.HEAVY for item in self.api.statuses))
+        self.assertEqual(
+            {item["context"] for item in self.api.statuses}, {CI.ORDINARY, CI.HEAVY}
+        )
 
     def test_incomplete_skipped_failed_or_cancelled_work_never_passes(self):
         for result in ("", "failure", "cancelled", "skipped"):
             with self.subTest(result=result):
                 self.api = FakeGitHub()
                 self.api.permission = {"permission": "write"}
-                self.prepare("/ci heavy")
+                self.prepare()
                 CI.report(
                     self.api,
                     sha=HEAD,
                     number=7,
-                    heavy=True,
                     ordinary_result=result,
                     heavy_result=result,
                 )
@@ -212,30 +231,18 @@ class CommentCITest(unittest.TestCase):
                     [s["state"] for s in self.api.statuses[:2]], ["failure", "failure"]
                 )
 
-    def test_ordinary_rerun_does_not_replace_heavy_result(self):
-        self.api.permission = {"permission": "write"}
-        self.prepare("/ci heavy")
+    def test_ordinary_and_heavy_results_are_reported_separately(self):
+        self.prepare()
         CI.report(
             self.api,
             sha=HEAD,
             number=7,
-            heavy=True,
             ordinary_result="success",
-            heavy_result="success",
+            heavy_result="failure",
         )
-        heavy_status = next(s for s in self.api.statuses if s["context"] == CI.HEAVY)
-        with patch.dict(os.environ, {"GITHUB_RUN_ID": "124"}):
-            self.prepare()
-            CI.report(
-                self.api,
-                sha=HEAD,
-                number=7,
-                heavy=False,
-                ordinary_result="success",
-                heavy_result="success",
-            )
         self.assertEqual(
-            next(s for s in self.api.statuses if s["context"] == CI.HEAVY), heavy_status
+            {item["context"]: item["state"] for item in self.api.statuses[:2]},
+            {CI.ORDINARY: "success", CI.HEAVY: "failure"},
         )
 
     def test_superseded_run_or_attempt_cannot_overwrite_newer_status(self):
@@ -247,7 +254,6 @@ class CommentCITest(unittest.TestCase):
             self.api,
             sha=HEAD,
             number=7,
-            heavy=False,
             ordinary_result="failure",
             heavy_result="",
         )
@@ -261,9 +267,8 @@ class CommentCITest(unittest.TestCase):
                 self.api,
                 sha=HEAD,
                 number=7,
-                heavy=False,
                 ordinary_result="success",
-                heavy_result="",
+                heavy_result="success",
             )
         self.assertEqual(self.api.statuses[0]["state"], "success")
         self.assertTrue(self.api.statuses[0]["target_url"].endswith("/attempts/2"))
@@ -277,7 +282,6 @@ class CommentCITest(unittest.TestCase):
             self.api,
             sha=HEAD,
             number=7,
-            heavy=False,
             ordinary_result="success",
             heavy_result="",
         )
@@ -466,7 +470,6 @@ class ControllerIOTest(unittest.TestCase):
         self.assertEqual(outputs["accepted"], "true")
         self.assertEqual(outputs["sha"], HEAD)
         self.assertEqual(outputs["base_sha"], BASE)
-        self.assertEqual(outputs["run_heavy"], "false")
         self.assertEqual(outputs["src"], "true")
 
 
@@ -478,6 +481,8 @@ class WorkflowBoundaryTest(unittest.TestCase):
         self.assertEqual(set(control.get("on", control.get(True))), {"issue_comment"})
         self.assertEqual(control["permissions"], {})
         self.assertEqual(control["jobs"]["ci"]["permissions"], {"contents": "read"})
+        self.assertTrue(control["jobs"]["ci"]["with"]["run_heavy"])
+        self.assertNotIn("'/ci heavy'", control["jobs"]["request"]["if"])
         for job in ("request", "report"):
             steps = control["jobs"][job]["steps"]
             checkout = steps[0]["with"]

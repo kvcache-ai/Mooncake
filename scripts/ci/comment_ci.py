@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 
-COMMANDS = {"/ci": False, "/ci heavy": True, "/ci all": True}
+COMMANDS = {"/ci", "/ci all"}
 ORDINARY = "Ordinary CI"
 HEAVY = "Heavy CI"
 GROUPS = ("src", "tent", "store_rs", "macos", "docs")
@@ -155,13 +155,12 @@ def prepare(api, event, filters):
     if not issue.get("pull_request") or command not in COMMANDS:
         return {}
     number = issue["number"]
-    heavy = COMMANDS[command]
-    if heavy and not can_run_heavy(api, event["comment"]["user"]["login"]):
+    if not can_run_heavy(api, event["comment"]["user"]["login"]):
         comment(
             api,
             number,
-            "Heavy CI requires repository Write, Maintain, or Admin permission. "
-            "Anyone who can comment may request ordinary CI with `/ci`.",
+            "CI commands require repository Write, Maintain, or Admin permission. "
+            "Ordinary checks run automatically on PR updates.",
         )
         return {}
     pr = api.request("GET", f"pulls/{number}")
@@ -194,10 +193,7 @@ def prepare(api, event, filters):
         )
         return {}
     status(api, sha, ORDINARY, "pending", "Ordinary CI requested")
-    if heavy:
-        status(api, sha, HEAVY, "pending", "Heavy CI requested by a repository writer")
-    elif not any(selected[group] for group in GROUPS if group != "docs"):
-        status(api, sha, HEAVY, "success", "No heavy CI paths changed")
+    status(api, sha, HEAVY, "pending", "Heavy CI requested by a repository writer")
     comment(
         api,
         number,
@@ -210,12 +206,11 @@ def prepare(api, event, filters):
         "number": number,
         "sha": sha,
         "base_sha": base_sha,
-        "run_heavy": heavy,
         **selected,
     }
 
 
-def report(api, *, sha, number, heavy, ordinary_result, heavy_result):
+def report(api, *, sha, number, ordinary_result, heavy_result):
     if not SHA.fullmatch(sha):
         raise ValueError("Expected the authorized commit SHA")
     # Concurrent requests for the same SHA can finish out of order. An older
@@ -225,9 +220,7 @@ def report(api, *, sha, number, heavy, ordinary_result, heavy_result):
         latest.setdefault(item["context"], item)
         if ORDINARY in latest and HEAVY in latest:
             break
-    results = {ORDINARY: ordinary_result}
-    if heavy:
-        results[HEAVY] = heavy_result
+    results = {ORDINARY: ordinary_result, HEAVY: heavy_result}
     reported = []
     for context, result in results.items():
         if not owns_status(latest.get(context, {})):
@@ -266,7 +259,6 @@ def main():
             GitHub(),
             sha=os.environ["HEAD_SHA"],
             number=int(os.environ["PR_NUMBER"]),
-            heavy=os.environ["RUN_HEAVY"] == "true",
             ordinary_result=os.environ.get("ORDINARY_RESULT", ""),
             heavy_result=os.environ.get("HEAVY_RESULT", ""),
         )

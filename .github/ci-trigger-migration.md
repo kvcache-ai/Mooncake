@@ -6,7 +6,7 @@ to preserve hardware CI.
 
 | Old entry point | Replacement |
 | --- | --- |
-| `run-ci` label or PR review approval | Ordinary CI remains automatic; comment `/ci heavy` or `/ci all` for heavy CI. `/ci` is an optional ordinary-only run. |
+| `run-ci` label or PR review approval | Ordinary CI remains automatic; a repository writer comments `/ci` for path-selected tasks or `/ci all` for every task. |
 | `run-e2e-ci` label | In the upstream repository, open **E2E CI**, select **Run workflow**, and leave the branch set to `main`. |
 | `run-hygon-ci` label | In the upstream repository, open **Hygon HCU Build & Test**, select **Run workflow**, and leave the branch set to `main`. |
 
@@ -23,11 +23,10 @@ the **Conversation** tab (not an inline code-review comment):
 
 | Command | Who may request it | Work performed |
 | --- | --- | --- |
-| `/ci` | Anyone who can comment on the PR | Optional ordinary-only run, plus the Sphinx build when docs paths changed. |
-| `/ci heavy` | A user with effective repository Write, Maintain, or Admin permission | Ordinary checks first, then the heavy groups selected by changed paths. |
+| `/ci` | A user with effective repository Write, Maintain, or Admin permission | Ordinary checks first, then documentation and heavy groups selected by changed paths. |
 | `/ci all` | A user with effective repository Write, Maintain, or Admin permission | Ordinary checks, Sphinx, and every heavy group, regardless of paths. |
 
-Commands must occupy the whole comment. `/ci heavy` and `/ci all` query the
+Commands must occupy the whole comment. Both `/ci` and `/ci all` query the
 comment author's live repository permissions, including access granted through
 teams and custom roles. Organization membership or PR author association alone
 does not authorize heavy CI. An unauthorized request receives a comment and
@@ -43,9 +42,9 @@ lists conservatively select every group.
 
 These commands replace the review/label approval entry points for heavy CI.
 Each new PR commit automatically starts ordinary CI; heavy CI needs a new writer
-comment for the new revision. `/ci` remains available for an additional ordinary
-run, but is not needed to start the automatic checks. `ci-main.yml` handles both
-automatic PR checks and `main` / `release/**` push builds, retaining the workflow
+comment for the new revision. No comment is needed to start the automatic
+ordinary checks. `ci-main.yml` handles both automatic PR checks and
+`main` / `release/**` push builds, retaining the workflow
 name used by E2E to locate wheel artifacts. Both entry points call the same
 `ci.yml` execution workflow; test steps are not duplicated.
 Nightly, release, DCO, and hardware workflows retain their own triggers.
@@ -70,9 +69,9 @@ Automatic PR runs publish an **Automatic Ordinary CI** check on the PR merge
 revision. The comment reporter publishes the **Ordinary CI** and **Heavy CI**
 commit statuses on the tested head SHA, with a link to the workflow attempt.
 The comment-only Ordinary CI status is supplemental: it cannot replace the
-automatic merge-revision check. An ordinary request
-cannot mark heavy CI successful for source changes. If no heavy paths changed,
-the trusted handler marks Heavy CI successful without allocating heavy jobs.
+automatic merge-revision check. Both commands report ordinary and heavy results.
+When `/ci` selects no heavy groups, Heavy CI succeeds after the ordinary checks
+pass, without allocating heavy jobs.
 Runs finishing out of order cannot overwrite status contexts claimed by newer
 requests. Results for an old SHA never satisfy checks for a new head SHA.
 
@@ -91,16 +90,16 @@ requests. Results for an old SHA never satisfy checks for a new head SHA.
    explicit Heavy CI status for the PR head. Ensure its expected source matches
    the GitHub Actions token that posts it. When no heavy paths changed, `/ci`
    records a no-heavy-work success without allocating heavy jobs.
-4. Verify on a test PR: automatic ordinary checks on opening and pushing, an
-   external `/ci`, a rejected external `/ci heavy`, an accepted writer
-   `/ci heavy`, `/ci all`, and a new commit after a passed run. Confirm that
+4. Verify on a test PR: automatic ordinary checks on opening and pushing,
+   rejected external `/ci` and `/ci all` requests, accepted writer `/ci` and
+   `/ci all` requests, and a new commit after a passed run. Confirm that
    the new commit starts ordinary checks but requires a fresh heavy request.
 
 The native fork approval policy still applies to workflows triggered by PR
-events. This comment entry point intentionally allows anyone who can comment
-to request ordinary checks, so it must enforce its own execution isolation and
-resource limits. A command must never accept arbitrary shell commands, runner
-labels, workflow paths, or credentials from the comment.
+events. Both comment commands require effective repository write access and
+keep authorization separate from the execution of PR code. A command must never
+accept arbitrary shell commands, runner labels, workflow paths, or credentials
+from the comment.
 
 ## Hardware and metadata workflows
 
