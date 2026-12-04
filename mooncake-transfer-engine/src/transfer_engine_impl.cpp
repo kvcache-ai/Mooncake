@@ -45,6 +45,17 @@
 namespace mooncake {
 
 namespace {
+struct RpcSocketGuard {
+    explicit RpcSocketGuard(int& fd) : fd(fd) {}
+    RpcSocketGuard(const RpcSocketGuard&) = delete;
+    RpcSocketGuard& operator=(const RpcSocketGuard&) = delete;
+
+    int& fd;
+    ~RpcSocketGuard() {
+        if (fd >= 0) close(fd);
+    }
+};
+
 bool overlapWithRegion(uintptr_t addr, uint64_t length, void* region_addr,
                        uint64_t region_length) {
     return overlap(reinterpret_cast<void*>(addr), length, region_addr,
@@ -116,6 +127,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
     TransferMetadata::RpcMetaDesc desc;
+    RpcSocketGuard rpc_socket_guard{desc.sockfd};
     std::string rpc_binding_method;
 
     if (!setFilesLimit()) {
@@ -220,7 +232,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
-        std::make_shared<MultiTransport>(metadata_, local_server_name_);
+        std::make_unique<MultiTransport>(metadata_, local_server_name_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -561,8 +573,9 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 int TransferEngineImpl::freeEngine() {
     if (metadata_) {
         metadata_->removeRpcMetaEntry(local_server_name_);
-        metadata_.reset();
     }
+    multi_transports_.reset();
+    metadata_.reset();
     return 0;
 }
 

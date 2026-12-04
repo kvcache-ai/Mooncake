@@ -49,6 +49,12 @@ name used by E2E to locate wheel artifacts. Both entry points call the same
 `ci.yml` execution workflow; test steps are not duplicated.
 Nightly, release, DCO, and hardware workflows retain their own triggers.
 
+Merge queue support from #6091 is retained in `ci-main.yml`: `merge_group`
+events automatically run ordinary checks and path-selected heavy jobs. Path
+selection and changed-line checks compare the group's recorded base and head,
+covering every queued PR. These queue runs are separate from the writer-approved
+comment runs on individual PR heads.
+
 ### Revision and permission boundaries
 
 `ci-comment.yml` loads the handler and path rules from its own default-branch
@@ -74,6 +80,9 @@ When `/ci` selects no heavy groups, Heavy CI succeeds after the ordinary checks
 pass, without allocating heavy jobs.
 Runs finishing out of order cannot overwrite status contexts claimed by newer
 requests. Results for an old SHA never satisfy checks for a new head SHA.
+Merge queue runs publish Automatic Ordinary CI and a Heavy CI status on the
+queue head SHA as well. Their status-reporting job runs only for `merge_group`,
+uses no checkout, and cannot mark a PR head approved by reusing a queue result.
 
 ### One-time repository setup
 

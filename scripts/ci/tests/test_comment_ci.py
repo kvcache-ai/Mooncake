@@ -339,6 +339,35 @@ class MainPushTest(unittest.TestCase):
         self.assertEqual(selected["base_sha"], HEAD)
         self.assertTrue(all(selected[group] for group in CI.GROUPS))
 
+    def test_merge_group_uses_its_recorded_base_and_head(self):
+        with patch.object(
+            CI.subprocess,
+            "check_output",
+            return_value=b"mooncake-common/first.cpp\0docs/second.rst\0",
+        ) as diff:
+            selected = CI.prepare_push(
+                {"merge_group": {"head_sha": HEAD, "base_sha": BASE}}, FILTERS
+            )
+        self.assertEqual(
+            diff.call_args.args[0],
+            ["git", "diff", "--name-only", "--no-renames", "-z", BASE, HEAD],
+        )
+        self.assertEqual(selected["sha"], HEAD)
+        self.assertEqual(selected["base_sha"], BASE)
+        self.assertTrue(selected["src"])
+        self.assertTrue(selected["docs"])
+
+    def test_merge_group_never_falls_back_to_a_branch_or_head_parent(self):
+        for base in ("0" * 40, "main", ""):
+            with self.subTest(base=base), patch.object(
+                CI.subprocess, "check_output"
+            ) as diff:
+                with self.assertRaises(ValueError):
+                    CI.prepare_push(
+                        {"merge_group": {"head_sha": HEAD, "base_sha": base}}, FILTERS
+                    )
+                diff.assert_not_called()
+
     def test_push_workflow_preserves_the_e2e_artifact_lookup(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci-main.yml").read_text())
         self.assertEqual(workflow["name"], "Build & Test (Linux)")
@@ -350,12 +379,13 @@ class MainPushTest(unittest.TestCase):
                     "branches": ["main", "release/**"],
                     "types": ["opened", "synchronize", "reopened"],
                 },
+                "merge_group": {"types": ["checks_requested"], "branches": ["main"]},
             },
         )
         self.assertEqual(workflow["jobs"]["ci"]["uses"], "./.github/workflows/ci.yml")
         self.assertEqual(
             workflow["jobs"]["ci"]["with"]["run_heavy"],
-            "${{ github.event_name == 'push' }}",
+            "${{ github.event_name != 'pull_request' }}",
         )
 
 
@@ -372,9 +402,14 @@ class AutomaticPRTest(unittest.TestCase):
         )
         jobs = self.workflow["jobs"]
         selector = jobs["select"]
-        self.assertEqual(selector["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(
+            selector["steps"][0]["with"]["ref"],
+            "${{ github.event.merge_group.head_sha || github.sha }}",
+        )
         self.assertFalse(selector["steps"][0]["with"]["persist-credentials"])
-        self.assertEqual(selector["steps"][-1]["if"], "github.event_name == 'push'")
+        self.assertEqual(
+            selector["steps"][-1]["if"], "github.event_name != 'pull_request'"
+        )
         path_filter = next(s for s in selector["steps"] if s.get("id") == "filter")
         self.assertEqual(path_filter["if"], "github.event_name == 'pull_request'")
         self.assertEqual(path_filter["with"]["filters"], ".github/ci-paths.json")
@@ -384,10 +419,22 @@ class AutomaticPRTest(unittest.TestCase):
             "github.event.pull_request.base.sha", selector["outputs"]["base_sha"]
         )
         self.assertEqual(
-            jobs["ci"]["with"]["run_heavy"], "${{ github.event_name == 'push' }}"
+            jobs["ci"]["with"]["run_heavy"],
+            "${{ github.event_name != 'pull_request' }}",
         )
         for job in jobs.values():
             self.assertNotIn("secrets", job)
+        reporter = jobs["queue-heavy-result"]
+        self.assertEqual(
+            reporter["if"], "github.event_name == 'merge_group' && always()"
+        )
+        self.assertEqual(reporter["permissions"], {"statuses": "write"})
+        self.assertTrue(
+            all(
+                s.get("uses", "").startswith("actions/github-script@")
+                for s in reporter["steps"]
+            )
+        )
         self.assertEqual(
             self.workflow["concurrency"]["cancel-in-progress"],
             "${{ github.event_name != 'push' }}",
@@ -398,7 +445,7 @@ class AutomaticPRTest(unittest.TestCase):
         # This PR check must be distinct from the optional comment-run status,
         # which is written on the head SHA and must not override a merge test.
         self.assertNotEqual(gate["name"], CI.ORDINARY)
-        self.assertEqual(gate["if"], "github.event_name == 'pull_request' && always()")
+        self.assertEqual(gate["if"], "github.event_name != 'push' && always()")
         script = gate["steps"][0]["run"]
         for result, ordinary, passed in (
             ("success", "success", True),

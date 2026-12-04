@@ -11,7 +11,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 class CodeFormatBaseTests(unittest.TestCase):
-    def run_format_step(self, base_sha):
+    def run_format_step(self, base_sha, *, repo_root=REPO_ROOT):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         steps = workflow["jobs"]["fast-checks"]["steps"]
         resolve_step = next(
@@ -36,7 +36,7 @@ class CodeFormatBaseTests(unittest.TestCase):
                 **os.environ,
                 "GITHUB_ENV": str(github_env),
                 "GIT_DIR": subprocess.check_output(
-                    ["git", "rev-parse", "--absolute-git-dir"], cwd=REPO_ROOT, text=True
+                    ["git", "rev-parse", "--absolute-git-dir"], cwd=repo_root, text=True
                 ).strip(),
                 "GIT_NO_LAZY_FETCH": "1",
                 **{
@@ -91,6 +91,38 @@ class CodeFormatBaseTests(unittest.TestCase):
         for base_sha in ("main", "a" * 40, "main; echo injected"):
             with self.subTest(base_sha=base_sha), self.assertRaises(AssertionError):
                 self.run_format_step(base_sha)
+
+    def test_merge_group_checks_changes_from_every_queued_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=CI Test",
+                        "-c",
+                        "user.email=ci@example.com",
+                        *args,
+                    ],
+                    cwd=root,
+                    text=True,
+                ).strip()
+
+            git("init", "--quiet")
+            git("commit", "--quiet", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            for name in ("first.py", "second.py"):
+                (root / name).write_text("pass\n")
+                git("add", name)
+                git("commit", "--quiet", "-m", name)
+
+            selected_base = self.run_format_step(base, repo_root=root)
+            self.assertEqual(
+                git("diff", "--name-only", f"{selected_base}...HEAD").splitlines(),
+                ["first.py", "second.py"],
+            )
 
 
 if __name__ == "__main__":

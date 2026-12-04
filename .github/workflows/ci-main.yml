@@ -11,6 +11,9 @@ on:
       - main
       - release/**
     types: [opened, synchronize, reopened]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
 
 permissions:
   contents: read
@@ -36,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.merge_group.head_sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       # Keep PR checks on the merge revision, with the same path filtering and
@@ -46,8 +49,8 @@ jobs:
         id: filter
         with:
           filters: .github/ci-paths.json
-      - name: Select changed paths on the trusted branch
-        if: github.event_name == 'push'
+      - name: Select changed paths for branch or merge queue builds
+        if: github.event_name != 'pull_request'
         id: select
         run: python3 scripts/ci/comment_ci.py push
 
@@ -57,7 +60,7 @@ jobs:
     with:
       checkout_ref: ${{ needs.select.outputs.sha }}
       base_sha: ${{ needs.select.outputs.base_sha }}
-      run_heavy: ${{ github.event_name == 'push' }}
+      run_heavy: ${{ github.event_name != 'pull_request' }}
       src: ${{ needs.select.outputs.src == 'true' }}
       tent: ${{ needs.select.outputs.tent == 'true' }}
       store_rs: ${{ needs.select.outputs.store_rs == 'true' }}
@@ -66,7 +69,7 @@ jobs:
 
   ordinary-result:
     name: Automatic Ordinary CI
-    if: github.event_name == 'pull_request' && always()
+    if: github.event_name != 'push' && always()
     needs: ci
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -78,3 +81,29 @@ jobs:
         run: |
           test "$RESULT" = success
           test "$ORDINARY_RESULT" = success
+
+  queue-heavy-result:
+    name: Report merge queue heavy result
+    if: github.event_name == 'merge_group' && always()
+    needs: ci
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+    steps:
+      # Queue commits have a different SHA from the PR head approved by /ci.
+      # Report their own required status without executing any checked-out code.
+      - uses: actions/github-script@v7
+        env:
+          RESULT: ${{ needs.ci.result }}
+          HEAVY_RESULT: ${{ needs.ci.outputs.heavy_result }}
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.payload.merge_group.head_sha,
+              context: 'Heavy CI',
+              state: process.env.RESULT === 'success' && process.env.HEAVY_RESULT === 'success' ? 'success' : 'failure',
+              description: 'Merge queue heavy CI result',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });

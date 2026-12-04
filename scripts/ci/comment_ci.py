@@ -90,8 +90,13 @@ def can_run_heavy(api, username):
 
 
 def prepare_push(event, filters):
-    """Preserve trusted main/release push builds and their hardware artifacts."""
-    sha, before = event["after"], event["before"]
+    """Select the full recorded range for branch pushes and merge groups."""
+    if "merge_group" in event:
+        sha, before = event["merge_group"]["head_sha"], event["merge_group"]["base_sha"]
+        if before == "0" * 40:
+            raise ValueError("Expected an existing merge group base commit")
+    else:
+        sha, before = event["after"], event["before"]
     if not SHA.fullmatch(sha) or sha == "0" * 40 or not SHA.fullmatch(before):
         raise ValueError("Expected immutable push revisions")
     if before == "0" * 40:
