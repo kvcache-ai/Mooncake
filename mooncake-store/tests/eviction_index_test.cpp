@@ -84,6 +84,14 @@ class LeaseEvictionIndexTest : public ::testing::Test {
             ResolvedSoftPinRequest{.action = action, .ttl = ttl}, t0_);
     }
 
+    // Under `key`'s write lock, as a put that reports the key's prefix
+    // position does: ranks it `age` older than its lease.
+    void SetEvictionAge(const std::string& key, milliseconds age) {
+        auto guard = ns_.objects.Write(key);
+        ASSERT_TRUE(guard.has_value());
+        guard->metadata().eviction_age = age;
+    }
+
     // Under `key`'s write lock, as a task that copies the replica does: pins
     // the `index`-th replica (Replica::Pin), or drops the last pin taken on it.
     void Hold(const std::string& key, size_t index = 0) {
@@ -175,6 +183,16 @@ TEST_F(LeaseEvictionIndexTest, WalksKeysOldestLeaseFirstUpToNow) {
               (std::vector<std::string>{"early", "middle"}));
     EXPECT_EQ(DueKeys(t0_ + seconds(6)),
               (std::vector<std::string>{"early", "middle", "late"}));
+}
+
+TEST_F(LeaseEvictionIndexTest, AnEvictionAgeMakesAKeyDueEarlier) {
+    Publish("shallow", t0_ + seconds(10));
+    Publish("deep", t0_ + seconds(10));
+    SetEvictionAge("deep", milliseconds(seconds(8)));
+
+    EXPECT_EQ(DueKeys(t0_ + seconds(3)), std::vector<std::string>{"deep"});
+    EXPECT_EQ(DueKeys(t0_ + seconds(11)),
+              (std::vector<std::string>{"deep", "shallow"}));
 }
 
 TEST_F(LeaseEvictionIndexTest, KeysInOneBucketShareARank) {
@@ -501,6 +519,17 @@ TEST_F(SoftPinDeferringIndexTest, ASoftPinnedKeyIsDueOnceItsSoftPinRunsOut) {
               (std::vector<std::string>{"plain", "pinned"}));
     EXPECT_EQ(DueKeys(t0_ + seconds(21)),
               (std::vector<std::string>{"plain", "pinned", "leased"}));
+}
+
+// An eviction age moves only the lease, so a soft pin still holds the key
+// until it runs out.
+TEST_F(SoftPinDeferringIndexTest, AnEvictionAgeDoesNotShortenASoftPin) {
+    Publish("deep", t0_);
+    SoftPin("deep", SoftPinAction::ENABLE, milliseconds(seconds(10)));
+    SetEvictionAge("deep", milliseconds(seconds(30)));
+
+    EXPECT_TRUE(DueKeys(t0_ + seconds(9)).empty());
+    EXPECT_EQ(DueKeys(t0_ + seconds(11)), std::vector<std::string>{"deep"});
 }
 
 // Enabling, changing and dropping a soft pin all happen under the key's write

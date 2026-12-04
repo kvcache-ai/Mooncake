@@ -32,6 +32,7 @@ TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {
     config.per_key_preferred_hca_names =
         std::vector<std::vector<std::string>>{{"mlx5_1"}};
     config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
+    config.prefix_positions = std::vector<uint64_t>{4096};
     auto decoded = round_trip(config);
     ASSERT_TRUE(decoded);
     const auto& actual = std::get<3>(*decoded);
@@ -40,6 +41,7 @@ TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {
     EXPECT_EQ(actual.per_key_preferred_hca_names,
               config.per_key_preferred_hca_names);
     EXPECT_EQ(actual.residency_affinity_ids, config.residency_affinity_ids);
+    EXPECT_EQ(actual.prefix_positions, config.prefix_positions);
 
     ReplicateConfig empty;
     empty.residency_affinity_ids = std::vector<std::string>{};

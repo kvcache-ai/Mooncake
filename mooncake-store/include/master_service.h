@@ -1685,6 +1685,14 @@ class MasterService {
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
+    const double eviction_age_ms_per_prefix_token_;
+
+    std::chrono::milliseconds PrefixEvictionAge(
+        const ReplicateConfig& config) const {
+        return std::chrono::milliseconds(
+            static_cast<int64_t>(static_cast<double>(config.PrefixPosition()) *
+                                 eviction_age_ms_per_prefix_token_));
+    }
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the

@@ -139,6 +139,8 @@ struct ObjectMetadata {
 
     // Committed attribution only; protected by the key's lock.
     std::string session_id;
+    // Age eviction adds when ranking this object; protected by the key's lock.
+    std::chrono::milliseconds eviction_age{0};
     struct PendingSessionTag {
         std::string session_id;
         std::unordered_set<ReplicaID> eligible_replica_ids;

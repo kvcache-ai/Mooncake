@@ -112,9 +112,9 @@ class LeaseEvictionIndex final : public EvictionIndex {
         const route::SlotEvictionState& state) const;
 
     static uint16_t ShardForGroupLease(const Lease* group_lease);
-    // The bucket `metadata` is due in: its lease's, or, with
-    // `defer_until_soft_pin_expiry`, its soft pin's if that is later and the
-    // key is on its own.
+    // The bucket `metadata` is due in: its lease's, moved earlier by its
+    // prefix eviction age, or, with `defer_until_soft_pin_expiry`, its soft
+    // pin's if that is later and the key is on its own.
     [[nodiscard]] Rank RankOf(const ObjectMetadata& metadata) const;
     // Cursor::StillAt for either cursor.
     [[nodiscard]] bool StillFiledAt(const route::WriteGuard& guard,

@@ -1115,7 +1115,10 @@ bool LeaseEvictionIndex::StillFiledAt(const route::WriteGuard& guard,
 }
 
 Rank LeaseEvictionIndex::RankOf(const ObjectMetadata& metadata) const {
-    Clock::time_point deadline = metadata.EvictionDeadline();
+    // A soft pin still holds the object until it expires, so the prefix age
+    // moves only the lease deadline.
+    Clock::time_point deadline =
+        metadata.EvictionDeadline() - metadata.eviction_age;
     if (options_.defer_until_soft_pin_expiry && !metadata.IsGrouped()) {
         // One that ran out may not be cleared yet; it is in the past then,
         // so it delays nothing past the walk at `now` that meets the key.
