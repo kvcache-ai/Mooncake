@@ -132,6 +132,27 @@ TEST_F(PosixFileTest, VectorizedRead) {
     EXPECT_EQ(posix_file.get_error_code(), ErrorCode::OK);
 }
 
+TEST_F(PosixFileTest, VectorReadAtEofPreservesByteOrder) {
+    const std::string content = "0123456789abcdefghijklmnopqrstuvwxyz";
+    ASSERT_EQ(ftruncate(test_fd, 0), 0);
+    ASSERT_EQ(pwrite(test_fd, content.data(), content.size(), 0),
+              static_cast<ssize_t>(content.size()));
+    PosixFile posix_file(test_filename, test_fd);
+    test_fd = -1;
+
+    char first[6], second[6], third[6];
+    iovec buffers[] = {{first, sizeof(first)},
+                       {second, sizeof(second)},
+                       {third, sizeof(third)}};
+    const size_t offset = content.size() - 9;
+    auto result = posix_file.vector_read(buffers, 3, offset);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, 9u);
+    EXPECT_EQ(std::string(first, sizeof(first)) + std::string(second, 3),
+              content.substr(offset));
+    EXPECT_EQ(posix_file.get_error_code(), ErrorCode::OK);
+}
+
 // Test error cases
 TEST_F(PosixFileTest, ErrorCases) {
     // Test invalid file descriptor

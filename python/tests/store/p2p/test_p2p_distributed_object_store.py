@@ -14,6 +14,7 @@ from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+from mooncake.engine import TransferEngine
 from mooncake.store import MooncakeDistributedStore
 
 
@@ -26,7 +27,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
             logging.error("This test requires a P2P Store wheel")
             raise RuntimeError("This test requires a P2P Store wheel")
 
-    def new_store(self, local_buffer_size=16 << 20):
+    def new_store(self, local_buffer_size=16 << 20, **options):
         store = MooncakeDistributedStore()
 
         def close():
@@ -37,7 +38,7 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
 
         self.addCleanup(close)
         result = store.setup_p2p_real_client(
-            local_buffer_size=local_buffer_size, **self.setup_options
+            local_buffer_size=local_buffer_size, **(self.setup_options | options)
         )
         if result != 0:
             logging.error("P2P Store setup failed: return code %s", result)
@@ -96,6 +97,34 @@ class TestP2PDistributedObjectStore(unittest.TestCase):
         self.assertEqual(store.put(key, value), 0)
         self.assertEqual(store.get(key), value)
         self.assertEqual(store.get_size(key), len(value))
+
+    def test_explicit_none_keeps_the_default_engine_path_working(self):
+        store = self.new_store(engine=None)
+        key = self.key("none_engine")
+        value = b"self-owned\x00engine"
+        self.assertEqual(store.put(key, value), 0)
+        self.assertEqual(store.get(key), value)
+
+    def test_borrowed_engine_remains_usable_after_store_close(self):
+        owner = TransferEngine()
+        self.assertEqual(
+            owner.initialize(
+                "127.0.0.1:0", self.setup_options["metadata_server"], "tcp", ""
+            ),
+            0,
+        )
+        store = self.new_store(engine=owner.get_engine())
+        try:
+            key = self.key("borrowed_engine")
+            value = b"borrowed\x00engine"
+            self.assertEqual(store.put(key, value), 0)
+            self.assertEqual(store.get(key), value)
+        finally:
+            self.assertEqual(store.close(), 0)
+        region = ctypes.create_string_buffer(4096)
+        address = ctypes.addressof(region)
+        self.assertEqual(owner.register_memory(address, len(region)), 0)
+        self.assertEqual(owner.unregister_memory(address), 0)
 
     def test_close_and_setup_again(self):
         before = self.key("before_close")
