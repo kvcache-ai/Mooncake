@@ -651,6 +651,38 @@ if(STORE_USE_K8S_LEASE)
 endif()
 
 # Sources used only by Store clients and the complete mooncake_store library.
+option(STORE_USE_KV_CODEC "Enable explicit host KV block Store APIs" OFF)
+option(STORE_USE_QAT "Enable Intel qatlib for host KV blocks" OFF)
+if(STORE_USE_KV_CODEC OR STORE_USE_QAT)
+  find_package(ZLIB REQUIRED)
+  add_library(mooncake_kv_codec STATIC kv_block_codec.cpp)
+  set_target_properties(mooncake_kv_codec PROPERTIES POSITION_INDEPENDENT_CODE
+                                                     ON)
+  target_include_directories(mooncake_kv_codec
+                             PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+  target_link_libraries(mooncake_kv_codec PRIVATE ZLIB::ZLIB)
+  if(BUILD_UNIT_TESTS)
+    add_executable(store_kv_codec_test ../tests/kv_block_codec_test.cpp)
+    target_link_libraries(store_kv_codec_test PRIVATE mooncake_kv_codec
+                                                      ZLIB::ZLIB)
+    add_test(NAME store_kv_codec_test COMMAND store_kv_codec_test)
+  endif()
+  if(STORE_USE_QAT)
+    find_path(QAT_INCLUDE_DIR cpa.h PATH_SUFFIXES qat REQUIRED)
+    find_path(
+      QAT_DC_INCLUDE_DIR cpa_dc.h
+      HINTS ${QAT_INCLUDE_DIR}
+      PATH_SUFFIXES dc REQUIRED)
+    find_library(QAT_LIBRARY qat REQUIRED)
+    find_library(QAT_USDM_LIBRARY usdm REQUIRED)
+    target_sources(mooncake_kv_codec PRIVATE kv_qat.cpp)
+    target_compile_definitions(mooncake_kv_codec PRIVATE MOONCAKE_STORE_QAT)
+    target_include_directories(mooncake_kv_codec PRIVATE ${QAT_INCLUDE_DIR}
+                                                         ${QAT_DC_INCLUDE_DIR})
+    target_link_libraries(mooncake_kv_codec PRIVATE ${QAT_LIBRARY}
+                                                    ${QAT_USDM_LIBRARY})
+  endif()
+endif()
 add_library(mooncake_store_client_objects OBJECT
             ${MOONCAKE_STORE_CLIENT_SOURCES})
 set_target_properties(mooncake_store_client_objects

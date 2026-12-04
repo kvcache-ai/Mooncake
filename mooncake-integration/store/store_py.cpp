@@ -41,11 +41,43 @@
 #include "python_buffer.h"
 #include "store_py_internal.h"
 #include "store/store_key_py.h"
+#ifdef MOONCAKE_STORE_KV_CODEC
+#include "kv_block_codec.h"
+#endif
 
 namespace py = nanobind;
 
 namespace mooncake {
 namespace {
+#ifdef MOONCAKE_STORE_KV_CODEC
+kv::Backend kv_backend(const std::string &name) {
+    if (name == "cpu") return kv::Backend::Cpu;
+    if (name == "qat") return kv::Backend::Qat;
+    throw std::invalid_argument("KV backend must be 'cpu' or 'qat'");
+}
+
+std::string kv_storage_key(const std::string &key) {
+    if (key.empty()) throw std::invalid_argument("KV key must be nonempty");
+    return "__mc_codec__/deflate-raw-v1/" + key;
+}
+
+py::object decode_kv(const std::shared_ptr<BufferHandle> &handle,
+                     kv::Backend backend, size_t max_output) {
+    if (!handle) return py::none();
+    std::string decoded;
+    {
+        py::gil_scoped_release release;
+        if (device::GetAcceleratorRegistry()
+                .RuntimeAccelerators()
+                .FindDeviceForPointer(handle->ptr()))
+            throw std::invalid_argument("get_kv requires a host buffer");
+        decoded = kv::Decode(
+            {static_cast<const char *>(handle->ptr()), handle->size()}, backend,
+            max_output);
+    }
+    return py::bytes(decoded.data(), decoded.size());
+}
+#endif
 
 // A serialized tensor object is laid out as [metadata][payload].  The raw
 // *_tensor_from APIs accept host, pinned-host, and device addresses.  Reading
@@ -390,6 +422,18 @@ inline std::span<const char> contiguous_buffer_span(const Py_buffer &info) {
     }
     return {static_cast<const char *>(info.buf), static_cast<size_t>(info.len)};
 }
+#ifdef MOONCAKE_STORE_KV_CODEC
+std::string encode_kv(py::handle value, kv::Backend backend) {
+    PythonBuffer buffer(value);
+    const auto bytes = contiguous_buffer_span(buffer.view());
+    if (device::GetAcceleratorRegistry()
+            .RuntimeAccelerators()
+            .FindDeviceForPointer(bytes.data()))
+        throw std::invalid_argument("put_kv requires a host buffer");
+    py::gil_scoped_release release;
+    return kv::Encode({bytes.data(), bytes.size()}, backend);
+}
+#endif
 
 void append_tensor_write_buffers(const PyTensorInfo &info,
                                  std::vector<void *> &buffers,
@@ -3135,6 +3179,76 @@ NB_MODULE(_store, m) {
                  return self.store_->alloc_from_mem_pool(size);
              })
         .def("get", &mooncake::MooncakeStorePyWrapper::get)
+#ifdef MOONCAKE_STORE_KV_CODEC
+        .def_static("kv_storage_key", &kv_storage_key, py::arg("key"))
+        .def(
+            "put_kv",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               py::handle value, const std::string &backend) {
+                if (!self.is_client_initialized())
+                    throw std::runtime_error("Store not initialized");
+                auto frame = encode_kv(value, kv_backend(backend));
+                py::gil_scoped_release release;
+                return self.store_->put(kv_storage_key(key), frame,
+                                        ReplicateConfig{});
+            },
+            py::arg("key"), py::arg("value"), py::arg("backend"))
+        .def(
+            "get_kv",
+            [](MooncakeStorePyWrapper &self, const std::string &key,
+               size_t max_output, const std::string &backend) {
+                if (!self.is_client_initialized())
+                    throw std::runtime_error("Store not initialized");
+                auto engine = kv_backend(backend);
+                auto handle = [&] {
+                    py::gil_scoped_release release;
+                    return self.store_->get_buffer(kv_storage_key(key));
+                }();
+                return decode_kv(handle, engine, max_output);
+            },
+            py::arg("key"), py::arg("max_output"), py::arg("backend") = "cpu")
+        .def(
+            "put_kv_batch",
+            [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
+               const std::vector<py::object> &values,
+               const std::string &backend) {
+                if (!self.is_client_initialized())
+                    throw std::runtime_error("Store not initialized");
+                auto engine = kv_backend(backend);
+                if (keys.size() != values.size())
+                    throw std::invalid_argument("KV batch length mismatch");
+                for (auto &key : keys) key = kv_storage_key(key);
+                std::vector<std::string> frames;
+                frames.reserve(values.size());
+                for (const auto &value : values)
+                    frames.push_back(encode_kv(value, engine));
+                std::vector<std::span<const char>> slices;
+                for (const auto &frame : frames) slices.emplace_back(frame);
+                py::gil_scoped_release release;
+                return self.store_->put_batch(keys, slices, ReplicateConfig{});
+            },
+            py::arg("keys"), py::arg("values"), py::arg("backend"))
+        .def(
+            "get_kv_batch",
+            [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
+               size_t max_output, const std::string &backend) {
+                if (!self.is_client_initialized())
+                    throw std::runtime_error("Store not initialized");
+                auto engine = kv_backend(backend);
+                for (auto &key : keys) key = kv_storage_key(key);
+                auto handles = [&] {
+                    py::gil_scoped_release release;
+                    return self.store_->batch_get_buffer(keys);
+                }();
+                if (handles.size() != keys.size())
+                    throw std::runtime_error("KV batch read failed");
+                py::list result;
+                for (const auto &handle : handles)
+                    result.append(decode_kv(handle, engine, max_output));
+                return result;
+            },
+            py::arg("keys"), py::arg("max_output"), py::arg("backend") = "cpu")
+#endif
         .def("get_batch", &mooncake::MooncakeStorePyWrapper::get_batch)
         .def("get_offload_rpc_read_count",
              [](MooncakeStorePyWrapper &self) -> int64_t {
