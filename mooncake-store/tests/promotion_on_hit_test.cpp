@@ -874,7 +874,8 @@ TEST_F(PromotionOnHitTest, RemoveDuringPromotion) {
     EXPECT_EQ(notify.error(), ErrorCode::OBJECT_NOT_FOUND);
 
     // Wait for the reaper; it must tolerate the missing metadata entry
-    // (the source replica whose ReplicaPin is being released is already gone).
+    // (the source replica whose ReplicaBusyGuard is being released is already
+    // gone).
     // 3s for CI-safe margin over the 1s release timeout.
     std::this_thread::sleep_for(std::chrono::seconds(3));
 

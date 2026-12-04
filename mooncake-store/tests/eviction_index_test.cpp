@@ -84,8 +84,9 @@ class LeaseEvictionIndexTest : public ::testing::Test {
             ResolvedSoftPinRequest{.action = action, .ttl = ttl}, t0_);
     }
 
-    // Under `key`'s write lock, as a task that copies the replica does: pins
-    // the `index`-th replica (Replica::Pin), or drops the last pin taken on it.
+    // Under `key`'s write lock, as a task that copies the replica does: marks
+    // the `index`-th replica busy (Replica::AcquireBusy), or drops the last
+    // busy guard taken on it.
     void Hold(const std::string& key, size_t index = 0) {
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
@@ -94,14 +95,14 @@ class LeaseEvictionIndexTest : public ::testing::Test {
         Replica* replica =
             metadata.GetReplicaByID(metadata.GetAllReplicas()[index].id());
         ASSERT_NE(replica, nullptr);
-        pins_[{key, index}].push_back(replica->Pin());
+        busy_guards_[{key, index}].push_back(replica->AcquireBusy());
     }
     void LetGo(const std::string& key, size_t index = 0) {
         auto guard = ns_.objects.Write(key);
         ASSERT_TRUE(guard.has_value());
-        auto& pins = pins_[{key, index}];
-        ASSERT_FALSE(pins.empty());
-        pins.pop_back();  // unpins before the guard goes
+        auto& guards = busy_guards_[{key, index}];
+        ASSERT_FALSE(guards.empty());
+        guards.pop_back();  // releases busy guard before the write guard goes
     }
 
     // An entry a walk handed out, with its keys copied off the cursor.
@@ -147,8 +148,9 @@ class LeaseEvictionIndexTest : public ::testing::Test {
         std::make_shared<OffsetBufferAllocator>(
             "segment", 0x100000000ULL, 64 * 1024 * 1024, "segment", "tcp");
     metadata::Namespace ns_;
-    // The pins Hold took, by key and replica index.
-    std::map<std::pair<std::string, size_t>, std::vector<ReplicaPin>> pins_;
+    // The busy guards Hold took, by key and replica index.
+    std::map<std::pair<std::string, size_t>, std::vector<ReplicaBusyGuard>>
+        busy_guards_;
 };
 
 TEST_F(LeaseEvictionIndexTest, FilesOnlyObjectsEvictionCanTakeMemoryFrom) {
@@ -403,8 +405,9 @@ TEST_F(LeaseEvictionIndexTest, AMemberReplacedInPlaceStaysInItsGroup) {
 
 // --- Memory a task holds -----------------------------------------------------
 
-// A task that copies a replica (an offload, a replication, a move) pins it
-// (ReplicaPin) under the key's write lock and drops the pin under another,
+// A task that copies a replica (an offload, a replication, a move) marks it
+// busy (ReplicaBusyGuard) under the key's write lock and drops it under
+// another,
 // the task itself living in the key's state. The key leaves
 // the index while it has no memory left that nothing holds, and is filed by
 // its lease again once some is let go. A write that changes nothing in

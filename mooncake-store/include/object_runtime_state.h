@@ -39,7 +39,7 @@ struct ReplicationTask {
     uint64_t dynamic_replication_version_epoch{0};
     bool durable_cleanup_pending{false};
     std::optional<ReplicaID> existing_move_target{};
-    ReplicaPin source_pin{};
+    ReplicaBusyGuard source_busy_guard{};
 };
 
 struct OffloadingTask {
@@ -50,8 +50,9 @@ struct OffloadingTask {
     // offload is pushed once per completed MEMORY replica and those
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
-    // RAII pin on the source MEMORY replica; auto-unpins when erased.
-    ReplicaPin source_pin{};
+    // Transient busy guard on the source MEMORY replica; auto-releases when
+    // erased.
+    ReplicaBusyGuard source_busy_guard{};
     std::optional<uint64_t> weight_operation_id;
 };
 
@@ -129,8 +130,9 @@ struct PromotionTask {
     // SSD prefetch admission. NotifyPromotionSuccess grants a read lease
     // so the promoted replica survives until the follow-up get.
     bool from_prefetch{false};
-    // RAII pin on the source LOCAL_DISK replica; auto-unpins when erased.
-    ReplicaPin source_pin{};
+    // Transient busy guard on the source LOCAL_DISK replica; auto-releases
+    // when erased.
+    ReplicaBusyGuard source_busy_guard{};
 };
 
 }  // namespace mooncake

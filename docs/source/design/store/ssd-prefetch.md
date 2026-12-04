@@ -157,7 +157,7 @@ flowchart TD
     G -- no --> X5[INVALID_PARAMS]
     G -- yes --> H{promotion_in_flight<br/>queue limit?}
     H -- full --> X6[KEYS_ULTRA_LIMIT]
-    H -- pass --> I[pin source ReplicaPin<br/>emplace PromotionTask from_prefetch=true]
+    H -- pass --> I[acquire source ReplicaBusyGuard<br/>emplace PromotionTask from_prefetch=true]
 ```
 
 - Skips promotion-on-hit's frequency sketch, DRAM watermark gate, and heartbeat

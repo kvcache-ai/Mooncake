@@ -621,16 +621,17 @@ TEST_F(EvictorTest, AKeyWhoseMemoryIsHeldIsLeftOutUntilLetGo) {
     Publish("a", "held", seconds(10));
     Publish("a", "free", seconds(10));
     metadata::Namespace& ns = namespaces_.GetOrCreate(TenantId("a"));
-    ReplicaPin pin;
+    ReplicaBusyGuard busy_guard;
     const auto refcount = [&](bool hold) {
         auto guard = ns.objects.Write("held");
         ASSERT_TRUE(guard.has_value());
         Replica* replica = guard->metadata().GetReplicaByID(
             guard->metadata().GetAllReplicas()[0].id());
         if (hold) {
-            pin = replica->Pin();
+            busy_guard = replica->AcquireBusy();
         } else {
-            pin.Reset();  // under the guard, whose release refiles the key
+            busy_guard.Reset();  // under the guard, whose release refiles the
+                                 // key
         }
     };
     const ObjectGoal all{.target_ratio = 1.0, .min_ratio = 1.0};

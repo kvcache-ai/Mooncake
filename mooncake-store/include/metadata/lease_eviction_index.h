@@ -7,7 +7,8 @@
 // A key is filed while it holds an object that is not hard pinned and has a
 // completed memory replica that nothing holds (Replica::is_busy). The tasks
 // that hold a replica (an offload, a replication or a move copying it) keep
-// its ReplicaPin in the key's state, so they take and let go of it under the
+// its ReplicaBusyGuard in the key's state, so they take and let go of it under
+// the
 // key's write lock, and the release of that lock takes the key out once its
 // last such replica is held, and files it again once one is let go. A pin
 // dropped without that lock would leave the key out until its next write. A

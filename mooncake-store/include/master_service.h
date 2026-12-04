@@ -1611,9 +1611,9 @@ class MasterService {
         std::vector<UUID>* mirror_clients = nullptr);
 
     // Cancels the offload task on `object_id`, dropping the task marker
-    // (releasing its source ReplicaPin) along with its mirrors. Returns false
-    // without touching the task if any mirror has already been drained by a
-    // store worker.
+    // (releasing its source ReplicaBusyGuard) along with its mirrors. Returns
+    // false without touching the task if any mirror has already been drained by
+    // a store worker.
     bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
 
