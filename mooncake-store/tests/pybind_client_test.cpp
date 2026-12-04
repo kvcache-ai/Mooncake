@@ -606,6 +606,122 @@ TEST_F(RealClientTest, PosixDfsHostReadsSkipStagingBuffer) {
     EXPECT_EQ(scattered, source);
 }
 
+#if defined(MOONCAKE_TEST_CUDA_H2D) && defined(USE_DFS_CUFILE)
+TEST_F(RealClientTest, CufileDfsDeviceReadsSkipStagingBuffer) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "CUDA device is unavailable";
+    }
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "cufile");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    // cuFile needs O_DIRECT, which tmpfs lacks; MOONCAKE_CUFILE_TEST_DIR can
+    // point the DFS root at a real disk.
+    const char* test_dir = std::getenv("MOONCAKE_CUFILE_TEST_DIR");
+    std::string path_template =
+        std::string(test_dir && *test_dir ? test_dir : "/tmp") +
+        "/mooncake_cufile_dfs_direct_XXXXXX";
+    const char* created = mkdtemp(path_template.data());
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    ASSERT_TRUE(master_.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(1000).build()));
+    master_address_ = master_.master_address();
+    constexpr char kClientAddress[] = "localhost:17826";
+    ASSERT_EQ(
+        py_client_->setup_real(kClientAddress, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                               16 * 1024 * 1024, "tcp", "", master_address_,
+                               nullptr, "", true, ssd_path_),
+        0);
+
+    constexpr size_t kObjectSize = 64 * 1024;
+    const std::string key = "cufile_dfs_direct";
+    std::string source(kObjectSize, '\0');
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<char>((i * 17) % 251);
+    }
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 1;
+    ASSERT_EQ(py_client_->put(key, source, config), 0);
+    ASSERT_EQ(py_client_->batch_replica_clear({key}, kClientAddress).size(), 1);
+    const auto replicas = py_client_->get_replica_desc(key);
+    ASSERT_EQ(replicas.size(), 1);
+    ASSERT_TRUE(replicas.front().is_dfs_replica());
+
+    void* allocation = nullptr;
+    ASSERT_EQ(cudaMalloc(&allocation, 3 * kObjectSize), cudaSuccess);
+    auto free_device = [](void* ptr) { EXPECT_EQ(cudaFree(ptr), cudaSuccess); };
+    std::unique_ptr<void, decltype(free_device)> device_owner(allocation,
+                                                              free_device);
+    char* device = static_cast<char*>(allocation);
+    auto device_bytes = [](const char* ptr, size_t size) {
+        std::string out(size, '\0');
+        EXPECT_EQ(cudaMemcpy(out.data(), ptr, size, cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        return out;
+    };
+
+    // A staging buffer cannot fit the object, so every read below succeeds
+    // only if it lands in the device destination directly.
+    auto client_buffer_allocator =
+        std::move(py_client_->client_buffer_allocator_);
+    py_client_->client_buffer_allocator_ = ClientBufferAllocator::create(4096);
+
+    EXPECT_EQ(py_client_->get_into(key, device, kObjectSize),
+              static_cast<int64_t>(kObjectSize));
+    EXPECT_EQ(device_bytes(device, kObjectSize), source);
+
+    // Duplicate keys with device destinations must not share one read.
+    std::string host(kObjectSize, '\0');
+    const auto batch = py_client_->batch_get_into(
+        {key, key, key}, {device + kObjectSize, host.data(), device},
+        {kObjectSize, kObjectSize, kObjectSize});
+    EXPECT_EQ(batch, std::vector<int64_t>(3, kObjectSize));
+    EXPECT_EQ(device_bytes(device + kObjectSize, kObjectSize), source);
+    EXPECT_EQ(device_bytes(device, kObjectSize), source);
+    EXPECT_EQ(host, source);
+
+    // A device head and a host tail are read in one adapter call.
+    char* head = device + 2 * kObjectSize;
+    constexpr size_t kHeadSize = 12345;
+    std::string tail(kObjectSize - kHeadSize, '\0');
+    const auto multi = py_client_->batch_get_into_multi_buffers(
+        {key}, {{head, tail.data()}}, {{kHeadSize, tail.size()}}, true);
+    EXPECT_EQ(multi, std::vector<int>{static_cast<int>(kObjectSize)});
+    EXPECT_EQ(device_bytes(head, kHeadSize), source.substr(0, kHeadSize));
+    EXPECT_EQ(tail, source.substr(kHeadSize));
+
+    // get_into_ranges sizes its destinations from the registration.
+    ASSERT_EQ(py_client_->register_buffer(device, kObjectSize), 0);
+    constexpr size_t kSrcOffset = 1000;
+    constexpr size_t kWindowSize = 20000;
+    const auto ranged = py_client_->get_into_ranges(
+        {device}, {{key}}, {{{8}}}, {{{kSrcOffset}}}, {{{kWindowSize}}});
+    ASSERT_EQ(ranged.size(), 1);
+    ASSERT_EQ(ranged[0].size(), 1);
+    ASSERT_EQ(ranged[0][0].size(), 1);
+    EXPECT_EQ(ranged[0][0][0], static_cast<int64_t>(kWindowSize));
+    EXPECT_EQ(device_bytes(device + 8, kWindowSize),
+              source.substr(kSrcOffset, kWindowSize));
+    EXPECT_EQ(py_client_->unregister_buffer(device), 0);
+
+    py_client_->client_buffer_allocator_ = std::move(client_buffer_allocator);
+}
+#endif
+
 #ifdef MOONCAKE_TEST_CUDA_H2D
 TEST_F(RealClientTest, LastHitOnlyGpuCheckpointRoundTrip) {
     int device_count = 0;
