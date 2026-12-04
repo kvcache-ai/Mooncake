@@ -90,9 +90,22 @@ class FakeClient : public Client {
     std::unordered_map<std::string, ErrorCode> write_overrides;
     ErrorCode default_write_result = ErrorCode::OK;
 
+    std::function<void(const std::string&)> on_promotion_write;
+    std::unordered_map<std::string, std::string> written_payloads;
+
     ErrorCode PromotionWrite(const Replica::Descriptor&,
-                             std::vector<Slice>&) override {
+                             std::vector<Slice>& slices) override {
         write_calls.fetch_add(1);
+        if (on_promotion_write) {
+            on_promotion_write(last_alloc_key);
+        }
+        std::string payload;
+        for (const auto& s : slices) {
+            if (s.ptr != nullptr && s.size > 0) {
+                payload.append(static_cast<const char*>(s.ptr), s.size);
+            }
+        }
+        written_payloads[last_alloc_key] = std::move(payload);
         auto it = write_overrides.find(last_alloc_key);
         if (it != write_overrides.end()) {
             return it->second;
@@ -191,6 +204,62 @@ class FileStoragePromotionTest : public ::testing::Test {
 
     tl::expected<void, ErrorCode> CallProcessPromotionTasks() {
         return file_storage->ProcessPromotionTasks();
+    }
+    static tl::expected<void, ErrorCode> CallRunDiskWatermarkEviction(
+        FileStorage& fs) {
+        return fs.RunDiskWatermarkEviction();
+    }
+
+    struct ReuseStatsForTest {
+        size_t map_size;
+        size_t fifo_size;
+        size_t batch_count;
+        uint64_t retained_bytes;
+    };
+    ReuseStatsForTest GetReuseStatsForTesting(FileStorage& fs) {
+        MutexLocker locker(&fs.promotion_reuse_mutex_);
+        return ReuseStatsForTest{
+            .map_size = fs.promotion_reuse_map_.size(),
+            .fifo_size = fs.promotion_reuse_fifo_.size(),
+            .batch_count = fs.promotion_reuse_batches_.size(),
+            .retained_bytes = fs.promotion_reuse_retained_bytes_,
+        };
+    }
+
+    void CallInvalidatePromotionReuseKeys(
+        FileStorage& fs, const std::vector<std::string>& storage_keys) {
+        fs.InvalidatePromotionReuseKeys(storage_keys);
+    }
+
+    uint64_t ReadPromotionReuseEpoch(FileStorage& fs) {
+        return fs.promotion_reuse_epoch_.load(std::memory_order_acquire);
+    }
+
+    std::vector<uint64_t> SnapshotKeyGensForTesting(
+        FileStorage& fs, const std::vector<std::string>& keys) {
+        return fs.SnapshotPromotionReuseKeyGens(keys);
+    }
+
+    void PublishForTesting(FileStorage& fs,
+                           const std::vector<std::string>& keys,
+                           const std::vector<int64_t>& sizes,
+                           uint64_t read_epoch,
+                           const std::vector<uint64_t>& key_gens) {
+        auto loaded = fs.LoadBatch(keys, sizes, false);
+        ASSERT_TRUE(loaded.has_value());
+        fs.PublishForegroundReadForPromotion(*loaded, keys, sizes, read_epoch,
+                                             key_gens);
+    }
+
+    static tl::expected<int64_t, ErrorCode> SeedBackendForTesting(
+        FileStorage& fs,
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_in) {
+        // BucketStorageBackend::Init() fails if called twice; ignore re-init.
+        (void)fs.storage_backend_->Init();
+        return fs.storage_backend_->BatchOffload(
+            batch_in,
+            [](const std::vector<std::string>&,
+               std::vector<StorageObjectMetadata>&) { return ErrorCode::OK; });
     }
 
     // Drain a multi-key queue across multiple ticks. ProcessPromotionTasks
@@ -431,6 +500,437 @@ TEST_F(FileStoragePromotionTest, PrefetchKeysStopsBatchOnDramPressure) {
     EXPECT_EQ(attempted, std::vector<std::string>({"pk1"}));
     EXPECT_EQ(fake->notify_failure_calls.load(), 1);
     EXPECT_EQ(fake->notify_failure_keys, std::vector<std::string>({"pk1"}));
+}
+
+TEST_F(FileStoragePromotionTest,
+       ForegroundReadPayloadReuseEliminatesSecondSsdRead) {
+    // Enable opt-in foreground read -> promotion reuse with SsdMetric attached.
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+    cfg.promotion_reuse_max_bytes = 2 * 1024 * 1024;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    // Seed two real bucket objects on SSD via BatchOffload on backend.
+    const std::string k1 = TenantId::Default().MakeScopedKey("reuse_k1");
+    const std::string k2 = TenantId::Default().MakeScopedKey("reuse_k2");
+    const std::string v1(4096, 'A');
+    const std::string v2(8192, 'B');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    batch_in[k2] = {Slice{const_cast<char*>(v2.data()), v2.size()}};
+    auto offload_res = SeedBackendForTesting(*fs_reuse, batch_in);
+    ASSERT_TRUE(offload_res.has_value());
+
+    // Foreground whole-object BatchGet reads both keys from SSD (2 ops).
+    auto fg_res = fs_reuse->BatchGet(
+        {k1, k2},
+        {static_cast<int64_t>(v1.size()), static_cast<int64_t>(v2.size())});
+    ASSERT_TRUE(fg_res.has_value());
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 2);
+
+    // Release foreground alias BEFORE promotion runs? No: test release-by-
+    // completion by releasing foreground alias mid-PromotionWrite!
+    bool released_mid_write = false;
+    fake->on_promotion_write = [&](const std::string& key) {
+        if (key == "reuse_k1" && !released_mid_write) {
+            released_mid_write = true;
+            ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_res->batch_id));
+        }
+    };
+
+    // Promote both keys: BOTH must reuse the foreground payload (0 extra SSD
+    // reads!), and bytes written must match exact originals even after the
+    // foreground alias was released mid-write.
+    bool pressure = false;
+    ASSERT_TRUE(fs_reuse
+                    ->PrefetchKeys({"reuse_k1", "reuse_k2"},
+                                   {static_cast<int64_t>(v1.size()),
+                                    static_cast<int64_t>(v2.size())},
+                                   &pressure)
+                    .has_value());
+    EXPECT_FALSE(pressure);
+    EXPECT_TRUE(released_mid_write);
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 2)
+        << "Expected zero extra SSD reads when reusing foreground payload";
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 2);
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused_bytes.value(),
+              static_cast<int64_t>(v1.size() + v2.size()));
+    EXPECT_EQ(fake->written_payloads["reuse_k1"], v1);
+    EXPECT_EQ(fake->written_payloads["reuse_k2"], v2);
+}
+
+TEST_F(FileStoragePromotionTest,
+       ForegroundReadPayloadReuseFeatureOffPerformsSeparateReads) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = false;
+
+    SsdMetric metrics;
+    auto fs_off =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k1 = TenantId::Default().MakeScopedKey("off_k1");
+    const std::string v1(4096, 'C');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_off, batch_in).has_value());
+
+    auto fg_res = fs_off->BatchGet({k1}, {static_cast<int64_t>(v1.size())});
+    ASSERT_TRUE(fg_res.has_value());
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 1);
+
+    ASSERT_TRUE(
+        fs_off->PrefetchKeys({"off_k1"}, {static_cast<int64_t>(v1.size())})
+            .has_value());
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 2);
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 0);
+    ASSERT_TRUE(fs_off->ReleaseBuffer(fg_res->batch_id));
+}
+
+TEST_F(FileStoragePromotionTest,
+       PartialRangeReadNeverPopulatesPromotionReuseCache) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k1 = TenantId::Default().MakeScopedKey("range_k1");
+    const std::string v1(8192, 'R');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    // Partial read via BatchGetRanges must NEVER publish into promotion reuse.
+    auto range_res = fs_reuse->BatchGetRanges(
+        {k1}, {0}, {4096}, {static_cast<int64_t>(v1.size())});
+    ASSERT_TRUE(range_res.has_value());
+
+    ASSERT_TRUE(
+        fs_reuse->PrefetchKeys({"range_k1"}, {static_cast<int64_t>(v1.size())})
+            .has_value());
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 0);
+    EXPECT_EQ(fake->written_payloads["range_k1"], v1);
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(range_res->batch_id));
+}
+
+TEST_F(FileStoragePromotionTest,
+       ForegroundReadReuseInvalidatedOnSourceReplacementAndIsolatesFailure) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k1 = TenantId::Default().MakeScopedKey("inv_k1");
+    const std::string v1(4096, '1');
+    const std::string v2(4096, '2');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    // 1. PromotionWrite failure must NOT corrupt or fail foreground BatchGet.
+    auto fg_res = fs_reuse->BatchGet({k1}, {static_cast<int64_t>(v1.size())});
+    ASSERT_TRUE(fg_res.has_value());
+    fake->write_overrides["inv_k1"] = ErrorCode::RPC_FAIL;
+    ASSERT_TRUE(
+        fs_reuse->PrefetchKeys({"inv_k1"}, {static_cast<int64_t>(v1.size())})
+            .has_value());
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 1);
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 1);
+    EXPECT_EQ(fake->notify_failure_calls.load(), 1);
+    // Foreground pointer still holds exact v1 bytes!
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(fg_res->pointers[0]),
+                          v1.size()),
+              v1);
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_res->batch_id));
+
+    // 2. Source replacement via RemoveAll + fresh BatchOffload invalidates any
+    // cached v1 payload so promotion MUST read the new v2 bytes from SSD.
+    fake->write_overrides.clear();
+    auto fg_res2 = fs_reuse->BatchGet({k1}, {static_cast<int64_t>(v1.size())});
+    ASSERT_TRUE(fg_res2.has_value());
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_res2->batch_id));
+
+    fs_reuse->RemoveAll();
+    std::unordered_map<std::string, std::vector<Slice>> batch_in2;
+    batch_in2[k1] = {Slice{const_cast<char*>(v2.data()), v2.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in2).has_value());
+
+    const int64_t reused_before = metrics.ssd_promotion_payload_reused.value();
+    ASSERT_TRUE(
+        fs_reuse->PrefetchKeys({"inv_k1"}, {static_cast<int64_t>(v2.size())})
+            .has_value());
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), reused_before)
+        << "Stale pre-replacement payload must never be reused";
+    EXPECT_EQ(fake->written_payloads["inv_k1"], v2);
+}
+
+TEST_F(FileStoragePromotionTest,
+       ForegroundLocalBatchGetReusesPayloadForPromotion) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+    cfg.promotion_reuse_max_bytes = 2 * 1024 * 1024;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k1 = TenantId::Default().MakeScopedKey("local_reuse_k1");
+    const std::string v1(8192, 'L');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    // Local whole-object read (same-owner foreground path) reads SSD once.
+    // Drop local caller ownership via inner scope before promotion starts: the
+    // handoff cache still keeps the shared staging batch alive within
+    // promotion_reuse_max_bytes.
+    {
+        auto local_res =
+            fs_reuse->BatchGetLocal({k1}, {static_cast<int64_t>(v1.size())});
+        ASSERT_TRUE(local_res.has_value());
+        EXPECT_EQ(metrics.ssd_read_ops.value(), 1);
+    }
+
+    ASSERT_TRUE(fs_reuse
+                    ->PrefetchKeys({"local_reuse_k1"},
+                                   {static_cast<int64_t>(v1.size())})
+                    .has_value());
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 1);
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 1);
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused_bytes.value(),
+              static_cast<int64_t>(v1.size()));
+    EXPECT_EQ(fake->written_payloads["local_reuse_k1"], v1);
+}
+
+TEST_F(FileStoragePromotionTest,
+       NoOpWatermarkEvictionPreservesForegroundReadPromotionReuse) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+    cfg.promotion_reuse_max_bytes = 2 * 1024 * 1024;
+    cfg.enable_disk_watermark_eviction = true;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k1 = TenantId::Default().MakeScopedKey("wm_keep_k1");
+    const std::string v1(8192, 'W');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    auto fg_res = fs_reuse->BatchGet({k1}, {static_cast<int64_t>(v1.size())});
+    ASSERT_TRUE(fg_res.has_value());
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 1);
+
+    // A below-watermark periodic check evicts nothing and must not drop the
+    // cached foreground payload before promotion consumes it.
+    ASSERT_TRUE(CallRunDiskWatermarkEviction(*fs_reuse).has_value());
+
+    ASSERT_TRUE(
+        fs_reuse
+            ->PrefetchKeys({"wm_keep_k1"}, {static_cast<int64_t>(v1.size())})
+            .has_value());
+    EXPECT_EQ(metrics.ssd_read_ops.value(), 1);
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 1);
+    EXPECT_EQ(fake->written_payloads["wm_keep_k1"], v1);
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_res->batch_id));
+}
+
+TEST_F(FileStoragePromotionTest,
+       StaleForegroundReadAfterPerKeyOffloadOverwriteIsRejected) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+    cfg.promotion_reuse_max_bytes = 2 * 1024 * 1024;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k_overwritten =
+        TenantId::Default().MakeScopedKey("stale_race_k1");
+    const std::string k_unrelated =
+        TenantId::Default().MakeScopedKey("stale_race_k2");
+    const std::string v_old(8192, 'O');
+    const std::string v_unrelated(8192, 'U');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k_overwritten] = {
+        Slice{const_cast<char*>(v_old.data()), v_old.size()}};
+    batch_in[k_unrelated] = {
+        Slice{const_cast<char*>(v_unrelated.data()), v_unrelated.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    // Cache an unrelated key first; per-key invalidation of k_overwritten must
+    // leave k_unrelated reusable.
+    auto fg_unrelated = fs_reuse->BatchGet(
+        {k_unrelated}, {static_cast<int64_t>(v_unrelated.size())});
+    ASSERT_TRUE(fg_unrelated.has_value());
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_unrelated->batch_id));
+
+    // Simulate a foreground reader that captured its epoch + key generation
+    // before a non-evicting per-key offload invalidated k_overwritten, then
+    // paused before calling PublishForegroundReadForPromotion.
+    const uint64_t pre_write_epoch = ReadPromotionReuseEpoch(*fs_reuse);
+    const auto pre_write_gens =
+        SnapshotKeyGensForTesting(*fs_reuse, {k_overwritten});
+
+    CallInvalidatePromotionReuseKeys(*fs_reuse, {k_overwritten});
+
+    // Delayed publish using pre-write key_gen must be rejected even though the
+    // global epoch did not advance.
+    PublishForTesting(*fs_reuse, {k_overwritten},
+                      {static_cast<int64_t>(v_old.size())}, pre_write_epoch,
+                      pre_write_gens);
+
+    const auto stats = GetReuseStatsForTesting(*fs_reuse);
+    EXPECT_EQ(stats.map_size, 1u);
+    EXPECT_EQ(stats.fifo_size, 1u);
+
+    // Promoting k_overwritten must fall back to SSD (0 reuse hits for it),
+    // while k_unrelated still gets a cache reuse hit.
+    ASSERT_TRUE(fs_reuse
+                    ->PrefetchKeys({"stale_race_k1"},
+                                   {static_cast<int64_t>(v_old.size())})
+                    .has_value());
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 0);
+
+    ASSERT_TRUE(fs_reuse
+                    ->PrefetchKeys({"stale_race_k2"},
+                                   {static_cast<int64_t>(v_unrelated.size())})
+                    .has_value());
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 1);
+    EXPECT_EQ(fake->written_payloads["stale_race_k2"], v_unrelated);
+}
+
+TEST_F(FileStoragePromotionTest, RepeatedKeyRefreshKeepsFifoMetadataBounded) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+    cfg.promotion_reuse_max_bytes = 2 * 1024 * 1024;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k1 = TenantId::Default().MakeScopedKey("fifo_bound_k1");
+    const std::string v1(4096, 'F');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k1] = {Slice{const_cast<char*>(v1.data()), v1.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    for (int i = 0; i < 40; ++i) {
+        auto fg = fs_reuse->BatchGet({k1}, {static_cast<int64_t>(v1.size())});
+        ASSERT_TRUE(fg.has_value());
+        ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg->batch_id));
+    }
+
+    const auto stats = GetReuseStatsForTesting(*fs_reuse);
+    EXPECT_EQ(stats.map_size, 1u);
+    EXPECT_EQ(stats.fifo_size, 1u);
+    EXPECT_EQ(stats.batch_count, 1u);
+}
+
+TEST_F(FileStoragePromotionTest,
+       MultiKeyBatchAccountingCapsOversizedBatchAndTracksPartialConsumption) {
+    FileStorageConfig cfg = FileStorageConfig::FromEnvironment();
+    cfg.storage_filepath = data_path;
+    cfg.local_buffer_size = 4 * 1024 * 1024;
+    cfg.enable_foreground_read_promotion_reuse = true;
+    // Cap strictly below the combined 80 KiB batch (48 KiB + 32 KiB) so even
+    // though each individual key is smaller than 64 KiB, the combined
+    // AllocatedBatch cannot be pinned under a 64 KiB cap.
+    cfg.promotion_reuse_max_bytes = 64 * 1024;
+
+    SsdMetric metrics;
+    auto fs_reuse =
+        std::make_unique<FileStorage>(cfg, fake, "localhost:9003", &metrics);
+
+    const std::string k_big = TenantId::Default().MakeScopedKey("cap_big");
+    const std::string k_small = TenantId::Default().MakeScopedKey("cap_small");
+    const std::string k_a = TenantId::Default().MakeScopedKey("shared_a");
+    const std::string k_b = TenantId::Default().MakeScopedKey("shared_b");
+    const std::string v_big(48 * 1024, 'B');
+    const std::string v_small(32 * 1024, 'S');
+    const std::string v_a(16 * 1024, 'A');
+    const std::string v_b(16 * 1024, 'C');
+    std::unordered_map<std::string, std::vector<Slice>> batch_in;
+    batch_in[k_big] = {Slice{const_cast<char*>(v_big.data()), v_big.size()}};
+    batch_in[k_small] = {
+        Slice{const_cast<char*>(v_small.data()), v_small.size()}};
+    batch_in[k_a] = {Slice{const_cast<char*>(v_a.data()), v_a.size()}};
+    batch_in[k_b] = {Slice{const_cast<char*>(v_b.data()), v_b.size()}};
+    ASSERT_TRUE(SeedBackendForTesting(*fs_reuse, batch_in).has_value());
+
+    // Case A: oversized multi-key batch (80 KiB > 64 KiB cap) must NOT pin any
+    // entry in the reuse cache.
+    auto fg_over = fs_reuse->BatchGet({k_big, k_small},
+                                      {static_cast<int64_t>(v_big.size()),
+                                       static_cast<int64_t>(v_small.size())});
+    ASSERT_TRUE(fg_over.has_value());
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_over->batch_id));
+    {
+        const auto stats = GetReuseStatsForTesting(*fs_reuse);
+        EXPECT_EQ(stats.map_size, 0u);
+        EXPECT_EQ(stats.fifo_size, 0u);
+        EXPECT_EQ(stats.batch_count, 0u);
+        EXPECT_EQ(stats.retained_bytes, 0u);
+    }
+
+    // Case B: 2-key batch fitting within 64 KiB charges the full batch once
+    // and keeps that charge alive until BOTH keys are consumed.
+    auto fg_fit = fs_reuse->BatchGet(
+        {k_a, k_b},
+        {static_cast<int64_t>(v_a.size()), static_cast<int64_t>(v_b.size())});
+    ASSERT_TRUE(fg_fit.has_value());
+    ASSERT_TRUE(fs_reuse->ReleaseBuffer(fg_fit->batch_id));
+    const auto stats_both = GetReuseStatsForTesting(*fs_reuse);
+    EXPECT_EQ(stats_both.map_size, 2u);
+    EXPECT_EQ(stats_both.fifo_size, 2u);
+    EXPECT_EQ(stats_both.batch_count, 1u);
+    EXPECT_GE(stats_both.retained_bytes, v_a.size() + v_b.size());
+
+    // Consume key A only: batch is still pinned by key B, so retained_bytes
+    // must remain unchanged until key B is also consumed.
+    ASSERT_TRUE(
+        fs_reuse->PrefetchKeys({"shared_a"}, {static_cast<int64_t>(v_a.size())})
+            .has_value());
+    const auto stats_one = GetReuseStatsForTesting(*fs_reuse);
+    EXPECT_EQ(stats_one.map_size, 1u);
+    EXPECT_EQ(stats_one.fifo_size, 1u);
+    EXPECT_EQ(stats_one.batch_count, 1u);
+    EXPECT_EQ(stats_one.retained_bytes, stats_both.retained_bytes);
+
+    // Consume key B: batch refcount reaches 0 and retained_bytes drops to 0.
+    ASSERT_TRUE(
+        fs_reuse->PrefetchKeys({"shared_b"}, {static_cast<int64_t>(v_b.size())})
+            .has_value());
+    const auto stats_empty = GetReuseStatsForTesting(*fs_reuse);
+    EXPECT_EQ(stats_empty.map_size, 0u);
+    EXPECT_EQ(stats_empty.fifo_size, 0u);
+    EXPECT_EQ(stats_empty.batch_count, 0u);
+    EXPECT_EQ(stats_empty.retained_bytes, 0u);
+    EXPECT_EQ(metrics.ssd_promotion_payload_reused.value(), 2);
 }
 
 }  // namespace mooncake

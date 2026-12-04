@@ -25,6 +25,9 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(uint32_t,
                       MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_INTERVAL_SECONDS);
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS);
+    MC_DEFINE_ENV_VAR(bool,
+                      MOONCAKE_OFFLOAD_REUSE_FOREGROUND_READ_FOR_PROMOTION);
+    MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_PROMOTION_REUSE_MAX_BYTES);
 
     // Keep legacy bool/ratio values as strings so their custom parsing and
     // silent invalid-value behavior remain unchanged.

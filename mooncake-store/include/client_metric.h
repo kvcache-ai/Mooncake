@@ -531,6 +531,15 @@ struct SsdMetric {
                                     {0.5, 0.9, 0.99}, labels),
           ssd_disk_fenced("mooncake_ssd_disk_fenced",
                           "1 after a disk failure fenced the SSD tier", labels),
+          ssd_promotion_payload_reused(
+              "mooncake_ssd_promotion_payload_reused_total",
+              "Total LOCAL_DISK promotions that reused a foreground read "
+              "payload without issuing a second SSD read",
+              labels),
+          ssd_promotion_payload_reused_bytes(
+              "mooncake_ssd_promotion_payload_reused_bytes_total",
+              "Total bytes promoted by reusing a foreground SSD read payload",
+              labels),
           start_time_(std::chrono::steady_clock::now()) {}
 
     ylt::metric::counter_t ssd_read_bytes;
@@ -546,6 +555,8 @@ struct SsdMetric {
     ylt::metric::summary_t ssd_write_latency_summary;
     ylt::metric::summary_t ssd_total_latency_summary;
     ylt::metric::gauge_t ssd_disk_fenced;
+    ylt::metric::counter_t ssd_promotion_payload_reused;
+    ylt::metric::counter_t ssd_promotion_payload_reused_bytes;
     std::chrono::steady_clock::time_point start_time_;
 
     // SSD prefetch (SSD->DRAM promotion on exist) observation. Counted on the
@@ -568,6 +579,8 @@ struct SsdMetric {
         ssd_write_latency_summary.serialize(str);
         ssd_total_latency_summary.serialize(str);
         ssd_disk_fenced.serialize(str);
+        ssd_promotion_payload_reused.serialize(str);
+        ssd_promotion_payload_reused_bytes.serialize(str);
     }
 
     std::string summary_metrics() {
@@ -626,7 +639,8 @@ struct SsdMetric {
            << ", failed=" << prefetch_fail_total.load(std::memory_order_relaxed)
            << "\n";
 
-        ss << "\n" << "=== SSD Latency Summary (microseconds) ===" << "\n";
+        ss << "\n"
+           << "=== SSD Latency Summary (microseconds) ===" << "\n";
         ss << "Read: " << format_summary_percentiles(ssd_read_latency_summary)
            << "\n";
         ss << "Write: " << format_summary_percentiles(ssd_write_latency_summary)
@@ -807,7 +821,8 @@ struct DfsMetric {
         ss << format_error_line("DFS Write Errors", observed_write_errors_,
                                 dfs_write_errors);
 
-        ss << "\n" << "=== DFS Latency Summary (microseconds) ===" << "\n";
+        ss << "\n"
+           << "=== DFS Latency Summary (microseconds) ===" << "\n";
         ss << "Read: " << format_percentiles(dfs_read_latency_summary) << "\n";
         ss << "Write: " << format_percentiles(dfs_write_latency_summary)
            << "\n";
