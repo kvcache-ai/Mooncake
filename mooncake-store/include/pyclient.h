@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -449,6 +450,11 @@ class PyClient {
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
         const std::vector<std::vector<size_t>> &all_sizes,
+        const ReplicateConfig &config = ReplicateConfig{}) = 0;
+
+    // PiecePut entry point (zero-copy registered buffers).
+    virtual std::vector<int> batch_put(
+        std::span<const Client::PutItem> items,
         const ReplicateConfig &config = ReplicateConfig{}) = 0;
 
     // Put/get sessions. Default stubs keep DummyClient unchanged; RealClient

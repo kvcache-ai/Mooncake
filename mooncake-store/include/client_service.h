@@ -314,6 +314,29 @@ class Client {
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
+    struct PutItem {
+        ObjectKey key;
+        SliceBuffer buffer;
+        PieceTarget target;
+    };
+
+    /**
+     * @brief Multi-producer PiecePut entry point writing contiguous
+     * PieceTarget slices into a shared MEMORY object.
+     *
+     * Callers must keep all slice buffers registered and alive until this call
+     * returns. Per-item validation failures (local slice checks on the client
+     * or piece/key checks at the master RPC boundary) fail only their own
+     * slot, while a replica-validation or transfer failure rolls back only
+     * that item's uncompleted span on the master (discarding the whole round
+     * only if no other spans remain). Unsupported client modes (`rpc_only`,
+     * `cxl`, TENT, TCP v1, object checksum) fail locally before RPC; config
+     * rules (`replica_num == 0`, `prefer_alloc_in_same_node`, NoF/DFS,
+     * per-key hint mismatches) are validated at the master RPC boundary.
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchPut(
+        std::span<const PutItem> items, const ReplicateConfig& config = {});
+
     /**
      * @brief Stores data with replication
      * @param key Object key
@@ -1180,6 +1203,9 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
 
+    // Multi-producer PiecePut batch pipeline (defined in client_service.cpp).
+    struct PiecePutPipeline;
+
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
@@ -1189,9 +1215,9 @@ class Client {
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
                            const std::vector<Slice>& slices) const;
-    ReplicateConfig AttachBatchHcaAffinity(
-        const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-        const std::vector<size_t>& indices) const;
+    template <typename SlicesAt>
+    void AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                SlicesAt&& slices_at) const;
 
     // Shared NVMe KV IO helpers.
     tl::expected<void, ErrorCode> InitSharedNvmeKv();

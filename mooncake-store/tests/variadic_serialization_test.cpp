@@ -12,9 +12,55 @@
 #include <vector>
 
 #include "replica.h"
+#include "rpc_types.h"
 #include "types.h"
 
 namespace mooncake {
+
+TEST(VariadicSerializationTest, RoundTripsPiecePutApiTypesInNdebug) {
+    PiecePutStartItem piece_item{
+        .key = "k/piece",
+        .size = 4096,
+        .target =
+            PieceTarget{
+                .offset = 4096, .total_size = 8192, .write_id = "run-1"},
+    };
+    auto piece_wire = struct_pack::serialize(piece_item);
+    auto piece_decoded =
+        struct_pack::deserialize<PiecePutStartItem>(piece_wire);
+    ASSERT_TRUE(piece_decoded);
+    EXPECT_EQ(piece_decoded->key, "k/piece");
+    EXPECT_EQ(piece_decoded->size, 4096u);
+    EXPECT_EQ(piece_decoded->target, piece_item.target);
+
+    WriteToken token{
+        .key = "k/piece",
+        .target = piece_item.target,
+        .replica_ids = {11, 22},
+        .view_version = 7,
+    };
+    PiecePutStartResponse start_resp{
+        .replicas = {},
+        .token = token,
+    };
+    auto start_resp_wire = struct_pack::serialize(start_resp);
+    auto start_resp_decoded =
+        struct_pack::deserialize<PiecePutStartResponse>(start_resp_wire);
+    ASSERT_TRUE(start_resp_decoded);
+    EXPECT_TRUE(start_resp_decoded->replicas.empty());
+    EXPECT_EQ(start_resp_decoded->token, token);
+
+    PiecePutFinishRequest finish_req{
+        .token = token,
+        .commit = true,
+    };
+    auto finish_wire = struct_pack::serialize(finish_req);
+    auto finish_decoded =
+        struct_pack::deserialize<PiecePutFinishRequest>(finish_wire);
+    ASSERT_TRUE(finish_decoded);
+    EXPECT_EQ(finish_decoded->token, token);
+    EXPECT_TRUE(finish_decoded->commit);
+}
 
 TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {
     using RpcRequest =

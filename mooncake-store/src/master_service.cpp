@@ -830,6 +830,18 @@ MasterService::MasterService(const MasterServiceConfig& config)
             << static_cast<int>(result);
         VLOG(1) << "action=start_cxl_global_allocator";
     }
+
+    if (enable_oplog_) {
+        piece_put_unsupported_reason_ =
+            "HA OpLog mode is not supported by BatchPiecePutStart";
+    } else if (use_disk_replica_) {
+        piece_put_unsupported_reason_ =
+            "disk replica mode (root_fs_dir) is not supported by "
+            "BatchPiecePutStart";
+    } else if (allocation_strategy_type_ == AllocationStrategyType::CXL) {
+        piece_put_unsupported_reason_ =
+            "CXL allocation mode is not supported by BatchPiecePutStart";
+    }
 }
 
 tl::expected<int, ErrorCode> MasterService::GetDfsShardCount() const {
@@ -2162,6 +2174,15 @@ void MasterService::CleanupInvalidMemoryReplicas(MetadataAccessorRW& accessor) {
         return;
     }
     ObjectMetadata& metadata = accessor.Get();
+    // Losing any fixed target replica aborts an active PiecePut assembly.
+    if (accessor.GetPieceWrite() != nullptr &&
+        metadata.HasReplica([](const Replica& replica) {
+            return replica.has_invalid_mem_handle();
+        })) {
+        AbortPieceWriteLocked(accessor, std::chrono::system_clock::now() +
+                                            put_start_release_timeout_sec_);
+        return;
+    }
     // Erase invalid memory replicas (those with unmounted segments).
     std::vector<ReplicaID> removed_replica_ids;
     EraseReplicasWithCacheTotalAccounting(
@@ -2181,6 +2202,11 @@ void MasterService::CleanupInvalidMemoryReplicas(MetadataAccessorRW& accessor) {
 // replication's source refcount. Callers no longer need to clean these up
 // before calling. What the object charged its tenant goes with it when the
 // key's lock is let go.
+//
+// As a defensive safety net, if `state.piece_write` is still attached, any
+// remaining replicas are moved to `discarded_replicas_` for delayed release so
+// concurrent piece writers cannot RDMA-write into freed memory (normal
+// PiecePut aborts call `AbortPieceWriteLocked` explicitly before erasing).
 void MasterService::EraseMetadata(metadata::Namespace& ns,
                                   const route::WriteGuard& hold,
                                   EraseMode erase_mode) {
@@ -2188,6 +2214,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     auto& state = hold.state();
     const std::string& key = hold.key();
     const TenantId& tenant_id = ns.id();
+    DiscardPieceWriteReplicasLocked(key, metadata, state);
     if (erase_mode == EraseMode::kFull) {
         ns.BeforeTearDown(hold);
     }
@@ -2574,6 +2601,56 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
     return {};
 }
 
+bool MasterService::AbortAffiliatedPieceWritesAndCheckProcessingLocked(
+    const ClientOffboardingJob& job) {
+    auto is_affiliated_processing = [&job](const Replica& replica) {
+        return replica.is_processing() &&
+               replica.isAffiliatedWith(job.retired_session);
+    };
+    bool unfinished_affiliated_replica = false;
+    std::vector<std::pair<TenantId, route::ObjectRef>> affiliated_piece_writes;
+    VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
+        if (unfinished_affiliated_replica) {
+            return;
+        }
+        for (auto object : ns.objects.ReadCursor()) {
+            if (!object.metadata().HasReplica(is_affiliated_processing)) {
+                continue;
+            }
+            if (object.state().piece_write) {
+                affiliated_piece_writes.emplace_back(tenant_id, object.ref());
+                continue;
+            }
+            unfinished_affiliated_replica = true;
+            break;
+        }
+    });
+    const auto release_deadline =
+        std::chrono::system_clock::now() + put_start_release_timeout_sec_;
+    for (const auto& [tenant_id, ref] : affiliated_piece_writes) {
+        MetadataAccessorRW accessor(this, tenant_id, ref);
+        if (!accessor.IsPublished()) {
+            continue;
+        }
+        if (accessor.GetPieceWrite() != nullptr) {
+            if (accessor.Get().HasReplica(is_affiliated_processing)) {
+                AbortPieceWriteLocked(accessor, release_deadline);
+            }
+            continue;
+        }
+        // Raced to publish COMPLETE (or became another write) before we
+        // acquired the write lock; retry offboarding so the next pass sweeps
+        // any newly COMPLETE replica via ClearStaleHandles.
+        if (accessor.Get().HasReplica([&job](const Replica& replica) {
+                return (replica.is_processing() || replica.is_completed()) &&
+                       replica.isAffiliatedWith(job.retired_session);
+            })) {
+            unfinished_affiliated_replica = true;
+        }
+    }
+    return unfinished_affiliated_replica;
+}
+
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     std::unordered_set<UUID, boost::hash<UUID>> prepared_segment_ids;
     prepared_segment_ids.reserve(job.prepared_segments.size());
@@ -2650,25 +2727,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                            << ", error=" << toString(cleanup_result.error());
                 return false;
             }
-            bool unfinished_affiliated_replica = false;
-            VisitNamespaces(
-                [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
-                    if (unfinished_affiliated_replica) {
-                        return;
-                    }
-                    for (auto object : ns.objects.ReadCursor()) {
-                        if (object.metadata().HasReplica(
-                                [&job](const Replica& replica) {
-                                    return replica.is_processing() &&
-                                           replica.isAffiliatedWith(
-                                               job.retired_session);
-                                })) {
-                            unfinished_affiliated_replica = true;
-                            break;
-                        }
-                    }
-                });
-            if (unfinished_affiliated_replica) {
+            if (AbortAffiliatedPieceWritesAndCheckProcessingLocked(job)) {
                 LOG(ERROR)
                     << "client_id=" << job.client_id
                     << ", action=wait_client_offboarding_processing_replica";
@@ -5429,6 +5488,366 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     return result;
 }
 
+bool MasterService::IsProcessingWriteExpired(
+    const std::chrono::system_clock::time_point& put_start_time,
+    const std::chrono::system_clock::time_point& now) const noexcept {
+    return put_start_time + put_start_discard_timeout_sec_ <= now;
+}
+
+void MasterService::DiscardProcessingReplicasLocked(
+    MetadataAccessorRW& accessor,
+    std::chrono::system_clock::time_point release_deadline) {
+    auto& metadata = accessor.Get();
+    auto processing_replicas = PopReplicasWithCacheTotalAccounting(
+        metadata, &Replica::fn_is_processing);
+    if (!processing_replicas.empty()) {
+        FreeDfsReplicas(accessor.GetKey(), processing_replicas);
+        std::lock_guard lock(discarded_replicas_mutex_);
+        discarded_replicas_.emplace_back(std::move(processing_replicas),
+                                         release_deadline);
+    }
+}
+
+void MasterService::AbortPieceWriteLocked(
+    MetadataAccessorRW& accessor,
+    std::chrono::system_clock::time_point release_deadline) {
+    DiscardProcessingReplicasLocked(accessor, release_deadline);
+    accessor.EraseFromProcessing();
+    accessor.Erase();
+}
+
+void MasterService::PublishPieceWriteLocked(
+    MetadataAccessorRW& accessor,
+    const std::chrono::system_clock::time_point& now) {
+    auto& metadata = accessor.Get();
+    auto* piece_write = accessor.GetPieceWrite();
+    DCHECK(piece_write != nullptr);
+    for (const auto id : piece_write->replica_ids) {
+        auto* replica = metadata.GetReplicaByID(id);
+        DCHECK(replica != nullptr);
+        metadata.CommitSessionTag(id);
+        replica->mark_complete();
+    }
+    const auto pin = metadata.CommitPendingSoftPin(now);
+    ApplySoftPinEvaluation(accessor.View(), pin);
+    accessor.EraseFromProcessing();
+    FinishWritePublicationLocked(accessor, ReplicaType::MEMORY);
+}
+
+void MasterService::DiscardPieceWriteReplicasLocked(const std::string& key,
+                                                    ObjectMetadata& metadata,
+                                                    route::ObjectState& state) {
+    if (!state.piece_write) {
+        return;
+    }
+    auto replicas = PopReplicasWithCacheTotalAccounting(metadata);
+    if (!replicas.empty()) {
+        FreeDfsReplicas(key, replicas);
+        std::lock_guard lock(discarded_replicas_mutex_);
+        discarded_replicas_.emplace_back(
+            std::move(replicas),
+            std::chrono::system_clock::now() + put_start_release_timeout_sec_);
+    }
+    state.piece_write.reset();
+}
+
+void MasterService::DiscardExpiredProcessingObjectLocked(
+    MetadataAccessorRW& accessor) {
+    const auto* piece_write = accessor.GetPieceWrite();
+    const auto release_deadline =
+        (piece_write != nullptr ? piece_write->ReleaseAnchor()
+                                : accessor.Get().put_start_time) +
+        put_start_release_timeout_sec_;
+    DiscardProcessingReplicasLocked(accessor, release_deadline);
+    accessor.Erase();
+}
+
+auto MasterService::BeginPieceWriteLocked(
+    MetadataAccessorRW& accessor, const UUID& client_id,
+    const PiecePutStartItem& item, const ReplicateConfig& config,
+    const WriteStartPlan& plan, const PieceWriteSpec& spec,
+    const std::chrono::system_clock::time_point& now)
+    -> tl::expected<PieceWriteState*, ErrorCode> {
+    const auto& target = item.target;
+    if (accessor.IsPublished()) {
+        auto& metadata = accessor.Get();
+        if (metadata.HasReplica(&Replica::fn_is_completed)) {
+            if (HasReadableReplica(metadata)) {
+                metadata.GrantReadLease(
+                    std::chrono::milliseconds(default_kv_lease_ttl_));
+            }
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
+        if (!IsProcessingWriteExpired(metadata.put_start_time, now)) {
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        DiscardExpiredProcessingObjectLocked(accessor);
+    }
+
+    auto grown = accessor.Grow(
+        SaturatingMultiply(target.total_size, config.replica_num));
+    if (!grown) {
+        return tl::make_unexpected(grown.error());
+    }
+    auto allocation_result = AllocateReplicas(
+        accessor.GetKey(), target.total_size, config, plan.writer_host_id);
+    if (!allocation_result || allocation_result->size() != config.replica_num) {
+        return tl::make_unexpected(allocation_result
+                                       ? ErrorCode::NO_AVAILABLE_HANDLE
+                                       : allocation_result.error());
+    }
+
+    auto inserted =
+        InsertMetadata(accessor, client_id, target.total_size, config,
+                       plan.group_id, plan.residency_affinity_id, now,
+                       plan.soft_pin_request, std::move(*allocation_result));
+    if (!inserted) {
+        return tl::make_unexpected(inserted.error());
+    }
+
+    return &accessor.GetState().piece_write.emplace(PieceWriteState::Open(
+        target.write_id, spec, accessor.Get().GetAllReplicas(), target.offset,
+        item.size, client_id, now));
+}
+
+auto MasterService::StartPiecePut(const UUID& client_id,
+                                  const PiecePutStartItem& item,
+                                  const ReplicateConfig& config,
+                                  const TenantId& tenant_id)
+    -> tl::expected<PiecePutStartResponse, ErrorCode> {
+    const auto& target = item.target;
+    // RPC boundary (WrappedMasterService) validates keys and piece bounds.
+    DCHECK(!item.key.empty());
+    DCHECK_EQ(target.ValidateBounds(item.size), ErrorCode::OK);
+
+    auto placement = AllocationStrategy::ResolvePlacement(config);
+    if (!placement) {
+        return tl::make_unexpected(placement.error());
+    }
+
+    const auto object_id = MakeObjectIdentityForRequest(item.key, tenant_id);
+    auto plan = PrepareWriteStart(client_id, item.key, object_id.tenant_id,
+                                  target.total_size, config, "put_start_piece");
+    if (!plan) {
+        return tl::make_unexpected(plan.error());
+    }
+    if (!plan->group_id.empty() &&
+        weight_manager_.IsManagedGroup(plan->group_id)) {
+        VLOG(1) << "PiecePut start rejected: managed weight group"
+                << ", key=" << item.key << ", group_id=" << plan->group_id;
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    const PieceWriteSpec spec{
+        .total_size = target.total_size,
+        .replica_num = config.replica_num,
+        .data_type = config.data_type,
+        .hard_pinned = config.with_hard_pin,
+        .fabric_domain = std::move(placement->fabric_domain),
+        .group_id = plan->group_id,
+        .residency_affinity_id = plan->residency_affinity_id,
+        .session_id = config.SessionId(),
+        .soft_pin = plan->soft_pin_request,
+    };
+
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    // Defer invalid-replica cleanup so an active PiecePut with a lost target
+    // replica is handled explicitly via AreTargetsValid (returning
+    // INVALID_VERSION to joining peers instead of silently restarting a round).
+    MetadataAccessorRW accessor(
+        this, object_id,
+        MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
+    if (auto admitted = accessor.Grow(0); !admitted) {
+        return tl::make_unexpected(admitted.error());
+    }
+    if (accessor.IsPublished() && accessor.GetPieceWrite() == nullptr) {
+        CleanupInvalidMemoryReplicas(accessor);
+    }
+    if (auto cleaned =
+            CleanupStaleBeforeWrite("StartPiecePut(stale cleanup)", accessor);
+        !cleaned) {
+        return tl::make_unexpected(cleaned.error());
+    }
+
+    const auto now = std::chrono::system_clock::now();
+    auto* piece_write = accessor.GetPieceWrite();
+    if (piece_write != nullptr &&
+        piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
+        const bool same_write_id = (piece_write->write_id == target.write_id);
+        AbortPieceWriteLocked(accessor, piece_write->ReleaseAnchor() +
+                                            put_start_release_timeout_sec_);
+        piece_write = nullptr;
+        if (same_write_id) {
+            VLOG(1) << "PiecePut round expired, key=" << item.key
+                    << ", write_id=" << target.write_id;
+            return tl::make_unexpected(ErrorCode::LEASE_EXPIRED);
+        }
+    }
+    if (piece_write != nullptr &&
+        !piece_write->AreTargetsValid(accessor.Get().GetAllReplicas())) {
+        const bool same_write_id = (piece_write->write_id == target.write_id);
+        AbortPieceWriteLocked(accessor, now + put_start_release_timeout_sec_);
+        piece_write = nullptr;
+        if (same_write_id) {
+            VLOG(1) << "PiecePut round invalidated: target replica lost"
+                    << ", key=" << item.key << ", write_id=" << target.write_id;
+            return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+        }
+    }
+
+    if (piece_write != nullptr) {
+        if (const auto err =
+                piece_write->Join(client_id, target.write_id, target.offset,
+                                  item.size, spec, now, item.key);
+            err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    } else {
+        auto started = BeginPieceWriteLocked(accessor, client_id, item, config,
+                                             *plan, spec, now);
+        if (!started) {
+            return tl::make_unexpected(started.error());
+        }
+        piece_write = *started;
+    }
+
+    return PiecePutStartResponse{
+        .replicas = piece_write->SliceReplicas(accessor.Get().GetAllReplicas(),
+                                               target.offset, item.size),
+        .token =
+            WriteToken{
+                .key = item.key,
+                .target = target,
+                .replica_ids = piece_write->replica_ids,
+                .view_version = view_version_,
+            },
+    };
+}
+
+auto MasterService::FinishPiecePut(const UUID& client_id,
+                                   const PiecePutFinishRequest& request,
+                                   const TenantId& tenant_id)
+    -> tl::expected<void, ErrorCode> {
+    const auto& token = request.token;
+    const auto& target = token.target;
+    DCHECK(!token.key.empty());
+    DCHECK(!target.write_id.empty());
+    DCHECK_GT(target.total_size, 0u);
+    DCHECK(!token.replica_ids.empty());
+    if (token.view_version != view_version_) {
+        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+    }
+
+    const auto object_id = MakeObjectIdentityForRequest(token.key, tenant_id);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    // Use AsIs so an active PiecePut with a lost target replica is handled
+    // deterministically via AreTargetsValid (returning INVALID_VERSION) rather
+    // than silently erased in the accessor ctor (which would yield
+    // OBJECT_NOT_FOUND).
+    MetadataAccessorRW accessor(this, object_id, MetadataAccessorRW::AsIs{});
+    if (!accessor.IsPublished()) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    auto* piece_write = accessor.GetPieceWrite();
+    if (piece_write == nullptr) {
+        CleanupInvalidMemoryReplicas(accessor);
+        if (!accessor.Exists()) {
+            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+        }
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
+    auto& metadata = accessor.Get();
+    DCHECK_EQ(metadata.TotalLength(), piece_write->spec.total_size);
+    const bool same_incarnation = piece_write->MatchesIncarnation(
+        target.write_id, target.total_size, token.replica_ids);
+    const auto now = std::chrono::system_clock::now();
+    if (piece_write->IsExpired(now, put_start_discard_timeout_sec_)) {
+        VLOG(1) << "PiecePut finish rejected: round expired"
+                << ", key=" << token.key
+                << ", active_write_id=" << piece_write->write_id
+                << ", token_write_id=" << target.write_id;
+        AbortPieceWriteLocked(accessor, piece_write->ReleaseAnchor() +
+                                            put_start_release_timeout_sec_);
+        return tl::make_unexpected(same_incarnation
+                                       ? ErrorCode::LEASE_EXPIRED
+                                       : ErrorCode::INVALID_VERSION);
+    }
+    if (!same_incarnation) {
+        VLOG(1) << "PiecePut finish rejected: token incarnation mismatch"
+                << ", key=" << token.key << ", write_id=" << target.write_id;
+        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+    }
+    if (!piece_write->AreTargetsValid(metadata.GetAllReplicas())) {
+        AbortPieceWriteLocked(accessor, now + put_start_release_timeout_sec_);
+        return tl::make_unexpected(ErrorCode::INVALID_VERSION);
+    }
+
+    const auto action = piece_write->FinishSpan(client_id, target.offset,
+                                                request.commit, now, token.key);
+    if (!action) {
+        return tl::make_unexpected(action.error());
+    }
+    switch (*action) {
+        case PieceWriteState::FinishAction::kPartial:
+            return {};
+        case PieceWriteState::FinishAction::kAbort:
+            AbortPieceWriteLocked(accessor,
+                                  now + put_start_release_timeout_sec_);
+            return {};
+        case PieceWriteState::FinishAction::kComplete:
+            // All disjoint in-bound spans cover `[0, total_size)`. Publish all
+            // fixed replicas together and drop transient assembly state.
+            PublishPieceWriteLocked(accessor, now);
+            return {};
+    }
+    return {};
+}
+
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+MasterService::BatchPiecePutStart(const UUID& client_id,
+                                  const TenantId& tenant_id,
+                                  const std::vector<PiecePutStartItem>& items,
+                                  const ReplicateConfig& config) {
+    assert(tenant_id.IsValid());
+    if (piece_put_unsupported_reason_.has_value()) {
+        LOG(WARNING) << "BatchPiecePutStart rejected: "
+                     << *piece_put_unsupported_reason_;
+        return std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>(
+            items.size(), tl::make_unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+    // RPC boundary (WrappedMasterService) validates config and per-key hints.
+    DCHECK_GT(config.replica_num, 0u);
+    DCHECK(!config.prefer_alloc_in_same_node);
+    DCHECK_EQ(config.nof_replica_num, 0u);
+    DCHECK_EQ(config.dfs_replica_num, 0u);
+    DCHECK(config.HasValidKeyHints(items.size()));
+    DCHECK(config.ValidSessionIds(items.size()));
+
+    ReplicateConfig key_config = config;
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>> results;
+    results.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        key_config.SetKeyIds(config, i);
+        results.emplace_back(
+            StartPiecePut(client_id, items[i], key_config, tenant_id));
+    }
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterService::BatchPiecePutFinish(
+    const UUID& client_id, const TenantId& tenant_id,
+    const std::vector<PiecePutFinishRequest>& items) {
+    assert(tenant_id.IsValid());
+    std::vector<tl::expected<void, ErrorCode>> results;
+    results.reserve(items.size());
+    for (const auto& item : items) {
+        results.emplace_back(FinishPiecePut(client_id, item, tenant_id));
+    }
+    return results;
+}
+
 auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                              const TenantId& tenant_id,
                              const uint64_t slice_length,
@@ -5469,9 +5888,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
+            const auto* piece_write = accessor.GetPieceWrite();
+            const bool processing_expired =
+                piece_write != nullptr
+                    ? piece_write->IsExpired(now,
+                                             put_start_discard_timeout_sec_)
+                    : IsProcessingWriteExpired(metadata.put_start_time, now);
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
-                metadata.put_start_time + put_start_discard_timeout_sec_ >=
-                    now) {
+                !processing_expired) {
                 // A put of what the store already holds is a read of it: the
                 // writer just showed the object is still wanted.
                 if (HasReadableReplica(metadata)) {
@@ -5487,16 +5911,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     return tl::make_unexpected(err.error());
                 }
             }
-            auto replicas = PopReplicasWithCacheTotalAccounting(
-                metadata, &Replica::fn_is_processing);
-            if (!replicas.empty()) {
-                FreeDfsReplicas(key, replicas);
-                std::lock_guard lock(discarded_replicas_mutex_);
-                discarded_replicas_.emplace_back(
-                    std::move(replicas),
-                    metadata.put_start_time + put_start_release_timeout_sec_);
-            }
-            accessor.Erase();
+            DiscardExpiredProcessingObjectLocked(accessor);
         }
 
         return AllocateAndInsertMetadata(
@@ -5524,6 +5939,10 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     if (!accessor.Exists()) {
         LOG(ERROR) << "key=" << key << ", error=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    if (accessor.GetPieceWrite() != nullptr) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
     auto& metadata = accessor.Get();
@@ -5649,6 +6068,34 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
+    // If the object is completed, remove it from the processing set.
+    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+        accessor.InProcessing()) {
+        accessor.EraseFromProcessing();
+    }
+
+    FinishWritePublicationLocked(accessor, replica_type);
+
+    if (enable_oplog_ && ordered_oplog_writer_) {
+        std::string payload = SerializeMetadataForOpLog(metadata);
+        auto result = AppendOpLogVisibleBeforeDurable(
+            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+        if (!result) {
+            LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
+                         << ", err=" << static_cast<int>(result.error());
+        }
+    }
+    if (advanced_primary_write) {
+        import_write->Accept();
+    }
+    return {};
+}
+
+void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
+                                                 ReplicaType replica_type) {
+    auto& metadata = accessor.Get();
+    const std::string& key = accessor.GetKey();
+    const ObjectIdentity object_id{accessor.GetTenantId(), key};
     if (replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
         !metadata.HasReplica([](const Replica& replica) {
@@ -5678,29 +6125,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         }
     }
 
-    // If the object is completed, remove it from the processing set.
-    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
-        accessor.InProcessing()) {
-        accessor.EraseFromProcessing();
-    }
-
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
-
-    if (enable_oplog_ && ordered_oplog_writer_) {
-        std::string payload = SerializeMetadataForOpLog(metadata);
-        auto result = AppendOpLogVisibleBeforeDurable(
-            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
-        if (!result) {
-            LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
-                         << ", err=" << static_cast<int>(result.error());
-        }
-    }
-    if (advanced_primary_write) {
-        import_write->Accept();
-    }
-    return {};
 }
 
 auto MasterService::AddReplica(const UUID& client_id, const std::string& key,
@@ -5750,6 +6177,9 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const ObjectIdentity object_id{normalized_tenant, key};
     MetadataAccessorRW accessor(this, object_id,
                                 MetadataAccessorRW::CreateKey{});
+    if (accessor.GetPieceWrite() != nullptr) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
     if (!accessor.IsPublished()) {
         accessor.Publish(
             client_id, std::chrono::system_clock::now(),
@@ -5843,6 +6273,10 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
     if (!accessor.Exists()) {
         LOG(INFO) << "key=" << key << ", info=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+
+    if (accessor.GetPieceWrite() != nullptr) {
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
     }
 
     auto& metadata = accessor.Get();
@@ -6178,18 +6612,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // PutStart (which only preempts after a timeout), UpsertStart
                 // preempts immediately.
                 if (state.is_processing) {
-                    auto processing_replicas =
-                        metadata.PopReplicas(&Replica::fn_is_processing);
+                    DiscardProcessingReplicasLocked(
+                        accessor, now + put_start_release_timeout_sec_);
                     metadata.ClearPendingSoftPinAction();
                     metadata.pending_session_tag.reset();
-                    if (!processing_replicas.empty()) {
-                        FreeDfsReplicas(key, processing_replicas);
-                        std::lock_guard lock(discarded_replicas_mutex_);
-                        discarded_replicas_.emplace_back(
-                            std::move(processing_replicas),
-                            now + put_start_release_timeout_sec_);
-                    }
-                    state.is_processing = false;
+                    accessor.EraseFromProcessing();
 
                     // If no COMPLETE replicas survive the preemption, this key
                     // effectively does not exist — fall through to Case A.
@@ -9813,9 +10240,15 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
 
-        const auto ttl =
-            metadata.put_start_time + put_start_release_timeout_sec_;
-        if (ttl < now) {
+        const auto* piece_write = accessor.GetPieceWrite();
+        const auto ttl = (piece_write != nullptr ? piece_write->ReleaseAnchor()
+                                                 : metadata.put_start_time) +
+                         put_start_release_timeout_sec_;
+        const bool expired =
+            piece_write != nullptr
+                ? piece_write->IsExpired(now, put_start_release_timeout_sec_)
+                : ttl < now;
+        if (expired) {
             const route::ObjectRef object = accessor.GetRef();
             const bool had_complete_replica =
                 metadata.HasReplica(&Replica::fn_is_completed);

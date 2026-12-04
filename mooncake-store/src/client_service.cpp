@@ -29,6 +29,7 @@
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <sched.h>
 #include <thread>
 #include <set>
@@ -61,6 +62,7 @@
 #include "config/shared_nvme_kv_config.h"
 #include "shared_nvme_kv_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "piece_put_validation.h"
 
 namespace mooncake {
 
@@ -2736,23 +2738,39 @@ void Client::ComputeBatchObjectChecksums(std::vector<PutOperation>& ops) {
     }
 }
 
-ReplicateConfig Client::AttachBatchHcaAffinity(
-    const ReplicateConfig& config, const std::vector<PutOperation>& ops,
-    const std::vector<size_t>& indices) const {
-    if (!StoreHcaAffinityEnabled()) return config;
-    auto request = config.ForKeySubset(indices);
-    if (request.preferred_hca_names || request.per_key_preferred_hca_names)
-        return request;
+namespace {
+
+bool HasPerKeyConfigHints(const ReplicateConfig& config) noexcept {
+    return config.group_ids || config.session_ids ||
+           config.residency_affinity_ids || config.per_key_preferred_hca_names;
+}
+
+bool IsLegacyTcpProtoForced() noexcept {
+    const char* tcp_proto = std::getenv("MC_TCP_PROTO");
+    return tcp_proto != nullptr && std::strcmp(tcp_proto, "1") == 0;
+}
+
+}  // namespace
+
+template <typename SlicesAt>
+void Client::AttachBatchHcaAffinity(ReplicateConfig& request, size_t count,
+                                    SlicesAt&& slices_at) const {
+    if (!StoreHcaAffinityEnabled() || request.preferred_hca_names ||
+        request.per_key_preferred_hca_names) {
+        return;
+    }
     if (auto infer = MakeHcaAffinity()) {
         std::vector<std::vector<std::string>> hints;
+        hints.reserve(count);
         bool has_hint = false;
-        for (auto index : indices) {
-            hints.push_back(infer(ops[index].slices));
+        for (size_t i = 0; i < count; ++i) {
+            hints.push_back(infer(slices_at(i)));
             has_hint |= !hints.back().empty();
         }
-        if (has_hint) request.per_key_preferred_hca_names = std::move(hints);
+        if (has_hint) {
+            request.per_key_preferred_hca_names = std::move(hints);
+        }
     }
-    return request;
 }
 
 void Client::healDanglingLocalDiskBatchStarts(
@@ -2896,14 +2914,18 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
     }
 
     std::optional<ReplicateConfig> active_config;
-    if (StoreHcaAffinityEnabled()) {
-        active_config =
-            AttachBatchHcaAffinity(base_config, ops, active_indices);
-    } else if (active_indices.size() != ops.size() &&
-               (base_config.group_ids || base_config.session_ids ||
-                base_config.residency_affinity_ids ||
-                base_config.per_key_preferred_hca_names)) {
-        active_config = base_config.ForKeySubset(active_indices);
+    const bool need_subset = active_indices.size() != ops.size() &&
+                             HasPerKeyConfigHints(base_config);
+    const bool need_hca = StoreHcaAffinityEnabled() &&
+                          !base_config.preferred_hca_names &&
+                          !base_config.per_key_preferred_hca_names;
+    if (need_subset || need_hca) {
+        active_config = need_subset ? base_config.ForKeySubset(active_indices)
+                                    : base_config;
+        AttachBatchHcaAffinity(*active_config, active_indices.size(),
+                               [&](size_t i) -> std::span<const Slice> {
+                                   return ops[active_indices[i]].slices;
+                               });
     }
     const auto& config = active_config ? *active_config : base_config;
     auto start_responses =
@@ -3006,14 +3028,18 @@ void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
     }
 
     std::optional<ReplicateConfig> active_config;
-    if (StoreHcaAffinityEnabled()) {
-        active_config =
-            AttachBatchHcaAffinity(base_config, ops, active_indices);
-    } else if (active_indices.size() != ops.size() &&
-               (base_config.group_ids || base_config.session_ids ||
-                base_config.residency_affinity_ids ||
-                base_config.per_key_preferred_hca_names)) {
-        active_config = base_config.ForKeySubset(active_indices);
+    const bool need_subset = active_indices.size() != ops.size() &&
+                             HasPerKeyConfigHints(base_config);
+    const bool need_hca = StoreHcaAffinityEnabled() &&
+                          !base_config.preferred_hca_names &&
+                          !base_config.per_key_preferred_hca_names;
+    if (need_subset || need_hca) {
+        active_config = need_subset ? base_config.ForKeySubset(active_indices)
+                                    : base_config;
+        AttachBatchHcaAffinity(*active_config, active_indices.size(),
+                               [&](size_t i) -> std::span<const Slice> {
+                                   return ops[active_indices[i]].slices;
+                               });
     }
     const auto& config = active_config ? *active_config : base_config;
     auto start_responses =
@@ -5514,6 +5540,272 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
         results[i] = tl::unexpected(entry_errors[i].value());
     }
     return results;
+}
+
+struct Client::PiecePutPipeline {
+    struct PendingPiecePut {
+        size_t item_index{0};
+        uint64_t length{0};
+        std::optional<WriteToken> token{std::nullopt};
+        ErrorCode error{ErrorCode::OK};
+    };
+
+    struct PiecePutBatch {
+        std::vector<PendingPiecePut> pending;
+        std::vector<PiecePutStartItem> start_items;
+        ReplicateConfig request_config;
+    };
+
+    struct PieceTransferPlan {
+        std::vector<size_t> pending_indices;
+        std::vector<std::vector<Replica::Descriptor>> replicas;
+        std::vector<std::vector<Slice>> slices;
+        std::vector<std::vector<uint64_t>> offsets;
+    };
+
+    Client& client;
+
+    std::vector<tl::expected<void, ErrorCode>> Run(
+        std::span<const PutItem> items, const ReplicateConfig& client_config) {
+        std::vector<tl::expected<void, ErrorCode>> results(
+            items.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+        auto batch = Prepare(items, client_config, results);
+        if (batch.pending.empty()) {
+            return results;
+        }
+        auto plan = Start(items, batch, results);
+        Transfer(plan, batch.pending);
+        Finish(items, batch.pending, results);
+        return results;
+    }
+
+    PiecePutBatch Prepare(std::span<const PutItem> items,
+                          const ReplicateConfig& client_config,
+                          std::vector<tl::expected<void, ErrorCode>>& results) {
+        PiecePutBatch batch;
+        batch.pending.reserve(items.size());
+        batch.start_items.reserve(items.size());
+
+        for (size_t index = 0; index < items.size(); ++index) {
+            const auto& item = items[index];
+            const auto length = item.buffer.ValidatedTotalBytes();
+            if (!length) {
+                results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
+                continue;
+            }
+            batch.start_items.push_back(PiecePutStartItem{
+                .key = item.key,
+                .size = *length,
+                .target = item.target,
+            });
+            batch.pending.push_back(PendingPiecePut{
+                .item_index = index,
+                .length = *length,
+            });
+        }
+
+        if (batch.pending.empty()) {
+            return batch;
+        }
+
+        batch.request_config = client_config;
+        if (batch.pending.size() != items.size() &&
+            HasPerKeyConfigHints(client_config)) {
+            if (!client_config.HasValidKeyHints(items.size()) ||
+                (client_config.session_ids &&
+                 client_config.session_ids->size() != items.size())) {
+                batch.pending.clear();
+                batch.start_items.clear();
+                return batch;
+            }
+            std::vector<size_t> active_indices;
+            active_indices.reserve(batch.pending.size());
+            for (const auto& p : batch.pending) {
+                active_indices.push_back(p.item_index);
+            }
+            batch.request_config = client_config.ForKeySubset(active_indices);
+        }
+
+        if (client.hot_cache_) {
+            std::vector<std::string> hot_keys;
+            hot_keys.reserve(batch.start_items.size());
+            for (const auto& start_item : batch.start_items) {
+                if (!start_item.key.empty()) {
+                    hot_keys.push_back(start_item.key);
+                }
+            }
+            if (!hot_keys.empty()) {
+                client.hot_cache_->RemoveHotKeys(hot_keys);
+            }
+        }
+        client.AttachBatchHcaAffinity(
+            batch.request_config, batch.pending.size(),
+            [&](size_t i) -> std::span<const Slice> {
+                return items[batch.pending[i].item_index].buffer.slices;
+            });
+        return batch;
+    }
+
+    PieceTransferPlan Start(
+        std::span<const PutItem> items, PiecePutBatch& batch,
+        std::vector<tl::expected<void, ErrorCode>>& results) {
+        auto lookup_tcp_proto_version =
+            [metadata = client.transfer_engine_
+                            ? client.transfer_engine_->getMetadata()
+                            : nullptr](
+                const std::string& endpoint) -> std::optional<int> {
+            if (!metadata) {
+                return std::nullopt;
+            }
+            const auto target = metadata->getSegmentDescByName(endpoint);
+            return target ? std::optional<int>(target->tcp_proto_version)
+                          : std::nullopt;
+        };
+
+        auto starts = client.master_client_.BatchPiecePutStart(
+            batch.start_items, batch.request_config);
+        if (starts.size() != batch.pending.size()) {
+            LOG(ERROR) << "BatchPiecePutStart response size mismatch: expected "
+                       << batch.pending.size() << ", got " << starts.size();
+        }
+        PieceTransferPlan plan;
+        for (size_t i = 0; i < batch.pending.size(); ++i) {
+            auto& p = batch.pending[i];
+            if (i >= starts.size()) {
+                results[p.item_index] = tl::unexpected(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            if (!starts[i]) {
+                results[p.item_index] = tl::unexpected(starts[i].error());
+                continue;
+            }
+            auto& start = *starts[i];
+            p.token = std::move(start.token);
+            p.error = detail::ValidateAllocatedWriteReplicas(
+                start.replicas, p.length, lookup_tcp_proto_version);
+            if (p.error != ErrorCode::OK) {
+                continue;
+            }
+
+            // Master already sliced PieceTarget descriptors to
+            // `[base + offset, length)`, so each piece writes from offset 0.
+            const auto& buffer = items[p.item_index].buffer;
+            plan.pending_indices.push_back(i);
+            plan.replicas.push_back(std::move(start.replicas));
+            plan.slices.push_back(buffer.slices);
+            plan.offsets.push_back(buffer.ZeroBasedOffsets());
+        }
+        return plan;
+    }
+
+    void Transfer(PieceTransferPlan& plan,
+                  std::vector<PendingPiecePut>& pending) {
+        if (plan.pending_indices.empty()) {
+            return;
+        }
+        auto writes = client.BatchTransferWriteRanges(
+            plan.replicas, plan.slices, plan.offsets);
+        const size_t count = plan.pending_indices.size();
+        if (writes.size() != count) {
+            LOG(ERROR) << "BatchTransferWriteRanges result size mismatch: "
+                       << "expected " << count << ", got " << writes.size();
+        }
+        for (size_t i = 0; i < count; ++i) {
+            auto& p = pending[plan.pending_indices[i]];
+            if (i >= writes.size()) {
+                p.error = ErrorCode::TRANSFER_FAIL;
+            } else if (!writes[i].has_value()) {
+                p.error = writes[i].error();
+            }
+        }
+    }
+
+    void Finish(std::span<const PutItem> items,
+                std::vector<PendingPiecePut>& pending,
+                std::vector<tl::expected<void, ErrorCode>>& results) {
+        std::vector<size_t> finish_idx;
+        std::vector<PiecePutFinishRequest> finish_reqs;
+        finish_idx.reserve(pending.size());
+        finish_reqs.reserve(pending.size());
+        for (size_t i = 0; i < pending.size(); ++i) {
+            auto& p = pending[i];
+            if (!p.token.has_value()) {
+                continue;
+            }
+            const bool commit = (p.error == ErrorCode::OK);
+            if (!commit) {
+                results[p.item_index] = tl::unexpected(p.error);
+            }
+            finish_idx.push_back(i);
+            finish_reqs.push_back(PiecePutFinishRequest{
+                .token = std::move(*p.token),
+                .commit = commit,
+            });
+        }
+        if (finish_reqs.empty()) {
+            return;
+        }
+
+        auto confirmed = client.master_client_.BatchPiecePutFinish(finish_reqs);
+        if (confirmed.size() != finish_idx.size()) {
+            LOG(ERROR) << "BatchPiecePutFinish response size mismatch: "
+                       << "expected " << finish_idx.size() << ", got "
+                       << confirmed.size();
+        }
+
+        std::vector<std::string> committed_keys;
+        if (client.hot_cache_) {
+            committed_keys.reserve(finish_idx.size());
+        }
+        for (size_t i = 0; i < finish_idx.size(); ++i) {
+            const auto& p = pending[finish_idx[i]];
+            if (p.error != ErrorCode::OK) {
+                if (i >= confirmed.size()) {
+                    LOG(WARNING)
+                        << "BatchPiecePutFinish abort missing response for key="
+                        << items[p.item_index].key;
+                } else if (!confirmed[i]) {
+                    LOG(WARNING) << "BatchPiecePutFinish abort failed for key="
+                                 << items[p.item_index].key << ": "
+                                 << toString(confirmed[i].error());
+                }
+                continue;
+            }
+            if (i >= confirmed.size()) {
+                results[p.item_index] = tl::unexpected(ErrorCode::RPC_FAIL);
+                continue;
+            }
+            results[p.item_index] = confirmed[i];
+            if (client.hot_cache_ && results[p.item_index]) {
+                committed_keys.push_back(items[p.item_index].key);
+            }
+        }
+        if (client.hot_cache_ && !committed_keys.empty()) {
+            client.hot_cache_->RemoveHotKeys(committed_keys);
+        }
+    }
+};
+
+std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
+    std::span<const PutItem> items, const ReplicateConfig& config) {
+    if (items.empty()) {
+        return {};
+    }
+    const detail::PiecePutClientCaps client_caps{
+        .has_transfer_engine = transfer_engine_ != nullptr,
+        .protocol = protocol_,
+        .is_using_tent = transfer_engine_ && transfer_engine_->isUsingTent(),
+        .object_checksum_enabled = object_checksum_enabled_,
+        .legacy_tcp_proto_forced = IsLegacyTcpProtoForced(),
+    };
+    if (const auto reason = detail::CheckClientPiecePutSupport(client_caps)) {
+        LOG(WARNING) << "BatchPut(PiecePut) not supported: " << *reason;
+        return std::vector<tl::expected<void, ErrorCode>>(
+            items.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED));
+    }
+
+    const ReplicateConfig client_config = AttachHostId(config);
+    return PiecePutPipeline{*this}.Run(items, client_config);
 }
 
 ErrorCode Client::TransferReadInternal(

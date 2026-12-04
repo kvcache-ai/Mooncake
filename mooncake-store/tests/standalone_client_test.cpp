@@ -2,10 +2,13 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "common/network.h"
 #include "embedded_master.h"
@@ -238,6 +241,72 @@ TEST_F(StandaloneClientTest, EnvVarEnablesStandaloneWithoutKwarg) {
                           second_buffer->size()),
               second_data);
     unsetenv("MOONCAKE_ENABLE_EMBEDDED_MASTER");
+}
+
+TEST_F(StandaloneClientTest, PieceBatchPutAndRangeRead) {
+    ConfigDict config{
+        {CONFIG_KEY_LOCAL_HOSTNAME, "localhost"},
+        {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+        {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "16MB"},
+        {CONFIG_KEY_LOCAL_BUFFER_SIZE, "16MB"},
+        {CONFIG_KEY_PROTOCOL, FLAGS_protocol},
+        {CONFIG_KEY_RDMA_DEVICES, rdma_devices()},
+        {CONFIG_KEY_ENABLE_EMBEDDED_MASTER, "true"},
+    };
+    ASSERT_TRUE(client_->setup_internal(config).has_value());
+
+    auto reg_buf = [&](std::vector<char>& buf) {
+        const bool ok = client_->register_buffer(buf.data(), buf.size()) == 0;
+        EXPECT_TRUE(ok);
+        auto unreg = [c = client_](void* p) {
+            EXPECT_EQ(c->unregister_buffer(p), 0);
+        };
+        return std::unique_ptr<void, decltype(unreg)>(ok ? buf.data() : nullptr,
+                                                      unreg);
+    };
+
+    constexpr size_t kChunk = 4096;
+    std::vector<char> src(kChunk * 4), dst(kChunk * 4, 0), sub_dst(kChunk, 0);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+    auto src_reg = reg_buf(src), dst_reg = reg_buf(dst),
+         sub_reg = reg_buf(sub_dst);
+    ASSERT_TRUE(src_reg && dst_reg && sub_reg);
+
+    EXPECT_EQ(client_->batch_put(std::array{
+                  Client::PutItem{"piece_single",
+                                  {Slice{src.data(), kChunk},
+                                   Slice{src.data() + kChunk, kChunk}},
+                                  {0, kChunk * 2, "w-single"}},
+                  Client::PutItem{"piece_two",
+                                  {Slice{src.data() + kChunk * 2, kChunk}},
+                                  {0, kChunk * 2, "w-two"}},
+              }),
+              (std::vector<int>{0, 0}));
+
+    const std::vector<std::string> probe_keys{"piece_single", "piece_two",
+                                              "piece_missing"};
+    EXPECT_EQ(client_->batchProbeKey(probe_keys), (std::vector<int>{1, 0, 0}));
+    EXPECT_EQ(client_->batch_put(std::array{
+                  Client::PutItem{"piece_two",
+                                  {Slice{src.data() + kChunk * 3, kChunk}},
+                                  {kChunk, kChunk * 2, "w-two"}}}),
+              (std::vector<int>{0}));
+    EXPECT_EQ(client_->batchIsExist(probe_keys), (std::vector<int>{1, 1, 0}));
+
+    const int64_t obj_sz = static_cast<int64_t>(kChunk * 2);
+    EXPECT_EQ(client_->batch_get_into({"piece_single", "piece_two"},
+                                      {dst.data(), dst.data() + kChunk * 2},
+                                      {kChunk * 2, kChunk * 2}),
+              (std::vector<int64_t>{obj_sz, obj_sz}));
+    EXPECT_EQ(src, dst);
+    EXPECT_EQ(client_->get_into_ranges({sub_dst.data()}, {{"piece_two"}},
+                                       {{{0}}}, {{{kChunk / 2}}}, {{{kChunk}}}),
+              (std::vector<std::vector<std::vector<int64_t>>>{
+                  {{static_cast<int64_t>(kChunk)}}}));
+    EXPECT_EQ(std::memcmp(sub_dst.data(), src.data() + kChunk * 2 + kChunk / 2,
+                          kChunk),
+              0);
 }
 
 }  // namespace testing

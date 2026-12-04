@@ -14,6 +14,8 @@ _CPP_EXPORTS = frozenset(
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
+        "PieceTarget",
+        "PutItem",
         "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",

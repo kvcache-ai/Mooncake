@@ -10,6 +10,7 @@
 
 #include "master_metric_manager.h"
 #include "master_service.h"
+#include "piece_put_validation.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "rpc_worker_pool.h"
 #include "rpc_helper.h"
@@ -72,6 +73,19 @@ auto WithWriteTenant(std::string_view raw, bool enable_multi_tenants, Fn&& fn) {
     auto tenant_id = ResolveTenantIdForWrite(raw, enable_multi_tenants);
     if (!tenant_id) {
         return Result(tl::make_unexpected(tenant_id.error()));
+    }
+    return std::invoke(std::forward<Fn>(fn), tenant_id.value());
+}
+
+template <typename Fn>
+auto WithWriteTenantBatch(std::string_view raw, bool enable_multi_tenants,
+                          size_t result_count, Fn&& fn) {
+    using Results = std::invoke_result_t<Fn, const TenantId&>;
+    auto tenant_id = ResolveTenantIdForWrite(raw, enable_multi_tenants);
+    if (!tenant_id) {
+        using Result = typename Results::value_type;
+        return Results(result_count,
+                       Result(tl::make_unexpected(tenant_id.error())));
     }
     return std::invoke(std::forward<Fn>(fn), tenant_id.value());
 }
@@ -478,6 +492,191 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                 });
         },
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
+}
+
+std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+WrappedMasterService::BatchPiecePutStart(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutStartItem>& items,
+    const ReplicateConfig& config) {
+    ScopedVLogTimer timer(1, "BatchPiecePutStart");
+    const size_t total_items = items.size();
+    timer.LogRequest("client_id=", client_id, ", items_count=", total_items);
+
+    auto results = WithWriteTenantBatch(
+        tenant_id, master_service_.IsTenantQuotaEnabled(), items.size(),
+        [&](const TenantId& resolved_tenant_id)
+            -> std::vector<tl::expected<PiecePutStartResponse, ErrorCode>> {
+            if (const auto validation = detail::ValidatePiecePutConfig(config);
+                !validation.ok()) {
+                VLOG(1) << "BatchPiecePutStart rejected: "
+                        << toString(validation.error)
+                        << ", reason=" << validation.reason;
+                return std::vector<
+                    tl::expected<PiecePutStartResponse, ErrorCode>>(
+                    items.size(), tl::make_unexpected(validation.error));
+            }
+            if (!config.HasValidKeyHints(items.size()) ||
+                !config.ValidSessionIds(items.size())) {
+                return std::vector<
+                    tl::expected<PiecePutStartResponse, ErrorCode>>(
+                    items.size(),
+                    tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+            }
+
+            bool all_valid = true;
+            for (const auto& item : items) {
+                if (detail::ValidatePiecePutStartItem(item) != ErrorCode::OK) {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if (all_valid) {
+                return master_service_.BatchPiecePutStart(
+                    client_id, resolved_tenant_id, items, config);
+            }
+
+            std::vector<tl::expected<PiecePutStartResponse, ErrorCode>> out(
+                items.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+            std::vector<size_t> valid_indices;
+            std::vector<PiecePutStartItem> valid_items;
+            valid_indices.reserve(items.size());
+            valid_items.reserve(items.size());
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (detail::ValidatePiecePutStartItem(items[i]) ==
+                    ErrorCode::OK) {
+                    valid_indices.push_back(i);
+                    valid_items.push_back(items[i]);
+                }
+            }
+            if (valid_items.empty()) {
+                return out;
+            }
+            std::optional<ReplicateConfig> subset_config;
+            if (config.group_ids || config.session_ids ||
+                config.residency_affinity_ids ||
+                config.per_key_preferred_hca_names) {
+                subset_config = config.ForKeySubset(valid_indices);
+            }
+            auto active_results = master_service_.BatchPiecePutStart(
+                client_id, resolved_tenant_id, valid_items,
+                subset_config ? *subset_config : config);
+            for (size_t i = 0; i < valid_indices.size(); ++i) {
+                out[valid_indices[i]] = std::move(active_results[i]);
+            }
+            return out;
+        });
+
+    MasterMetricManager::BatchPutStartOutcome outcome{
+        .total_items = total_items,
+    };
+    int no_available_handle_count = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            ++outcome.failed_items;
+            const auto error = results[i].error();
+            if (error == ErrorCode::OBJECT_ALREADY_EXISTS) {
+                ++outcome.already_exists_items;
+            } else if (error == ErrorCode::NO_AVAILABLE_HANDLE) {
+                ++no_available_handle_count;
+            } else {
+                LOG(ERROR) << "BatchPiecePutStart failed for key[" << i << "] '"
+                           << items[i].key << "': " << toString(error);
+            }
+        }
+    }
+
+    MasterMetricManager::instance().record_batch_put_start(outcome);
+    if (no_available_handle_count > 0) {
+        LOG(WARNING) << "BatchPiecePutStart failed for "
+                     << no_available_handle_count << " keys"
+                     << PUT_NO_SPACE_HELPER_STR;
+    }
+
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - outcome.failed_items,
+                      ", failures=", outcome.failed_items);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchPiecePutFinish(
+    const UUID& client_id, const std::string& tenant_id,
+    const std::vector<PiecePutFinishRequest>& items) {
+    ScopedVLogTimer timer(1, "BatchPiecePutFinish");
+    timer.LogRequest("client_id=", client_id, ", items_count=", items.size());
+
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        items.size(),
+        [&](const TenantId& resolved_tenant_id)
+            -> std::vector<tl::expected<void, ErrorCode>> {
+            bool all_valid = true;
+            for (const auto& item : items) {
+                if (detail::ValidatePiecePutFinishRequest(item) !=
+                    ErrorCode::OK) {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if (all_valid) {
+                return master_service_.BatchPiecePutFinish(
+                    client_id, resolved_tenant_id, items);
+            }
+
+            std::vector<tl::expected<void, ErrorCode>> out(
+                items.size(), tl::make_unexpected(ErrorCode::INVALID_PARAMS));
+            std::vector<size_t> valid_indices;
+            std::vector<PiecePutFinishRequest> valid_items;
+            valid_indices.reserve(items.size());
+            valid_items.reserve(items.size());
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (detail::ValidatePiecePutFinishRequest(items[i]) ==
+                    ErrorCode::OK) {
+                    valid_indices.push_back(i);
+                    valid_items.push_back(items[i]);
+                }
+            }
+            if (valid_items.empty()) {
+                return out;
+            }
+            auto active_results = master_service_.BatchPiecePutFinish(
+                client_id, resolved_tenant_id, valid_items);
+            for (size_t i = 0; i < valid_indices.size(); ++i) {
+                out[valid_indices[i]] = std::move(active_results[i]);
+            }
+            return out;
+        });
+
+    MasterMetricManager::BatchPutFinishOutcome outcome{};
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (items[i].commit) {
+            ++outcome.commit_items;
+        } else {
+            ++outcome.abort_items;
+        }
+        if (!results[i].has_value()) {
+            if (items[i].commit) {
+                ++outcome.commit_failed_items;
+            } else {
+                ++outcome.abort_failed_items;
+            }
+            LOG(ERROR) << "BatchPiecePutFinish("
+                       << (items[i].commit ? "commit" : "abort")
+                       << ") failed for key[" << i << "] '"
+                       << items[i].token.key
+                       << "': " << toString(results[i].error());
+        }
+    }
+    MasterMetricManager::instance().record_batch_put_finish(outcome);
+
+    const size_t failure_count =
+        outcome.commit_failed_items + outcome.abort_failed_items;
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -2192,6 +2391,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetReplicaListByRegex,
         &WrappedMasterService::GetReplicaList,
         &WrappedMasterService::BatchGetReplicaList,
+        &WrappedMasterService::BatchPiecePutStart,
+        &WrappedMasterService::BatchPiecePutFinish,
         &WrappedMasterService::PutStart, &WrappedMasterService::PutEnd,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,

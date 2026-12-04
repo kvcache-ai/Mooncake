@@ -263,6 +263,13 @@ class MasterClient {
     BatchGetReplicaListReadOnly(const std::vector<std::string>& object_keys,
                                 const std::string& tenant_id);
 
+    [[nodiscard]] std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchPiecePutFinish(const std::vector<PiecePutFinishRequest>& items);
+
     /**
      * @brief Starts a put operation
      * @param key Object key

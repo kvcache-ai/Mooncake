@@ -9,6 +9,7 @@
 #include <ylt/struct_pack/compatible.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -84,6 +85,13 @@ inline std::ostream& operator<<(std::ostream& os,
     }
     return os << "UNKNOWN";
 }
+
+struct ResolvedSoftPinRequest {
+    SoftPinAction action{SoftPinAction::PRESERVE};
+    std::chrono::milliseconds ttl{0};
+
+    bool operator==(const ResolvedSoftPinRequest&) const = default;
+};
 
 /**
  * @brief Stream operator for ReplicaStatus
@@ -629,6 +637,11 @@ class Replica {
     }
 
     [[nodiscard]] Descriptor get_descriptor() const;
+
+    // Descriptor shifted to a sub-range `[offset, offset + length)` of a
+    // memory replica's backing buffer. Callers validate bounds before calling.
+    [[nodiscard]] Descriptor get_sliced_descriptor(uint64_t offset,
+                                                   uint64_t length) const;
 
     // The endpoint get_descriptor() would send a reader to, without building
     // the descriptor; none for kinds whose descriptor names no endpoint.
@@ -1228,6 +1241,20 @@ inline Replica::Descriptor Replica::get_descriptor() const {
         desc.descriptor_variant = get_shared_kv_descriptor();
     }
 
+    return desc;
+}
+
+inline Replica::Descriptor Replica::get_sliced_descriptor(
+    uint64_t offset, uint64_t length) const {
+    auto desc = get_descriptor();
+    DCHECK(desc.is_memory_replica());
+    if (desc.is_memory_replica()) {
+        auto& buf = desc.get_memory_descriptor().buffer_descriptor;
+        DCHECK_LE(offset, buf.size_);
+        DCHECK_LE(length, buf.size_ - offset);
+        buf.buffer_address_ += offset;
+        buf.size_ = length;
+    }
     return desc;
 }
 

@@ -429,6 +429,19 @@ class MasterService {
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id);
 
+    // Multi-producer PiecePut batch write RPCs. Unlike whole-object
+    // PutStart/PutEnd/PutRevoke, each PieceTarget item claims a byte piece
+    // within a shared write_id and settles it via commit or abort in
+    // BatchPiecePutFinish.
+    std::vector<tl::expected<PiecePutStartResponse, ErrorCode>>
+    BatchPiecePutStart(const UUID& client_id, const TenantId& tenant_id,
+                       const std::vector<PiecePutStartItem>& items,
+                       const ReplicateConfig& config);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPiecePutFinish(
+        const UUID& client_id, const TenantId& tenant_id,
+        const std::vector<PiecePutFinishRequest>& items);
+
     /**
      * @brief Start a put operation for an object
      * @param[out] replica_list Vector to store replica information for the
@@ -1213,6 +1226,8 @@ class MasterService {
         const std::function<bool(const Replica&)>& is_stale);
     void OnClientSessionChanged(const ClientSessionEvent& event);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
+    bool AbortAffiliatedPieceWritesAndCheckProcessingLocked(
+        const ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
     void TaskCleanupThreadFunc();
@@ -1524,6 +1539,43 @@ class MasterService {
         std::string group_id;
         std::string residency_affinity_id;
     };
+
+    // PiecePut write lifecycle helpers. Active assembly state lives in
+    // ObjectState::piece_write under the key write guard while
+    // ObjectState::is_processing is true.
+    bool IsProcessingWriteExpired(
+        const std::chrono::system_clock::time_point& put_start_time,
+        const std::chrono::system_clock::time_point& now) const noexcept;
+    void DiscardProcessingReplicasLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline);
+    void AbortPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        std::chrono::system_clock::time_point release_deadline);
+    void PublishPieceWriteLocked(
+        MetadataAccessorRW& accessor,
+        const std::chrono::system_clock::time_point& now);
+    auto BeginPieceWriteLocked(MetadataAccessorRW& accessor,
+                               const UUID& client_id,
+                               const PiecePutStartItem& item,
+                               const ReplicateConfig& config,
+                               const WriteStartPlan& plan,
+                               const PieceWriteSpec& spec,
+                               const std::chrono::system_clock::time_point& now)
+        -> tl::expected<PieceWriteState*, ErrorCode>;
+    auto StartPiecePut(const UUID& client_id, const PiecePutStartItem& item,
+                       const ReplicateConfig& config, const TenantId& tenant_id)
+        -> tl::expected<PiecePutStartResponse, ErrorCode>;
+    auto FinishPiecePut(const UUID& client_id,
+                        const PiecePutFinishRequest& request,
+                        const TenantId& tenant_id)
+        -> tl::expected<void, ErrorCode>;
+    void DiscardPieceWriteReplicasLocked(const std::string& key,
+                                         ObjectMetadata& metadata,
+                                         route::ObjectState& state);
+    void DiscardExpiredProcessingObjectLocked(MetadataAccessorRW& accessor);
+    void FinishWritePublicationLocked(MetadataAccessorRW& accessor,
+                                      ReplicaType replica_type);
     // The checks and setup PutStart and UpsertStart share before they take the
     // key: validates `config` for a write of `slice_length` bytes, records the
     // client's host, resolves the soft pin, the writer's host and the group,
@@ -1772,6 +1824,12 @@ class MasterService {
             return IsPublished() && guard_->state().is_processing;
         }
 
+        PieceWriteState* GetPieceWrite() {
+            return IsPublished() && guard_->state().piece_write
+                       ? &*guard_->state().piece_write
+                       : nullptr;
+        }
+
         bool HasReplicationTask() const {
             return IsPublished() && guard_->state().replication_task;
         }
@@ -1834,6 +1892,7 @@ class MasterService {
         void EraseFromProcessing() {
             if (IsPublished()) {
                 guard_->state().is_processing = false;
+                guard_->state().piece_write.reset();
             }
         }
 
@@ -2128,6 +2187,9 @@ class MasterService {
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;
+    // Non-empty when the master's immutable runtime mode (OpLog, disk replica,
+    // or CXL) does not support BatchPiecePutStart.
+    std::optional<std::string> piece_put_unsupported_reason_;
 
     mutable std::shared_mutex master_state_mutex_;
 

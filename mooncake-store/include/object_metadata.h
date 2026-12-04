@@ -41,11 +41,6 @@
 
 namespace mooncake {
 
-struct ResolvedSoftPinRequest {
-    SoftPinAction action{SoftPinAction::PRESERVE};
-    std::chrono::milliseconds ttl{0};
-};
-
 struct ObjectMetadata {
     struct SoftPinEvaluation {
         bool active{false};

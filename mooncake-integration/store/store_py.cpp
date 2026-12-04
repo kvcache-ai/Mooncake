@@ -13,10 +13,12 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_set>
 
@@ -451,6 +453,32 @@ struct KeyTemplates {
     }
 };
 
+enum class NativeInt64Kind { kNone, kSigned, kUnsigned };
+
+NativeInt64Kind parse_native_int64_format(const char *format) {
+    if (format == nullptr) return NativeInt64Kind::kNone;
+    if (*format == '@' || *format == '=') {
+        ++format;
+    } else if (*format == '<') {
+        if (std::endian::native != std::endian::little) {
+            return NativeInt64Kind::kNone;
+        }
+        ++format;
+    } else if (*format == '>' || *format == '!') {
+        if (std::endian::native != std::endian::big) {
+            return NativeInt64Kind::kNone;
+        }
+        ++format;
+    }
+    if (std::strcmp(format, "q") == 0 || std::strcmp(format, "l") == 0) {
+        return NativeInt64Kind::kSigned;
+    }
+    if (std::strcmp(format, "Q") == 0 || std::strcmp(format, "L") == 0) {
+        return NativeInt64Kind::kUnsigned;
+    }
+    return NativeInt64Kind::kNone;
+}
+
 // One lookup's arguments, copied under the GIL so the keys can be built after
 // it is released.
 struct KeyLookup {
@@ -463,12 +491,7 @@ struct KeyLookup {
     size_t num_keys = 0;
 
     static bool IsInt64Format(const char *format) {
-        if (format == nullptr) return false;
-        if (*format == '@' || *format == '=' ||
-            (*format == '<' && std::endian::native == std::endian::little)) {
-            ++format;
-        }
-        return std::strcmp(format, "q") == 0 || std::strcmp(format, "l") == 0;
+        return parse_native_int64_format(format) == NativeInt64Kind::kSigned;
     }
 
     // A 1-D int64 buffer (e.g. a numpy array) or any sequence of ints.
@@ -2483,6 +2506,310 @@ class MooncakeDistributedNoFRegisterPyWrapper {
 
 namespace {
 
+std::string py_repr_str(std::string_view value) {
+    return py::cast<std::string>(py::repr(py::str(value.data(), value.size())));
+}
+
+std::string format_piece_target_repr(const PieceTarget &t) {
+    return "PieceTarget(offset=" + std::to_string(t.offset) +
+           ", total_size=" + std::to_string(t.total_size) +
+           ", write_id=" + py_repr_str(t.write_id) + ")";
+}
+
+// Returns the uint64 value if `obj` is an integer-like scalar (excluding bool),
+// std::nullopt if `obj` is not integer-like, or raises ValueError if out of
+// [0, 2^64 - 1].
+std::optional<uint64_t> try_parse_u64_scalar(py::handle obj,
+                                             const char *field_name) {
+    if (PyBool_Check(obj.ptr())) {
+        return std::nullopt;
+    }
+    PyObject *idx = PyNumber_Index(obj.ptr());
+    if (idx == nullptr) {
+        if (PyErr_ExceptionMatches(PyExc_TypeError)) {
+            PyErr_Clear();
+            return std::nullopt;
+        }
+        throw py::python_error();
+    }
+    py::object index_obj = py::steal<py::object>(idx);
+    static_assert(sizeof(unsigned long long) == sizeof(uint64_t));
+    const unsigned long long val = PyLong_AsUnsignedLongLong(index_obj.ptr());
+    if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+        if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_Clear();
+            throw py::value_error(
+                (std::string(field_name) + " must be in range [0, 2^64 - 1]")
+                    .c_str());
+        }
+        throw py::python_error();
+    }
+    return static_cast<uint64_t>(val);
+}
+
+uint64_t parse_u64_scalar(py::handle obj, const char *field_name) {
+    if (const auto val = try_parse_u64_scalar(obj, field_name)) {
+        return *val;
+    }
+    throw py::type_error(
+        (std::string(field_name) + " must be an integer").c_str());
+}
+
+std::vector<uint64_t> parse_u64_column(py::handle obj, const char *field_name) {
+    if (PyBytes_Check(obj.ptr()) || PyByteArray_Check(obj.ptr()) ||
+        PyUnicode_Check(obj.ptr())) {
+        throw py::type_error(
+            (std::string(field_name) +
+             " must be a 1D uint64/int64 buffer or sequence of integers, "
+             "not bytes or str")
+                .c_str());
+    }
+    if (PyObject_CheckBuffer(obj.ptr())) {
+        const PythonBuffer buf(obj);
+        const Py_buffer &info = buf.view();
+        if (info.ndim != 1) {
+            throw py::value_error(
+                (std::string(field_name) + " buffer must be 1-dimensional")
+                    .c_str());
+        }
+        const auto span = contiguous_buffer_span(info);
+        const auto kind = parse_native_int64_format(info.format);
+        if (kind == NativeInt64Kind::kNone ||
+            info.itemsize != sizeof(uint64_t)) {
+            throw py::value_error(
+                (std::string(field_name) +
+                 " buffer must have native uint64 or int64 dtype")
+                    .c_str());
+        }
+        if (span.size() % sizeof(uint64_t) != 0 ||
+            (info.shape != nullptr &&
+             (info.shape[0] < 0 || static_cast<size_t>(info.shape[0]) !=
+                                       span.size() / sizeof(uint64_t)))) {
+            throw py::value_error(
+                (std::string(field_name) +
+                 " buffer byte length must match uint64/int64 element count")
+                    .c_str());
+        }
+        const size_t count = span.size() / sizeof(uint64_t);
+        std::vector<uint64_t> values(count);
+        if (count == 0) {
+            return values;
+        }
+        if (kind == NativeInt64Kind::kSigned) {
+            for (size_t i = 0; i < count; ++i) {
+                int64_t v = 0;
+                std::memcpy(&v, span.data() + i * sizeof(int64_t),
+                            sizeof(int64_t));
+                if (v < 0) {
+                    throw py::value_error((std::string(field_name) +
+                                           " values must be non-negative")
+                                              .c_str());
+                }
+                values[i] = static_cast<uint64_t>(v);
+            }
+        } else {
+            std::memcpy(values.data(), span.data(), count * sizeof(uint64_t));
+        }
+        return values;
+    }
+
+    // Fast path for list/tuple; fallback accepts non-Sequence indexables such
+    // as torch.Tensor while excluding Mapping subclasses.
+    if (PyList_Check(obj.ptr()) || PyTuple_Check(obj.ptr()) ||
+        (PySequence_Check(obj.ptr()) && py::hasattr(obj, "__len__") &&
+         !py::isinstance(
+             obj, py::module_::import_("collections.abc").attr("Mapping")))) {
+        const Py_ssize_t len = PyObject_Length(obj.ptr());
+        if (len < 0) {
+            throw py::python_error();
+        }
+        std::vector<uint64_t> values;
+        values.reserve(static_cast<size_t>(len));
+        for (py::handle item : obj) {
+            values.push_back(parse_u64_scalar(item, field_name));
+        }
+        return values;
+    }
+
+    throw py::type_error(
+        (std::string(field_name) +
+         " must be a 1D uint64/int64 buffer or sequence of integers")
+            .c_str());
+}
+
+SliceBuffer normalize_piece_put_slices(py::handle ptrs, py::handle sizes,
+                                       py::handle ptr, py::handle size) {
+    static_assert(sizeof(uintptr_t) == sizeof(uint64_t) &&
+                  sizeof(size_t) == sizeof(uint64_t));
+    if (!ptr.is_none() || !size.is_none()) {
+        if (!ptrs.is_none() || !sizes.is_none()) {
+            throw py::type_error("cannot mix ptr/size with ptrs/sizes");
+        }
+        if (ptr.is_none() || size.is_none()) {
+            throw py::type_error("both ptr and size must be provided");
+        }
+        const uint64_t p = parse_u64_scalar(ptr, "ptr");
+        const uint64_t s = parse_u64_scalar(size, "size");
+        return SliceBuffer{{Slice{reinterpret_cast<void *>(p), s}}};
+    }
+
+    if (ptrs.is_none() || sizes.is_none()) {
+        throw py::type_error(
+            "ptrs and sizes (or ptr and size) must be provided");
+    }
+
+    if (const auto scalar_ptr = try_parse_u64_scalar(ptrs, "ptr")) {
+        const auto scalar_size = try_parse_u64_scalar(sizes, "size");
+        if (!scalar_size) {
+            throw py::type_error(
+                "scalar ptr requires a scalar size (got non-integer sizes)");
+        }
+        return SliceBuffer{
+            {Slice{reinterpret_cast<void *>(*scalar_ptr), *scalar_size}}};
+    }
+
+    const auto ptr_list = parse_u64_column(ptrs, "ptrs");
+    if (const auto scalar_size = try_parse_u64_scalar(sizes, "sizes")) {
+        SliceBuffer buffer;
+        buffer.slices.reserve(ptr_list.size());
+        for (const uint64_t p : ptr_list) {
+            buffer.slices.push_back(
+                Slice{reinterpret_cast<void *>(p), *scalar_size});
+        }
+        return buffer;
+    }
+
+    const auto size_list = parse_u64_column(sizes, "sizes");
+    if (ptr_list.size() != size_list.size()) {
+        throw py::value_error(("ptrs and sizes must have the same length (" +
+                               std::to_string(ptr_list.size()) +
+                               " != " + std::to_string(size_list.size()) + ")")
+                                  .c_str());
+    }
+    SliceBuffer buffer;
+    buffer.slices.reserve(ptr_list.size());
+    for (size_t i = 0; i < ptr_list.size(); ++i) {
+        buffer.slices.push_back(
+            Slice{reinterpret_cast<void *>(ptr_list[i]), size_list[i]});
+    }
+    return buffer;
+}
+
+void bind_piece_put_store_api(py::module_ &m,
+                              py::class_<MooncakeStorePyWrapper> &store_cls) {
+    py::class_<PieceTarget>(
+        m, "PieceTarget",
+        "Contiguous multi-producer PiecePut target. Producers write disjoint "
+        "[offset, offset + size) pieces sharing write_id into a "
+        "total_size-byte object.")
+        .def(py::new_([](uint64_t offset, uint64_t total_size,
+                         std::string write_id) {
+                 return PieceTarget{offset, total_size, std::move(write_id)};
+             }),
+             py::arg("offset"), py::arg("total_size"), py::arg("write_id"))
+        .def_rw("offset", &PieceTarget::offset)
+        .def_rw("total_size", &PieceTarget::total_size)
+        .def_rw("write_id", &PieceTarget::write_id)
+        .def("__eq__", std::equal_to<PieceTarget>{}, py::is_operator())
+        .def("__repr__", &format_piece_target_repr);
+
+    py::class_<Client::PutItem>(
+        m, "PutItem",
+        "Piece write descriptor referencing registered memory buffer(s) and a "
+        "PieceTarget.\n\n"
+        "Callers must keep backing buffers alive until ``batch_piece_put`` "
+        "returns.\n\n"
+        "Constructor forms:\n"
+        "  - PutItem(key, ptr, size, *, target=PieceTarget(...))\n"
+        "  - PutItem(key, *, ptr=..., size=..., target=PieceTarget(...))\n"
+        "  - PutItem(key, ptrs, sizes, *, target=PieceTarget(...))\n"
+        "  - PutItem(key, ptrs, size, *, target=PieceTarget(...))  "
+        "(broadcast scalar size)\n\n"
+        "``ptrs`` and ``sizes`` accept 1D C-contiguous native-endian "
+        "uint64/int64 buffers or non-mapping integer sequences.\n\n"
+        "Properties:\n"
+        "  - key (str, rw), target (PieceTarget, rw)\n"
+        "  - num_slices (int, ro), total_bytes (int, ro), "
+        "ptrs (list[int], ro), sizes (list[int], ro)\n\n"
+        "Validation contract: construction validates Python types, 1D "
+        "contiguous uint64/int64 shapes, matching ptrs/sizes lengths, and "
+        "[0, 2^64 - 1] bounds (raising TypeError/ValueError). Semantic checks "
+        "(non-empty key/slices, non-null pointers, non-zero sizes, int64 total "
+        "length, and PieceTarget bounds) run per item in ``batch_piece_put`` "
+        "so invalid items fail without aborting peer items.")
+        .def(py::new_([](std::string key, py::handle ptrs, py::handle sizes,
+                         py::handle ptr, py::handle size, PieceTarget target) {
+                 return Client::PutItem{
+                     .key = std::move(key),
+                     .buffer =
+                         normalize_piece_put_slices(ptrs, sizes, ptr, size),
+                     .target = std::move(target),
+                 };
+             }),
+             py::arg("key"), py::arg("ptrs").none() = py::none(),
+             py::arg("sizes").none() = py::none(), py::kw_only(),
+             py::arg("ptr").none() = py::none(),
+             py::arg("size").none() = py::none(), py::arg("target"))
+        .def_rw("key", &Client::PutItem::key)
+        .def_rw("target", &Client::PutItem::target)
+        .def_prop_ro(
+            "num_slices",
+            [](const Client::PutItem &self) { return self.buffer.size(); })
+        .def_prop_ro("total_bytes",
+                     [](const Client::PutItem &self) {
+                         return self.buffer.TotalBytes();
+                     })
+        .def_prop_ro("ptrs",
+                     [](const Client::PutItem &self) {
+                         std::vector<uintptr_t> ptrs;
+                         ptrs.reserve(self.buffer.size());
+                         for (const auto &s : self.buffer.slices) {
+                             ptrs.push_back(reinterpret_cast<uintptr_t>(s.ptr));
+                         }
+                         return ptrs;
+                     })
+        .def_prop_ro("sizes",
+                     [](const Client::PutItem &self) {
+                         std::vector<size_t> sizes;
+                         sizes.reserve(self.buffer.size());
+                         for (const auto &s : self.buffer.slices) {
+                             sizes.push_back(s.size);
+                         }
+                         return sizes;
+                     })
+        .def("__repr__", [](const Client::PutItem &self) {
+            return "PutItem(key=" + py_repr_str(self.key) +
+                   ", num_slices=" + std::to_string(self.buffer.size()) +
+                   ", total_bytes=" + std::to_string(self.buffer.TotalBytes()) +
+                   ", target=" + format_piece_target_repr(self.target) + ")";
+        });
+
+    store_cls.def(
+        "batch_piece_put",
+        [](MooncakeStorePyWrapper &self,
+           const std::vector<Client::PutItem> &items,
+           const ReplicateConfig &config) {
+            if (items.empty()) {
+                return std::vector<int>{};
+            }
+            if (!self.is_client_initialized()) {
+                LOG(ERROR) << "Client is not initialized";
+                return std::vector<int>(items.size(),
+                                        to_py_ret(ErrorCode::INVALID_PARAMS));
+            }
+            // Hold our own reference: close() may reset store_ while the GIL is
+            // released.
+            const std::shared_ptr<PyClient> store = self.store_;
+            py::gil_scoped_release release;
+            return store->batch_put(items, config);
+        },
+        py::arg("items"), py::arg("config") = ReplicateConfig{},
+        "Zero-copy batch PiecePut for a sequence of PutItem descriptors "
+        "referencing registered memory buffers. Returns per-item status codes "
+        "(0 on success, negative ErrorCode on failure); semantic validation "
+        "failures are isolated per item.");
+}
+
 class EngramMasterClient {
     MasterClient client_{generate_uuid()};
 
@@ -2951,8 +3278,8 @@ NB_MODULE(_store, m) {
 
     // Create a wrapper that exposes DistributedObjectStore with Python-specific
     // methods
-    py::class_<MooncakeStorePyWrapper>(m, "MooncakeDistributedStore")
-        .def(py::init<>())
+    py::class_<MooncakeStorePyWrapper> store_cls(m, "MooncakeDistributedStore");
+    store_cls.def(py::init<>())
         .def(
             "begin_weight_snapshot",
             [](MooncakeStorePyWrapper &self, py::object snapshot,
@@ -4261,6 +4588,7 @@ NB_MODULE(_store, m) {
     m.def("get_alloc_func_addr", &get_alloc_func_addr);
     m.def("get_free_func_addr", &get_free_func_addr);
 
+    bind_piece_put_store_api(m, store_cls);
     BindEngramControl(m);
 }
 
