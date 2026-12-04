@@ -294,147 +294,15 @@ impl PyMooncakeDistributedStore {
         tenant: Option<&str>,
         replica_count: Option<usize>,
     ) -> PyResult<i32> {
-        let info = extract_tensor_info(tensor)?;
-        let par_spec = parallelism.as_ref().map(|p| p.to_spec()).transpose()?;
-        let wp_spec = writer_partition
-            .map(|(rank, size, split_dim)| {
-                let spec = WriterPartitionSpec::new(rank, size, split_dim);
-                spec.validate()
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                Ok::<_, PyErr>(spec)
-            })
-            .transpose()?;
-
-        let route = resolve_write_route(&par_spec, &wp_spec);
-
-        match route {
-            WriteRoute::DirectFull => {
-                let metadata = TensorMetadata::build_full(
-                    info.dtype as i32,
-                    &info.shape,
-                    info.data_bytes as u64,
-                );
-                self.put_tensor_object(key, &metadata, &info, tenant, replica_count)
-            }
-            WriteRoute::LegacySingleTp | WriteRoute::MultiAxisParallelism => {
-                let spec = par_spec
-                    .as_ref()
-                    .expect("parallelism routes must have par_spec");
-
-                // Auto-slice: if TP axis present, narrow the full tensor to the TP shard.
-                // Keep the sliced tensor alive until put_tensor_object has copied from data_ptr.
-                if let Some(tp) = spec.tp_axis() {
-                    let dim = tp.split_dim as usize;
-                    if dim >= info.shape.len() {
-                        return Err(PyValueError::new_err(
-                            "split_dim out of range for tensor shape",
-                        ));
-                    }
-                    validate_uniform_shard(info.shape[dim], tp.size)
-                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                    let chunk = info.shape[dim] / tp.size as i64;
-                    let start = tp.rank as i64 * chunk;
-                    let shard_tensor = tensor
-                        .call_method1("narrow", (dim as i64, start, chunk))?
-                        .call_method0("contiguous")?;
-                    let shard_info = extract_tensor_info(&shard_tensor)?;
-                    let global_shape = info.shape.clone();
-                    let storage_key = get_parallelism_key_name(key, spec);
-                    let metadata = TensorMetadata::build_shard(
-                        shard_info.dtype as i32,
-                        &global_shape,
-                        &shard_info.shape,
-                        &spec.canonicalize().axes,
-                        shard_info.data_bytes as u64,
-                    );
-                    let status = self.put_tensor_object(
-                        &storage_key,
-                        &metadata,
-                        &shard_info,
-                        tenant,
-                        replica_count,
-                    )?;
-                    if status != 0 {
-                        return Ok(status);
-                    }
-
-                    let manifest = WriterShardManifest::new(
-                        shard_info.dtype as i32,
-                        global_shape.len() as i32,
-                        tp.split_dim,
-                        tp.size,
-                        &global_shape,
-                    );
-                    let manifest_key = get_parallelism_manifest_key(key);
-                    self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)?;
-
-                    Ok(status)
-                } else {
-                    // No TP axis (pure DP/PP/EP): store as-is
-                    let global = info.shape.clone();
-                    let storage_key = get_parallelism_key_name(key, spec);
-                    let metadata = TensorMetadata::build_shard(
-                        info.dtype as i32,
-                        &global,
-                        &info.shape,
-                        &spec.canonicalize().axes,
-                        info.data_bytes as u64,
-                    );
-                    self.put_tensor_object(&storage_key, &metadata, &info, tenant, replica_count)
-                }
-            }
-            WriteRoute::WriterPartition => {
-                let wp = wp_spec.expect("WriterPartition route must have wp_spec");
-                let dim = wp.split_dim as usize;
-                if dim >= info.shape.len() {
-                    return Err(PyValueError::new_err(
-                        "writer_partition split_dim out of range for tensor shape",
-                    ));
-                }
-                validate_uniform_shard(info.shape[dim], wp.size)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
-
-                // Auto-slice: narrow the full tensor to the writer's shard
-                let global_shape = info.shape.clone();
-                let chunk = info.shape[dim] / wp.size as i64;
-                let start = wp.rank as i64 * chunk;
-                let shard_tensor = tensor
-                    .call_method1("narrow", (dim as i64, start, chunk))?
-                    .call_method0("contiguous")?;
-                let shard_info = extract_tensor_info(&shard_tensor)?;
-
-                // Keep shard_tensor in scope until put_tensor_object has copied the shard bytes.
-                let storage_key =
-                    get_writer_partition_key_name(key, wp.rank, wp.size, wp.split_dim);
-                let metadata = TensorMetadata::build_shard(
-                    shard_info.dtype as i32,
-                    &global_shape,
-                    &shard_info.shape,
-                    &[],
-                    shard_info.data_bytes as u64,
-                );
-                let status = self.put_tensor_object(
-                    &storage_key,
-                    &metadata,
-                    &shard_info,
-                    tenant,
-                    replica_count,
-                )?;
-                if status != 0 {
-                    return Ok(status);
-                }
-
-                let manifest = WriterShardManifest::new(
-                    shard_info.dtype as i32,
-                    global_shape.len() as i32,
-                    wp.split_dim,
-                    wp.size,
-                    &global_shape,
-                );
-                let manifest_key = WriterShardManifest::manifest_key(key);
-                self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)
-            }
-        }
+        self.write_tensor_with_parallelism(
+            key,
+            tensor,
+            parallelism,
+            writer_partition,
+            tenant,
+            replica_count,
+            false,
+        )
     }
 
     /// Upsert a tensor with parallelism by replacing its storage route.
@@ -455,28 +323,14 @@ impl PyMooncakeDistributedStore {
         tenant: Option<&str>,
         replica_count: Option<usize>,
     ) -> PyResult<i32> {
-        let par_spec = parallelism.as_ref().map(|p| p.to_spec()).transpose()?;
-        let wp_spec = writer_partition
-            .map(|(rank, size, split_dim)| {
-                let spec = WriterPartitionSpec::new(rank, size, split_dim);
-                spec.validate()
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                Ok::<_, PyErr>(spec)
-            })
-            .transpose()?;
-
-        // Remove only manifests that are incompatible with the new layout.
-        // The manifest key used by the new layout and the storage route are
-        // replaced by put CAS instead of taking a delete-before-insert path.
-        self.remove_stale_manifests_for_upsert(key, par_spec.as_ref(), wp_spec.as_ref(), tenant)?;
-
-        self.put_tensor_with_parallelism(
+        self.write_tensor_with_parallelism(
             key,
             tensor,
             parallelism,
             writer_partition,
             tenant,
             replica_count,
+            true,
         )
     }
 
@@ -1164,6 +1018,229 @@ fn extract_shard_data_from_buffer(data_start: usize, plan: &RawShardWritePlan) -
 }
 
 impl PyMooncakeDistributedStore {
+    #[allow(clippy::too_many_arguments)]
+    fn write_tensor_with_parallelism(
+        &self,
+        key: &str,
+        tensor: &Bound<'_, PyAny>,
+        parallelism: Option<PyTensorParallelism>,
+        writer_partition: Option<(i32, i32, i32)>,
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+        is_upsert: bool,
+    ) -> PyResult<i32> {
+        let info = extract_tensor_info(tensor)?;
+        let par_spec = parallelism.as_ref().map(|p| p.to_spec()).transpose()?;
+        let wp_spec = writer_partition
+            .map(|(rank, size, split_dim)| {
+                let spec = WriterPartitionSpec::new(rank, size, split_dim);
+                spec.validate()
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                Ok::<_, PyErr>(spec)
+            })
+            .transpose()?;
+
+        let route = resolve_write_route(&par_spec, &wp_spec);
+        if is_upsert {
+            self.remove_stale_manifests_for_upsert(
+                key,
+                par_spec.as_ref(),
+                wp_spec.as_ref(),
+                tenant,
+            )?;
+        }
+
+        match route {
+            WriteRoute::DirectFull => {
+                let metadata = TensorMetadata::build_full(
+                    info.dtype as i32,
+                    &info.shape,
+                    info.data_bytes as u64,
+                );
+                self.put_tensor_object(key, &metadata, &info, tenant, replica_count, is_upsert)
+            }
+            WriteRoute::LegacySingleTp | WriteRoute::MultiAxisParallelism => {
+                let spec = par_spec
+                    .as_ref()
+                    .expect("parallelism routes must have par_spec");
+
+                // Auto-slice: if TP axis present, narrow the full tensor to the TP shard.
+                // Keep the sliced tensor alive until put_tensor_object has copied from data_ptr.
+                if let Some(tp) = spec.tp_axis() {
+                    let dim = tp.split_dim as usize;
+                    if dim >= info.shape.len() {
+                        return Err(PyValueError::new_err(
+                            "split_dim out of range for tensor shape",
+                        ));
+                    }
+                    validate_uniform_shard(info.shape[dim], tp.size)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    let chunk = info.shape[dim] / tp.size as i64;
+                    let start = tp.rank as i64 * chunk;
+                    let shard_tensor = tensor
+                        .call_method1("narrow", (dim as i64, start, chunk))?
+                        .call_method0("contiguous")?;
+                    let shard_info = extract_tensor_info(&shard_tensor)?;
+                    let global_shape = info.shape.clone();
+                    let storage_key = get_parallelism_key_name(key, spec);
+                    let metadata = TensorMetadata::build_shard(
+                        shard_info.dtype as i32,
+                        &global_shape,
+                        &shard_info.shape,
+                        &spec.canonicalize().axes,
+                        shard_info.data_bytes as u64,
+                    );
+                    let status = self.put_tensor_object(
+                        &storage_key,
+                        &metadata,
+                        &shard_info,
+                        tenant,
+                        replica_count,
+                        is_upsert,
+                    )?;
+                    if status != 0 {
+                        return Ok(status);
+                    }
+
+                    let manifest = WriterShardManifest::new(
+                        shard_info.dtype as i32,
+                        global_shape.len() as i32,
+                        tp.split_dim,
+                        tp.size,
+                        &global_shape,
+                    );
+                    let manifest_key = get_parallelism_manifest_key(key);
+                    self.publish_tensor_manifest(
+                        &manifest_key,
+                        manifest.as_bytes(),
+                        tenant,
+                        replica_count,
+                        is_upsert,
+                    )
+                } else {
+                    // No TP axis (pure DP/PP/EP): store as-is
+                    let global = info.shape.clone();
+                    let storage_key = get_parallelism_key_name(key, spec);
+                    let metadata = TensorMetadata::build_shard(
+                        info.dtype as i32,
+                        &global,
+                        &info.shape,
+                        &spec.canonicalize().axes,
+                        info.data_bytes as u64,
+                    );
+                    self.put_tensor_object(
+                        &storage_key,
+                        &metadata,
+                        &info,
+                        tenant,
+                        replica_count,
+                        is_upsert,
+                    )
+                }
+            }
+            WriteRoute::WriterPartition => {
+                let wp = wp_spec.expect("WriterPartition route must have wp_spec");
+                let dim = wp.split_dim as usize;
+                if dim >= info.shape.len() {
+                    return Err(PyValueError::new_err(
+                        "writer_partition split_dim out of range for tensor shape",
+                    ));
+                }
+                validate_uniform_shard(info.shape[dim], wp.size)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+                // Auto-slice: narrow the full tensor to the writer's shard
+                let global_shape = info.shape.clone();
+                let chunk = info.shape[dim] / wp.size as i64;
+                let start = wp.rank as i64 * chunk;
+                let shard_tensor = tensor
+                    .call_method1("narrow", (dim as i64, start, chunk))?
+                    .call_method0("contiguous")?;
+                let shard_info = extract_tensor_info(&shard_tensor)?;
+
+                // Keep shard_tensor in scope until put_tensor_object has copied the shard bytes.
+                let storage_key =
+                    get_writer_partition_key_name(key, wp.rank, wp.size, wp.split_dim);
+                let metadata = TensorMetadata::build_shard(
+                    shard_info.dtype as i32,
+                    &global_shape,
+                    &shard_info.shape,
+                    &[],
+                    shard_info.data_bytes as u64,
+                );
+                let status = self.put_tensor_object(
+                    &storage_key,
+                    &metadata,
+                    &shard_info,
+                    tenant,
+                    replica_count,
+                    is_upsert,
+                )?;
+                if status != 0 {
+                    return Ok(status);
+                }
+
+                let manifest = WriterShardManifest::new(
+                    shard_info.dtype as i32,
+                    global_shape.len() as i32,
+                    wp.split_dim,
+                    wp.size,
+                    &global_shape,
+                );
+                let manifest_key = WriterShardManifest::manifest_key(key);
+                self.publish_tensor_manifest(
+                    &manifest_key,
+                    manifest.as_bytes(),
+                    tenant,
+                    replica_count,
+                    is_upsert,
+                )
+            }
+        }
+    }
+
+    fn publish_tensor_manifest(
+        &self,
+        key: &str,
+        value: &[u8],
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+        is_upsert: bool,
+    ) -> PyResult<i32> {
+        if is_upsert {
+            self.upsert_tensor_bytes(key, value.to_vec(), tenant, replica_count)
+        } else {
+            self.put_bytes_if_absent_or_equal_internal(key, value, tenant, replica_count)
+        }
+    }
+
+    fn write_tensor_bytes(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+        is_upsert: bool,
+    ) -> PyResult<i32> {
+        if is_upsert {
+            self.upsert_tensor_bytes(key, value, tenant, replica_count)
+        } else {
+            self.put(
+                key,
+                value,
+                tenant,
+                replica_count,
+                None,
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+        }
+    }
+
     fn remove_stale_manifests_for_upsert(
         &self,
         key: &str,
@@ -1189,6 +1266,7 @@ impl PyMooncakeDistributedStore {
         info: &TensorInfo,
         tenant: Option<&str>,
         replica_count: Option<usize>,
+        is_upsert: bool,
     ) -> PyResult<i32> {
         let total_size = TensorMetadata::WIRE_SIZE
             .checked_add(info.data_bytes)
@@ -1206,19 +1284,7 @@ impl PyMooncakeDistributedStore {
             );
         }
 
-        self.put(
-            storage_key,
-            buffer,
-            tenant,
-            replica_count,
-            None,
-            None,
-            None,
-            None,
-            true,
-            false,
-            false,
-        )
+        self.write_tensor_bytes(storage_key, buffer, tenant, replica_count, is_upsert)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1232,25 +1298,15 @@ impl PyMooncakeDistributedStore {
         base_key: &str,
         spec: &TensorParallelismSpec,
         global_shape: &[i64],
+        is_upsert: bool,
     ) -> PyResult<i32> {
         let total_size = TensorMetadata::WIRE_SIZE + shard_data.len();
         let mut buffer = vec![0u8; total_size];
         buffer[..TensorMetadata::WIRE_SIZE].copy_from_slice(metadata.as_bytes());
         buffer[TensorMetadata::WIRE_SIZE..].copy_from_slice(&shard_data);
 
-        let status = self.put(
-            storage_key,
-            buffer,
-            tenant,
-            replica_count,
-            None,
-            None,
-            None,
-            None,
-            true,
-            false,
-            false,
-        )?;
+        let status =
+            self.write_tensor_bytes(storage_key, buffer, tenant, replica_count, is_upsert)?;
         if status != 0 {
             return Ok(status);
         }
@@ -1264,7 +1320,13 @@ impl PyMooncakeDistributedStore {
                 global_shape,
             );
             let manifest_key = get_parallelism_manifest_key(base_key);
-            self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)?;
+            return self.publish_tensor_manifest(
+                &manifest_key,
+                manifest.as_bytes(),
+                tenant,
+                replica_count,
+                is_upsert,
+            );
         }
         Ok(status)
     }
@@ -1304,22 +1366,11 @@ impl PyMooncakeDistributedStore {
         }
 
         match route {
-            WriteRoute::DirectFull if is_upsert => self
-                .batch_put_from_multi_buffers_raw(
-                    vec![key.to_string()],
-                    vec![vec![buffer_ptr]],
-                    vec![vec![size]],
-                    tenant,
-                    replica_count,
-                    None,
-                    None,
-                    None,
-                    None,
-                    true,
-                    false,
-                    false,
-                )
-                .map(|statuses| statuses.into_iter().next().unwrap_or(-1)),
+            WriteRoute::DirectFull if is_upsert => {
+                // The synchronous caller keeps the validated raw tensor buffer alive.
+                let value = unsafe { std::slice::from_raw_parts(buffer_ptr as *const u8, size) };
+                self.upsert_tensor_bytes(key, value.to_vec(), tenant, replica_count)
+            }
             WriteRoute::DirectFull => self.put_from(
                 key,
                 buffer_ptr,
@@ -1378,6 +1429,7 @@ impl PyMooncakeDistributedStore {
                         key,
                         spec,
                         &global,
+                        is_upsert,
                     );
                 } else {
                     let shape = info.shape.clone();
@@ -1398,6 +1450,7 @@ impl PyMooncakeDistributedStore {
                     &shard_info,
                     tenant,
                     replica_count,
+                    is_upsert,
                 )?;
                 if status != 0 {
                     return Ok(status);
@@ -1412,7 +1465,13 @@ impl PyMooncakeDistributedStore {
                         &global_shape,
                     );
                     let manifest_key = get_parallelism_manifest_key(key);
-                    self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)?;
+                    self.publish_tensor_manifest(
+                        &manifest_key,
+                        manifest.as_bytes(),
+                        tenant,
+                        replica_count,
+                        is_upsert,
+                    )?;
                 }
                 Ok(status)
             }
@@ -1457,18 +1516,12 @@ impl PyMooncakeDistributedStore {
                 buffer[..TensorMetadata::WIRE_SIZE].copy_from_slice(metadata.as_bytes());
                 buffer[TensorMetadata::WIRE_SIZE..].copy_from_slice(&shard_data);
 
-                let status = self.put(
+                let status = self.write_tensor_bytes(
                     &storage_key,
                     buffer,
                     tenant,
                     replica_count,
-                    None,
-                    None,
-                    None,
-                    None,
-                    true,
-                    false,
-                    false,
+                    is_upsert,
                 )?;
                 if status != 0 {
                     return Ok(status);
@@ -1482,7 +1535,13 @@ impl PyMooncakeDistributedStore {
                     &global_shape,
                 );
                 let manifest_key = WriterShardManifest::manifest_key(key);
-                self.put_bytes_if_absent_or_equal_internal(&manifest_key, manifest.as_bytes(), tenant, replica_count)
+                self.publish_tensor_manifest(
+                    &manifest_key,
+                    manifest.as_bytes(),
+                    tenant,
+                    replica_count,
+                    is_upsert,
+                )
             }
         }
     }
@@ -2644,8 +2703,7 @@ struct FullIntoPlan {
 mod tests {
     use super::{
         get_parallelism_manifest_key, stale_manifest_keys_for_upsert, ParallelAxisKind,
-        ParallelAxisSpec, TensorParallelismSpec,
-        WriterPartitionSpec, WriterShardManifest,
+        ParallelAxisSpec, TensorParallelismSpec, WriterPartitionSpec, WriterShardManifest,
     };
 
     #[test]
@@ -2680,5 +2738,4 @@ mod tests {
             ]
         );
     }
-
 }
