@@ -5436,6 +5436,15 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     // request still needs to evict one bucket.
     if (!result && dfs_allocation_failed && config.dfs_replica_num > 0 &&
         bucket_allocator_ != nullptr) {
+        struct ScopedRecoveryWaiter {
+            std::atomic<size_t>& waiters;
+            explicit ScopedRecoveryWaiter(std::atomic<size_t>& w) : waiters(w) {
+                waiters.fetch_add(1, std::memory_order_relaxed);
+            }
+            ~ScopedRecoveryWaiter() {
+                waiters.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } waiter(dfs_bucket_recovery_waiters_);
         std::lock_guard recovery_lock(dfs_bucket_recovery_mutex_);
         dfs_allocation_failed = false;
         result = admit(&dfs_allocation_failed);

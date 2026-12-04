@@ -232,6 +232,8 @@ class ScopedTaskWriteAccess {
 
     void prune_expired_tasks();
 
+    void prune_expired_tasks(std::chrono::system_clock::time_point now);
+
    private:
     tl::expected<UUID, ErrorCode> submit_task(const UUID& client_id,
                                               TaskType type,

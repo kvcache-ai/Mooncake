@@ -2130,6 +2130,7 @@ class MasterService {
     // capacity made available by the first recovery instead of each evicting
     // a different frozen bucket.
     std::mutex dfs_bucket_recovery_mutex_;
+    std::atomic<size_t> dfs_bucket_recovery_waiters_{0};
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
