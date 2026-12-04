@@ -1,12 +1,15 @@
 #include "metadata/lease_eviction_index.h"
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,6 +69,50 @@ class LeaseEvictionIndexTest : public ::testing::Test {
         (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
                             std::move(replicas), std::nullopt, hard_pinned,
                             ObjectDataType::UNKNOWN, group_id);
+    }
+
+    void PublishWithReplicas(metadata::Namespace& ns, const std::string& key,
+                             size_t replica_count, Clock::time_point deadline,
+                             const std::string& group_id = {}) {
+        auto guard = ns.objects.WriteKey(key);
+        std::vector<Replica> replicas;
+        replicas.reserve(replica_count);
+        for (size_t i = 0; i < replica_count; ++i) {
+            replicas.emplace_back(allocator_->allocate(128),
+                                  ReplicaStatus::COMPLETE);
+        }
+        (void)guard.Publish(UUID{1, 2}, Clock::time_point{}, 128,
+                            std::move(replicas), std::nullopt, false,
+                            ObjectDataType::UNKNOWN, group_id);
+        SetDeadline(guard.metadata(), deadline);
+    }
+
+    ReplicaBusyGuard AcquireBusyOn(metadata::Namespace& ns,
+                                   const std::string& key,
+                                   size_t replica_index = 0) {
+        auto guard = ns.objects.Write(key);
+        EXPECT_TRUE(guard.has_value());
+        ReplicaBusyGuard busy;
+        size_t idx = 0;
+        guard->metadata().VisitReplicas(
+            [](const Replica& r) {
+                return r.is_memory_replica() && r.is_completed();
+            },
+            [&](Replica& r) {
+                if (idx++ == replica_index) busy = r.AcquireBusy();
+            });
+        EXPECT_TRUE(busy.Active());
+        return busy;
+    }
+
+    static std::vector<std::set<std::string>> DueEntriesIn(
+        const metadata::Namespace& ns, Clock::time_point now) {
+        auto cursor = ns.eviction_index().Scan(now);
+        std::vector<std::set<std::string>> out;
+        while (auto entry = cursor->Next()) {
+            out.emplace_back(entry->keys.begin(), entry->keys.end());
+        }
+        return out;
     }
 
     static void SetDeadline(const ObjectMetadata& metadata,
@@ -407,11 +454,10 @@ TEST_F(LeaseEvictionIndexTest, AMemberReplacedInPlaceStaysInItsGroup) {
 
 // A task that copies a replica (an offload, a replication, a move) marks it
 // busy (ReplicaBusyGuard) under the key's write lock and drops it under
-// another,
-// the task itself living in the key's state. The key leaves
-// the index while it has no memory left that nothing holds, and is filed by
-// its lease again once some is let go. A write that changes nothing in
-// between leaves it out.
+// another, the task itself living in the key's state. The key is parked out of
+// active walks while it has no memory left that nothing holds, and returns at
+// its lease once some is let go. A write that changes nothing in between
+// keeps it parked.
 TEST_F(LeaseEvictionIndexTest, AKeyWhoseMemoryIsHeldLeavesTheIndexUntilLetGo) {
     Publish("held", t0_);
     Publish("free", t0_);
@@ -596,6 +642,281 @@ TEST_F(SoftPinDeferringIndexTest, ASoftPinUpToTheClocksEndFilesTheKeyThere) {
 
     SoftPin("k", SoftPinAction::DISABLE);
     EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"k"});
+}
+
+// --- Lock-free busy watch parking & unpark recovery -------------------------
+
+TEST_F(LeaseEvictionIndexTest,
+       BusyReplicaParksAndUnparksOnExternalReleaseAndThrottle) {
+    Publish("k", t0_);
+    ReplicaBusyGuard busy = AcquireBusyOn(ns_, "k");
+    EXPECT_TRUE(metadata::LeaseEvictionIndex::Qualifies(
+        ns_.objects.Read("k")->metadata()));
+    EXPECT_EQ(Filed(), 0u);
+    EXPECT_TRUE(DueKeys(t0_ + seconds(1)).empty());
+    EXPECT_FALSE(ns_.eviction_index()
+                     .ScanRanges(t0_ + seconds(1), /*target=*/1)
+                     ->Next()
+                     .has_value());
+
+    // Lock-free release outside any WriteGuard: Scan (SerialCursor) unparks `k`
+    // before recording born_cutoff_, counts it in Total(), and StillAt holds.
+    busy.Reset();
+    auto cursor = ns_.eviction_index().Scan(t0_ + seconds(1));
+    EXPECT_EQ(cursor->Total(), 1u);
+    auto entry = cursor->Next();
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->keys.front(), "k");
+    EXPECT_TRUE(cursor->StillAt(*ns_.objects.Write("k"), *entry));
+
+    // ScanRanges (ShardedCursor) also unparks an externally released key, and
+    // StillAt rejects a key that becomes parked mid-scan.
+    busy = AcquireBusyOn(ns_, "k");
+    busy.Reset();
+    auto range_cursor =
+        ns_.eviction_index().ScanRanges(t0_ + seconds(1), /*target=*/1);
+    EXPECT_EQ(range_cursor->Total(), 1u);
+    auto range_entry = range_cursor->Next();
+    ASSERT_TRUE(range_entry.has_value());
+    EXPECT_EQ(range_entry->keys.front(), "k");
+    EXPECT_TRUE(range_cursor->StillAt(*ns_.objects.Write("k"), *range_entry));
+    busy = AcquireBusyOn(ns_, "k");
+    EXPECT_FALSE(range_cursor->StillAt(*ns_.objects.Write("k"), *range_entry));
+    busy.Reset();
+
+    // Teardown and last-memory removal while parked unfile cleanly.
+    Publish("k_nomem", t0_);
+    busy = AcquireBusyOn(ns_, "k");
+    ReplicaBusyGuard busy2 = AcquireBusyOn(ns_, "k_nomem");
+    ns_.objects.Write("k")->TearDown();
+    (void)ns_.objects.Write("k_nomem")->metadata().PopReplicas();
+    EXPECT_EQ(Filed(), 0u);
+    busy.Reset();
+    busy2.Reset();
+
+    // Leading-edge throttle defers repeated sweeps while due active buckets
+    // remain, WriteGuard releases unpark immediately regardless of throttle,
+    // and non-due future-lease keys do not block immediate unpark recovery.
+    metadata::Namespace throttled_ns(
+        TenantId(), nullptr, nullptr,
+        std::make_unique<metadata::LeaseEvictionIndex>(
+            LeaseEvictionIndex::Options{.unpark_sweep_interval =
+                                            std::chrono::hours(1)}));
+    PublishWithReplicas(throttled_ns, "active", 1, t0_);
+    PublishWithReplicas(throttled_ns, "future", 1, t0_ + seconds(60));
+    PublishWithReplicas(throttled_ns, "busy1", 1, t0_);
+    PublishWithReplicas(throttled_ns, "busy2", 1, t0_);
+    ReplicaBusyGuard tb1 = AcquireBusyOn(throttled_ns, "busy1");
+    ReplicaBusyGuard tb2 = AcquireBusyOn(throttled_ns, "busy2");
+    EXPECT_EQ(DueEntriesIn(throttled_ns, t0_ + seconds(1)),
+              (std::vector<std::set<std::string>>{{"active"}}));
+    // First external release triggers the leading-edge sweep and unparks busy1.
+    tb1.Reset();
+    EXPECT_EQ(DueEntriesIn(throttled_ns, t0_ + seconds(1)).size(), 2u);
+    // Second external release within the interval is throttled while "active"
+    // is still due.
+    tb2.Reset();
+    EXPECT_EQ(DueEntriesIn(throttled_ns, t0_ + seconds(1)).size(), 2u);
+    // Hot path: WriteGuard unparks immediately without waiting for sweep.
+    {
+        auto wg = throttled_ns.objects.Write("busy2");
+        ASSERT_TRUE(wg.has_value());
+    }
+    EXPECT_EQ(DueEntriesIn(throttled_ns, t0_ + seconds(1)).size(), 3u);
+
+    // Re-park busy2 and tear down all due active keys, leaving only "future"
+    // (non-due). External release must flush immediately despite non-empty
+    // buckets and active 1h throttle window.
+    tb2 = AcquireBusyOn(throttled_ns, "busy2");
+    throttled_ns.objects.Write("active")->TearDown();
+    throttled_ns.objects.Write("busy1")->TearDown();
+    EXPECT_TRUE(DueEntriesIn(throttled_ns, t0_ + seconds(1)).empty());
+    tb2.Reset();
+    EXPECT_EQ(DueEntriesIn(throttled_ns, t0_ + seconds(1)),
+              (std::vector<std::set<std::string>>{{"busy2"}}));
+}
+
+TEST_F(LeaseEvictionIndexTest, MultiReplicaBusyParkingAndWatchRefresh) {
+    PublishWithReplicas(ns_, "multi", 2, t0_);
+    ReplicaBusyGuard g0 = AcquireBusyOn(ns_, "multi", 0);
+    EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"multi"});
+
+    ReplicaBusyGuard g1 = AcquireBusyOn(ns_, "multi", 1);
+    EXPECT_TRUE(DueKeys(t0_ + seconds(1)).empty());
+
+    // Releasing either guard externally unparks on Scan.
+    g0.Reset();
+    EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"multi"});
+
+    // Adding an idle replica under WriteGuard unparks immediately.
+    g0 = AcquireBusyOn(ns_, "multi", 0);
+    ASSERT_TRUE(DueKeys(t0_ + seconds(1)).empty());
+    {
+        auto wg = ns_.objects.Write("multi");
+        std::vector<Replica> extra;
+        extra.emplace_back(allocator_->allocate(128), ReplicaStatus::COMPLETE);
+        wg->metadata().AddReplicas(std::move(extra));
+    }
+    EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"multi"});
+
+    // Dropping a removed busy replica refreshes watches so releasing the old
+    // guard does not unpark while live replicas stay busy.
+    ReplicaBusyGuard g2 = AcquireBusyOn(ns_, "multi", 2);
+    ASSERT_TRUE(DueKeys(t0_ + seconds(1)).empty());
+    const ReplicaID dropped_id = g0.replica_id();
+    (void)ns_.objects.Write("multi")->metadata().PopReplicas(
+        [dropped_id](const Replica& r) { return r.id() == dropped_id; });
+    g0.Reset();
+    EXPECT_TRUE(DueKeys(t0_ + seconds(1)).empty());
+    g1.Reset();
+    EXPECT_EQ(DueKeys(t0_ + seconds(1)), std::vector<std::string>{"multi"});
+    g2.Reset();
+}
+
+TEST_F(LeaseEvictionIndexTest, GroupMembersParkAndUnparkIndependently) {
+    metadata::Namespace ns(
+        TenantId(), nullptr, nullptr,
+        std::make_unique<metadata::LeaseEvictionIndex>(
+            LeaseEvictionIndex::Options{.unpark_sweep_interval =
+                                            std::chrono::milliseconds(0)}));
+    PublishWithReplicas(ns, "g1", 1, t0_, "g");
+    PublishWithReplicas(ns, "g2", 1, t0_, "g");
+
+    ReplicaBusyGuard b1 = AcquireBusyOn(ns, "g1");
+    EXPECT_EQ(DueEntriesIn(ns, t0_ + seconds(1)),
+              (std::vector<std::set<std::string>>{{"g2"}}));
+
+    ReplicaBusyGuard b2 = AcquireBusyOn(ns, "g2");
+    EXPECT_TRUE(DueEntriesIn(ns, t0_ + seconds(1)).empty());
+    SetDeadline(ns.objects.Write("g2")->metadata(), t0_ + seconds(5));
+
+    // External releases unpark at the group's updated rank and reunite entries.
+    b1.Reset();
+    EXPECT_TRUE(DueEntriesIn(ns, t0_ + seconds(1)).empty());
+    EXPECT_EQ(DueEntriesIn(ns, t0_ + seconds(6)),
+              (std::vector<std::set<std::string>>{{"g1"}}));
+    b2.Reset();
+    EXPECT_EQ(DueEntriesIn(ns, t0_ + seconds(6)),
+              (std::vector<std::set<std::string>>{{"g1", "g2"}}));
+
+    // Teardown of parked members erases the group cleanly.
+    b1 = AcquireBusyOn(ns, "g1");
+    b2 = AcquireBusyOn(ns, "g2");
+    ns.objects.Write("g1")->TearDown();
+    ns.objects.Write("g2")->TearDown();
+    EXPECT_EQ(ns.eviction_index().Scan(t0_)->Total(), 0u);
+    b1.Reset();
+    b2.Reset();
+}
+
+TEST_F(LeaseEvictionIndexTest, ConcurrentBusyParkingExternalReleaseAndScan) {
+    metadata::Namespace ns(
+        TenantId(), nullptr, nullptr,
+        std::make_unique<metadata::LeaseEvictionIndex>(
+            LeaseEvictionIndex::Options{.unpark_sweep_interval =
+                                            std::chrono::milliseconds(0)}));
+    std::vector<std::string> keys;
+    for (int i = 0; i < 24; ++i) {
+        keys.push_back("s_" + std::to_string(i));
+        PublishWithReplicas(ns, keys.back(), (i % 3 == 0) ? 2 : 1, t0_);
+    }
+    for (int g = 0; g < 6; ++g) {
+        for (int m = 0; m < 3; ++m) {
+            keys.push_back("g" + std::to_string(g) + "_" + std::to_string(m));
+            PublishWithReplicas(ns, keys.back(), 1, t0_,
+                                "g" + std::to_string(g));
+        }
+    }
+
+    std::mutex q_mu;
+    std::vector<ReplicaBusyGuard> release_q;
+    std::atomic<bool> go{false};
+    std::atomic<int> writers_done{0};
+    std::vector<std::thread> threads;
+
+    for (int w = 0; w < 4; ++w) {
+        threads.emplace_back([&, w]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            for (int i = 0; i < 250; ++i) {
+                const std::string& k = keys[(i * 11 + w * 7) % keys.size()];
+                std::vector<ReplicaBusyGuard> guards;
+                {
+                    auto wg = ns.objects.Write(k);
+                    ASSERT_TRUE(wg.has_value());
+                    wg->metadata().VisitReplicas(
+                        [](const Replica& r) {
+                            return r.is_memory_replica() && r.is_completed();
+                        },
+                        [&](Replica& r) { guards.push_back(r.AcquireBusy()); });
+                    if (i % 5 == 0) {
+                        SetDeadline(
+                            wg->metadata(),
+                            t0_ + std::chrono::milliseconds((i % 3) * 100));
+                    }
+                }
+                if (i % 2 == 0) {
+                    std::lock_guard lock(q_mu);
+                    for (auto& g : guards) release_q.push_back(std::move(g));
+                }
+            }
+            writers_done.fetch_add(1, std::memory_order_release);
+        });
+    }
+    for (int r = 0; r < 2; ++r) {
+        threads.emplace_back([&]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            while (true) {
+                std::vector<ReplicaBusyGuard> batch;
+                {
+                    std::lock_guard lock(q_mu);
+                    batch.swap(release_q);
+                    if (batch.empty() &&
+                        writers_done.load(std::memory_order_acquire) == 4) {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    for (int s = 0; s < 2; ++s) {
+        threads.emplace_back([&, s]() {
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            auto check = [&](const auto& c, const EvictionIndex::Entry& e) {
+                for (std::string_view k : e.keys) {
+                    if (auto wg = ns.objects.TryWrite(k))
+                        (void)c->StillAt(*wg, e);
+                }
+            };
+            while (writers_done.load(std::memory_order_acquire) < 4) {
+                if (s == 0) {
+                    auto c = ns.eviction_index().Scan(t0_ + seconds(5));
+                    while (auto e = c->Next()) check(c, *e);
+                } else {
+                    auto c =
+                        ns.eviction_index().ScanRanges(t0_ + seconds(5), 0);
+                    c->VisitRange(0, c->Limit(), [&](const auto& e) {
+                        check(c, e);
+                        return true;
+                    });
+                }
+            }
+        });
+    }
+
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads) t.join();
+
+    std::set<std::string> recovered;
+    auto cursor = ns.eviction_index().Scan(t0_ + seconds(5));
+    EXPECT_EQ(cursor->Total(), keys.size());
+    while (auto e = cursor->Next()) {
+        for (std::string_view k : e->keys)
+            EXPECT_TRUE(recovered.emplace(k).second);
+    }
+    EXPECT_EQ(recovered, std::set<std::string>(keys.begin(), keys.end()));
 }
 
 // An index that counts what the namespace tells it.
