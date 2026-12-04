@@ -49,10 +49,8 @@ constexpr int kCqErrorLogEveryN = 256;
 // (local NIC x remote NIC) pair for every new peer.
 constexpr int kEvictLogEveryN = 256;
 
-// Monotonic nanosecond stamp for the credit-flow diagnostics.  steady_clock
-// rather than getCurrentTimeInNano(): an age derived from CLOCK_REALTIME jumps
-// whenever NTP steps the clock, and this shares a clock domain with the
-// wall-clock wait measured in submitSlicesOnPeer().  vDSO, no syscall.
+// Monotonic nanosecond stamp for the credit-flow diagnostics, sharing the
+// steady_clock domain with the elapsed wait measured in submitSlicesOnPeer().
 inline uint64_t monotonicNowNs() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(

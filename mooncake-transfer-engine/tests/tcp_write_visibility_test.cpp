@@ -653,9 +653,12 @@ class LocalHttpMetadataServer {
                 continue;
             }
             value["ip_or_host_name"] = new_host;
-            const int64_t now_ns = getCurrentTimeInNano();
+            const auto now_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
             uint64_t metadata_version =
-                now_ns > 0 ? static_cast<uint64_t>(now_ns / 1000) : 1;
+                now_us > 0 ? static_cast<uint64_t>(now_us) : 1;
             if (value.isMember("metadata_version") &&
                 value["metadata_version"].isUInt64() &&
                 value["metadata_version"].asUInt64() >= metadata_version) {

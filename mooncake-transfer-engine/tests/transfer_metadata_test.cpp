@@ -499,6 +499,13 @@ TEST(HttpMetadataPluginTest, BufferedPutDoesNotRequest100Continue) {
 }
 #endif
 
+uint64_t wallTimeInMicroseconds() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
 struct ScopedMetadataRefreshConfig {
     uint64_t old_interval_seconds;
     bool old_metacache;
@@ -712,8 +719,7 @@ TEST(TransferMetadataVersionTest, SyncAcceptsNewerMetadataVersion) {
     const uint16_t port = findAvailableTcpPort(sockfd);
     ASSERT_GT(port, 0);
     const std::string remote_segment_name = "127.0.0.1:" + std::to_string(port);
-    const uint64_t base_version =
-        static_cast<uint64_t>(getCurrentTimeInNano() / 1000);
+    const uint64_t base_version = wallTimeInMicroseconds();
 
     auto server_desc = makeRdmaSegmentDesc(remote_segment_name, kInitialAddr);
     server_desc->metadata_version = base_version;
@@ -763,8 +769,7 @@ TEST(TransferMetadataVersionTest, SyncRejectsOlderMetadataVersion) {
     const uint16_t port = findAvailableTcpPort(sockfd);
     ASSERT_GT(port, 0);
     const std::string remote_segment_name = "127.0.0.1:" + std::to_string(port);
-    const uint64_t base_version =
-        static_cast<uint64_t>(getCurrentTimeInNano() / 1000);
+    const uint64_t base_version = wallTimeInMicroseconds();
 
     auto server_desc = makeRdmaSegmentDesc(remote_segment_name, kInitialAddr);
     server_desc->metadata_version = base_version + 1;
@@ -815,8 +820,7 @@ TEST(TransferMetadataVersionTest,
     const uint16_t port = findAvailableTcpPort(sockfd);
     ASSERT_GT(port, 0);
     const std::string remote_segment_name = "127.0.0.1:" + std::to_string(port);
-    const uint64_t base_version =
-        static_cast<uint64_t>(getCurrentTimeInNano() / 1000);
+    const uint64_t base_version = wallTimeInMicroseconds();
 
     auto server_desc = makeRdmaSegmentDesc(remote_segment_name, kInitialAddr);
     server_desc->metadata_version = base_version;
@@ -932,8 +936,7 @@ TEST(TransferMetadataVersionTest, SyncRejectsConflictingSameVersionMetadata) {
     const uint16_t port = findAvailableTcpPort(sockfd);
     ASSERT_GT(port, 0);
     const std::string remote_segment_name = "127.0.0.1:" + std::to_string(port);
-    const uint64_t base_version =
-        static_cast<uint64_t>(getCurrentTimeInNano() / 1000);
+    const uint64_t base_version = wallTimeInMicroseconds();
 
     auto server_desc = makeRdmaSegmentDesc(remote_segment_name, kInitialAddr);
     server_desc->metadata_version = base_version;
@@ -1438,6 +1441,32 @@ class TestableTransferMetadata : public TransferMetadata {
         std::shared_ptr<MetadataStoragePlugin> storage_plugin)
         : TransferMetadata(std::move(storage_plugin)) {}
 };
+
+TEST(TransferMetadataVersionTest, PublishedVersionsUseEpochMicroseconds) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto storage = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata metadata(storage);
+    auto segment = makeRdmaSegmentDesc("wall-clock-segment", 0x1000);
+    TransferMetadata::RpcMetaDesc rpc;
+    rpc.ip_or_host_name = "127.0.0.1";
+    rpc.rpc_port = 12345;
+
+    // Empty storage and zero initial versions ensure the clock, rather than
+    // an existing version plus one, supplies the first published versions.
+    const uint64_t before = wallTimeInMicroseconds();
+    ASSERT_EQ(metadata.updateSegmentDesc(segment->name, *segment), 0);
+    ASSERT_EQ(metadata.addRpcMetaEntry("wall-clock-server", rpc), 0);
+    const uint64_t after = wallTimeInMicroseconds();
+
+    auto published_segment = metadata.getSegmentDescByName(segment->name);
+    ASSERT_NE(published_segment, nullptr);
+    EXPECT_GE(published_segment->metadata_version, before);
+    EXPECT_LE(published_segment->metadata_version, after);
+    TransferMetadata::RpcMetaDesc published_rpc;
+    ASSERT_EQ(metadata.getRpcMetaEntry("wall-clock-server", published_rpc), 0);
+    EXPECT_GE(published_rpc.metadata_version, before);
+    EXPECT_LE(published_rpc.metadata_version, after);
+}
 
 class RpcOwnershipStoragePlugin : public FakeMetadataStoragePlugin {
    public:

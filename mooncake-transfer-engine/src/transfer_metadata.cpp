@@ -64,7 +64,13 @@ static const std::string &InternNicPath(const std::string &path) {
 }
 
 static uint64_t currentWallTimeInMicroseconds() {
-    const int64_t now_ns = getCurrentTimeInNano();
+    // Published metadata versions retain their Unix epoch microsecond format.
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts)) {
+        PLOG(ERROR) << "currentWallTimeInMicroseconds: clock_gettime failed";
+        return 1;
+    }
+    const int64_t now_ns = int64_t{ts.tv_sec} * 1000000000 + ts.tv_nsec;
     if (now_ns <= 0) return 1;
     return static_cast<uint64_t>(now_ns / 1000);
 }
