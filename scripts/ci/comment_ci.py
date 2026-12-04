@@ -202,7 +202,8 @@ def prepare(api, event, filters):
         api,
         number,
         f"Accepted `{command}` for `{sha}`. [CI run]({run_url()}). "
-        "New commits require a new command.",
+        "Ordinary checks also run automatically on PR updates. "
+        "Heavy CI on a new commit requires a new writer command.",
     )
     return {
         "accepted": True,

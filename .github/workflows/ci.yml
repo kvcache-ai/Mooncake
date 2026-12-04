@@ -1,6 +1,6 @@
 name: 'Build & Test (Linux and macOS)'
 
-# Execution only: the comment handler or main/release push workflow supplies
+# Execution only: the comment handler or automatic PR/push workflow supplies
 # immutable source revisions and trusted path selection.
 on:
   workflow_call:

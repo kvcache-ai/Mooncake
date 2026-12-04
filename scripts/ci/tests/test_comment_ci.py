@@ -340,10 +340,77 @@ class MainPushTest(unittest.TestCase):
         self.assertEqual(workflow["name"], "Build & Test (Linux)")
         self.assertEqual(
             workflow.get("on", workflow.get(True)),
-            {"push": {"branches": ["main", "release/**"]}},
+            {
+                "push": {"branches": ["main", "release/**"]},
+                "pull_request": {
+                    "branches": ["main", "release/**"],
+                    "types": ["opened", "synchronize", "reopened"],
+                },
+            },
         )
         self.assertEqual(workflow["jobs"]["ci"]["uses"], "./.github/workflows/ci.yml")
-        self.assertTrue(workflow["jobs"]["ci"]["with"]["run_heavy"])
+        self.assertEqual(
+            workflow["jobs"]["ci"]["with"]["run_heavy"],
+            "${{ github.event_name == 'push' }}",
+        )
+
+
+class AutomaticPRTest(unittest.TestCase):
+    def setUp(self):
+        self.workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/ci-main.yml").read_text()
+        )
+
+    def test_pr_checks_use_merge_revision_and_cannot_authorize_heavy_jobs(self):
+        self.assertEqual(
+            self.workflow["permissions"],
+            {"contents": "read", "pull-requests": "read"},
+        )
+        jobs = self.workflow["jobs"]
+        selector = jobs["select"]
+        self.assertEqual(selector["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertFalse(selector["steps"][0]["with"]["persist-credentials"])
+        self.assertEqual(selector["steps"][-1]["if"], "github.event_name == 'push'")
+        path_filter = next(s for s in selector["steps"] if s.get("id") == "filter")
+        self.assertEqual(path_filter["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(path_filter["with"]["filters"], ".github/ci-paths.json")
+        self.assertIn("steps.filter.outputs.docs", selector["outputs"]["docs"])
+        self.assertIn("github.sha", selector["outputs"]["sha"])
+        self.assertIn(
+            "github.event.pull_request.base.sha", selector["outputs"]["base_sha"]
+        )
+        self.assertEqual(
+            jobs["ci"]["with"]["run_heavy"], "${{ github.event_name == 'push' }}"
+        )
+        for job in jobs.values():
+            self.assertNotIn("secrets", job)
+        self.assertEqual(
+            self.workflow["concurrency"]["cancel-in-progress"],
+            "${{ github.event_name != 'push' }}",
+        )
+
+    def test_required_automatic_result_cannot_be_satisfied_by_missing_checks(self):
+        gate = self.workflow["jobs"]["ordinary-result"]
+        # This PR check must be distinct from the optional comment-run status,
+        # which is written on the head SHA and must not override a merge test.
+        self.assertNotEqual(gate["name"], CI.ORDINARY)
+        self.assertEqual(gate["if"], "github.event_name == 'pull_request' && always()")
+        script = gate["steps"][0]["run"]
+        for result, ordinary, passed in (
+            ("success", "success", True),
+            ("failure", "success", False),
+            ("cancelled", "success", False),
+            ("skipped", "", False),
+            ("success", "failure", False),
+            ("success", "", False),
+        ):
+            with self.subTest(result=result, ordinary=ordinary):
+                completed = subprocess.run(
+                    ["bash", "-ec", script],
+                    env={**os.environ, "RESULT": result, "ORDINARY_RESULT": ordinary},
+                    timeout=5,
+                )
+                self.assertEqual(completed.returncode == 0, passed)
 
 
 class ControllerIOTest(unittest.TestCase):

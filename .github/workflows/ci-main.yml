@@ -6,13 +6,19 @@ on:
     branches:
       - main
       - release/**
+  pull_request:
+    branches:
+      - main
+      - release/**
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   select:
@@ -20,20 +26,28 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     outputs:
-      sha: ${{ steps.select.outputs.sha }}
-      base_sha: ${{ steps.select.outputs.base_sha }}
+      sha: ${{ steps.select.outputs.sha || github.sha }}
+      base_sha: ${{ steps.select.outputs.base_sha || github.event.pull_request.base.sha }}
       src: ${{ steps.select.outputs.src }}
       tent: ${{ steps.select.outputs.tent }}
       store_rs: ${{ steps.select.outputs.store_rs }}
       macos: ${{ steps.select.outputs.macos }}
-      docs: ${{ steps.select.outputs.docs }}
+      docs: ${{ steps.select.outputs.docs || steps.filter.outputs.docs }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # Keep PR checks on the merge revision, with the same path filtering and
+      # native fork-approval policy as the existing pull_request workflow.
+      - uses: dorny/paths-filter@v3
+        if: github.event_name == 'pull_request'
+        id: filter
+        with:
+          filters: .github/ci-paths.json
       - name: Select changed paths on the trusted branch
+        if: github.event_name == 'push'
         id: select
         run: python3 scripts/ci/comment_ci.py push
 
@@ -43,9 +57,24 @@ jobs:
     with:
       checkout_ref: ${{ needs.select.outputs.sha }}
       base_sha: ${{ needs.select.outputs.base_sha }}
-      run_heavy: true
+      run_heavy: ${{ github.event_name == 'push' }}
       src: ${{ needs.select.outputs.src == 'true' }}
       tent: ${{ needs.select.outputs.tent == 'true' }}
       store_rs: ${{ needs.select.outputs.store_rs == 'true' }}
       macos: ${{ needs.select.outputs.macos == 'true' }}
       docs: ${{ needs.select.outputs.docs == 'true' }}
+
+  ordinary-result:
+    name: Automatic Ordinary CI
+    if: github.event_name == 'pull_request' && always()
+    needs: ci
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Require completed ordinary checks
+        env:
+          RESULT: ${{ needs.ci.result }}
+          ORDINARY_RESULT: ${{ needs.ci.outputs.ordinary_result }}
+        run: |
+          test "$RESULT" = success
+          test "$ORDINARY_RESULT" = success
