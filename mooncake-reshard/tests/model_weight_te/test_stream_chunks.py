@@ -2,7 +2,8 @@ from dataclasses import dataclass
 
 import pytest
 
-torch = pytest.importorskip("torch")
+pytest.importorskip("torch", reason="stream chunk contracts exercise torch storage views")
+import torch
 from mooncake.reshard.weight.stream_chunks import (
     chunk_nbytes,
     chunk_table,
