@@ -90,6 +90,9 @@ def parse_args() -> argparse.Namespace:
         "--decode-xpu", type=int, default=1, help="local: Level Zero index"
     )
     parser.add_argument(
+        "--log-dir", help="local: directory for full prefill and decode logs"
+    )
+    parser.add_argument(
         "--result", default=None, help="prefill: JSON written when KV is saved"
     )
     parser.add_argument(
@@ -299,6 +302,15 @@ def run_local(args: argparse.Namespace) -> int:
     workdir = tempfile.mkdtemp(prefix="mooncake-xpu-pd-")
     result = os.path.join(workdir, "prefill.json")
     done = os.path.join(workdir, "done")
+    log_dir = args.log_dir if args.log_dir is not None else workdir
+    log_prefix = ""
+    if args.log_dir is not None:
+        os.makedirs(log_dir, exist_ok=True)
+        log_prefix = "xpu-model-pd-"
+    log_paths = {
+        role: os.path.join(log_dir, f"{log_prefix}{role}.log")
+        for role in ("prefill", "decode")
+    }
     common = [sys.executable, os.path.abspath(__file__)]
     for name in (
         "model",
@@ -326,7 +338,9 @@ def run_local(args: argparse.Namespace) -> int:
     def spawn(role: str, xpu: int):
         # One Level Zero device per role; the master (if any) belongs to prefill.
         env = dict(os.environ, ONEAPI_DEVICE_SELECTOR=f"level_zero:{xpu}")
-        log = open(os.path.join(workdir, f"{role}.log"), "w")
+        if args.log_dir is not None:
+            env["PYTHONUNBUFFERED"] = "1"
+        log = open(log_paths[role], "w")
         proc = subprocess.Popen(
             [*common, "--role", role], env=env, stdout=log, stderr=subprocess.STDOUT
         )
@@ -345,12 +359,12 @@ def run_local(args: argparse.Namespace) -> int:
         plog.close()
         dlog.close()
 
-    for role in ("prefill", "decode"):
-        with open(os.path.join(workdir, f"{role}.log")) as f:
+    for role, log_path in log_paths.items():
+        with open(log_path) as f:
             for line in f:
                 if line.startswith((f"[{role}]", "PASS", "FAIL", "Traceback")):
                     print(line.rstrip())
-    print(f"logs: {workdir}")
+    print(f"logs: {log_dir}")
     if prefill_rc != 0:
         print(f"FAIL: prefill side exited with {prefill_rc}", file=sys.stderr)
         return 1

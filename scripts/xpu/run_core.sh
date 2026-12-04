@@ -95,7 +95,7 @@ run_model_tests() {
             grep -Fx "PASS: vLLM-XPU prefill -> Mooncake Store -> decode" /output/xpu-model-store.log
             python3 /control/xpu/vllm_store_pd_smoke.py \
                 --model "$model" --revision "$revision" --master-bin "$master" --protocol tcp \
-                --prefill-xpu 0 --decode-xpu 1 \
+                --prefill-xpu 0 --decode-xpu 1 --log-dir /output \
                 2>&1 | tee /output/xpu-model-pd.log
             grep -Fx "PASS: vLLM-XPU prefill (XPU A) -> Mooncake Store -> decode (XPU B)" /output/xpu-model-pd.log
         '
