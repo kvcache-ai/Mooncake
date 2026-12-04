@@ -71,6 +71,12 @@ profile; it appears in read responses but is not accepted as input.
 All services registered for the same `(tenant_id, model_name, lora_name,
 block_size)` context must use the same hash profile.
 
+For vLLM 0.31.0rc3 and later, Conductor matches `cache_salt` hashes only when it
+detected the version of an engine in that context at startup. A service
+registered through `POST /register` uses its context's encoding, or the vLLM
+0.29 encoding in a new context. See the
+[architecture](../../design/conductor/conductor-architecture-design.md#hash-profiles).
+
 ## HTTP APIs
 
 The HTTP server listens on `http_server_port` (default `13333`).
