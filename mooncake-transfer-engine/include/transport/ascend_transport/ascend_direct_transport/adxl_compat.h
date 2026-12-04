@@ -52,6 +52,11 @@ enum MemType { MEM_DEVICE, MEM_HOST };
 
 enum TransferOp { READ, WRITE };
 
+enum LocalCopyDirection : uint32_t {
+    LOCAL_COPY_H2D = 0U,
+    LOCAL_COPY_D2H = 1U,
+};
+
 // local_only reuses the first byte of the old reserved[128] so the struct
 // stays 144 bytes and matches the hixl MemDesc ABI. Default false means the
 // buffer may be exported. Zero-init of an older header stays compatible.
@@ -75,12 +80,14 @@ enum class TransferStatus { WAITING, COMPLETED, TIMEOUT, FAILED };
 struct TransferArgs {
     uint8_t reserved[128] = {};
 };
+static_assert(sizeof(TransferArgs) == 128, "TransferArgs ABI size changed");
 
 // FeatureType values must be explicitly assigned. Append new capabilities at
 // the end only.
 enum FeatureType : int32_t {
     AUTO_CONNECT = 0,
     CLIENT_SERVER_COMM = 1,
+    LOCAL_COPY = 2,
 };
 
 using ShareableHandle = aclrtMemFabricHandle;
@@ -173,6 +180,16 @@ class ASCEND_FUNC_VISIBILITY AdxlEngine {
     TransferAsync(const AscendString& remote_engine, TransferOp operation,
                   const std::vector<TransferOpDesc>& op_descs,
                   const TransferArgs& optional_args, TransferReq& req);
+
+    /**
+     * @brief Synchronously copies memory locally without connecting to a remote
+     * engine.
+     */
+    __attribute__((weak)) Status
+    LocalCopySync(int32_t device_id, LocalCopyDirection direction,
+                  TransferOp operation,
+                  const std::vector<TransferOpDesc>& op_descs,
+                  int32_t timeout_in_millis = 1000);
 
     /**
      * @brief Gets the status of an asynchronous transfer request.

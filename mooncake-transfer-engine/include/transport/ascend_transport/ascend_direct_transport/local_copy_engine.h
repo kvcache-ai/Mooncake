@@ -18,6 +18,7 @@
 
 #include <acl/acl.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -28,6 +29,8 @@
 
 #include "transfer_engine.h"
 #include "transfer_metadata.h"
+#include "transport/ascend_transport/ascend_direct_transport/adxl_compat.h"
+#include "transport/ascend_transport/ascend_direct_transport/hal_local_copy.h"
 #include "transport/transport.h"
 
 namespace mooncake {
@@ -72,7 +75,9 @@ class LocalCopyEngine {
     // serves, so creating six streams for every engine at install would leave
     // most of them unused.
     int Initialize(aclrtContext context, int32_t transfer_timeout,
-                   size_t local_engine_count);
+                   size_t local_engine_count,
+                   adxl::AdxlEngine* adxl_engine = nullptr,
+                   int32_t device_id = -1);
     void Finalize();
     void SetTaskRunner(TaskRunner runner);
 
@@ -155,6 +160,13 @@ class LocalCopyEngine {
 
     std::mutex mutex_;
     aclrtContext context_{nullptr};
+    adxl::AdxlEngine* adxl_engine_{nullptr};
+    int32_t device_id_{-1};
+    std::atomic<bool> use_hal_local_copy_{false};
+    bool strict_hal_local_copy_{false};
+    HalCopyMode hal_copy_mode_{HalCopyMode::kUbDma};
+    HalLocalCopyEngine hal_local_copy_;
+    bool use_adxl_local_copy_{false};
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;

@@ -256,17 +256,6 @@ int TransferExecutorBase::initEngines() {
                    << "or disable Client-Server mode.";
         return -1;
     }
-    local_copy_engines_.reserve(local_engine_contexts_.size());
-    for (const auto& context : local_engine_contexts_) {
-        auto engine = std::make_unique<LocalCopyEngine>();
-        int ret = engine->Initialize(context, params_.transfer_timeout,
-                                     local_engine_contexts_.size());
-        if (ret != 0) {
-            LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
-            return ret;
-        }
-        local_copy_engines_.push_back(std::move(engine));
-    }
     // Whether a destination can be copied locally is decided per buffer, from
     // the memfd handle in shm_name. Install the mapper for every non-fabric
     // engine so that check can run; a buffer without a handle stays on adxl.
@@ -426,15 +415,24 @@ int TransferExecutorBase::initEngines() {
                          << "; retrying with a different listen port";
         }
     }
+    local_copy_engines_.reserve(local_engine_contexts_.size());
+    for (size_t i = 0; i < local_engine_contexts_.size(); ++i) {
+        auto engine = std::make_unique<LocalCopyEngine>();
+        auto* adxl_engine = adxl_engines_[i].get();
+        int ret = engine->Initialize(local_engine_contexts_[i],
+                                     params_.transfer_timeout,
+                                     local_engine_contexts_.size(), adxl_engine,
+                                     params_.local_engine_device_ids[i]);
+        if (ret != 0) {
+            LOG(ERROR) << "Failed to initialize LocalCopyEngine, ret: " << ret;
+            return ret;
+        }
+        local_copy_engines_.push_back(std::move(engine));
+    }
     return 0;
 }
 
 void TransferExecutorBase::finalizeEngines() {
-    for (auto& engine : adxl_engines_) {
-        if (engine != nullptr) {
-            engine->Finalize();
-        }
-    }
     for (auto& engine : local_copy_engines_) {
         if (engine) {
             engine->Finalize();
@@ -442,8 +440,15 @@ void TransferExecutorBase::finalizeEngines() {
     }
     local_copy_engines_.clear();
     // Released after the copy engine, so no copy can still be reading through
-    // one of the imported mappings when it is unmapped.
+    // one of the imported mappings or host pins when it is unmapped/unpinned.
     shared_host_mapper_.reset();
+    releaseAllHostPins();
+    for (auto& engine : adxl_engines_) {
+        if (engine != nullptr) {
+            engine->Finalize();
+        }
+    }
+    adxl_engines_.clear();
 }
 
 int TransferExecutorBase::checkAndConnect(
@@ -754,6 +759,55 @@ void TransferExecutorBase::rollbackRegisteredMem(
     }
 }
 
+void TransferExecutorBase::pinHostMemoryForEngines(
+    void* addr, size_t length, const std::vector<size_t>& engine_indices) {
+    if (params_.use_fabric_mem || addr == nullptr || length == 0U) {
+        return;
+    }
+    std::vector<HostPinHandle> pins;
+    pins.reserve(engine_indices.size());
+    for (size_t engine_idx : engine_indices) {
+        aclrtContext ctx = engine_idx < local_engine_contexts_.size()
+                               ? local_engine_contexts_[engine_idx]
+                               : nullptr;
+        int32_t dev_id = engine_idx < params_.local_engine_device_ids.size()
+                             ? params_.local_engine_device_ids[engine_idx]
+                             : -1;
+        HostPinHandle pin;
+        if (EnsureHostMemoryPinned(addr, length, ctx, dev_id, &pin) &&
+            pin.owned()) {
+            pins.push_back(pin);
+        }
+    }
+    if (!pins.empty()) {
+        std::lock_guard<std::mutex> lock(mem_handle_mutex_);
+        auto& entry = addr_to_host_pins_[addr];
+        entry.insert(entry.end(), pins.begin(), pins.end());
+    }
+}
+
+void TransferExecutorBase::releaseHostPinsLocked(void* addr) {
+    auto pin_it = addr_to_host_pins_.find(addr);
+    if (pin_it == addr_to_host_pins_.end()) {
+        return;
+    }
+    for (const auto& pin : pin_it->second) {
+        ReleaseHostMemoryPin(pin);
+    }
+    addr_to_host_pins_.erase(pin_it);
+}
+
+void TransferExecutorBase::releaseAllHostPins() {
+    std::lock_guard<std::mutex> lock(mem_handle_mutex_);
+    for (const auto& [addr, pins] : addr_to_host_pins_) {
+        (void)addr;
+        for (const auto& pin : pins) {
+            ReleaseHostMemoryPin(pin);
+        }
+    }
+    addr_to_host_pins_.clear();
+}
+
 int TransferExecutorBase::registerMem(void* addr, size_t length,
                                       adxl::MemType mem_type,
                                       bool use_buffer_pool,
@@ -762,6 +816,21 @@ int TransferExecutorBase::registerMem(void* addr, size_t length,
     if (mem_type == adxl::MEM_HOST && use_buffer_pool) {
         LOG(INFO) << "Ignore register host mem:" << addr
                   << " when buffer pool is enabled.";
+        if (!adxl_engines_.empty()) {
+            size_t engine_idx = 0;
+            if (CurrentEngineIndex(adxl_engines_.size(), engine_idx) == 0) {
+                std::vector<size_t> engine_indices = {engine_idx};
+                if (all_engines) {
+                    engine_indices.resize(adxl_engines_.size());
+                    std::iota(engine_indices.begin(), engine_indices.end(), 0);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mem_handle_mutex_);
+                    releaseHostPinsLocked(addr);
+                }
+                pinHostMemoryForEngines(addr, length, engine_indices);
+            }
+        }
         return 0;
     }
     if (adxl_engines_.empty()) {
@@ -773,7 +842,8 @@ int TransferExecutorBase::registerMem(void* addr, size_t length,
     {
         std::lock_guard<std::mutex> lock(mem_handle_mutex_);
         has_retained =
-            addr_to_mem_handles_.find(addr) != addr_to_mem_handles_.end();
+            addr_to_mem_handles_.find(addr) != addr_to_mem_handles_.end() ||
+            addr_to_host_pins_.find(addr) != addr_to_host_pins_.end();
     }
     if (has_retained && deregisterMem(addr) != 0) {
         LOG(ERROR) << "Failed to clean up retained handles before "
@@ -844,8 +914,13 @@ int TransferExecutorBase::registerMem(void* addr, size_t length,
                   << ", local_only:" << mem_desc.local_only
                   << ", engine index:" << engine_idx;
     }
-    std::lock_guard<std::mutex> lock(mem_handle_mutex_);
-    addr_to_mem_handles_[addr] = std::move(registered_mem_handles);
+    {
+        std::lock_guard<std::mutex> lock(mem_handle_mutex_);
+        addr_to_mem_handles_[addr] = std::move(registered_mem_handles);
+    }
+    if (mem_type == adxl::MEM_HOST) {
+        pinHostMemoryForEngines(addr, length, engine_indices);
+    }
     return 0;
 }
 
@@ -870,6 +945,7 @@ int TransferExecutorBase::deregisterMem(void* addr) {
     std::lock_guard<std::mutex> lock(mem_handle_mutex_);
     auto it = addr_to_mem_handles_.find(addr);
     if (it == addr_to_mem_handles_.end()) {
+        releaseHostPinsLocked(addr);
         return 0;
     }
 
@@ -907,6 +983,7 @@ int TransferExecutorBase::deregisterMem(void* addr) {
         return -1;
     }
     addr_to_mem_handles_.erase(it);
+    releaseHostPinsLocked(addr);
     return 0;
 }
 
@@ -940,7 +1017,7 @@ std::string TransferExecutorBase::resolveTargetAdxlEngineName(
 bool TransferExecutorBase::resolveLocalCopyDestinations(
     const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
     const std::vector<Transport::Slice*>& slice_list,
-    std::vector<void*>& dest_addrs) {
+    std::vector<void*>& dest_addrs, void* acl_context, int32_t device_id) {
     if (!shared_host_mapper_ || slice_list.empty()) {
         return false;
     }
@@ -950,7 +1027,8 @@ bool TransferExecutorBase::resolveLocalCopyDestinations(
         void* local_addr = nullptr;
         if (!shared_host_mapper_->Translate(segment_desc,
                                             slice->ascend_direct.dest_addr,
-                                            slice->length, &local_addr)) {
+                                            slice->length, &local_addr,
+                                            acl_context, device_id)) {
             size_t shm_buffers = 0;
             for (const auto& buffer : segment_desc->buffers) {
                 if (!buffer.shm_name.empty()) {
@@ -1078,12 +1156,21 @@ void TransferExecutorBase::processGroupedSliceList(
         // shared its host segment, in which case the mapper gives us local
         // addresses for the same physical pages. Either way we memcpy instead
         // of going out through adxl.
+        aclrtContext copy_ctx =
+            local_engine_idx < local_engine_contexts_.size()
+                ? local_engine_contexts_[local_engine_idx]
+                : nullptr;
+        int32_t copy_dev_id =
+            local_engine_idx < params_.local_engine_device_ids.size()
+                ? params_.local_engine_device_ids[local_engine_idx]
+                : -1;
         std::vector<void*> local_dest_addrs;
         bool need_local_copy =
             !params_.use_fabric_mem &&
             (target_adxl_engine_name == local_engine_name ||
              resolveLocalCopyDestinations(target_segment_desc, slice_list,
-                                          local_dest_addrs));
+                                          local_dest_addrs, copy_ctx,
+                                          copy_dev_id));
         auto* local_copy_engine =
             local_engine_idx < local_copy_engines_.size()
                 ? local_copy_engines_[local_engine_idx].get()

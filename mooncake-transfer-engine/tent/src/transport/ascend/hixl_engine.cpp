@@ -39,6 +39,18 @@ template <typename T>
 struct HasLocalOnly<T, std::void_t<decltype(std::declval<T&>().local_only)>>
     : std::true_type {};
 
+template <typename T, typename = void>
+struct HasLocalCopyAsync : std::false_type {};
+template <typename T>
+struct HasLocalCopyAsync<
+    T, std::void_t<decltype(std::declval<T&>().LocalCopyAsync(
+                       std::declval<hixl::TransferOp>(),
+                       std::declval<const std::vector<hixl::TransferOpDesc>&>(),
+                       std::declval<const hixl::TransferArgs&>(),
+                       std::declval<hixl::TransferReq&>())),
+                   decltype(hixl::FeatureType::LOCAL_COPY)>> : std::true_type {
+};
+
 template <typename T>
 void SetMemDescLocalOnly(T& mem_desc, bool local_only) {
     if constexpr (HasLocalOnly<T>::value) {
@@ -89,6 +101,48 @@ class RealHixlVendor final : public HixlEngine::Vendor {
     uint32_t TransferAsync(const std::string& remote, bool write,
                            const std::vector<HixlOpDesc>& descs,
                            void*& req) override {
+        std::vector<hixl::TransferOpDesc> op_descs = ToHixlDescs(descs);
+        hixl::TransferReq handle = nullptr;
+        auto status =
+            hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
+                                write ? hixl::WRITE : hixl::READ, op_descs,
+                                hixl::TransferArgs(), handle);
+        req = handle;
+        return status;
+    }
+
+    bool SupportsLocalCopy() const override {
+        if constexpr (HasLocalCopyAsync<hixl::Hixl>::value) {
+            int32_t value = 0;
+            return hixl::Hixl::GetCapability(hixl::FeatureType::LOCAL_COPY,
+                                             value) == hixl::SUCCESS &&
+                   value == hixl::FEATURE_SUPPORTED;
+        } else {
+            return false;
+        }
+    }
+
+    uint32_t LocalCopyAsync(bool write, const std::vector<HixlOpDesc>& descs,
+                            void*& req) override {
+        if constexpr (HasLocalCopyAsync<hixl::Hixl>::value) {
+            std::vector<hixl::TransferOpDesc> op_descs = ToHixlDescs(descs);
+            hixl::TransferReq handle = nullptr;
+            auto status = hixl_.LocalCopyAsync(
+                write ? hixl::WRITE : hixl::READ, op_descs,
+                hixl::TransferArgs(), handle);
+            req = handle;
+            return status;
+        } else {
+            (void)write;
+            (void)descs;
+            req = nullptr;
+            return UINT32_MAX;
+        }
+    }
+
+   private:
+    static std::vector<hixl::TransferOpDesc> ToHixlDescs(
+        const std::vector<HixlOpDesc>& descs) {
         std::vector<hixl::TransferOpDesc> op_descs;
         op_descs.reserve(descs.size());
         for (const auto& desc : descs) {
@@ -98,14 +152,10 @@ class RealHixlVendor final : public HixlEngine::Vendor {
             op.len = desc.len;
             op_descs.push_back(op);
         }
-        hixl::TransferReq handle = nullptr;
-        auto status =
-            hixl_.TransferAsync(hixl::AscendString(remote.c_str()),
-                                write ? hixl::WRITE : hixl::READ, op_descs,
-                                hixl::TransferArgs(), handle);
-        req = handle;
-        return status;
+        return op_descs;
     }
+
+   public:
 
     uint32_t GetTransferStatus(void* req, HixlXferState& status) override {
         hixl::TransferStatus xfer_status = hixl::TransferStatus::WAITING;
@@ -330,6 +380,31 @@ Status HixlEngine::transferAsync(const std::string& remote, bool write,
                    << ", status: " << status
                    << ", errmsg: " << aclGetRecentErrMsg();
         return Status::InternalError("TransferAsync failed" LOC_MARK);
+    }
+    return Status::OK();
+}
+
+bool HixlEngine::supportsLocalCopy() const {
+    return vendor_ != nullptr && vendor_->SupportsLocalCopy();
+}
+
+Status HixlEngine::localCopyAsync(bool write,
+                                  const std::vector<HixlOpDesc>& descs,
+                                  void*& req) {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    req = nullptr;
+    if (!vendor_) {
+        return Status::InternalError("HIXL engine is not initialized" LOC_MARK);
+    }
+    ContextGuard guard(context_);
+    if (!guard.ok()) {
+        return Status::InternalError("Set ACL context failed" LOC_MARK);
+    }
+    auto status = vendor_->LocalCopyAsync(write, descs, req);
+    if (status != kHixlOk) {
+        LOG(ERROR) << "LocalCopyAsync failed, status: " << status
+                   << ", errmsg: " << aclGetRecentErrMsg();
+        return Status::InternalError("LocalCopyAsync failed" LOC_MARK);
     }
     return Status::OK();
 }

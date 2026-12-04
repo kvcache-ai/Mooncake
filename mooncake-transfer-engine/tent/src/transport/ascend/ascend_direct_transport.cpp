@@ -373,7 +373,8 @@ Status AscendDirectTransport::initEngines() {
         }
         auto local_copy = std::make_unique<LocalCopyEngine>();
         auto copy_status = local_copy->initialize(engine->context(), device_id,
-                                                  local_engine_count);
+                                                  local_engine_count,
+                                                  engine.get());
         if (!copy_status.ok()) {
             engine->finalize();
             return copy_status;

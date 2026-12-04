@@ -91,15 +91,18 @@ Status LocalCopyEngine::createStreamsLocked() {
 }
 
 Status LocalCopyEngine::initialize(aclrtContext context, int32_t device_id,
-                                   size_t local_engine_count) {
+                                   size_t local_engine_count,
+                                   HixlEngine* hixl_engine) {
     std::lock_guard<std::mutex> lock(mutex_);
     context_ = context;
     device_id_ = device_id;
-    // One engine keeps its streams ready for the first copy. A process with
-    // several engines copies locally only on the devices it serves, so each of
-    // those engines creates its six streams on the first submit instead of
-    // leaving them unused from install on.
-    const bool lazy_streams = local_engine_count > 1;
+    hixl_engine_ = hixl_engine;
+    use_hixl_local_copy_ =
+        (hixl_engine_ != nullptr && hixl_engine_->supportsLocalCopy());
+    // One engine keeps its streams ready for the first copy unless HIXL
+    // LocalCopy handles device copies. A process with several engines creates
+    // its six streams lazily on the first submit that needs them.
+    const bool lazy_streams = (local_engine_count > 1) || use_hixl_local_copy_;
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return Status::InternalError("Set ACL context failed" LOC_MARK);
@@ -139,6 +142,8 @@ void LocalCopyEngine::finalize() {
     std::lock_guard<std::mutex> lock(mutex_);
     ContextGuard guard(context_);
     task_runner_ = nullptr;
+    hixl_engine_ = nullptr;
+    use_hixl_local_copy_ = false;
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
@@ -249,6 +254,30 @@ Status LocalCopyEngine::submit(bool write, const std::vector<HixlOpDesc>& ops,
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return Status::InternalError("Set ACL context failed" LOC_MARK);
+    }
+    if (use_hixl_local_copy_ && !ops.empty()) {
+        bool all_d2d = true;
+        for (const auto& op : ops) {
+            void* src = reinterpret_cast<void*>(write ? op.local_addr
+                                                      : op.remote_addr);
+            void* dst = reinterpret_cast<void*>(write ? op.remote_addr
+                                                      : op.local_addr);
+            if (memcpyKind(src, dst) != ACL_MEMCPY_DEVICE_TO_DEVICE) {
+                all_d2d = false;
+                break;
+            }
+        }
+        if (all_d2d) {
+            void* hixl_req = nullptr;
+            if (hixl_engine_->localCopyAsync(write, ops, hixl_req).ok() &&
+                hixl_req != nullptr) {
+                auto group = std::make_unique<Group>();
+                group->hixl_req = hixl_req;
+                groups_.emplace(hixl_req, std::move(group));
+                req = hixl_req;
+                return Status::OK();
+            }
+        }
     }
     // An engine of a multi-engine process creates its six streams on its first
     // submit, under the lock and with the device context already bound.
@@ -372,6 +401,25 @@ TransferStatusEnum LocalCopyEngine::poll(void* req) {
         return TransferStatusEnum::FAILED;
     }
     const auto& group = *it->second;
+    if (group.hixl_req != nullptr) {
+        if (hixl_engine_ == nullptr) {
+            return TransferStatusEnum::FAILED;
+        }
+        HixlXferState state = HixlXferState::Waiting;
+        if (!hixl_engine_->getTransferStatus(group.hixl_req, state).ok()) {
+            return TransferStatusEnum::FAILED;
+        }
+        switch (state) {
+            case HixlXferState::Completed:
+                return TransferStatusEnum::COMPLETED;
+            case HixlXferState::Waiting:
+                return TransferStatusEnum::PENDING;
+            case HixlXferState::Timeout:
+            case HixlXferState::Failed:
+            default:
+                return TransferStatusEnum::FAILED;
+        }
+    }
     if (group.host_flags == nullptr) {
         return TransferStatusEnum::PENDING;
     }

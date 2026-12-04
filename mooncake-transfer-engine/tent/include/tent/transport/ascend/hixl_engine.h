@@ -92,6 +92,17 @@ class HixlEngine {
                                        const std::vector<HixlOpDesc>& descs,
                                        void*& req) = 0;
 
+        virtual bool SupportsLocalCopy() const { return false; }
+
+        virtual uint32_t LocalCopyAsync(bool write,
+                                        const std::vector<HixlOpDesc>& descs,
+                                        void*& req) {
+            (void)write;
+            (void)descs;
+            req = nullptr;
+            return UINT32_MAX;
+        }
+
         virtual uint32_t GetTransferStatus(void* req,
                                            HixlXferState& status) = 0;
 
@@ -126,6 +137,9 @@ class HixlEngine {
 
     Status transferAsync(const std::string& remote, bool write,
                          const std::vector<HixlOpDesc>& descs, void*& req);
+    bool supportsLocalCopy() const;
+    Status localCopyAsync(bool write, const std::vector<HixlOpDesc>& descs,
+                          void*& req);
     Status getTransferStatus(void* req, HixlXferState& status);
     // Aborts the peer of a route the caller judged as timed out: HIXL never
     // reports TIMEOUT and has no cancel API, so Disconnect is the only way to

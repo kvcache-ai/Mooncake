@@ -21,6 +21,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -171,18 +173,44 @@ void LocalCopyEngine::FailAndRecreateLocked() {
 }
 
 int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
-                                size_t local_engine_count) {
+                                size_t local_engine_count,
+                                adxl::AdxlEngine* adxl_engine,
+                                int32_t device_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     context_ = context;
+    adxl_engine_ = adxl_engine;
+    device_id_ = device_id;
     transfer_timeout_ = transfer_timeout;
-    // One engine keeps its streams ready for the first copy. A process with
-    // several engines copies locally only on the devices it serves, so each of
-    // those engines creates its six streams on the first copy instead of
-    // leaving them unused from install on.
-    const bool lazy_streams = local_engine_count > 1;
+    const auto* backend = std::getenv("MC_ASCEND_LOCAL_COPY_BACKEND");
+    const auto* test_copy = std::getenv("MC_TEST_COPY");
+    const std::string_view backend_sv =
+        backend != nullptr ? std::string_view(backend) : std::string_view{};
+    const bool force_stream =
+        (backend_sv == "stream") ||
+        (test_copy != nullptr && std::string_view(test_copy) == "1");
+    const bool force_hixl = (backend_sv == "hixl");
+    const bool force_hal_batch = (backend_sv == "hal_batch");
+    const bool force_hal =
+        (backend_sv == "hal" || backend_sv == "hal_ubdma" || force_hal_batch);
+    use_adxl_local_copy_ = !force_stream && adxl_engine_ != nullptr &&
+        adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY);
+    const bool want_hal =
+        !force_stream && !force_hixl && (force_hal || use_adxl_local_copy_);
+    strict_hal_local_copy_ = force_hal;
+    hal_copy_mode_ =
+        force_hal_batch ? HalCopyMode::kHalBatch : HalCopyMode::kUbDma;
+    use_hal_local_copy_.store(want_hal, std::memory_order_relaxed);
+    // One engine keeps its streams ready for the first copy unless HAL or
+    // ADXL LocalCopy handles device copies. A process with several engines
+    // creates its six streams lazily on the first copy that needs them.
+    const bool lazy_streams = (local_engine_count > 1) || want_hal ||
+                              use_adxl_local_copy_;
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return -1;
+    }
+    if (device_id_ < 0 && aclrtGetDevice(&device_id_) != ACL_ERROR_NONE) {
+        device_id_ = -1;
     }
     if (!lazy_streams && !CreateStreamsLocked()) {
         return -1;
@@ -215,6 +243,11 @@ void LocalCopyEngine::Finalize() {
     std::lock_guard<std::mutex> lock(mutex_);
     ContextGuard guard(context_);
     task_runner_ = nullptr;
+    adxl_engine_ = nullptr;
+    device_id_ = -1;
+    use_hal_local_copy_.store(false, std::memory_order_relaxed);
+    hal_local_copy_.Finalize();
+    use_adxl_local_copy_ = false;
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
     // the flag first would leave that write pointing at released memory.
@@ -415,55 +448,139 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         return;
     }
     const auto kind = GetMemcpyKind(opcode, src_attrs, dst_attrs);
-    struct MergedOp {
-        void* local;
-        void* remote;
-        size_t length;
-    };
-    std::vector<MergedOp> sorted_ops;
-    sorted_ops.reserve(slice_list.size());
+    std::vector<adxl::TransferOpDesc> op_descs;
+    op_descs.reserve(slice_list.size());
+    bool already_sorted = true;
+    uintptr_t prev_remote = 0;
+    uintptr_t prev_local = 0;
     for (size_t i = 0; i < slice_list.size(); ++i) {
-        sorted_ops.push_back({slice_list[i]->source_addr,
-                              DestAddr(slice_list, dest_addrs, i),
-                              slice_list[i]->length});
+        const auto local_addr =
+            reinterpret_cast<uintptr_t>(slice_list[i]->source_addr);
+        const auto remote_addr =
+            reinterpret_cast<uintptr_t>(DestAddr(slice_list, dest_addrs, i));
+        const size_t len = slice_list[i]->length;
+        if (i > 0 && already_sorted &&
+            (remote_addr < prev_remote ||
+             (remote_addr == prev_remote && local_addr < prev_local))) {
+            already_sorted = false;
+        }
+        prev_remote = remote_addr;
+        prev_local = local_addr;
+        op_descs.push_back(
+            adxl::TransferOpDesc{local_addr, remote_addr, len});
     }
-    // TENT sorts merged candidates by target offset before merging. Do the same
-    // so slices that arrive interleaved (for example K/V pairs) still coalesce.
-    std::sort(sorted_ops.begin(), sorted_ops.end(),
-              [](const MergedOp& a, const MergedOp& b) {
-                  if (a.remote != b.remote) {
-                      return reinterpret_cast<uintptr_t>(a.remote) <
-                             reinterpret_cast<uintptr_t>(b.remote);
-                  }
-                  return reinterpret_cast<uintptr_t>(a.local) <
-                         reinterpret_cast<uintptr_t>(b.local);
-              });
-    std::vector<MergedOp> merged_ops;
-    merged_ops.reserve(sorted_ops.size());
-    for (const auto& op : sorted_ops) {
-        if (!merged_ops.empty()) {
-            auto& last = merged_ops.back();
-            if (reinterpret_cast<uintptr_t>(last.local) + last.length ==
-                    reinterpret_cast<uintptr_t>(op.local) &&
-                reinterpret_cast<uintptr_t>(last.remote) + last.length ==
-                    reinterpret_cast<uintptr_t>(op.remote)) {
-                last.length += op.length;
-                continue;
+    if (!already_sorted) {
+        // TENT sorts merged candidates by target offset before merging. Do the
+        // same so slices that arrive interleaved still coalesce.
+        std::sort(op_descs.begin(), op_descs.end(),
+                  [](const adxl::TransferOpDesc& a,
+                     const adxl::TransferOpDesc& b) {
+                      if (a.remote_addr != b.remote_addr) {
+                          return a.remote_addr < b.remote_addr;
+                      }
+                      return a.local_addr < b.local_addr;
+                  });
+    }
+    size_t write_idx = 0;
+    for (size_t i = 1; i < op_descs.size(); ++i) {
+        auto& last = op_descs[write_idx];
+        const auto& cur = op_descs[i];
+        if (last.local_addr + last.len == cur.local_addr &&
+            last.remote_addr + last.len == cur.remote_addr) {
+            last.len += cur.len;
+        } else {
+            ++write_idx;
+            if (write_idx != i) {
+                op_descs[write_idx] = cur;
             }
         }
-        merged_ops.push_back(op);
     }
+    op_descs.resize(write_idx + 1);
     if (VLOG_IS_ON(1)) {
         size_t total_bytes = 0;
-        for (auto* slice : slice_list) {
-            total_bytes += slice->length;
+        for (const auto& op : op_descs) {
+            total_bytes += op.len;
         }
         VLOG(1) << "LocalCopy kind=" << static_cast<int>(kind)
                 << " slices=" << slice_list.size()
-                << " ops=" << merged_ops.size() << " bytes=" << total_bytes
+                << " ops=" << op_descs.size() << " bytes=" << total_bytes
                 << " src_type=" << src_attrs.location.type
                 << " dst_type=" << dst_attrs.location.type
                 << " opcode=" << static_cast<int>(opcode);
+    }
+
+    if ((kind == ACL_MEMCPY_HOST_TO_DEVICE ||
+         kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
+        device_id_ >= 0) {
+        const auto adxl_dir = (kind == ACL_MEMCPY_HOST_TO_DEVICE)
+                                  ? adxl::LOCAL_COPY_H2D
+                                  : adxl::LOCAL_COPY_D2H;
+        const auto adxl_op =
+            (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
+
+        bool hal_unregistered_mem = false;
+        if (use_hal_local_copy_.load(std::memory_order_relaxed)) {
+            ContextGuard hal_ctx_guard(context_);
+            if (!hal_ctx_guard.ok()) {
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
+            }
+            const auto hal_status = hal_local_copy_.CopySync(
+                device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_,
+                hal_copy_mode_, strict_hal_local_copy_);
+            if (hal_status == HalCopyStatus::kSuccess) {
+                for (auto* slice : slice_list) {
+                    slice->markSuccess();
+                }
+                VLOG(1) << "LocalCopy backend="
+                        << (hal_copy_mode_ == HalCopyMode::kHalBatch
+                                ? "hal_batch"
+                                : "hal_ubdma")
+                        << " device=" << device_id_
+                        << " dir=" << static_cast<uint32_t>(adxl_dir)
+                        << " ops=" << op_descs.size();
+                return;
+            }
+            if (hal_status == HalCopyStatus::kUnregisteredMem) {
+                hal_unregistered_mem = true;
+            } else {
+                if (hal_status != HalCopyStatus::kUnsupported) {
+                    LOG(ERROR) << "HAL LocalCopy failed";
+                    for (auto* slice : slice_list) {
+                        slice->markFailed();
+                    }
+                    return;
+                }
+                use_hal_local_copy_.store(false, std::memory_order_relaxed);
+                VLOG(1) << "HAL LocalCopy unsupported, falling back";
+            }
+        }
+
+        if (use_adxl_local_copy_ && !hal_unregistered_mem) {
+            const auto status = adxl_engine_->LocalCopySync(
+                device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_);
+            if (status == adxl::SUCCESS) {
+                for (auto* slice : slice_list) {
+                    slice->markSuccess();
+                }
+                VLOG(1) << "LocalCopy backend=hixl_sync device=" << device_id_
+                        << " dir=" << static_cast<uint32_t>(adxl_dir)
+                        << " kind=" << static_cast<int>(kind)
+                        << " ops=" << op_descs.size();
+                return;
+            }
+            if (status != adxl::UNSUPPORTED) {
+                LOG(ERROR) << "ADXL LocalCopySync failed with status="
+                           << status;
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
+            }
+            VLOG(1) << "ADXL LocalCopySync unsupported, using native streams";
+        }
     }
     if (kind == ACL_MEMCPY_HOST_TO_HOST || kind == ACL_MEMCPY_DEFAULT) {
         CopyWithSync(opcode, slice_list, dest_addrs, kind);
@@ -499,7 +616,7 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     // An empty group still takes one stream, so that its flag reports the
     // copies that preceded it on that stream.
     group->stream_count =
-        std::min(streams_.size(), std::max<size_t>(merged_ops.size(), 1));
+        std::min(streams_.size(), std::max<size_t>(op_descs.size(), 1));
     group->slices = slice_list;
     group->deadline = std::chrono::steady_clock::now() +
                       std::chrono::milliseconds(transfer_timeout_);
@@ -519,16 +636,18 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     const size_t stream_count = group->stream_count;
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
-        for (size_t index = stream_index; index < merged_ops.size();
+        for (size_t index = stream_index; index < op_descs.size();
              index += stream_count) {
-            const auto& op = merged_ops[index];
+            const auto& op = op_descs[index];
+            auto* local_ptr = reinterpret_cast<void*>(op.local_addr);
+            auto* remote_ptr = reinterpret_cast<void*>(op.remote_addr);
             aclError ret;
             if (opcode == TransferRequest::WRITE) {
-                ret = aclrtMemcpyAsync(op.remote, op.length, op.local,
-                                       op.length, kind, stream);
+                ret = aclrtMemcpyAsync(remote_ptr, op.len, local_ptr, op.len,
+                                       kind, stream);
             } else {
-                ret = aclrtMemcpyAsync(op.local, op.length, op.remote,
-                                       op.length, kind, stream);
+                ret = aclrtMemcpyAsync(local_ptr, op.len, remote_ptr, op.len,
+                                       kind, stream);
             }
             if (ret != ACL_ERROR_NONE) {
                 LOG(ERROR) << "Local copy aclrtMemcpyAsync failed, ret:" << ret

@@ -54,7 +54,8 @@ class LocalCopyEngine {
     // it actually serves, so creating six streams for every engine at install
     // would leave most of them unused.
     Status initialize(aclrtContext context, int32_t device_id,
-                      size_t local_engine_count);
+                      size_t local_engine_count,
+                      HixlEngine* hixl_engine = nullptr);
     void finalize();
     void setTaskRunner(TaskRunner runner);
 
@@ -70,6 +71,7 @@ class LocalCopyEngine {
         // One flag per stream this group used, padded apart so two streams
         // never land their completion write in the same cache line.
         void* host_flags = nullptr;
+        void* hixl_req = nullptr;
         size_t stream_count = 0;
         bool failed = false;
     };
@@ -98,6 +100,8 @@ class LocalCopyEngine {
     mutable std::mutex mutex_;
     aclrtContext context_{nullptr};
     int32_t device_id_{-1};
+    HixlEngine* hixl_engine_{nullptr};
+    bool use_hixl_local_copy_{false};
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;
