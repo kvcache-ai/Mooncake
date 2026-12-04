@@ -518,5 +518,76 @@ TEST_F(MasterServiceWeightManagementTest,
     EXPECT_EQ(WeightOperationKind::MIGRATING, result->kind);
 }
 
+TEST_F(MasterServiceWeightManagementTest,
+       ColdReservationNotificationsDoNotDoubleChargeSsdCapacity) {
+    MasterServiceConfig service_config;
+    service_config.offload_config.enable_offload = true;
+    service_config.default_kv_lease_ttl = 0;
+    MasterService service(service_config);
+    const auto owner = generate_uuid();
+    ASSERT_TRUE(
+        service.MountLocalDiskSegment(owner, true, "cold-owner").has_value());
+    ASSERT_TRUE(service.ReportSsdCapacity(owner, 1000).has_value());
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"first", 400, "first"},
+        {"second", 600, "second"},
+        {"overflow", 1, "overflow"}};
+    auto importing = service.BeginWeightImport({
+        .identity = Identity(),
+        .expected_payload_count = layout.size(),
+        .expected_logical_bytes = 1001,
+        .policy = WeightStoragePolicy{.preferred_residency =
+                                          WeightResidencyState::COLD},
+        .affinity_summary = {.affinity_count = layout.size(),
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
+    ASSERT_TRUE(importing.has_value());
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::WEIGHT;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"first"};
+    auto first =
+        service.PutStart(owner, "first", TenantId::Default(), 400, config);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ(first->size(), 1u);
+    ASSERT_TRUE(first->front().is_local_disk_replica());
+    const OffloadTaskItem task{.tenant_id = "default",
+                               .key = "first",
+                               .size = 400,
+                               .managed_weight = true};
+    StorageObjectMetadata metadata;
+    metadata.data_size = 400;
+    metadata.transport_endpoint = "cold-owner";
+    // Rescan and duplicate completion notifications must reuse the reservation.
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata})
+                        .has_value());
+    }
+    const auto deadline =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count() +
+        300000;
+    ColdWriteRequest request{owner,   owner, first->front().id, "default",
+                             "first", 400,   deadline};
+    ASSERT_TRUE(service.FinishColdWrite(request).has_value());
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        ASSERT_TRUE(service.NotifyOffloadSuccess(owner, {task}, {metadata})
+                        .has_value());
+    }
+    config.residency_affinity_ids = std::vector<std::string>{"second"};
+    auto second =
+        service.PutStart(owner, "second", TenantId::Default(), 600, config);
+    ASSERT_TRUE(second.has_value());
+    config.residency_affinity_ids = std::vector<std::string>{"overflow"};
+    auto overflow =
+        service.PutStart(owner, "overflow", TenantId::Default(), 1, config);
+    ASSERT_FALSE(overflow.has_value());
+    EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
 }  // namespace
 }  // namespace mooncake::test
