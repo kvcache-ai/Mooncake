@@ -482,26 +482,12 @@ impl StoreClient {
             .iter()
             .map(BatchPutItem::from_put_request)
             .collect::<Vec<_>>();
-        self.batch_put_scoped_routed_with_route_conflicts(
-            &items,
-            policy,
-            BatchPutRouteConflictPolicy::Strict,
-        )
+        self.batch_put_scoped_routed_items(&items, policy)?
+            .into_iter()
+            .collect()
     }
 
-    fn batch_put_scoped_routed_accept_existing(
-        &self,
-        requests: &[BatchPutItem<'_>],
-        policy: Option<&ReplicationPolicy>,
-    ) -> Result<Vec<Result<ObjectRoute>>> {
-        self.batch_put_scoped_routed_with_route_conflicts_statuses(
-            requests,
-            policy,
-            BatchPutRouteConflictPolicy::AcceptExistingActiveRoute,
-        )
-    }
-
-    fn batch_put_scoped_routed_accept_existing_statuses(
+    fn batch_put_scoped_routed_statuses(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
@@ -509,18 +495,43 @@ impl StoreClient {
         if requests.is_empty() {
             return Vec::new();
         }
-        self.batch_put_scoped_routed_accept_existing_statuses_inner(
-            requests,
-            policy,
-        )
+        let mut first_indices = HashMap::with_capacity(requests.len());
+        let mut unique_indices = Vec::with_capacity(requests.len());
+        let mut unique_requests = Vec::with_capacity(requests.len());
+        let mut statuses = std::iter::repeat_with(|| None)
+            .take(requests.len())
+            .collect::<Vec<_>>();
+
+        for (index, request) in requests.iter().enumerate() {
+            let key = self.batch_put_object_key(request);
+            if let Some(first_index) = first_indices.get(&key) {
+                statuses[index] = Some(Err(StoreError::Conflict(format!(
+                    "batch_put contains duplicate scoped key {} at index {index}; first seen at index {first_index}",
+                    key.0
+                ))));
+                continue;
+            }
+            first_indices.insert(key, index);
+            unique_indices.push(index);
+            unique_requests.push(request.clone());
+        }
+
+        let unique_statuses = self.batch_put_scoped_routed_statuses_inner(&unique_requests, policy);
+        for (index, status) in unique_indices.into_iter().zip(unique_statuses) {
+            statuses[index] = Some(status);
+        }
+        statuses
+            .into_iter()
+            .map(|status| status.expect("each batch item has a recorded status"))
+            .collect()
     }
 
-    fn batch_put_scoped_routed_accept_existing_statuses_inner(
+    fn batch_put_scoped_routed_statuses_inner(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
     ) -> Vec<Result<ObjectRoute>> {
-        match self.batch_put_scoped_routed_accept_existing(requests, policy) {
+        match self.batch_put_scoped_routed_unique_items(requests, policy) {
             Ok(statuses) if statuses.len() == requests.len() => statuses,
             Ok(statuses) => {
                 let error = StoreError::InvalidState(format!(
@@ -546,11 +557,11 @@ impl StoreClient {
                     "splitting routed batch put failure into per-key status batches"
                 );
                 let mid = requests.len() / 2;
-                let mut statuses = self.batch_put_scoped_routed_accept_existing_statuses_inner(
+                let mut statuses = self.batch_put_scoped_routed_statuses_inner(
                     &requests[..mid],
                     policy,
                 );
-                statuses.extend(self.batch_put_scoped_routed_accept_existing_statuses_inner(
+                statuses.extend(self.batch_put_scoped_routed_statuses_inner(
                     &requests[mid..],
                     policy,
                 ));
@@ -559,36 +570,31 @@ impl StoreClient {
         }
     }
 
-    fn batch_put_scoped_routed_with_route_conflicts(
+    fn batch_put_scoped_routed_items(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
-        conflict_policy: BatchPutRouteConflictPolicy,
-    ) -> Result<Vec<ObjectRoute>> {
-        self.batch_put_scoped_routed_with_route_conflicts_statuses(requests, policy, conflict_policy)?
-            .into_iter()
-            .collect()
+    ) -> Result<Vec<Result<ObjectRoute>>> {
+        self.validate_unique_requests(requests)?;
+        self.batch_put_scoped_routed_unique_items(requests, policy)
     }
 
     // Outer errors precede route publication and may safely split the batch.
     // Once publication starts, every request keeps its own terminal result.
-    fn batch_put_scoped_routed_with_route_conflicts_statuses(
+    fn batch_put_scoped_routed_unique_items(
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
-        conflict_policy: BatchPutRouteConflictPolicy,
     ) -> Result<Vec<Result<ObjectRoute>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
         let Some(storage_policy) = policy
             .map(|policy| &policy.storage_policy)
             .filter(|policy| policy.with_hard_pin)
         else {
-            return self.batch_put_scoped_routed_publish_statuses(
-                requests,
-                policy,
-                conflict_policy,
-            );
+            return self.batch_put_scoped_routed_publish_statuses(requests, policy);
         };
-        self.validate_unique_requests(requests)?;
         let mut keys = Vec::with_capacity(requests.len());
         for request in requests {
             let tenant = request.tenant.unwrap_or(self.default_tenant());
@@ -627,8 +633,7 @@ impl StoreClient {
             }
         }
         if !missing.is_empty() {
-            let results =
-                self.batch_put_scoped_routed_publish_statuses(&missing, policy, conflict_policy)?;
+            let results = self.batch_put_scoped_routed_publish_statuses(&missing, policy)?;
             for (index, result) in missing_indices.into_iter().zip(results) {
                 statuses[index] = Some(result);
             }
@@ -643,7 +648,6 @@ impl StoreClient {
         &self,
         requests: &[BatchPutItem<'_>],
         policy: Option<&ReplicationPolicy>,
-        conflict_policy: BatchPutRouteConflictPolicy,
     ) -> Result<Vec<Result<ObjectRoute>>> {
         for request in requests {
             self.ensure_control_plane_tenant(
@@ -652,28 +656,17 @@ impl StoreClient {
         }
         self.ensure_local_memory()?;
         self.flush_due_reclaims_best_effort();
-        self.validate_unique_requests(requests)?;
         let transport = self.transport()?;
         let planner = self.request_placement_planner();
         let resolved_policy = self.resolve_replication_policy(policy)?;
-        let conflict_policy = if resolved_policy.storage_policy.with_hard_pin {
-            BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
-        } else {
-            conflict_policy
-        };
         let reserve_needs_current_routes = self.batch_put_reserve_needs_current_routes(requests)?;
-        let skip_publish_route_preload = resolved_policy.storage_policy.with_hard_pin
-            || (conflict_policy == BatchPutRouteConflictPolicy::AcceptExistingActiveRoute
-                && !reserve_needs_current_routes);
         let mut write_attempt = 0usize;
 
         let object_refs = requests
             .iter()
             .map(|request| {
-                let mut object = ObjectRef::new(request.key);
-                if let Some(tenant) = request.tenant {
-                    object = object.tenant(tenant);
-                }
+                let mut object = ObjectRef::new(request.key)
+                    .tenant(request.tenant.unwrap_or(self.default_tenant()));
                 if let Some(domain) = request.domain {
                     object = object.domain(domain);
                 }
@@ -731,7 +724,6 @@ impl StoreClient {
                 object_id: LogicalObjectId,
                 qos_tier: Option<&'a str>,
                 scoped_key: ObjectKey,
-                current: Option<ObjectRoute>,
                 value: Option<&'a [u8]>,
                 value_len: usize,
                 checksum: Option<u64>,
@@ -859,19 +851,9 @@ impl StoreClient {
 
             let current_routes = if reserve_needs_current_routes {
                 let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes");
-                let object_keys = object_refs
+                let object_keys = requests
                     .iter()
-                    .map(|object_ref| {
-                        let object_id = LogicalObjectId::new(
-                            NamespaceScope::with_defaults(
-                                object_ref.tenant,
-                                object_ref.domain,
-                                object_ref.object_set,
-                            ),
-                            object_ref.key,
-                        );
-                        mooncake_store_core::ObjectKey::from_logical_id(&object_id)
-                    })
+                    .map(|request| self.batch_put_object_key(request))
                     .collect::<Vec<_>>();
                 let current_routes_result = self.route_ops().load_routes(&object_keys);
                 route_load_tracker.finish(&current_routes_result, 0);
@@ -901,10 +883,7 @@ impl StoreClient {
                 .enumerate()
             {
                 let tenant = request.tenant.unwrap_or(self.default_tenant());
-                if current.as_ref().is_some_and(|route| {
-                    matches!(route.state, RouteState::Active | RouteState::Deleting)
-                })
-                {
+                if current.is_some() {
                     return Err(BatchPutReserveStageError::terminal(StoreError::Conflict(
                         format!("object already exists for key {}", request.key),
                     )));
@@ -945,17 +924,9 @@ impl StoreClient {
                 );
                 pending.push(PendingBatchReservation {
                     tenant,
+                    scoped_key: ObjectKey::from_logical_id(&object_id),
                     object_id,
                     qos_tier: request.qos_tier,
-                    scoped_key: mooncake_store_core::ObjectKey::from_logical_id(&LogicalObjectId::new(
-                        NamespaceScope::with_defaults(
-                            object_ref.tenant,
-                            object_ref.domain,
-                            object_ref.object_set,
-                        ),
-                        object_ref.key,
-                    )),
-                    current,
                     value: request.value,
                     value_len: request.value_len,
                     checksum: request.checksum(),
@@ -979,7 +950,7 @@ impl StoreClient {
                     self.reserve_tenant_quota_for_put(
                         &entry.object_id,
                         &entry.scoped_key,
-                        entry.current.as_ref(),
+                        None,
                         entry.value_len,
                     )
                 };
@@ -1181,25 +1152,6 @@ impl StoreClient {
                 return Err(error);
             }
         };
-        let current_routes = if skip_publish_route_preload {
-            vec![None; prepared.len()]
-        } else {
-            let route_load_tracker = OperationTracker::new("batch_put_stage_load_routes")
-                .attribute_u64("mooncake.item_count", prepared.len() as u64);
-            let route_keys = prepared
-                .iter()
-                .map(|entry| entry.scoped_key.clone())
-                .collect::<Vec<_>>();
-            let current_routes_result = self.route_ops().load_routes(&route_keys);
-            route_load_tracker.finish(&current_routes_result, 0);
-            match current_routes_result {
-                Ok(routes) => routes,
-                Err(error) => {
-                    release_prepared(&prepared, "batch_put_failed_before_publish");
-                    return Err(error);
-                }
-            }
-        };
         let write_bytes = prepared
             .iter()
             .map(|entry| entry.value_len)
@@ -1250,10 +1202,7 @@ impl StoreClient {
                     let mut routes = Vec::with_capacity(prepared.len());
                     let mut remote_writes = Vec::new();
                     let mut checked_runtimes = BTreeSet::new();
-                    for (entry, current) in prepared
-                        .iter()
-                        .zip(current_routes.iter().cloned())
-                    {
+                    for entry in &prepared {
                         let mut route_checksum = entry.checksum;
                         let mut replicas = Vec::with_capacity(entry.targets.len());
                         let mut remote_requests = Vec::new();
@@ -1388,16 +1337,6 @@ impl StoreClient {
                             });
                         }
 
-                        // A protected route must conflict instead of authorizing an overwrite.
-                        // Reuse the preloaded route and the existing create-only CAS path.
-                        let expected_version = current
-                            .as_ref()
-                            .filter(|route| !route.is_hard_pinned())
-                            .map(|route| route.version);
-                        let next_version = current
-                            .as_ref()
-                            .map(|route| route.version.next())
-                            .unwrap_or(RouteVersion(1));
                         let mut route = ObjectRoute {
                             key: entry.scoped_key.clone(),
                             namespace: None,
@@ -1405,7 +1344,7 @@ impl StoreClient {
                             canonical_key: None,
                             sharing_scope: None,
                             qos_tier: None,
-                            version: next_version,
+                            version: RouteVersion(1),
                             state: RouteState::Active,
                             compatibility: self.lease.compatibility.clone(),
                             replicas,
@@ -1424,8 +1363,6 @@ impl StoreClient {
                         );
                         routes.push(PendingRoutePublish {
                             key: entry.scoped_key.clone(),
-                            expected_version,
-                            previous: current,
                             quota_reservation: entry.quota_reservation.clone(),
                             route,
                         });
@@ -1682,7 +1619,7 @@ impl StoreClient {
             .iter()
             .map(|pending| RouteCasRequest {
                 key: pending.key.clone(),
-                expected: pending.expected_version,
+                expected: None,
                 next: Some(pending.route.clone()),
             })
             .collect::<Vec<_>>();
@@ -1721,9 +1658,8 @@ impl StoreClient {
         let mut floor_retry_requests = Vec::new();
         let mut floor_retry_indices = Vec::new();
         for (index, result) in cas_results.iter().enumerate() {
-            let pending = &routes[index];
             if let Ok(cas) = result {
-                if !cas.applied && pending.expected_version.is_none() && cas.current.is_none() {
+                if !cas.applied && cas.current.is_none() {
                     if cas.delete_version.is_none() && cas.version_floor.is_some() {
                         registry::record_delete_marker_event("legacy_floor_retry", 1);
                     }
@@ -1766,123 +1702,6 @@ impl StoreClient {
                 cas_results[index] = result;
             }
         }
-        let route_namespace = self.metadata.route_namespace();
-        let readable_filter_active =
-            mooncake_store_route::is_readable_filter_active(&route_namespace);
-        let mut stale_conflict_count = 0usize;
-        let stale_overwrite_indices = cas_results
-            .iter()
-            .enumerate()
-            .filter_map(|(index, result)| match result {
-                Ok(cas) if !cas.applied && routes[index].expected_version.is_none() => {
-                    cas.current.as_ref().and_then(|current| {
-                        stale_conflict_count += 1;
-                        if !current.is_hard_pinned()
-                            && !resolved_policy.storage_policy.with_hard_pin
-                            && !mooncake_store_route::route_has_readable_replicas(
-                            &route_namespace,
-                            current,
-                        ) {
-                            Some((index, current.version))
-                        } else {
-                            None
-                        }
-                    })
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if stale_conflict_count > 0 && stale_overwrite_indices.is_empty() {
-            warn!(
-                runtime = %self.lease.runtime,
-                stale_conflict_count,
-                readable_filter_active,
-                "stale route conflicts detected but all routes appear readable; stale overwrite skipped"
-            );
-        }
-        if !stale_overwrite_indices.is_empty() {
-            let mut retry_requests = Vec::new();
-            let mut retry_indices = Vec::new();
-            for (index, stale_version) in &stale_overwrite_indices {
-                routes[*index].route.version = stale_version.next();
-                routes[*index].expected_version = Some(*stale_version);
-                retry_indices.push(*index);
-                retry_requests.push(RouteCasRequest {
-                    key: routes[*index].key.clone(),
-                    expected: Some(*stale_version),
-                    next: Some(routes[*index].route.clone()),
-                });
-            }
-            let retry_tracker =
-                OperationTracker::new("batch_put_stage_route_cas_stale_overwrite");
-            let retry_result = self.route_ops().publish_routes(&retry_requests);
-            retry_tracker.finish(&retry_result, 0);
-            match retry_result {
-                Ok(results) => {
-                    let mut fallback_indices = Vec::new();
-                    let mut fallback_floors = Vec::new();
-                    for (index, result) in retry_indices.into_iter().zip(results) {
-                        match &result {
-                            Ok(cas) if !cas.applied && cas.current.is_none() => {
-                                routes[index].expected_version = None;
-                                fallback_indices.push(index);
-                                fallback_floors.push(cas.delete_version.or(cas.version_floor));
-                            }
-                            _ => {
-                                cas_results[index] = result;
-                            }
-                        }
-                    }
-                    if !fallback_indices.is_empty() {
-                        let fallback_requests = fallback_indices
-                            .iter()
-                            .zip(fallback_floors)
-                            .map(|(index, floor)| {
-                                let version = floor
-                                    .map(|f| f.next())
-                                    .unwrap_or_else(|| {
-                                        let keys = &[routes[*index].key.clone()];
-                                        let current = vec![None; 1];
-                                        next_route_versions(&current, &self.route_ops(), keys)[0]
-                                    });
-                                routes[*index].route.version = version;
-                                RouteCasRequest {
-                                    key: routes[*index].key.clone(),
-                                    expected: None,
-                                    next: Some(routes[*index].route.clone()),
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        let fallback_tracker = OperationTracker::new(
-                            "batch_put_stage_route_cas_stale_overwrite_fallback",
-                        );
-                        let fallback_result =
-                            self.route_ops().publish_routes(&fallback_requests);
-                        fallback_tracker.finish(&fallback_result, 0);
-                        match fallback_result {
-                            Ok(fallback_results) => {
-                                for (index, result) in
-                                    fallback_indices.into_iter().zip(fallback_results)
-                                {
-                                    cas_results[index] = result;
-                                }
-                            }
-                            Err(error) => {
-                                for index in fallback_indices {
-                                    cas_results[index] = Err(error.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    for (index, _) in stale_overwrite_indices {
-                        cas_results[index] = Err(error.clone());
-                    }
-                }
-            }
-        }
-
         let mut published = Vec::with_capacity(routes.len());
         let mut statuses = Vec::with_capacity(routes.len());
         for ((index, pending), cas_result) in
@@ -1904,9 +1723,6 @@ impl StoreClient {
                         }
                     };
                     self.storage_owner.track_route(&route);
-                    if let Some(previous) = pending.previous.as_ref() {
-                        self.schedule_reclaim_after_logical_remove(previous);
-                    }
                     statuses.push(Ok(route.clone()));
                     published.push(route);
                 }
@@ -1920,53 +1736,32 @@ impl StoreClient {
                         "batch_put_route_compare_and_swap_conflict",
                     );
                     let mut acceptance_error = None;
-                    let accepted_current = match conflict_policy {
-                        BatchPutRouteConflictPolicy::AcceptExistingActiveRoute => {
-                            if let Some(current) = cas.current.filter(|route| {
-                                route.state == RouteState::Active
-                                    && (!(route.is_hard_pinned()
-                                        || resolved_policy.storage_policy.with_hard_pin)
-                                        || self.existing_snapshot_matches(
-                                            route,
-                                            &resolved_policy.storage_policy,
-                                            prepared[index].value_len,
-                                        ))
-                                    && mooncake_store_route::route_has_readable_replicas(
-                                        &route_namespace,
-                                        route,
-                                    )
-                            }) {
-                                Some(current)
-                            } else {
-                                match self
-                                    .query_routes_by_object_keys_bounded(std::slice::from_ref(
-                                        &pending.key,
-                                    ))
-                                    .and_then(|routes| {
-                                        Self::expect_exactly_one(routes, "route recheck")
-                                    }) {
-                                    Ok(Some(current))
-                                        if current.state == RouteState::Active
-                                            && (!(current.is_hard_pinned()
-                                                || resolved_policy.storage_policy.with_hard_pin)
-                                                || self.existing_snapshot_matches(
-                                                    &current,
-                                                    &resolved_policy.storage_policy,
-                                                    prepared[index].value_len,
-                                                ))
-                                            && mooncake_store_route::route_has_readable_replicas(
-                                                &route_namespace,
-                                                &current,
-                                            ) => Some(current),
-                                    Ok(_) => None,
-                                    Err(error) => {
-                                        acceptance_error.get_or_insert(error);
-                                        None
-                                    }
+                    let accepted_current = if resolved_policy.storage_policy.with_hard_pin {
+                        let candidate = if let Some(current) = cas.current {
+                            Some(current)
+                        } else {
+                            match self
+                                .query_routes_by_object_keys_bounded(std::slice::from_ref(
+                                    &pending.key,
+                                ))
+                                .and_then(|routes| Self::expect_exactly_one(routes, "route recheck"))
+                            {
+                                Ok(current) => current,
+                                Err(error) => {
+                                    acceptance_error.get_or_insert(error);
+                                    None
                                 }
                             }
-                        }
-                        _ => None,
+                        };
+                        candidate.filter(|current| {
+                            self.existing_snapshot_matches(
+                                current,
+                                &resolved_policy.storage_policy,
+                                prepared[index].value_len,
+                            )
+                        })
+                    } else {
+                        None
                     };
                     match accepted_current {
                         Some(current) => {
@@ -1983,7 +1778,7 @@ impl StoreClient {
                         None => {
                             statuses.push(Err(acceptance_error.unwrap_or_else(|| {
                                 StoreError::Conflict(format!(
-                                    "route update lost race for key {}",
+                                    "object already exists for key {}",
                                     pending.key.0
                                 ))
                             })));
@@ -2010,14 +1805,23 @@ impl StoreClient {
     fn validate_unique_requests(&self, requests: &[BatchPutItem<'_>]) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
         for request in requests {
-            let tenant = request.tenant.unwrap_or(self.default_tenant());
-            let key = format!("{tenant}::{}", request.key);
+            let key = self.batch_put_object_key(request);
             if !seen.insert(key.clone()) {
                 return Err(StoreError::Conflict(format!(
-                    "batch_put contains duplicate scoped key {key}"
+                    "batch_put contains duplicate scoped key {}",
+                    key.0
                 )));
             }
         }
         Ok(())
+    }
+
+    fn batch_put_object_key(&self, request: &BatchPutItem<'_>) -> ObjectKey {
+        let scope = NamespaceScope::with_defaults(
+            request.tenant.or(Some(self.default_tenant())),
+            request.domain,
+            request.object_set,
+        );
+        ObjectKey::from_scope(&scope, request.key)
     }
 }

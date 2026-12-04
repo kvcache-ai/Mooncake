@@ -80,8 +80,8 @@ fn routed_batch_statuses_preserve_mixed_publish_results_without_replay() {
                 let existing = (index < 3) != fresh_first;
                 if existing {
                     assert!(
-                        status.is_ok(),
-                        "existing routes should remain accepted: {statuses:?}"
+                        matches!(status, Err(StoreError::Conflict(_))),
+                        "existing routes should report create-only conflicts: {statuses:?}"
                     );
                 } else {
                     assert!(status.is_ok(), "{statuses:?}");
