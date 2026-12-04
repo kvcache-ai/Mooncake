@@ -1140,6 +1140,39 @@ class FileStorageTest : public ::testing::Test {
         return fileStorage.IsEnableOffloading();
     }
 
+#ifdef USE_URING
+    void RunUringFallbackScenario(StorageBackendType backend_type) {
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_backend_type = backend_type;
+        config.storage_filepath = data_path;
+        config.local_buffer_size = 1024 * 1024;
+        config.total_size_limit = 64 * 1024 * 1024;
+        config.use_uring = true;
+
+        ::testing::internal::CaptureStderr();
+        FileStorage storage(config, nullptr, "localhost:9003", nullptr,
+                            [] { return false; });
+        const auto log = ::testing::internal::GetCapturedStderr();
+        EXPECT_NE(log.find("unavailable; using POSIX file I/O"),
+                  std::string::npos);
+        EXPECT_TRUE(config.use_uring);
+        EXPECT_FALSE(storage.config_.use_uring);
+        ASSERT_NE(storage.storage_backend_, nullptr);
+        EXPECT_FALSE(storage.storage_backend_->file_storage_config_.use_uring);
+        ASSERT_TRUE(storage.storage_backend_->Init());
+
+        std::string value(8193, 'x');
+        std::unordered_map<std::string, std::vector<Slice>> writes{
+            {"fallback-key", {{value.data(), value.size()}}}};
+        ASSERT_TRUE(storage.storage_backend_->BatchOffload(writes, nullptr));
+        std::string actual(value.size(), '\0');
+        std::unordered_map<std::string, Slice> reads{
+            {"fallback-key", {actual.data(), actual.size()}}};
+        ASSERT_TRUE(storage.storage_backend_->BatchLoad(reads));
+        EXPECT_EQ(actual, value);
+    }
+#endif
+
     bool FileStorageUsesDfsControlPlane(const FileStorage& file_storage) {
         return file_storage.config_.enable_dfs;
     }
@@ -1966,6 +1999,18 @@ TEST_F(FileStorageTest, IsEnableOffloading) {
 }
 
 #ifdef USE_URING
+TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixBucket) {
+    RunUringFallbackScenario(StorageBackendType::kBucket);
+}
+
+TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixFilePerKey) {
+    RunUringFallbackScenario(StorageBackendType::kFilePerKey);
+}
+
+TEST_F(FileStorageTest, UringUnavailableFallsBackToPosixOffsetAllocator) {
+    RunUringFallbackScenario(StorageBackendType::kOffsetAllocator);
+}
+
 // Pages this process has pinned, in KiB (VmPin).
 static long PinnedKib() {
     std::ifstream status("/proc/self/status");
