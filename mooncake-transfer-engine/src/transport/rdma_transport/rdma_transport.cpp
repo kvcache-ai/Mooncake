@@ -1839,6 +1839,17 @@ Status RdmaTransport::submitTransferTaskWithSeal(
 
 Status RdmaTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
+    return buildTransferTasks<false>(task_list, nullptr);
+}
+
+Status RdmaTransport::prepareTransferTasks(
+    const std::vector<TransferTask *> &tasks, PreparedPost &post) {
+    return buildTransferTasks<true>(tasks, &post);
+}
+
+template <bool prepare_only>
+Status RdmaTransport::buildTransferTasks(
+    const std::vector<TransferTask *> &task_list, PreparedPost *post) {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
     const auto congestion_control_mode =
         classic_congestion_control_mode_.load(std::memory_order_acquire);
@@ -1921,6 +1932,7 @@ Status RdmaTransport::submitTransferTask(
     };
     auto fail_task_and_cleanup = [&](TransferTask &task, Slice *slice,
                                      size_t task_index) {
+        if constexpr (prepare_only) return;  // No work has been published.
         task.total_bytes += slice->length;
         __sync_fetch_and_add(&task.slice_count, 1);
         slice->markFailed();
@@ -2162,14 +2174,59 @@ Status RdmaTransport::submitTransferTask(
 
             // Flush prepared slices so TE worker post can overlap with slice
             // preparation
-            if (++pending_slice_count >= kSubmitWatermark)
-                flush_pending_slices();
+            if constexpr (!prepare_only) {
+                if (++pending_slice_count >= kSubmitWatermark)
+                    flush_pending_slices();
+            }
 
             offset += slice->length;
         }
     }
 
-    flush_pending_slices();
+    if constexpr (prepare_only) {
+        struct Route {
+            std::shared_ptr<RdmaContext> context;
+            std::vector<Slice *> slices;
+            std::vector<Slice::mr_key_t> local_keys;
+        };
+        std::vector<Route> routes;
+        for (auto &[context, slices] : slices_to_post) {
+            auto &route =
+                routes.emplace_back(Route{context, std::move(slices), {}});
+            route.local_keys.reserve(route.slices.size());
+            for (auto *slice : route.slices)
+                route.local_keys.push_back(slice->rdma.source_lkey);
+        }
+        *post = [routes = std::move(routes)] {
+            Status result = Status::OK();
+            for (const auto &route : routes) {
+                for (size_t i = 0; i < route.slices.size(); ++i) {
+                    auto *slice = route.slices[i];
+                    // Failover may have moved this slice to a different local
+                    // RNIC. Start each post with its prepared local MR and let
+                    // the worker resolve the current peer key and live rail.
+                    ThreadLocalSliceCache::releaseResources(slice);
+                    const auto dest_addr = slice->rdma.dest_addr;
+                    slice->rdma = {};
+                    slice->rdma.dest_addr = dest_addr;
+                    slice->rdma.source_lkey = route.local_keys[i];
+                    slice->rdma.retry_cnt =
+                        slice->task->request->advise_retry_cnt;
+                    slice->rdma.max_retry_cnt = globalConfig().retry_cnt;
+                    slice->status = Slice::PENDING;
+                    slice->ts = 0;
+                }
+                if (!route.context->active() ||
+                    route.context->submitPostSend(route.slices) != 0) {
+                    for (auto *slice : route.slices) slice->markFailed();
+                    result = Status::Context("Prepared RDMA route unavailable");
+                }
+            }
+            return result;
+        };
+    } else {
+        flush_pending_slices();
+    }
     return Status::OK();
 }
 

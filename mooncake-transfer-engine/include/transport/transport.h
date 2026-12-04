@@ -514,7 +514,7 @@ class Transport {
             return slice;
         }
 
-        void deallocate(Slice *slice) {
+        static void releaseResources(Slice *slice) {
             // Clear before invoking so a cached slice cannot carry a
             // transport-specific cleanup callback into its next use.
             auto cleanup = slice->cleanup_callback;
@@ -532,7 +532,10 @@ class Transport {
                 slice->rdma_congestion_control_observed_blocked.store(
                     false, std::memory_order_relaxed);
 #endif
+        }
 
+        void deallocate(Slice *slice) {
+            releaseResources(slice);
             if (head_ - tail_ == kLazyDeleteSliceCapacity) {
                 delete slice;
                 return;
@@ -661,6 +664,7 @@ class Transport {
         // transport that publishes completion without foreground polling.
         // As with task_list, submission and polling must be serialized.
         bool counter_eligible = false;
+        bool prepared = false;
 
         // Opt-in for the engine-owned completion eventfd (RFC #5164 v1).
         // Set by enableBatchCompletionNotification before the first submit.
@@ -862,6 +866,16 @@ class Transport {
         const std::vector<void *> &addr_list) = 0;
 
     virtual const char *getName() const = 0;
+
+   public:
+    // Optionally prepare reusable slices for these fixed requests without
+    // posting any work. The task addresses and their slice lists stay stable
+    // until release. Other transports build their private work on each post.
+    using PreparedPost = std::function<Status()>;
+    virtual Status prepareTransferTasks(const std::vector<TransferTask *> &,
+                                        PreparedPost &) {
+        return Status::OK();
+    }
 };
 }  // namespace mooncake
 

@@ -584,6 +584,35 @@ Status TcpTransport::submitTransfer(
     return Status::OK();
 }
 
+Status TcpTransport::prepareTransferTasks(
+    const std::vector<TransferTask*>& tasks, PreparedPost& post) {
+    // Grouped C++ requests retain the normal ordered sequence dispatch.
+    for (auto* task : tasks)
+        if (task->request->task_group_id != TransferRequest::kNoTaskGroup)
+            return Status::OK();
+    std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>> peers;
+    std::vector<std::pair<Slice*, std::shared_ptr<SegmentDesc>>> slices;
+    slices.reserve(tasks.size());
+    for (auto* task : tasks) {
+        const auto& request = *task->request;
+        auto& peer = peers[request.target_id];
+        if (!peer) peer = metadata_->getSegmentDescByID(request.target_id);
+        if (!peer || peer->tcp_data_host.empty())
+            return Status::InvalidArgument(
+                "Prepared TCP peer has no data endpoint");
+        slices.emplace_back(prepareTransfer(task, request), peer);
+    }
+    post = [this, slices = std::move(slices)] {
+        for (const auto& [slice, peer] : slices) {
+            slice->status = Slice::PENDING;
+            slice->ts = 0;
+            startTransfer(slice, nullptr, false, peer);
+        }
+        return Status::OK();
+    };
+    return Status::OK();
+}
+
 Status TcpTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
     for (size_t i = 0; i < task_list.size();) {
@@ -732,9 +761,9 @@ std::shared_ptr<asio::ip::tcp::socket> TcpTransport::getConnection(
 
 #include "tcp_transport_lane_impl.h"
 
-void TcpTransport::startTransfer(Slice* slice,
-                                 std::function<void()> continuation,
-                                 bool reuse_connection) {
+void TcpTransport::startTransfer(
+    Slice* slice, std::function<void()> continuation, bool reuse_connection,
+    const std::shared_ptr<SegmentDesc>& prepared_peer) {
     auto finish = [slice, &continuation](TransferStatusEnum status) mutable {
         if (status == TransferStatusEnum::COMPLETED)
             slice->markSuccess();
@@ -746,7 +775,8 @@ void TcpTransport::startTransfer(Slice* slice,
         }
     };
 
-    auto desc = metadata_->getSegmentDescByID(slice->target_id);
+    auto desc = prepared_peer ? prepared_peer
+                              : metadata_->getSegmentDescByID(slice->target_id);
     if (!desc) {
         LOG(ERROR) << "TcpTransport::startTransfer failed to get segment "
                       "description for target_id: "

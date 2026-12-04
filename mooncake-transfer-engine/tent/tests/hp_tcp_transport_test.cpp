@@ -179,6 +179,7 @@ TEST(HighPerformanceTcpTransportTest, UnknownWriteOutcomeIsPermanent) {
     const Status unsafe_replay = transport.getTransferStatus(batch, 0, status);
     EXPECT_TRUE(unsafe_replay.IsInvalidEntry()) << unsafe_replay.ToString();
     EXPECT_EQ(status.s, FAILED);
+    EXPECT_FALSE(hp_batch->drainedForReuse(false));
     EXPECT_TRUE(transport.freeSubBatch(batch).ok());
 }
 

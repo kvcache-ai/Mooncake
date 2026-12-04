@@ -332,6 +332,13 @@ class TransferEngineImpl {
    public:
     BatchID allocateBatch(size_t batch_size);
 
+    struct PreparedSubmit;
+    Status prepareReusableBatch(BatchID id,
+                                const std::vector<Request>& requests,
+                                std::shared_ptr<PreparedSubmit>& plan);
+    Status submitPreparedBatch(BatchID id, PreparedSubmit& plan);
+    int pollPreparedBatch(BatchID id, bool failed);
+
     Status freeBatch(BatchID batch_id);
 
     Status submitTransfer(BatchID batch_id,
@@ -498,8 +505,6 @@ class TransferEngineImpl {
 
     class BatchRef;
 
-    struct PreparedSubmit;
-
     Status submitTransferRequiringPostSubmitCancellation(
         BatchID batch_id, const std::vector<Request>& request_list);
 
@@ -514,6 +519,10 @@ class TransferEngineImpl {
     Status enqueuePreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
                                  QueueOwnerKind owner_kind);
 
+    Status postPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
+                              QueueOwnerKind owner_kind);
+    std::unordered_set<SegmentID> prefetchTargets(
+        const std::vector<Request>& requests);
     bool shouldQueueSubmit(const PreparedSubmit& prepared,
                            QueueOwnerKind owner_kind) const;
 
@@ -593,7 +602,8 @@ class TransferEngineImpl {
                                    bool allow_failover);
 
     Status getBatchStatus(BatchID batch_id, TransferStatus& overall_status,
-                          bool force_failover);
+                          bool force_failover,
+                          bool* observed_failure = nullptr);
 
     SelectionResult resolveTransport(const Request& req, int transport_index,
                                      bool invalidate_on_fail = true);
@@ -698,6 +708,7 @@ class TransferEngineImpl {
         Batch* batch{nullptr};
         size_t owner_task_id{0};
         std::vector<size_t> public_task_ids;
+        std::shared_ptr<const std::vector<Request>> prepared_request;
         size_t byte_charge{0};
         bool in_dispatch_window{false};
         bool unreachable{false};
