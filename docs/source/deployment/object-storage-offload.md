@@ -233,6 +233,28 @@ endpoint, run the benchmark with the same owner settings. It creates and
 deletes a unique benchmark object. For example, run
 `build/store/mooncake-store/benchmarks/store_s3_bench --benchmark 4194304 32`.
 
+#### Cloudian benchmark results
+
+On December 4, 2026, one client used the Store S3 adapter at commit
+`0f596fc` to read and write a 4 MiB object on a cuObject-capable Cloudian
+endpoint. The test used the patched NIXL version above and cuObject client
+`1.3.0.108-1`. The benchmark runs two warm-ups and then times 32 serial
+transfers for each transport and operation. The first transport alternated across
+five runs (pass `--reverse` to start with cuObject).
+
+Four runs completed both transports. The table shows the median of those
+four per-run measurements. CPU is client process CPU time per GiB transferred.
+
+| Operation | TCP (GiB/s) | NIXL cuObject (GiB/s) | TCP (CPU s/GiB) | NIXL cuObject (CPU s/GiB) |
+|-----------|------------:|----------------------:|----------------:|--------------------------:|
+| GET       | 0.7004      | 0.9781                | 0.4899          | 0.2772                    |
+| PUT       | 0.2640      | 0.6243                | 0.5995          | 0.3061                    |
+
+In run 3, Cloudian returned HTTP 503 `ServiceUnavailable` during cuObject
+PUT. The adapter reported the error. The medians exclude that entire run.
+The [per-run measurements](../_static/benchmarks/store-s3-cloudian-2026-12-04.jsonl)
+include its three completed measurements and the failed PUT.
+
 ### Concurrency and buffers
 
 Each adapter has its own tuning variables with the same meaning and bounds.
