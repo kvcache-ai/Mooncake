@@ -1687,9 +1687,14 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    // No segment preference from the client: let master pick from any
-    // DRAM segment.
-    const std::vector<std::string> preferred_segments;
+    // The SSD holder may differ from the reader or original writer. Reuse
+    // the master's soft preference so a full/missing local segment can fall
+    // back to another client's memory.
+    std::vector<std::string> preferred_segments;
+    if (config_.promotion_prefer_local_memory &&
+        !client_->GetLocalSegmentName().empty()) {
+        preferred_segments.push_back(client_->GetLocalSegmentName());
+    }
 
     auto alloc_result = client_->PromotionAllocStart(
         key, tenant_id, static_cast<uint64_t>(size), preferred_segments);

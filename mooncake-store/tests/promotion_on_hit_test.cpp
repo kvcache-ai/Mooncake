@@ -992,6 +992,54 @@ TEST_F(PromotionOnHitTest, MultiSegmentAllocRespectsPreferred) {
     service->RemoveAll();
 }
 
+TEST_F(PromotionOnHitTest, LocalPreferenceFallsBackWhenSegmentCannotFit) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.promotion_on_hit = true;
+    config.promotion_admission_threshold = 1;
+    auto service = std::make_unique<MasterService>(config);
+    const auto holder =
+        PrepareSegment(*service, "holder", kDefaultSegmentBase, 64 * 1024);
+    const auto remote = PrepareSegment(*service, "remote",
+                                       kDefaultSegmentBase + 16 * 1024 * 1024,
+                                       16 * 1024 * 1024);
+    constexpr uint64_t object_size = 1024 * 1024;
+    ASSERT_TRUE(InjectLocalDiskReplica(*service, holder.client_id, "cold",
+                                       object_size, "holder-ssd:50052"));
+    ASSERT_TRUE(service->GetReplicaList("cold", TenantId::Default()));
+
+    const auto result = service->PromotionAllocStart(
+        holder.client_id, "cold", TenantId::Default(), object_size,
+        {holder.segment_name});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->memory_descriptor.get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              remote.segment_name);
+    service->RemoveAll();
+}
+
+TEST_F(PromotionOnHitTest, LocalPreferenceFallsBackWhenSegmentIsAbsent) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.promotion_on_hit = true;
+    config.promotion_admission_threshold = 1;
+    auto service = std::make_unique<MasterService>(config);
+    const auto holder_id = PrepareLocalDiskOnlyClient(*service);
+    const auto remote = PrepareSegment(*service, "remote", kDefaultSegmentBase,
+                                       16 * 1024 * 1024);
+    ASSERT_TRUE(InjectLocalDiskReplica(*service, holder_id, "cold", 1024,
+                                       "holder-ssd:50052"));
+    ASSERT_TRUE(service->GetReplicaList("cold", TenantId::Default()));
+
+    const auto result = service->PromotionAllocStart(
+        holder_id, "cold", TenantId::Default(), 1024, {"missing-memory"});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->memory_descriptor.get_memory_descriptor()
+                  .buffer_descriptor.transport_endpoint_,
+              remote.segment_name);
+    service->RemoveAll();
+}
+
 // promotion_queue_limit caps total in-flight tasks cluster-wide
 // (gate: promotion_in_flight_ >= limit). With limit=1 the very first
 // queued task saturates the cap, so a second LOCAL_DISK-only read on

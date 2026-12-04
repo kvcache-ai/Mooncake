@@ -169,6 +169,190 @@ class FileStorageTest : public ::testing::Test {
    protected:
     std::string data_path;
 
+    // Exercise the real master RPCs, bucket files and Transfer Engine rather
+    // than the programmable promotion client used by the orchestration tests.
+    void RunPromotionPlacementIntegration(bool prefer_local, bool prefetch,
+                                          size_t holder_capacity) {
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kObjectSize = 64 * 1024;
+        WrappedMasterServiceConfig master_config;
+        master_config.default_kv_lease_ttl = 5000;
+        master_config.enable_metric_reporting = false;
+        master_config.enable_offload = true;
+        master_config.promotion_on_hit = true;
+        master_config.promotion_admission_threshold = 1;
+        master_config.eviction_high_watermark_ratio = 1.0;
+        master_config.root_fs_dir = "";
+        auto master = std::make_shared<WrappedMasterService>(master_config);
+        master->MarkReadyForServing();
+        master->ActivateServing();
+        coro_rpc::coro_rpc_server server(4, 0, "127.0.0.1",
+                                         std::chrono::seconds(0), true);
+        RegisterRpcService(server, *master);
+        ASSERT_FALSE(server.async_start().hasResult());
+        const auto master_address =
+            "127.0.0.1:" + std::to_string(server.port());
+
+        std::unique_ptr<void, decltype(&std::free)> holder_memory(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        std::unique_ptr<void, decltype(&std::free)> other_memory(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(holder_memory, nullptr);
+        ASSERT_NE(other_memory, nullptr);
+        SimpleAllocator writer_buffers(kSegmentSize);
+        SimpleAllocator reader_buffers(kSegmentSize);
+        const auto holder_endpoint =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        const auto other_endpoint =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        const auto reader_endpoint =
+            "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto holder_result =
+            Client::Create(holder_endpoint, "P2PHANDSHAKE", "tcp", std::nullopt,
+                           master_address);
+        auto other_result = Client::Create(other_endpoint, "P2PHANDSHAKE",
+                                           "tcp", std::nullopt, master_address);
+        auto reader_result =
+            Client::Create(reader_endpoint, "P2PHANDSHAKE", "tcp", std::nullopt,
+                           master_address);
+        ASSERT_TRUE(holder_result);
+        ASSERT_TRUE(other_result);
+        ASSERT_TRUE(reader_result);
+        auto holder = *holder_result;
+        auto other = *other_result;
+        auto reader = *reader_result;
+        ASSERT_TRUE(
+            holder->MountSegment(holder_memory.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(
+            other->MountSegment(other_memory.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(holder->RegisterLocalMemory(
+            writer_buffers.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(reader->RegisterLocalMemory(
+            reader_buffers.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(holder->MountLocalDiskSegment(true));
+        auto* source = writer_buffers.allocate(kObjectSize);
+        auto* destination = reader_buffers.allocate(kObjectSize);
+        ASSERT_NE(source, nullptr);
+        ASSERT_NE(destination, nullptr);
+        std::string expected(kObjectSize, '\0');
+        for (size_t i = 0; i < expected.size(); ++i) {
+            expected[i] = static_cast<char>((i * 37 + 11) % 251);
+        }
+        std::memcpy(source, expected.data(), expected.size());
+        const std::string key = "placement-integration";
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        replicate.preferred_segments = {holder->GetLocalSegmentName()};
+        std::vector<Slice> put_slices{{source, kObjectSize}};
+        ASSERT_TRUE(holder->Put(key, put_slices, replicate));
+
+        auto config = FileStorageConfig::FromEnvironment();
+        config.promotion_prefer_local_memory = prefer_local;
+        config.storage_backend_type = StorageBackendType::kBucket;
+        config.storage_filepath = data_path + "/promotion_placement";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        {
+            FileStorage storage(config, holder, holder_endpoint);
+            BucketBackendConfig bucket_config;
+            bucket_config.bucket_keys_limit = 1;
+            auto backend =
+                std::make_shared<BucketStorageBackend>(config, bucket_config);
+            storage.storage_backend_ = backend;
+            ASSERT_TRUE(backend->Init());
+            ASSERT_TRUE(storage.RegisterLocalMemory());
+            std::vector<OffloadTaskItem> tasks;
+            ASSERT_TRUE(holder->OffloadObjectHeartbeat(true, tasks));
+            ASSERT_EQ(tasks.size(), 1u);
+            ASSERT_TRUE(storage.OffloadObjects(tasks));
+            const auto scoped_key = TenantId::Default().MakeScopedKey(key);
+            std::string disk_bytes(kObjectSize, '\0');
+            std::unordered_map<std::string, Slice> disk_read{
+                {scoped_key, {disk_bytes.data(), disk_bytes.size()}}};
+            ASSERT_TRUE(backend->BatchLoad(disk_read));
+            ASSERT_EQ(disk_bytes, expected);
+
+            // Offloading uses read-only metadata and grants no lease. Remove
+            // the source synchronously, retaining only the LOCAL_DISK replica.
+            auto cleared = holder->BatchReplicaClear(
+                {key}, holder->getClientId(), holder->GetLocalSegmentName());
+            ASSERT_TRUE(cleared);
+            ASSERT_EQ(cleared->size(), 1u);
+            auto disk_only = holder->QueryReadOnly(key);
+            ASSERT_TRUE(disk_only);
+            ASSERT_EQ(disk_only->replicas.size(), 1u);
+            ASSERT_TRUE(disk_only->replicas.front().is_local_disk_replica());
+            // A successful readback must come from the file, not residual
+            // bytes in the released source allocation or the put buffer.
+            std::memset(holder_memory.get(), 0xa5, kSegmentSize);
+            std::memset(source, 0xcc, kObjectSize);
+            if (holder_capacity != kSegmentSize) {
+                ASSERT_TRUE(
+                    holder->UnmountSegment(holder_memory.get(), kSegmentSize));
+                if (holder_capacity != 0) {
+                    ASSERT_TRUE(holder->MountSegment(holder_memory.get(),
+                                                     holder_capacity, "tcp"));
+                }
+            }
+
+            if (prefetch) {
+                ASSERT_TRUE(holder->RegisterPrefetchTask(key, "default"));
+                bool completed = false;
+                ASSERT_TRUE(storage.PrefetchKeys(
+                    {key}, {kObjectSize}, nullptr,
+                    [&](const std::string& promoted_key, bool success) {
+                        EXPECT_EQ(promoted_key, key);
+                        completed = success;
+                    },
+                    "default"));
+                ASSERT_TRUE(completed);
+            } else {
+                ASSERT_TRUE(reader->Query(key));
+                ASSERT_TRUE(storage.ProcessPromotionTasks());
+            }
+            auto promoted = reader->QueryReadOnly(key);
+            ASSERT_TRUE(promoted);
+            size_t memory_replicas = 0;
+            for (const auto& replica : promoted->replicas) {
+                if (!replica.is_memory_replica()) continue;
+                ++memory_replicas;
+                const auto& endpoint =
+                    replica.get_memory_descriptor()
+                        .buffer_descriptor.transport_endpoint_;
+                if (prefer_local && holder_capacity >= kObjectSize) {
+                    EXPECT_EQ(endpoint, holder->GetSegmentEndpoint());
+                } else if (holder_capacity < kObjectSize) {
+                    EXPECT_EQ(endpoint, other->GetSegmentEndpoint());
+                } else {
+                    EXPECT_TRUE(endpoint == holder->GetSegmentEndpoint() ||
+                                endpoint == other->GetSegmentEndpoint());
+                }
+            }
+            ASSERT_EQ(memory_replicas, 1u);
+            auto read_metadata = reader->Query(key);
+            ASSERT_TRUE(read_metadata);
+            auto memory_descriptors = read_metadata->replicas;
+            std::erase_if(memory_descriptors, [](const auto& replica) {
+                return !replica.is_memory_replica();
+            });
+            QueryResult memory_read(std::move(memory_descriptors),
+                                    read_metadata->lease_timeout,
+                                    read_metadata->object_checksum,
+                                    read_metadata->resolved_tenant_id);
+            std::vector<Slice> read_slices{{destination, kObjectSize}};
+            ASSERT_TRUE(reader->Get(key, memory_read, read_slices));
+            EXPECT_EQ(std::string(static_cast<char*>(destination), kObjectSize),
+                      expected);
+        }
+        if (holder_capacity != 0) {
+            EXPECT_TRUE(
+                holder->UnmountSegment(holder_memory.get(), holder_capacity));
+        }
+        EXPECT_TRUE(other->UnmountSegment(other_memory.get(), kSegmentSize));
+        EXPECT_TRUE(holder->unregisterLocalMemory(writer_buffers.getBase()));
+        EXPECT_TRUE(reader->unregisterLocalMemory(reader_buffers.getBase()));
+    }
+
     static uintmax_t StoredFileBytes(const std::string& path) {
         uintmax_t bytes = 0;
         for (const auto& entry : fs::recursive_directory_iterator(path)) {
@@ -1882,6 +2066,40 @@ class FileStorageTest : public ::testing::Test {
         std::free(seg_ptr);
     }
 };
+
+TEST_F(FileStorageTest, PromotionPlacementHeartbeatPrefersHolder) {
+    RunPromotionPlacementIntegration(true, false, 16 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, PromotionPlacementPrefetchPrefersHolder) {
+    RunPromotionPlacementIntegration(true, true, 16 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest,
+       PromotionPlacementHeartbeatFallsBackWithoutHolderMemory) {
+    RunPromotionPlacementIntegration(true, false, 0);
+}
+
+TEST_F(FileStorageTest,
+       PromotionPlacementPrefetchFallsBackWithoutHolderMemory) {
+    RunPromotionPlacementIntegration(true, true, 0);
+}
+
+TEST_F(FileStorageTest, PromotionPlacementHeartbeatFallsBackFromSmallHolder) {
+    RunPromotionPlacementIntegration(true, false, 4096);
+}
+
+TEST_F(FileStorageTest, PromotionPlacementPrefetchFallsBackFromSmallHolder) {
+    RunPromotionPlacementIntegration(true, true, 4096);
+}
+
+TEST_F(FileStorageTest, PromotionPlacementHeartbeatWorksWithDefaultPreference) {
+    RunPromotionPlacementIntegration(false, false, 16 * 1024 * 1024);
+}
+
+TEST_F(FileStorageTest, PromotionPlacementPrefetchWorksWithDefaultPreference) {
+    RunPromotionPlacementIntegration(false, true, 16 * 1024 * 1024);
+}
 
 TEST_F(FileStorageTest, SkippedOffloadAllDuplicatesReleaseSourceTasks) {
     RunSkippedOffloadScenario(2, false);

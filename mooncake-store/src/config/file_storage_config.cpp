@@ -170,6 +170,8 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     const auto use_uring = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_USE_URING, legacy_use_uring);
     config.use_uring = ParseStrictBoolOr(use_uring, false);
+    config.promotion_prefer_local_memory = Environ::ReadOr(
+        Variables::MOONCAKE_PROMOTION_PREFER_LOCAL_MEMORY, false);
 
     return config;
 }
