@@ -773,6 +773,15 @@ bool NvlinkTransport::unmapPeerBuffer(const OpenedShmEntry &entry) {
 }
 
 void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
+    reclaimMappings(idle_ns, std::nullopt);
+}
+
+int NvlinkTransport::resetPeerMappingsQuiescent(uint64_t peer_id) {
+    return reclaimMappings(0, peer_id) ? 0 : -1;
+}
+
+bool NvlinkTransport::reclaimMappings(uint64_t idle_ns,
+                                      std::optional<uint64_t> peer_id) {
     struct IdleMapping {
         RemapKey key;
         std::string shm_name;
@@ -781,6 +790,7 @@ void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
         std::unique_ptr<OpenedShmEntry> mapping;
     };
     std::lock_guard<std::mutex> import_guard(import_mutex_);
+    bool pinned_peer = false;
     std::vector<IdleMapping> idle;
     std::vector<RetiredShmEntry> retired;
     {
@@ -789,6 +799,10 @@ void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
         // cannot gain a user before it leaves the map.
         const uint64_t now = steadyNowNs();
         for (auto it = remap_entries_.begin(); it != remap_entries_.end();) {
+            if (peer_id && it->first.first != *peer_id) {
+                ++it;
+                continue;
+            }
             auto &peer = it->second;
             for (auto device_it = peer.by_device.begin();
                  device_it != peer.by_device.end();) {
@@ -799,7 +813,9 @@ void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
                     mapping.pin_count.load(std::memory_order_acquire) != 0;
                 const uint64_t last =
                     mapping.last_used_ns.load(std::memory_order_relaxed);
-                if (pinned || now < last || now - last < idle_ns) {
+                if (peer_id && pinned) pinned_peer = true;
+                if (pinned ||
+                    (!peer_id && (now < last || now - last < idle_ns))) {
                     ++device_it;
                     continue;
                 }
@@ -815,7 +831,12 @@ void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
         // as their last copy completes.
         for (auto it = retired_remap_entries_.begin();
              it != retired_remap_entries_.end();) {
+            if (peer_id && it->target_id != *peer_id) {
+                ++it;
+                continue;
+            }
             if (it->mapping->pin_count.load(std::memory_order_acquire) != 0) {
+                if (peer_id) pinned_peer = true;
                 ++it;
                 continue;
             }
@@ -823,11 +844,15 @@ void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
             it = retired_remap_entries_.erase(it);
         }
     }
-    // This runs on the reclaim thread, which owns its current device: switch
-    // to the device the mapping lives on and leave it there, since the
-    // driver calls would otherwise create a context on device 0.
-    auto unmap = [this](const OpenedShmEntry &mapping) {
-        if (mapping.context_device >= 0) cudaSetDevice(mapping.context_device);
+    auto unmap = [this, peer_id](const OpenedShmEntry &mapping) {
+        if (mapping.context_device < 0) return unmapPeerBuffer(mapping);
+        if (peer_id) {
+            // Explicit reset runs on the caller's thread. Preserve its device.
+            ScopedCudaDevice guard(mapping.context_device);
+            return guard.ok() && unmapPeerBuffer(mapping);
+        }
+        // The reclaim thread owns its device. Avoid creating a context on 0.
+        cudaSetDevice(mapping.context_device);
         return unmapPeerBuffer(mapping);
     };
     size_t released = 0;
@@ -854,8 +879,9 @@ void NvlinkTransport::reclaimIdleMappings(uint64_t idle_ns) {
     }
     if (released) {
         LOG(INFO) << "NvlinkTransport: unmapped " << released
-                  << " idle peer buffer(s)";
+                  << " peer buffer(s)";
     }
+    return !pinned_peer && released == idle.size() + retired.size();
 }
 //     int num_devices = getNumDevices();
 //     if (globalConfig().trace) {

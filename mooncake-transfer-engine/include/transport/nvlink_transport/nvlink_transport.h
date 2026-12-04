@@ -105,6 +105,12 @@ class NvlinkTransport : public Transport {
 
     ~NvlinkTransport();
 
+    // Release active and retired peer mappings. The caller must fence all
+    // transfers and prevent concurrent submissions or resets.
+    // Returns -1 if a mapping is still pinned or failed to unmap. Retry
+    // after draining copies. Successfully released mappings stay released.
+    int resetPeerMappingsQuiescent(uint64_t peer_id);
+
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 
@@ -191,6 +197,7 @@ class NvlinkTransport : public Transport {
                                uint64_t length, int mapping_device);
     static void attachMapping(Slice* slice, OpenedShmEntry* mapping);
     static void unpinSliceMapping(Slice* slice);
+    bool reclaimMappings(uint64_t idle_ns, std::optional<uint64_t> peer_id);
     // Returns false if the buffer is still mapped.
     bool unmapPeerBuffer(const OpenedShmEntry& entry);
 
