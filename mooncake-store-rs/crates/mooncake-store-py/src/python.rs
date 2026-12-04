@@ -2420,6 +2420,11 @@ mod tests {
             .expect("updated route lookup should succeed")
             .expect("updated route should exist");
         assert_eq!(updated_route.version, initial_route.version.next());
+        let data = store
+            .get_bytes_internal(&storage_key, None)
+            .expect("updated shard should be readable");
+        let parsed = TensorMetadata::parse(&data).expect("updated tensor should parse");
+        assert_eq!(&data[parsed.data_offset..], &[5, 6]);
         store.close();
     }
 

@@ -973,7 +973,7 @@ fn extract_tensor_info_from_buffer(
     let _ = pointer_from_usize(buffer_ptr)?;
     let data =
         unsafe { std::slice::from_raw_parts(buffer_ptr as *const u8, TensorMetadata::WIRE_SIZE) };
-    let parsed = TensorMetadata::parse(data)
+    let parsed = TensorMetadata::parse_prefix(data)
         .ok_or_else(|| PyValueError::new_err("invalid tensor metadata in raw buffer"))?;
 
     let ndim = parsed.metadata.header.ndim as usize;
@@ -983,7 +983,10 @@ fn extract_tensor_info_from_buffer(
         PyValueError::new_err(format!("unsupported dtype in raw buffer: {dtype_i32}"))
     })?;
 
-    let required = TensorMetadata::WIRE_SIZE + parsed.data_bytes;
+    let required = parsed
+        .data_offset
+        .checked_add(parsed.data_bytes)
+        .ok_or_else(|| PyValueError::new_err("raw tensor object size overflows usize"))?;
     if size < required {
         return Err(PyValueError::new_err(format!(
             "buffer too small for tensor data: need {required} bytes, got {size}",
@@ -991,7 +994,7 @@ fn extract_tensor_info_from_buffer(
     }
 
     let info = TensorInfo {
-        data_ptr: buffer_ptr + TensorMetadata::WIRE_SIZE,
+        data_ptr: buffer_ptr + parsed.data_offset,
         data_bytes: parsed.data_bytes,
         shape,
         dtype,
@@ -1409,10 +1412,7 @@ impl PyMooncakeDistributedStore {
                     .ok_or_else(|| {
                         PyValueError::new_err("_from: failed to build shard write plan")
                     })?;
-                    let shard_data = extract_shard_data_from_buffer(
-                        buffer_ptr + TensorMetadata::WIRE_SIZE,
-                        &plan,
-                    );
+                    let shard_data = extract_shard_data_from_buffer(info.data_ptr, &plan);
                     let global = info.shape.clone();
                     return self.put_tensor_object_from_vec(
                         &get_parallelism_key_name(key, spec),
@@ -1498,8 +1498,7 @@ impl PyMooncakeDistributedStore {
                     PyValueError::new_err("_from: failed to build writer shard write plan")
                 })?;
 
-                let shard_data =
-                    extract_shard_data_from_buffer(buffer_ptr + TensorMetadata::WIRE_SIZE, &plan);
+                let shard_data = extract_shard_data_from_buffer(info.data_ptr, &plan);
 
                 let storage_key =
                     get_writer_partition_key_name(key, wp.rank, wp.size, wp.split_dim);
