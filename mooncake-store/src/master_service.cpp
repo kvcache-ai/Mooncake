@@ -4496,21 +4496,23 @@ auto MasterService::BatchReplicaClear(
                     std::vector<ReplicaID> removed_ids;
                     metadata.VisitReplicas(
                         &Replica::fn_is_completed,
-                        [&removed_ids](Replica& replica) {
+                        [&removed_ids](const Replica& replica) {
                             removed_ids.push_back(replica.id());
-                            replica.mark_removed();
                         });
                     auto persist_result =
                         AppendReservedOpLogWithDurableFinalize(
                             std::move(reservation.value()), OpType::REMOVE,
                             normalized_tenant.value(), key, {},
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
+                            [this,
+                             removed_ids](const OpLogEntry& durable_entry) {
                                 FinalizeRemovedReplicasAfterDurable(
                                     durable_entry, removed_ids);
                             });
                     if (!persist_result) {
                         continue;
+                    }
+                    for (const auto id : removed_ids) {
+                        metadata.GetReplicaByID(id)->mark_removed();
                     }
                     cleared_keys.emplace_back(key);
                     VLOG(1)
@@ -4567,9 +4569,8 @@ auto MasterService::BatchReplicaClear(
                     std::vector<ReplicaID> removed_ids;
                     metadata.VisitReplicas(
                         match_replica_on_segment,
-                        [&removed_ids](Replica& replica) {
+                        [&removed_ids](const Replica& replica) {
                             removed_ids.push_back(replica.id());
-                            replica.mark_removed();
                         });
 
                     tl::expected<OpLogEntry, ErrorCode> persist_result;
@@ -4577,8 +4578,8 @@ auto MasterService::BatchReplicaClear(
                         persist_result = AppendReservedOpLogWithDurableFinalize(
                             std::move(reservation.value()), OpType::REMOVE,
                             normalized_tenant.value(), key, {},
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
+                            [this,
+                             removed_ids](const OpLogEntry& durable_entry) {
                                 FinalizeRemovedReplicasAfterDurable(
                                     durable_entry, removed_ids);
                             });
@@ -4588,14 +4589,17 @@ auto MasterService::BatchReplicaClear(
                             normalized_tenant.value(), key,
                             SerializeMetadataForOpLogFromReplicaDescriptors(
                                 metadata, remaining),
-                            [this, removed_ids = std::move(removed_ids)](
-                                const OpLogEntry& durable_entry) {
+                            [this,
+                             removed_ids](const OpLogEntry& durable_entry) {
                                 FinalizeRemovedReplicasAfterDurable(
                                     durable_entry, removed_ids);
                             });
                     }
                     if (!persist_result) {
                         continue;
+                    }
+                    for (const auto id : removed_ids) {
+                        metadata.GetReplicaByID(id)->mark_removed();
                     }
                     cleared_keys.emplace_back(key);
                     VLOG(1) << "BatchReplicaClear: tenant=" << normalized_tenant
@@ -5903,17 +5907,14 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
             return tl::make_unexpected(reservation.error());
         }
 
+        std::vector<ReplicaID> removed_ids;
         DurableFinalizeCallback finalize;
         if (defer_removal) {
-            std::vector<ReplicaID> removed_ids;
-            metadata.VisitReplicas(target_pred, [&removed_ids](Replica& r) {
-                removed_ids.push_back(r.id());
-                r.mark_removed();
-            });
-            metadata.ClearPendingSoftPinIfNoViableReplica();
-            metadata.ClearSessionTagIfNoViableReplica();
-            finalize = [this, removed_ids = std::move(removed_ids)](
-                           const OpLogEntry& durable_entry) {
+            metadata.VisitReplicas(target_pred,
+                                   [&removed_ids](const Replica& r) {
+                                       removed_ids.push_back(r.id());
+                                   });
+            finalize = [this, removed_ids](const OpLogEntry& durable_entry) {
                 FinalizeRemovedReplicasAfterDurable(durable_entry, removed_ids);
             };
         }
@@ -5929,6 +5930,14 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
             return tl::make_unexpected(persist_result.error());
         }
         if (defer_removal) {
+            // A rejected entry has no durable finalizer. Keep local state
+            // intact until acceptance; the key lock prevents finalization
+            // from inspecting these replicas before the marks land.
+            for (const auto id : removed_ids) {
+                metadata.GetReplicaByID(id)->mark_removed();
+            }
+            metadata.ClearPendingSoftPinIfNoViableReplica();
+            metadata.ClearSessionTagIfNoViableReplica();
             return {};
         }
     }
@@ -6601,18 +6610,17 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
             return tl::make_unexpected(reservation.error());
         }
         std::vector<ReplicaID> removed_ids;
-        metadata.VisitReplicas(target_pred, [&removed_ids](Replica& replica) {
-            removed_ids.push_back(replica.id());
-            replica.mark_removed();
-        });
+        metadata.VisitReplicas(target_pred,
+                               [&removed_ids](const Replica& replica) {
+                                   removed_ids.push_back(replica.id());
+                               });
 
         tl::expected<OpLogEntry, ErrorCode> persist_result;
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
                 accessor.GetTenantId().value(), key, {},
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
+                [this, removed_ids](const OpLogEntry& durable_entry) {
                     FinalizeRemovedReplicasAfterDurable(durable_entry,
                                                         removed_ids);
                 });
@@ -6622,14 +6630,16 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
                 accessor.GetTenantId().value(), key,
                 SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
                                                                 remaining),
-                [this, removed_ids = std::move(removed_ids)](
-                    const OpLogEntry& durable_entry) {
+                [this, removed_ids](const OpLogEntry& durable_entry) {
                     FinalizeRemovedReplicasAfterDurable(durable_entry,
                                                         removed_ids);
                 });
         }
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
+        }
+        for (const auto id : removed_ids) {
+            metadata.GetReplicaByID(id)->mark_removed();
         }
         return true;
     }
@@ -10171,9 +10181,8 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             }
             std::vector<ReplicaID> removed_ids;
             metadata.VisitReplicas(is_evictable_nof_replica,
-                                   [&removed_ids](Replica& replica) {
+                                   [&removed_ids](const Replica& replica) {
                                        removed_ids.push_back(replica.id());
-                                       replica.mark_removed();
                                    });
             const size_t removed_count = removed_ids.size();
             tl::expected<OpLogEntry, ErrorCode> persist_result;
@@ -10181,8 +10190,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                 persist_result = AppendReservedOpLogWithDurableFinalize(
                     std::move(reservation.value()), OpType::REMOVE,
                     tenant_id.value(), key, {},
-                    [this, removed_ids = std::move(removed_ids)](
-                        const OpLogEntry& durable_entry) {
+                    [this, removed_ids](const OpLogEntry& durable_entry) {
                         FinalizeRemovedReplicasAfterDurable(durable_entry,
                                                             removed_ids);
                     });
@@ -10192,8 +10200,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     tenant_id.value(), key,
                     SerializeMetadataForOpLogFromReplicaDescriptors(metadata,
                                                                     remaining),
-                    [this, removed_ids = std::move(removed_ids)](
-                        const OpLogEntry& durable_entry) {
+                    [this, removed_ids](const OpLogEntry& durable_entry) {
                         FinalizeRemovedReplicasAfterDurable(durable_entry,
                                                             removed_ids);
                     });
@@ -10204,6 +10211,12 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     << ", err=" << static_cast<int>(persist_result.error())
                     << ", skipping eviction";
                 continue;
+            }
+            // A pin can be released during Commit without taking the key lock.
+            // Mark only the replicas selected for this entry, not newly
+            // evictable replicas that its payload still retains.
+            for (const auto id : removed_ids) {
+                metadata.GetReplicaByID(id)->mark_removed();
             }
             total_freed_size += metadata.TotalLength() * removed_count;
             evicted_count++;

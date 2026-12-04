@@ -186,8 +186,15 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
         Reservation&& reservation, OpLogEntry entry,
         DurableCallback callback) override {
         if (reject_next_.exchange(false)) {
+            ++rejected_commits_;
             return tl::make_unexpected(ErrorCode::PERSISTENT_FAIL);
         }
+        std::function<void()> before_commit;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            before_commit = std::exchange(before_next_commit_, {});
+        }
+        if (before_commit) before_commit();
         auto result = OrderedOpLogWriter::Commit(
             std::move(reservation), std::move(entry),
             [this, callback = std::move(callback)](const OpLogEntry& durable) {
@@ -216,6 +223,18 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     }
 
     void RejectNextCommit() { reject_next_.store(true); }
+
+    size_t RejectedCommits() const { return rejected_commits_.load(); }
+
+    void BeforeNextCommit(std::function<void()> callback) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        before_next_commit_ = std::move(callback);
+    }
+
+    size_t SubmittedCount() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return submitted_count_;
+    }
 
     bool WaitForSubmittedCount(size_t count,
                                std::chrono::milliseconds timeout) {
@@ -299,6 +318,8 @@ class GatedOrderedOpLogWriter : public OrderedOpLogWriter {
     uint64_t completed_through_{0};
     size_t submitted_count_{0};
     std::atomic<bool> reject_next_{false};
+    std::atomic<size_t> rejected_commits_{0};
+    std::function<void()> before_next_commit_;
     bool stopping_{false};
 };
 
@@ -8023,6 +8044,265 @@ TEST_F(MasterServiceHATest,
         EXPECT_EQ(ReplicaStatus::COMPLETE, replicas->replicas.front().status);
     }
 }
+
+enum class RemovalPath { Revoke, Disk, ClearAll, ClearSegment, NoF };
+
+struct RemovalCommitCase {
+    const char* name;
+    RemovalPath path;
+    bool with_survivor;
+    bool release_survivor_pin_on_commit{false};
+};
+
+class RemovalCommitRejectionTest
+    : public MasterServiceHATest,
+      public ::testing::WithParamInterface<RemovalCommitCase> {};
+
+TEST_P(RemovalCommitRejectionTest, PreservesStateAndCanRetry) {
+    const auto [name, path, with_survivor, release_survivor_pin_on_commit] =
+        GetParam();
+    const std::string cluster_id = std::string("removal_rejection_") + name;
+    const std::string key = "removal_rejection_key";
+    const std::string segment = "removal_rejection_segment";
+    const bool revoke = path == RemovalPath::Revoke;
+    const bool memory_target = revoke || path == RemovalPath::ClearAll ||
+                               path == RemovalPath::ClearSegment;
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
+    // Keep the synthetic NoF allocator alive until the service is destroyed.
+    std::shared_ptr<OffsetBufferAllocator> nof_allocator;
+    auto config = MasterServiceConfig::builder()
+                      .set_enable_ha(true)
+                      .set_enable_oplog(true)
+                      .set_cluster_id(cluster_id)
+                      .set_oplog_batch_max_entries(1)
+                      .build();
+    MasterService service(config);
+    // Only the test drives eviction and cleanup; neither may consume the
+    // injected rejection or change the objects under inspection.
+    MasterServiceTestPeer::EvictionRunning(service) = false;
+    auto& eviction_thread = MasterServiceTestPeer::EvictionThread(service);
+    if (eviction_thread.joinable()) eviction_thread.join();
+    MasterServiceTestPeer::ReplicaCleanupWorker(service).Stop();
+    auto* writer = InstallGatedWriter(service, backend);
+    ASSERT_NE(writer, nullptr);
+    struct ResumeOnExit {
+        GatedOrderedOpLogWriter* writer;
+        ~ResumeOnExit() { writer->ResumeCallbacks(); }
+    } resume{writer};
+    const auto mounted = PrepareSimpleSegment(service, segment);
+    ASSERT_TRUE(writer->RunCallbacksThrough(writer->SubmittedCount()));
+    std::vector<ReplicaID> target_ids;
+    std::optional<ReplicaID> survivor_id;
+    std::optional<ReplicaPin> survivor_pin;
+
+    if (memory_target || (with_survivor && !release_survivor_pin_on_commit)) {
+        ReplicateConfig replicate;
+        replicate.preferred_segments = {segment};
+        if (revoke) {
+            replicate.soft_pin_action = SoftPinAction::ENABLE;
+            replicate.soft_pin_ttl_ms = 60000;
+            replicate.session_ids = std::vector<std::string>{"pending_session"};
+        }
+        auto started = service.PutStart(mounted.client_id, key, kDefaultTenant,
+                                        1024, replicate);
+        ASSERT_TRUE(started.has_value());
+        ASSERT_EQ(1u, started->size());
+        if (memory_target) {
+            target_ids.push_back(started->front().id);
+        } else {
+            survivor_id = started->front().id;
+        }
+        if (!revoke) {
+            ASSERT_TRUE(service.PutEnd(mounted.client_id, key, kDefaultTenant,
+                                       ReplicaType::MEMORY));
+            ASSERT_TRUE(writer->RunCallbacksThrough(writer->SubmittedCount()));
+        }
+    }
+
+    if (path == RemovalPath::Disk ||
+        (memory_target && (with_survivor || path == RemovalPath::ClearAll))) {
+        Replica disk(mounted.client_id, 1024, "removal_disk_endpoint",
+                     ReplicaStatus::COMPLETE);
+        const auto disk_id = disk.id();
+        ASSERT_TRUE(
+            service.AddReplica(mounted.client_id, key, kDefaultTenant, disk));
+        ASSERT_TRUE(writer->RunCallbacksThrough(writer->SubmittedCount()));
+        if (path == RemovalPath::Disk || path == RemovalPath::ClearAll) {
+            target_ids.push_back(disk_id);
+        } else {
+            survivor_id = disk_id;
+        }
+    }
+    if (path == RemovalPath::NoF) {
+        // Exercise the real NoFBatchEvict metadata path without an NVMe-oF
+        // target or USE_NOF. No transport I/O occurs in this test.
+        nof_allocator = std::make_shared<OffsetBufferAllocator>(
+            "removal_nof_segment", 0x400000000, 1024 * 1024,
+            "removal_nof_endpoint", "", ReplicaType::NOF_SSD);
+        auto buffer = nof_allocator->allocate(1024);
+        ASSERT_NE(buffer, nullptr);
+        Replica nof(std::move(buffer), ReplicaStatus::COMPLETE,
+                    ReplicaType::NOF_SSD);
+        target_ids.push_back(nof.id());
+        MasterServiceTestPeer::MetadataAccessorRW accessor(
+            &service, {kDefaultTenant, key},
+            MasterServiceTestPeer::MetadataAccessorRW::CreateKey{});
+        if (!accessor.IsPublished()) {
+            accessor.Publish(mounted.client_id,
+                             std::chrono::system_clock::now(), 1024,
+                             std::vector<Replica>{}, std::nullopt, false,
+                             ObjectDataType::UNKNOWN, std::string{});
+        }
+        std::vector<Replica> replicas;
+        replicas.push_back(std::move(nof));
+        if (release_survivor_pin_on_commit) {
+            auto survivor_buffer = nof_allocator->allocate(1024);
+            ASSERT_NE(survivor_buffer, nullptr);
+            Replica survivor(std::move(survivor_buffer),
+                             ReplicaStatus::COMPLETE, ReplicaType::NOF_SSD);
+            survivor_id = survivor.id();
+            survivor_pin.emplace(survivor.Pin());
+            replicas.push_back(std::move(survivor));
+        }
+        accessor.Get().AddReplicas(std::move(replicas));
+    }
+
+    const auto submitted = writer->SubmittedCount();
+    ASSERT_TRUE(writer->PauseCallbacksAfter(submitted));
+    SetLeaseDeadlineForTesting(
+        service, kDefaultTenant, key,
+        std::chrono::system_clock::now() - std::chrono::hours(1));
+    const auto before =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    ASSERT_EQ(target_ids.size() + (with_survivor ? 1 : 0), before.size());
+    const auto check_pending = [&](bool expected) {
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            &service, {kDefaultTenant, key});
+        ASSERT_TRUE(accessor.Exists());
+        const auto& metadata = accessor.Get();
+        ASSERT_EQ(expected, bool(metadata.pending_soft_pin_action));
+        ASSERT_EQ(expected, bool(metadata.pending_session_tag));
+        if (expected) {
+            EXPECT_EQ(SoftPinAction::ENABLE,
+                      metadata.pending_soft_pin_action->action);
+            EXPECT_EQ(std::chrono::milliseconds(60000),
+                      metadata.pending_soft_pin_action->ttl);
+            EXPECT_EQ(std::unordered_set<ReplicaID>{target_ids.front()},
+                      metadata.pending_soft_pin_action->eligible_replica_ids);
+            EXPECT_EQ("pending_session",
+                      metadata.pending_session_tag->session_id);
+            EXPECT_EQ(std::unordered_set<ReplicaID>{target_ids.front()},
+                      metadata.pending_session_tag->eligible_replica_ids);
+            EXPECT_TRUE(accessor.InProcessing());
+        }
+    };
+    if (revoke) check_pending(true);
+    const auto invoke = [&](bool rejected) {
+        if (revoke || path == RemovalPath::Disk) {
+            auto result =
+                revoke ? service.PutRevoke(mounted.client_id, key,
+                                           kDefaultTenant, ReplicaType::MEMORY)
+                       : service.EvictDiskReplica(mounted.client_id, key,
+                                                  kDefaultTenant,
+                                                  ReplicaType::LOCAL_DISK);
+            ASSERT_EQ(!rejected, result.has_value());
+            if (rejected) EXPECT_EQ(ErrorCode::PERSISTENT_FAIL, result.error());
+        } else if (path == RemovalPath::NoF) {
+            MasterServiceTestPeer(service).RunNoFBatchEvictForTesting(1.0, 1.0);
+        } else {
+            auto result = service.BatchReplicaClear(
+                {key}, mounted.client_id,
+                path == RemovalPath::ClearAll ? "" : segment);
+            ASSERT_TRUE(result.has_value());
+            EXPECT_EQ(rejected ? std::vector<std::string>{}
+                               : std::vector<std::string>{key},
+                      *result);
+        }
+    };
+
+    writer->RejectNextCommit();
+    invoke(true);
+    ASSERT_EQ(1u, writer->RejectedCommits());
+    EXPECT_EQ(submitted, writer->SubmittedCount());
+    EXPECT_TRUE(writer->IsAccepting());
+    const auto after =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    EXPECT_EQ(struct_pack::serialize(before), struct_pack::serialize(after));
+    EXPECT_EQ(!revoke || with_survivor,
+              HasReadableReplicaForTesting(service, kDefaultTenant, key));
+    if (revoke) check_pending(true);
+    const size_t nof_bytes = release_survivor_pin_on_commit ? 2048 : 1024;
+    if (nof_allocator) EXPECT_EQ(nof_bytes, nof_allocator->size());
+
+    if (release_survivor_pin_on_commit) {
+        // A pin can be released without the key lock. Only the IDs selected
+        // before submission belong to this removal, even if another NoF
+        // replica becomes evictable while Commit is accepting the entry.
+        writer->BeforeNextCommit([&] { survivor_pin.reset(); });
+    }
+    invoke(false);
+    ASSERT_EQ(submitted + 1, writer->SubmittedCount());
+    // The callback is gated even if the record is already durable. Accepted
+    // removal hides the targets, but must not reclaim them before finalization.
+    const auto queued =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    EXPECT_EQ(before.size(), queued.size());
+    for (const auto& replica : queued) {
+        EXPECT_EQ(survivor_id && replica.id == *survivor_id
+                      ? ReplicaStatus::COMPLETE
+                      : ReplicaStatus::REMOVED,
+                  replica.status);
+    }
+    EXPECT_EQ(with_survivor,
+              HasReadableReplicaForTesting(service, kDefaultTenant, key));
+    if (revoke) check_pending(false);
+    if (nof_allocator) EXPECT_EQ(nof_bytes, nof_allocator->size());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, submitted + 1, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(with_survivor ? OpType::PUT_END : OpType::REMOVE,
+              batch.entries.front().op_type);
+    EXPECT_EQ(key, batch.entries.front().object_key);
+    if (with_survivor) {
+        auto payload = struct_pack::deserialize<MetadataPayload>(
+            batch.entries.front().payload);
+        ASSERT_TRUE(payload.has_value());
+        ASSERT_EQ(1u, payload->replicas.size());
+        EXPECT_EQ(*survivor_id, payload->replicas.front().id);
+        EXPECT_EQ(ReplicaStatus::COMPLETE, payload->replicas.front().status);
+    }
+    ASSERT_TRUE(writer->RunCallbacksThrough(batch.last_seq));
+    const auto finalized =
+        ReplicaDescriptorsForTesting(service, kDefaultTenant, key);
+    ASSERT_EQ(with_survivor ? 1u : 0u, finalized.size());
+    if (with_survivor) EXPECT_EQ(*survivor_id, finalized.front().id);
+    if (nof_allocator) {
+        EXPECT_EQ(release_survivor_pin_on_commit ? 1024u : 0u,
+                  nof_allocator->size());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    RemovalPaths, RemovalCommitRejectionTest,
+    ::testing::Values(
+        RemovalCommitCase{"PutRevokeRemove", RemovalPath::Revoke, false},
+        RemovalCommitCase{"PutRevokePutEnd", RemovalPath::Revoke, true},
+        RemovalCommitCase{"EvictDiskRemove", RemovalPath::Disk, false},
+        RemovalCommitCase{"EvictDiskPutEnd", RemovalPath::Disk, true},
+        RemovalCommitCase{"ClearAll", RemovalPath::ClearAll, false},
+        RemovalCommitCase{"ClearSegmentRemove", RemovalPath::ClearSegment,
+                          false},
+        RemovalCommitCase{"ClearSegmentPutEnd", RemovalPath::ClearSegment,
+                          true},
+        RemovalCommitCase{"NoFEvictRemove", RemovalPath::NoF, false},
+        RemovalCommitCase{"NoFEvictPutEnd", RemovalPath::NoF, true},
+        RemovalCommitCase{"NoFEvictUnpinnedSurvivor", RemovalPath::NoF, true,
+                          true}),
+    [](const ::testing::TestParamInfo<RemovalCommitCase>& info) {
+        return info.param.name;
+    });
 
 TEST_F(MasterServiceHATest, BatchEvictCommitFailureRestoresRemovedReplicas) {
     const std::string cluster_id = "test_batch_evict_commit_failure";
