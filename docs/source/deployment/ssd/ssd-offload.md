@@ -150,6 +150,12 @@ Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_
 | `MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION` | `true` | Enable proactive local-disk eviction from the FileStorage heartbeat |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_HIGH_WATERMARK_RATIO` | `0.90` | Trigger proactive disk eviction when backend usage exceeds this ratio of its quota |
 | `MOONCAKE_OFFLOAD_DISK_EVICTION_LOW_WATERMARK_RATIO` | `0.80` | Target backend usage ratio for proactive disk eviction |
+| `MOONCAKE_OFFLOAD_READ_IO_THREADS` | `8` | Per-client worker thread count (`1–128`) for serving offload read/verify RPCs (`batch_get_offload_object`, `batch_get_offload_object_ranges`, `verify_disk_replica`). Initialized lazily and joined during client teardown |
+| `MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ` | `false` | Enable bounded local streaming CPU restores on `bucket_storage_backend` when the requesting client owns the `LOCAL_DISK` replica |
+| `MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES` | `1048576` (1 MiB) | Per-slot staging size (`1 B–64 MiB`) when local streaming read is enabled |
+| `MOONCAKE_OFFLOAD_STREAM_SLOTS` | `4` | Reusable staging slot count (`1–64`); `slots * normalized_slot_bytes` must fit in the 4 KiB-aligned staging arena |
+| `MOONCAKE_OFFLOAD_STREAM_READ_THREADS` | `4` | Lazily created `pread` worker threads (`1–64`, must be `<= MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING`) for local streaming reads |
+| `MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING` | `64` | Upper bound (`slots–65536`) on accepted streaming read tasks and unique open bucket file leases |
 
 The `MOONCAKE_OFFLOAD_*` watermark names are preferred. Short aliases `MOONCAKE_DISK_EVICTION_HIGH_WATERMARK_RATIO` and `MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO` are also accepted. The high watermark must be greater than the low watermark.
 
