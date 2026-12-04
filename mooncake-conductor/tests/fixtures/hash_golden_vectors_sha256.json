@@ -33,6 +33,11 @@
       "python_hash_seed": "4294967295",
       "pickle_hex": "8005950e000000000000008c0a34323934393637323935942e",
       "root_digest": "670c2eca46f5f7e11b9dce5c3bd2ff0e9e19567fd45b50c2db5cc0c9aae470d9"
+    },
+    {
+      "python_hash_seed": "vllm-none-hash",
+      "pickle_hex": "80059512000000000000008c0e766c6c6d2d6e6f6e652d68617368942e",
+      "root_digest": "066b1e8987e027138e98701c46128929378935f9b6cd1549105ae6b4f0d71198"
     }
   ],
   "cases": [
