@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -310,6 +311,13 @@ class TransferEngineImpl {
 
     // Caller must prevent new submissions while draining/freeing memory.
     Status quiesce();
+
+    // Drain only what carries [addr, addr + length): submissions overlapping
+    // the range are rejected, queued owners touching it are canceled, and only
+    // the export transport is drained. quiesce() is permanent for TCP and
+    // RDMA, so a live segment unmount must use this instead. The range stays
+    // registered; the caller unregisters it afterwards.
+    Status drainLocalMemoryRange(void* addr, size_t length);
 
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
@@ -653,11 +661,62 @@ class TransferEngineImpl {
     // retry marker from one). Caller holds strict_memory_mutex_.
     bool requiresStagedCleanup(uint64_t base, size_t size) const;
 
+    // True when any active export or pending cleanup marker overlaps
+    // [base, base + size). A registration of a subrange still pins the whole
+    // allocation, so freeLocalMemory() must probe for overlap, not coverage.
+    // Caller holds strict_memory_mutex_.
+    bool overlapsStrictRegistration(uint64_t base, size_t size) const;
+
+    struct DrainingRange {
+        uint64_t base{0};
+        uint64_t end{0};
+    };
+
+    // Publishes [base, end) so submitTransfer() rejects overlapping requests,
+    // and withdraws it on destruction. A live unmount keeps one alive across
+    // the drain and the removal: ending the publication before the range was
+    // actually removed would let a submission slip into the gap.
+    class DrainBarrier {
+       public:
+        DrainBarrier(TransferEngineImpl* engine, uint64_t base, uint64_t end);
+        ~DrainBarrier();
+        DrainBarrier(const DrainBarrier&) = delete;
+        DrainBarrier& operator=(const DrainBarrier&) = delete;
+
+       private:
+        TransferEngineImpl* engine_;
+        DrainingRange range_;
+    };
+
+    // Cancels queued work touching [base, end) and drains the export
+    // transport. The caller published the range through DrainBarrier.
+    Status drainPublishedRange(uint64_t base, uint64_t end);
+
+    // Caller holds drain_gate_ (shared) or is the draining thread.
+    bool overlapsDrainingRange(uint64_t base, size_t length) const;
+
+    // Rejects a submission that touches a range being drained.
+    // Caller holds drain_gate_ (shared).
+    Status rejectDrainingRequests(
+        const std::vector<Request>& request_list) const;
+
     std::recursive_mutex strict_memory_mutex_;
     // Unpublished registration failures retain their transport identity here.
     // Failed tracked removals are restored and retried by SegmentTracker.
     std::unordered_map<uint64_t, BufferDesc> pending_mnnvl_unregister_;
     std::unordered_set<uint64_t> pending_mnnvl_metadata_;
+
+    // Serializes a scoped drain against submissions: submitTransfer takes the
+    // shared side before preparing and committing, and a drain takes it
+    // exclusively to publish its range. Everything committed earlier has
+    // reached its transport by then, and everything later is rejected. Leaf
+    // lock: nothing may be acquired while it is held (a submission takes the
+    // shared side while it already holds progress).
+    std::shared_mutex drain_gate_;
+    std::vector<DrainingRange> draining_ranges_;
+    // Fast path for submitTransfer: one atomic load instead of a lock when no
+    // range is draining.
+    std::atomic<size_t> draining_range_count_{0};
 
     struct AllocatedMemory {
         void* addr;

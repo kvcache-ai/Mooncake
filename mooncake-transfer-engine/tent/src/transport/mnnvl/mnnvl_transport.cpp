@@ -1033,6 +1033,23 @@ Status MnnvlTransport::addMemoryBuffer(BufferDesc &desc,
     size_t owned_size = 0;
     CHECK_STATUS(getLocalAllocationRange(desc.addr, desc.length, owned_base,
                                          owned_size));
+    if (!owned_base && options.allocation_base) {
+        // The caller owns this mapping and recorded its extent, which is the
+        // only reliable source for HOST_NUMA VMM memory: cuMemGetAddressRange
+        // is documented for cuMemAlloc/cuMemAllocPitch and may report a zero
+        // base for a cuMemCreate/cuMemMap mapping. Validate the recorded
+        // extent instead of trusting the driver query.
+        if (options.allocation_length == 0 ||
+            options.allocation_base > desc.addr ||
+            desc.addr - options.allocation_base > options.allocation_length ||
+            desc.length > options.allocation_length -
+                              (desc.addr - options.allocation_base))
+            return Status::InvalidArgument(
+                "MNNVL recorded allocation extent does not cover the "
+                "buffer" LOC_MARK);
+        owned_base = options.allocation_base;
+        owned_size = options.allocation_length;
+    }
     CHECK_STATUS(ensureCudaContext());
 
     auto pin_host = [&]() -> Status {

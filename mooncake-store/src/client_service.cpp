@@ -1221,7 +1221,8 @@ std::optional<std::shared_ptr<Client>> Client::Create(
     const std::string& master_server_entry,
     const std::shared_ptr<TransferEngine>& transfer_engine,
     std::map<std::string, std::string> labels, const std::string& tenant_id,
-    std::shared_ptr<NVMeoFInitiator> nof_initiator) {
+    std::shared_ptr<NVMeoFInitiator> nof_initiator,
+    const EgmStorePoolConfig* egm_config) {
     const auto normalized_protocol = NormalizeEgmStoreProtocol(protocol);
     if (normalized_protocol == "mnnvl") {
         const auto placement =
@@ -1232,8 +1233,18 @@ std::optional<std::shared_ptr<Client>> Client::Create(
                           "(or a single numeric CUDA_VISIBLE_DEVICES)";
             return std::nullopt;
         }
-        if (!ParseEgmStorePoolConfig({}, protocol, 0) ||
-            (transfer_engine && !transfer_engine->isUsingTent())) {
+        // Re-parsing an empty dict here would consult MC_FABRIC_NUMA a second
+        // time and let it override (or reject) a setup whose explicit
+        // egm_numa_nodes already won during the first parse. Only validate
+        // against the environment when the caller carried no configuration.
+        if (!egm_config) {
+            auto parsed = ParseEgmStorePoolConfig({}, protocol, 0);
+            if (!parsed) {
+                LOG(ERROR) << "MNNVL EGM pool configuration is invalid";
+                return std::nullopt;
+            }
+        }
+        if (transfer_engine && !transfer_engine->isUsingTent()) {
             LOG(ERROR) << "MNNVL requires a TENT transfer engine; each mounted "
                           "range is then registered with a remote export";
             return std::nullopt;
@@ -4042,9 +4053,16 @@ tl::expected<void, ErrorCode> Client::CleanupMnnvlMount(
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         state.registration_pending = false;
     }
-    if ((mnnvl_ops_for_test_ ? mnnvl_ops_for_test_->drain()
-                             : transfer_engine_->quiesce()) != 0)
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    // A live unmount must not stop transports that still serve other
+    // segments: quiesce() shuts TCP/RDMA down permanently. With the export
+    // already removed, drain what this range still has in flight so the
+    // caller may release the memory.
+    const int drain_rc =
+        mnnvl_ops_for_test_
+            ? mnnvl_ops_for_test_->drain()
+            : transfer_engine_->drainLocalMemoryRange(
+                  reinterpret_cast<void*>(segment.base), segment.size);
+    if (drain_rc != 0) return tl::unexpected(ErrorCode::INTERNAL_ERROR);
     state.cleanup_confirmed.store(true, std::memory_order_release);
     mnnvl_mount_states_.erase(it);
     return {};
@@ -4200,36 +4218,48 @@ tl::expected<UUID, ErrorCode> Client::MountSegmentAndGetId(
             pending.size = size;
             pending.protocol = normalized_protocol;
             cleanup_state->id = pending.id;
-            cleanup_state->registration_pending = true;
+            // Nothing is acquired yet; the registration below decides whether
+            // this attempt owns an export.
+            cleanup_state->registration_pending = false;
             cleanup_state->cleanup_confirmed.store(false,
                                                    std::memory_order_release);
             mounted_segments_[pending.id] = pending;
             mnnvl_mount_states_[pending.id] = cleanup_state;
         }
-        int rc = strict && mnnvl_ops_for_test_
+        int rc;
+        if (strict) {
+            // The recorded mapping extent lets the exporter bound a HOST_NUMA
+            // VMM allocation the driver will not report. Zero keeps the
+            // driver query.
+            rc = mnnvl_ops_for_test_
                      ? mnnvl_ops_for_test_->register_memory((void*)buffer, size,
                                                             location)
                      : transfer_engine_->registerLocalMemory(
-                           (void*)buffer, size, location, true, true, strict);
+                           (void*)buffer, size, location, true, true, true,
+                           cleanup_state->allocation_base,
+                           cleanup_state->allocation_length);
+        } else {
+            rc = transfer_engine_->registerLocalMemory((void*)buffer, size,
+                                                       location, true, true);
+        }
         if (rc != 0) {
             LOG(ERROR) << "register_local_memory_failed base=" << buffer
                        << " size=" << size << ", error=" << rc;
             if (strict) {
-                auto rollback =
-                    UnmountSegmentImpl(mounted_segments_.find(pending.id));
-                if (!rollback) {
-                    // The caller only sees the registration error; say out
-                    // loud that the range is still tracked and may still be
-                    // exported instead of implying a clean rollback.
-                    LOG(ERROR)
-                        << "mnnvl_register_rollback_failed base=" << buffer
-                        << ", size=" << size
-                        << ", error=" << toString(rollback.error())
-                        << "; segment state retained";
-                }
+                // The engine installs an export all-or-nothing and keeps its
+                // own retry markers for cleanup it could not finish, so a
+                // failed registration acquired nothing owned by this mount.
+                // Tearing the segment down here would unregister a range the
+                // caller had already registered locally-only.
+                cleanup_state->registration_pending = false;
+                mnnvl_mount_states_.erase(pending.id);
+                mounted_segments_.erase(mounted_segments_.find(pending.id));
+                cleanup_state->cleanup_confirmed.store(
+                    true, std::memory_order_release);
             }
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
+        if (strict) cleanup_state->registration_pending = true;
         // The real engine refuses a registration that published no export, so
         // this confirmation covers only an injected fake engine, which has no
         // export to verify.

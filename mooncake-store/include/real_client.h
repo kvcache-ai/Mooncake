@@ -1539,8 +1539,16 @@ class RealClient : public PyClient {
         allocated_segment_records_;
     std::mutex allocated_segment_records_mutex_;
 
+    // An EGM VMM allocation together with the mount bookkeeping that says
+    // whether its cleanup was confirmed. Teardown needs both: a confirmed
+    // rollback means the backing can still be released even though the Client
+    // record is already gone, while an uncertain one must be retained.
+    struct EgmSegmentRecord {
+        std::unique_ptr<NvlinkHostNumaAllocation> allocation;
+        std::shared_ptr<Client::MnnvlMountState> mount_state;
+    };
     // Owners awaiting teardown, including mounts without a Client record.
-    std::vector<std::unique_ptr<NvlinkHostNumaAllocation>> egm_segment_ptrs_;
+    std::vector<EgmSegmentRecord> egm_segments_;
 
     void ReleaseMountedSegmentRecord(const std::string &segment_id);
     void ReleaseAllMountedSegmentRecords();

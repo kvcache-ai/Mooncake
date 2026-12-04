@@ -214,8 +214,19 @@ int TransferEngine::enableMemoryRegistrationReuse() {
 int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
-                                        bool update_metadata,
-                                        bool require_remote_export) {
+                                        bool update_metadata) {
+    return impl_->registerLocalMemory(addr, length, location, remote_accessible,
+                                      update_metadata);
+}
+
+int TransferEngine::registerLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata, bool require_remote_export,
+    uint64_t allocation_base, size_t allocation_length) {
+    // The classic engine has no export path; the recorded extent only means
+    // something to a transport that publishes a fabric handle.
+    (void)allocation_base;
+    (void)allocation_length;
     if (require_remote_export) return ERR_NOT_IMPLEMENTED;
     return impl_->registerLocalMemory(addr, length, location, remote_accessible,
                                       update_metadata);
@@ -932,8 +943,18 @@ int TransferEngine::enableMemoryRegistrationReuse() {
 int TransferEngine::registerLocalMemory(void* addr, size_t length,
                                         const std::string& location,
                                         bool remote_accessible,
-                                        bool update_metadata,
-                                        bool require_remote_export) {
+                                        bool update_metadata) {
+    return registerLocalMemory(addr, length, location, remote_accessible,
+                               update_metadata,
+                               /*require_remote_export=*/false,
+                               /*allocation_base=*/0,
+                               /*allocation_length=*/0);
+}
+
+int TransferEngine::registerLocalMemory(
+    void* addr, size_t length, const std::string& location,
+    bool remote_accessible, bool update_metadata, bool require_remote_export,
+    uint64_t allocation_base, size_t allocation_length) {
     if (use_tent_) {
         if (!impl_tent_ || !impl_tent_->available()) return ERR_CONTEXT;
         mooncake::tent::MemoryOptions option;
@@ -943,6 +964,9 @@ int TransferEngine::registerLocalMemory(void* addr, size_t length,
             // cannot carry the other side.
             option.type = mooncake::tent::MNNVL;
             option.require_remote_export = true;
+            // The allocator's recorded mapping extent, when the caller has it.
+            option.allocation_base = allocation_base;
+            option.allocation_length = allocation_length;
         }
         option.perm = remote_accessible ? mooncake::tent::kGlobalReadWrite
                                         : mooncake::tent::kLocalReadWrite;
@@ -2256,6 +2280,15 @@ int TransferEngine::quiesce() {
 #ifdef USE_TENT
     if (use_tent_ && impl_tent_ && impl_tent_->available())
         return tentToClassicError(impl_tent_->quiesce().code());
+#endif
+    return ERR_NOT_IMPLEMENTED;
+}
+
+int TransferEngine::drainLocalMemoryRange(void* addr, size_t length) {
+#ifdef USE_TENT
+    if (use_tent_ && impl_tent_ && impl_tent_->available())
+        return tentToClassicError(
+            impl_tent_->drainLocalMemoryRange(addr, length).code());
 #endif
     return ERR_NOT_IMPLEMENTED;
 }
