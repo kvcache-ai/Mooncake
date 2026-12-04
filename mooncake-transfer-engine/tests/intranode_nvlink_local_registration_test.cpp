@@ -12,8 +12,8 @@ bool ipc_supported = false;
 
 }  // namespace
 
-// Link with --wrap for these CUDA entry points; no GPU allocation is needed.
-extern "C" cudaError_t __wrap_cudaPointerGetAttributes(
+// Interpose CUDA entry points for static and shared engine builds.
+extern "C" cudaError_t cudaPointerGetAttributes(
     cudaPointerAttributes* attributes, const void*) {
     *attributes = {};
     attributes->type =
@@ -21,24 +21,22 @@ extern "C" cudaError_t __wrap_cudaPointerGetAttributes(
     return cudaSuccess;
 }
 
-extern "C" CUresult __wrap_cuMemGetAddressRange_v2(CUdeviceptr* base,
-                                                   size_t* size,
-                                                   CUdeviceptr address) {
+extern "C" CUresult cuMemGetAddressRange_v2(CUdeviceptr* base, size_t* size,
+                                            CUdeviceptr address) {
     ++range_calls;
     *base = address == 0x101000 ? 0x100000 : address;
     *size = 8192;
     return CUDA_SUCCESS;
 }
 
-extern "C" cudaError_t __wrap_cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle,
-                                                  void*) {
+extern "C" cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void*) {
     ++ipc_calls;
     *handle = {};
     return ipc_supported ? cudaSuccess : cudaErrorInvalidValue;
 }
 
-extern "C" CUresult __wrap_cuMemRetainAllocationHandle(
-    CUmemGenericAllocationHandle*, void*) {
+extern "C" CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle*,
+                                                void*) {
     return CUDA_ERROR_INVALID_VALUE;
 }
 

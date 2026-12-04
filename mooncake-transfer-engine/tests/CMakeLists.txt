@@ -422,10 +422,6 @@ if(USE_CUDA
                          PRIVATE -UNDEBUG)
   target_link_libraries(intranode_nvlink_local_registration_test
                         PRIVATE transfer_engine CUDA::cuda_driver CUDA::cudart)
-  target_link_options(
-    intranode_nvlink_local_registration_test PRIVATE
-    -Wl,--wrap=cudaPointerGetAttributes -Wl,--wrap=cuMemGetAddressRange_v2
-    -Wl,--wrap=cudaIpcGetMemHandle -Wl,--wrap=cuMemRetainAllocationHandle)
   add_test(NAME intranode_nvlink_local_registration_test
            COMMAND intranode_nvlink_local_registration_test)
 endif()
