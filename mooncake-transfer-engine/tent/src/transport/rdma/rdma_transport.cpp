@@ -575,6 +575,23 @@ Status RdmaTransport::submitTransferTasks(
         slice_tails[lane] = nullptr;
     };
 
+    SegmentDescRef local_seg =
+        metadata_ ? metadata_->segmentManager().getLocal() : nullptr;
+    BufferDesc* last_local_buf = nullptr;
+    MemoryType last_local_mtype = MTYPE_UNKNOWN;
+    auto parse_mem_type = [](const std::string& loc) -> MemoryType {
+        auto type = LocationParser(loc).type();
+        if (type == "cpu" || type == "*") return MTYPE_CPU;
+        if (type == "cuda" || type == "npu") return MTYPE_CUDA;
+        if (isAmdGpuLocationType(type)) return MTYPE_ROCM;
+        if (type == "tpu") return MTYPE_TPU;
+        if (type == "xpu") return MTYPE_XPU;
+        if (type == "mlu") return MTYPE_MLU;
+        return MTYPE_UNKNOWN;
+    };
+    Workers::RouteHint source_route_cache, target_route_cache;
+    std::vector<int> slice_dev_ids;
+
     // Distribute starting worker across threads to avoid contention
     static std::atomic<int> g_caller_threads(0);
     thread_local int tl_caller_id = g_caller_threads.fetch_add(1);
@@ -582,35 +599,58 @@ Status RdmaTransport::submitTransferTasks(
     for (auto& request : request_list) {
         bool flush_ready = false;
         auto opcode = request.opcode;
-        auto type = Platform::getLoader().getMemoryType(request.source);
         size_t max_slice_count = 64;
-        if (type == MTYPE_CUDA || opcode == Request::WRITE)
+        if (opcode == Request::WRITE) {
             max_slice_count = 32;
+        } else {
+            MemoryType type = MTYPE_UNKNOWN;
+            const uint64_t src_addr =
+                reinterpret_cast<uint64_t>(request.source);
+            if (last_local_buf &&
+                last_local_buf->contains(src_addr, request.length)) {
+                type = last_local_mtype;
+            } else if (local_seg) {
+                BufferDesc* buf =
+                    local_seg->findBuffer(src_addr, request.length);
+                if (buf) {
+                    last_local_buf = buf;
+                    last_local_mtype = parse_mem_type(buf->location);
+                    type = last_local_mtype;
+                }
+            }
+            if (type == MTYPE_UNKNOWN) {
+                type = Platform::getLoader().getMemoryType(request.source);
+            }
+            if (type == MTYPE_CUDA) max_slice_count = 32;
+        }
         auto* task = RdmaTaskStorage::Get().allocate();
         rdma_batch->task_list.push_back(task);
         task->request = request;
         task->device_mask = rdma_batch->device_mask;
         task->qp_pool = rdma_batch->qp_pool;  // RFC #2568 step 3
-        task->num_slices = 0;
+        const auto plan =
+            planRdmaSlices(request.length, default_block_size, max_slice_count);
+        const uint64_t block_size = plan.block_size;
+        const uint64_t num_slices = plan.count;
+
+        task->num_slices = static_cast<int>(num_slices);
         task->status_word = PENDING;
         task->transferred_bytes = 0;
         task->success_slices.store(0, std::memory_order_relaxed);
         task->resolved_slices.store(0, std::memory_order_relaxed);
         task->first_error = PENDING;
         task->cancel_requested.store(false, std::memory_order_relaxed);
-        task->ref();  // Batch holds a reference to the task
+        // Batch holds 1 reference, and each slice holds 1 reference to the task
+        task->ref_count.fetch_add(1 + static_cast<int>(num_slices),
+                                  std::memory_order_relaxed);
 
-        const auto plan =
-            planRdmaSlices(request.length, default_block_size, max_slice_count);
-        const uint64_t block_size = plan.block_size;
-        const uint64_t num_slices = plan.count;
-
-        std::vector<int> slice_dev_ids;
+        slice_dev_ids.clear();
         // Only if a single request is enough, we perform aggregated allocation
         if (num_slices >= max_slice_count / 2) {
             auto status = workers_->allocateDevices(
                 request, static_cast<uint32_t>(num_slices), block_size,
-                task->device_mask, slice_dev_ids);
+                task->device_mask, slice_dev_ids, &source_route_cache,
+                &target_route_cache);
             if (!status.ok()) {
                 LOG(WARNING)
                     << "Device quota allocation failed: " << status.message();
@@ -632,19 +672,18 @@ Status RdmaTransport::submitTransferTasks(
             slice->task = task;
             slice->retry_count = 0;
             slice->last_fallback_idx = -1;
-            slice->charged_dev = -1;
-            slice->posted_dev = -1;
-            slice->counted_lane = -1;
+            slice->charged_dev.store(-1, std::memory_order_relaxed);
+            slice->posted_dev.store(-1, std::memory_order_relaxed);
+            slice->counted_lane.store(-1, std::memory_order_relaxed);
             slice->ep_weak_ptr.reset();
             slice->word = PENDING;
             slice->next = nullptr;
             slice->enqueue_ts = enqueue_ts;
             slice->priority = request.priority;  // Copy priority from request
-            task->num_slices++;
-            task->ref();  // Each slice holds a reference to the task
             if (slice_idx < slice_dev_ids.size()) {
                 slice->source_dev_id = slice_dev_ids[slice_idx];
-                slice->charged_dev = slice->source_dev_id;
+                slice->charged_dev.store(slice->source_dev_id,
+                                         std::memory_order_relaxed);
             }
             offset += length;
             int part_id = next_worker_idx % num_workers;

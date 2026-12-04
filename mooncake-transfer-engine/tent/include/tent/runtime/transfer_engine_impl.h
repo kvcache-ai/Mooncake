@@ -417,7 +417,7 @@ class TransferEngineImpl {
         size_t count = 0;
         for (auto& shard : batch_shards_) {
             std::lock_guard<std::recursive_mutex> lk(shard.mtx);
-            count += shard.alive_batches.size();
+            count += shard.active_batches.size();
         }
         return count;
     }
@@ -450,8 +450,12 @@ class TransferEngineImpl {
 
     Status lazyFreeBatch();
 
-    SelectionResult getTransportType(const Request& request,
-                                     int transport_index = 0);
+    SelectionResult getTransportType(
+        const Request& request, int transport_index = 0,
+        const SegmentDescRef* local_segment_hint = nullptr,
+        BufferDesc** last_local_buf_hint = nullptr,
+        const SegmentDescRef* target_segment_hint = nullptr,
+        BufferDesc** last_target_buf_hint = nullptr);
 
     // One selection pass behind getTransportType(). `allow_device_direct` lets
     // dma-buf-registered XPU or MLU buffers route directly over RDMA (see
@@ -462,9 +466,13 @@ class TransferEngineImpl {
     // pass is redone without IPC if that fails. `device_direct`, if given,
     // reports whether this pass planned the network transports unstaged, so
     // the caller can retry staged when it yields no transport.
-    SelectionResult planTransport(const Request& request, int transport_index,
-                                  bool allow_device_direct,
-                                  bool allow_local_ipc, bool* device_direct);
+    SelectionResult planTransport(
+        const Request& request, int transport_index, bool allow_device_direct,
+        bool allow_local_ipc, bool* device_direct,
+        const SegmentDescRef* local_segment_hint = nullptr,
+        BufferDesc** last_local_buf_hint = nullptr,
+        const SegmentDescRef* target_segment_hint = nullptr,
+        BufferDesc** last_target_buf_hint = nullptr);
 
     std::vector<TransportType> getSupportedTransports(
         TransportType request_type);
@@ -595,8 +603,12 @@ class TransferEngineImpl {
     Status getBatchStatus(BatchID batch_id, TransferStatus& overall_status,
                           bool force_failover);
 
-    SelectionResult resolveTransport(const Request& req, int transport_index,
-                                     bool invalidate_on_fail = true);
+    SelectionResult resolveTransport(
+        const Request& req, int transport_index, bool invalidate_on_fail = true,
+        const SegmentDescRef* local_segment_hint = nullptr,
+        BufferDesc** last_local_buf_hint = nullptr,
+        SegmentDescRef* target_segment_hint = nullptr,
+        BufferDesc** last_target_buf_hint = nullptr);
 
     // Verify that req.transport_hint is usable for this request
     Status validateTransportHint(const Request& req, size_t request_index);
@@ -776,7 +788,6 @@ class TransferEngineImpl {
     struct BatchShard {
         std::recursive_mutex mtx;
         std::unordered_set<Batch*> active_batches;
-        std::unordered_set<BatchID> alive_batches;
     };
     BatchShard& batchShard(BatchID batch_id) {
         // Batches come from a slab in sizeof(Batch) steps, so the low address
@@ -802,12 +813,13 @@ class TransferEngineImpl {
     // an already-held lock. In queue mode the caller holds progress_mutex_
     // and we take the shard briefly (progress -> shard order is allowed).
     bool isBatchAlive(BatchID batch_id) {
+        Batch* batch = reinterpret_cast<Batch*>(batch_id);
         BatchShard& shard = batchShard(batch_id);
         if (runtime_queue_config_.enabled) {
             std::lock_guard<std::recursive_mutex> lk(shard.mtx);
-            return shard.alive_batches.count(batch_id) != 0;
+            return shard.active_batches.count(batch) != 0;
         }
-        return shard.alive_batches.count(batch_id) != 0;
+        return shard.active_batches.count(batch) != 0;
     }
     std::array<BatchShard, kBatchLockShards> batch_shards_;
     // Deferred-free queue, guarded by progress_mutex_. Only used when the
