@@ -15,13 +15,16 @@
 #ifndef MULTI_TRANSPORT_H_
 #define MULTI_TRANSPORT_H_
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "transport/transport.h"
@@ -40,12 +43,14 @@ class TransferEngineImpl;
 class TransferEngineImplTestPeer;
 class MultiTransportTestPeer;
 class MultiTransportBatchTestPeer;
+class UnregisterQuiesceTestPeer;
 
 class MultiTransport {
     friend class TransferEngineImpl;
     friend class TransferEngineImplTestPeer;
     friend class MultiTransportTestPeer;
     friend class MultiTransportBatchTestPeer;
+    friend class UnregisterQuiesceTestPeer;
 
    public:
     using BatchID = Transport::BatchID;
@@ -53,11 +58,21 @@ class MultiTransport {
     using TransferStatus = Transport::TransferStatus;
     using TransferStatusEnum = Transport::TransferStatusEnum;
     using BatchDesc = Transport::BatchDesc;
+    using TransferTask = Transport::TransferTask;
 
     MultiTransport(std::shared_ptr<TransferMetadata> metadata,
                    std::string &local_server_name);
 
     ~MultiTransport();
+
+    // Installed by TransferEngineImpl: shared-lock admission around quiesce
+    // span publish so unregister cannot dereg while a submit is mid-admit.
+    using SubmitAdmissionFn =
+        std::function<Status(const std::vector<TransferRequest> &entries,
+                             const std::function<Status()> &publish_fn)>;
+    void setSubmitAdmission(SubmitAdmissionFn fn) {
+        submit_admission_ = std::move(fn);
+    }
 
     struct ScatterSubmission {
         BatchID batch_id = static_cast<BatchID>(-1);
@@ -171,6 +186,20 @@ class MultiTransport {
 
     void deferredCleanupLoop();
 
+    void trackLiveBatch(BatchID batch_id);
+    void untrackLiveBatch(BatchID batch_id);
+    // Caller holds this batch's shard lock. With prune=true the caller must
+    // hold a unique lock so settled spans can be dropped.
+    bool memoryReferencedByBatch(BatchID batch_id, void *addr, size_t length,
+                                 bool prune);
+    // Scans each live-batch shard under a unique lock (cold unregister path).
+    bool memoryBusy(void *addr, size_t length);
+    // Block until no live batch still references [addr, addr+length).
+    // Private; TransferEngineImpl::quiesceBeforeDeregister is the only
+    // caller. Callers must pass the registered length (never 0). Returns
+    // BatchBusy if timeout_ms elapses while still busy.
+    Status waitMemoryIdle(void *addr, size_t length, int64_t timeout_ms);
+
     // Stop a future or already-published event record from being delivered.
     // Does not delete the batch.
     void suppressCompletion(BatchDesc *batch);
@@ -191,8 +220,44 @@ class MultiTransport {
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
+    SubmitAdmissionFn submit_admission_;
 
     std::mutex deferred_cleanup_mutex_;
+    // Always-on live batch index for unregister quiesce (#5481).
+    // Distinct from optional CONFIG_USE_BATCH_DESC_SET ownership map.
+    // Sharded so concurrent allocate/free only contend on one stripe;
+    // waitMemoryIdle (unregister) is the only full scan.
+    static constexpr size_t kLiveBatchShards = 64;
+    struct alignas(64) LiveBatchShard {
+        // unique: track/untrack/publish/prune and unregister scans.
+        mutable std::shared_mutex mu;
+        std::unordered_set<BatchID> batches;
+    };
+    std::array<LiveBatchShard, kLiveBatchShards> live_batch_shards_{};
+    // BatchID is a BatchDesc address. Drop alignment bits and mix the
+    // rest so 16-byte allocation does not collapse onto 4 of 64 shards.
+    static size_t liveBatchShard(BatchID batch_id) {
+        uint64_t x = batch_id >> 4;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        return static_cast<size_t>(x % kLiveBatchShards);
+    }
+
+    void beginQuiescePublish(BatchID batch_id);
+    void commitQuiesceSpans(BatchID batch_id,
+                            const BatchDesc::QuiesceSpan *spans,
+                            size_t span_count);
+    // True while submit has not settled or slices are still outstanding.
+    // quiesce_settled must be checked before slice counters so a mid-submit
+    // flush that completes early cannot look idle.
+    static bool taskStillOnWire(const TransferTask &task);
+    // Caller holds a unique shard lock. Drops spans whose tasks are off-wire.
+    void pruneSettledQuiesceSpans(BatchDesc &batch_desc);
+    // Marks tasks whose submit has returned. Call on the submit thread
+    // after submitTransferTask returns and before sealTaskSubmission.
+    void settleQuiesceTasks(BatchID batch_id, size_t task_base);
+    void cancelQuiescePublish(BatchID batch_id);
     std::condition_variable deferred_cleanup_cv_;
     std::unordered_map<BatchID, std::function<void()>>
         deferred_cleanup_batches_;

@@ -16,12 +16,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
 #include <sys/resource.h>
 #include <unistd.h>
 #ifdef WITH_METRICS
@@ -233,6 +235,13 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     metadata_ = std::make_shared<TransferMetadata>(metadata_conn_string);
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_);
+    // Close waitMemoryIdle → dereg_mr TOCTOU with a shared_lock around
+    // admission + span publish (no per-submit unique pin/unpin).
+    multi_transports_->setSubmitAdmission(
+        [this](const std::vector<TransferRequest>& entries,
+               const std::function<Status()>& publish_fn) {
+            return withSubmitAdmission(entries, publish_fn);
+        });
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) return ret;
 
@@ -903,6 +912,16 @@ int TransferEngineImpl::unregisterReusableMemory(
     }
     if (!expired.empty()) {
         int ret = releaseReusableRegions(expired);
+        if (ret == ERR_BATCH_BUSY) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            for (auto addr : expired) {
+                auto region = local_memory_regions_.find(
+                    reinterpret_cast<uintptr_t>(addr));
+                if (region != local_memory_regions_.end())
+                    region->second.releasing = false;
+            }
+            return ret;
+        }
         if (ret) return ret;
     }
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -921,6 +940,16 @@ int TransferEngineImpl::unregisterReusableMemory(
 
 int TransferEngineImpl::releaseReusableRegions(
     const std::vector<void*>& regions) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    for (auto addr : regions) {
+        const auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now())
+                .count();
+        if (remaining_ms <= 0) return ERR_BATCH_BUSY;
+        if (int busy = quiesceBeforeDeregister(addr, remaining_ms)) return busy;
+    }
     // On retry, some transports may have already unregistered the region.
     auto transports = multi_transports_->listTransports();
     int first_error = 0;
@@ -1002,6 +1031,7 @@ int TransferEngineImpl::registerLocalMemory(void* addr, size_t length,
 int TransferEngineImpl::unregisterLocalMemory(void* addr,
                                               bool update_metadata) {
     if (memory_registration_reuse_) return unregisterReusableMemory({addr});
+    if (int busy = quiesceBeforeDeregister(addr)) return busy;
     // Best-effort: try every transport so one failure can't leave the region
     // registered on the others; mirrors unregisterLocalMemoryBatch (#2869).
     int first_error = 0;
@@ -1116,6 +1146,8 @@ int TransferEngineImpl::mp_unregisterLocalMemory(
     std::unordered_map<std::string, std::vector<RegisteredBuffer>>&
         buffer_map) {
     if (memory_registration_reuse_) return ERR_NOT_IMPLEMENTED;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
     for (const auto& buffer_entry : buffer_map) {
         const std::string& protocol = buffer_entry.first;
         const std::vector<RegisteredBuffer>& buffer_list = buffer_entry.second;
@@ -1127,6 +1159,14 @@ int TransferEngineImpl::mp_unregisterLocalMemory(
         }
 
         for (const auto& buffer : buffer_list) {
+            const auto remaining_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - std::chrono::steady_clock::now())
+                    .count();
+            if (remaining_ms <= 0) return ERR_BATCH_BUSY;
+            if (int busy = quiesceBeforeDeregister(buffer.addr, remaining_ms)) {
+                return busy;
+            }
             int ret = transport->unregisterLocalMemory(buffer.addr,
                                                        buffer.update_metadata);
             if (ret) {
@@ -1243,6 +1283,16 @@ int TransferEngineImpl::unregisterLocalMemoryBatch(
 
 int TransferEngineImpl::unregisterLocalMemoryBatchImpl(
     const std::vector<void*>& addr_list) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    for (auto* addr : addr_list) {
+        const auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now())
+                .count();
+        if (remaining_ms <= 0) return ERR_BATCH_BUSY;
+        if (int busy = quiesceBeforeDeregister(addr, remaining_ms)) return busy;
+    }
     int first_error = 0;
     for (auto transport : multi_transports_->listTransports()) {
         int ret = transport->unregisterLocalMemoryBatch(addr_list);
@@ -1327,6 +1377,96 @@ void TransferEngineImpl::releaseMemoryRegions(
         registering_memory_regions_.erase(
             reinterpret_cast<uintptr_t>(region.addr));
     }
+}
+
+std::optional<uintptr_t> TransferEngineImpl::findContainingRegionBaseLocked(
+    uintptr_t addr) const {
+    auto next = local_memory_regions_.upper_bound(addr);
+    if (next == local_memory_regions_.begin()) return std::nullopt;
+    const auto it = std::prev(next);
+    const uintptr_t base = it->first;
+    const uint64_t length = it->second.length;
+    if (addr - base < length) return base;
+    return std::nullopt;
+}
+
+Status TransferEngineImpl::withSubmitAdmission(
+    const std::vector<TransferRequest>& entries,
+    const std::function<Status()>& publish_fn) {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (const auto& entry : entries) {
+        if (!entry.source) continue;
+        auto base = findContainingRegionBaseLocked(
+            reinterpret_cast<uintptr_t>(entry.source));
+        if (!base) continue;
+        if (local_memory_regions_.at(*base).releasing) {
+            return Status::BatchBusy(
+                "submit refused: local memory region is draining for "
+                "unregister");
+        }
+    }
+    // Hold the shared_lock across publish so set-releasing (unique) cannot
+    // finish and observe idle until spans are installed.
+    return publish_fn();
+}
+
+int TransferEngineImpl::quiesceBeforeDeregister(void* addr,
+                                                int64_t timeout_ms) {
+    if (!multi_transports_ || !addr) return 0;
+    uint64_t region_length = 0;
+    bool set_releasing = false;
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        auto it = local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+        // Unknown addresses keep the transport's own not-registered contract.
+        if (it == local_memory_regions_.end() || it->second.length == 0)
+            return 0;
+        // Reusable unregister may already have set releasing; join that drain.
+        if (!it->second.releasing) {
+            it->second.releasing = true;
+            set_releasing = true;
+        }
+        region_length = it->second.length;
+    }
+
+    // Any in-flight submit either holds shared_lock (blocked our unique until
+    // spans were published) or will see releasing and refuse. Only need to
+    // wait for live batch references.
+    Status st = multi_transports_->waitMemoryIdle(
+        addr, static_cast<size_t>(region_length), timeout_ms);
+    if (st.IsBatchBusy()) {
+        if (set_releasing) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            auto it =
+                local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+            if (it != local_memory_regions_.end()) it->second.releasing = false;
+        }
+        LOG(ERROR) << "unregisterLocalMemory: buffer still in flight, "
+                      "refusing deregister addr="
+                   << addr;
+        return ERR_BATCH_BUSY;
+    }
+    if (!st.ok()) {
+        if (set_releasing) {
+            std::unique_lock<std::shared_mutex> lock(mutex_);
+            auto it =
+                local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+            if (it != local_memory_regions_.end()) it->second.releasing = false;
+        }
+        LOG(WARNING) << "unregisterLocalMemory waitMemoryIdle: "
+                     << st.ToString();
+    }
+    return 0;
+}
+
+bool TransferEngineImpl::lookupLocalRegionLength(void* addr, uint64_t* length) {
+    if (!addr || !length) return false;
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    auto it = local_memory_regions_.find(reinterpret_cast<uintptr_t>(addr));
+    if (it == local_memory_regions_.end() || it->second.length == 0)
+        return false;
+    *length = it->second.length;
+    return true;
 }
 
 void TransferEngineImpl::insertMemoryRegionLocked(const MemoryRegion& region) {

@@ -160,6 +160,7 @@ MultiTransport::BatchID MultiTransport::allocateBatchID(size_t batch_size) {
     batch_desc_set_[batch_desc->id] = batch_desc;
     batch_desc_lock_.unlock();
 #endif
+    trackLiveBatch(batch_desc->id);
     return batch_desc->id;
 }
 
@@ -252,6 +253,7 @@ Status MultiTransport::tryFreeBatchID(
             "BatchID cannot be freed until completion callbacks are "
             "quiescent");
     }
+    untrackLiveBatch(batch_id);
     // The queue holds its own nodes, so the descriptor can be deleted once
     // no callback is still inside it. suppressCompletion keeps a published
     // id out of a later drain.
@@ -634,55 +636,103 @@ Status MultiTransport::submitTransfer(
     if (!select_status.ok()) return select_status;
 
     if (entries.empty()) return Status::OK();
-    auto& task_list = batch_desc.task_list;
-    const bool all_counter = std::all_of(
-        transports.begin(), transports.end(),
-        [](Transport* t) { return t->supportsBatchCompletionCounter(); });
-    if (batch_desc.event_enabled && !all_counter) {
-        return Status::CompletionNotificationUnsupported(
-            "event-enabled batch requires a transport that publishes "
-            "completion without foreground polling");
-    }
-    batch_desc.counter_eligible =
-        (task_list.empty() || batch_desc.counter_eligible) && all_counter;
-    batch_desc.status_cached.store(false, std::memory_order_relaxed);
-    batch_desc.is_finished.store(false, std::memory_order_relaxed);
-    batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
 
-    task_list.reserve(task_list.size() + entries.size());
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
-    if (task_sizes) task_sizes->reserve(entries.size());
-    for (size_t i = 0; i < entries.size();) {
-        size_t count = 1;
-        const auto group_id = entries[i].task_group_id;
-        if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
-            transports[i]->supportsGroupedScatter()) {
-            while (i + count < entries.size() &&
-                   entries[i + count].task_group_id == group_id &&
-                   entries[i + count].opcode == entries[i].opcode &&
-                   transports[i + count] == transports[i])
-                ++count;
+    auto publish = [&]() -> Status {
+        // Publishing stays set until spans are installed, so a concurrent
+        // unregister treats this batch as busy instead of reading task_list
+        // while it grows. Under submit_admission_ this runs while TE holds a
+        // shared_lock so releasing cannot observe idle mid-admit.
+        beginQuiescePublish(batch_id);
+        auto& task_list = batch_desc.task_list;
+        const bool all_counter = std::all_of(
+            transports.begin(), transports.end(),
+            [](Transport* t) { return t->supportsBatchCompletionCounter(); });
+        if (batch_desc.event_enabled && !all_counter) {
+            cancelQuiescePublish(batch_id);
+            return Status::CompletionNotificationUnsupported(
+                "event-enabled batch requires a transport that publishes "
+                "completion without foreground polling");
         }
-        auto& task = task_list.emplace_back();
-        task.batch_id = batch_id;
-        task.transport_ = transports[i];
+        batch_desc.counter_eligible =
+            (task_list.empty() || batch_desc.counter_eligible) && all_counter;
+        batch_desc.status_cached.store(false, std::memory_order_relaxed);
+        batch_desc.is_finished.store(false, std::memory_order_relaxed);
+        batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
+
+        const size_t task_base = task_list.size();
+        task_list.reserve(task_list.size() + entries.size());
+        submit_tasks.clear();
+        if (task_sizes) task_sizes->reserve(entries.size());
+        for (size_t i = 0; i < entries.size();) {
+            size_t count = 1;
+            const auto group_id = entries[i].task_group_id;
+            if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
+                transports[i]->supportsGroupedScatter()) {
+                while (i + count < entries.size() &&
+                       entries[i + count].task_group_id == group_id &&
+                       entries[i + count].opcode == entries[i].opcode &&
+                       transports[i + count] == transports[i])
+                    ++count;
+            }
+            auto& task = task_list.emplace_back();
+            task.batch_id = batch_id;
+            task.transport_ = transports[i];
 #ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
+            task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
 #else
-        task.request = &entries[i];
+            task.request = &entries[i];
 #endif
-        task.request_count = count;
-        if (transports[i]->supportsBatchCompletionCounter())
-            Transport::Slice::unsealTaskSubmission(&task);
+            task.request_count = count;
+            if (transports[i]->supportsBatchCompletionCounter())
+                Transport::Slice::unsealTaskSubmission(&task);
 #ifdef USE_EVENT_DRIVEN_COMPLETION
-        if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
+            if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
 #endif
-        recordTaskStart(task, entries[i]);
-        submit_tasks[transports[i]].push_back(&task);
-        if (task_sizes) task_sizes->push_back(count);
-        i += count;
+            recordTaskStart(task, entries[i]);
+            submit_tasks[transports[i]].push_back(&task);
+            if (task_sizes) task_sizes->push_back(count);
+            i += count;
+        }
+        {
+            constexpr size_t kInlineSpans = 4;
+            BatchDesc::QuiesceSpan inline_spans[kInlineSpans];
+            std::vector<BatchDesc::QuiesceSpan> heap_spans;
+            size_t span_count = 0;
+            size_t req_i = 0;
+            for (size_t ti = task_base; ti < task_list.size(); ++ti) {
+                for (size_t k = 0; k < task_list[ti].request_count;
+                     ++k, ++req_i) {
+                    const auto& req = entries[req_i];
+                    BatchDesc::QuiesceSpan span{
+                        reinterpret_cast<uintptr_t>(req.source), req.length,
+                        ti};
+                    if (heap_spans.empty() && span_count < kInlineSpans) {
+                        inline_spans[span_count++] = span;
+                        continue;
+                    }
+                    if (heap_spans.empty()) {
+                        heap_spans.reserve(entries.size());
+                        heap_spans.insert(heap_spans.end(), inline_spans,
+                                          inline_spans + span_count);
+                    }
+                    heap_spans.push_back(span);
+                    span_count = heap_spans.size();
+                }
+            }
+            const BatchDesc::QuiesceSpan* published =
+                heap_spans.empty() ? inline_spans : heap_spans.data();
+            commitQuiesceSpans(batch_id, published, span_count);
+        }
+        return Status::OK();
+    };
+    {
+        Status pub =
+            submit_admission_ ? submit_admission_(entries, publish) : publish();
+        if (!pub.ok()) return pub;
     }
+    auto& task_list = batch_desc.task_list;
     if (task_sizes) batch_desc.batch_size = task_list.size();
     // Arm the completion latch before any submitTransferTask. A seal that
     // finishes inside submit can release tokens early; the extra +1 keeps
@@ -694,7 +744,11 @@ Status MultiTransport::submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
+        // Settle before seal: under USE_EVENT_DRIVEN_COMPLETION a seal can
+        // wake a waiter that frees the batch before this loop returns.
         for (auto* task : entry.second) {
+            __atomic_store_n(&task->quiesce_settled, static_cast<uint64_t>(1),
+                             __ATOMIC_RELEASE);
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
                  Transport::Slice::kCompletionSealBit) == 0)
                 Transport::Slice::sealTaskSubmission(task);
@@ -769,35 +823,75 @@ Status MultiTransport::mp_submitTransfer(
         transports.push_back(transport);
     }
 
-    batch_desc.counter_eligible = false;
-    batch_desc.status_cached.store(false, std::memory_order_relaxed);
-    batch_desc.is_finished.store(false, std::memory_order_relaxed);
-    batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
-    size_t task_id = batch_desc.task_list.size();
-    batch_desc.task_list.resize(task_id + entries.size());
-
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
-    for (size_t i = 0; i < entries.size(); ++i) {
-        auto& request = entries[i];
-        auto* transport = transports[i];
-        auto& task = batch_desc.task_list[task_id + i];
-        task.batch_id = batch_id;
-        task.transport_ = transport;
+    auto publish = [&]() -> Status {
+        beginQuiescePublish(batch_id);
+        batch_desc.counter_eligible = false;
+        batch_desc.status_cached.store(false, std::memory_order_relaxed);
+        batch_desc.is_finished.store(false, std::memory_order_relaxed);
+        batch_desc.finished_transfer_bytes.store(0, std::memory_order_relaxed);
+        size_t task_id = batch_desc.task_list.size();
+        const size_t task_base = task_id;
+        batch_desc.task_list.resize(task_id + entries.size());
+
+        submit_tasks.clear();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            auto& request = entries[i];
+            auto* transport = transports[i];
+            auto& task = batch_desc.task_list[task_id + i];
+            task.batch_id = batch_id;
+            task.transport_ = transport;
 #ifdef USE_ASCEND_HETEROGENEOUS
-        task.request = const_cast<Transport::TransferRequest*>(&request);
+            task.request = const_cast<Transport::TransferRequest*>(&request);
 #else
-        task.request = &request;
+            task.request = &request;
 #endif
-        if (transport->supportsBatchCompletionCounter())
-            Transport::Slice::unsealTaskSubmission(&task);
-        recordTaskStart(task, request);
-        submit_tasks[transport].push_back(&task);
+            if (transport->supportsBatchCompletionCounter())
+                Transport::Slice::unsealTaskSubmission(&task);
+            recordTaskStart(task, request);
+            submit_tasks[transport].push_back(&task);
+        }
+        {
+            constexpr size_t kInlineSpans = 4;
+            BatchDesc::QuiesceSpan inline_spans[kInlineSpans];
+            std::vector<BatchDesc::QuiesceSpan> heap_spans;
+            size_t span_count = 0;
+            size_t req_i = 0;
+            for (size_t ti = task_base; ti < batch_desc.task_list.size();
+                 ++ti) {
+                const auto& req = entries[req_i++];
+                BatchDesc::QuiesceSpan span{
+                    reinterpret_cast<uintptr_t>(req.source), req.length, ti};
+                if (heap_spans.empty() && span_count < kInlineSpans) {
+                    inline_spans[span_count++] = span;
+                    continue;
+                }
+                if (heap_spans.empty()) {
+                    heap_spans.reserve(entries.size());
+                    heap_spans.insert(heap_spans.end(), inline_spans,
+                                      inline_spans + span_count);
+                }
+                heap_spans.push_back(span);
+                span_count = heap_spans.size();
+            }
+            const BatchDesc::QuiesceSpan* published =
+                heap_spans.empty() ? inline_spans : heap_spans.data();
+            commitQuiesceSpans(batch_id, published, span_count);
+        }
+        return Status::OK();
+    };
+    {
+        Status pub =
+            submit_admission_ ? submit_admission_(entries, publish) : publish();
+        if (!pub.ok()) return pub;
     }
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
         for (auto* task : entry.second) {
+            __atomic_store_n(&task->quiesce_settled, static_cast<uint64_t>(1),
+                             __ATOMIC_RELEASE);
             if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
                  Transport::Slice::kCompletionSealBit) == 0)
                 Transport::Slice::sealTaskSubmission(task);
@@ -1526,6 +1620,137 @@ void* MultiTransport::getBaseAddr() {
     }
 #endif
     return 0;
+}
+
+void MultiTransport::trackLiveBatch(BatchID batch_id) {
+    auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
+    shard.batches.insert(batch_id);
+}
+
+void MultiTransport::untrackLiveBatch(BatchID batch_id) {
+    auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
+    shard.batches.erase(batch_id);
+}
+
+void MultiTransport::beginQuiescePublish(BatchID batch_id) {
+    auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
+    auto& batch_desc = *((BatchDesc*)(batch_id));
+    batch_desc.quiesce_publishing = true;
+}
+
+void MultiTransport::commitQuiesceSpans(BatchID batch_id,
+                                        const BatchDesc::QuiesceSpan* spans,
+                                        size_t span_count) {
+    auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
+    auto& batch_desc = *((BatchDesc*)(batch_id));
+    pruneSettledQuiesceSpans(batch_desc);
+    if (span_count > 0) {
+        auto& dst = batch_desc.quiesce_spans;
+        dst.insert(dst.end(), spans, spans + span_count);
+    }
+    batch_desc.quiesce_publishing = false;
+}
+
+bool MultiTransport::taskStillOnWire(const TransferTask& task) {
+    // Unsettled submit is always on-wire, even if an early watermark flush
+    // already completed every slice posted so far.
+    if (__atomic_load_n(&task.quiesce_settled, __ATOMIC_ACQUIRE) == 0)
+        return true;
+    const uint64_t posted =
+        __atomic_load_n(&task.slice_count, __ATOMIC_ACQUIRE);
+    if (posted == 0) return false;
+    const uint64_t ok =
+        __atomic_load_n(&task.success_slice_count, __ATOMIC_ACQUIRE);
+    const uint64_t bad =
+        __atomic_load_n(&task.failed_slice_count, __ATOMIC_ACQUIRE);
+    return ok + bad < posted;
+}
+
+void MultiTransport::pruneSettledQuiesceSpans(BatchDesc& batch_desc) {
+    auto& spans = batch_desc.quiesce_spans;
+    size_t keep = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto span = spans[i];
+        if (span.task_index >= batch_desc.task_list.size()) continue;
+        if (!taskStillOnWire(batch_desc.task_list[span.task_index])) continue;
+        spans[keep++] = span;
+    }
+    if (keep != spans.size()) spans.resize(keep);
+}
+
+void MultiTransport::settleQuiesceTasks(BatchID batch_id, size_t task_base) {
+    auto& batch_desc = *((BatchDesc*)(batch_id));
+    for (size_t ti = task_base; ti < batch_desc.task_list.size(); ++ti) {
+        __atomic_store_n(&batch_desc.task_list[ti].quiesce_settled,
+                         static_cast<uint64_t>(1), __ATOMIC_RELEASE);
+    }
+}
+
+void MultiTransport::cancelQuiescePublish(BatchID batch_id) {
+    auto& shard = live_batch_shards_[liveBatchShard(batch_id)];
+    std::unique_lock<std::shared_mutex> guard(shard.mu);
+    auto& batch_desc = *((BatchDesc*)(batch_id));
+    batch_desc.quiesce_publishing = false;
+}
+
+bool MultiTransport::memoryReferencedByBatch(BatchID batch_id, void* addr,
+                                             size_t length, bool prune) {
+    if (!batch_id || batch_id == (BatchID)ERR_MEMORY) return false;
+    auto& batch_desc = *((BatchDesc*)(batch_id));
+    // Caller holds this batch's shard lock. A submit in progress has not
+    // installed spans yet; treat it as busy so we never read a growing
+    // task_list or a caller-owned TransferRequest.
+    if (batch_desc.quiesce_publishing) return true;
+    if (prune) pruneSettledQuiesceSpans(batch_desc);
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t a1 = a0 + length;
+    for (const auto& span : batch_desc.quiesce_spans) {
+        if (span.task_index >= batch_desc.task_list.size()) continue;
+        const auto& task = batch_desc.task_list[span.task_index];
+        // Slice counters and quiesce_settled are only published with atomic
+        // builtins. is_finished is assigned from status polls; loading it
+        // here races those stores.
+        if (!taskStillOnWire(task)) continue;
+        const uintptr_t s1 = span.addr + span.length;
+        if (span.addr < a1 && a0 < s1) return true;
+    }
+    return false;
+}
+
+bool MultiTransport::memoryBusy(void* addr, size_t length) {
+    for (auto& shard : live_batch_shards_) {
+        std::unique_lock<std::shared_mutex> guard(shard.mu);
+        for (BatchID batch_id : shard.batches) {
+            if (memoryReferencedByBatch(batch_id, addr, length,
+                                        /*prune=*/true))
+                return true;
+        }
+    }
+    return false;
+}
+
+Status MultiTransport::waitMemoryIdle(void* addr, size_t length,
+                                      int64_t timeout_ms) {
+    if (!addr) return Status::InvalidArgument("addr is null");
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0));
+    for (;;) {
+        // Deferred batches stay in live_batch_shards_ until tryFreeBatchID
+        // untracks them immediately before delete, so memoryBusy covers them.
+        if (!memoryBusy(addr, length)) return Status::OK();
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Status::BatchBusy(
+                "unregisterLocalMemory blocked: transfers still reference "
+                "buffer");
+        }
+        deferred_cleanup_cv_.notify_one();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 }  // namespace mooncake
