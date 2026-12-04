@@ -44,6 +44,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     metadata/lease_eviction_index.cpp
     master_service.cpp
     promotion_candidate_tracker.cpp
+    promotion_manager.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
     weight_residency_planner.cpp
