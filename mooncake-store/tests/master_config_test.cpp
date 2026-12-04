@@ -9,17 +9,17 @@ namespace {
 
 TEST(RedisHaConfigTest, ReplicaCountSurvivesAllConfigAdapters) {
     MasterConfig master{};
-    EXPECT_EQ(0u, master.ha_redis_expected_replicas_per_shard);
+    EXPECT_EQ(0u, master.ha.redis_expected_replicas_per_shard);
     EXPECT_EQ(0u, MasterServiceConfigBuilder()
                       .build()
                       .ha_redis_expected_replicas_per_shard);
-    master.ha_redis_expected_replicas_per_shard = 2;
-    master.ha_backend_type = "redis";
-    master.ha_backend_connstring = "redis+cluster://localhost:6379";
+    master.ha.redis_expected_replicas_per_shard = 2;
+    master.ha.backend_type = "redis";
+    master.ha.backend_connstring = "redis+cluster://localhost:6379";
     MasterServiceSupervisorConfig supervisor(master);
-    EXPECT_EQ(2u, supervisor.ha_redis_expected_replicas_per_shard);
+    EXPECT_EQ(2u, supervisor.master.ha.redis_expected_replicas_per_shard);
     WrappedMasterServiceConfig wrapped(master, 0);
-    EXPECT_EQ(2u, wrapped.ha_redis_expected_replicas_per_shard);
+    EXPECT_EQ(2u, wrapped.master.ha.redis_expected_replicas_per_shard);
     auto service = MasterServiceConfigBuilder()
                        .set_ha_redis_expected_replicas_per_shard(2)
                        .build();
@@ -84,23 +84,23 @@ TEST(ClientLivenessConfigTest, LegacyBuilderSetterDefaultsBothWindows) {
 
 TEST(HALeaseTtlConfigTest, SupervisorConfigCarriesMasterConfigTtl) {
     MasterConfig master_config{};
-    master_config.ha_backend_type = "etcd";
+    master_config.ha.backend_type = "etcd";
     EXPECT_EQ(DEFAULT_MASTER_VIEW_LEASE_TTL_SEC,
-              master_config.ha_leader_lease_ttl_sec);
-    master_config.ha_leader_lease_ttl_sec = 17;
+              master_config.ha.leader_lease_ttl_sec);
+    master_config.ha.leader_lease_ttl_sec = 17;
 
     const MasterServiceSupervisorConfig supervisor_config(master_config);
 
-    EXPECT_EQ(17, supervisor_config.ha_leader_lease_ttl_sec);
+    EXPECT_EQ(17, supervisor_config.master.ha.leader_lease_ttl_sec);
 }
 
 TEST(OffloadConfigTest, ConfigSurvivesAdaptersAndValidates) {
     MasterConfig master{};
-    master.enable_offload = true;
-    master.offload_on_evict = true;
-    master.offload_force_evict = true;
-    master.offloading_queue_limit = 4096;
-    master.offload_cap_ratio = 0.25;
+    master.offload_and_promotion.offload.enable_offload = true;
+    master.offload_and_promotion.offload.offload_on_evict = true;
+    master.offload_and_promotion.offload.offload_force_evict = true;
+    master.offload_and_promotion.offload.offloading_queue_limit = 4096;
+    master.offload_and_promotion.offload.offload_cap_ratio = 0.25;
 
     WrappedMasterServiceConfig wrapped(master, 0);
     MasterServiceConfig service(wrapped);
@@ -160,7 +160,7 @@ TEST(OffloadConfigTest, ConfigSurvivesAdaptersAndValidates) {
     // Supervisor config validation rejects invalid offload knobs.
     {
         MasterConfig bad_master{};
-        bad_master.offload_cap_ratio = -0.1;
+        bad_master.offload_and_promotion.offload.offload_cap_ratio = -0.1;
         EXPECT_THROW((void)MasterServiceSupervisorConfig(bad_master),
                      std::invalid_argument);
     }

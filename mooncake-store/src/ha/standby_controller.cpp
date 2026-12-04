@@ -36,23 +36,24 @@ std::unique_ptr<HotStandbyService> CreateStandbyService(
         .verification_interval_sec = 30,
         .max_replication_lag_entries = 1000,
         .enable_verification = false,
-        .enable_snapshot_bootstrap = config.enable_oplog_snapshot,
+        .enable_snapshot_bootstrap = config.master.oplog.enable_snapshot,
         .enable_oplog_following = capabilities.has_oplog_following,
-        .oplog_poll_interval_ms = config.oplog_poll_interval_ms,
+        .oplog_poll_interval_ms = config.master.oplog.poll_interval_ms,
         .oplog_standby_max_batches_per_poll =
-            config.oplog_standby_max_batches_per_poll,
-        .batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec,
+            config.master.oplog.standby_max_batches_per_poll,
+        .batch_oplog_retry_timeout_sec =
+            config.master.oplog.batch_retry_timeout_sec,
         .ha_redis_expected_replicas_per_shard =
-            config.ha_redis_expected_replicas_per_shard,
+            config.master.ha.redis_expected_replicas_per_shard,
     });
 }
 
 StandbyRuntimeCapabilities BuildStandbyRuntimeCapabilities(
     const HABackendSpec& spec, const MasterServiceSupervisorConfig& config) {
     StandbyRuntimeCapabilities capabilities;
-    capabilities.has_snapshot_bootstrap = config.enable_oplog_snapshot;
+    capabilities.has_snapshot_bootstrap = config.master.oplog.enable_snapshot;
     capabilities.has_oplog_following =
-        config.enable_oplog && HaBackendSupportsOpLog(spec.type);
+        config.master.oplog.enable_oplog && HaBackendSupportsOpLog(spec.type);
     return capabilities;
 }
 
@@ -127,43 +128,44 @@ class CapabilityDrivenStandbyController final : public StandbyController {
           standby_service_(CreateStandbyService(config, capabilities_)),
           start_error_injector_(std::move(start_error_injector)),
           startup_cancelled_(std::move(startup_cancelled)) {
-        if (config_.enable_oplog_snapshot) {
+        if (config_.master.oplog.enable_snapshot) {
             try {
                 if (spec_.type != HABackendType::ETCD ||
                     !capabilities_.has_oplog_following ||
-                    config_.snapshot_chunk_object_count == 0) {
+                    config_.master.oplog.snapshot_chunk_object_count == 0) {
                     throw std::invalid_argument(
                         "batch snapshot requires etcd OpLog and positive chunk "
                         "count");
                 }
                 batch_backend_ = std::make_unique<EtcdHaKvBackend>();
                 auto type = ParseSnapshotObjectStoreType(
-                    config_.snapshot_object_store_type);
+                    config_.master.oplog.snapshot_object_store_type);
                 snapshot_object_store_ = SnapshotObjectStore::Create(type);
                 const std::string snapshot_root =
-                    BuildBatchOpLogSnapshotRoot(config_.cluster_id);
+                    BuildBatchOpLogSnapshotRoot(config_.master.ha.cluster_id);
                 if (snapshot_root.empty()) {
                     throw std::invalid_argument(
                         "batch OpLog snapshot requires a valid cluster_id");
                 }
                 standby_service_->SetBatchOpLogSnapshotProvider(
                     std::make_unique<BatchOpLogSnapshotProvider>(
-                        config_.cluster_id, *batch_backend_,
+                        config_.master.ha.cluster_id, *batch_backend_,
                         *snapshot_object_store_, snapshot_root,
-                        config_.oplog_standby_max_batches_per_poll,
+                        config_.master.oplog.standby_max_batches_per_poll,
                         std::chrono::milliseconds(
-                            std::max(config_.oplog_poll_interval_ms, 1)),
+                            std::max(config_.master.oplog.poll_interval_ms, 1)),
                         std::chrono::seconds(
-                            config_.batch_oplog_retry_timeout_sec)));
+                            config_.master.oplog.batch_retry_timeout_sec)));
                 batch_oplog_snapshot_coordinator_ =
                     std::make_unique<BatchOpLogSnapshotCoordinator>(
                         *standby_service_, *batch_backend_,
-                        *snapshot_object_store_, config_.cluster_id,
+                        *snapshot_object_store_, config_.master.ha.cluster_id,
                         BatchOpLogSnapshotCoordinatorConfig{
                             .snapshot_interval_seconds =
-                                config_.snapshot_interval_seconds,
+                                config_.master.oplog.snapshot_interval_seconds,
                             .chunk_object_count =
-                                config_.snapshot_chunk_object_count,
+                                config_.master.oplog
+                                    .snapshot_chunk_object_count,
                             .snapshot_root = snapshot_root,
                             .clock = {},
                         });
@@ -176,9 +178,9 @@ class CapabilityDrivenStandbyController final : public StandbyController {
 
         if (capabilities_.has_oplog_following) {
             standby_service_->SetOpLogBackendType(spec_.type);
-            oplog_connstring_ = config_.ha_backend_connstring.empty()
-                                    ? config_.etcd_endpoints
-                                    : config_.ha_backend_connstring;
+            oplog_connstring_ = config_.master.ha.backend_connstring.empty()
+                                    ? config_.master.ha.etcd_endpoints
+                                    : config_.master.ha.backend_connstring;
         }
 
         standby_service_->SetSyncStatusCallback(
@@ -230,7 +232,8 @@ class CapabilityDrivenStandbyController final : public StandbyController {
 
         ErrorCode err = standby_service_->Start(
             observed_leader.has_value() ? observed_leader->leader_address : "",
-            oplog_connstring_, config_.cluster_id, startup_cancelled_);
+            oplog_connstring_, config_.master.ha.cluster_id,
+            startup_cancelled_);
 
         {
             std::lock_guard<std::mutex> lock(state_mutex_);

@@ -2315,7 +2315,7 @@ TEST_F(MasterServiceTest, TenantScopedPutsAndRemovesUpdateGlobalKeyCount) {
 
 TEST_F(MasterServiceTest, MasterConfigParsesLocalFirstStrategy) {
     MasterConfig config{};
-    config.allocation_strategy = "local_first";
+    config.storage.allocation_strategy = AllocationStrategyType::LOCAL_FIRST;
 
     WrappedMasterServiceConfig wrapped_config(config, 0);
     MasterServiceConfig service_config(wrapped_config);
@@ -4205,9 +4205,9 @@ TEST_F(MasterServiceTest, WrappedRequestBoundaryPreservesTenantNormalization) {
     EXPECT_FALSE(empty.value());
 
     WrappedMasterServiceConfig single_tenant_config;
-    single_tenant_config.default_kv_lease_ttl = 100;
-    single_tenant_config.enable_metric_reporting = false;
-    single_tenant_config.enable_multi_tenants = false;
+    single_tenant_config.master.lease.default_kv_lease_ttl = 100;
+    single_tenant_config.master.metrics.bootstrap.enabled = false;
+    single_tenant_config.master.storage.enable_multi_tenants = false;
     WrappedMasterService single_tenant_service(single_tenant_config);
     auto invalid =
         single_tenant_service.ExistKey("missing-key", "_invalid-tenant");

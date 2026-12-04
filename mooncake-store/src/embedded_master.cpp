@@ -80,55 +80,59 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         http_metrics_port_ = admin_server_->port();
 
         WrappedMasterServiceConfig wms_cfg;
-        wms_cfg.default_kv_lease_ttl = default_kv_lease_ttl;
-        wms_cfg.default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
-        wms_cfg.allow_evict_soft_pinned_objects = true;
-        wms_cfg.enable_metric_reporting = false;
-        wms_cfg.enable_offload = config.enable_offload.has_value()
-                                     ? config.enable_offload.value()
-                                     : false;
-        wms_cfg.eviction_ratio = DEFAULT_EVICTION_RATIO;
-        wms_cfg.eviction_high_watermark_ratio =
+        wms_cfg.master.lease.default_kv_lease_ttl = default_kv_lease_ttl;
+        wms_cfg.master.lease.default_kv_soft_pin_ttl =
+            DEFAULT_KV_SOFT_PIN_TTL_MS;
+        wms_cfg.master.eviction.allow_evict_soft_pinned_objects = true;
+        wms_cfg.master.metrics.bootstrap.enabled = false;
+        wms_cfg.master.metrics.bootstrap.port =
+            static_cast<uint32_t>(http_metrics_port_);
+        wms_cfg.master.offload_and_promotion.offload.enable_offload =
+            config.enable_offload.has_value() ? config.enable_offload.value()
+                                              : false;
+        wms_cfg.master.eviction.eviction_ratio = DEFAULT_EVICTION_RATIO;
+        wms_cfg.master.eviction.eviction_high_watermark_ratio =
             config.eviction_high_watermark_ratio.has_value()
                 ? config.eviction_high_watermark_ratio.value()
                 : DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
         wms_cfg.view_version = 0;
-        wms_cfg.enable_ha = false;
-        wms_cfg.http_port = static_cast<uint16_t>(http_metrics_port_);
-        wms_cfg.cluster_id = DEFAULT_CLUSTER_ID;
-        wms_cfg.root_fs_dir = config.root_fs_dir.has_value()
-                                  ? config.root_fs_dir.value()
-                                  : DEFAULT_ROOT_FS_DIR;
-        wms_cfg.memory_allocator = BufferAllocatorType::OFFSET;
+        wms_cfg.master.ha.enable_ha = false;
+        wms_cfg.master.ha.cluster_id = DEFAULT_CLUSTER_ID;
+        wms_cfg.master.storage.root_fs_dir = config.root_fs_dir.has_value()
+                                                 ? config.root_fs_dir.value()
+                                                 : DEFAULT_ROOT_FS_DIR;
+        wms_cfg.master.storage.memory_allocator = BufferAllocatorType::OFFSET;
         if (config.enable_disk_eviction.has_value()) {
-            wms_cfg.enable_disk_eviction = config.enable_disk_eviction.value();
+            wms_cfg.master.storage.enable_disk_eviction =
+                config.enable_disk_eviction.value();
         }
         if (config.quota_bytes.has_value()) {
-            wms_cfg.quota_bytes = config.quota_bytes.value();
+            wms_cfg.master.storage.quota_bytes = config.quota_bytes.value();
         }
         if (config.enable_multi_tenants.has_value()) {
-            wms_cfg.enable_multi_tenants = config.enable_multi_tenants.value();
+            wms_cfg.master.storage.enable_multi_tenants =
+                config.enable_multi_tenants.value();
         }
         if (config.tenant_quota_connector_uri.has_value()) {
-            wms_cfg.tenant_quota_connector_uri =
+            wms_cfg.master.storage.tenant_quota_connector_uri =
                 config.tenant_quota_connector_uri.value();
         }
 
-        wms_cfg.enable_cxl =
+        wms_cfg.master.storage.enable_cxl =
             config.enable_cxl.has_value() ? config.enable_cxl.value() : false;
         if (config.cxl_path.has_value()) {
-            wms_cfg.cxl_path = config.cxl_path.value();
+            wms_cfg.master.storage.cxl_path = config.cxl_path.value();
         } else if (const char* cxl_path_env = std::getenv("MC_CXL_DEV_PATH")) {
-            wms_cfg.cxl_path = cxl_path_env;
+            wms_cfg.master.storage.cxl_path = cxl_path_env;
         }
 
         if (config.cxl_size.has_value()) {
-            wms_cfg.cxl_size = config.cxl_size.value();
+            wms_cfg.master.storage.cxl_size = config.cxl_size.value();
         } else if (const char* cxl_size_env = std::getenv("MC_CXL_DEV_SIZE")) {
             char* endptr = nullptr;
             unsigned long long val = std::strtoull(cxl_size_env, &endptr, 10);
             if (endptr != cxl_size_env && *endptr == '\0') {
-                wms_cfg.cxl_size = static_cast<size_t>(val);
+                wms_cfg.master.storage.cxl_size = static_cast<size_t>(val);
             }
         }
 

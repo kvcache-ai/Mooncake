@@ -256,9 +256,9 @@ class MasterAdminServerTest : public ::testing::Test {
 TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
     DfsAdminEnvironment env(true);
     WrappedMasterServiceConfig config;
-    config.default_kv_lease_ttl = 5000;
-    config.enable_metric_reporting = false;
-    config.client_active_ttl_sec = 3600;
+    config.master.lease.default_kv_lease_ttl = 5000;
+    config.master.metrics.bootstrap.enabled = false;
+    config.master.lease.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
@@ -303,9 +303,9 @@ TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
 TEST_F(MasterAdminServerTest, DfsExpansionKeepsHttpResponsiveAndDrainsOnStop) {
     DfsAdminEnvironment env(true);
     WrappedMasterServiceConfig config;
-    config.default_kv_lease_ttl = 5000;
-    config.enable_metric_reporting = false;
-    config.client_active_ttl_sec = 3600;
+    config.master.lease.default_kv_lease_ttl = 5000;
+    config.master.metrics.bootstrap.enabled = false;
+    config.master.lease.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
@@ -366,9 +366,9 @@ TEST_F(MasterAdminServerTest, DfsExpansionKeepsHttpResponsiveAndDrainsOnStop) {
 TEST_F(MasterAdminServerTest, DfsShardCountRejectsDisabledBackend) {
     DfsAdminEnvironment env(false);
     WrappedMasterServiceConfig config;
-    config.default_kv_lease_ttl = 5000;
-    config.enable_metric_reporting = false;
-    config.client_active_ttl_sec = 3600;
+    config.master.lease.default_kv_lease_ttl = 5000;
+    config.master.metrics.bootstrap.enabled = false;
+    config.master.lease.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);
@@ -769,11 +769,11 @@ TEST_F(MasterAdminServerTest, ServiceEndpointsReturn503WhenServiceUnavailable) {
 TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
     const std::string policy_path = WriteTenantQuotaPolicyForTest({});
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
-    svc_config.enable_multi_tenants = true;
-    svc_config.tenant_quota_connector_type = "file";
-    svc_config.tenant_quota_connector_uri = policy_path;
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
+    svc_config.master.storage.enable_multi_tenants = true;
+    svc_config.master.storage.tenant_quota_connector_type = "file";
+    svc_config.master.storage.tenant_quota_connector_uri = policy_path;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     Segment segment;
@@ -861,11 +861,11 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminLifecycleEndpoints) {
 TEST_F(MasterAdminServerTest, TenantQuotaAdminValidationErrors) {
     const std::string policy_path = WriteTenantQuotaPolicyForTest({});
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
-    svc_config.enable_multi_tenants = true;
-    svc_config.tenant_quota_connector_type = "file";
-    svc_config.tenant_quota_connector_uri = policy_path;
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
+    svc_config.master.storage.enable_multi_tenants = true;
+    svc_config.master.storage.tenant_quota_connector_type = "file";
+    svc_config.master.storage.tenant_quota_connector_uri = policy_path;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
@@ -907,9 +907,9 @@ TEST_F(MasterAdminServerTest, TenantQuotaAdminValidationErrors) {
 
 TEST_F(MasterAdminServerTest, TenantQuotaAdminDisabledModeReturns409) {
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
-    svc_config.enable_multi_tenants = false;
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
+    svc_config.master.storage.enable_multi_tenants = false;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
@@ -940,9 +940,9 @@ class MasterAdminServerWithServiceTest : public ::testing::Test {
 
     static void SetUpTestSuite() {
         WrappedMasterServiceConfig svc_config;
-        svc_config.default_kv_lease_ttl = 5000;
-        svc_config.enable_metric_reporting = false;
-        svc_config.client_active_ttl_sec =
+        svc_config.master.lease.default_kv_lease_ttl = 5000;
+        svc_config.master.metrics.bootstrap.enabled = false;
+        svc_config.master.lease.client_active_ttl_sec =
             3600;  // prevent client expiry in slow CI
         service_ = std::make_shared<WrappedMasterService>(svc_config);
 
@@ -1291,9 +1291,9 @@ TEST_F(MasterAdminServerWithServiceTest, CancelDrainJobSucceeds) {
 
 TEST_F(MasterAdminServerTest, CancelDrainJobReportsInFlightStatus) {
     WrappedMasterServiceConfig config;
-    config.default_kv_lease_ttl = 0;
-    config.enable_metric_reporting = false;
-    config.client_active_ttl_sec = 3600;
+    config.master.lease.default_kv_lease_ttl = 0;
+    config.master.metrics.bootstrap.enabled = false;
+    config.master.lease.client_active_ttl_sec = 3600;
     auto service = std::make_shared<WrappedMasterService>(config);
     const UUID source_client = generate_uuid();
     Segment source;
@@ -1580,8 +1580,8 @@ TEST_F(MasterAdminServerWithServiceTest, DrainJobFullLifecycle) {
 
 TEST_F(MasterAdminServerTest, ServiceUnavailableAfterDelegateCleared) {
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
@@ -1605,8 +1605,8 @@ TEST_F(MasterAdminServerTest, ServiceUnavailableAfterDelegateCleared) {
 
 TEST_F(MasterAdminServerTest, ServiceUnavailableAfterSetServiceAvailableFalse) {
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     int port = getFreeTcpPort();
@@ -1633,8 +1633,8 @@ TEST_F(MasterAdminServerTest, ServiceUnavailableAfterSetServiceAvailableFalse) {
 
 TEST_F(MasterAdminServerTest, MultipleSegmentsAndKeys) {
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     UUID client_id = generate_uuid();
@@ -1724,9 +1724,10 @@ TEST_F(MasterAdminServerTest, MultipleSegmentsAndKeys) {
 // values field stays present (empty array) for backward compatibility.
 TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     WrappedMasterServiceConfig svc_config;
-    svc_config.default_kv_lease_ttl = 5000;
-    svc_config.enable_metric_reporting = false;
-    svc_config.enable_offload = true;  // required to mount local-disk segments
+    svc_config.master.lease.default_kv_lease_ttl = 5000;
+    svc_config.master.metrics.bootstrap.enabled = false;
+    svc_config.master.offload_and_promotion.offload.enable_offload =
+        true;  // required to mount local-disk segments
     auto service = std::make_shared<WrappedMasterService>(svc_config);
 
     UUID client_id = generate_uuid();

@@ -128,6 +128,10 @@ class Environ {
         }
     }
 
+    // An unset or empty value returns `default_value` silently; an invalid
+    // value warns and returns `default_value`.
+    double GetDoubleOr(const char* name, double default_value) const;
+
     // Compatibility wrappers over Process() for configs that still read the
     // process environment directly. They keep the previous static API and
     // behavior and are removed once those configs accept an Environ.

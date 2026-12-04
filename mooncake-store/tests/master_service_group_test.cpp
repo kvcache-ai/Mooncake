@@ -451,8 +451,8 @@ TEST_F(MasterServiceTest,
 
 TEST_F(MasterServiceTest, WrappedBatchPutStartMixedGroupIdsPreservesOrder) {
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = 100;
-    service_config.enable_metric_reporting = false;
+    service_config.master.lease.default_kv_lease_ttl = 100;
+    service_config.master.metrics.bootstrap.enabled = false;
     WrappedMasterService service_(service_config);
 
     Segment segment = MakeSegment("wrapped_batch_group_segment");

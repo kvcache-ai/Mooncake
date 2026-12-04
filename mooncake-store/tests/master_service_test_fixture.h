@@ -302,15 +302,15 @@ class MasterServiceTest : public ::testing::Test {
     WrappedMasterServiceConfig MakeStrictWrappedConfig(
         const std::vector<std::string>& tenants) {
         WrappedMasterServiceConfig config;
-        config.default_kv_lease_ttl = 100;
-        config.enable_metric_reporting = false;
-        config.enable_multi_tenants = true;
-        config.tenant_quota_connector_type = "file";
+        config.master.lease.default_kv_lease_ttl = 100;
+        config.master.metrics.bootstrap.enabled = false;
+        config.master.storage.enable_multi_tenants = true;
+        config.master.storage.tenant_quota_connector_type = "file";
         std::map<std::string, uint64_t> tenant_quotas;
         for (const auto& tenant : tenants) {
             tenant_quotas.emplace(tenant, kStrictTenantQuotaBytes);
         }
-        config.tenant_quota_connector_uri =
+        config.master.storage.tenant_quota_connector_uri =
             WriteTenantPolicyFile(tenant_quotas);
         return config;
     }

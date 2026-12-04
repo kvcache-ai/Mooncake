@@ -36,13 +36,14 @@ class SoftPinRpcTest : public ::testing::Test {
             ASSERT_TRUE(output.good());
         }
         WrappedMasterServiceConfig config;
-        config.default_kv_lease_ttl = 0;
-        config.enable_metric_reporting = false;
-        config.enable_multi_tenants = true;
-        config.tenant_quota_connector_type = "file";
-        config.tenant_quota_connector_uri = policy_path_.string();
-        config.default_kv_soft_pin_ttl = 1000;
-        config.max_kv_soft_pin_ttl = 60000;
+        config.master.lease.default_kv_lease_ttl = 0;
+        config.master.metrics.bootstrap.enabled = false;
+        config.master.storage.enable_multi_tenants = true;
+        config.master.storage.tenant_quota_connector_type = "file";
+        config.master.storage.tenant_quota_connector_uri =
+            policy_path_.string();
+        config.master.lease.default_kv_soft_pin_ttl = 1000;
+        config.master.lease.max_kv_soft_pin_ttl = 60000;
         service_ = std::make_unique<WrappedMasterService>(config);
 
         const auto ports = getFreeTcpPorts(1);

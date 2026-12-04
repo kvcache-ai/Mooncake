@@ -165,8 +165,8 @@ TEST_F(MasterMetricsTest, BasicRequestTest) {
     auto& metrics = MasterMetricManager::instance();
     // Use a wrapped master service to test the metrics manager
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = default_kv_lease_ttl;
-    service_config.enable_metric_reporting = true;
+    service_config.master.lease.default_kv_lease_ttl = default_kv_lease_ttl;
+    service_config.master.metrics.bootstrap.enabled = true;
     WrappedMasterService service_(service_config);
 
     constexpr size_t kBufferAddress = 0x300000000;
@@ -328,8 +328,8 @@ TEST_F(MasterMetricsTest, ServiceTeardownReleasesSegmentCapacity) {
 
     {
         WrappedMasterServiceConfig service_config;
-        service_config.default_kv_lease_ttl = 100;
-        service_config.enable_metric_reporting = false;
+        service_config.master.lease.default_kv_lease_ttl = 100;
+        service_config.master.metrics.bootstrap.enabled = false;
         WrappedMasterService service(service_config);
         ASSERT_TRUE(service.MountSegment(segment, client_id).has_value());
         ASSERT_EQ(metrics.get_total_mem_capacity(),
@@ -399,8 +399,8 @@ TEST_F(MasterMetricsTest, CalcCacheStatsTest) {
         };
     // Use a wrapped master service to test the metrics manager
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = default_kv_lease_ttl;
-    service_config.enable_metric_reporting = true;
+    service_config.master.lease.default_kv_lease_ttl = default_kv_lease_ttl;
+    service_config.master.metrics.bootstrap.enabled = true;
     WrappedMasterService service_(service_config);
 
     constexpr size_t kBufferAddress = 0x300000000;
@@ -594,8 +594,8 @@ TEST_F(MasterMetricsTest, ProjectStorageUsageExposesDfsAllocatorGauges) {
 
 TEST_F(MasterMetricsTest, AdminServerRoutesServiceEndpointsWhenAvailable) {
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = 100;
-    service_config.enable_metric_reporting = false;
+    service_config.master.lease.default_kv_lease_ttl = 100;
+    service_config.master.metrics.bootstrap.enabled = false;
     auto service = std::make_shared<WrappedMasterService>(service_config);
 
     Segment segment;
@@ -703,7 +703,7 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     const uint64_t default_kv_lease_ttl = 100;
     auto& metrics = MasterMetricManager::instance();
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = default_kv_lease_ttl;
+    service_config.master.lease.default_kv_lease_ttl = default_kv_lease_ttl;
     WrappedMasterService service_(service_config);
 
     constexpr size_t kBufferAddress = 0x300000000;
@@ -924,7 +924,7 @@ TEST_F(MasterMetricsTest, PutStartReplicaAllocationFailureMetric) {
     const uint64_t default_kv_lease_ttl = 100;
     auto& metrics = MasterMetricManager::instance();
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = default_kv_lease_ttl;
+    service_config.master.lease.default_kv_lease_ttl = default_kv_lease_ttl;
     WrappedMasterService service_(service_config);
 
     const int64_t allocation_failures_before =
@@ -1013,9 +1013,9 @@ TEST_F(MasterMetricsTest, SsdOffloadCacheHitAndTotalConsistent) {
     using CacheHitStat = MasterMetricManager::CacheHitStat;
 
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = 100;
-    service_config.enable_offload = true;
-    service_config.enable_metric_reporting = true;
+    service_config.master.lease.default_kv_lease_ttl = 100;
+    service_config.master.offload_and_promotion.offload.enable_offload = true;
+    service_config.master.metrics.bootstrap.enabled = true;
     WrappedMasterService service_(service_config);
 
     constexpr size_t kBufferAddress = 0x300000000;
@@ -1264,8 +1264,8 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
             SCOPED_TRACE(::testing::Message()
                          << "v=" << verbosity << ", same_node=" << same_node);
             WrappedMasterServiceConfig service_config;
-            service_config.default_kv_lease_ttl = 100;
-            service_config.enable_metric_reporting = false;
+            service_config.master.lease.default_kv_lease_ttl = 100;
+            service_config.master.metrics.bootstrap.enabled = false;
             WrappedMasterService service(service_config);
             const auto client_id = generate_uuid();
             Segment segment;
@@ -1376,7 +1376,7 @@ TEST_F(MasterMetricsTest, KeyGroupMetrics) {
     auto& metrics = MasterMetricManager::instance();
     metrics.configure_key_groups("state:suffix:_state,kv:suffix:_k");
     WrappedMasterServiceConfig service_config;
-    service_config.default_kv_lease_ttl = 100;
+    service_config.master.lease.default_kv_lease_ttl = 100;
     WrappedMasterService service_(service_config);
 
     Segment segment;
