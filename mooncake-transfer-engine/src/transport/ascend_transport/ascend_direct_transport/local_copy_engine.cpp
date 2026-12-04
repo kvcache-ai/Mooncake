@@ -183,15 +183,27 @@ int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
     transfer_timeout_ = transfer_timeout;
     const auto* backend = std::getenv("MC_ASCEND_LOCAL_COPY_BACKEND");
     const auto* test_copy = std::getenv("MC_TEST_COPY");
+    const std::string_view backend_sv =
+        backend != nullptr ? std::string_view(backend) : std::string_view{};
     const bool force_stream =
-        (backend != nullptr && std::string_view(backend) == "stream") ||
+        (backend_sv == "stream") ||
         (test_copy != nullptr && std::string_view(test_copy) == "1");
+    const bool force_hixl = (backend_sv == "hixl");
+    const bool force_hal_batch = (backend_sv == "hal_batch");
+    const bool force_hal =
+        (backend_sv == "hal" || backend_sv == "hal_ubdma" || force_hal_batch);
     use_adxl_local_copy_ = !force_stream && adxl_engine_ != nullptr &&
         adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY);
-    // One engine keeps its streams ready for the first copy unless ADXL
-    // LocalCopy handles device copies. A process with several engines creates
-    // its six streams lazily on the first copy that needs them.
-    const bool lazy_streams = (local_engine_count > 1) || use_adxl_local_copy_;
+    const bool want_hal =
+        !force_stream && !force_hixl && (force_hal || use_adxl_local_copy_);
+    hal_copy_mode_ =
+        force_hal_batch ? HalCopyMode::kHalBatch : HalCopyMode::kUbDma;
+    use_hal_local_copy_.store(want_hal, std::memory_order_relaxed);
+    // One engine keeps its streams ready for the first copy unless HAL or
+    // ADXL LocalCopy handles device copies. A process with several engines
+    // creates its six streams lazily on the first copy that needs them.
+    const bool lazy_streams = (local_engine_count > 1) || want_hal ||
+                              use_adxl_local_copy_;
     ContextGuard guard(context_);
     if (!guard.ok()) {
         return -1;
@@ -232,6 +244,8 @@ void LocalCopyEngine::Finalize() {
     task_runner_ = nullptr;
     adxl_engine_ = nullptr;
     device_id_ = -1;
+    use_hal_local_copy_.store(false, std::memory_order_relaxed);
+    hal_local_copy_.Finalize();
     use_adxl_local_copy_ = false;
     // Abort and destroy the streams before releasing the flags: a stream that
     // is still running may still be writing its group's host flag, and freeing
@@ -494,34 +508,66 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
                 << " opcode=" << static_cast<int>(opcode);
     }
 
-    if (use_adxl_local_copy_ && device_id_ >= 0 &&
-        (kind == ACL_MEMCPY_HOST_TO_DEVICE ||
-         kind == ACL_MEMCPY_DEVICE_TO_HOST)) {
+    if ((kind == ACL_MEMCPY_HOST_TO_DEVICE ||
+         kind == ACL_MEMCPY_DEVICE_TO_HOST) &&
+        device_id_ >= 0) {
         const auto adxl_dir = (kind == ACL_MEMCPY_HOST_TO_DEVICE)
                                   ? adxl::LOCAL_COPY_H2D
                                   : adxl::LOCAL_COPY_D2H;
         const auto adxl_op =
             (opcode == TransferRequest::READ) ? adxl::READ : adxl::WRITE;
-        const auto status = adxl_engine_->LocalCopySync(
-            device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_);
-        if (status == adxl::SUCCESS) {
-            for (auto* slice : slice_list) {
-                slice->markSuccess();
+
+        if (use_hal_local_copy_.load(std::memory_order_relaxed)) {
+            const auto hal_status = hal_local_copy_.CopySync(
+                device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_,
+                hal_copy_mode_);
+            if (hal_status == HalCopyStatus::kSuccess) {
+                for (auto* slice : slice_list) {
+                    slice->markSuccess();
+                }
+                VLOG(1) << "LocalCopy backend="
+                        << (hal_copy_mode_ == HalCopyMode::kHalBatch
+                                ? "hal_batch"
+                                : "hal_ubdma")
+                        << " device=" << device_id_
+                        << " dir=" << static_cast<uint32_t>(adxl_dir)
+                        << " ops=" << op_descs.size();
+                return;
             }
-            VLOG(1) << "LocalCopy backend=hixl_sync device=" << device_id_
-                    << " dir=" << static_cast<uint32_t>(adxl_dir)
-                    << " kind=" << static_cast<int>(kind)
-                    << " ops=" << op_descs.size();
-            return;
-        }
-        if (status != adxl::UNSUPPORTED) {
-            LOG(ERROR) << "ADXL LocalCopySync failed with status=" << status;
-            for (auto* slice : slice_list) {
-                slice->markFailed();
+            if (hal_status != HalCopyStatus::kUnsupported) {
+                LOG(ERROR) << "HAL LocalCopy failed";
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
             }
-            return;
+            use_hal_local_copy_.store(false, std::memory_order_relaxed);
+            VLOG(1) << "HAL LocalCopy unsupported, falling back";
         }
-        VLOG(1) << "ADXL LocalCopySync unsupported, using native streams";
+
+        if (use_adxl_local_copy_) {
+            const auto status = adxl_engine_->LocalCopySync(
+                device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_);
+            if (status == adxl::SUCCESS) {
+                for (auto* slice : slice_list) {
+                    slice->markSuccess();
+                }
+                VLOG(1) << "LocalCopy backend=hixl_sync device=" << device_id_
+                        << " dir=" << static_cast<uint32_t>(adxl_dir)
+                        << " kind=" << static_cast<int>(kind)
+                        << " ops=" << op_descs.size();
+                return;
+            }
+            if (status != adxl::UNSUPPORTED) {
+                LOG(ERROR) << "ADXL LocalCopySync failed with status="
+                           << status;
+                for (auto* slice : slice_list) {
+                    slice->markFailed();
+                }
+                return;
+            }
+            VLOG(1) << "ADXL LocalCopySync unsupported, using native streams";
+        }
     }
     if (kind == ACL_MEMCPY_HOST_TO_HOST || kind == ACL_MEMCPY_DEFAULT) {
         CopyWithSync(opcode, slice_list, dest_addrs, kind);
