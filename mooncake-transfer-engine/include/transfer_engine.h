@@ -189,10 +189,43 @@ class TransferEngine {
     // expose neighbouring bytes must register the whole hugepage-aligned
     // mapping itself (whose sub-ranges it then owns exclusively) rather than
     // passing a sub-view.
+    //
+    // require_remote_export (TENT only) makes the registration fail unless the
+    // range is published as a fabric export: no silent degradation to a
+    // local-only buffer. The range is pinned to MNNVL, the only transport that
+    // exports; every other registration keeps its normal routing. Removal of
+    // such a range is staged: the range is drained first and a failed cleanup
+    // is retried before the memory may be freed.
+    //
+    // This five-argument form is the long-standing exported symbol and stays
+    // binary compatible: an already built native consumer keeps resolving it.
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
                             bool update_metadata = true);
+
+    // Remote-export registration. allocation_base/allocation_length describe
+    // the VMM mapping that contains [addr, addr + length) as recorded by the
+    // allocator that created it; pass zero for both to let the transport
+    // discover the extent through the driver. A caller-owned HOST_NUMA VMM
+    // mapping needs the recorded extent because cuMemGetAddressRange may not
+    // report it.
+    int registerLocalMemory(void* addr, size_t length,
+                            const std::string& location, bool remote_accessible,
+                            bool update_metadata, bool require_remote_export,
+                            uint64_t allocation_base, size_t allocation_length);
+
+    // No new submissions may race quiesce/unregister/free. Requests still
+    // waiting in the dispatcher queue are canceled rather than drained, and
+    // every transport is quiesced, which is permanent for TCP and RDMA. Only
+    // use it while tearing the engine down.
+    int quiesce();
+
+    // Drain only [addr, addr + length) for a live segment unmount: requests
+    // touching the range are rejected, queued work for it is canceled, and
+    // only the transport carrying it is drained. Other segments keep
+    // transferring.
+    int drainLocalMemoryRange(void* addr, size_t length);
 
     // Allocate shared memory that ShmTransport can export to same-host peers.
     // Requires ShmTransport (MC_FORCE_SHM=1 or installTransport("shm")).

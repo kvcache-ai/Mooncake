@@ -216,6 +216,12 @@ Status TransferEngine::unmapRemoteMemory(SegmentID peer, void* gva,
     return impl_->unmapRemoteMemory(peer, gva, type);
 }
 
+Status TransferEngine::quiesce() { return impl_->quiesce(); }
+
+Status TransferEngine::drainLocalMemoryRange(void* addr, size_t length) {
+    return impl_->drainLocalMemoryRange(addr, length);
+}
+
 Status TransferEngine::registerLocalMemory(void* addr, size_t size,
                                            Permission permission) {
     return impl_->registerLocalMemory({addr}, {size}, permission);
