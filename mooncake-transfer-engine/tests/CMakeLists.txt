@@ -8,6 +8,14 @@ if(USE_TENT)
 endif()
 add_test(NAME batch_submit_test COMMAND batch_submit_test)
 
+# Barex request planning is header-only and free of the accl_barex SDK, so it
+# is built even when USE_BAREX is off.
+add_executable(barex_planning_test ${WORKSPACE}/barex_planning_test.cpp)
+target_include_directories(barex_planning_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(barex_planning_test PRIVATE gtest gtest_main pthread)
+add_test(NAME barex_planning_test COMMAND barex_planning_test)
+
 if(MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL)
   add_executable(task_congestion_observation_test
                  ${WORKSPACE}/task_congestion_observation_test.cpp)

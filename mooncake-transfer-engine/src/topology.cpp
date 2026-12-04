@@ -796,10 +796,14 @@ static std::vector<TopologyEntry> discoverNeuronTopology(
 
 Topology::Topology() {
     auto str = getenv("MC_PATH_ROUNDROBIN");
-    if (str && (strcmp(str, "1") == 0 || strcasecmp(str, "true") == 0)) {
-        use_round_robin_ = true;
-    } else {
+    if (str && (strcmp(str, "0") == 0 || strcasecmp(str, "false") == 0)) {
+        // Explicitly disabled via env var
         use_round_robin_ = false;
+    } else {
+        // Round-robin is ON by default so that equally-ranked NICs share the
+        // load instead of one device taking every transfer.
+        // Set MC_PATH_ROUNDROBIN=0 to fall back to random selection.
+        use_round_robin_ = true;
     }
 }
 
