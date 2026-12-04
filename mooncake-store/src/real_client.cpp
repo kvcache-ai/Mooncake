@@ -1512,8 +1512,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 return tl::unexpected(ErrorCode::INVALID_PARAMS);
             }
             const size_t mount_size =
-                egm_config.enabled || !split_limit.has_value() ? mapped_size
-                                                               : segment_size;
+                egm_config.enabled || !split_limit.has_value()
+                    ? mapped_size
+                    : std::min(mapped_size, segment_size);
             current_glbseg_size += mount_size;
             LOG(INFO) << "Mounting segment: " << mount_size << " bytes, "
                       << current_glbseg_size << " of " << total_glbseg_size;
