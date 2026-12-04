@@ -1623,6 +1623,55 @@ impl PyMooncakeDistributedStore {
         }
     }
 
+    pub(crate) fn upsert_tensor_bytes(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+    ) -> PyResult<i32> {
+        let policy = replication_policy(replica_count, None, None, None, None, true, false, false);
+        match self.backend_ref()? {
+            StoreBackend::Dummy(dummy) => run_without_gil(move || {
+                let status = dummy.remove(key, tenant, true)?;
+                if status != 0 {
+                    return Ok(status);
+                }
+                dummy.put(key, &value, tenant, policy.as_ref())
+            })
+            .map_err(store_error_to_py),
+            StoreBackend::Real(dispatcher) => {
+                let key = key.to_string();
+                let tenant = tenant.map(str::to_string);
+                let cache_key = key.clone();
+                let cache_tenant = tenant.clone();
+                let scope = dispatcher.object_scope(tenant);
+                run_without_gil(move || {
+                    dispatcher.run(move |client| {
+                        let buffers = [value.as_slice()];
+                        let mut request =
+                            MultiBufferPutRequest::new(&key, &buffers).tenant(scope.tenant());
+                        if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
+                            request = request.domain(scope.domain());
+                        }
+                        if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
+                            request = request.object_set(scope.object_set());
+                        }
+                        if let Some(policy) = policy {
+                            request = request.replication(policy);
+                        }
+                        client
+                            .batch_upsert_from_multi_buffers(&[request])
+                            .map(|_| ())
+                    })
+                })
+                .map_err(store_error_to_py)?;
+                dispatcher.invalidate_key(cache_key, cache_tenant);
+                Ok(0)
+            }
+        }
+    }
+
     pub(crate) fn get_bytes_internal(&self, key: &str, tenant: Option<&str>) -> PyResult<Vec<u8>> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
@@ -2315,6 +2364,7 @@ mod tests {
 
     #[test]
     fn raw_tp_upsert_replaces_the_storage_route() {
+        init_python();
         let metadata = Arc::new(InMemoryMetadataBackend::new());
         let mut store = build_real_store_with_dispatcher_scope_and_metadata(
             "raw-tp-upsert",
