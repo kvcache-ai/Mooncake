@@ -182,26 +182,16 @@ class DynamicReplicationTest : public ::testing::Test {
         accessor.Get().put_start_time += std::chrono::milliseconds(1);
     }
 
-    // True when the object still carries dynamic-replication state: its own
-    // pending task or cooldown, or the replica-action lease the caller names
-    // by the proposal id it submitted.
+    // Inspect controller-owned state even after the publication is gone.
     bool HasDynamicState(MasterService& service, const std::string& key,
                          const UUID& proposal_id) const {
         const bool has_lease =
             MasterServiceTestPeer::FindDynamicReplicationLease(
                 service, TenantId::Default(), proposal_id)
                 .has_value();
-        MasterServiceTestPeer::MetadataAccessorRW accessor(
-            &service,
-            MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
-        // A torn-down object keeps neither, so only a lease can outlive it.
-        if (!accessor.Exists()) {
-            return has_lease;
-        }
-        const auto& state = accessor.GetState();
-        return state.dynamic_replication_pending() ||
-               state.dynamic_replication_cooldown() !=
-                   std::chrono::steady_clock::time_point{} ||
+        return MasterServiceTestPeer::HasAdmission(
+                   MasterServiceTestPeer::DynamicReplication(service),
+                   TenantId::Default(), key) ||
                has_lease;
     }
 
@@ -228,8 +218,8 @@ class DynamicReplicationTest : public ::testing::Test {
             &service,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(accessor.Exists());
-        MasterServiceTestPeer(service).ClearDynamicReplicationStateForKey(
-            TenantId::Default(), key, accessor.GetState());
+        MasterServiceTestPeer::DynamicReplication(service).ClearPendingLocked(
+            TenantId::Default(), key);
     }
 
     void DiscardExpiredProcessingReplicas(MasterService& service) const {
@@ -277,9 +267,9 @@ class DynamicReplicationTest : public ::testing::Test {
             &service,
             MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
         ASSERT_TRUE(accessor.Exists());
-        auto* pending = accessor.GetState().dynamic_replication_pending();
-        ASSERT_NE(pending, nullptr) << "the object carries no pending proposal";
-        pending->expire_at_ms_epoch = 1;
+        MasterServiceTestPeer::ExpirePending(
+            MasterServiceTestPeer::DynamicReplication(service),
+            TenantId::Default(), key);
     }
 };
 
@@ -1030,6 +1020,25 @@ TEST_F(DynamicReplicationTest, CleanupFailsTheTaskOfAnExpiredPendingProposal) {
     auto task = service.QueryTask(lease->task_id);
     ASSERT_TRUE(task.has_value());
     EXPECT_EQ(task->status, TaskStatus::FAILED);
+}
+
+TEST_F(DynamicReplicationTest, RemoveDropsPendingAdmissionBeforeKeyReuse) {
+    MasterServiceConfig config;
+    config.dynamic_replication_mode = "enforce";
+    config.dynamic_replication_max_memory_replicas = 2;
+    MasterService service(config);
+    const auto source = PrepareSegment(service, "source", 0xf00000000);
+    const auto target = PrepareSegment(service, "target", 0x1000000000);
+    const std::string key = "reused";
+    PutObject(service, source.client_id, key, source.segment_name);
+    auto lease = MasterServiceTestPeer(service).SubmitReplicaActionProposal(
+        BuildProposal(service, key, target.segment_name));
+    ASSERT_TRUE(lease);
+    ASSERT_TRUE(service.Remove(key, TenantId::Default(), true));
+    EXPECT_FALSE(HasDynamicState(service, key, lease->proposal_id));
+    PutObject(service, source.client_id, key, source.segment_name);
+    EXPECT_TRUE(MasterServiceTestPeer(service).SubmitReplicaActionProposal(
+        BuildProposal(service, key, target.segment_name)));
 }
 
 TEST_F(DynamicReplicationTest, EvictedDynamicReplicaBlocksImmediateRecreate) {

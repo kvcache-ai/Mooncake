@@ -39,14 +39,13 @@ DynamicReplicationController::Plan MakePlan() {
 // Issues and commits a lease for `key` the way a proposal does, leaving the
 // object with a pending task bound to `task_id`.
 ReplicaActionLease Admit(DynamicReplicationController& controller,
-                         route::ObjectState& state, const std::string& key,
-                         uint64_t version_epoch = 7) {
+                         const std::string& key, uint64_t version_epoch = 7) {
     const auto proposal = MakeProposal(key);
     auto lease = controller.IssueLeaseLocked(
-        state, kTenant, key, proposal, MakePlan(), version_epoch,
+        kTenant, key, proposal, MakePlan(), version_epoch,
         DynamicReplicationController::NowMs());
     lease.task_id = generate_uuid();
-    controller.CommitLeaseLocked(state, kTenant, key, lease);
+    controller.CommitLeaseLocked(kTenant, key, lease);
     return lease;
 }
 
@@ -115,16 +114,16 @@ TEST(DynamicReplicationControllerTest, ValidateProposalChecksShape) {
 
 TEST(DynamicReplicationControllerTest, CommitFilesTheLeaseAndStartsCooldown) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
-    const auto lease = Admit(controller, state, "key");
+    const auto lease = Admit(controller, "key");
 
-    ASSERT_TRUE(state.dynamic_replication_pending());
-    EXPECT_EQ(state.dynamic_replication_pending()->lease_id, lease.lease_id);
-    EXPECT_EQ(state.dynamic_replication_pending()->task_id, lease.task_id);
-    EXPECT_FALSE(state.HasWorkInFlight());
+    const auto pending =
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key");
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(pending->lease_id, lease.lease_id);
+    EXPECT_EQ(pending->task_id, lease.task_id);
     EXPECT_TRUE(Indexed(controller, "key"));
-    EXPECT_TRUE(controller.HasPendingLocked(kTenant, "key", state));
-    EXPECT_EQ(controller.CheckCooldownLocked(state).error(),
+    EXPECT_TRUE(controller.HasPendingLocked(kTenant, "key"));
+    EXPECT_EQ(controller.CheckCooldownLocked(kTenant, "key").error(),
               ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 
     const auto filed = controller.FindLease(kTenant, lease.proposal_id);
@@ -133,19 +132,26 @@ TEST(DynamicReplicationControllerTest, CommitFilesTheLeaseAndStartsCooldown) {
 }
 
 TEST(DynamicReplicationControllerTest,
-     CheckingExpiredCooldownReleasesIdleState) {
+     SweepReclaimsConsumedAdmissionAfterCooldown) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
-    state.SetDynamicReplicationCooldown(std::chrono::steady_clock::now());
-    ASSERT_TRUE(state.HasTaskFields());
-    EXPECT_TRUE(controller.CheckCooldownLocked(state));
-    EXPECT_FALSE(state.HasTaskFields());
+    Admit(controller, "key");
+    ObjectMetadata metadata(UUID{}, std::chrono::system_clock::now(), 0,
+                            std::vector<Replica>{}, std::nullopt, false,
+                            ObjectDataType::KVCACHE);
+    controller.RegisterCopyStartLocked(metadata, kTenant, "key", "source", 7,
+                                       {}, {});
+    EXPECT_FALSE(Indexed(controller, "key"));
+    EXPECT_FALSE(controller.CheckCooldownLocked(kTenant, "key"));
+    test::MasterServiceTestPeer::ExpireCooldown(controller, kTenant, "key");
+    controller.EraseExpiredLeases(std::chrono::system_clock::now());
+    EXPECT_TRUE(controller.CheckCooldownLocked(kTenant, "key"));
+    EXPECT_FALSE(
+        test::MasterServiceTestPeer::HasAdmission(controller, kTenant, "key"));
 }
 
 TEST(DynamicReplicationControllerTest, ReusesTheLeaseOfTheSameRequestOnly) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
-    const auto lease = Admit(controller, state, "key");
+    const auto lease = Admit(controller, "key");
     const int64_t now_ms = DynamicReplicationController::NowMs();
 
     auto retry = MakeProposal("key");
@@ -170,13 +176,13 @@ TEST(DynamicReplicationControllerTest, ReusesTheLeaseOfTheSameRequestOnly) {
 
 TEST(DynamicReplicationControllerTest, ClearDropsPendingCooldownLeaseAndIndex) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
-    const auto lease = Admit(controller, state, "key");
+    const auto lease = Admit(controller, "key");
 
-    controller.ClearPendingLocked(kTenant, "key", state);
+    controller.ClearPendingLocked(kTenant, "key");
 
-    EXPECT_FALSE(state.dynamic_replication_pending());
-    EXPECT_TRUE(controller.CheckCooldownLocked(state));
+    EXPECT_FALSE(
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key"));
+    EXPECT_TRUE(controller.CheckCooldownLocked(kTenant, "key"));
     EXPECT_FALSE(controller.FindLease(kTenant, lease.proposal_id).has_value());
     EXPECT_FALSE(Indexed(controller, "key"));
 }
@@ -190,26 +196,22 @@ TEST(DynamicReplicationControllerTest, TenantLeaseTableGoesWithItsLastLease) {
     EXPECT_FALSE(has_table());
 
     // Retracted by object teardown.
-    route::ObjectState first;
-    route::ObjectState second;
-    Admit(controller, first, "first");
-    Admit(controller, second, "second");
+    Admit(controller, "first");
+    Admit(controller, "second");
     controller.EraseLeasesForObject(kTenant, "first");
     EXPECT_TRUE(has_table());
     controller.EraseLeasesForObject(kTenant, "second");
     EXPECT_FALSE(has_table());
 
     // Expired by the sweep.
-    route::ObjectState swept;
-    Admit(controller, swept, "swept");
+    Admit(controller, "swept");
     EXPECT_TRUE(has_table());
     controller.EraseExpiredLeases(std::chrono::system_clock::now() +
                                   std::chrono::hours(1));
     EXPECT_FALSE(has_table());
 
     // Dropped by a retry that finds it past its deadline.
-    route::ObjectState retried;
-    const auto lease = Admit(controller, retried, "retried");
+    const auto lease = Admit(controller, "retried");
     auto retry = MakeProposal("retried");
     retry.proposal_id = lease.proposal_id;
     auto late = controller.FindReusableLease(kTenant, "retried", retry,
@@ -221,100 +223,115 @@ TEST(DynamicReplicationControllerTest, TenantLeaseTableGoesWithItsLastLease) {
 
 TEST(DynamicReplicationControllerTest, ExpiredPendingIsClearedOnLookup) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
-    Admit(controller, state, "key");
-    state.dynamic_replication_pending()->expire_at_ms_epoch = 1;
+    Admit(controller, "key");
+    test::MasterServiceTestPeer::ExpirePending(controller, kTenant, "key");
 
-    EXPECT_TRUE(controller.PendingExpiredLocked(
-        state, DynamicReplicationController::NowMs()));
-    EXPECT_FALSE(controller.HasPendingLocked(kTenant, "key", state));
-    EXPECT_FALSE(state.dynamic_replication_pending());
+    EXPECT_TRUE(controller.ExpiredPendingTaskLocked(
+        kTenant, "key", DynamicReplicationController::NowMs()));
+    EXPECT_FALSE(controller.HasPendingLocked(kTenant, "key"));
+    EXPECT_FALSE(
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key"));
     EXPECT_FALSE(Indexed(controller, "key"));
 }
 
 TEST(DynamicReplicationControllerTest, PlainCopyPassesOnlyWithoutPending) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
     const std::vector<std::string> targets{"target"};
-    EXPECT_TRUE(controller.ValidateCopyStartLocked(
-        state, kTenant, "key", UUID{}, "source", 7, 0, targets));
+    EXPECT_TRUE(controller.ValidateCopyStartLocked(kTenant, "key", UUID{},
+                                                   "source", 7, 0, targets));
     // A dynamic copy needs a pending task to act for.
-    EXPECT_EQ(
-        controller
-            .ValidateCopyStartLocked(state, kTenant, "key", generate_uuid(),
-                                     "source", 7, 7, targets)
-            .error(),
-        ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-
-    Admit(controller, state, "key");
     EXPECT_EQ(controller
-                  .ValidateCopyStartLocked(state, kTenant, "key", UUID{},
-                                           "source", 7, 0, targets)
+                  .ValidateCopyStartLocked(kTenant, "key", generate_uuid(),
+                                           "source", 7, 7, targets)
+                  .error(),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    Admit(controller, "key");
+    EXPECT_EQ(controller
+                  .ValidateCopyStartLocked(kTenant, "key", UUID{}, "source", 7,
+                                           0, targets)
                   .error(),
               ErrorCode::OBJECT_HAS_REPLICATION_TASK);
 }
 
 TEST(DynamicReplicationControllerTest, DynamicCopyMustMatchItsPendingTask) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
-    const auto lease = Admit(controller, state, "key", /*version_epoch=*/7);
+    const auto lease = Admit(controller, "key", /*version_epoch=*/7);
     const std::vector<std::string> targets{"target"};
 
     EXPECT_TRUE(controller.ValidateCopyStartLocked(
-        state, kTenant, "key", lease.lease_id, "source", 7, 7, targets));
-    EXPECT_EQ(
-        controller
-            .ValidateCopyStartLocked(state, kTenant, "key", generate_uuid(),
-                                     "source", 7, 7, targets)
-            .error(),
-        ErrorCode::INVALID_VERSION);
-    EXPECT_EQ(
-        controller
-            .ValidateCopyStartLocked(state, kTenant, "key", lease.lease_id,
-                                     "elsewhere", 7, 7, targets)
-            .error(),
-        ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+        kTenant, "key", lease.lease_id, "source", 7, 7, targets));
+    EXPECT_EQ(controller
+                  .ValidateCopyStartLocked(kTenant, "key", generate_uuid(),
+                                           "source", 7, 7, targets)
+                  .error(),
+              ErrorCode::INVALID_VERSION);
+    EXPECT_EQ(controller
+                  .ValidateCopyStartLocked(kTenant, "key", lease.lease_id,
+                                           "elsewhere", 7, 7, targets)
+                  .error(),
+              ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     // None of those gave the task up.
-    EXPECT_TRUE(state.dynamic_replication_pending());
+    EXPECT_TRUE(
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key"));
 
     // The object changed version since the lease: the task is dropped, with
     // its lease.
-    EXPECT_EQ(
-        controller
-            .ValidateCopyStartLocked(state, kTenant, "key", lease.lease_id,
-                                     "source", 8, 7, targets)
-            .error(),
-        ErrorCode::INVALID_VERSION);
-    EXPECT_FALSE(state.dynamic_replication_pending());
+    EXPECT_EQ(controller
+                  .ValidateCopyStartLocked(kTenant, "key", lease.lease_id,
+                                           "source", 8, 7, targets)
+                  .error(),
+              ErrorCode::INVALID_VERSION);
+    EXPECT_FALSE(
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key"));
     EXPECT_FALSE(controller.FindLease(kTenant, lease.proposal_id).has_value());
 }
 
 TEST(DynamicReplicationControllerTest, GuardGivesUpThePendingTaskUnlessKept) {
     auto controller = MakeController("enforce");
-    route::ObjectState state;
     const std::string key = "key";
-    Admit(controller, state, key);
+    Admit(controller, key);
     {
         DynamicReplicationController::PendingCopyGuard guard(
-            controller, kTenant, key, state, /*active=*/true);
+            controller, kTenant, key, /*active=*/true);
         guard.Release();
     }
-    EXPECT_TRUE(state.dynamic_replication_pending());
+    EXPECT_TRUE(
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key"));
     {
         DynamicReplicationController::PendingCopyGuard guard(
-            controller, kTenant, key, state, /*active=*/true);
+            controller, kTenant, key, /*active=*/true);
     }
-    EXPECT_FALSE(state.dynamic_replication_pending());
+    EXPECT_FALSE(
+        test::MasterServiceTestPeer::Pending(controller, kTenant, "key"));
 }
 
-TEST(DynamicReplicationControllerTest, UnindexForgetsOnlyThatKey) {
+TEST(DynamicReplicationControllerTest,
+     SameKeyInTwoTenantsHasIndependentAdmissions) {
     auto controller = MakeController("enforce");
-    route::ObjectState first;
-    route::ObjectState second;
-    Admit(controller, first, "first");
-    Admit(controller, second, "second");
+    const TenantId other("tenant-b");
+    Admit(controller, "key");
+    auto proposal = MakeProposal("key");
+    proposal.tenant_id = other.value();
+    const auto lease =
+        controller.IssueLeaseLocked(other, "key", proposal, MakePlan(), 7,
+                                    DynamicReplicationController::NowMs());
+    controller.CommitLeaseLocked(other, "key", lease);
 
-    controller.UnindexPendingLocked(kTenant, "first");
+    controller.ClearPendingLocked(kTenant, "key");
+    EXPECT_FALSE(controller.HasPendingLocked(kTenant, "key"));
+    EXPECT_TRUE(controller.CheckCooldownLocked(kTenant, "key"));
+    EXPECT_TRUE(controller.HasPendingLocked(other, "key"));
+    EXPECT_FALSE(controller.CheckCooldownLocked(other, "key"));
+    EXPECT_TRUE(controller.FindLease(other, lease.proposal_id));
+}
+
+TEST(DynamicReplicationControllerTest, ClearForgetsOnlyThatKey) {
+    auto controller = MakeController("enforce");
+    Admit(controller, "first");
+    Admit(controller, "second");
+
+    controller.ClearPendingLocked(kTenant, "first");
     EXPECT_FALSE(Indexed(controller, "first"));
     EXPECT_TRUE(Indexed(controller, "second"));
 }

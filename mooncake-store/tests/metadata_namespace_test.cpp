@@ -70,7 +70,7 @@ TEST(NamespaceTest, AKeyStaysListedWhileAnyWorkRemains) {
         auto guard = ns.objects.Write("k1");
         ASSERT_TRUE(guard.has_value());
         guard->state().is_processing = true;
-        guard->state().EmplaceOffloadingTask(
+        guard->SetTask<OffloadingTask>(
             {1, std::chrono::system_clock::now(), {}});
     }
 
@@ -81,7 +81,7 @@ TEST(NamespaceTest, AKeyStaysListedWhileAnyWorkRemains) {
     {
         auto guard = ns.objects.Write("k1");
         ASSERT_TRUE(guard.has_value());
-        guard->state().ClearOffloadingTask();
+        guard->ClearTask<OffloadingTask>();
     }
     EXPECT_TRUE(ns.InFlightKeys().empty());
 }

@@ -860,7 +860,7 @@ class MasterServiceHATest : public ::testing::Test {
         auto hold = MasterServiceTestPeer::WriteObject(
             *service, MasterServiceTestPeer::ObjectIdentity{tenant, key});
         ASSERT_TRUE(hold.has_value());
-        hold->state().EmplacePromotionTask(
+        hold->SetTask<PromotionTask>(
             {.source_id = 0,
              .alloc_id = alloc_id,
              .object_size = object_size,

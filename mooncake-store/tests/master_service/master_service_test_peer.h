@@ -334,6 +334,16 @@ class MasterServiceTestPeer {
         return service.promotion_admission_threshold_;
     }
 
+    static std::optional<PromotionCandidate> Candidate(
+        const PromotionCandidateTracker& tracker, const TenantId& tenant,
+        const std::string& key) {
+        std::lock_guard lock(tracker.mutex_);
+        const auto it = tracker.candidates_.find(
+            PromotionCandidateTracker::KeyView{tenant, key});
+        if (it == tracker.candidates_.end()) return std::nullopt;
+        return it->second;
+    }
+
     static auto& PromotionCandidateCount(MasterService& service) {
         return service.promotion_candidates_.count_;
     }
@@ -508,11 +518,30 @@ class MasterServiceTestPeer {
         service_.CleanupExpiredSoftPins(now);
     }
 
-    // The caller holds the key exclusively, as through MetadataAccessorRW.
-    void ClearDynamicReplicationStateForKey(const TenantId& tenant_id,
-                                            const std::string& key,
-                                            route::ObjectState& state) {
-        service_.dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
+    static DynamicReplicationController& DynamicReplication(
+        MasterService& service) {
+        return service.dynamic_replication_;
+    }
+    static auto Pending(const DynamicReplicationController& controller,
+                        const TenantId& tenant, const std::string& key) {
+        return controller.PendingLocked(tenant, key);
+    }
+    static void ExpirePending(DynamicReplicationController& controller,
+                              const TenantId& tenant, const std::string& key) {
+        std::lock_guard lock(controller.pending_mutex_);
+        controller.admissions_.at(tenant).at(key).pending->expire_at_ms_epoch =
+            1;
+    }
+    static bool HasAdmission(const DynamicReplicationController& controller,
+                             const TenantId& tenant, const std::string& key) {
+        std::lock_guard lock(controller.pending_mutex_);
+        return controller.FindAdmission(tenant, key) != nullptr;
+    }
+    static void ExpireCooldown(DynamicReplicationController& controller,
+                               const TenantId& tenant, const std::string& key) {
+        std::lock_guard lock(controller.pending_mutex_);
+        controller.admissions_.at(tenant).at(key).cooldown =
+            std::chrono::steady_clock::now();
     }
 
     void ClearLocalDiskHandlesOwnedBy(const UUID& owner) {

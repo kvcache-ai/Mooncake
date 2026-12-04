@@ -91,7 +91,7 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                     .has_value());
 }
 
-TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
+TEST_F(MasterServiceSSDTest, IdleRequestPathsHaveNoBackgroundTasks) {
     MasterServiceConfig config;
     config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
@@ -111,7 +111,7 @@ TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
     auto expect_idle = [&] {
         auto object = MasterServiceTestPeer::ReadObject(service, {tenant, key});
         ASSERT_TRUE(object);
-        EXPECT_FALSE(object->state().HasTaskFields());
+        EXPECT_FALSE(object->state().HasBackgroundTask());
     };
 
     ASSERT_TRUE(service.PutStart(client_id, key, tenant, 1024, {}));
@@ -128,15 +128,14 @@ TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
     EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, key}));
 }
 
-TEST_F(MasterServiceSSDTest,
-       EraseMetadataKeepsIdleTaskFieldsAbsentUntilTearDown) {
+TEST_F(MasterServiceSSDTest, EraseMetadataLeavesNoBackgroundTasksAtTearDown) {
     // Inspect after service cleanup, while the route still owns the record.
     struct Observer : metadata::NamespaceObserver {
         bool saw_teardown = false;
         void OnBeforeTearDown(const TenantId&,
                               const route::WriteGuard& guard) override {
             saw_teardown = true;
-            EXPECT_FALSE(guard.state().HasTaskFields());
+            EXPECT_FALSE(guard.state().HasBackgroundTask());
         }
         void OnWriteRelease(const TenantId&,
                             const route::WriteGuard&) override {}

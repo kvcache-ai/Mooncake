@@ -1254,13 +1254,17 @@ class MasterService {
     // the namespaces so that it outlives them.
     NamespacePolicy* policy_ = nullptr;
 
-    // Subscribes KV event state transitions to every namespace's object route.
+    // Observes each publication for task cleanup and KV events.
     // Declared before `namespaces_` so it outlives every namespace.
-    class KvRouteObserver final : public metadata::NamespaceObserver {
+    class MasterRouteObserver final : public metadata::NamespaceObserver {
        public:
-        explicit KvRouteObserver(MasterService& service) : service_(service) {}
+        explicit MasterRouteObserver(MasterService& service)
+            : service_(service) {}
         void OnBeforeTearDown(const TenantId& tenant_id,
                               const route::WriteGuard& guard) override {
+            service_.dynamic_replication_.ClearPendingLocked(tenant_id,
+                                                             guard.key());
+            service_.promotion_candidates_.EraseLocked(tenant_id, guard.key());
             service_.OnKvBeforeTearDown(tenant_id, guard);
         }
         void OnWriteRelease(const TenantId& tenant_id,
@@ -1271,7 +1275,7 @@ class MasterService {
        private:
         MasterService& service_;
     };
-    KvRouteObserver kv_route_observer_{*this};
+    MasterRouteObserver route_observer_{*this};
 
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable). When
@@ -1288,7 +1292,7 @@ class MasterService {
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
                         !allow_evict_soft_pinned_objects_}),
-            &kv_route_observer_);
+            &route_observer_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1614,7 +1618,7 @@ class MasterService {
     // (releasing its source ReplicaPin) along with its mirrors. Returns false
     // without touching the task if any mirror has already been drained by a
     // store worker.
-    bool CancelQueuedOffloadTask(route::ObjectState& state,
+    bool CancelQueuedOffloadTask(const route::WriteGuard& guard,
                                  const ObjectIdentity& object_id);
 
     struct GracefulUnmountDeadlineRecord {
@@ -1655,10 +1659,10 @@ class MasterService {
 
     // Erase the object's in-flight PromotionTask and decrement the
     // cluster-wide in-flight counter. Safe no-op if no task exists.
-    void ErasePromotionTaskIfPresent(route::ObjectState& state)
+    void ErasePromotionTaskIfPresent(const route::WriteGuard& guard)
         NO_THREAD_SAFETY_ANALYSIS {
-        if (state.promotion_task()) {
-            state.ClearPromotionTask();
+        if (guard.state().HasTask<PromotionTask>()) {
+            guard.ClearTask<PromotionTask>();
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             MasterMetricManager::instance().dec_promotion_in_flight();
             MasterMetricManager::instance().inc_promotion_cancelled();
@@ -1792,7 +1796,7 @@ class MasterService {
         }
 
         bool HasReplicationTask() const {
-            return IsPublished() && guard_->state().replication_task();
+            return IsPublished() && guard_->state().HasTask<ReplicationTask>();
         }
 
         // The held key and its tenant; only while a key is held.
@@ -1825,12 +1829,12 @@ class MasterService {
         // Get metadata (only call when IsPublished() is true)
         ObjectMetadata& Get() { return guard_->metadata(); }
 
-        // The tasks in flight for the object (only call when IsPublished()
-        // is true)
+        // Access the task tables while the publication is locked.
+        const route::WriteGuard& guard() const { return *guard_; }
         route::ObjectState& GetState() { return guard_->state(); }
 
         ReplicationTask& GetReplicationTask() {
-            return *guard_->state().replication_task();
+            return *guard_->task<ReplicationTask>();
         }
 
         // Publishes an object under the held key, which must hold none:
@@ -1858,7 +1862,7 @@ class MasterService {
 
         void EraseReplicationTask() {
             if (IsPublished()) {
-                guard_->state().ClearReplicationTask();
+                guard_->ClearTask<ReplicationTask>();
             }
         }
 
@@ -1915,8 +1919,8 @@ class MasterService {
         // Get metadata (only call when Exists() is true)
         const ObjectMetadata& Get() const { return guard_->metadata(); }
 
-        // The tasks in flight for the object (only call when IsPublished()
-        // is true)
+        // Access the task tables while the publication is locked.
+        const route::ReadGuard& guard() const { return *guard_; }
         const route::ObjectState& GetState() const { return guard_->state(); }
 
        private:
@@ -2056,7 +2060,8 @@ class MasterService {
     std::unique_ptr<CountMinSketch> promotion_sketch_;
 
     // Hot-object MEMORY replication: heat admission, placement and the leases
-    // a client copies inside. The pending task of a key stays on its record.
+    // a client copies inside. The controller owns pending proposals and
+    // cooldowns.
     DynamicReplicationController dynamic_replication_;
 
     void TrySubmitDynamicReplicaProposal(const ObjectIdentity& object_id);
@@ -2070,10 +2075,9 @@ class MasterService {
     // Runs under the key's lock CopyStart holds for the whole operation, so
     // the pending state it reads is the one that copy was admitted for.
     tl::expected<void, ErrorCode> ValidateDynamicReplicaPendingForCopyStart(
-        route::ObjectState& state, const TenantId& tenant_id,
-        const std::string& key, const UUID& dynamic_replication_lease_id,
-        const UUID& client_id, const std::string& source_segment,
-        uint64_t current_version_epoch,
+        const TenantId& tenant_id, const std::string& key,
+        const UUID& dynamic_replication_lease_id, const UUID& client_id,
+        const std::string& source_segment, uint64_t current_version_epoch,
         uint64_t dynamic_replication_version_epoch,
         const std::vector<std::string>& target_segments);
 

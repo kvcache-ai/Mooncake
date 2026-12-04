@@ -3,16 +3,9 @@
 // Promotion retry candidates: the keys whose LOCAL_DISK -> MEMORY promotion a
 // transient gate turned away, kept so the retry loop can try them again.
 //
-// The tracker owns the index of keys carrying a candidate, ordered by when
-// each is due for another try, the global count held against the candidate
-// limit, and the retry rules. It owns no object: the candidate of a key lives
-// on route::ObjectState, guarded by the key's lock, and the *Locked methods
-// apply the rules to a state whose key lock the caller already holds. Every
-// change to a candidate goes through them, so the index files each candidate at
-// its retry_after, and a retry round reads only the candidates that are due
-// instead of walking objects.
-//
-// Lock order: shard lock -> index lock. The index lock is a leaf.
+// The tracker owns each candidate and files it by retry deadline. Callers
+// hold the key lock for admission and teardown. The tracker mutex is a leaf
+// protecting both indexes across different keys.
 
 #include <atomic>
 #include <chrono>
@@ -27,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "metadata/object_state.h"
 #include "object_runtime_state.h"
 #include "tenant_id.h"
 #include "types.h"
@@ -66,32 +58,25 @@ class PromotionCandidateTracker {
 
     // --- Per-object candidate; the caller holds the shard lock -------------
 
-    // Records a candidate on the object, or refreshes the one it carries with
+    // Records or refreshes a candidate for this key in response to
     // new demand: the retry budget starts over, the execution-failure history
     // does not. A new candidate is dropped once the global limit is reached.
     void RecordLocked(const TenantId& tenant_id, const std::string& key,
-                      route::ObjectState& state, uint8_t sketch_score,
-                      PromotionCandidateReason reason, ErrorCode last_error,
-                      uint32_t execution_failures = 0);
-    // Drops the object's candidate, if it carries one.
-    void EraseLocked(const TenantId& tenant_id, const std::string& key,
-                     route::ObjectState& state);
+                      uint8_t sketch_score, PromotionCandidateReason reason,
+                      ErrorCode last_error, uint32_t execution_failures = 0);
+    // Drops the retry entry for this key, if present.
+    void EraseLocked(const TenantId& tenant_id, const std::string& key);
     // Drops the candidate as its promotion is admitted, returning the execution
     // failures its chain carries into the task: 0 for a fresh chain.
-    uint32_t ConsumeLocked(const TenantId& tenant_id, const std::string& key,
-                           route::ObjectState& state);
+    uint32_t ConsumeLocked(const TenantId& tenant_id, const std::string& key);
     // Whether the object carries a candidate due for another try. One whose TTL
     // or retry budget ran out is dropped instead.
     bool DueLocked(const TenantId& tenant_id, const std::string& key,
-                   route::ObjectState& state,
                    std::chrono::steady_clock::time_point now);
     // Counts one more retry the transient gate `result` rejected, and backs the
     // candidate off, or drops it once its TTL or retry budget ran out.
     void BackoffLocked(const TenantId& tenant_id, const std::string& key,
-                       route::ObjectState& state, PromotionQueueResult result);
-    // Drops the index entry of a key that no longer carries a candidate,
-    // because its object went away without EraseLocked.
-    void ForgetLocked(const TenantId& tenant_id, const std::string& key);
+                       PromotionQueueResult result);
 
    private:
     friend class test::MasterServiceTestPeer;
@@ -130,20 +115,15 @@ class PromotionCandidateTracker {
 
     static std::chrono::milliseconds Backoff(uint32_t retry_count);
     static bool Stale(const PromotionCandidate& candidate, TimePoint now);
-    // Files the key at `due`, moving it if it is filed already. Returns
-    // whether it was new to the index.
-    bool File(const TenantId& tenant_id, const std::string& key, TimePoint due);
-    // Returns whether the key was filed.
-    bool Unfile(const TenantId& tenant_id, const std::string& key);
-    void DecrementCount();
+    using Candidates =
+        std::unordered_map<Key, PromotionCandidate, KeyHash, std::equal_to<>>;
+    void Reschedule(Candidates::iterator it, TimePoint due);
+    void Erase(Candidates::iterator it);
 
-    // Advisory: a relaxed count against kLimit, not a barrier.
-    std::atomic<uint64_t> count_{0};
-
+    // Allows teardown of ordinary keys to skip the tracker lock when empty.
+    std::atomic<size_t> count_{0};
     mutable std::mutex mutex_;
-    // When each filed key is due, and the same keys in due order. The order
-    // points at the keys of `due_`, whose nodes never move.
-    std::unordered_map<Key, TimePoint, KeyHash, std::equal_to<>> due_;
+    Candidates candidates_;
     std::set<std::pair<TimePoint, const Key*>> order_;
 };
 
