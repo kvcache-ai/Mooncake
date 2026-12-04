@@ -714,9 +714,6 @@ class TransferEngineImpl {
     // shared side while it already holds progress).
     std::shared_mutex drain_gate_;
     std::vector<DrainingRange> draining_ranges_;
-    // Fast path for submitTransfer: one atomic load instead of a lock when no
-    // range is draining.
-    std::atomic<size_t> draining_range_count_{0};
 
     struct AllocatedMemory {
         void* addr;

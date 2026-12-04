@@ -340,6 +340,12 @@ class TransferEngine {
     // they are owned by the local transports.
     Status quiesce();
 
+    // Drains only what carries [addr, addr + length) and rejects later
+    // submissions overlapping it, leaving the rest of the engine usable.
+    // Use it instead of quiesce() to release one range while other segments
+    // keep transferring. The range stays registered; unregister it after.
+    Status drainLocalMemoryRange(void* addr, size_t length);
+
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
 
