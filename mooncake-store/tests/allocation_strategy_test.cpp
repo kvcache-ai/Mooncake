@@ -443,6 +443,109 @@ TEST_P(AllocationStrategyParameterizedTest, PreferredSegmentAllocation) {
     EXPECT_EQ(mem_desc.buffer_descriptor.size_, 1024);
 }
 
+TEST_P(AllocationStrategyParameterizedTest, PlacementAffinityColocatesKeys) {
+    AllocatorManager allocator_manager;
+    for (size_t i = 0; i < 8; ++i) {
+        const auto name = "segment" + std::to_string(i);
+        allocator_manager.addAllocator(name,
+                                       CreateTestAllocator(name, i * 64 * MiB));
+    }
+    auto segment_of = [&](const std::string& affinity_id) {
+        ReplicateConfig config;
+        config.placement_affinity_ids = std::vector<std::string>{affinity_id};
+        auto result =
+            strategy_->AllocateForRequest(allocator_manager, 1024, config, {});
+        EXPECT_TRUE(result.has_value());
+        return *result->front().get_segment_names().front();
+    };
+
+    const auto first = segment_of("prefix-a");
+    for (int i = 0; i < 16; ++i) {
+        EXPECT_EQ(segment_of("prefix-a"), first);
+    }
+    std::set<std::string> spread;
+    for (int i = 0; i < 64; ++i) {
+        spread.insert(segment_of("prefix-" + std::to_string(i)));
+    }
+    EXPECT_GE(spread.size(), 4);
+}
+
+TEST_P(AllocationStrategyParameterizedTest,
+       PlacementAffinitySpillsToItsNextSegmentTogether) {
+    const std::vector<std::string> names = {"segment0", "segment1", "segment2",
+                                            "segment3"};
+    auto make_manager = [&](const std::string& skipped) {
+        AllocatorManager manager;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] != skipped) {
+                manager.addAllocator(
+                    names[i], CreateTestAllocator(names[i], i * 64 * MiB));
+            }
+        }
+        return manager;
+    };
+    ReplicateConfig config;
+    config.placement_affinity_ids = std::vector<std::string>{"prefix-a"};
+    auto allocate = [&](const AllocatorManager& manager) {
+        return strategy_->AllocateForRequest(manager, 4 * MiB, config, {});
+    };
+
+    auto full = make_manager("");
+    auto top = allocate(full);
+    ASSERT_TRUE(top.has_value());
+    const auto top_name = *top->front().get_segment_names().front();
+    top.value().clear();
+
+    // Losing another segment keeps the choice; losing the top one moves it.
+    for (const auto& name : names) {
+        if (name == top_name) continue;
+        const auto without = make_manager(name);
+        auto result = allocate(without);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result->front().get_segment_names().front(), top_name);
+    }
+    // Replicas only weakly reference their allocator, so keep it alive.
+    const auto without_top = make_manager(top_name);
+    auto moved = allocate(without_top);
+    ASSERT_TRUE(moved.has_value());
+    const auto next_name = *moved->front().get_segment_names().front();
+
+    // Filling the top segment sends every later key to that same next one.
+    std::vector<Replica> held;
+    std::string placed = top_name;
+    while (placed == top_name && held.size() < 64) {
+        auto result = allocate(full);
+        ASSERT_TRUE(result.has_value());
+        placed = *result->front().get_segment_names().front();
+        held.push_back(std::move(result->front()));
+    }
+    EXPECT_EQ(placed, next_name);
+    for (int i = 0; i < 2; ++i) {
+        auto result = allocate(full);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result->front().get_segment_names().front(), next_name);
+        held.push_back(std::move(result->front()));
+    }
+}
+
+TEST_P(AllocationStrategyParameterizedTest,
+       PreferredSegmentsRankAbovePlacementAffinity) {
+    AllocatorManager allocator_manager;
+    for (size_t i = 0; i < 4; ++i) {
+        const auto name = "segment" + std::to_string(i);
+        allocator_manager.addAllocator(name,
+                                       CreateTestAllocator(name, i * 64 * MiB));
+    }
+    for (const auto& preferred : allocator_manager.getNames()) {
+        ReplicateConfig config;
+        config.placement_affinity_ids = std::vector<std::string>{"prefix-a"};
+        auto result = strategy_->AllocateForRequest(allocator_manager, 1024,
+                                                    config, {preferred});
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result->front().get_segment_names().front(), preferred);
+    }
+}
+
 // Test fallback to random allocation when preferred segment doesn't exist
 TEST_P(AllocationStrategyParameterizedTest, PreferredSegmentNotFound) {
     auto allocator1 = CreateTestAllocator("segment1", 0);

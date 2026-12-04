@@ -147,7 +147,8 @@ struct ReplicateConfig {
 
     bool HasPerKeyHints() const {
         return group_ids || session_ids || residency_affinity_ids ||
-               per_key_preferred_hca_names || kv_cache_kinds;
+               placement_affinity_ids || per_key_preferred_hca_names ||
+               kv_cache_kinds;
     }
 
     bool ValidKVCacheKinds(size_t key_count) const {
@@ -170,6 +171,8 @@ struct ReplicateConfig {
         return (!group_ids || group_ids->size() == key_count) &&
                (!residency_affinity_ids ||
                 residency_affinity_ids->size() == key_count) &&
+               (!placement_affinity_ids ||
+                placement_affinity_ids->size() == key_count) &&
                (!per_key_preferred_hca_names ||
                 per_key_preferred_hca_names->size() == key_count) &&
                ValidKVCacheKinds(key_count);
@@ -182,6 +185,12 @@ struct ReplicateConfig {
             for (auto index : indices)
                 result.residency_affinity_ids->push_back(
                     residency_affinity_ids->at(index));
+        }
+        if (placement_affinity_ids) {
+            result.placement_affinity_ids = std::vector<std::string>{};
+            for (auto index : indices)
+                result.placement_affinity_ids->push_back(
+                    placement_affinity_ids->at(index));
         }
         if (group_ids) {
             result.group_ids = std::vector<std::string>{};
@@ -232,6 +241,17 @@ struct ReplicateConfig {
     // Version 5 is physical placement on main, so the kind is the next
     // extension and stays behind those fields on the wire.
     struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+    // Per-key placement affinity. Keys sharing a non-empty ID rank segments by
+    // the same rendezvous hash, so they land on one segment while it has room
+    // and only move when that segment leaves. Explicit preferred segments
+    // still come first.
+    struct_pack::compatible<std::vector<std::string>, 7> placement_affinity_ids;
+
+    std::string PlacementAffinityId() const {
+        return placement_affinity_ids && placement_affinity_ids->size() == 1
+                   ? placement_affinity_ids->front()
+                   : "";
+    }
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
@@ -279,6 +299,10 @@ struct ReplicateConfig {
         if (batch_config.kv_cache_kinds) {
             kv_cache_kinds = std::vector<KVCacheKind>{
                 batch_config.kv_cache_kinds->at(key_index)};
+        }
+        if (batch_config.placement_affinity_ids) {
+            placement_affinity_ids = std::vector<std::string>{
+                batch_config.placement_affinity_ids->at(key_index)};
         }
     }
 
@@ -352,6 +376,14 @@ struct ReplicateConfig {
             for (size_t i = 0; i < config.residency_affinity_ids->size(); ++i) {
                 os << config.residency_affinity_ids->at(i);
                 if (i + 1 < config.residency_affinity_ids->size()) os << ", ";
+            }
+            os << "]";
+        }
+        if (config.placement_affinity_ids) {
+            os << ", placement_affinity_ids: [";
+            for (size_t i = 0; i < config.placement_affinity_ids->size(); ++i) {
+                os << config.placement_affinity_ids->at(i);
+                if (i + 1 < config.placement_affinity_ids->size()) os << ", ";
             }
             os << "]";
         }

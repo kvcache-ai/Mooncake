@@ -1330,11 +1330,13 @@ class MooncakeStorePyWrapper {
         const std::string &key, py::object tensor,
         const ReplicateConfig &config = ReplicateConfig{}, int tp_rank = 0,
         int tp_size = 1, int split_dim = 0) {
-        // Group and HCA hints are per shard. Session, residency affinity and
-        // KV cache kind describe the source tensor.
+        // Group and HCA hints are per shard. Session, residency and placement
+        // affinity and KV cache kind describe the source tensor.
         if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1) ||
             (config.residency_affinity_ids &&
-             config.residency_affinity_ids->size() != 1))
+             config.residency_affinity_ids->size() != 1) ||
+            (config.placement_affinity_ids &&
+             config.placement_affinity_ids->size() != 1))
             return to_py_ret(ErrorCode::INVALID_PARAMS);
         try {
             ReplicateConfig tp_config = config;
@@ -1345,6 +1347,10 @@ class MooncakeStorePyWrapper {
             if (config.residency_affinity_ids) {
                 tp_config.residency_affinity_ids = std::vector<std::string>(
                     tp_size, config.residency_affinity_ids->front());
+            }
+            if (config.placement_affinity_ids) {
+                tp_config.placement_affinity_ids = std::vector<std::string>(
+                    tp_size, config.placement_affinity_ids->front());
             }
             if (!tp_config.HasValidKeyHints(tp_size))
                 return to_py_ret(ErrorCode::INVALID_PARAMS);
@@ -2679,6 +2685,18 @@ NB_MODULE(_store, m) {
                std::optional<std::vector<std::string>> ids) {
                 config.residency_affinity_ids.reset();
                 if (ids) config.residency_affinity_ids = std::move(*ids);
+            })
+        .def_prop_rw(
+            "placement_affinity_ids",
+            [](const ReplicateConfig &config)
+                -> std::optional<std::vector<std::string>> {
+                if (!config.placement_affinity_ids) return std::nullopt;
+                return *config.placement_affinity_ids;
+            },
+            [](ReplicateConfig &config,
+               std::optional<std::vector<std::string>> ids) {
+                config.placement_affinity_ids.reset();
+                if (ids) config.placement_affinity_ids = std::move(*ids);
             })
         .def_prop_rw(
             "preferred_hca_names",

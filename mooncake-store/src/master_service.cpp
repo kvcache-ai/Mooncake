@@ -4954,7 +4954,10 @@ auto MasterService::AllocateReplicas(const std::string& key,
         {
             ScopedAllocatorAccess allocator_access =
                 segment_manager_.getAllocatorAccess();
-            if (!writer_host_id.empty() && !config.fabric_domain &&
+            // Host order covers every segment, so it would shadow the
+            // caller's placement affinity.
+            if (!writer_host_id.empty() &&
+                config.PlacementAffinityId().empty() && !config.fabric_domain &&
                 !config.requester_placement && !config.requester_self_id) {
                 auto host_ordered_segments =
                     allocator_access.GetHostOrderedSegments(writer_host_id,

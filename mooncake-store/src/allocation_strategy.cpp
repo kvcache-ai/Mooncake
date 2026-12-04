@@ -1,9 +1,48 @@
 #include "allocation_strategy.h"
 
+#include <algorithm>
+#include <functional>
+#include <string_view>
+
 #include "local_ssd/manager.h"
 #include "segment.h"
 
 namespace mooncake {
+namespace {
+
+uint64_t Mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+// Rendezvous (highest random weight) hashing: every key with the same
+// affinity ranks the segments identically, and a membership change only moves
+// the affinities whose top-ranked segment joined or left.
+std::vector<std::string> AppendAffinityOrder(
+    const std::vector<std::string>& preferred_segments,
+    const std::string& affinity_id, const AllocatorManager& eligible) {
+    std::vector<std::string> ordered = preferred_segments;
+    if (affinity_id.empty()) return ordered;
+    const uint64_t affinity_hash =
+        Mix64(std::hash<std::string_view>{}(affinity_id));
+    std::vector<std::pair<uint64_t, std::string>> ranked;
+    for (auto& name : eligible.getServingNames()) {
+        if (std::find(preferred_segments.begin(), preferred_segments.end(),
+                      name) != preferred_segments.end())
+            continue;
+        const uint64_t score =
+            Mix64(affinity_hash ^ std::hash<std::string_view>{}(name));
+        ranked.emplace_back(score, std::move(name));
+    }
+    std::sort(ranked.begin(), ranked.end(), std::greater<>());
+    for (auto& [score, name] : ranked) ordered.push_back(std::move(name));
+    return ordered;
+}
+
+}  // namespace
 
 tl::expected<AllocationStrategy::ResolvedPlacement, ErrorCode>
 AllocationStrategy::ResolvePlacement(const ReplicateConfig& config) {
@@ -49,9 +88,11 @@ AllocationStrategy::AllocateForRequest(
         if (!domain.empty() && !eligible.getAllocators(name))
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    const auto ordered_segments = AppendAffinityOrder(
+        preferred_segments, config.PlacementAffinityId(), eligible);
     if (!requester) {
-        return Allocate(eligible, length, config.replica_num,
-                        preferred_segments, {}, ReplicaType::MEMORY);
+        return Allocate(eligible, length, config.replica_num, ordered_segments,
+                        {}, ReplicaType::MEMORY);
     }
 
     // Fork self-id tiers: local tray/GPU, other tray/same GPU, cross-rack
@@ -71,7 +112,7 @@ AllocationStrategy::AllocateForRequest(
         used_names.insert(name);
         used_racks.insert(placement.rack);
     };
-    for (const auto& name : preferred_segments) pick(name, false);
+    for (const auto& name : ordered_segments) pick(name, false);
     const auto names = eligible.getServingNames();
     for (int tier = 0; tier < 4 && replicas.size() < config.replica_num;
          ++tier) {
