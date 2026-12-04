@@ -210,8 +210,8 @@ pub struct VerifyArgs {
     pub key_count: usize,
     #[arg(long, default_value_t = 8, env = "MC_BENCH_BATCH_SIZE")]
     pub batch_size: usize,
-    #[arg(long, default_value_t = false, env = "MC_BENCH_VERIFY_OVERWRITE")]
-    pub verify_overwrite: bool,
+    #[arg(long, default_value_t = false, env = "MC_BENCH_VERIFY_PUT_CONFLICT")]
+    pub verify_put_conflict: bool,
     #[arg(long, default_value_t = false, env = "MC_BENCH_VERIFY_DELETE")]
     pub verify_delete: bool,
     #[arg(long, default_value_t = false, env = "MC_BENCH_VERIFY_MULTI_TENANT")]
@@ -709,14 +709,14 @@ mod tests {
             "--metadata-url",
             "redis://localhost/0",
             "verify",
-            "--verify-overwrite",
+            "--verify-put-conflict",
             "--key-count",
             "64",
         ]);
         if let Command::Verify(args) = cli.command {
             assert_eq!(args.write_interface, WriteInterface::BatchPutFrom);
             assert_eq!(args.read_interface, ReadInterface::BatchGetInto);
-            assert!(args.verify_overwrite);
+            assert!(args.verify_put_conflict);
             assert_eq!(args.key_count, 64);
         } else {
             panic!("expected verify command");
