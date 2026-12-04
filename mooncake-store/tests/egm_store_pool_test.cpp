@@ -447,9 +447,9 @@ TEST(EgmStoreLifecycleTest, RegistrationFailureRollsBackWithoutPublishing) {
     EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
     EXPECT_EQ(CountCalls(*faults, "register:"), 1u);
     EXPECT_EQ(CountCalls(*faults, "mount:"), 0u);
-    // The engine installs an export all-or-nothing, so a failed attempt owns
-    // nothing to hand back. Tearing the segment down here would unregister a
-    // range the caller may have registered locally-only.
+    // The engine rolls its own registration back; transport state it could
+    // not remove stays behind its retry markers. Tearing the segment down
+    // here would unregister a range the caller may own locally-only.
     EXPECT_EQ(CountCalls(*faults, "unregister"), 0u);
     EXPECT_EQ(CountCalls(*faults, "drain"), 0u);
     EXPECT_EQ(Peer::MountedCount(*client), 0u);

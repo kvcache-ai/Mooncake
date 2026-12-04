@@ -706,12 +706,15 @@ class TransferEngineImpl {
     std::unordered_map<uint64_t, BufferDesc> pending_mnnvl_unregister_;
     std::unordered_set<uint64_t> pending_mnnvl_metadata_;
 
-    // Serializes a scoped drain against submissions: submitTransfer takes the
-    // shared side before preparing and committing, and a drain takes it
-    // exclusively to publish its range. Everything committed earlier has
-    // reached its transport by then, and everything later is rejected. Leaf
-    // lock: nothing may be acquired while it is held (a submission takes the
-    // shared side while it already holds progress).
+    // Serializes a scoped drain against the commit of a submission:
+    // submitTransfer takes the shared side around enqueue/commit only, and a
+    // drain takes it exclusively to publish its range. Everything committed
+    // earlier has reached its transport by then, and everything later is
+    // rejected. Order: strict_memory_mutex_ | stage_buffers_mutex_ ->
+    // drain_gate_ (exclusive); progress_mutex_ | batch shard -> drain_gate_
+    // (shared). Nothing may be acquired while the exclusive side is held, and
+    // a submitter must not reach an exclusive acquirer (register, unregister,
+    // free) while it holds the shared side.
     std::shared_mutex drain_gate_;
     std::vector<DrainingRange> draining_ranges_;
 

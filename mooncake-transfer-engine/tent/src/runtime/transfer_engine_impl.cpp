@@ -1138,7 +1138,9 @@ Status TransferEngineImpl::drainPublishedRange(uint64_t base, uint64_t end) {
         }
         // Strict ranges are pinned to MNNVL, the only export transport, so
         // draining it covers every local write already issued to this range.
-        // Remote peers are fenced only by the export removal that follows.
+        // Remote peers are fenced only by the export removal that follows, and
+        // a poll-time failover resubmit (resubmitTransferTask) posts a new
+        // transport task without passing this gate.
         // TCP/RDMA quiesce() is permanent and must stay on the teardown path.
         if (transport_list_[MNNVL]) first = transport_list_[MNNVL]->quiesce();
     }
@@ -3850,24 +3852,33 @@ Status TransferEngineImpl::submitTransfer(
         // respect to polling, cancellation and other submits on this batch.
         // Queue mode uses the global progress lock; direct mode uses its shard.
         std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
-        // A live unmount drains only its own range. The gate is taken on
-        // every submit: in direct-submit mode progressLockFor() is a
-        // per-batch shard, not the global progress lock the drain holds, so a
-        // count-based fast path could observe no drain, then commit a copy
-        // after the drain snapshotted and sync its transport. Holding the
-        // shared side here until the commit is done means everything accepted
-        // has reached its transport before a drain publishes its range, and
-        // everything later is rejected by the check below.
-        std::shared_lock<std::shared_mutex> drain_gate(drain_gate_);
-        CHECK_STATUS(rejectDrainingRequests(request_list));
         const size_t start_task_id = batch_ref.get()->task_list.size();
         PreparedSubmit prepared;
+        // Resolution may refresh the segment cache and fetch a peer's
+        // metadata; it touches no transport, so it runs outside the gate to
+        // keep a drain's exclusive window as short as a commit.
         CHECK_STATUS(prepareSubmit(batch_ref.get(), request_list, prepared,
                                    require_post_submit_cancellation));
+        const bool queued = shouldQueueSubmit(prepared, owner_kind);
+        {
+            // The commit point. A live unmount publishes its range under the
+            // exclusive side, so either this request sees that range and is
+            // rejected, or it has reached its transport before the drain
+            // snapshots. The gate is needed here because in direct-submit
+            // mode the progress lock is a per-batch shard, which a drain
+            // never takes.
+            std::shared_lock<std::shared_mutex> drain_gate(drain_gate_);
+            CHECK_STATUS(rejectDrainingRequests(request_list));
+            if (queued) {
+                CHECK_STATUS(enqueuePreparedSubmit(batch_ref.get(), prepared,
+                                                   owner_kind));
+            } else {
+                CHECK_STATUS(commitPreparedSubmit(batch_ref.get(), prepared,
+                                                  owner_kind));
+            }
+        }
 
-        if (shouldQueueSubmit(prepared, owner_kind)) {
-            CHECK_STATUS(
-                enqueuePreparedSubmit(batch_ref.get(), prepared, owner_kind));
+        if (queued) {
             auto dispatch_status = refillDispatchWindow();
             if (!dispatch_status.ok()) {
                 LOG(WARNING)
@@ -3875,9 +3886,6 @@ Status TransferEngineImpl::submitTransfer(
                     << dispatch_status.ToString();
             }
             notifyRuntimeQueueReady();
-        } else {
-            CHECK_STATUS(
-                commitPreparedSubmit(batch_ref.get(), prepared, owner_kind));
         }
 
         if (notifi) {
