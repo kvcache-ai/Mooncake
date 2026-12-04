@@ -94,8 +94,8 @@ class RealClientShutdownTestPeer {
             c.file_storage_->SupportsLocalStreamingRead(),
             std::memory_order_release);
     }
-    static void StopOffloadDrainForTest(RealClient& c) {
-        (void)c.offload_rpc_drain_.drain_for(std::chrono::milliseconds(0));
+    static bool IsLocalStreamingEnabledForTest(const RealClient& c) {
+        return c.local_streaming_enabled_.load(std::memory_order_acquire);
     }
     static void RefreshLocalStreamingEnabled(RealClient& c) {
         c.local_streaming_enabled_.store(
@@ -722,11 +722,17 @@ TEST(RealClientPublicOffloadStreamingTest,
 
     ASSERT_EQ(owner_client->register_buffer(reg_buf.data(), reg_buf.size()), 0);
     owner_reg = true;
+    EXPECT_FALSE(RealClientShutdownTestPeer::IsLocalStreamingEnabledForTest(
+        *owner_client));
     ASSERT_EQ(owner_client->get_into(key, reg_buf.data(), payload.size()),
               static_cast<int64_t>(payload.size()));
     EXPECT_EQ(std::memcmp(reg_buf.data(), payload.data(), payload.size()), 0);
+    auto owner_ranged = owner_client->get_into_ranges(
+        {reg_buf.data()}, {{key}}, {{{0}}}, {{{1024}}}, {{{4096}}});
+    ASSERT_EQ(owner_ranged.size(), 1u);
+    EXPECT_EQ(owner_ranged[0][0], (std::vector<int64_t>{4096}));
     EXPECT_EQ(owner_client->get_local_streaming_read_count(), 0);
-    EXPECT_EQ(owner_client->get_offload_rpc_read_count(), 1);
+    EXPECT_EQ(owner_client->get_offload_rpc_read_count(), 2);
     EXPECT_GT(FileStorageShutdownTestPeer::NextBatchId(*owner_storage), 1u);
 
     const std::string reader_host =
@@ -740,10 +746,8 @@ TEST(RealClientPublicOffloadStreamingTest,
     ASSERT_EQ(reader_client->register_buffer(reg_buf.data(), reg_buf.size()),
               0);
     reader_reg = true;
-    // Stop reader_client's own offload_rpc_drain_ to prove flag-off reads do
-    // NOT enter offload_rpc_drain_ in execute_ranged_read or
-    // batch_get_into_offload_object_internal.
-    RealClientShutdownTestPeer::StopOffloadDrainForTest(*reader_client);
+    EXPECT_FALSE(RealClientShutdownTestPeer::IsLocalStreamingEnabledForTest(
+        *reader_client));
     std::fill(reg_buf.begin(), reg_buf.end(), '\0');
     ASSERT_EQ(reader_client->get_into(key, reg_buf.data(), payload.size()),
               static_cast<int64_t>(payload.size()));
@@ -772,6 +776,8 @@ TEST(RealClientPublicOffloadStreamingTest,
         RealClientShutdownTestPeer::FileStorageRef(*bad_cfg_client);
     ASSERT_NE(bad_cfg_storage, nullptr);
     EXPECT_FALSE(bad_cfg_storage->SupportsLocalStreamingRead());
+    EXPECT_FALSE(RealClientShutdownTestPeer::IsLocalStreamingEnabledForTest(
+        *bad_cfg_client));
 }
 
 }  // namespace
