@@ -11264,14 +11264,14 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
                     std::make_unique<std::unordered_set<std::string>>();
             }
             candidate.failed_targets->insert(std::move(active_task.target));
-            job.plan->ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(*job.plan, std::move(candidate));
             continue;
         }
         const bool failed =
             (status == TaskStatus::FAILED && !target_allocation_failed) ||
             (status == TaskStatus::CANCELED && !DrainJobStopRequested(job));
         if (failed && RecordDrainFailure(job, candidate)) {
-            job.plan->ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(*job.plan, std::move(candidate));
         } else if (job.plan) {
             --job.plan->sources[candidate.source_index].outstanding;
         }
@@ -11310,6 +11310,26 @@ void MasterService::DelayDrainCandidate(DrainPlan& plan,
     candidate.blocked = blocked;
     plan.blocked_units += blocked;
     plan.delayed.push_back(std::move(candidate));
+}
+
+void MasterService::RequeueDrainCandidate(DrainPlan& plan,
+                                          DrainCandidate candidate) {
+    auto pos = std::upper_bound(
+        plan.ready.begin(), plan.ready.end(), candidate.priority,
+        [](const DrainPriority& priority, const DrainCandidate& queued) {
+            return priority > queued.priority;
+        });
+    plan.ready.insert(pos, std::move(candidate));
+}
+
+MasterService::DrainPriority MasterService::GetDrainPriority(
+    const ObjectMetadata& metadata) const {
+    const auto deadline = metadata.EvictionDeadline();
+    if (deadline >= metadata.put_start_time +
+                        std::chrono::milliseconds(default_kv_lease_ttl_)) {
+        return {true, deadline};
+    }
+    return {false, metadata.put_start_time};
 }
 
 tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
@@ -11415,7 +11435,7 @@ void MasterService::ScheduleDrainJobTasks(DrainJob& job) {
         const auto error = task_id.error();
         if (error == ErrorCode::OBJECT_NOT_FOUND) {
             // The key changed after planning. Revalidate it on the ready queue.
-            plan.ready.push_back(std::move(candidate));
+            RequeueDrainCandidate(plan, std::move(candidate));
             continue;
         }
         const bool blocked =
@@ -11443,6 +11463,7 @@ std::vector<bool> MasterService::ScanDrainSources(
         sources_by_name.emplace(job.request.segments[index], index);
     }
     std::vector<bool> has_exhausted(plan.sources.size(), false);
+    const size_t queued_before_walk = plan.ready.size();
 
     std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
     // Include first writes whose namespace has no published objects yet.
@@ -11475,11 +11496,19 @@ std::vector<bool> MasterService::ScanDrainSources(
                         source.exhausted_attempts.erase(failed);
                     }
                 }
-                plan.ready.push_back({tenant_id, object.ref(), index});
+                plan.ready.push_back({tenant_id, object.ref(), index,
+                                      GetDrainPriority(object.metadata())});
                 ++source.outstanding;
             }
         }
     });
+    lock.unlock();
+    if (!DrainJobStopRequested(job) && plan.ready.size() > queued_before_walk) {
+        std::sort(plan.ready.begin(), plan.ready.end(),
+                  [](const DrainCandidate& lhs, const DrainCandidate& rhs) {
+                      return lhs.priority > rhs.priority;
+                  });
+    }
     return has_exhausted;
 }
 
