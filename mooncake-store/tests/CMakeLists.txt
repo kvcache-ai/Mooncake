@@ -1,5 +1,20 @@
 set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Timing arithmetic has no Store/TE dependencies and needs no hardware.
+add_executable(cache_entry_metrics_test cache_entry_metrics_test.cpp)
+target_include_directories(cache_entry_metrics_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(cache_entry_metrics_test PRIVATE gtest gtest_main)
+add_test(NAME cache_entry_metrics_test COMMAND cache_entry_metrics_test)
+add_executable(cache_entry_metric_exporter_test
+               cache_entry_metric_exporter_test.cpp)
+target_include_directories(cache_entry_metric_exporter_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(cache_entry_metric_exporter_test PRIVATE gtest gtest_main
+                                                               yalantinglibs)
+add_test(NAME cache_entry_metric_exporter_test
+         COMMAND cache_entry_metric_exporter_test)
+
 function(add_store_test name)
   add_executable(${name} ${ARGN})
   target_include_directories(${name} PRIVATE ${MOONCAKE_STORE_TESTS_SOURCE_DIR})
@@ -254,6 +269,8 @@ if(USE_CXL)
   add_store_test(cxl_client_integration_test cxl_client_integration_test.cpp)
 endif()
 add_store_test(master_metrics_test master_metrics_test.cpp)
+add_store_test(master_cache_entry_metrics_test
+               master_cache_entry_metrics_test.cpp)
 add_store_test(master_admin_server_test master_admin_server_test.cpp)
 add_store_test(posix_file_test posix_file_test.cpp)
 add_store_test(thread_pool_test thread_pool_test.cpp)

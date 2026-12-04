@@ -1332,6 +1332,8 @@ class MasterService {
 
     mutable SoftPinDeadlineIndex soft_pin_deadline_index_;
 
+    bool should_sample_cache_entry() const;
+
     static bool HasCompletedMemoryCacheReplica(const ObjectMetadata& metadata);
     static bool HasCompletedDiskCacheReplica(const ObjectMetadata& metadata);
     static void SyncCacheTotalAccounting(ObjectMetadata& metadata);
@@ -1667,6 +1669,8 @@ class MasterService {
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
     const bool allow_evict_soft_pinned_objects_;
     const KVCacheKindPolicy kv_cache_kind_policy_;
+
+    const double kv_cache_metrics_sample_;
 
     // Eviction related members
     std::atomic<bool> need_mem_eviction_{

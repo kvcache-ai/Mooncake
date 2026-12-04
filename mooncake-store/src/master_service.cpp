@@ -481,6 +481,12 @@ struct MasterService::KvcsDfsEviction {
     eviction::Evictor evictor;
 };
 
+bool MasterService::should_sample_cache_entry() const {
+    return kv_cache_metrics_sample_ != 0 &&
+           (kv_cache_metrics_sample_ == 1 ||
+            randomBernoulli(kv_cache_metrics_sample_));
+}
+
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
@@ -513,6 +519,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       allow_evict_soft_pinned_objects_(config.allow_evict_soft_pinned_objects),
       kv_cache_kind_policy_(
           ParseKVCacheKindPolicyOrDie(config.kv_cache_kind_evict)),
+      kv_cache_metrics_sample_(
+          checkedProbability(config.kv_cache_metrics_sample)),
       eviction_ratio_(config.eviction_ratio),
       eviction_high_watermark_ratio_(config.eviction_high_watermark_ratio),
       nof_eviction_ratio_(config.nof_eviction_ratio),
@@ -5236,6 +5244,7 @@ auto MasterService::InsertMetadata(
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
+    metadata.StartCacheEntryMetrics(should_sample_cache_entry());
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
     if (deadline_to_index) {
@@ -6335,6 +6344,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     }
                     metadata.kv_cache_kind =
                         allocation_config.KVCacheKindForKey(0);
+                    metadata.StartCacheEntryMetrics(
+                        should_sample_cache_entry());
 
                     // Mark COMPLETE → PROCESSING so readers won't see stale
                     // data mid-transfer.  The key becomes unreadable until
@@ -6635,6 +6646,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
+    const bool had_target = metadata.HasReplica(target_pred);
     if (enable_oplog_ && ordered_oplog_writer_) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
@@ -6673,6 +6685,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         if (!persist_result) {
             return tl::make_unexpected(persist_result.error());
         }
+        if (had_target) metadata.RecordCacheEntryEviction();
         return true;
     }
 
@@ -6682,6 +6695,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         EraseReplicasWithCacheTotalAccounting(accessor, target_pred);
     }
 
+    if (had_target) metadata.RecordCacheEntryEviction();
     if (!metadata.IsValid()) {
         accessor.Erase();
     }
@@ -8055,6 +8069,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
                             return matches_candidate(replica, candidate);
                         });
                     if (erased > 0) {
+                        metadata.RecordCacheEntryEviction();
                         keep_until = std::max(keep_until, lease_deadline);
                         if (!metadata.IsValid()) {
                             accessor.Erase();
@@ -8285,6 +8300,7 @@ void MasterService::RunShardDfsEviction() {
                                !replica.is_processing();
                     });
                 if (erased > 0) {
+                    metadata.RecordCacheEntryEviction();
                     if (!metadata.IsValid()) {
                         accessor.Erase();
                     }
@@ -10296,6 +10312,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                     << ", skipping eviction";
                 continue;
             }
+            metadata.RecordCacheEntryEviction();
             total_freed_size += metadata.TotalLength() * removed_count;
             evicted_count++;
             continue;
@@ -10306,6 +10323,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
             continue;
         }
 
+        metadata.RecordCacheEntryEviction();
         total_freed_size += metadata.TotalLength() * erased;
         evicted_count++;
         if (!metadata.IsValid()) {
@@ -11798,6 +11816,7 @@ void MasterService::OnKvBeforeTearDown(const TenantId& tenant_id,
 
 void MasterService::OnKvWriteRelease(const TenantId& tenant_id,
                                      const route::WriteGuard& guard) {
+    if (guard.has_object()) guard.metadata().SyncCacheEntryMetrics();
     if (!kv_events_enabled_ && !kv_track_tenant_epochs_) {
         return;
     }

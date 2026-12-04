@@ -20,6 +20,28 @@ TEST(RedisHaConfigTest, ReplicaCountMustFitPositiveRedisInteger) {
     EXPECT_FALSE(ha::IsValidRedisReplicaCount(maximum + 1));
 }
 
+TEST(CacheMetricsConfigTest, SamplingRateSurvivesConfigAdapters) {
+    MasterConfig master{};
+    EXPECT_DOUBLE_EQ(master.kv_cache_metrics_sample, 0);
+    EXPECT_DOUBLE_EQ(
+        MasterServiceConfig::builder().build().kv_cache_metrics_sample, 0);
+    master.kv_cache_metrics_sample = 0.25;
+    MasterServiceSupervisorConfig supervisor(master);
+    EXPECT_DOUBLE_EQ(supervisor.kv_cache_metrics_sample, 0.25);
+    EXPECT_DOUBLE_EQ(MasterServiceConfig(WrappedMasterServiceConfig(master, 0))
+                         .kv_cache_metrics_sample,
+                     0.25);
+    EXPECT_DOUBLE_EQ(
+        MasterServiceConfig(WrappedMasterServiceConfig(supervisor, 1))
+            .kv_cache_metrics_sample,
+        0.25);
+    EXPECT_DOUBLE_EQ(MasterServiceConfig::builder()
+                         .set_kv_cache_metrics_sample(0.25)
+                         .build()
+                         .kv_cache_metrics_sample,
+                     0.25);
+}
+
 TEST(RedisHaConfigTest, ReplicaCountSurvivesAllConfigAdapters) {
     MasterConfig master{};
     EXPECT_EQ(0u, master.ha_redis_expected_replicas_per_shard);

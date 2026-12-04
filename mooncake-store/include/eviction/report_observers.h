@@ -14,6 +14,8 @@ class MetricsObserver final : public EvictionObserver {
    public:
     bool SupportsParallel() const override { return true; }
 
+    void OnApplied(const ObjectView& view, const Effect& effect) override;
+
     void OnRunEnd(const Scope& scope, const Report& report) override;
 };
 

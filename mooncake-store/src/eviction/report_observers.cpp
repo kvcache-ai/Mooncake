@@ -20,6 +20,12 @@ int64_t Saturated(uint64_t value) {
 
 }  // namespace
 
+void MetricsObserver::OnApplied(const ObjectView& view, const Effect& effect) {
+    if (effect.released_bytes > 0) {
+        view.metadata.RecordCacheEntryEviction();
+    }
+}
+
 void MetricsObserver::OnRunEnd(const Scope& scope, const Report& report) {
     const TenantId* tenant_id = scope.tenant_id();
     if (tenant_id != nullptr && report.released_bytes > 0) {
