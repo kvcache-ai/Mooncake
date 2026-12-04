@@ -35,6 +35,9 @@
 
 // Set by a test to make the caller-sync cudaEventSynchronize fail.
 static cudaError_t g_event_sync_result = cudaSuccess;
+static bool g_fail_completion_record = false;
+static int g_stream_drains = 0;
+static int g_event_sync_calls = 0;
 // Set by a test to keep copies in flight (cudaErrorNotReady) or fail them.
 static cudaError_t g_stream_query_result = cudaSuccess;
 static int g_current_device = 0;
@@ -64,11 +67,21 @@ cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int) {
     return cudaSuccess;
 }
 
-cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t) {
+cudaError_t __wrap_cudaEventRecord(cudaEvent_t, cudaStream_t stream) {
+    if (g_fail_completion_record && stream != cudaStreamPerThread)
+        return cudaErrorInvalidResourceHandle;
+    return cudaSuccess;
+}
+
+cudaError_t __wrap_cudaEventQuery(cudaEvent_t) { return g_stream_query_result; }
+
+cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) {
+    ++g_stream_drains;
     return cudaSuccess;
 }
 
 cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t) {
+    ++g_event_sync_calls;
     return g_event_sync_result;
 }
 
@@ -229,6 +242,8 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
 
     void TearDown() override {
         g_event_sync_result = cudaSuccess;
+        g_fail_completion_record = false;
+        g_stream_drains = 0;
         g_stream_query_result = cudaSuccess;
     }
 
@@ -474,6 +489,19 @@ TEST_F(NvlinkSubmitAtomicityTest,
     expectOneSlicePerTask(batch_id, tasks);
 }
 
+TEST_F(NvlinkSubmitAtomicityTest, FailedCompletionMarkerDrainsAcceptedCopies) {
+    auto requests = resolvableRequests();
+    auto batch_id = batches_->allocateBatchID(requests.size());
+    auto tasks = prepareTasks(batch_id, requests);
+    g_fail_completion_record = true;
+
+    ASSERT_TRUE(transport_->submitTransferTask(tasks).ok());
+
+    EXPECT_EQ(policy_->copied_dsts, expectedDestinations());
+    EXPECT_EQ(g_stream_drains, 1);
+    expectEveryTaskFailed(batch_id, tasks);
+}
+
 TEST_F(NvlinkSubmitAtomicityTest,
        IpcMappingsAreOpenedAndCachedPerSourceDevice) {
     publishRemoteBuffer(1);
@@ -558,6 +586,27 @@ TEST_F(NvlinkSubmitAtomicityTest, InFlightCopyKeepsItsMappingThroughReclaim) {
     EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::COMPLETED);
     EXPECT_EQ(policy_->open_calls, 2);
     EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, SliceCleanupDrainsCompletionBeforeUnpinning) {
+    auto batch_id = batches_->allocateBatchID(1);
+    g_stream_query_result = cudaErrorNotReady;
+    ASSERT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::WAITING);
+    auto* slice = Transport::toBatchDesc(batch_id).task_list[0].slice_list[0];
+    const int sync_calls = g_event_sync_calls;
+
+    // Exercise defensive slice teardown while the copy is still pending.
+    slice->cleanup_callback(slice);
+    EXPECT_EQ(g_event_sync_calls, sync_calls + 1);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
+
+    // Batch retirement can invoke the same callback again.
+    slice->markFailed();
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+    EXPECT_EQ(g_event_sync_calls, sync_calls + 1);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
 }
 
 TEST_F(NvlinkSubmitAtomicityTest, ReclaimKeepsMappingsUsedWithinIdleWindow) {
