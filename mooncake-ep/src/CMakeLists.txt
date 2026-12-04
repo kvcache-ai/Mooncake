@@ -106,6 +106,18 @@ set(MOONCAKE_EP_DEVICE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/mooncake_ep_kernel.cu"
     "${CMAKE_CURRENT_SOURCE_DIR}/mooncake_ep_elastic_kernel.cu")
 
+set(MOONCAKE_EP_JIT_TRANSFER_HEADERS_COMMON
+    include/cuda_alike.h
+    include/cuda_fabric_compat.h
+    include/transport/device/comm_device.cuh
+    include/transport/device/device_ops.cuh
+    include/transport/device/ibgda/mlx5gda.h
+    include/transport/device/ibgda_device.cuh
+    include/transport/device/nccl_device.cuh
+    include/transport/device/nccl_device_transport.h
+    include/transport/device/p2p_device.cuh
+    tent/include/tent/common/cuda_fabric_compat.h)
+
 if(USE_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
@@ -178,17 +190,8 @@ if(USE_CUDA)
       elastic/mooncake_ep_elastic_transport.cuh)
 
   set(MOONCAKE_EP_JIT_TRANSFER_HEADERS
-      include/cuda_alike.h
-      include/cuda_fabric_compat.h
-      include/transport/device/comm_device.cuh
-      include/transport/device/cuda/cuda_ops.cuh
-      include/transport/device/device_ops.cuh
-      include/transport/device/ibgda/mlx5gda.h
-      include/transport/device/ibgda_device.cuh
-      include/transport/device/nccl_device.cuh
-      include/transport/device/nccl_device_transport.h
-      include/transport/device/p2p_device.cuh
-      tent/include/tent/common/cuda_fabric_compat.h)
+      ${MOONCAKE_EP_JIT_TRANSFER_HEADERS_COMMON}
+      include/transport/device/cuda/cuda_ops.cuh)
 
   file(MAKE_DIRECTORY "${MOONCAKE_EP_JIT_SOURCE_DIR}")
   foreach(header IN LISTS MOONCAKE_EP_JIT_HEADERS)
@@ -239,7 +242,41 @@ elseif(USE_MUSA)
   # object below leaves C++ constructor calls at address 0, which crashes _ep
   # on import.
   set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
-  set(MOONCAKE_EP_SOURCES ${MOONCAKE_EP_HOST_SOURCES})
+  # Keep the current AOT kernels while exposing the runtime compiler/module
+  # loader used by the MUSA JIT path. The JIT helper is host-only and does not
+  # add device objects or fatbin registration symbols to the Python binding.
+  set(MOONCAKE_EP_SOURCES
+      ${MOONCAKE_EP_HOST_SOURCES}
+      "${CMAKE_CURRENT_SOURCE_DIR}/jit/musa_jit.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/jit/musa_dispatch_jit.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/jit/musa_combine_jit.cpp")
+  set(MOONCAKE_EP_JIT_STAGE_ROOT "${CMAKE_BINARY_DIR}/mooncake_ep_jit")
+  set(MOONCAKE_EP_JIT_SOURCE_DIR
+      "${MOONCAKE_EP_JIT_STAGE_ROOT}/include/mooncake_ep")
+  set(MOONCAKE_EP_JIT_TRANSFER_ENGINE_SOURCE_DIR
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine")
+  set(MOONCAKE_EP_JIT_HEADERS
+      mooncake_ep_combine.cuh
+      mooncake_ep_configs.cuh
+      mooncake_ep_device.h
+      mooncake_ep_dispatch.cuh
+      mooncake_ep_exception.cuh
+      mooncake_ep_launch.cuh
+      mooncake_ep_utils.cuh)
+  set(MOONCAKE_EP_JIT_TRANSFER_HEADERS
+      ${MOONCAKE_EP_JIT_TRANSFER_HEADERS_COMMON}
+      include/transport/device/musa/musa_ops.cuh include/gpu_vendor/musa.h)
+  file(MAKE_DIRECTORY "${MOONCAKE_EP_JIT_SOURCE_DIR}")
+  foreach(header IN LISTS MOONCAKE_EP_JIT_HEADERS)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../include/${header}"
+                   "${MOONCAKE_EP_JIT_SOURCE_DIR}/${header}" COPYONLY)
+  endforeach()
+  foreach(header IN LISTS MOONCAKE_EP_JIT_TRANSFER_HEADERS)
+    get_filename_component(header_dir "${header}" DIRECTORY)
+    file(MAKE_DIRECTORY "${MOONCAKE_EP_JIT_STAGE_ROOT}/${header_dir}")
+    configure_file("${MOONCAKE_EP_JIT_TRANSFER_ENGINE_SOURCE_DIR}/${header}"
+                   "${MOONCAKE_EP_JIT_STAGE_ROOT}/${header}" COPYONLY)
+  endforeach()
   if(DEFINED ENV{MUSA_HOME} AND NOT "$ENV{MUSA_HOME}" STREQUAL "")
     set(_ep_musa_compiler_hint "$ENV{MUSA_HOME}/bin")
   else()
@@ -342,7 +379,13 @@ endif()
 set_target_properties(_ep PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_target_properties(_ep PROPERTIES INSTALL_RPATH "$ORIGIN")
 if(USE_MUSA)
-  target_compile_definitions(_ep PRIVATE MOONCAKE_EP_USE_MUSA=1)
+  target_compile_definitions(
+    _ep
+    PRIVATE
+      MOONCAKE_EP_USE_MUSA=1
+      MOONCAKE_EP_JIT_SOURCE_DIR="${MOONCAKE_EP_JIT_SOURCE_DIR}"
+      MOONCAKE_EP_JIT_TRANSFER_ENGINE_SOURCE_DIR="${MOONCAKE_EP_JIT_STAGE_ROOT}"
+  )
 endif()
 if(USE_MACA)
   target_compile_definitions(_ep PRIVATE MOONCAKE_EP_USE_MACA=1)
@@ -369,11 +412,14 @@ if(USE_CUDA)
   # is kept out of auditwheel and injected into the wheel afterwards.
 elseif(USE_MUSA)
   set_target_properties(_ep PROPERTIES LINKER_LANGUAGE CXX)
-  target_link_libraries(_ep PRIVATE musa musart rt)
+  target_link_libraries(_ep PRIVATE musa musart rt ${CMAKE_DL_LIBS})
 elseif(USE_MACA)
   set_target_properties(_ep PROPERTIES LINKER_LANGUAGE CXX)
   if(NOT DEFINED MACA_RUNTIME_LIBS)
     set(MACA_RUNTIME_LIBS mcruntime mxc-runtime64 rt)
   endif()
   target_link_libraries(_ep PRIVATE ${MACA_RUNTIME_LIBS})
+elseif(USE_ENFLAME)
+  set_target_properties(_ep PROPERTIES LINKER_LANGUAGE CXX)
+  target_link_libraries(_ep PRIVATE topsrt efrt rt)
 endif()

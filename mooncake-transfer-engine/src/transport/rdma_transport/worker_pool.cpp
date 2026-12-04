@@ -14,6 +14,10 @@
 
 #include "transport/rdma_transport/worker_pool.h"
 
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
+
 #include <sys/epoll.h>
 
 #include <algorithm>
@@ -25,6 +29,7 @@
 #include <future>
 #include <queue>
 #include <thread>
+#include <utility>
 
 #include "config.h"
 #include "memory_location.h"
@@ -59,6 +64,122 @@ struct ClassicRdmaCongestionControl::RouteState {
     std::mutex endpoint_mutex;
 };
 
+namespace {
+
+std::optional<size_t> congestionSliceId(Transport::Slice *slice) {
+    if (!slice || !slice->task) return std::nullopt;
+    return slice->rdma_congestion_control_slice_ordinal;
+}
+
+std::shared_ptr<adaptive_congestion_control::TaskCongestionObservation>
+congestionObservation(Transport::TransferTask *task) {
+    auto current = std::atomic_load_explicit(&task->congestion_observation,
+                                             std::memory_order_acquire);
+    if (!current) {
+        auto created = std::make_shared<
+            adaptive_congestion_control::TaskCongestionObservation>(
+            __atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE));
+        if (std::atomic_compare_exchange_strong_explicit(
+                &task->congestion_observation, &current, created,
+                std::memory_order_release, std::memory_order_acquire))
+            current = std::move(created);
+    }
+    return current;
+}
+
+void resolveCongestion(Transport::Slice *slice) {
+    if (slice) slice->rdma_congestion_control_window_episode = 0;
+    if (!slice || !slice->task ||
+        !slice->rdma_congestion_control_observed_blocked.load(
+            std::memory_order_acquire) ||
+        !slice->rdma_congestion_control_observed_blocked.exchange(
+            false, std::memory_order_acq_rel))
+        return;
+    auto observation = std::atomic_load_explicit(
+        &slice->task->congestion_observation, std::memory_order_acquire);
+    if (!observation) return;
+    auto slice_id = congestionSliceId(slice);
+    if (slice_id) observation->resolve(*slice_id);
+}
+
+void stampEvidence(
+    adaptive_congestion_control::TaskCongestionEvidence &evidence,
+    Transport::Slice *slice, const std::string &path,
+    TaskCongestionReason reason, adaptive_congestion_control::Mode mode) {
+    evidence.reason = {true, reason};
+    if (slice->interned_peer_nic_path && *slice->interned_peer_nic_path == path)
+        evidence.interned_path = slice->interned_peer_nic_path;
+    else
+        evidence.path = path;
+    evidence.observed_at_ns = {true,
+                               static_cast<uint64_t>(getCurrentTimeInNano())};
+    evidence.controller_mode = {
+        true, mode == adaptive_congestion_control::Mode::kEnforce
+                  ? TaskCongestionControllerMode::kEnforce
+                  : TaskCongestionControllerMode::kObserve};
+}
+
+adaptive_congestion_control::TaskCongestionEvidence congestionEvidence(
+    Transport::Slice *slice, const std::string &path,
+    adaptive_congestion_control::Snapshot snapshot,
+    TaskCongestionReason reason) {
+    adaptive_congestion_control::TaskCongestionEvidence evidence;
+    stampEvidence(evidence, slice, path, reason, snapshot.mode);
+    evidence.controller_generation = {true, snapshot.generation};
+    evidence.window_bytes = {true, snapshot.window_bytes};
+    evidence.inflight_bytes = {true, snapshot.inflight_bytes};
+    return evidence;
+}
+
+uint64_t windowEpisode(uint32_t generation, TaskCongestionFailureScope scope) {
+    // All 32 generation bits and the selected domain fit without hashing.
+    return ((uint64_t{generation} << 1) |
+            (scope == TaskCongestionFailureScope::kDevice ? 1u : 0u)) +
+           1;
+}
+
+void recordCongestion(
+    Transport::Slice *slice, adaptive_congestion_control::Snapshot snapshot,
+    const std::string &path, TaskCongestionReason reason,
+    std::optional<TaskCongestionFailureScope> scope = std::nullopt) {
+    auto slice_id = congestionSliceId(slice);
+    if (!slice_id) return;
+    uint64_t window_episode = 0;
+    if (reason == TaskCongestionReason::kByteWindow && scope &&
+        (*scope == TaskCongestionFailureScope::kDevice ||
+         *scope == TaskCongestionFailureScope::kRoute)) {
+        window_episode = windowEpisode(snapshot.generation, *scope);
+    }
+    slice->rdma_congestion_control_window_episode = 0;
+    auto observation = congestionObservation(slice->task);
+    auto evidence = congestionEvidence(slice, path, snapshot, reason);
+    if (scope) evidence.failure_scope = {true, *scope};
+    // Refresh the lazy publisher's extent and record under the same lock.
+    if (observation->defer(
+            *slice_id, std::move(evidence),
+            __atomic_load_n(&slice->task->slice_count, __ATOMIC_ACQUIRE))) {
+        slice->rdma_congestion_control_window_episode = window_episode;
+        slice->rdma_congestion_control_observed_blocked.store(
+            true, std::memory_order_release);
+    }
+}
+
+void recordWindowCongestion(Transport::Slice *slice,
+                            adaptive_congestion_control::DomainState &domain,
+                            uint32_t generation, const std::string &path,
+                            TaskCongestionFailureScope scope) {
+    if (!slice || !slice->task ||
+        slice->rdma_congestion_control_window_episode ==
+            windowEpisode(generation, scope))
+        return;
+    const auto snapshot = adaptive_congestion_control::snapshot(domain);
+    if (snapshot.generation != generation) return;
+    recordCongestion(slice, snapshot, path, TaskCongestionReason::kByteWindow,
+                     scope);
+}
+
+}  // namespace
+
 ClassicRdmaCongestionControl::ClassicRdmaCongestionControl(
     adaptive_congestion_control::Config config)
     : config_(config),
@@ -89,9 +210,7 @@ void ClassicRdmaCongestionControl::prepare(Transport::Slice *slice,
         current_route->peer_nic_path == peer_nic_path) {
         return;
     }
-    RouteState *next_route = route(peer_nic_path);
-    if (current_route != next_route) releaseUnposted(slice);
-    slice->rdma_congestion_control_route = next_route;
+    rebind(slice, route(peer_nic_path));
 }
 
 void ClassicRdmaCongestionControl::prepare(SliceList &slices,
@@ -104,10 +223,7 @@ void ClassicRdmaCongestionControl::prepare(SliceList &slices,
         next_route = route(peer_nic_path);
     }
     for (auto *slice : slices) {
-        auto *current_route =
-            static_cast<RouteState *>(slice->rdma_congestion_control_route);
-        if (current_route != next_route) releaseUnposted(slice);
-        slice->rdma_congestion_control_route = next_route;
+        rebind(slice, next_route);
     }
 }
 
@@ -149,6 +265,7 @@ size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
     if (!enabled() || queued.empty()) return queued.size();
     size_t admitted_count = 0;
     size_t cursor = 0;
+    adaptive_congestion_control::AdmissionEvidence evidence;
     auto *first_route = static_cast<RouteState *>(
         queued.front()->rdma_congestion_control_route);
     bool coalesce = mode_ == adaptive_congestion_control::Mode::kEnforce &&
@@ -169,7 +286,8 @@ size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
             adaptive_congestion_control::generation(*device_),
             adaptive_congestion_control::generation(state->domain)};
         const auto decision = adaptive_congestion_control::tryAcquire(
-            path, slice->length, slice->rdma_congestion_control_permit);
+            path, slice->length, slice->rdma_congestion_control_permit,
+            &evidence);
         if (decision == adaptive_congestion_control::Decision::kAllow) {
             slice->rdma_congestion_control_endpoint =
                 state->endpoint.load(std::memory_order_acquire);
@@ -177,6 +295,21 @@ size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
                 state->endpoint_generation.load(std::memory_order_acquire);
             std::swap(queued[admitted_count++], queued[cursor++]);
         } else {
+            if (evidence.reason ==
+                adaptive_congestion_control::AdmissionReason::kWindow) {
+                const bool device =
+                    evidence.domain ==
+                    adaptive_congestion_control::AdmissionDomain::kDevice;
+                const auto selected_generation =
+                    device ? path.device_generation : path.route_generation;
+                recordWindowCongestion(
+                    slice, device ? *device_ : state->domain,
+                    selected_generation, state->peer_nic_path,
+                    device ? TaskCongestionFailureScope::kDevice
+                           : TaskCongestionFailureScope::kRoute);
+            }
+            // A generation race is retried on the owner queue. It is not
+            // evidence that the legacy health gate considers the path failed.
             ++cursor;
         }
     }
@@ -196,12 +329,40 @@ size_t ClassicRdmaCongestionControl::gate(SliceList &queued) {
                 bytes = 0;
             }
         }
-        for (size_t i = retained; i < admitted_count; ++i)
+        for (size_t i = retained; i < admitted_count; ++i) {
             releaseUnposted(queued[i]);
+            recordWindowCongestion(
+                queued[i], first_route->domain,
+                adaptive_congestion_control::generation(first_route->domain),
+                first_route->peer_nic_path, TaskCongestionFailureScope::kRoute);
+        }
+    }
+    for (size_t i = 0; i < retained; ++i) {
+        if (queued[i]->rdma_congestion_control_route)
+            resolveCongestion(queued[i]);
     }
     return retained;
 }
 
+void ClassicRdmaCongestionControl::observeUnavailable(
+    Transport::Slice *slice, const std::string &peer_nic_path,
+    TaskCongestionFailureScope scope, std::optional<uint64_t> retry_after_ns,
+    TaskCongestionReason reason) {
+    if (!enabled()) return;
+    const auto slice_id = congestionSliceId(slice);
+    if (!slice_id) return;
+    slice->rdma_congestion_control_window_episode = 0;
+    adaptive_congestion_control::TaskCongestionEvidence evidence;
+    stampEvidence(evidence, slice, peer_nic_path, reason, mode_);
+    evidence.failure_scope = {true, scope};
+    if (retry_after_ns) evidence.retry_after_ns = {true, *retry_after_ns};
+    auto observation = congestionObservation(slice->task);
+    if (observation->avoid(
+            *slice_id, std::move(evidence),
+            __atomic_load_n(&slice->task->slice_count, __ATOMIC_ACQUIRE)))
+        slice->rdma_congestion_control_observed_blocked.store(
+            true, std::memory_order_release);
+}
 void ClassicRdmaCongestionControl::complete(Transport::Slice *slice,
                                             ibv_wc_status status,
                                             uint32_t vendor_error) {
@@ -222,8 +383,52 @@ void ClassicRdmaCongestionControl::complete(Transport::Slice *slice,
                   adaptive_congestion_control::OutcomeClass::kDerivedFlush,
                   adaptive_congestion_control::FailureScope::kOperation, false,
                   vendor_error};
-    adaptive_congestion_control::complete(slice->rdma_congestion_control_permit,
-                                          result.outcome, result.scope);
+    bool relevant_feedback =
+        current_endpoint && status != IBV_WC_SUCCESS &&
+        (result.outcome ==
+             adaptive_congestion_control::OutcomeClass::kCongestion ||
+         result.outcome ==
+             adaptive_congestion_control::OutcomeClass::kReceiverPressure ||
+         result.outcome ==
+             adaptive_congestion_control::OutcomeClass::kRouteTimeout) &&
+        adaptive_congestion_control::isCurrentGeneration(
+            slice->rdma_congestion_control_permit);
+    const auto device_before =
+        relevant_feedback ? adaptive_congestion_control::generation(*device_)
+                          : 0;
+    const auto route_before =
+        relevant_feedback
+            ? adaptive_congestion_control::generation(state->domain)
+            : 0;
+    if (relevant_feedback)
+        relevant_feedback = adaptive_congestion_control::isCurrentGeneration(
+            slice->rdma_congestion_control_permit);
+    const bool completed = adaptive_congestion_control::complete(
+        slice->rdma_congestion_control_permit, result.outcome, result.scope);
+    if (completed && relevant_feedback &&
+        slice->rdma_congestion_control_endpoint ==
+            state->endpoint.load(std::memory_order_acquire) &&
+        slice->rdma_congestion_control_endpoint_generation ==
+            state->endpoint_generation.load(std::memory_order_acquire)) {
+        const auto route_after =
+            adaptive_congestion_control::snapshot(state->domain);
+        const auto device_after =
+            adaptive_congestion_control::generation(*device_);
+        if (route_before == route_after.generation &&
+            device_before == device_after) {
+            TaskCongestionReason reason =
+                TaskCongestionReason::kCongestionFeedback;
+            if (result.outcome ==
+                adaptive_congestion_control::OutcomeClass::kReceiverPressure)
+                reason = TaskCongestionReason::kReceiverPressure;
+            else if (result.outcome ==
+                     adaptive_congestion_control::OutcomeClass::kRouteTimeout)
+                reason = TaskCongestionReason::kRouteTimeout;
+            recordCongestion(
+                slice, route_after, state->peer_nic_path, reason,
+                static_cast<TaskCongestionFailureScope>(result.scope));
+        }
+    }
 }
 
 void ClassicRdmaCongestionControl::releaseUnposted(Transport::Slice *slice) {
@@ -295,6 +500,14 @@ static bool isHandshakeRpcFailure(int ret) {
 // Shared by all local RNICs; pruned alongside the existing connection pauses.
 static ConnectPauseTracker active_endpoint_connect_pause(getCurrentTimeInNano);
 
+// Host part of a handshake server name ("host:port" -> "host"), stripped the
+// same way as normalizeNicPath(). Engines on one machine share the host and
+// differ only in their handshake port.
+static std::string setupHostOf(const std::string &server) {
+    const size_t colon = server.rfind(':');
+    return colon == std::string::npos ? server : server.substr(0, colon);
+}
+
 class ActiveEndpointSetupExecutor {
    public:
     explicit ActiveEndpointSetupExecutor(size_t thread_count) : running_(true) {
@@ -333,7 +546,8 @@ class ActiveEndpointSetupExecutor {
         }
         // One RPC per server; an invalid future defers admission without
         // queuing.
-        if (in_flight_.size() >= workers_.size() || in_flight_.count(server))
+        if (in_flight_.size() >= workers_.size() || in_flight_.count(server) ||
+            !hostAdmits(server))
             return {};
         std::packaged_task<int()> task([this, operation = std::move(operation),
                                         server, exception_error]() mutable {
@@ -350,7 +564,7 @@ class ActiveEndpointSetupExecutor {
             return ret;
         });
         auto future = task.get_future();
-        in_flight_.insert(server);
+        in_flight_.emplace(server, std::chrono::steady_clock::now());
         try {
             tasks_.emplace(std::move(task));
         } catch (...) {
@@ -362,6 +576,28 @@ class ActiveEndpointSetupExecutor {
     }
 
    private:
+    // Engines on one machine are separate servers, so without a host limit
+    // one hung machine (process stopped, kernel still accepting TCP) can hold
+    // every slot for the full handshake read timeout and starve new
+    // connections to healthy hosts. A host may hold at most half of the
+    // slots. Once every RPC it holds has been running longer than
+    // kStalledRpcThreshold, it may also use one extra slot, so that healthy
+    // engines on a partially hung machine are still reached one at a time.
+    // Caller holds mutex_.
+    bool hostAdmits(const std::string &server) const {
+        constexpr auto kStalledRpcThreshold = std::chrono::seconds(1);
+        const size_t limit = std::max<size_t>(1, workers_.size() / 2);
+        const auto host = setupHostOf(server);
+        const auto now = std::chrono::steady_clock::now();
+        size_t held = 0, recent = 0;
+        for (const auto &[in_flight_server, started] : in_flight_) {
+            if (setupHostOf(in_flight_server) != host) continue;
+            ++held;
+            if (now - started < kStalledRpcThreshold) ++recent;
+        }
+        return held < limit || (held == limit && recent == 0);
+    }
+
     void complete(const std::string &server, int ret) {
         std::lock_guard<std::mutex> lock(mutex_);
         in_flight_.erase(server);
@@ -392,7 +628,9 @@ class ActiveEndpointSetupExecutor {
     std::mutex mutex_;
     std::condition_variable cv_;
     bool running_;
-    std::unordered_set<std::string> in_flight_;
+    // Server -> submit time of its in-flight RPC.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        in_flight_;
 };
 
 static ActiveEndpointSetupExecutor &activeEndpointSetupExecutor() {
@@ -475,9 +713,9 @@ static int selectPeerDevice(RdmaTransport::SegmentDesc *peer_segment_desc,
 
     if (buffer_id < 0 ||
         static_cast<size_t>(buffer_id) >= peer_segment_desc->buffers.size() ||
-        device_id < 0 ||
-        static_cast<size_t>(device_id) >=
-            peer_segment_desc->buffers[buffer_id].rkey.size()) {
+        !RdmaTransport::hasValidRkey(peer_segment_desc,
+                                     peer_segment_desc->buffers[buffer_id],
+                                     device_id)) {
         LOG(ERROR) << "[RDMA] No rkey for MR access: seg="
                    << (peer_segment_desc ? peer_segment_desc->name : "null")
                    << " addr=" << (void *)offset << " len=" << length;
@@ -515,6 +753,10 @@ WorkerPool::WorkerPool(RdmaContext &context, int numa_socket_id)
       adaptive_congestion_control_(loadClassicCongestionControlConfig())
 #endif
 {
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+    context_.engine().recordClassicCongestionControlMode(
+        adaptive_congestion_control_.mode());
+#endif
     collective_slice_queue_.resize(worker_count_);
     pending_setups_.resize(worker_count_);
     pending_redispatch_.resize(worker_count_);
@@ -689,11 +931,13 @@ int WorkerPool::submitPostSend(
         // If selected rail is paused, try alternative devices
         if (!isRailAvailable(*peer_nic_path)) {
             bool found = false;
+            const auto &peer_buffer = peer_segment_desc->buffers[buffer_id];
             for (size_t alt_dev_id = 0;
                  alt_dev_id < peer_segment_desc->devices.size(); ++alt_dev_id) {
                 if (alt_dev_id == (size_t)device_id ||
-                    alt_dev_id >=
-                        peer_segment_desc->buffers[buffer_id].rkey.size()) {
+                    !RdmaTransport::hasValidRkey(
+                        peer_segment_desc.get(), peer_buffer,
+                        static_cast<int>(alt_dev_id))) {
                     continue;
                 }
                 const auto &alt_path =
@@ -710,6 +954,11 @@ int WorkerPool::submitPostSend(
                 }
             }
             if (!found) {
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+                adaptive_congestion_control_.observeUnavailable(
+                    slice, *peer_nic_path, TaskCongestionFailureScope::kRoute,
+                    std::nullopt, TaskCongestionReason::kNoUsablePath);
+#endif
                 slice->markFailed();  // All rails unavailable
                 continue;
             }
@@ -937,8 +1186,19 @@ void WorkerPool::performPostSend(int thread_id) {
     if (!context_.active()) {
         auto local_slice_queue_clone = local_slice_queue;
         local_slice_queue.clear();
-        for (auto &entry : local_slice_queue_clone)
+        for (auto &entry : local_slice_queue_clone) {
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            if (adaptive_congestion_control_.enabled()) {
+                const auto local_nic_path = context_.nicPath();
+                for (auto *slice : entry.second)
+                    adaptive_congestion_control_.observeUnavailable(
+                        slice, local_nic_path,
+                        TaskCongestionFailureScope::kDevice, std::nullopt,
+                        TaskCongestionReason::kNoUsablePath);
+            }
+#endif
             redispatch(entry.second, thread_id, true);
+        }
         return;
     }
 
@@ -982,8 +1242,21 @@ void WorkerPool::performPostSend(int thread_id) {
         // delete the endpoint, and refresh the pause without attempting a
         // connection. Keeping the check here gives the pause a hard retry
         // deadline; only a genuine connection/QP failure can arm or extend it.
-        if (!isRailAvailable(entry.first) ||
+        RailHealthSnapshot *health_output = nullptr;
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+        RailHealthSnapshot health;
+        if (adaptive_congestion_control_.enabled()) health_output = &health;
+#endif
+        if (!isRailAvailable(entry.first, health_output) ||
             context_.isConnectPaused(entry.first)) {
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            for (auto *slice : entry.second)
+                adaptive_congestion_control_.observeUnavailable(
+                    slice, entry.first, TaskCongestionFailureScope::kRoute,
+                    health.paused
+                        ? std::optional<uint64_t>(health.retry_after_ns)
+                        : std::nullopt);
+#endif
             for (auto &slice : entry.second) failed_slice_list.push_back(slice);
             entry.second.clear();
             continue;
@@ -1135,11 +1408,6 @@ void WorkerPool::performPostSend(int thread_id) {
             const size_t admitted_count =
                 adaptive_congestion_control_.gate(entry.second);
             if (admitted_count != 0) {
-                auto auto_gid_token = endpoint->autoGidCompletionToken();
-                for (size_t i = 0; i < admitted_count; ++i) {
-                    entry.second[i]->rdma.endpoint = endpoint.get();
-                    entry.second[i]->rdma.auto_gid_token = auto_gid_token;
-                }
                 const size_t failed_before = failed_slice_list.size();
                 const size_t queued_before = entry.second.size();
                 endpoint->submitPostSendLimited(entry.second, failed_slice_list,
@@ -1156,11 +1424,6 @@ void WorkerPool::performPostSend(int thread_id) {
             }
         } else {
 #endif
-            auto auto_gid_token = endpoint->autoGidCompletionToken();
-            for (auto *slice : entry.second) {
-                slice->rdma.endpoint = endpoint.get();
-                slice->rdma.auto_gid_token = auto_gid_token;
-            }
             endpoint->submitPostSend(entry.second, failed_slice_list);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         }
@@ -1238,6 +1501,13 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+#ifdef WITH_METRICS
+        // Capture the registry entry before retiring the WRs that keep the
+        // endpoint alive. The entry remains valid after endpoint reclamation.
+        auto *rail = completed->rdma.endpoint
+                         ? completed->rdma.endpoint->railCounters()
+                         : nullptr;
+#endif
         drained.clear();
         if (use_fifo && completed->rdma.endpoint) {
             const size_t n = completed->rdma.endpoint->collectPostedCompletions(
@@ -1253,6 +1523,27 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
                                                     std::memory_order_acq_rel);
         }
         wr_retired += static_cast<int>(drained.size());
+#ifdef WITH_METRICS
+        if (rail) {
+            uint64_t bytes = 0;
+            for (const auto *slice : drained) bytes += slice->length;
+            rail->bytes.fetch_add(bytes, std::memory_order_relaxed);
+            const auto post_ts = completed->ts;
+            if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                // Use the completing WR's timestamp for the drained prefix,
+                // weighted by WR count so signal batching does not skew the
+                // mean when dividing by the completion count.
+                rail->latency_ns.fetch_add((poll_ts - post_ts) * drained.size(),
+                                           std::memory_order_relaxed);
+            }
+            if (wc[i].status != IBV_WC_SUCCESS &&
+                wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                rail->errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            rail->completions.fetch_add(drained.size(),
+                                        std::memory_order_relaxed);
+        }
+#endif
         if (globalConfig().track_rdma_posted_slices) {
             std::lock_guard<std::mutex> lock(posted_slices_mutex_);
             for (auto *slice : drained) posted_slices_.erase(slice);
@@ -1553,12 +1844,14 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
                     static_cast<size_t>(device_id));
             if (!isRailAvailable(*peer_nic_path)) {
                 bool found = false;
+                const auto &peer_buffer = peer_segment_desc->buffers[buffer_id];
                 for (size_t alt_dev_id = 0;
                      alt_dev_id < peer_segment_desc->devices.size();
                      ++alt_dev_id) {
                     if (alt_dev_id == (size_t)device_id ||
-                        alt_dev_id >=
-                            peer_segment_desc->buffers[buffer_id].rkey.size()) {
+                        !RdmaTransport::hasValidRkey(
+                            peer_segment_desc.get(), peer_buffer,
+                            static_cast<int>(alt_dev_id))) {
                         continue;
                     }
                     const auto &alt_path =
@@ -1580,6 +1873,12 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
                         << slice->target_id
                         << ", selected peer=" << *peer_nic_path
                         << ", retry_cnt=" << slice->rdma.retry_cnt;
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+                    adaptive_congestion_control_.observeUnavailable(
+                        slice, *peer_nic_path,
+                        TaskCongestionFailureScope::kRoute, std::nullopt,
+                        TaskCongestionReason::kNoUsablePath);
+#endif
                     slice->markFailed();
                     processed_slice_count_++;
                     continue;
@@ -1704,14 +2003,14 @@ bool WorkerPool::tryHandoffToAnotherLocalWorker(Transport::Slice *slice) {
         if (buffer_id < 0) {
             continue;
         }
-        if (device_id >=
-            static_cast<int>(
-                local_segment_desc->buffers[buffer_id].lkey.size())) {
+        const auto &local_buffer = local_segment_desc->buffers[buffer_id];
+        const auto &lkey = local_buffer.lkey;
+        if (!RdmaTransport::hasValidLkey(local_segment_desc.get(), local_buffer,
+                                         device_id)) {
             continue;
         }
 
-        slice->rdma.source_lkey =
-            local_segment_desc->buffers[buffer_id].lkey[device_id];
+        slice->rdma.source_lkey = lkey[device_id];
         slice->rdma.endpoint = nullptr;
         slice->ts = 0;
 
@@ -2020,9 +2319,11 @@ bool WorkerPool::hasAvailablePeerRailAlternative(
     }
     if (buffer_id < 0) return false;
 
+    const auto &peer_buffer = peer_segment_desc->buffers[buffer_id];
     for (size_t dev_id = 0; dev_id < peer_segment_desc->devices.size();
          ++dev_id) {
-        if (dev_id >= peer_segment_desc->buffers[buffer_id].rkey.size()) {
+        if (!RdmaTransport::hasValidRkey(peer_segment_desc.get(), peer_buffer,
+                                         static_cast<int>(dev_id))) {
             continue;
         }
         const auto &peer_path = peer_segment_desc->internedNicPath(dev_id);
@@ -2223,7 +2524,9 @@ void WorkerPool::markRailFailed(const std::string &peer_nic_path,
     }
 }
 
-bool WorkerPool::isRailAvailable(const std::string &peer_nic_path) {
+bool WorkerPool::isRailAvailable(const std::string &peer_nic_path,
+                                 RailHealthSnapshot *health) {
+    if (health) *health = {};
     if (paused_rail_count_.load(std::memory_order_acquire) == 0) return true;
     std::lock_guard<std::mutex> lock(rail_state_lock_);
     // Drop every expired pause while the lock is already held. Otherwise a
@@ -2244,6 +2547,11 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path) {
 
     auto it = rail_states_.find(peer_nic_path);
     if (it == rail_states_.end()) return true;
+    if (health) {
+        health->paused = it->second.pause_until_ns != 0;
+        health->retry_after_ns =
+            health->paused ? it->second.pause_until_ns - now : 0;
+    }
     return it->second.pause_until_ns == 0;
 }
 

@@ -134,6 +134,8 @@ void *AllocateFabricMemory(ssize_t size, int device, cudaStream_t stream) {
         MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
         return nullptr;
     }
+    // The mapping keeps the allocation alive until FreeFabricMemory().
+    MOONCAKE_CUDA_SYMBOL(cuMemRelease)(handle);
     return ptr;
 }
 

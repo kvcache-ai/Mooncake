@@ -189,4 +189,41 @@ size_t MasterServiceTestPeer::SoftPinRegistrationCount() const {
     return index.registrations_.size();
 }
 
+tl::expected<void, ErrorCode>
+MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
+    const std::vector<Segment>& segments, const UUID& client_id,
+    const std::function<void()>& after_import_before_commit) {
+    auto remount = service_.client_sessions_.BeginRemount(client_id);
+    if (!remount) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    std::vector<MasterService::RemountSegmentPlan> plans;
+    auto status =
+        service_.PrepareRemountPlans(segments, client_id, *remount, plans);
+    if (!status) {
+        return tl::make_unexpected(status.error());
+    }
+    if (*status != MasterService::RemountPrepareStatus::kNeedsImport) {
+        return {};
+    }
+    for (auto& plan : plans) {
+        auto err = MasterService::ImportRemountAllocator(
+            plan, service_.memory_allocator_type_);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+    if (after_import_before_commit) {
+        after_import_before_commit();
+    }
+    auto committed = service_.CommitRemountPlans(segments, *remount, plans);
+    if (!committed) {
+        return tl::make_unexpected(committed.error());
+    }
+    if (!*committed) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return {};
+}
+
 }  // namespace mooncake::test
