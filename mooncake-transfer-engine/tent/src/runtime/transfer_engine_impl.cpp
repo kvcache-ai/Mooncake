@@ -1136,8 +1136,6 @@ TransferEngineImpl::DrainBarrier::DrainBarrier(TransferEngineImpl* engine,
     : engine_(engine), range_{base, end} {
     std::unique_lock<std::shared_mutex> gate(engine_->drain_gate_);
     engine_->draining_ranges_.push_back(range_);
-    engine_->draining_range_count_.store(engine_->draining_ranges_.size(),
-                                         std::memory_order_release);
 }
 
 TransferEngineImpl::DrainBarrier::~DrainBarrier() {
@@ -1148,8 +1146,6 @@ TransferEngineImpl::DrainBarrier::~DrainBarrier() {
             return entry.base == range_.base && entry.end == range_.end;
         });
     if (it != ranges.end()) ranges.erase(it);
-    engine_->draining_range_count_.store(ranges.size(),
-                                         std::memory_order_release);
 }
 
 Status TransferEngineImpl::drainPublishedRange(uint64_t base, uint64_t end) {
@@ -1191,8 +1187,9 @@ Status TransferEngineImpl::drainPublishedRange(uint64_t base, uint64_t end) {
             }
         }
         // Strict ranges are pinned to MNNVL, the only export transport, so
-        // draining it covers every write a peer can still make. TCP/RDMA
-        // quiesce() is permanent and must stay on the teardown path.
+        // draining it covers every local write already issued to this range.
+        // Remote peers are fenced only by the export removal that follows.
+        // TCP/RDMA quiesce() is permanent and must stay on the teardown path.
         if (transport_list_[MNNVL]) first = transport_list_[MNNVL]->quiesce();
     }
     return first;
@@ -4505,15 +4502,16 @@ Status TransferEngineImpl::submitTransfer(
             return Status::InvalidArgument(
                 "Cannot submit to a batch after waitBatchOnStream" LOC_MARK);
         }
-        // A live unmount drains only its own range. Sharing this gate with
-        // drainLocalMemoryRange() makes the range visible before that drain
-        // starts: an overlapping request is rejected here, and one accepted
-        // here has reached its transport before the drain snapshots it.
-        std::shared_lock<std::shared_mutex> drain_gate;
-        if (draining_range_count_.load(std::memory_order_acquire) != 0) {
-            drain_gate = std::shared_lock<std::shared_mutex>(drain_gate_);
-            CHECK_STATUS(rejectDrainingRequests(request_list));
-        }
+        // A live unmount drains only its own range. The gate is taken on
+        // every submit: in direct-submit mode progressLockFor() is a
+        // per-batch shard, not the global progress lock the drain holds, so a
+        // count-based fast path could observe no drain, then commit a copy
+        // after the drain snapshotted and sync its transport. Holding the
+        // shared side here until the commit is done means everything accepted
+        // has reached its transport before a drain publishes its range, and
+        // everything later is rejected by the check below.
+        std::shared_lock<std::shared_mutex> drain_gate(drain_gate_);
+        CHECK_STATUS(rejectDrainingRequests(request_list));
         const size_t start_task_id = batch_ref.get()->task_list.size();
         if (shouldSubmitInSegments(request_list, owner_kind,
                                    require_post_submit_cancellation)) {
