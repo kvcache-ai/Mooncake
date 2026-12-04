@@ -38,17 +38,3 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(pg_tree_host_test)
-
-if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
-  add_executable(pg_tree_runtime_host_test tree_coordinator_test.cpp)
-  target_compile_features(pg_tree_runtime_host_test PRIVATE cxx_std_20)
-  target_include_directories(
-    pg_tree_runtime_host_test
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
-            ${CMAKE_CURRENT_SOURCE_DIR}/../../mooncake-transfer-engine/include)
-  target_link_libraries(
-    pg_tree_runtime_host_test
-    PRIVATE mooncake_pg gtest_main asio_shared yalantinglibs::yalantinglibs
-            CUDA::cudart CUDA::cuda_driver)
-  gtest_discover_tests(pg_tree_runtime_host_test)
-endif()

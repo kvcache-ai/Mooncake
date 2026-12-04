@@ -11,14 +11,15 @@ namespace {
 constexpr auto kCompileTimeLayout = TreeBufferLayout::make(32ull << 20, 32);
 static_assert(kCompileTimeLayout.chunk_bytes == 174752);
 static_assert(kCompileTimeLayout.bufferBytes() <= (32ull << 20));
-static_assert(TreeChannelBinding::make(5, 1, 2).element_offset == 3);
-static_assert(TreeChannelBinding::make(5, 1, 2).tileCount(1) == 2);
+static_assert(TreeChannelPartition::make(5, 1, 2).offset == 3);
+static_assert(TreeChannelPartition::make(5, 1, 2).chunkCount(1) == 2);
 
 TEST(TreeLayoutTest, MinimumCapacityAndAlignmentBoundaries) {
     // Three connections * two slots * sixteen bytes is the smallest layout.
     for (uint64_t bytes = 0; bytes < 96; ++bytes) {
         EXPECT_EQ(TreeBufferLayout::make(bytes, 1).chunk_bytes, 0u);
-        EXPECT_EQ(chooseTreeChannelCount(65539, 4, bytes, 32), 0u);
+        EXPECT_EQ(TreeChannelPartition::chooseChannelCount(65539, 4, bytes, 32),
+                  0u);
     }
     for (uint64_t bytes = 96; bytes < 192; ++bytes) {
         const auto layout = TreeBufferLayout::make(bytes, 1);
@@ -112,22 +113,38 @@ TEST(TreeLayoutTest, ChildToParentViewsMatchTheLogicalReceiveSlot) {
 TEST(TreeLayoutTest, ChannelSelectionUsesRequestAndCommonCapacity) {
     const uint64_t workspace = 32ull << 20;
     for (const uint64_t size : {1u, 2u, 4u, 8u}) {
-        EXPECT_EQ(chooseTreeChannelCount(0, size, workspace, 32), 1u);
-        EXPECT_EQ(chooseTreeChannelCount(3, size, workspace, 32), 1u);
-        const auto threshold = (8ull << 10) / size;
         EXPECT_EQ(
-            chooseTreeChannelCount(threshold * 2 - 1, size, workspace, 32), 1u);
-        EXPECT_EQ(chooseTreeChannelCount(threshold * 2, size, workspace, 32),
+            TreeChannelPartition::chooseChannelCount(0, size, workspace, 32),
+            1u);
+        EXPECT_EQ(
+            TreeChannelPartition::chooseChannelCount(3, size, workspace, 32),
+            1u);
+        const auto threshold = (8ull << 10) / size;
+        EXPECT_EQ(TreeChannelPartition::chooseChannelCount(threshold * 2 - 1,
+                                                           size, workspace, 32),
+                  1u);
+        EXPECT_EQ(TreeChannelPartition::chooseChannelCount(threshold * 2, size,
+                                                           workspace, 32),
                   2u);
-        EXPECT_EQ(chooseTreeChannelCount(threshold * 32, size, workspace, 32),
+        EXPECT_EQ(TreeChannelPartition::chooseChannelCount(threshold * 32, size,
+                                                           workspace, 32),
                   32u);
-        EXPECT_EQ(chooseTreeChannelCount(UINT64_MAX, size, 96, 32), 1u);
-        EXPECT_EQ(chooseTreeChannelCount(UINT64_MAX, size, workspace, 32), 32u);
+        EXPECT_EQ(
+            TreeChannelPartition::chooseChannelCount(UINT64_MAX, size, 96, 32),
+            1u);
+        EXPECT_EQ(TreeChannelPartition::chooseChannelCount(UINT64_MAX, size,
+                                                           workspace, 32),
+                  32u);
     }
-    EXPECT_EQ(chooseTreeChannelCount(65539, 3, workspace, 32), 0u);
-    EXPECT_EQ(chooseTreeChannelCount(65539, 0, workspace, 32), 0u);
-    EXPECT_EQ(chooseTreeChannelCount(65539, UINT64_MAX, workspace, 32), 0u);
-    EXPECT_EQ(chooseTreeChannelCount(65539, 4, workspace, 0), 0u);
+    EXPECT_EQ(TreeChannelPartition::chooseChannelCount(65539, 3, workspace, 32),
+              0u);
+    EXPECT_EQ(TreeChannelPartition::chooseChannelCount(65539, 0, workspace, 32),
+              0u);
+    EXPECT_EQ(TreeChannelPartition::chooseChannelCount(65539, UINT64_MAX,
+                                                       workspace, 32),
+              0u);
+    EXPECT_EQ(TreeChannelPartition::chooseChannelCount(65539, 4, workspace, 0),
+              0u);
 }
 
 TEST(TreeLayoutTest, ChannelRangesCoverTheInvocationExactlyOnce) {
@@ -139,58 +156,58 @@ TEST(TreeLayoutTest, ChannelRangesCoverTheInvocationExactlyOnce) {
             SCOPED_TRACE(channels);
             uint64_t end = 0;
             for (uint32_t channel = 0; channel < channels; ++channel) {
-                const auto binding =
-                    TreeChannelBinding::make(count, channel, channels);
-                EXPECT_EQ(binding.tree_id, 0u);
-                EXPECT_EQ(binding.element_offset, end);
-                ASSERT_LE(binding.element_count, count - end);
-                end += binding.element_count;
-                EXPECT_LE(binding.element_count - count / channels, 1u);
+                const auto partition =
+                    TreeChannelPartition::make(count, channel, channels);
+                EXPECT_EQ(partition.tree_id, 0u);
+                EXPECT_EQ(partition.offset, end);
+                ASSERT_LE(partition.count, count - end);
+                end += partition.count;
+                EXPECT_LE(partition.count - count / channels, 1u);
             }
             EXPECT_EQ(end, count);
         }
     }
-    EXPECT_EQ(TreeChannelBinding::make(3, 0, 0).tree_id, kInvalidTreeId);
-    EXPECT_EQ(TreeChannelBinding::make(3, 2, 2).tree_id, kInvalidTreeId);
+    EXPECT_EQ(TreeChannelPartition::make(3, 0, 0).tree_id, kInvalidTreeId);
+    EXPECT_EQ(TreeChannelPartition::make(3, 2, 2).tree_id, kInvalidTreeId);
 }
 
-TEST(TreeLayoutTest, TilesCoverTailAndUnalignedLengthsWithoutPointerOverrun) {
+TEST(TreeLayoutTest, ChunksCoverTailAndUnalignedLengthsWithoutPointerOverrun) {
     for (const uint64_t count : {0u, 1u, 3u, 31u, 32u, 33u, 65539u}) {
         for (uint32_t channels = 1; channels <= 32; ++channels) {
             const auto layout = TreeBufferLayout::make(8192, channels);
             ASSERT_GT(layout.chunk_bytes, 0u);
             for (const uint64_t size : {1u, 2u, 4u, 8u}) {
-                const auto tile_elements = layout.chunk_bytes / size;
+                const auto chunk_elements = layout.chunk_bytes / size;
                 for (uint32_t channel = 0; channel < channels; ++channel) {
-                    const auto binding =
-                        TreeChannelBinding::make(count, channel, channels);
-                    uint64_t end = binding.element_offset;
+                    const auto partition =
+                        TreeChannelPartition::make(count, channel, channels);
+                    uint64_t end = partition.offset;
                     for (uint64_t index = 0;
-                         index < binding.tileCount(tile_elements); ++index) {
-                        const auto tile = binding.tile(index, tile_elements);
-                        EXPECT_EQ(tile.element_offset, end);
-                        EXPECT_GT(tile.element_count, 0u);
-                        EXPECT_LE(tile.element_count, tile_elements);
-                        end += tile.element_count;
+                         index < partition.chunkCount(chunk_elements);
+                         ++index) {
+                        const auto chunk =
+                            partition.chunk(index, chunk_elements);
+                        EXPECT_EQ(chunk.offset, end);
+                        EXPECT_GT(chunk.count, 0u);
+                        EXPECT_LE(chunk.count, chunk_elements);
+                        end += chunk.count;
                     }
-                    EXPECT_EQ(end,
-                              binding.element_offset + binding.element_count);
-                    EXPECT_EQ(binding
-                                  .tile(binding.tileCount(tile_elements),
-                                        tile_elements)
-                                  .element_count,
+                    EXPECT_EQ(end, partition.offset + partition.count);
+                    EXPECT_EQ(partition
+                                  .chunk(partition.chunkCount(chunk_elements),
+                                         chunk_elements)
+                                  .count,
                               0u);
-                    EXPECT_EQ(
-                        binding.tile(UINT64_MAX, tile_elements).element_count,
-                        0u);
-                    EXPECT_EQ(binding.tileCount(0), 0u);
+                    EXPECT_EQ(partition.chunk(UINT64_MAX, chunk_elements).count,
+                              0u);
+                    EXPECT_EQ(partition.chunkCount(0), 0u);
                 }
             }
         }
     }
 }
 
-TEST(TreeLayoutTest, ExtremeSizesDoNotOverflowCapacityOrTileArithmetic) {
+TEST(TreeLayoutTest, ExtremeSizesDoNotOverflowCapacityOrChunkArithmetic) {
     const auto layout =
         TreeBufferLayout::make(UINT64_MAX, UINT32_MAX, UINT64_MAX);
     ASSERT_GT(layout.chunk_bytes, 0u);
@@ -199,11 +216,11 @@ TEST(TreeLayoutTest, ExtremeSizesDoNotOverflowCapacityOrTileArithmetic) {
         layout.slot(UINT32_MAX - 1, TreeReceiveRole::Parent, 1);
     ASSERT_LE(last_slot.offset, UINT64_MAX - last_slot.bytes);
     EXPECT_EQ(last_slot.offset + last_slot.bytes, layout.bufferBytes());
-    const auto binding = TreeChannelBinding::make(UINT64_MAX, 1, 2);
-    const auto last = binding.tile(binding.tileCount(7) - 1, 7);
-    ASSERT_LE(last.element_offset, UINT64_MAX - last.element_count);
-    EXPECT_EQ(last.element_offset + last.element_count, UINT64_MAX);
-    EXPECT_EQ(TreeChannelBinding{}.tileCount(1), 0u);
+    const auto partition = TreeChannelPartition::make(UINT64_MAX, 1, 2);
+    const auto last = partition.chunk(partition.chunkCount(7) - 1, 7);
+    ASSERT_LE(last.offset, UINT64_MAX - last.count);
+    EXPECT_EQ(last.offset + last.count, UINT64_MAX);
+    EXPECT_EQ(TreeChannelPartition{}.chunkCount(1), 0u);
 }
 
 }  // namespace
