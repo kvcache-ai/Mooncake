@@ -119,6 +119,89 @@ TEST_F(TransferTaskTest, MemcpyOperationState) {
     EXPECT_EQ(state->get_result(), ErrorCode::OK);
 }
 
+// A state that only completes when told to, so the bounded wait can be tested
+// without a live transfer engine.
+class ManualOperationState : public OperationState {
+   public:
+    bool is_completed() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return result_.has_value();
+    }
+
+    void wait_for_completion() override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return result_.has_value(); });
+    }
+
+    TransferStrategy get_strategy() const override {
+        return TransferStrategy::EMPTY;
+    }
+
+    void complete(ErrorCode code) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            result_.emplace(code);
+        }
+        cv_.notify_all();
+    }
+
+    // Expose the generic (non-notified) path as well.
+    using OperationState::wait_for_completion_for;
+};
+
+// TransferFuture::wait_for must give up at the caller's deadline instead of
+// blocking for the internal transfer deadline. Without this, one stalled
+// transfer pins a whole batch_get_into / batch_put_from.
+TEST_F(TransferTaskTest, TransferFutureWaitForTimesOut) {
+    auto state = std::make_shared<ManualOperationState>();
+    TransferFuture future(state);
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = future.wait_for(std::chrono::milliseconds(50));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(result, ErrorCode::RPC_TIMEOUT);
+    // Bounded by the caller's deadline, not the internal 60 s one.
+    EXPECT_LT(elapsed, std::chrono::seconds(5));
+    // Timing out must NOT publish a result: the operation is still running.
+    EXPECT_FALSE(state->is_completed());
+
+    // The operation finishing later is still observable by another waiter.
+    state->complete(ErrorCode::OK);
+    EXPECT_TRUE(state->is_completed());
+    EXPECT_EQ(state->get_result(), ErrorCode::OK);
+}
+
+// A wait that completes in time returns the real result, not RPC_TIMEOUT.
+TEST_F(TransferTaskTest, TransferFutureWaitForReturnsResult) {
+    auto state = std::make_shared<ManualOperationState>();
+    TransferFuture future(state);
+
+    std::thread completer([state] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        state->complete(ErrorCode::TRANSFER_FAIL);
+    });
+
+    const auto result = future.wait_for(std::chrono::seconds(5));
+    completer.join();
+
+    EXPECT_EQ(result, ErrorCode::TRANSFER_FAIL);
+}
+
+// The generic OperationState fallback (used by any subclass that does not
+// override it) must also respect the deadline.
+TEST_F(TransferTaskTest, GenericWaitForCompletionForTimesOut) {
+    auto state = std::make_shared<ManualOperationState>();
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto result =
+        state->wait_for_completion_for(std::chrono::milliseconds(50));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(result, ErrorCode::RPC_TIMEOUT);
+    EXPECT_LT(elapsed, std::chrono::seconds(5));
+}
+
 // Test MemcpyWorkerPool basic functionality
 TEST_F(TransferTaskTest, MemcpyWorkerPoolBasic) {
     MemcpyWorkerPool pool;

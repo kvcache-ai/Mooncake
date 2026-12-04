@@ -877,6 +877,26 @@ void MemcpyWorkerPool::workerThread() {
 }
 
 // ============================================================================
+// OperationState Implementation
+// ============================================================================
+
+ErrorCode OperationState::wait_for_completion_for(
+    std::chrono::milliseconds timeout) {
+    // Generic fallback: poll is_completed() with backoff, which works for any
+    // subclass because is_completed() is the one method every state must
+    // implement. State classes that can be notified override this.
+    constexpr auto kPollInterval = std::chrono::milliseconds(1);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!is_completed()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return ErrorCode::RPC_TIMEOUT;
+        }
+        std::this_thread::sleep_for(kPollInterval);
+    }
+    return get_result();
+}
+
+// ============================================================================
 // TransferEngineOperationState Implementation
 // ============================================================================
 
@@ -907,6 +927,7 @@ void TransferEngineOperationState::check_task_status() {
     // could cause issues when freeBatchID is called in the destructor.
     bool all_terminated = true;
     std::vector<size_t> failed_task_ids;
+    std::vector<size_t> timed_out_task_ids;
 
     for (size_t i = 0; i < batch_size_; ++i) {
         TransferStatus status;
@@ -951,6 +972,15 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::COMPLETED:
                 // This transfer is done successfully
                 break;
+            case TransferStatusEnum::TIMEOUT:
+                // A terminal state, exactly as the transport layer treats it
+                // (see TransferEngineImpl's is_terminal check). Without this
+                // case TIMEOUT falls into `default`, the batch is considered
+                // "still in progress" forever, and the waiter spins until its
+                // own deadline. That is reachable as soon as MC_SLICE_TIMEOUT
+                // is enabled.
+                timed_out_task_ids.push_back(i);
+                break;
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
@@ -986,8 +1016,26 @@ void TransferEngineOperationState::check_task_status() {
                    << "]";
         ec = ErrorCode::TRANSFER_FAIL;
     }
+    if (!timed_out_task_ids.empty()) {
+        std::ostringstream oss;
+        for (size_t j = 0; j < timed_out_task_ids.size(); ++j) {
+            if (j > 0) oss << ", ";
+            oss << timed_out_task_ids[j];
+        }
+        // Reported separately from TRANSFER_FAIL: a slice timeout is a
+        // transport-level stall, and callers retrying on failure want to
+        // distinguish it from a rejected/corrupt transfer.
+        LOG(ERROR) << "Batch " << batch_id_
+                   << " completed with timed-out tasks: task_ids=[" << oss.str()
+                   << "]";
+        if (ec == ErrorCode::OK) {
+            ec = ErrorCode::RPC_TIMEOUT;
+        }
+    }
 
     set_result_internal(ec);
+    // wait_for_completion() may be sleeping on cv_ instead of polling.
+    cv_.notify_all();
 }
 
 void TransferEngineOperationState::set_result_internal(ErrorCode error_code) {
@@ -1073,6 +1121,7 @@ void TransferEngineOperationState::wait_for_completion() {
 #endif
     VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
 
+    constexpr auto kPollInterval = std::chrono::milliseconds(1);
     while (true) {
         if (getCurrentTimeInMilli() - start_ts_ > timeout_milliseconds) {
             LOG(ERROR) << "Failed to complete transfers after "
@@ -1086,8 +1135,9 @@ void TransferEngineOperationState::wait_for_completion() {
                 // too, or a late completion racing the timeout is a data
                 // race on result_.
                 std::lock_guard<std::mutex> lock(mutex_);
-                set_result_internal(ErrorCode::TRANSFER_FAIL);
+                set_result_internal(ErrorCode::RPC_TIMEOUT);
             }
+            cv_.notify_all();
             return;
         }
 
@@ -1099,10 +1149,41 @@ void TransferEngineOperationState::wait_for_completion() {
                     << " with result: " << static_cast<int>(result_.value());
             break;
         }
-        // Continue polling
-        VLOG(1) << "Transfer engine operation still pending for batch "
-                << batch_id_;
+        // Back off instead of spinning. check_task_status() polls the
+        // transport, so this still has to wake periodically, but a 1 ms cap
+        // keeps the waiter off a full core and lets check_task_status()
+        // notify us the instant it publishes a result.
+        cv_.wait_for(lock, kPollInterval,
+                     [this] { return result_.has_value(); });
     }
+}
+
+ErrorCode TransferEngineOperationState::wait_for_completion_for(
+    std::chrono::milliseconds timeout) {
+    constexpr auto kPollInterval = std::chrono::milliseconds(1);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!result_.has_value()) {
+        check_task_status();
+        if (result_.has_value()) {
+            break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            // Deliberately does NOT publish a result: the transfer keeps
+            // running and a concurrent waiter (or a later is_completed()) can
+            // still observe its real outcome. Only this caller's wait expires,
+            // matching a client-side RPC deadline.
+            LOG(WARNING) << "Transfer wait timed out after " << timeout.count()
+                         << " ms for batch " << batch_id_
+                         << " (operation continues in background)";
+            return ErrorCode::RPC_TIMEOUT;
+        }
+        cv_.wait_until(lock, std::min(deadline, now + kPollInterval),
+                       [this] { return result_.has_value(); });
+    }
+    return result_.value();
 }
 
 // ============================================================================
@@ -1124,6 +1205,10 @@ ErrorCode TransferFuture::wait() {
         state_->wait_for_completion();
     }
     return state_->get_result();
+}
+
+ErrorCode TransferFuture::wait_for(std::chrono::milliseconds timeout) {
+    return state_->wait_for_completion_for(timeout);
 }
 
 ErrorCode TransferFuture::get() { return wait(); }

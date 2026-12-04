@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -126,6 +127,19 @@ class OperationState {
      * implementation)
      */
     virtual void wait_for_completion() = 0;
+
+    /**
+     * @brief Wait for completion, giving up after `timeout`.
+     *
+     * Returns the result when the operation finishes in time, otherwise
+     * ErrorCode::RPC_TIMEOUT. The operation itself is NOT cancelled: it keeps
+     * running in the background and its eventual result is discarded, exactly
+     * like a client-side RPC deadline. The default implementation polls
+     * is_completed() so any subclass works; state classes that can be notified
+     * should override it to sleep on their own condition variable.
+     */
+    virtual ErrorCode wait_for_completion_for(
+        std::chrono::milliseconds timeout);
 
    protected:
     std::optional<ErrorCode> result_ = std::nullopt;
@@ -289,6 +303,11 @@ class TransferEngineOperationState : public OperationState {
 
     void wait_for_completion() override;
 
+    // Bounded wait that reuses the same cv_ the polling loop notifies, so a
+    // caller-supplied deadline does not cost a separate polling loop.
+    ErrorCode wait_for_completion_for(
+        std::chrono::milliseconds timeout) override;
+
     TransferStrategy get_strategy() const override {
         return TransferStrategy::TRANSFER_ENGINE;
     }
@@ -328,16 +347,29 @@ class TransferFuture {
     TransferFuture& operator=(TransferFuture&&) = default;
 
     /**
-     * @brief Check if the operation has completed (non-blocking)
-     * @return true if the operation is finished, false otherwise
-     */
-    bool isReady() const;
-
-    /**
      * @brief Wait for the operation to complete (blocking)
      * @return ErrorCode indicating success or failure
      */
     ErrorCode wait();
+
+    /**
+     * @brief Wait for the operation to complete, with a per-call deadline
+     *
+     * Unlike the internal transfer timeout, this bounds the CALLER's wait, so
+     * one stalled RDMA transfer cannot pin a whole batch_get_into /
+     * batch_put_from for the full internal deadline. The transfer is not
+     * cancelled: it keeps running and its result is dropped.
+     *
+     * @param timeout maximum time to wait
+     * @return the operation result, or ErrorCode::RPC_TIMEOUT if it did not
+     *         finish in time
+     */
+    ErrorCode wait_for(std::chrono::milliseconds timeout);
+
+    /**
+     * @brief Non-blocking completion poll, for callers driving their own loop
+     */
+    bool isReady() const;
 
     /**
      * @brief Get the result, waiting if necessary (blocking)
