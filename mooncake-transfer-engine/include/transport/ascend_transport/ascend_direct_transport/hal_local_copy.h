@@ -60,7 +60,8 @@ class HalLocalCopyEngine {
     HalCopyStatus CopySync(int32_t device_id, adxl::LocalCopyDirection direction,
                            adxl::TransferOp operation,
                            const std::vector<adxl::TransferOpDesc>& op_descs,
-                           int32_t timeout_ms, HalCopyMode mode);
+                           int32_t timeout_ms, HalCopyMode mode,
+                           bool strict_mode = false);
 
     void Finalize();
 
@@ -72,10 +73,10 @@ class HalLocalCopyEngine {
                                 adxl::LocalCopyDirection direction,
                                 adxl::TransferOp operation,
                                 const std::vector<adxl::TransferOpDesc>& op_descs,
-                                int32_t timeout_ms);
+                                int32_t timeout_ms, bool strict_mode);
     HalCopyStatus CopyWithHalBatch(
         int32_t device_id, adxl::TransferOp operation,
-        const std::vector<adxl::TransferOpDesc>& op_descs);
+        const std::vector<adxl::TransferOpDesc>& op_descs, bool strict_mode);
 
     std::shared_ptr<DeviceState> GetOrCreateDeviceState(int32_t device_id);
 

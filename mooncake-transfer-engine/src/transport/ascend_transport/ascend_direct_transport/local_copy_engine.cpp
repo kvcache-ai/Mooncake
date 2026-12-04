@@ -196,6 +196,7 @@ int LocalCopyEngine::Initialize(aclrtContext context, int32_t transfer_timeout,
         adxl::IsAdxlFeatureSupported(adxl::LOCAL_COPY);
     const bool want_hal =
         !force_stream && !force_hixl && (force_hal || use_adxl_local_copy_);
+    strict_hal_local_copy_ = force_hal;
     hal_copy_mode_ =
         force_hal_batch ? HalCopyMode::kHalBatch : HalCopyMode::kUbDma;
     use_hal_local_copy_.store(want_hal, std::memory_order_relaxed);
@@ -520,7 +521,7 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         if (use_hal_local_copy_.load(std::memory_order_relaxed)) {
             const auto hal_status = hal_local_copy_.CopySync(
                 device_id_, adxl_dir, adxl_op, op_descs, transfer_timeout_,
-                hal_copy_mode_);
+                hal_copy_mode_, strict_hal_local_copy_);
             if (hal_status == HalCopyStatus::kSuccess) {
                 for (auto* slice : slice_list) {
                     slice->markSuccess();

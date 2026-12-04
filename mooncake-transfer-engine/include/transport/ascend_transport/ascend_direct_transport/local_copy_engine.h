@@ -163,6 +163,7 @@ class LocalCopyEngine {
     adxl::AdxlEngine* adxl_engine_{nullptr};
     int32_t device_id_{-1};
     std::atomic<bool> use_hal_local_copy_{false};
+    bool strict_hal_local_copy_{false};
     HalCopyMode hal_copy_mode_{HalCopyMode::kUbDma};
     HalLocalCopyEngine hal_local_copy_;
     bool use_adxl_local_copy_{false};

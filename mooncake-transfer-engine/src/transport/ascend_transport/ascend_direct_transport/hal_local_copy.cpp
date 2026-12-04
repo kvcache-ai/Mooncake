@@ -32,7 +32,9 @@ namespace {
 
 constexpr const char* kLibAscendHalSo = "libascend_hal.so";
 constexpr int32_t kDrvErrorNone = 0;
+constexpr int32_t kDrvErrorBusy = 13;
 constexpr int32_t kDrvErrorWaitTimeout = 16;
+constexpr int32_t kDrvErrorNotSupport = 0xFFFE;
 
 constexpr uint32_t kDefaultParallelShards = 6U;
 constexpr size_t kMinOpsForParallel = 256U;
@@ -424,6 +426,7 @@ struct HalLocalCopyEngine::Slot {
     void* stack_ptr{nullptr};
     uint32_t sq_head{0U};
     uint32_t sq_tail{0U};
+    uint16_t last_task_id{0U};
 
     // UB DMA Jetty resources
     HalAsyncJettyHandle* jetty_handle{nullptr};
@@ -485,20 +488,42 @@ struct HalLocalCopyEngine::Slot {
         ready = false;
         sq_head = 0U;
         sq_tail = 0U;
+        last_task_id = 0U;
         jetty_depth = 0U;
         jetty_write_idx = 0U;
     }
 
-    HalCopyStatus EnsureReady(int32_t dev_id, const HalApiOps* api_ops) {
+    HalCopyStatus EnsureReady(int32_t dev_id, const HalApiOps* api_ops,
+                              bool strict_mode) {
         if (ready) {
             return HalCopyStatus::kSuccess;
         }
         if (!HasUbDmaOps(api_ops) || dev_id < 0) {
+            if (strict_mode) {
+                LOG(ERROR) << "HAL UBDMA symbols unavailable or invalid dev="
+                           << dev_id;
+                return HalCopyStatus::kFailed;
+            }
             return HalCopyStatus::kUnsupported;
         }
         device_id = dev_id;
         ops = api_ops;
         const uint32_t dev = static_cast<uint32_t>(dev_id);
+        auto fail_init = [this, strict_mode](const char* api_name,
+                                             int32_t ret_val) {
+            if (strict_mode) {
+                LOG(ERROR) << "HAL " << api_name << " failed dev=" << device_id
+                           << " ret=0x" << std::hex << ret_val << std::dec
+                           << " (" << ret_val << ")";
+            } else {
+                VLOG(1) << "HAL " << api_name
+                        << " unsupported dev=" << device_id << " ret=0x"
+                        << std::hex << ret_val << std::dec;
+            }
+            Destroy();
+            return strict_mode ? HalCopyStatus::kFailed
+                               : HalCopyStatus::kUnsupported;
+        };
 
         HalAsyncDmaJettyCreateIn j_in{};
         j_in.jettyType = kDrvAsyncDmaJettyTypeNormal;
@@ -515,10 +540,7 @@ struct HalLocalCopyEngine::Slot {
             ret = ops->jetty_create(dev, &j_in, &j_out);
         }
         if (ret != kDrvErrorNone || j_out.jettyHandle == nullptr) {
-            VLOG(1) << "HAL halAsyncDmaJettyCreate unsupported dev=" << dev
-                    << " ret=0x" << std::hex << ret << std::dec;
-            Destroy();
-            return HalCopyStatus::kUnsupported;
+            return fail_init("halAsyncDmaJettyCreate", ret);
         }
         jetty_handle = j_out.jettyHandle;
         jetty_depth = depth;
@@ -529,10 +551,7 @@ struct HalLocalCopyEngine::Slot {
         HalAsyncDmaJettyQueryOut q_out{};
         ret = ops->jetty_query(dev, &q_in, &q_out);
         if (ret != kDrvErrorNone) {
-            VLOG(1) << "HAL halAsyncDmaJettyQuery failed dev=" << dev
-                    << " ret=0x" << std::hex << ret << std::dec;
-            Destroy();
-            return HalCopyStatus::kUnsupported;
+            return fail_init("halAsyncDmaJettyQuery", ret);
         }
         die_id = q_out.dieId;
         func_id = q_out.funcId;
@@ -544,10 +563,7 @@ struct HalLocalCopyEngine::Slot {
         res_in.tsId = 0U;
         ret = ops->res_alloc(dev, &res_in, &res_out);
         if (ret != kDrvErrorNone) {
-            VLOG(1) << "HAL halResourceIdAlloc(STREAM) failed dev=" << dev
-                    << " ret=0x" << std::hex << ret << std::dec;
-            Destroy();
-            return HalCopyStatus::kUnsupported;
+            return fail_init("halResourceIdAlloc(STREAM)", ret);
         }
         stream_id = res_out.resourceId;
 
@@ -566,18 +582,19 @@ struct HalLocalCopyEngine::Slot {
         sinfo->threadDisableFlag = 1U;
         sinfo->shareSqId = UINT32_MAX;
 
+        HalRtStreamInfoExMsg info_ex{};
         ret = ops->sqcq_alloc(dev, &sq_in, &sq_out);
         if (ret != kDrvErrorNone && ops->mem_alloc != nullptr) {
             const uint64_t stack_size =
                 72ULL * 64ULL * (kRtKisSimtWarpStkSize + kRtKisSimtDvgWarpStkSize) +
                 kRtStkAlignLen;
             const uint64_t drv_flag = 0x700000000920400ULL | dev;
-            if (ops->mem_alloc(&stack_ptr, stack_size, drv_flag) == kDrvErrorNone &&
-                stack_ptr != nullptr) {
+            const int32_t mem_ret =
+                ops->mem_alloc(&stack_ptr, stack_size, drv_flag);
+            if (mem_ret == kDrvErrorNone && stack_ptr != nullptr) {
                 uint64_t aligned = reinterpret_cast<uint64_t>(stack_ptr);
                 aligned = (aligned + kRtStkAlignLen - 1ULL) / kRtStkAlignLen *
                           kRtStkAlignLen;
-                HalRtStreamInfoExMsg info_ex{};
                 info_ex.body.kisSimtStkBaseAddrLow =
                     static_cast<uint32_t>(aligned & 0xFFFFFFFFULL);
                 info_ex.body.kisSimtStkBaseAddrHigh =
@@ -589,13 +606,14 @@ struct HalLocalCopyEngine::Slot {
                 sq_in.ext_info = &info_ex;
                 sq_in.ext_info_len = sizeof(info_ex);
                 ret = ops->sqcq_alloc(dev, &sq_in, &sq_out);
+            } else if (strict_mode) {
+                LOG(ERROR) << "HAL halMemAlloc(SIMT_STACK) failed dev=" << dev
+                           << " ret=0x" << std::hex << mem_ret << std::dec
+                           << " (" << mem_ret << ")";
             }
         }
         if (ret != kDrvErrorNone) {
-            VLOG(1) << "HAL halSqCqAllocate(NORMAL) failed dev=" << dev
-                    << " ret=0x" << std::hex << ret << std::dec;
-            Destroy();
-            return HalCopyStatus::kUnsupported;
+            return fail_init("halSqCqAllocate(NORMAL)", ret);
         }
         sq_id = sq_out.sqId;
         cq_id = sq_out.cqId;
@@ -615,10 +633,7 @@ struct HalLocalCopyEngine::Slot {
         }
         ret = ops->sqcq_alloc(dev, &logic_in, &logic_out);
         if (ret != kDrvErrorNone) {
-            VLOG(1) << "HAL halSqCqAllocate(LOGIC) failed dev=" << dev
-                    << " ret=0x" << std::hex << ret << std::dec;
-            Destroy();
-            return HalCopyStatus::kUnsupported;
+            return fail_init("halSqCqAllocate(LOGIC)", ret);
         }
         logic_sq_id = logic_out.sqId;
         logic_cq_id = logic_out.cqId;
@@ -633,14 +648,12 @@ struct HalLocalCopyEngine::Slot {
         bind_cfg.value[0] = logic_cq_id;
         ret = ops->res_config(dev, &bind_res, &bind_cfg);
         if (ret != kDrvErrorNone) {
-            VLOG(1) << "HAL halResourceConfig(BIND_LOGIC_CQ) failed dev="
-                    << dev << " ret=0x" << std::hex << ret << std::dec;
-            Destroy();
-            return HalCopyStatus::kUnsupported;
+            return fail_init("halResourceConfig(BIND_LOGIC_CQ)", ret);
         }
 
         sq_head = 0U;
         sq_tail = 0U;
+        last_task_id = 0U;
         ready = true;
         return HalCopyStatus::kSuccess;
     }
@@ -760,25 +773,39 @@ struct HalLocalCopyEngine::Slot {
         if (ret != kDrvErrorNone) {
             LOG(ERROR) << "HAL halSqTaskSend(UBDMA) failed dev=" << device_id
                        << " sq=" << sq_id << " ret=0x" << std::hex << ret
-                       << std::dec;
+                       << std::dec << " (" << ret << ")";
             return false;
         }
-        sq_tail = (sq_tail + 1U) % kSqcqDepth;
+        last_task_id = task_id;
+        const uint32_t sent_pos = info.pos < kSqcqDepth ? info.pos : sq_tail;
+        sq_tail = (sent_pos + 1U) % kSqcqDepth;
         return true;
     }
 
-    bool DrainCqErrors(uint32_t& last_task) {
+    bool DrainCqErrors(uint32_t& last_task, bool force_poll) {
         const uint32_t dev = static_cast<uint32_t>(device_id);
         HalSqCqQueryInfo cqe_q{};
         cqe_q.type = kDrvNormalType;
         cqe_q.tsId = 0U;
         cqe_q.sqId = sq_id;
         cqe_q.prop = kDrvSqcqPropSqCqeStatus;
-        if (ops->sqcq_query(dev, &cqe_q) != kDrvErrorNone) {
-            return false;
-        }
-        if (cqe_q.value[0] == 0U) {
-            return true;
+        const int32_t cqe_ret = ops->sqcq_query(dev, &cqe_q);
+        if (cqe_ret == kDrvErrorNone) {
+            if (cqe_q.value[0] == 0U) {
+                return true;
+            }
+        } else {
+            // Hardware SQs without mapped shr_info return DRV_ERROR_NOT_SUPPORT
+            // for DRV_SQCQ_PROP_SQ_CQE_STATUS; fall back to non-blocking Logic
+            // CQ polling on explicit checks.
+            if (cqe_ret != kDrvErrorNotSupport) {
+                VLOG(1) << "HAL halSqCqQuery(SQ_CQE_STATUS) dev=" << device_id
+                        << " sq=" << sq_id << " ret=0x" << std::hex << cqe_ret
+                        << std::dec;
+            }
+            if (!force_poll) {
+                return true;
+            }
         }
         HalLogicCqReport reports[kCqeReportBatch]{};
         while (true) {
@@ -797,7 +824,8 @@ struct HalLocalCopyEngine::Slot {
             }
             if (ret != kDrvErrorNone || recv.report_cqe_num > kCqeReportBatch) {
                 LOG(ERROR) << "HAL halCqReportRecv failed dev=" << device_id
-                           << " ret=0x" << std::hex << ret << std::dec;
+                           << " ret=0x" << std::hex << ret << std::dec << " ("
+                           << ret << ")";
                 return false;
             }
             for (uint32_t i = 0U; i < recv.report_cqe_num; ++i) {
@@ -821,7 +849,7 @@ struct HalLocalCopyEngine::Slot {
         return true;
     }
 
-    bool WaitForSqIdle(int32_t timeout_ms) {
+    bool WaitForSqIdle(int32_t timeout_ms, bool had_cqe) {
         const uint32_t dev = static_cast<uint32_t>(device_id);
         const uint32_t eff_timeout =
             timeout_ms > 0 ? static_cast<uint32_t>(timeout_ms)
@@ -835,23 +863,44 @@ struct HalLocalCopyEngine::Slot {
             head_q.tsId = 0U;
             head_q.sqId = sq_id;
             head_q.prop = kDrvSqcqPropSqHead;
-            if (ops->sqcq_query(dev, &head_q) != kDrvErrorNone ||
-                head_q.value[0] >= kSqcqDepth) {
-                LOG(ERROR) << "HAL halSqCqQuery(SQ_HEAD) failed dev="
-                           << device_id;
-                return false;
-            }
+            const int32_t head_ret = ops->sqcq_query(dev, &head_q);
             uint32_t last_task = UINT16_MAX;
-            if (!DrainCqErrors(last_task)) {
+            if (head_ret == kDrvErrorNone) {
+                const uint32_t head = head_q.value[0] & 0xFFFFU;
+                if (head >= kSqcqDepth) {
+                    LOG(ERROR) << "HAL halSqCqQuery(SQ_HEAD) invalid dev="
+                               << device_id << " sq=" << sq_id
+                               << " raw_head=" << head_q.value[0];
+                    return false;
+                }
+                sq_head = head;
+                const bool idle = (sq_head == sq_tail);
+                if (!DrainCqErrors(last_task, idle || ((spins & 0x3FU) == 0U))) {
+                    return false;
+                }
+                if (idle) {
+                    return true;
+                }
+            } else if (head_ret == kDrvErrorNotSupport && had_cqe) {
+                if (!DrainCqErrors(last_task, true)) {
+                    return false;
+                }
+                if (last_task == last_task_id) {
+                    sq_head = sq_tail;
+                    return true;
+                }
+            } else {
+                LOG(ERROR) << "HAL halSqCqQuery(SQ_HEAD) failed dev="
+                           << device_id << " sq=" << sq_id << " ret=0x"
+                           << std::hex << head_ret << std::dec << " ("
+                           << head_ret << ")";
                 return false;
-            }
-            sq_head = head_q.value[0];
-            if (sq_head == sq_tail) {
-                return true;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
                 LOG(ERROR) << "HAL UBDMA wait timed out dev=" << device_id
-                           << " sq_head=" << sq_head << " sq_tail=" << sq_tail;
+                           << " sq=" << sq_id << " sq_head=" << sq_head
+                           << " sq_tail=" << sq_tail
+                           << " last_task=" << last_task_id;
                 return false;
             }
             if (++spins < 64U) {
@@ -866,8 +915,9 @@ struct HalLocalCopyEngine::Slot {
     HalCopyStatus RunUbDma(int32_t dev_id, const HalApiOps* api_ops,
                            adxl::TransferOp operation,
                            const std::vector<adxl::TransferOpDesc>& op_descs,
-                           size_t begin, size_t end, int32_t timeout_ms) {
-        const auto init_ret = EnsureReady(dev_id, api_ops);
+                           size_t begin, size_t end, int32_t timeout_ms,
+                           bool strict_mode) {
+        const auto init_ret = EnsureReady(dev_id, api_ops, strict_mode);
         if (init_ret != HalCopyStatus::kSuccess) {
             return init_ret;
         }
@@ -908,12 +958,12 @@ struct HalLocalCopyEngine::Slot {
             const bool done = (elem_idx >= count);
             const bool need_drain = done || (ring_used >= ring_cap);
             if (!SubmitDoorbellSqe(static_cast<uint16_t>(wqe_cnt), eff_timeout,
-                                   false)) {
+                                   need_drain)) {
                 Destroy();
                 return HalCopyStatus::kFailed;
             }
             if (need_drain) {
-                if (!WaitForSqIdle(eff_timeout)) {
+                if (!WaitForSqIdle(eff_timeout, true)) {
                     Destroy();
                     return HalCopyStatus::kFailed;
                 }
@@ -949,7 +999,11 @@ struct HalLocalCopyEngine::Slot {
                 batch_sizes.data() + offset, chunk);
             if (ret != kDrvErrorNone) {
                 LOG(ERROR) << "HAL halMemcpyBatch failed count=" << chunk
-                           << " ret=0x" << std::hex << ret << std::dec;
+                           << " ret=0x" << std::hex << ret << std::dec << " ("
+                           << ret << ")"
+                           << (ret == kDrvErrorBusy
+                                   ? " (DRV_ERROR_BUSY: sub-slices of pre-registered host memfd conflict with existing URMA segment; use MC_ASCEND_LOCAL_COPY_BACKEND=hal)"
+                                   : "");
                 return HalCopyStatus::kFailed;
             }
             offset += chunk;
@@ -1121,24 +1175,29 @@ HalLocalCopyEngine::GetOrCreateDeviceState(int32_t device_id) {
 HalCopyStatus HalLocalCopyEngine::CopySync(
     int32_t device_id, adxl::LocalCopyDirection direction,
     adxl::TransferOp operation, const std::vector<adxl::TransferOpDesc>& op_descs,
-    int32_t timeout_ms, HalCopyMode mode) {
+    int32_t timeout_ms, HalCopyMode mode, bool strict_mode) {
     if (device_id < 0 || op_descs.empty() ||
         (direction != adxl::LOCAL_COPY_H2D &&
          direction != adxl::LOCAL_COPY_D2H)) {
         return HalCopyStatus::kFailed;
     }
     if (mode == HalCopyMode::kHalBatch) {
-        return CopyWithHalBatch(device_id, operation, op_descs);
+        return CopyWithHalBatch(device_id, operation, op_descs, strict_mode);
     }
-    return CopyWithUbDma(device_id, direction, operation, op_descs, timeout_ms);
+    return CopyWithUbDma(device_id, direction, operation, op_descs, timeout_ms,
+                         strict_mode);
 }
 
 HalCopyStatus HalLocalCopyEngine::CopyWithUbDma(
     int32_t device_id, adxl::LocalCopyDirection /*direction*/,
     adxl::TransferOp operation, const std::vector<adxl::TransferOpDesc>& op_descs,
-    int32_t timeout_ms) {
+    int32_t timeout_ms, bool strict_mode) {
     const HalApiOps* ops = ResolveHalOps();
     if (!HasUbDmaOps(ops)) {
+        if (strict_mode) {
+            LOG(ERROR) << "HAL UBDMA symbols missing in libascend_hal.so";
+            return HalCopyStatus::kFailed;
+        }
         return HalCopyStatus::kUnsupported;
     }
 
@@ -1146,18 +1205,22 @@ HalCopyStatus HalLocalCopyEngine::CopyWithUbDma(
     std::lock_guard<std::mutex> run_lock(state->run_mu);
     return state->RunParallel(
         op_descs.size(),
-        [device_id, ops, operation, &op_descs, timeout_ms](
+        [device_id, ops, operation, &op_descs, timeout_ms, strict_mode](
             Slot& slot, size_t begin, size_t end) {
             return slot.RunUbDma(device_id, ops, operation, op_descs, begin,
-                                 end, timeout_ms);
+                                 end, timeout_ms, strict_mode);
         });
 }
 
 HalCopyStatus HalLocalCopyEngine::CopyWithHalBatch(
     int32_t device_id, adxl::TransferOp operation,
-    const std::vector<adxl::TransferOpDesc>& op_descs) {
+    const std::vector<adxl::TransferOpDesc>& op_descs, bool strict_mode) {
     const HalApiOps* ops = ResolveHalOps();
     if (ops == nullptr || ops->memcpy_batch == nullptr) {
+        if (strict_mode) {
+            LOG(ERROR) << "HAL halMemcpyBatch symbol missing in libascend_hal.so";
+            return HalCopyStatus::kFailed;
+        }
         return HalCopyStatus::kUnsupported;
     }
 
