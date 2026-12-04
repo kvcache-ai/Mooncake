@@ -565,12 +565,12 @@ TEST_F(EvictorTest, AScopedRunStaysInItsNamespace) {
 
 // --- OffloadingReclaimer -----------------------------------------------------
 
-// Accepts the first `capacity` offloads.
+// Accepts up to `capacity` offloads from eligible sources.
 class FakeOffloadQueue final : public eviction::OffloadQueue {
    public:
-    bool Push(const TenantId&, const std::string& key, Replica&,
+    bool Push(const TenantId&, const std::string& key, Replica& source,
               std::vector<UUID>* mirror_clients) override {
-        if (pushed.size() >= capacity) {
+        if (source.id() == rejected_source || pushed.size() >= capacity) {
             return false;
         }
         pushed.push_back(key);
@@ -579,6 +579,7 @@ class FakeOffloadQueue final : public eviction::OffloadQueue {
     }
 
     size_t capacity = SIZE_MAX;
+    std::optional<ReplicaID> rejected_source;
     std::vector<std::string> pushed;
 };
 
@@ -595,8 +596,8 @@ class OffloadingReclaimerTest : public EvictorTest {
         auto plan = policy_.Decide(candidate);
         EXPECT_TRUE(plan.has_value());
         auto effect = reclaimer.Apply(ns, *hold, *plan, so_far);
-        if (effect && hold->state().offloading_task.has_value()) {
-            offloading_source_ = hold->state().offloading_task->source_id;
+        if (effect && hold->state().offloading_task()) {
+            offloading_source_ = hold->state().offloading_task()->source_id;
         }
         return effect;
     }
@@ -607,17 +608,30 @@ class OffloadingReclaimerTest : public EvictorTest {
 };
 
 TEST_F(OffloadingReclaimerTest, PinsOneReplicaAndReleasesTheRest) {
-    Publish("a", "k", seconds(10), {}, /*replicas=*/2);
+    Publish("a", "k", seconds(10), {}, /*replicas=*/3);
+    auto& objects = namespaces_.GetOrCreate(TenantId("a")).objects;
+    ReplicaID expected_source;
+    {
+        auto hold = objects.Read("k");
+        const auto replicas = hold->metadata().GetAllReplicas();
+        queue_.rejected_source = replicas[0].id();
+        expected_source = replicas[1].id();
+    }
 
     auto effect = Apply("k", {});
 
     ASSERT_TRUE(effect.has_value());
     EXPECT_EQ(effect->outcome, Outcome::kOffloadQueued);
     EXPECT_EQ(effect->offload_bytes, 128u);
-    EXPECT_EQ(effect->released_bytes, 128u);
+    EXPECT_EQ(effect->released_bytes, 256u);
     EXPECT_FALSE(effect->needs_teardown);
     EXPECT_EQ(queue_.pushed, std::vector<std::string>{"k"});
-    EXPECT_TRUE(offloading_source_.has_value());
+    EXPECT_EQ(offloading_source_, expected_source);
+    auto hold = objects.Read("k");
+    const auto remaining = hold->metadata().GetAllReplicas();
+    ASSERT_EQ(remaining.size(), 1u);
+    EXPECT_EQ(remaining.front().id(), expected_source);
+    EXPECT_EQ(remaining.front().get_refcnt(), 1u);
 }
 
 TEST_F(OffloadingReclaimerTest, AnObjectOnLocalDiskIsDemotedWithoutOffload) {
