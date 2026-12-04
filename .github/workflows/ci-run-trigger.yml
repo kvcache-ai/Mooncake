@@ -1,0 +1,171 @@
+name: Trigger PR Heavy CI
+
+# Lightweight comment trigger for non-maintainer PRs: when any write-access
+# collaborator comments `/run-ci` on an open, non-draft PR targeting `main` or
+# `release/**`, this workflow adds the `run-ci` label and reruns the PR's
+# `Build & Test (Linux)` workflow on its native merge commit without checking
+# out PR code or using `pull_request_target`.
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: ci-run-trigger-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  trigger:
+    if: >-
+      github.event.issue.pull_request != null &&
+      startsWith(trim(github.event.comment.body), '/run-ci')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Authorize and trigger heavy CI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Require `/run-ci` as a standalone first line so prose mentioning
+          # `/run-ci` or commands like `/run-ci-foo` do not trigger.
+          first_line=$(printf '%s\n' "$COMMENT_BODY" | tr -d '\r' | awk 'NF { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }')
+          if [ "$first_line" != "/run-ci" ]; then
+            echo "Ignoring comment whose first line is not '/run-ci'."
+            exit 0
+          fi
+
+          # Allow any collaborator with write/maintain/admin access (including
+          # outside collaborators who are not members of the GitHub org).
+          permission=$(gh api "repos/${REPO}/collaborators/${COMMENTER}/permission" --jq '.permission // ""' 2>/dev/null || true)
+          case "$permission" in
+            admin|maintain|write) ;;
+            *)
+              echo "Ignoring '/run-ci' from ${COMMENTER} (permission: ${permission:-none})."
+              exit 0
+              ;;
+          esac
+
+          react() {
+            gh api -X POST "repos/${REPO}/issues/comments/${COMMENT_ID}/reactions" \
+              -f "content=$1" >/dev/null || true
+          }
+
+          pr_json=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+          state=$(jq -r '.state // ""' <<< "$pr_json")
+          base_ref=$(jq -r '.base.ref // ""' <<< "$pr_json")
+          is_draft=$(jq -r '.draft // false' <<< "$pr_json")
+          head_sha=$(jq -r '.head.sha // ""' <<< "$pr_json")
+          head_owner=$(jq -r '.head.repo.owner.login // ""' <<< "$pr_json")
+          head_branch=$(jq -r '.head.ref // ""' <<< "$pr_json")
+
+          if [ "$state" != "open" ]; then
+            echo "PR #${PR_NUMBER} is not open (state=${state}); skipping."
+            exit 0
+          fi
+
+          if [[ "$base_ref" != "main" && "$base_ref" != release/* ]]; then
+            echo "PR #${PR_NUMBER} targets '${base_ref}' (not main or release/*); skipping."
+            exit 0
+          fi
+
+          if [ "$is_draft" = "true" ]; then
+            react "confused"
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -f body="Heavy CI is skipped while PR #${PR_NUMBER} is a draft. Mark it **Ready for review** to run full CI." >/dev/null
+            exit 0
+          fi
+
+          gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/labels" \
+            -f "labels[]=run-ci" >/dev/null
+
+          find_run() {
+            gh api "repos/${REPO}/actions/workflows/ci.yml/runs?event=pull_request&head_sha=${head_sha}&per_page=20" |
+              jq -r --argjson pr "$PR_NUMBER" --arg owner "$head_owner" --arg branch "$head_branch" '
+                [
+                  .workflow_runs[]
+                  | select(
+                      (any((.pull_requests // [])[]; .number == $pr))
+                      or (
+                        ((.pull_requests // []) | length == 0)
+                        and ((.head_repository.owner.login // "") == $owner)
+                        and ((.head_branch // "") == $branch)
+                      )
+                    )
+                ]
+                | sort_by(.created_at) | reverse | first // {}
+                | [(.id // "" | tostring), (.status // ""), (.conclusion // "")] | @tsv
+              '
+          }
+
+          IFS=$'\t' read -r run_id run_status run_conclusion <<< "$(find_run)"
+
+          if [ -z "$run_id" ]; then
+            react "confused"
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -f body="Added the \`run-ci\` label, but no \`Build & Test (Linux)\` run was found for commit \`${head_sha:0:7}\`." >/dev/null
+            exit 0
+          fi
+
+          echo "Matched ci.yml run ${run_id} (status=${run_status}, conclusion=${run_conclusion})."
+
+          if [ "$run_status" = "action_required" ]; then
+            if gh api -X POST "repos/${REPO}/actions/runs/${run_id}/approve" >/dev/null 2>&1; then
+              react "rocket"
+              echo "Approved action_required run ${run_id}."
+            else
+              react "eyes"
+              gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+                -f body="Added the \`run-ci\` label. Because this PR is waiting for GitHub's first-time contributor approval, please also click **Approve and run workflows** on the PR." >/dev/null
+            fi
+            exit 0
+          fi
+
+          if [ "$run_status" != "completed" ]; then
+            jobs_json=$(gh api "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100")
+            fast_status=$(jq -r '([.jobs[] | select(.name == "Fast lint, format, contract, and path checks")] | first | .status) // ""' <<< "$jobs_json")
+            if [ "$fast_status" != "completed" ]; then
+              # fast-checks reads live PR labels at the end, so it will pick up
+              # `run-ci` automatically without needing a rerun.
+              react "rocket"
+              echo "fast-checks is still running (${fast_status:-pending}); 'run-ci' label will be picked up automatically."
+              exit 0
+            fi
+
+            heavy_active=$(jq -r 'any(.jobs[]; .name != "Fast lint, format, contract, and path checks" and .name != "Check Sphinx docs build" and .name != "CI Gate" and (.status == "queued" or .status == "in_progress"))' <<< "$jobs_json")
+            if [ "$heavy_active" = "true" ]; then
+              react "rocket"
+              echo "Heavy CI jobs are already active for run ${run_id}."
+              exit 0
+            fi
+
+            # `fast-checks` already finished as fast-only and `ci-gate` is
+            # wrapping up; wait briefly for completion so we can rerun cleanly.
+            for _ in $(seq 1 12); do
+              sleep 5
+              run_status=$(gh api "repos/${REPO}/actions/runs/${run_id}" --jq '.status // ""')
+              if [ "$run_status" = "completed" ]; then
+                break
+              fi
+            done
+          fi
+
+          if [ "$run_status" = "completed" ]; then
+            gh api -X POST "repos/${REPO}/actions/runs/${run_id}/rerun" >/dev/null
+            react "rocket"
+            echo "Triggered rerun for ci.yml run ${run_id}."
+          else
+            react "eyes"
+            echo "Run ${run_id} is still '${run_status}'; 'run-ci' label is applied for the next run."
+          fi
