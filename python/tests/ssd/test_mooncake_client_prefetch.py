@@ -265,6 +265,31 @@ class TestMooncakeClientPrefetch(unittest.TestCase):
     def test_dummy_batch_exist_via_main_rpc(self):
         self.check_prefetch(dedicated_rpc=False, batch=True, dummy=True)
 
+    def test_main_rpc_verifies_and_heals_missing_disk_replica(self):
+        self.start_cluster(dedicated_rpc=False, prefetch=False)
+        key, value = self.cold_key()
+        self.assertTrue(
+            any(replica.is_disk_replica() for replica in self.replicas(key)),
+            f"Expected healthy DISK fallback replica\n{self.diagnostics()}",
+        )
+        bucket_files = list((self.directory / "ssd").rglob("*.bucket"))
+        self.assertTrue(bucket_files, "Expected at least one SSD bucket file")
+        for bucket_file in bucket_files:
+            bucket_file.unlink()
+        # A remote get on the missing backing file triggers verify_disk_replica
+        # on the shared main RPC listener, which must prove the file gone,
+        # evict the dangling LOCAL_DISK replica from the master, and fall back
+        # to the healthy DISK replica.
+        self.assertEqual(
+            bytes(self.reader.get(key)),
+            value,
+            f"Expected read to heal dangling LOCAL_DISK and fall back to DISK\n{self.diagnostics()}",
+        )
+        self.assertFalse(
+            any(replica.is_local_disk_replica() for replica in self.replicas(key)),
+            f"Dangling LOCAL_DISK replica was not healed via main RPC listener\n{self.diagnostics()}",
+        )
+
     def test_holder_prefetch_is_disabled_by_default(self):
         self.start_cluster(prefetch=False)
         key, value = self.cold_key()

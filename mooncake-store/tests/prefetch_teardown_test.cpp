@@ -325,4 +325,70 @@ TEST_F(PrefetchTeardownTest, DummyExistFallsBackToLegacyServer) {
               (std::vector<int>{1, 0}));
 }
 
+TEST_F(PrefetchTeardownTest,
+       DummyExistWithOptionsDoesNotFallbackOnRegisteredHandlerRpcFail) {
+    // Wire legacy exist RPCs to the live client (which owns "k") and wire the
+    // additive options RPCs to a second RealClient whose master has stopped
+    // (so the registered options handler returns ErrorCode::RPC_FAIL). A
+    // buggy fallback on arbitrary RPC_FAIL would silently hit the live legacy
+    // handler and return 1 / {1, 0} instead of propagating the failure.
+    testing::InProcMaster broken_master;
+    ASSERT_TRUE(broken_master.Start(InProcMasterConfigBuilder()
+                                        .set_rpc_port(0)
+                                        .set_http_metrics_port(0)
+                                        .set_http_metadata_port(0)
+                                        .build()));
+    auto broken_client = RealClient::create();
+    ConfigDict broken_cfg = {
+        {CONFIG_KEY_LOCAL_HOSTNAME, "127.0.0.1"},
+        {CONFIG_KEY_METADATA_SERVER, "P2PHANDSHAKE"},
+        {CONFIG_KEY_GLOBAL_SEGMENT_SIZE, "0"},
+        {CONFIG_KEY_LOCAL_BUFFER_SIZE, "16777216"},
+        {CONFIG_KEY_PROTOCOL, "tcp"},
+        {CONFIG_KEY_MASTER_SERVER_ADDR, broken_master.master_address()},
+        {CONFIG_KEY_ENABLE_SSD_PREFETCH, "true"},
+    };
+    ASSERT_TRUE(broken_client->setup_internal(broken_cfg).has_value());
+    ASSERT_EQ(client_->put("k", std::span<const char>("value", 5)), 0);
+    broken_master.Stop();
+
+    server_ = std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "127.0.0.1");
+    server_->register_handler<&RealClient::service_ready_internal>(
+        client_.get());
+    server_->register_handler<&RealClient::ping>(client_.get());
+    server_->register_handler<&RealClient::map_shm_internal>(client_.get());
+    server_->register_handler<&RealClient::unmap_shm_internal>(client_.get());
+    server_->register_handler<&RealClient::unregister_shm_buffer_internal>(
+        client_.get());
+    server_->register_handler<&RealClient::isExist_internal>(client_.get());
+    server_->register_handler<&RealClient::batchIsExist_internal>(
+        client_.get());
+    server_->register_handler<&RealClient::isExistWithOptions_internal>(
+        broken_client.get());
+    server_->register_handler<&RealClient::batchIsExistWithOptions_internal>(
+        broken_client.get());
+    server_->async_start();
+    ASSERT_FALSE(server_->get_errc());
+
+    dummy_ = std::make_shared<DummyClient>();
+    ASSERT_EQ(dummy_->setup_dummy(
+                  16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "127.0.0.1:" + std::to_string(server_->port()), IpcPath()),
+              0);
+
+    ExistOptions options;
+    options.prefetch_to_memory = true;
+    EXPECT_EQ(dummy_->isExist("k", options), toInt(ErrorCode::RPC_FAIL));
+    EXPECT_EQ(dummy_->batchIsExist({"k", "missing"}, options),
+              (std::vector<int>{-1, -1}));
+
+    // Teardown broken_client after stopping the server so no handler touches
+    // it.
+    dummy_->tearDownAll();
+    dummy_.reset();
+    server_->stop();
+    server_.reset();
+    broken_client->tearDownAll();
+}
+
 }  // namespace mooncake::test

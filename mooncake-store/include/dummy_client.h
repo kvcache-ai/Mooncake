@@ -324,6 +324,10 @@ class DummyClient : public PyClient {
     [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc(
         Args &&...args);
 
+    template <auto ServiceMethod, typename ReturnType, typename... Args>
+    [[nodiscard]] tl::expected<ReturnType, ErrorCode> invoke_rpc_ex(
+        bool *function_not_registered, Args &&...args);
+
     /**
      * @brief Generic RPC invocation helper for batch operations
      * @tparam ServiceMethod Pointer to WrappedMasterService member function
@@ -336,6 +340,11 @@ class DummyClient : public PyClient {
     template <auto ServiceMethod, typename ResultType, typename... Args>
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args &&...args);
+
+    template <auto ServiceMethod, typename ResultType, typename... Args>
+    [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
+    invoke_batch_rpc_ex(bool *function_not_registered, size_t input_size,
+                        Args &&...args);
 
     template <auto ServiceMethod, typename... Args>
     int invoke_observed_void_rpc(TransferOperationKind kind,

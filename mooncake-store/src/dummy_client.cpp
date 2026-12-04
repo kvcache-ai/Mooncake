@@ -184,6 +184,16 @@ constexpr bool can_invoke_when_disconnected() {
 
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
+    return invoke_rpc_ex<ServiceMethod, ReturnType>(
+        nullptr, std::forward<Args>(args)...);
+}
+
+template <auto ServiceMethod, typename ReturnType, typename... Args>
+tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc_ex(
+    bool* function_not_registered, Args&&... args) {
+    if (function_not_registered != nullptr) {
+        *function_not_registered = false;
+    }
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
         return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -211,6 +221,11 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
+                if (function_not_registered != nullptr &&
+                    result.error().code ==
+                        coro_rpc::errc::function_not_registered) {
+                    *function_not_registered = true;
+                }
                 LOG(ERROR) << "RPC call failed: " << result.error().msg;
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
@@ -221,6 +236,17 @@ tl::expected<ReturnType, ErrorCode> DummyClient::invoke_rpc(Args&&... args) {
 template <auto ServiceMethod, typename ResultType, typename... Args>
 std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
     size_t input_size, Args&&... args) {
+    return invoke_batch_rpc_ex<ServiceMethod, ResultType>(
+        nullptr, input_size, std::forward<Args>(args)...);
+}
+
+template <auto ServiceMethod, typename ResultType, typename... Args>
+std::vector<tl::expected<ResultType, ErrorCode>>
+DummyClient::invoke_batch_rpc_ex(bool* function_not_registered,
+                                 size_t input_size, Args&&... args) {
+    if (function_not_registered != nullptr) {
+        *function_not_registered = false;
+    }
     RpcDrainGuard::ScopedCall inflight(rpc_drain_);
     if (!inflight.ok()) {
         return std::vector<tl::expected<ResultType, ErrorCode>>(
@@ -254,6 +280,11 @@ std::vector<tl::expected<ResultType, ErrorCode>> DummyClient::invoke_batch_rpc(
             }
             auto result = co_await std::move(ret.value());
             if (!result) {
+                if (function_not_registered != nullptr &&
+                    result.error().code ==
+                        coro_rpc::errc::function_not_registered) {
+                    *function_not_registered = true;
+                }
                 LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
@@ -1329,11 +1360,13 @@ int DummyClient::isExist(const std::string& key, const ExistOptions& options) {
     if (!options.prefetch_to_memory) {
         return isExist(key);
     }
-    auto result = invoke_rpc<&RealClient::isExistWithOptions_internal, bool>(
-        key, options);
-    // Prefetch is best-effort, including during a rolling upgrade to a
-    // server that does not yet expose the additive options RPC.
-    if (!result && result.error() == ErrorCode::RPC_FAIL) {
+    bool not_registered = false;
+    auto result = invoke_rpc_ex<&RealClient::isExistWithOptions_internal, bool>(
+        &not_registered, key, options);
+    // Prefetch is best-effort during a rolling upgrade to an older server
+    // that does not expose the additive options RPC; propagate real failures
+    // from a supported server without repeating the request.
+    if (!result && not_registered) {
         return isExist(key);
     }
     return result ? (*result ? 1 : 0) : toInt(result.error());
@@ -1394,13 +1427,11 @@ std::vector<int> DummyClient::batchIsExist(const std::vector<std::string>& keys,
     if (!options.prefetch_to_memory || keys.empty()) {
         return batchIsExist(keys);
     }
+    bool not_registered = false;
     auto internal_results =
-        invoke_batch_rpc<&RealClient::batchIsExistWithOptions_internal, bool>(
-            keys.size(), keys, options);
-    if (std::all_of(internal_results.begin(), internal_results.end(),
-                    [](const auto& result) {
-                        return !result && result.error() == ErrorCode::RPC_FAIL;
-                    })) {
+        invoke_batch_rpc_ex<&RealClient::batchIsExistWithOptions_internal,
+                            bool>(&not_registered, keys.size(), keys, options);
+    if (not_registered) {
         return batchIsExist(keys);
     }
     std::vector<int> results;
