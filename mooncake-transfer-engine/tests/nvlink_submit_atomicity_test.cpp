@@ -15,13 +15,15 @@
 // Regression test for classic NvlinkTransport submission atomicity: when a
 // later request's destination cannot be relocated, no earlier task may keep a
 // pending slice, otherwise MultiTransport::freeBatchID defers the batch
-// forever. The CUDA calls on the submit path are wrapped at link time, and IPC
-// opens and batch copies go through a fake policy, so the test runs without a
+// forever. Also covers the lifetime of the peer mappings a submission pins.
+// The CUDA calls on the submit path are wrapped at link time, and IPC opens,
+// closes and batch copies go through a fake policy, so the test runs without a
 // GPU.
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +35,8 @@
 
 // Set by a test to make the caller-sync cudaEventSynchronize fail.
 static cudaError_t g_event_sync_result = cudaSuccess;
+// Set by a test to keep copies in flight (cudaErrorNotReady) or fail them.
+static cudaError_t g_stream_query_result = cudaSuccess;
 static int g_current_device = 0;
 static int g_source_device = 0;
 
@@ -78,11 +82,21 @@ cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* stream,
 
 cudaError_t __wrap_cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
 
-cudaError_t __wrap_cudaStreamQuery(cudaStream_t) { return cudaSuccess; }
+cudaError_t __wrap_cudaStreamQuery(cudaStream_t) {
+    return g_stream_query_result;
+}
 
 }  // extern "C"
 
 namespace mooncake {
+
+class NvlinkTransportTestPeer {
+   public:
+    static uint64_t RemapIdleNs(const NvlinkTransport& transport) {
+        return transport.remap_idle_ns_;
+    }
+};
+
 namespace {
 
 using TransferRequest = Transport::TransferRequest;
@@ -130,8 +144,9 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
         return cudaSuccess;
     }
 
-    cudaError_t closeIpcMemHandle(void*, int) const override {
-        return cudaSuccess;
+    cudaError_t closeIpcMemHandle(void* address, int) const override {
+        closed.push_back({address, g_current_device});
+        return close_result;
     }
 
     bool submitBatchCopies(const std::vector<void*>&,
@@ -143,9 +158,17 @@ class FakeIpcPolicy : public GpuIpcTransportPolicy {
         return true;
     }
 
+    struct Close {
+        void* address;
+        int device;
+        bool operator==(const Close&) const = default;
+    };
+
     mutable int open_calls = 0;
     mutable std::vector<int> opened_devices;
     mutable std::vector<void*> copied_dsts;
+    mutable std::vector<Close> closed;
+    cudaError_t close_result = cudaSuccess;
 };
 
 class TestNvlinkTransport : public NvlinkTransport {
@@ -153,10 +176,16 @@ class TestNvlinkTransport : public NvlinkTransport {
     explicit TestNvlinkTransport(std::shared_ptr<GpuIpcTransportPolicy> policy)
         : NvlinkTransport(std::move(policy), /*use_fabric_mem=*/false) {}
 
+    using NvlinkTransport::reclaimIdleMappings;
+
+    // Resolves like a copy that completes at once.
     int relocate(uint64_t& address, size_t length,
                  Transport::SegmentID target_id, int source_device) {
-        return relocateSharedMemoryAddress(address, length, target_id,
-                                           source_device);
+        OpenedShmEntry* mapping = nullptr;
+        const int rc = relocateSharedMemoryAddress(address, length, target_id,
+                                                   source_device, &mapping);
+        unpinMapping(mapping);
+        return rc;
     }
 };
 
@@ -198,7 +227,10 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         g_source_device = 0;
     }
 
-    void TearDown() override { g_event_sync_result = cudaSuccess; }
+    void TearDown() override {
+        g_event_sync_result = cudaSuccess;
+        g_stream_query_result = cudaSuccess;
+    }
 
     void publishRemoteBuffer(int handle_id, size_t length = kRemoteLength) {
         auto remote = std::make_shared<TransferMetadata::SegmentDesc>();
@@ -297,6 +329,24 @@ class NvlinkSubmitAtomicityTest : public ::testing::Test {
         }
         EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
     }
+
+    TransferStatusEnum submitRemoteAndPoll(Transport::BatchID batch_id) {
+        const std::vector<TransferRequest> requests = {
+            remoteRequest(kOpenableAddress)};
+        EXPECT_TRUE(transport_->submitTransfer(batch_id, requests).ok());
+        const size_t task_id =
+            Transport::toBatchDesc(batch_id).task_list.size() - 1;
+        return poll(batch_id, task_id);
+    }
+
+    TransferStatusEnum poll(Transport::BatchID batch_id, size_t task_id) {
+        TransferStatus status;
+        EXPECT_TRUE(
+            transport_->getTransferStatus(batch_id, task_id, status).ok());
+        return status.s;
+    }
+
+    size_t closeCalls() const { return policy_->closed.size(); }
 
     std::shared_ptr<TransferMetadata> metadata_;
     std::shared_ptr<FakeIpcPolicy> policy_;
@@ -490,6 +540,134 @@ TEST_F(NvlinkSubmitAtomicityTest,
     ASSERT_TRUE(transport_->getTransferStatus(batch_id, 0, status).ok());
     EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
     EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, InFlightCopyKeepsItsMappingThroughReclaim) {
+    auto batch_id = batches_->allocateBatchID(2);
+    g_stream_query_result = cudaErrorNotReady;
+
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::WAITING);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 0u);
+
+    g_stream_query_result = cudaSuccess;
+    EXPECT_EQ(poll(batch_id, 0), TransferStatusEnum::COMPLETED);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
+
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(policy_->open_calls, 2);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, ReclaimKeepsMappingsUsedWithinIdleWindow) {
+    auto batch_id = batches_->allocateBatchID(1);
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::COMPLETED);
+
+    transport_->reclaimIdleMappings(UINT64_MAX);
+
+    EXPECT_EQ(closeCalls(), 0u);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, FailedCopyKeepsItsMappingUntilBatchFree) {
+    auto batch_id = batches_->allocateBatchID(1);
+    g_stream_query_result = cudaErrorUnknown;
+
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::FAILED);
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 0u);
+
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, RejectedGroupsLeaveNoMappingPinned) {
+    const auto requests = requestsWithLateFailure();
+    auto batch_id = batches_->allocateBatchID(requests.size());
+    EXPECT_FALSE(transport_->submitTransfer(batch_id, requests).ok());
+    auto task_requests = requestsWithLateFailure();
+    auto tasks = prepareTasks(batch_id, task_requests);
+    EXPECT_FALSE(transport_->submitTransferTask(tasks).ok());
+
+    transport_->reclaimIdleMappings(0);
+
+    EXPECT_EQ(closeCalls(), 1u);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, FailedUnmapKeepsTheMappingForRetry) {
+    auto batch_id = batches_->allocateBatchID(2);
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::COMPLETED);
+    policy_->close_result = cudaErrorUnknown;
+
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 1u);
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(policy_->open_calls, 1);
+
+    policy_->close_result = cudaSuccess;
+    transport_->reclaimIdleMappings(0);
+    EXPECT_EQ(closeCalls(), 2u);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest,
+       ReclaimUnmapsOnTheDeviceThatOpenedTheMapping) {
+    publishRemoteBuffer(1);
+    g_source_device = 1;
+    auto batch_id = batches_->allocateBatchID(1);
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::COMPLETED);
+    g_current_device = 0;
+
+    transport_->reclaimIdleMappings(0);
+
+    const std::vector<FakeIpcPolicy::Close> expected = {
+        {reinterpret_cast<void*>(handleMapping(1, 1)), 1}};
+    EXPECT_EQ(policy_->closed, expected);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST_F(NvlinkSubmitAtomicityTest, ReplacedMappingIsUnmappedOnceUnpinned) {
+    publishRemoteBuffer(1);
+    auto batch_id = batches_->allocateBatchID(2);
+    g_stream_query_result = cudaErrorNotReady;
+    EXPECT_EQ(submitRemoteAndPoll(batch_id), TransferStatusEnum::WAITING);
+
+    publishRemoteBuffer(2);
+    uint64_t address = kOpenableAddress + kRemoteOffset;
+    ASSERT_EQ(transport_->relocate(address, kRemoteLength - kRemoteOffset,
+                                   kRemoteSegment, 0),
+              0);
+    EXPECT_EQ(address, handleMapping(2, 0) + kRemoteOffset);
+    transport_->reclaimIdleMappings(UINT64_MAX);
+    EXPECT_EQ(closeCalls(), 0u);
+
+    g_stream_query_result = cudaSuccess;
+    EXPECT_EQ(poll(batch_id, 0), TransferStatusEnum::COMPLETED);
+    transport_->reclaimIdleMappings(UINT64_MAX);
+    const std::vector<FakeIpcPolicy::Close> expected = {
+        {reinterpret_cast<void*>(handleMapping(1, 0)), 0}};
+    EXPECT_EQ(policy_->closed, expected);
+    EXPECT_EQ(batches_->freeBatchID(batch_id), Status::OK());
+}
+
+TEST(NvlinkRemapIdleWindowTest, InvalidValuesFallBackToTheDefault) {
+    const std::vector<std::pair<const char*, uint64_t>> cases = {
+        {"5", 5},         {"0", 0},
+        {"", 60},         {"-1", 60},
+        {"+5", 60},       {" 5", 60},
+        {"5s", 60},       {"abc", 60},
+        {"86401", 86400}, {"99999999999999999999999", 60}};
+    for (const auto& [value, seconds] : cases) {
+        SCOPED_TRACE(value);
+        ASSERT_EQ(setenv("MC_NVLINK_REMAP_IDLE_SEC", value, 1), 0);
+        TestNvlinkTransport transport(std::make_shared<FakeIpcPolicy>());
+        EXPECT_EQ(NvlinkTransportTestPeer::RemapIdleNs(transport),
+                  seconds * 1000000000ull);
+    }
+    unsetenv("MC_NVLINK_REMAP_IDLE_SEC");
 }
 
 }  // namespace
