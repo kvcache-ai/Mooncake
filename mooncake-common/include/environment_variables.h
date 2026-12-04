@@ -38,6 +38,10 @@ struct FileStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DISK_EVICTION_LOW_WATERMARK_RATIO);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_USE_URING);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_USE_URING);
+    // Resident offload write workers for parallel per-bucket writeback.
+    // 0 (default) keeps the sequential write path; negative values are
+    // rejected.
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_OFFLOAD_WRITE_IO_WORKERS);
 };
 
 struct FilePerKeyEnvironmentVariables {
@@ -52,6 +56,9 @@ struct BucketBackendEnvironmentVariables {
     // (BucketBackendConfig::aligned_direct_write).
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS);
+    // Resident read workers for parallel per-bucket reads. 0 (default) keeps
+    // the caller-thread read path; negative values are rejected.
+    MC_DEFINE_ENV_VAR(int, MOONCAKE_OFFLOAD_READ_IO_WORKERS);
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT);
     MC_DEFINE_ENV_VAR(int64_t, MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES);

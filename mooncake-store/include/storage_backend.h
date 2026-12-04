@@ -24,6 +24,7 @@
 #include "config/file_per_key_config.h"
 #include "config/offset_allocator_backend_config.h"
 #include "file_interface.h"
+#include "io_worker_pool.h"
 #include "mutex.h"
 #include "offset_allocator/offset_allocator.h"
 #include "types.h"
@@ -1126,6 +1127,40 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<OffloadMetadata, ErrorCode> GetStoreMetadata();
 
     /**
+     * @brief Whether offload writes are admitted against the keys/size
+     * limits (see IsEnableOffloading); false when eviction manages
+     * capacity. Parallel writers use this to admit a round against an
+     * in-flight budget instead of the non-reserving snapshot check.
+     */
+    bool EnforcesOffloadCapacityLimit() const {
+        return bucket_backend_config_.eviction_policy ==
+                   BucketEvictionPolicy::NONE ||
+               bucket_backend_config_.max_total_size <= 0;
+    }
+
+    /**
+     * @brief The keys/size admission predicate of IsEnableOffloading, shared
+     * with parallel offload writers. True when `inflight_buckets` more bucket
+     * writes fit on top of `totals` (committed state from GetStoreMetadata,
+     * including key and metadata bytes); every in-flight bucket is counted
+     * as one full configured bucket — the same headroom the sequential path
+     * requires for its incoming bucket.
+     */
+    bool OffloadCapacityAdmits(const OffloadMetadata& totals,
+                               int64_t inflight_buckets) const {
+        const int64_t extra_keys =
+            (inflight_buckets + 1) *
+            static_cast<int64_t>(bucket_backend_config_.bucket_keys_limit);
+        const int64_t extra_bytes =
+            (inflight_buckets + 1) *
+            static_cast<int64_t>(bucket_backend_config_.bucket_size_limit);
+        return totals.total_keys + extra_keys <=
+                   file_storage_config_.total_keys_limit &&
+               totals.total_size + extra_bytes <=
+                   file_storage_config_.total_size_limit;
+    }
+
+    /**
      * @brief Delete a bucket and all its associated keys.
      *
      * This method safely deletes a bucket by:
@@ -1499,6 +1534,11 @@ class BucketStorageBackend : public StorageBackendInterface {
         mutex_) buckets_;
     int64_t GUARDED_BY(mutex_) next_bucket_ = -1;
     BucketBackendConfig bucket_backend_config_;
+
+    // Resident read workers for parallel per-bucket reads, created by Init()
+    // when MOONCAKE_OFFLOAD_READ_IO_WORKERS > 0. Null keeps the caller-thread
+    // read path.
+    std::unique_ptr<IoWorkerPool> read_io_pool_;
 
     mutable Mutex offloading_mutex_;
     std::unordered_map<std::string, int64_t> GUARDED_BY(offloading_mutex_)

@@ -121,6 +121,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     shared_nvme_kv_backend.cpp
     client_metric.cpp
     master_client.cpp
+    io_worker_pool.cpp
     storage_backend.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp
