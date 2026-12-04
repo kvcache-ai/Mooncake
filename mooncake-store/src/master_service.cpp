@@ -249,7 +249,7 @@ struct MasterService::MemoryEviction {
         bool SupportsParallel() const override { return true; }
 
         tl::expected<eviction::Effect, ErrorCode> Apply(
-            metadata::Namespace&, const route::WriteGuard& hold,
+            metadata::Namespace& ns, const route::WriteGuard& hold,
             const eviction::Plan& plan, const eviction::Report&) override {
             ObjectMetadata& metadata = hold.metadata();
             eviction::Effect effect;
@@ -264,6 +264,8 @@ struct MasterService::MemoryEviction {
             }
             service_.dynamic_replication_.RecordReplicaRemoval(metadata,
                                                                released_ids);
+            service_.AccountPrefetchEvictedBeforeUse(ns.id(), hold.key(),
+                                                     released_ids);
             effect.released_bytes =
                 metadata.TotalLength() * effect.detached.size();
             effect.needs_teardown = !metadata.IsValid();
@@ -339,6 +341,7 @@ struct MasterService::MemoryEviction {
                              << ", stopping eviction scan";
                 return tl::make_unexpected(persisted.error());
             }
+            service_.AccountPrefetchEvictedBeforeUse(ns.id(), key, removed_ids);
             eviction::Effect effect;
             effect.released_bytes = metadata.TotalLength() * removed_ids.size();
             effect.outcome = remaining.empty() ? eviction::Outcome::kDropped
@@ -680,6 +683,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     promotion_admission_threshold_ = config.promotion_admission_threshold;
     promotion_queue_limit_ = config.promotion_queue_limit;
     promotion_max_per_heartbeat_ = config.promotion_max_per_heartbeat;
+    prefetch_usefulness_window_ms_ = config.prefetch_usefulness_window_ms;
     // Clamp to >=1: 0 would make PromotionObjectHeartbeat return an empty
     // batch every call, silently disabling promotion delivery.
     if (promotion_max_per_heartbeat_ == 0) {
@@ -2188,6 +2192,8 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     auto& state = hold.state();
     const std::string& key = hold.key();
     const TenantId& tenant_id = ns.id();
+    prefetch_attribution_tracker_.Discard(tenant_id.value(), key,
+                                          prefetch_usefulness_window_ms_);
     if (erase_mode == EraseMode::kFull) {
         ns.BeforeTearDown(hold);
     }
@@ -4798,6 +4804,14 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
         }
     }
 
+    if (prefetch_attribution_tracker_.MayContain(tenant_id.value(), key)) {
+        for (const auto& descriptor : replica_list) {
+            if (descriptor.is_memory_replica()) {
+                follow_ups.ConsumePrefetch(tenant_id, key, descriptor.id);
+            }
+        }
+    }
+
     return GetReplicaListResponse(std::move(replica_list),
                                   default_kv_lease_ttl_,
                                   metadata.GetPart(0).checksum());
@@ -4811,6 +4825,212 @@ void MasterService::ReadFollowUps::Run(MasterService& service) const {
         service.dynamic_replication_.RecordAccess(object_id.tenant_id,
                                                   object_id.user_key);
     }
+    for (const auto& item : prefetch_consumptions_) {
+        service.ConsumePrefetchAttribution(item.object_id, item.replica_id);
+    }
+}
+
+void MasterService::PrefetchAttributionTracker::EraseEntryLocked(
+    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash>::iterator it) {
+    const size_t bucket = BucketFor(it->first.tenant_id, it->first.user_key);
+    fifo_.erase(it->second);
+    index_.erase(it);
+    active_buckets_[bucket].fetch_sub(1, std::memory_order_release);
+    active_count_.fetch_sub(1, std::memory_order_release);
+}
+
+void MasterService::PrefetchAttributionTracker::RefreshEarliestExpiryLocked(
+    uint64_t window_ms) {
+    if (fifo_.empty()) {
+        earliest_expiry_ns_.store(std::numeric_limits<int64_t>::max(),
+                                  std::memory_order_release);
+        return;
+    }
+    const auto deadline =
+        fifo_.front().promoted_at + std::chrono::milliseconds(window_ms);
+    earliest_expiry_ns_.store(ToNs(deadline), std::memory_order_release);
+}
+
+void MasterService::PrefetchAttributionTracker::ExpireStaleLocked(
+    std::chrono::steady_clock::time_point now, uint64_t window_ms) {
+    int64_t expired_count = 0;
+    int64_t expired_bytes = 0;
+    const auto window = std::chrono::milliseconds(window_ms);
+    while (!fifo_.empty()) {
+        const Entry& oldest = fifo_.front();
+        if (window_ms > 0 && (now - oldest.promoted_at) <= window) {
+            break;
+        }
+        expired_count += 1;
+        expired_bytes += static_cast<int64_t>(oldest.bytes);
+        auto it = index_.find(oldest.key);
+        if (it != index_.end()) {
+            EraseEntryLocked(it);
+        } else {
+            fifo_.pop_front();
+        }
+    }
+    RefreshEarliestExpiryLocked(window_ms);
+    if (expired_count > 0) {
+        MasterMetricManager::instance().inc_prefetch_expired_unconsumed(
+            expired_count);
+        MasterMetricManager::instance().inc_prefetch_expired_unconsumed_bytes(
+            expired_bytes);
+    }
+}
+
+void MasterService::PrefetchAttributionTracker::Record(
+    const std::string& tenant_id, const std::string& user_key,
+    ReplicaID replica_id, uint64_t bytes,
+    std::chrono::steady_clock::time_point now, uint64_t window_ms) {
+    if (window_ms == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    ExpireStaleLocked(now, window_ms);
+    Key lookup{tenant_id, user_key};
+    if (auto existing = index_.find(lookup); existing != index_.end()) {
+        EraseEntryLocked(existing);
+    }
+    while (index_.size() >= kMaxEntries && !fifo_.empty()) {
+        const Entry& oldest = fifo_.front();
+        const int64_t evicted_bytes = static_cast<int64_t>(oldest.bytes);
+        if (auto it = index_.find(oldest.key); it != index_.end()) {
+            EraseEntryLocked(it);
+        } else {
+            fifo_.pop_front();
+        }
+        MasterMetricManager::instance().inc_prefetch_expired_unconsumed(1);
+        MasterMetricManager::instance().inc_prefetch_expired_unconsumed_bytes(
+            evicted_bytes);
+    }
+    const size_t bucket = BucketFor(tenant_id, user_key);
+    fifo_.push_back(Entry{.key = lookup,
+                          .replica_id = replica_id,
+                          .bytes = bytes,
+                          .promoted_at = now});
+    auto inserted = std::prev(fifo_.end());
+    index_.emplace(std::move(lookup), inserted);
+    active_buckets_[bucket].fetch_add(1, std::memory_order_release);
+    active_count_.fetch_add(1, std::memory_order_release);
+    RefreshEarliestExpiryLocked(window_ms);
+}
+
+void MasterService::PrefetchAttributionTracker::Consume(
+    const std::string& tenant_id, const std::string& user_key,
+    ReplicaID replica_id, std::chrono::steady_clock::time_point now,
+    uint64_t window_ms) {
+    if (!MayContain(tenant_id, user_key)) {
+        return;
+    }
+    uint64_t served_bytes = 0;
+    bool served = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ExpireStaleLocked(now, window_ms);
+        auto it = index_.find(Key{tenant_id, user_key});
+        if (it != index_.end() && it->second->replica_id == replica_id) {
+            served_bytes = it->second->bytes;
+            served = true;
+            EraseEntryLocked(it);
+            RefreshEarliestExpiryLocked(window_ms);
+        }
+    }
+    if (served) {
+        MasterMetricManager::instance().inc_prefetch_served_by_get();
+        MasterMetricManager::instance().inc_prefetch_served_by_get_bytes(
+            static_cast<int64_t>(served_bytes));
+    }
+}
+
+void MasterService::PrefetchAttributionTracker::AccountEvicted(
+    const std::string& tenant_id, const std::string& user_key,
+    const std::vector<ReplicaID>& removed_replica_ids,
+    std::chrono::steady_clock::time_point now, uint64_t window_ms) {
+    if (removed_replica_ids.empty() || !MayContain(tenant_id, user_key)) {
+        return;
+    }
+    uint64_t evicted_bytes = 0;
+    bool evicted = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ExpireStaleLocked(now, window_ms);
+        auto it = index_.find(Key{tenant_id, user_key});
+        if (it != index_.end()) {
+            const ReplicaID tracked_id = it->second->replica_id;
+            if (std::find(removed_replica_ids.begin(),
+                          removed_replica_ids.end(),
+                          tracked_id) != removed_replica_ids.end()) {
+                evicted_bytes = it->second->bytes;
+                evicted = true;
+                EraseEntryLocked(it);
+                RefreshEarliestExpiryLocked(window_ms);
+            }
+        }
+    }
+    if (evicted) {
+        MasterMetricManager::instance().inc_prefetch_evicted_before_use();
+        MasterMetricManager::instance().inc_prefetch_evicted_before_use_bytes(
+            static_cast<int64_t>(evicted_bytes));
+    }
+}
+
+void MasterService::PrefetchAttributionTracker::Discard(
+    const std::string& tenant_id, const std::string& user_key,
+    uint64_t window_ms) {
+    if (!MayContain(tenant_id, user_key)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = index_.find(Key{tenant_id, user_key});
+    if (it != index_.end()) {
+        EraseEntryLocked(it);
+        RefreshEarliestExpiryLocked(window_ms);
+    }
+}
+
+void MasterService::PrefetchAttributionTracker::ExpireStale(
+    std::chrono::steady_clock::time_point now, uint64_t window_ms) {
+    if (!HasActiveEntries()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    ExpireStaleLocked(now, window_ms);
+}
+
+void MasterService::PrefetchAttributionTracker::Clear() {
+    if (!HasActiveEntries()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    fifo_.clear();
+    index_.clear();
+    for (auto& bucket : active_buckets_) {
+        bucket.store(0, std::memory_order_relaxed);
+    }
+    active_count_.store(0, std::memory_order_release);
+    earliest_expiry_ns_.store(std::numeric_limits<int64_t>::max(),
+                              std::memory_order_release);
+}
+
+void MasterService::ConsumePrefetchAttribution(const ObjectIdentity& object_id,
+                                               ReplicaID replica_id) {
+    prefetch_attribution_tracker_.Consume(
+        object_id.tenant_id.value(), object_id.user_key, replica_id,
+        std::chrono::steady_clock::now(), prefetch_usefulness_window_ms_);
+}
+
+void MasterService::AccountPrefetchEvictedBeforeUse(
+    const TenantId& tenant_id, const std::string& key,
+    const std::vector<ReplicaID>& removed_replica_ids) {
+    prefetch_attribution_tracker_.AccountEvicted(
+        tenant_id.value(), key, removed_replica_ids,
+        std::chrono::steady_clock::now(), prefetch_usefulness_window_ms_);
+}
+
+void MasterService::ExpireStalePrefetchAttributions() {
+    prefetch_attribution_tracker_.ExpireStale(std::chrono::steady_clock::now(),
+                                              prefetch_usefulness_window_ms_);
 }
 
 auto MasterService::GetReplicaListForAdmin(const std::string& key,
@@ -9269,6 +9489,12 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
     // admission path's soft cap).
     if (promotion_in_flight_.load(std::memory_order_relaxed) >=
         promotion_queue_limit_) {
+        const uint64_t dropped_bytes =
+            source->get_descriptor().get_local_disk_descriptor().object_size;
+        MasterMetricManager::instance().inc_prefetch_dropped_under_pressure();
+        MasterMetricManager::instance()
+            .inc_prefetch_dropped_under_pressure_bytes(
+                static_cast<int64_t>(dropped_bytes));
         return tl::make_unexpected(ErrorCode::KEYS_ULTRA_LIMIT);
     }
 
@@ -9404,10 +9630,25 @@ auto MasterService::PromotionAllocStart(
     auto allocation_result = allocation_strategy_->AllocateForRequest(
         allocator_snapshot, size, config, preferred_segments);
     if (!allocation_result) {
+        if (promotion_task->from_prefetch &&
+            allocation_result.error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+            MasterMetricManager::instance()
+                .inc_prefetch_dropped_under_pressure();
+            MasterMetricManager::instance()
+                .inc_prefetch_dropped_under_pressure_bytes(
+                    static_cast<int64_t>(promotion_task->object_size));
+        }
         return tl::make_unexpected(allocation_result.error());
     }
     staged_replicas = std::move(allocation_result.value());
     if (staged_replicas.empty()) {
+        if (promotion_task->from_prefetch) {
+            MasterMetricManager::instance()
+                .inc_prefetch_dropped_under_pressure();
+            MasterMetricManager::instance()
+                .inc_prefetch_dropped_under_pressure_bytes(
+                    static_cast<int64_t>(promotion_task->object_size));
+        }
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
 
@@ -9474,6 +9715,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const bool from_prefetch = promotion_task->from_prefetch;
+    const ReplicaID staged_replica_id = promotion_task->alloc_id;
 
     bool committed = false;
     Replica* staged = metadata.GetReplicaByID(promotion_task->alloc_id);
@@ -9544,6 +9786,16 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
     if (from_prefetch) {
+        MasterMetricManager::instance().inc_prefetch_promoted();
+        MasterMetricManager::instance().inc_prefetch_promoted_bytes(
+            static_cast<int64_t>(completed_bytes));
+        if (prefetch_usefulness_window_ms_ > 0) {
+            prefetch_attribution_tracker_.Record(
+                object_id.tenant_id.value(), object_id.user_key,
+                staged_replica_id, completed_bytes,
+                std::chrono::steady_clock::now(),
+                prefetch_usefulness_window_ms_);
+        }
         // Prefetch-promoted keys get the same read lease as exist/get so the
         // DRAM replica survives until the follow-up get() arrives.
         metadata.GrantReadLease(
@@ -9767,6 +10019,11 @@ void MasterService::EvictionThreadFunc() {
 
         if (!promotion_candidates_.Empty()) {
             RunPromotionCandidateRetry();
+        }
+
+        if (prefetch_attribution_tracker_.HasExpiredEntries(
+                std::chrono::steady_clock::now())) {
+            ExpireStalePrefetchAttributions();
         }
 
         const bool keep_draining =

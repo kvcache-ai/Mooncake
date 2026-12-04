@@ -531,6 +531,23 @@ struct SsdMetric {
                                     {0.5, 0.9, 0.99}, labels),
           ssd_disk_fenced("mooncake_ssd_disk_fenced",
                           "1 after a disk failure fenced the SSD tier", labels),
+          ssd_prefetch_complete(
+              "mooncake_ssd_prefetch_complete_total",
+              "Total SSD prefetch promotions completed on this holder", labels),
+          ssd_prefetch_complete_bytes(
+              "mooncake_ssd_prefetch_complete_bytes_total",
+              "Total bytes promoted by SSD prefetch on this holder", labels),
+          ssd_prefetch_fail(
+              "mooncake_ssd_prefetch_fail_total",
+              "Total SSD prefetch promotion failures on this holder", labels),
+          ssd_prefetch_dropped_pressure(
+              "mooncake_ssd_prefetch_dropped_pressure_total",
+              "Total SSD prefetch keys dropped under memory/cooldown pressure",
+              labels),
+          ssd_prefetch_dropped_pressure_bytes(
+              "mooncake_ssd_prefetch_dropped_pressure_bytes_total",
+              "Total SSD prefetch bytes dropped under memory/cooldown pressure",
+              labels),
           start_time_(std::chrono::steady_clock::now()) {}
 
     ylt::metric::counter_t ssd_read_bytes;
@@ -546,6 +563,11 @@ struct SsdMetric {
     ylt::metric::summary_t ssd_write_latency_summary;
     ylt::metric::summary_t ssd_total_latency_summary;
     ylt::metric::gauge_t ssd_disk_fenced;
+    ylt::metric::counter_t ssd_prefetch_complete;
+    ylt::metric::counter_t ssd_prefetch_complete_bytes;
+    ylt::metric::counter_t ssd_prefetch_fail;
+    ylt::metric::counter_t ssd_prefetch_dropped_pressure;
+    ylt::metric::counter_t ssd_prefetch_dropped_pressure_bytes;
     std::chrono::steady_clock::time_point start_time_;
 
     // SSD prefetch (SSD->DRAM promotion on exist) observation. Counted on the
@@ -568,6 +590,11 @@ struct SsdMetric {
         ssd_write_latency_summary.serialize(str);
         ssd_total_latency_summary.serialize(str);
         ssd_disk_fenced.serialize(str);
+        ssd_prefetch_complete.serialize(str);
+        ssd_prefetch_complete_bytes.serialize(str);
+        ssd_prefetch_fail.serialize(str);
+        ssd_prefetch_dropped_pressure.serialize(str);
+        ssd_prefetch_dropped_pressure_bytes.serialize(str);
     }
 
     std::string summary_metrics() {

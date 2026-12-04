@@ -92,6 +92,11 @@ class PrefetchTaskMasterTest : public ::testing::Test {
     }
 
     // Friend funnels (PrefetchTaskMasterTest is friended on MasterService).
+    static void BatchEvictForTesting(MasterService* service, double target,
+                                     double lower) {
+        service->BatchEvict(target, lower);
+    }
+
     // In-flight tasks live on the object's runtime state.
     static bool HasPromotionTaskForTesting(MasterService* service,
                                            const TenantId& tenant_id,
@@ -344,6 +349,316 @@ TEST_F(PrefetchTaskMasterTest, RegisterPropagatesCandidateFailureCount) {
         CandidateFailuresForTesting(service.get(), TenantId::Default(), "pkp")
             .has_value());
 
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest,
+       PrefetchUsefulnessCountsServedByGetOnceAndIgnoresAdminExist) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 2000;
+    config.prefetch_usefulness_window_ms = 60000;
+    auto service = std::make_unique<MasterService>(config);
+
+    UUID holder = PrepareHolderClient(*service, "prefetch_useful_seg_1");
+    constexpr int64_t kSize = 4096;
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_useful_1", kSize,
+                                       "prefetch_useful_seg_1"));
+
+    auto& mm = MasterMetricManager::instance();
+    const int64_t promoted_before = mm.get_prefetch_promoted();
+    const int64_t promoted_bytes_before = mm.get_prefetch_promoted_bytes();
+    const int64_t served_before = mm.get_prefetch_served_by_get();
+    const int64_t served_bytes_before = mm.get_prefetch_served_by_get_bytes();
+
+    ASSERT_TRUE(
+        service
+            ->RegisterPrefetchTask(holder, "pk_useful_1", TenantId::Default())
+            .has_value());
+    ASSERT_TRUE(service
+                    ->PromotionAllocStart(holder, "pk_useful_1",
+                                          TenantId::Default(), kSize, {})
+                    .has_value());
+    ASSERT_TRUE(
+        service
+            ->NotifyPromotionSuccess(holder, "pk_useful_1", TenantId::Default())
+            .has_value());
+
+    EXPECT_EQ(mm.get_prefetch_promoted() - promoted_before, 1);
+    EXPECT_EQ(mm.get_prefetch_promoted_bytes() - promoted_bytes_before, kSize);
+
+    // ExistKey and Admin read must NOT falsely credit served_by_get.
+    auto exist = service->ExistKey("pk_useful_1", TenantId::Default());
+    ASSERT_TRUE(exist.has_value() && *exist);
+    auto admin =
+        service->GetReplicaListForAdmin("pk_useful_1", TenantId::Default());
+    ASSERT_TRUE(admin.has_value());
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 0);
+
+    // First real GetReplicaList consumes attribution exactly once.
+    auto get1 = service->GetReplicaList("pk_useful_1", TenantId::Default());
+    ASSERT_TRUE(get1.has_value());
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 1);
+    EXPECT_EQ(mm.get_prefetch_served_by_get_bytes() - served_bytes_before,
+              kSize);
+
+    // Subsequent Get does NOT double-count.
+    auto get2 = service->GetReplicaList("pk_useful_1", TenantId::Default());
+    ASSERT_TRUE(get2.has_value());
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 1);
+    EXPECT_EQ(mm.get_prefetch_served_by_get_bytes() - served_bytes_before,
+              kSize);
+
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest, PrefetchUsefulnessCountsEvictedBeforeUse) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 50;
+    config.prefetch_usefulness_window_ms = 60000;
+    auto service = std::make_unique<MasterService>(config);
+
+    UUID holder = PrepareHolderClient(*service, "prefetch_useful_seg_2");
+    constexpr int64_t kSize = 8192;
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_unused_evict",
+                                       kSize, "prefetch_useful_seg_2"));
+
+    auto& mm = MasterMetricManager::instance();
+    const int64_t served_before = mm.get_prefetch_served_by_get();
+    const int64_t evicted_before = mm.get_prefetch_evicted_before_use();
+    const int64_t evicted_bytes_before =
+        mm.get_prefetch_evicted_before_use_bytes();
+
+    ASSERT_TRUE(service
+                    ->RegisterPrefetchTask(holder, "pk_unused_evict",
+                                           TenantId::Default())
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->PromotionAllocStart(holder, "pk_unused_evict",
+                                          TenantId::Default(), kSize, {})
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->NotifyPromotionSuccess(holder, "pk_unused_evict",
+                                             TenantId::Default())
+                    .has_value());
+
+    // Let the prefetch read lease expire, then force eviction with no prior
+    // Get.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    BatchEvictForTesting(service.get(), 1.0, 1.0);
+
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 0);
+    EXPECT_EQ(mm.get_prefetch_evicted_before_use() - evicted_before, 1);
+    EXPECT_EQ(mm.get_prefetch_evicted_before_use_bytes() - evicted_bytes_before,
+              kSize);
+
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest,
+       PrefetchUsefulnessBoundedWindowExpiresUnconsumed) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 2000;
+    config.prefetch_usefulness_window_ms = 40;
+    auto service = std::make_unique<MasterService>(config);
+
+    UUID holder = PrepareHolderClient(*service, "prefetch_useful_seg_3");
+    constexpr int64_t kSize = 2048;
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_window_expire",
+                                       kSize, "prefetch_useful_seg_3"));
+
+    auto& mm = MasterMetricManager::instance();
+    const int64_t served_before = mm.get_prefetch_served_by_get();
+    const int64_t expired_before = mm.get_prefetch_expired_unconsumed();
+    const int64_t expired_bytes_before =
+        mm.get_prefetch_expired_unconsumed_bytes();
+
+    ASSERT_TRUE(service
+                    ->RegisterPrefetchTask(holder, "pk_window_expire",
+                                           TenantId::Default())
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->PromotionAllocStart(holder, "pk_window_expire",
+                                          TenantId::Default(), kSize, {})
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->NotifyPromotionSuccess(holder, "pk_window_expire",
+                                             TenantId::Default())
+                    .has_value());
+
+    // Background expiry must count the unused prefetch once the window elapses
+    // even without any subsequent GetReplicaList or eviction.
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < wait_deadline &&
+           mm.get_prefetch_expired_unconsumed() - expired_before < 1) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 0);
+    EXPECT_EQ(mm.get_prefetch_expired_unconsumed() - expired_before, 1);
+    EXPECT_EQ(mm.get_prefetch_expired_unconsumed_bytes() - expired_bytes_before,
+              kSize);
+
+    // A later GetReplicaList must neither mark served_by_get nor double-count
+    // expired_unconsumed.
+    auto get_res =
+        service->GetReplicaList("pk_window_expire", TenantId::Default());
+    ASSERT_TRUE(get_res.has_value());
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 0);
+    EXPECT_EQ(mm.get_prefetch_expired_unconsumed() - expired_before, 1);
+    EXPECT_EQ(mm.get_prefetch_expired_unconsumed_bytes() - expired_bytes_before,
+              kSize);
+
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest,
+       PrefetchUsefulnessReadOnlyAdminLookupDoesNotConsumeAttribution) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 2000;
+    config.prefetch_usefulness_window_ms = 60000;
+    auto service = std::make_unique<MasterService>(config);
+
+    UUID holder = PrepareHolderClient(*service, "prefetch_useful_seg_ro");
+    constexpr int64_t kSize = 3072;
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_ro_probe", kSize,
+                                       "prefetch_useful_seg_ro"));
+
+    auto& mm = MasterMetricManager::instance();
+    const int64_t served_before = mm.get_prefetch_served_by_get();
+    const int64_t served_bytes_before = mm.get_prefetch_served_by_get_bytes();
+
+    ASSERT_TRUE(
+        service
+            ->RegisterPrefetchTask(holder, "pk_ro_probe", TenantId::Default())
+            .has_value());
+    ASSERT_TRUE(service
+                    ->PromotionAllocStart(holder, "pk_ro_probe",
+                                          TenantId::Default(), kSize, {})
+                    .has_value());
+    ASSERT_TRUE(
+        service
+            ->NotifyPromotionSuccess(holder, "pk_ro_probe", TenantId::Default())
+            .has_value());
+
+    // Read-only admin lookups (used by write-side disk healing and prefetch
+    // metadata routing) must leave prefetch attribution unconsumed.
+    ASSERT_TRUE(
+        service->GetReplicaListForAdmin("pk_ro_probe", TenantId::Default())
+            .has_value());
+    auto batch_ro = service->BatchGetReplicaListForAdmin({"pk_ro_probe"},
+                                                         TenantId::Default());
+    ASSERT_EQ(batch_ro.size(), 1u);
+    ASSERT_TRUE(batch_ro[0].has_value());
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 0);
+
+    // Only a real GetReplicaList consumes the attribution.
+    ASSERT_TRUE(service->GetReplicaList("pk_ro_probe", TenantId::Default())
+                    .has_value());
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 1);
+    EXPECT_EQ(mm.get_prefetch_served_by_get_bytes() - served_bytes_before,
+              kSize);
+
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest, PrefetchUsefulnessDisabledWhenWindowZero) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 2000;
+    config.prefetch_usefulness_window_ms = 0;
+    auto service = std::make_unique<MasterService>(config);
+
+    UUID holder = PrepareHolderClient(*service, "prefetch_useful_seg_zero");
+    constexpr int64_t kSize = 1024;
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_win_zero", kSize,
+                                       "prefetch_useful_seg_zero"));
+
+    auto& mm = MasterMetricManager::instance();
+    const int64_t promoted_before = mm.get_prefetch_promoted();
+    const int64_t served_before = mm.get_prefetch_served_by_get();
+    const int64_t expired_before = mm.get_prefetch_expired_unconsumed();
+
+    ASSERT_TRUE(
+        service
+            ->RegisterPrefetchTask(holder, "pk_win_zero", TenantId::Default())
+            .has_value());
+    ASSERT_TRUE(service
+                    ->PromotionAllocStart(holder, "pk_win_zero",
+                                          TenantId::Default(), kSize, {})
+                    .has_value());
+    ASSERT_TRUE(
+        service
+            ->NotifyPromotionSuccess(holder, "pk_win_zero", TenantId::Default())
+            .has_value());
+
+    ASSERT_TRUE(service->GetReplicaList("pk_win_zero", TenantId::Default())
+                    .has_value());
+    EXPECT_EQ(mm.get_prefetch_promoted() - promoted_before, 1);
+    EXPECT_EQ(mm.get_prefetch_served_by_get() - served_before, 0);
+    EXPECT_EQ(mm.get_prefetch_expired_unconsumed() - expired_before, 0);
+
+    service->RemoveAll();
+}
+
+TEST_F(PrefetchTaskMasterTest,
+       PrefetchDroppedUnderPressureCountsQueueFullAndNoDram) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.promotion_queue_limit = 1;
+    config.default_kv_lease_ttl = 2000;
+    auto service = std::make_unique<MasterService>(config);
+
+    UUID holder = PrepareHolderClient(*service, "prefetch_useful_seg_4");
+    constexpr int64_t kSize = 1024;
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_cap_1", kSize,
+                                       "prefetch_useful_seg_4"));
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_cap_2", kSize * 2,
+                                       "prefetch_useful_seg_4"));
+
+    auto& mm = MasterMetricManager::instance();
+    const int64_t dropped_before = mm.get_prefetch_dropped_under_pressure();
+    const int64_t dropped_bytes_before =
+        mm.get_prefetch_dropped_under_pressure_bytes();
+
+    ASSERT_TRUE(
+        service->RegisterPrefetchTask(holder, "pk_cap_1", TenantId::Default())
+            .has_value());
+    auto cap_res =
+        service->RegisterPrefetchTask(holder, "pk_cap_2", TenantId::Default());
+    ASSERT_FALSE(cap_res.has_value());
+    EXPECT_EQ(cap_res.error(), ErrorCode::KEYS_ULTRA_LIMIT);
+    EXPECT_EQ(mm.get_prefetch_dropped_under_pressure() - dropped_before, 1);
+    EXPECT_EQ(
+        mm.get_prefetch_dropped_under_pressure_bytes() - dropped_bytes_before,
+        kSize * 2);
+
+    // Release first task, then verify oversized DRAM alloc failure counts too.
+    ASSERT_TRUE(
+        service->NotifyPromotionFailure(holder, "pk_cap_1", TenantId::Default())
+            .has_value());
+    constexpr int64_t kHugeSize = 32 * 1024 * 1024;  // > 16 MiB segment
+    ASSERT_TRUE(InjectLocalDiskOnlyKey(*service, holder, "pk_nodram", kHugeSize,
+                                       "prefetch_useful_seg_4"));
+    ASSERT_TRUE(
+        service->RegisterPrefetchTask(holder, "pk_nodram", TenantId::Default())
+            .has_value());
+    auto alloc_res = service->PromotionAllocStart(
+        holder, "pk_nodram", TenantId::Default(), kHugeSize, {});
+    ASSERT_FALSE(alloc_res.has_value());
+    EXPECT_EQ(alloc_res.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    EXPECT_EQ(mm.get_prefetch_dropped_under_pressure() - dropped_before, 2);
+    EXPECT_EQ(
+        mm.get_prefetch_dropped_under_pressure_bytes() - dropped_bytes_before,
+        kSize * 2 + kHugeSize);
+
+    ASSERT_TRUE(
+        service
+            ->NotifyPromotionFailure(holder, "pk_nodram", TenantId::Default())
+            .has_value());
     service->RemoveAll();
 }
 
