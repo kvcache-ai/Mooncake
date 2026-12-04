@@ -724,7 +724,7 @@ impl PyMooncakeDistributedStore {
         prefer_local: bool,
         prefer_alloc_in_same_node: bool,
         with_soft_pin: bool,
-    ) -> PyResult<i32> {
+    ) -> PyResult<Vec<i32>> {
         let policy = replication_policy(
             replica_count,
             preferred_segment,
@@ -737,13 +737,10 @@ impl PyMooncakeDistributedStore {
         );
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => run_without_gil(move || {
-                for (key, value) in &items {
-                    let status = dummy.put(key, value, tenant, policy.as_ref())?;
-                    if status != 0 {
-                        return Ok(status);
-                    }
-                }
-                Ok(0)
+                items
+                    .iter()
+                    .map(|(key, value)| dummy.put(key, value, tenant, policy.as_ref()))
+                    .collect()
             })
             .map_err(store_error_to_py),
             StoreBackend::Real(dispatcher) => {
@@ -751,7 +748,7 @@ impl PyMooncakeDistributedStore {
                 let cache_keys = items.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
                 let cache_tenant = tenant.clone();
                 let scope = dispatcher.object_scope(tenant);
-                run_without_gil(move || {
+                let statuses = run_without_gil(move || {
                     dispatcher.run(move |client| {
                         let requests = items
                             .iter()
@@ -770,12 +767,21 @@ impl PyMooncakeDistributedStore {
                                 request
                             })
                             .collect::<Vec<_>>();
-                        client.batch_put(&requests).map(|_| ())
+                        Ok(client
+                            .batch_put_statuses(&requests)
+                            .into_iter()
+                            .map(|status| if status.is_ok() { 0 } else { -1 })
+                            .collect::<Vec<_>>())
                     })
                 })
                 .map_err(store_error_to_py)?;
-                dispatcher.invalidate_keys(cache_keys, cache_tenant);
-                Ok(0)
+                let successful_keys = cache_keys
+                    .into_iter()
+                    .zip(statuses.iter().copied())
+                    .filter_map(|(key, status)| (status == 0).then_some(key))
+                    .collect::<Vec<_>>();
+                dispatcher.invalidate_keys(successful_keys, cache_tenant);
+                Ok(statuses)
             }
         }
     }
@@ -1591,6 +1597,81 @@ impl PyMooncakeDistributedStore {
             .ok_or_else(|| PyRuntimeError::new_err("store is not set up"))
     }
 
+    pub(crate) fn put_bytes_if_absent_or_equal_internal(
+        &self,
+        key: &str,
+        value: &[u8],
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+    ) -> PyResult<i32> {
+        let policy = replication_policy(replica_count, None, None, None, None, true, false, false);
+        match self.backend_ref()? {
+            StoreBackend::Dummy(dummy) => run_without_gil(move || {
+                dummy.put_if_absent_or_equal(key, value, tenant, policy.as_ref())
+            })
+            .map_err(store_error_to_py),
+            StoreBackend::Real(dispatcher) => {
+                let key = key.to_string();
+                let value = value.to_vec();
+                let tenant = tenant.map(str::to_string);
+                run_without_gil(move || {
+                    dispatcher.put_if_absent_or_equal(key, value, tenant, policy)
+                })
+                .map_err(store_error_to_py)?;
+                Ok(0)
+            }
+        }
+    }
+
+    pub(crate) fn upsert_tensor_bytes(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        tenant: Option<&str>,
+        replica_count: Option<usize>,
+    ) -> PyResult<i32> {
+        let policy = replication_policy(replica_count, None, None, None, None, true, false, false);
+        match self.backend_ref()? {
+            StoreBackend::Dummy(dummy) => run_without_gil(move || {
+                let status = dummy.remove(key, tenant, true)?;
+                if status != 0 {
+                    return Ok(status);
+                }
+                dummy.put(key, &value, tenant, policy.as_ref())
+            })
+            .map_err(store_error_to_py),
+            StoreBackend::Real(dispatcher) => {
+                let key = key.to_string();
+                let tenant = tenant.map(str::to_string);
+                let cache_key = key.clone();
+                let cache_tenant = tenant.clone();
+                let scope = dispatcher.object_scope(tenant);
+                run_without_gil(move || {
+                    dispatcher.run(move |client| {
+                        let buffers = [value.as_slice()];
+                        let mut request =
+                            MultiBufferPutRequest::new(&key, &buffers).tenant(scope.tenant());
+                        if scope.domain() != mooncake_store_core::DEFAULT_DOMAIN {
+                            request = request.domain(scope.domain());
+                        }
+                        if scope.object_set() != mooncake_store_core::DEFAULT_OBJECT_SET {
+                            request = request.object_set(scope.object_set());
+                        }
+                        if let Some(policy) = policy {
+                            request = request.replication(policy);
+                        }
+                        client
+                            .batch_upsert_from_multi_buffers(&[request])
+                            .map(|_| ())
+                    })
+                })
+                .map_err(store_error_to_py)?;
+                dispatcher.invalidate_key(cache_key, cache_tenant);
+                Ok(0)
+            }
+        }
+    }
+
     pub(crate) fn get_bytes_internal(&self, key: &str, tenant: Option<&str>) -> PyResult<Vec<u8>> {
         match self.backend_ref()? {
             StoreBackend::Dummy(dummy) => {
@@ -2115,14 +2196,20 @@ mod tests {
     use mooncake_store_client::MooncakeCompatibilityFacade;
     use mooncake_store_core::{
         ClientEpoch, ClientLifecycleState, ClientRuntimeId, CompatibilityDescriptor,
-        MetadataBackend, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier, RouteState,
-        RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName, StoreError,
+        MetadataBackend, NamespaceScope, ObjectKey, ObjectRoute, ReplicaRoute, ReplicaTier,
+        RouteState, RouteVersion, SegmentAnnouncement, SegmentLifecycleState, SegmentName,
+        StoreError,
     };
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
+    use mooncake_store_rs_tensor::{
+        get_parallelism_key_name, ParallelAxisKind, ParallelAxisSpec, TensorDtype, TensorMetadata,
+        TensorParallelismSpec,
+    };
     use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
     use pyo3::types::{PyAnyMethods, PyBytesMethods, PyModule};
     use pyo3::{prepare_freethreaded_python, Python};
 
+    use super::tensor_parallel::{PyParallelAxis, PyTensorParallelism};
     use super::{
         _store_rs, batch_put_from_fanout_ranges, batch_put_from_fanout_width, init_tracing,
         metrics_server_address, metrics_text, parse_initial_state_arg, pointer_from_usize,
@@ -2183,6 +2270,162 @@ mod tests {
         let mut store = PyMooncakeDistributedStore::new();
         store.replace_backend(StoreBackend::Real(dispatcher));
         store
+    }
+
+    #[test]
+    fn real_parallel_manifest_put_recovers_concurrent_matching_create() {
+        let (entered_tx, _entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let metadata = Arc::new(BlockingHealthMetadata::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            release.clone(),
+            entered_tx,
+        ));
+        let dispatcher = Arc::new(
+            StoreDispatcher::spawn(
+                build_client_with_metadata("parallel-manifest-race", metadata.clone()),
+                "parallel-manifest-race",
+            )
+            .expect("dispatcher should spawn"),
+        );
+        dispatcher
+            .register_local_memory()
+            .expect("local memory should register");
+        let barrier = Arc::new(Barrier::new(3));
+        let run_writer = |dispatcher: Arc<StoreDispatcher>, barrier: Arc<Barrier>| {
+            std::thread::spawn(move || {
+                barrier.wait();
+                dispatcher.put_if_absent_or_equal(
+                    "concurrent-parallel-manifest".to_string(),
+                    b"matching-manifest".to_vec(),
+                    None,
+                    None,
+                )
+            })
+        };
+        let writer_a = run_writer(dispatcher.clone(), barrier.clone());
+        let writer_b = run_writer(dispatcher.clone(), barrier.clone());
+        barrier.wait();
+        let mut both_entered = false;
+        for _ in 0..200 {
+            if metadata.blocked_calls() >= 2 {
+                both_entered = true;
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        release.store(true, Ordering::SeqCst);
+        let result_a = writer_a.join().expect("writer-a should join");
+        let result_b = writer_b.join().expect("writer-b should join");
+        assert!(both_entered, "both manifest CAS calls should block");
+        result_a.expect("writer-a manifest should publish");
+        result_b.expect("writer-b manifest should publish");
+        dispatcher.shutdown();
+    }
+
+    #[test]
+    fn real_parallel_manifest_put_rejects_mismatched_bytes() {
+        prepare_freethreaded_python();
+        let mut store = build_real_store("mismatched-parallel-manifest-put");
+
+        assert_eq!(
+            store
+                .put_bytes_if_absent_or_equal_internal(
+                    "mismatched-parallel-manifest",
+                    b"first-manifest",
+                    None,
+                    None,
+                )
+                .expect("first manifest should publish"),
+            0
+        );
+        let error = store
+            .put_bytes_if_absent_or_equal_internal(
+                "mismatched-parallel-manifest",
+                b"second-manifest",
+                None,
+                None,
+            )
+            .expect_err("different manifest bytes must preserve the create conflict");
+        assert!(
+            error.to_string().contains("different bytes"),
+            "unexpected manifest conflict: {error}"
+        );
+        assert_eq!(
+            store
+                .get_bytes_internal("mismatched-parallel-manifest", None)
+                .expect("original manifest should remain readable"),
+            b"first-manifest"
+        );
+        store.close();
+    }
+
+    #[test]
+    fn raw_tp_upsert_replaces_the_storage_route() {
+        init_python();
+        let metadata = Arc::new(InMemoryMetadataBackend::new());
+        let mut store = build_real_store_with_dispatcher_scope_and_metadata(
+            "raw-tp-upsert",
+            "default",
+            metadata.clone(),
+        );
+        let tp = || PyTensorParallelism {
+            axes: vec![PyParallelAxis {
+                kind: ParallelAxisKind::TP as i32,
+                rank: 0,
+                size: 2,
+                split_dim: 0,
+                expert_id: 0,
+                stage_id: 0,
+            }],
+        };
+        let key = "tp-upsert-weight";
+        let write = |store: &PyMooncakeDistributedStore, values: &[u8], is_upsert: bool| {
+            let header = TensorMetadata::build_full(
+                TensorDtype::Uint8 as i32,
+                &[values.len() as i64],
+                values.len() as u64,
+            );
+            let mut buffer = header.as_bytes().to_vec();
+            buffer.extend_from_slice(values);
+            store.put_tensor_from_internal(
+                key,
+                buffer.as_ptr() as usize,
+                buffer.len(),
+                Some(tp()),
+                None,
+                None,
+                None,
+                is_upsert,
+            )
+        };
+
+        write(&store, &[1, 2, 3, 4], false).expect("initial TP write should succeed");
+
+        let spec =
+            TensorParallelismSpec::new(vec![ParallelAxisSpec::new(ParallelAxisKind::TP, 0, 2)]);
+        let storage_key = get_parallelism_key_name(key, &spec);
+        let object_key = ObjectKey::from_scope(&NamespaceScope::default(), &storage_key);
+        let initial_route = metadata
+            .get_object_route(&object_key)
+            .expect("initial route lookup should succeed")
+            .expect("initial route should exist");
+
+        write(&store, &[5, 6, 7, 8], true).expect("TP upsert should succeed");
+
+        let updated_route = metadata
+            .get_object_route(&object_key)
+            .expect("updated route lookup should succeed")
+            .expect("updated route should exist");
+        assert_eq!(updated_route.version, initial_route.version.next());
+        let data = store
+            .get_bytes_internal(&storage_key, None)
+            .expect("updated shard should be readable");
+        let parsed = TensorMetadata::parse(&data).expect("updated tensor should parse");
+        assert_eq!(&data[parsed.data_offset..], &[5, 6]);
+        store.close();
     }
 
     fn wildcard_bind_addr(address: &str) -> String {
@@ -2868,23 +3111,48 @@ mod tests {
                 false,
             )
             .expect("put should succeed");
-        store
-            .batch_put(
-                vec![
-                    ("beta".to_string(), b"two".to_vec()),
-                    ("gamma".to_string(), b"three".to_vec()),
-                ],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )
-            .expect("batch_put should succeed");
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("beta".to_string(), b"two".to_vec()),
+                        ("gamma".to_string(), b"three".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("batch_put should succeed"),
+            vec![0, 0]
+        );
+
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("batch-duplicate".to_string(), b"first".to_vec()),
+                        ("batch-duplicate".to_string(), b"second".to_vec()),
+                        ("batch-independent".to_string(), b"third".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("duplicate batch_put should return per-key statuses"),
+            vec![0, -1, 0]
+        );
 
         Python::with_gil(|py| {
             assert_eq!(
@@ -2903,6 +3171,13 @@ mod tests {
                 .batch_get_buffer(py, vec!["gamma".to_string()], None)
                 .expect("batch_get_buffer should delegate to batch_get");
             assert_eq!(mirrored[0].bind(py).as_bytes(), b"three");
+            assert_eq!(
+                store
+                    .get(py, "batch-duplicate", None)
+                    .expect("first duplicate payload should remain")
+                    .as_bytes(),
+                b"first"
+            );
         });
 
         assert!(store
@@ -3316,7 +3591,7 @@ mod tests {
     }
 
     #[test]
-    fn real_batch_put_from_treats_existing_cache_key_conflict_as_success() {
+    fn real_batch_put_from_reports_existing_cache_key_conflict() {
         init_python();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new(AtomicBool::new(false));
@@ -3419,8 +3694,13 @@ mod tests {
 
         let statuses_a = thread_a.join().expect("store-a thread should join");
         let statuses_b = thread_b.join().expect("store-b thread should join");
-        assert_eq!(statuses_a, vec![0]);
-        assert_eq!(statuses_b, vec![0]);
+        let successes = statuses_a
+            .iter()
+            .chain(statuses_b.iter())
+            .filter(|status| **status == 0)
+            .count();
+        assert_eq!(successes, 1);
+        assert!(statuses_a[0] == -1 || statuses_b[0] == -1);
     }
 
     #[test]
@@ -3618,23 +3898,26 @@ mod tests {
                 )
                 .expect("dummy put should succeed");
         }
-        store
-            .batch_put(
-                vec![
-                    ("beta".to_string(), b"two".to_vec()),
-                    ("gamma".to_string(), b"three".to_vec()),
-                ],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                true,
-                false,
-                false,
-            )
-            .expect("dummy batch_put should succeed");
+        assert_eq!(
+            store
+                .batch_put(
+                    vec![
+                        ("beta".to_string(), b"two".to_vec()),
+                        ("gamma".to_string(), b"three".to_vec()),
+                    ],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    false,
+                )
+                .expect("dummy batch_put should succeed"),
+            vec![0, 0]
+        );
 
         Python::with_gil(|py| {
             assert_eq!(

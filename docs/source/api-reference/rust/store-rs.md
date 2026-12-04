@@ -88,7 +88,7 @@ When a transport is supplied directly, its `segment_name()` must match any expli
 
 `tenant(...)` remains the normal way to select the default scope used for startup policy lookup and request builders. Startup policy resolution reads exact tenant-policy scopes for `tenant -> tenant/domain -> tenant/domain/object_set` instead of listing all tenant policies. `route_topk(...)`, `namespace_quota(...)`, `execution_fairness(...)`, and `bandwidth_shaping(...)` are compatibility fallbacks; admin-managed tenant policy in metadata is the preferred authoring surface when those settings are tenant-scoped. `route_control(...)` is a cluster-level deployment setting (not per-tenant) that determines whether EmbeddedWrh or MetadataOnly route storage is used.
 
-When tenant quota policy is present, single-object `put` and `remove` now use metadata-backed reservation/finalize semantics instead of relying only on the older runtime-local preflight check. The write call returns success only after route publication and quota finalization both succeed. Overwrites are charged on committed byte delta, and deletes refund quota when the route delete CAS becomes authoritative rather than waiting for later segment reclaim.
+When tenant quota policy is present, single-object `put` and `remove` now use metadata-backed reservation/finalize semantics instead of relying only on the older runtime-local preflight check. The write call returns success only after route publication and quota finalization both succeed. A duplicate put returns a conflict and preserves the committed usage. A successful route delete refunds quota before asynchronous segment reclaim.
 
 ## Transport Backends
 
@@ -203,6 +203,16 @@ The Rust client supports both object-oriented and buffer-oriented paths.
 - `batch_put`, `batch_get`, `batch_remove`
 - `is_exist`, `batch_is_exist`, `get_size`
 
+Use `put` to create a new scoped key. A second put returns
+`StoreError::Conflict` and the first value and its route stay intact.
+If two clients create the same key concurrently, only the winning route is
+published. A successful remove permits a subsequent create.
+
+`batch_put_statuses` returns a result for each input in order. For repeated
+identities within a batch, the first occurrence is eligible to create the
+object. Later occurrences report conflicts. Other distinct keys are processed
+independently. An identity includes tenant, domain, object set, and key.
+
 `query_route`, `get_size`, and successful reads are treated as access signals when they find active
 routes. They report route hits to the storage owners best-effort through the same CLOCK hit-report
 path used by reads, so storage-owner eviction protects recently observed replicas. `is_exist` and
@@ -228,7 +238,7 @@ Behavior boundary:
 - `put_from` and `batch_put_from` send remote writes from the registered source buffer directly
 - `batch_get_into` reads remote payloads directly into registered destination buffers
 - registered source buffers that are not host-readable, such as CUDA buffers, are used only as direct transfer sources; they cannot satisfy local-storage writes or staged scratch writes, and the published replica route omits the CPU payload checksum for those writes
-- routed `batch_put_from` treats per-key route CAS conflicts as successful cache insert races when an active route is already published, releases its own temporary reservation, and returns the published route for that key; when the CAS response omits that active route, the client does one exact bounded recheck for the conflicted key before failing
+- `put_from` and routed `batch_put_from` reject existing object routes with `StoreError::Conflict`; concurrent creators use create-only route CAS, the losing writer releases its temporary reservation, and the first published payload remains authoritative
 - `ReplicaRoute::offset` is the transport target address for the payload; `segment_offset` is allocator bookkeeping, so writers translate allocator reservations through the segment announcement's published storage target chunks, and local reads plus drain migration translate `offset` back through the same storage target map before copying from local storage
 - unregistered `get_into` targets and `batch_put_from_multi_buffers` still fall back to the staged copy paths
 
@@ -344,7 +354,7 @@ It covers:
 - strict tenant quota on single-object and routed batch writes
 - strict tenant quota e2e validation for Redis-backed admit/finalize/reject/delete-refund state
 - registered-buffer and multi-buffer paths
-- delete reclaim and overwrite reclaim
+- duplicate-put rejection and capacity reuse after deletion
 - dynamic expansion, true client shrink, and hot-upgrade
 
 ## Benchmarking

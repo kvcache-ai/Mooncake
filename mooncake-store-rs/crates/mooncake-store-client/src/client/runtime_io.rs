@@ -10,6 +10,7 @@ struct PutObjectCurrentOptions<'a> {
     policy: Option<&'a ReplicationPolicy>,
     current: Option<&'a ObjectRoute>,
     reclaim_mode: ReclaimMode,
+    create_only: bool,
 }
 
 impl StoreClient {
@@ -422,8 +423,6 @@ impl StoreClient {
         value: &[u8],
         options: PutObjectCurrentOptions<'_>,
     ) -> Result<ObjectRoute> {
-        self.ensure_local_memory()?;
-        self.flush_due_reclaims_best_effort();
         let tenant = object_id.scope.tenant.as_str();
         let key = object_id.logical_key.as_str();
         let scoped_key = mooncake_store_core::ObjectKey::from_logical_id(object_id);
@@ -432,7 +431,15 @@ impl StoreClient {
             policy,
             current,
             reclaim_mode,
+            create_only,
         } = options;
+        if create_only && current.is_some() {
+            return Err(StoreError::Conflict(format!(
+                "object already exists for key {key}"
+            )));
+        }
+        self.ensure_local_memory()?;
+        self.flush_due_reclaims_best_effort();
         if current.is_some_and(|route| route.state == RouteState::Deleting) {
             return Err(StoreError::Conflict(format!(
                 "object deletion is still in progress for key {key}"
@@ -693,7 +700,13 @@ impl StoreClient {
                     quota_reservation.as_ref(),
                     "route_compare_and_swap_conflict",
                 );
-                if attempt < max_write_attempts {
+                if !create_only
+                    && attempt < max_write_attempts
+                    && !cas
+                        .current
+                        .as_ref()
+                        .is_some_and(|route| route.state == RouteState::Deleting)
+                {
                     current = cas.current;
                     continue;
                 }
@@ -733,6 +746,16 @@ impl StoreClient {
         value: &[u8],
         policy: Option<&ReplicationPolicy>,
     ) -> Result<ObjectRoute> {
+        self.put_object_with_mode(object, value, policy, true)
+    }
+
+    fn put_object_with_mode(
+        &self,
+        object: &ObjectRef<'_>,
+        value: &[u8],
+        policy: Option<&ReplicationPolicy>,
+        create_only: bool,
+    ) -> Result<ObjectRoute> {
         let tenant = object.tenant.unwrap_or(self.default_tenant());
         self.ensure_control_plane_tenant(tenant)?;
         let object_id = LogicalObjectId::new(
@@ -756,6 +779,7 @@ impl StoreClient {
                 policy,
                 current: current.as_ref(),
                 reclaim_mode: ReclaimMode::Scheduled,
+                create_only,
             },
         )
     }
@@ -781,15 +805,6 @@ impl StoreClient {
             .load_route(&mooncake_store_core::ObjectKey::from_logical_id(&object_id));
         load_tracker.finish(&current_result, 0);
         let current = current_result?;
-        if current.as_ref().is_some_and(|route| {
-            matches!(route.state, RouteState::Active | RouteState::Deleting)
-        })
-        {
-            return Err(StoreError::Conflict(format!(
-                "object already exists for key {}",
-                object.key
-            )));
-        }
         let value = unsafe { slice::from_raw_parts(buffer.cast::<u8>(), size) };
         self.put_object_with_policy_current(
             &object_id,
@@ -800,6 +815,7 @@ impl StoreClient {
                 policy,
                 current: current.as_ref(),
                 reclaim_mode: ReclaimMode::Scheduled,
+                create_only: true,
             },
         )
     }
@@ -1609,6 +1625,7 @@ impl StoreClient {
                     policy: Some(&policy),
                     current: Some(&confirmed),
                     reclaim_mode: ReclaimMode::Deferred,
+                    create_only: false,
                 },
             ) {
                 Ok(next) => {
@@ -1726,6 +1743,7 @@ impl StoreClient {
                     policy: Some(&policy),
                     current: Some(&confirmed),
                     reclaim_mode: ReclaimMode::Deferred,
+                    create_only: false,
                 },
             ) {
                 Ok(next) => {

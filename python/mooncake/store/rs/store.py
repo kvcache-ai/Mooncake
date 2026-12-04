@@ -43,7 +43,7 @@ _CACHE_COMPAT_POLICY = {
     "unregister_buffer": _CACHE_STATUS,
     "put": _CACHE_STATUS,
     "put_from": _CACHE_STATUS,
-    "batch_put": _CACHE_STATUS,
+    "batch_put": _CACHE_STATUS_LIST,
     "batch_put_from": _CACHE_STATUS_LIST,
     "batch_put_from_raw": _CACHE_STATUS_LIST,
     "batch_put_from_multi_buffers": _CACHE_STATUS_LIST,
@@ -501,6 +501,7 @@ class MooncakeDistributedStore:
         result = self._invoke_cache(
             "batch_put",
             normalized,
+            fallback_count=len(normalized),
             tenant=tenant,
             **_replication_kwargs(config),
         )
@@ -792,7 +793,7 @@ class MooncakeDistributedStore:
         tenant: str | None = None,
         config: ReplicateConfig | None = None,
     ):
-        """Upsert a tensor with parallelism: removes existing then puts."""
+        """Upsert a tensor by replacing its parallelism-aware storage route."""
         return self._invoke(
             "upsert_tensor_with_parallelism",
             key,
@@ -892,7 +893,7 @@ class MooncakeDistributedStore:
         tenant: str | None = None,
         config: ReplicateConfig | None = None,
     ):
-        """Upsert a tensor from a raw buffer with parallelism."""
+        """Upsert a raw tensor by replacing its parallelism-aware storage route."""
         return self._invoke(
             "upsert_tensor_with_parallelism_from",
             key,
