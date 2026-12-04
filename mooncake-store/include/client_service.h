@@ -42,6 +42,9 @@ struct SharedKvIORequest;
 class PutOperation;
 class DistributedStorageBackend;
 class RealClient;
+// Defined in config/egm_store_pool_config.h; only referenced by pointer here
+// so a public header does not depend on a private one.
+struct EgmStorePoolConfig;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -167,6 +170,10 @@ class Client {
      * @param master_server_entry The entry of master server (IP:Port of master
      *        address for non-HA mode, or <backend>://connstring for HA mode,
      *        e.g. etcd://IP:Port;IP:Port;...;IP:Port)
+     * @param egm_config Already validated EGM pool selection. Optional; when
+     *        null an MNNVL setup is validated against the environment. A
+     *        caller that resolved egm_numa_nodes from its own config must pass
+     *        it here, otherwise MC_FABRIC_NUMA overrides that explicit list.
      * @return std::optional containing a shared_ptr to Client if successful,
      * std::nullopt otherwise
      */
@@ -178,7 +185,8 @@ class Client {
         const std::shared_ptr<TransferEngine>& transfer_engine = nullptr,
         std::map<std::string, std::string> labels = {},
         const std::string& tenant_id = "default",
-        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr);
+        std::shared_ptr<NVMeoFInitiator> nof_initiator = nullptr,
+        const EgmStorePoolConfig* egm_config = nullptr);
 
     // Test-only seam: when set, Client::Create builds the default NoF
     // initiator from this factory instead of CreateNofRuntime() whenever the
@@ -560,6 +568,13 @@ class Client {
         bool publication_pending = false;
         bool registration_pending = false;
         bool remountable = false;
+        // Mapping extent recorded by the allocator that produced the range
+        // (zero = discover it through the driver). Store-allocated HOST_NUMA
+        // VMM memory needs it: cuMemGetAddressRange is only documented for
+        // cuMemAlloc/cuMemAllocPitch and can report a zero base for a VMM
+        // mapping, which would reject a valid Fabric export.
+        uint64_t allocation_base = 0;
+        size_t allocation_length = 0;
     };
 
     /**
@@ -1143,7 +1158,8 @@ class Client {
         const std::string& master_server_entry,
         const std::shared_ptr<TransferEngine>& transfer_engine,
         std::map<std::string, std::string> labels, const std::string& tenant_id,
-        std::shared_ptr<NVMeoFInitiator> nof_initiator);
+        std::shared_ptr<NVMeoFInitiator> nof_initiator,
+        const EgmStorePoolConfig* egm_config = nullptr);
 
     /**
      * @brief Internal helper functions for initialization and data transfer
