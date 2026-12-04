@@ -8,6 +8,7 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace mooncake {
 namespace {
@@ -119,64 +120,143 @@ void BufferAllocatorBase::RecordDeallocation(size_t bytes) noexcept {
 }
 
 std::string AllocatedBuffer::getSegmentName() const noexcept {
-    auto alloc = allocator_.lock();
+    auto alloc = getAllocator();
     if (alloc) {
         return alloc->getSegmentName();
     }
     return std::string();
 }
 
-AllocatedBuffer::~AllocatedBuffer() {
-    // Note: This is an edge case. If the 'weak_ptr' is released, the segment
-    // has already been deallocated at this point, and its memory usage details
-    // (capacity/allocated) no longer need to be maintained.
-    auto alloc = allocator_.lock();
-    if (alloc) {
-        alloc->deallocate(this);
-        VLOG(1) << "buf_handle_deallocated size=" << size_;
+std::shared_ptr<const SharedBufferMetadata>
+BufferAllocatorBase::GetDefaultBufferMetadata(
+    const std::shared_ptr<BufferAllocatorBase>& allocator) {
+    if (!allocator) {
+        static const auto empty =
+            std::make_shared<const SharedBufferMetadata>();
+        return empty;
     }
+    std::call_once(allocator->default_metadata_once_, [&] {
+        auto metadata = std::make_shared<SharedBufferMetadata>();
+        metadata->allocator = allocator;
+        allocator->InitBufferMetadata(*metadata);
+        metadata->protocol = allocator->getTransportProtocol();
+        allocator->default_metadata_ = std::move(metadata);
+    });
+    return allocator->default_metadata_;
+}
+
+std::shared_ptr<const SharedBufferMetadata> SharedBufferMetadata::WithLifetime(
+    SegmentLifetime new_lifetime) const {
+    auto bound = std::make_shared<SharedBufferMetadata>(*this);
+    bound->lifetime = std::move(new_lifetime);
+    return bound;
+}
+
+std::shared_ptr<const SharedBufferMetadata> SharedBufferMetadata::ForTransport(
+    const std::shared_ptr<const SharedBufferMetadata>& source,
+    std::string_view protocol, std::string_view cxl_endpoint,
+    uintptr_t transfer_address_base) {
+    const auto matches = [&](const SharedBufferMetadata& metadata) {
+        return metadata.protocol == protocol &&
+               metadata.cxl_endpoint == cxl_endpoint &&
+               metadata.transfer_address_base == transfer_address_base;
+    };
+    if (matches(*source)) return source;
+
+    const auto make_variant = [&] {
+        auto result = std::make_shared<SharedBufferMetadata>(*source);
+        result->protocol = protocol;
+        result->cxl_endpoint = cxl_endpoint;
+        result->transfer_address_base = transfer_address_base;
+        return result;
+    };
+    // An already converted CXL buffer or an external release token can carry
+    // private state. Do not build chains of cached overrides on these buffers.
+    if (source->transfer_address_base || source->release_size)
+        return make_variant();
+
+    // Mounted CXL bindings and most standby endpoints use a single variant.
+    // Once published it can be read concurrently without taking the mutex.
+    auto& cache = source->transports;
+    std::call_once(cache.first_once, [&] { cache.first = make_variant(); });
+    if (matches(*cache.first)) return cache.first;
+
+    std::lock_guard lock(cache.mutex);
+    for (const auto& entry : cache.others) {
+        auto result = entry.lock();
+        if (result && matches(*result)) return result;
+    }
+    std::erase_if(cache.others,
+                  [](const auto& entry) { return entry.expired(); });
+    auto result = make_variant();
+    cache.others.push_back(result);
+    return result;
+}
+
+void AllocatedBuffer::ReleaseOffset() noexcept {
+    using offset_allocator::OffsetAllocation;
+    if (allocation_.isNoSpace()) return;
+    const auto allocation = std::exchange(
+        allocation_, OffsetAllocation{OffsetAllocation::NO_SPACE,
+                                      OffsetAllocation::NO_SPACE});
+    if (auto owner = shared_metadata_->offset_allocator.lock()) {
+        owner->freeAllocation(allocation,
+                              shared_metadata_->release_size.value_or(size_));
+    }
+}
+
+AllocatedBuffer::~AllocatedBuffer() {
+    if (auto owner = getAllocator()) {
+        owner->deallocate(this);
+    }
+    // The inner allocator can outlive the mounting allocator.
+    ReleaseOffset();
 }
 
 AllocatedBuffer::AllocatedBuffer(
     std::shared_ptr<BufferAllocatorBase> allocator, void* buffer_ptr,
     std::size_t size,
     std::optional<offset_allocator::OffsetAllocationHandle>&& offset_handle)
-    : allocator_(std::move(allocator)),
-      buffer_ptr_(buffer_ptr),
-      size_(size),
-      offset_handle_(std::move(offset_handle)) {}
+    : shared_metadata_(
+          BufferAllocatorBase::GetDefaultBufferMetadata(allocator)),
+      allocation_address_(buffer_ptr),
+      size_(size) {
+    if (offset_handle) {
+        const auto& owner = offset_handle->m_allocator;
+        if (owner.owner_before(shared_metadata_->offset_allocator) ||
+            shared_metadata_->offset_allocator.owner_before(owner) ||
+            offset_handle->size() != size) {
+            auto metadata =
+                std::make_shared<SharedBufferMetadata>(*shared_metadata_);
+            metadata->offset_allocator = owner;
+            metadata->release_size = offset_handle->size();
+            shared_metadata_ = std::move(metadata);
+        }
+        allocation_ = offset_handle->m_allocation;
+        offset_handle->m_allocator.reset();
+        offset_handle.reset();
+    }
+}
 
 AllocatedBuffer::AllocatedBuffer(std::shared_ptr<BufferAllocatorBase> allocator,
                                  const AllocatedBuffer::Descriptor& descriptor)
-    : allocator_(allocator),
-      buffer_ptr_(reinterpret_cast<void*>(descriptor.buffer_address_)),
+    : shared_metadata_(
+          BufferAllocatorBase::GetDefaultBufferMetadata(allocator)),
       size_(descriptor.size_) {
-    const std::string allocator_protocol =
-        allocator ? allocator->getTransportProtocol() : std::string();
-    if (descriptor.protocol_ == "cxl") {
-        protocol_ = std::make_unique<ProtocolState>(ProtocolState{
-            BufferProtocol::kCxl, descriptor.transport_endpoint_});
-    } else if (descriptor.protocol_ != allocator_protocol) {
-        // Keep any restored protocol that differs from the allocator's own
-        // protocol (for example DummyBufferAllocator during standby restore)
-        // so the descriptor round-trips unchanged.
-        protocol_ = std::make_unique<ProtocolState>(
-            ProtocolState{BufferProtocol::kOther, descriptor.protocol_});
-    }
+    const bool cxl = descriptor.protocol_ == "cxl";
+    const uintptr_t address_base = cxl ? DEFAULT_CXL_BASE : 0;
+    shared_metadata_ = SharedBufferMetadata::ForTransport(
+        shared_metadata_, descriptor.protocol_,
+        cxl ? std::string_view(descriptor.transport_endpoint_)
+            : std::string_view{},
+        address_base);
+    allocation_address_ =
+        reinterpret_cast<void*>(descriptor.buffer_address_ + address_base);
 }
 
-std::string AllocatedBuffer::resolveProtocol(
-    const BufferAllocatorBase* alloc) const {
-    if (protocol_) {
-        return protocol_->kind == BufferProtocol::kCxl ? std::string("cxl")
-                                                       : protocol_->value;
-    }
-    return alloc ? alloc->getTransportProtocol() : std::string();
-}
-
-std::string AllocatedBuffer::resolveEndpoint(
-    const std::shared_ptr<BufferAllocatorBase>& alloc,
+std::string AllocatedBuffer::getTransportEndpoint(
     std::optional<SegmentLocality>* locality) const {
+    auto alloc = getAllocator();
     std::string endpoint;
     if (alloc) {
         endpoint = alloc->getTransportEndpoint();
@@ -192,52 +272,33 @@ std::string AllocatedBuffer::resolveEndpoint(
             << "allocator=expired_or_null in getTransportEndpoint";
     }
 
-    if (isCxlOffset()) {
-        endpoint = protocol_->value;
+    if (shared_metadata_->transfer_address_base != 0) {
+        endpoint = shared_metadata_->cxl_endpoint;
     }
     return endpoint;
-}
-
-std::string AllocatedBuffer::getTransportEndpoint(
-    std::optional<SegmentLocality>* locality) const {
-    return resolveEndpoint(allocator_.lock(), locality);
 }
 
 // Implementation of get_descriptor
 AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor(
     std::optional<SegmentLocality>* locality) const {
-    const auto alloc = allocator_.lock();
-    return {static_cast<uint64_t>(size()),
-            reinterpret_cast<uintptr_t>(buffer_ptr_),
-            resolveProtocol(alloc.get()), resolveEndpoint(alloc, locality)};
+    return {static_cast<uint64_t>(size()), reinterpret_cast<uintptr_t>(data()),
+            shared_metadata_->protocol, getTransportEndpoint(locality)};
 }
 
 void AllocatedBuffer::change_to_cxl(std::string client_segment_name) {
-    // Reuse any existing override state; otherwise allocate before converting
-    // the address so unwinding cannot free an offset as a host address (see
-    // CachelibBufferAllocator::deallocate). The remaining steps are noexcept.
-    auto state =
-        protocol_ ? std::move(protocol_) : std::make_unique<ProtocolState>();
-    state->kind = BufferProtocol::kCxl;
-    state->value = std::move(client_segment_name);
-
-    uint64_t offset_raw = reinterpret_cast<uintptr_t>(buffer_ptr_);
-    buffer_ptr_ = reinterpret_cast<void*>(offset_raw - DEFAULT_CXL_BASE);
-    protocol_ = std::move(state);
+    shared_metadata_ = SharedBufferMetadata::ForTransport(
+        shared_metadata_, "cxl", client_segment_name, DEFAULT_CXL_BASE);
 }
 
-void* AllocatedBuffer::get_vaddr_from_cxl() {
-    uint64_t offset_raw = reinterpret_cast<uintptr_t>(buffer_ptr_);
-    return reinterpret_cast<void*>(offset_raw + DEFAULT_CXL_BASE);
-}
+void* AllocatedBuffer::get_vaddr_from_cxl() { return allocation_address_; }
 
 // Define operator<< using public accessors or get_descriptor if appropriate
 std::ostream& operator<<(std::ostream& os, const AllocatedBuffer& buffer) {
+    const auto allocator = buffer.getAllocator();
     return os << "AllocatedBuffer: { "
               << "segment_name: "
-              << (buffer.allocator_.lock()
-                      ? buffer.allocator_.lock()->getSegmentName()
-                      : std::string("<expired>"))
+              << (allocator ? allocator->getSegmentName()
+                            : std::string("<expired>"))
               << ", "
               << "size: " << buffer.size() << ", "
               << "buffer_ptr: " << static_cast<void*>(buffer.data()) << " }";
@@ -366,8 +427,13 @@ CachelibBufferAllocator::~CachelibBufferAllocator() = default;
 
 std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
     size_t size) {
+    // CacheLib's free list can itself allocate. Construct the handle and its
+    // metadata before taking a block to avoid rollback on allocation failure.
+    std::unique_ptr<AllocatedBuffer> handle;
     void* buffer = nullptr;
     try {
+        handle = std::make_unique<AllocatedBuffer>(shared_from_this(), nullptr,
+                                                   size);
         // Allocate memory using CacheLib.
         size_t padding_size = std::max<size_t>(size, kMinSliceSize);
         buffer = memory_allocator_->allocate(pool_id_, padding_size);
@@ -384,37 +450,35 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
         LOG(ERROR) << "allocation_unknown_exception";
         return nullptr;
     }
+    adoptBuffer(*handle, buffer);
+    return handle;
+}
+
+void CachelibBufferAllocator::adoptBuffer(AllocatedBuffer& handle,
+                                          void* buffer) {
+    handle.allocation_address_ = buffer;
+    const auto size = handle.size();
+    RecordAllocation(size);
     VLOG(1) << "allocation_succeeded size=" << size
             << " segment=" << segment_name_ << " address=" << buffer;
-    RecordAllocation(size);
-    return std::make_unique<AllocatedBuffer>(shared_from_this(), buffer, size);
 }
 
 void CachelibBufferAllocator::deallocate(AllocatedBuffer* handle) {
+    if (!handle->allocation_address_) return;
     try {
-        void* buffer = handle->isCxlOffset() ? handle->get_vaddr_from_cxl()
-                                             : handle->buffer_ptr_;
         // Deallocate memory using CacheLib.
-        memory_allocator_->free(buffer);
+        memory_allocator_->free(handle->allocation_address_);
         size_t freed_size =
             handle->size_;  // Store size before handle might become invalid
         RecordDeallocation(freed_size);
-        VLOG(1) << "deallocation_succeeded address=" << handle->buffer_ptr_
-                << " size=" << freed_size << " segment=" << segment_name_;
+        VLOG(1) << "deallocation_succeeded address="
+                << handle->allocation_address_ << " size=" << freed_size
+                << " segment=" << segment_name_;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
     } catch (...) {
         LOG(ERROR) << "deallocation_unknown_exception";
     }
-}
-
-std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::adoptImportedBuffer(
-    const LiveAllocation& allocation) {
-    RecordAllocation(allocation.requested_size);
-    return std::make_unique<AllocatedBuffer>(
-        shared_from_this(),
-        reinterpret_cast<void*>(base_ + allocation.offset_from_base),
-        allocation.requested_size);
 }
 
 std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
@@ -453,7 +517,12 @@ std::optional<RestoredCachelibBufferAllocator> ImportCachelibBufferAllocator(
     std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
     buffers.reserve(allocations.size());
     for (const auto& allocation : allocations) {
-        buffers.push_back(allocator->adoptImportedBuffer(allocation));
+        auto handle = std::make_unique<AllocatedBuffer>(
+            allocator, nullptr, allocation.requested_size);
+        allocator->adoptBuffer(
+            *handle,
+            reinterpret_cast<void*>(base + allocation.offset_from_base));
+        buffers.push_back(std::move(handle));
     }
     return RestoredCachelibBufferAllocator{std::move(allocator),
                                            std::move(buffers)};
@@ -545,10 +614,9 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
 
 void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
     try {
-        // The OffsetAllocator handles deallocation automatically through RAII
-        // when the OffsetAllocationHandle goes out of scope
+        // Consume the allocation token once, before publishing the new usage.
         size_t freed_size = handle->size();
-        handle->offset_handle_.reset();
+        handle->ReleaseOffset();
         RecordDeallocation(freed_size);
         VLOG(1) << "deallocation_succeeded address=" << handle->data()
                 << " size=" << freed_size << " segment=" << segment_name_;
