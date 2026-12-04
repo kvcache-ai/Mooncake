@@ -93,6 +93,10 @@ struct ObjectRef {
 // on KeySlot so filing a key allocates no node of its own.
 struct SlotEvictionState {
     bool filed{false};
+    // Atomic because LeaseEvictionIndex::Scan/ScanRanges may unpark an idle
+    // slot under its shard mutex without holding the key's WriteGuard. Occupies
+    // the existing padding between `filed` and `shard` (0 extra bytes per key).
+    mutable std::atomic<bool> parked{false};
     uint16_t shard{0};
     int64_t rank{0};
     uint64_t identity{0};
@@ -100,32 +104,54 @@ struct SlotEvictionState {
     uint64_t refile_seq{0};
     void* group{nullptr};
 
-    bool operator==(const SlotEvictionState&) const noexcept = default;
+    bool operator==(const SlotEvictionState& other) const noexcept {
+        return filed == other.filed &&
+               parked.load(std::memory_order_relaxed) ==
+                   other.parked.load(std::memory_order_relaxed) &&
+               shard == other.shard && rank == other.rank &&
+               identity == other.identity && born_seq == other.born_seq &&
+               refile_seq == other.refile_seq && group == other.group;
+    }
 
     void FileStandalone(uint16_t chosen_shard, int64_t at_rank,
-                        uint64_t entry_identity, uint64_t born) noexcept {
-        *this = SlotEvictionState{
-            .filed = true,
-            .shard = chosen_shard,
-            .rank = at_rank,
-            .identity = entry_identity,
-            .born_seq = born,
-        };
+                        uint64_t entry_identity, uint64_t born,
+                        bool is_parked = false) noexcept {
+        filed = true;
+        parked.store(is_parked, std::memory_order_release);
+        shard = chosen_shard;
+        rank = at_rank;
+        identity = entry_identity;
+        born_seq = born;
+        refile_seq = 0;
+        group = nullptr;
     }
 
     void FileGroup(uint16_t group_shard, int64_t at_rank,
-                   uint64_t entry_identity, void* group_ptr) noexcept {
-        *this = SlotEvictionState{
-            .filed = true,
-            .shard = group_shard,
-            .rank = at_rank,
-            .identity = entry_identity,
-            .group = group_ptr,
-        };
+                   uint64_t entry_identity, void* group_ptr,
+                   bool is_parked = false) noexcept {
+        filed = true;
+        parked.store(is_parked, std::memory_order_release);
+        shard = group_shard;
+        rank = at_rank;
+        identity = entry_identity;
+        born_seq = 0;
+        refile_seq = 0;
+        group = group_ptr;
     }
 
-    void Clear() noexcept { *this = SlotEvictionState{}; }
+    void Clear() noexcept {
+        filed = false;
+        parked.store(false, std::memory_order_release);
+        shard = 0;
+        rank = 0;
+        identity = 0;
+        born_seq = 0;
+        refile_seq = 0;
+        group = nullptr;
+    }
 };
+static_assert(sizeof(SlotEvictionState) == 48,
+              "SlotEvictionState::parked must fit in existing padding");
 
 // What the route's owner keeps on every slot, guarded by the slot lock. The
 // route stores it and never reads it; it survives the objects published in the

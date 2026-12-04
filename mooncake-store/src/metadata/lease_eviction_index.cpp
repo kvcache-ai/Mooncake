@@ -13,11 +13,13 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
 #include <boost/intrusive/list.hpp>
 
 #include "common/shrink_buckets.h"
 #include "lease.h"
 #include "mutex.h"
+#include "replica.h"
 
 namespace mooncake {
 namespace metadata {
@@ -26,6 +28,33 @@ namespace {
 using Rank = EvictionIndex::Rank;
 using Entry = EvictionIndex::Entry;
 using SlotList = route::KeySlot::EvictionList;
+using SteadyClock = std::chrono::steady_clock;
+using BusyWatchList = boost::container::small_vector<ReplicaBusyWatch, 2>;
+
+BusyWatchList CollectBusyWatchesIfAllBusy(const ObjectMetadata& metadata) {
+    BusyWatchList watches;
+    bool has_idle = false;
+    metadata.VisitReplicas(
+        [](const Replica& replica) {
+            return replica.is_memory_replica() && replica.is_completed();
+        },
+        [&](const Replica& replica) {
+            if (has_idle) return;
+            if (ReplicaBusyWatch watch = replica.WatchBusy(); watch.Valid()) {
+                watches.push_back(std::move(watch));
+            } else {
+                has_idle = true;
+                watches.clear();
+            }
+        });
+    return watches;
+}
+
+bool IsStillAllBusy(const BusyWatchList& watches) noexcept {
+    return !watches.empty() &&
+           std::all_of(watches.begin(), watches.end(),
+                       [](const ReplicaBusyWatch& w) { return w.IsBusy(); });
+}
 
 constexpr uint16_t kShardMask =
     static_cast<uint16_t>(LeaseEvictionIndex::kShards - 1);
@@ -153,11 +182,13 @@ class Group {
     [[nodiscard]] uint64_t identity() const { return identity_; }
     [[nodiscard]] uint64_t born_seq() const { return born_seq_; }
     [[nodiscard]] uint64_t refile_seq() const { return refile_seq_; }
+    [[nodiscard]] Rank rank() const { return rank_; }
     [[nodiscard]] size_t member_count() const { return members_.size(); }
 
     void MoveTo(Rank rank, uint64_t& shard_seq);
-    void Join(route::KeySlot& slot);
-    [[nodiscard]] bool Leave(route::KeySlot& slot);
+    void Join(route::KeySlot& slot, bool parked);
+    void SetParked(route::KeySlot& slot, bool parked, uint64_t refile_seq);
+    [[nodiscard]] bool Leave(route::KeySlot& slot, bool was_parked);
 
     void AppendKeys(CopiedBucket& out) const {
         for (const route::KeySlot& slot : members_) {
@@ -166,6 +197,8 @@ class Group {
     }
 
    private:
+    void AttachActive(route::KeySlot& slot, uint64_t refile_seq);
+    void DetachActive(route::KeySlot& slot);
     using Hook = boost::intrusive::list_member_hook<
         boost::intrusive::link_mode<boost::intrusive::safe_link>>;
 
@@ -176,6 +209,7 @@ class Group {
     Rank rank_;
     Buckets& buckets_;
     SlotList members_;
+    SlotList parked_members_;
     Hook hook_;
 
    public:
@@ -210,7 +244,7 @@ class Buckets {
     void Add(Rank rank, route::KeySlot& slot, uint64_t refile_seq) {
         Bucket& bucket = GetOrCreate(rank);
         bucket.keys.push_back(slot);
-        if (refile_seq != 0) {
+        if (refile_seq > bucket.last_refile_seq) {
             bucket.last_refile_seq = refile_seq;
         }
     }
@@ -234,7 +268,7 @@ class Buckets {
         Bucket& bucket = GetOrCreate(rank);
         bucket.groups.push_back(group);
         bucket.group_members += group.member_count();
-        if (refile_seq != 0) {
+        if (refile_seq > bucket.last_refile_seq) {
             bucket.last_refile_seq = refile_seq;
         }
     }
@@ -259,6 +293,18 @@ class Buckets {
     void AddGroupMember(Rank rank) { ++LookupExisting(rank).group_members; }
 
     void RemoveGroupMember(Rank rank) { --LookupExisting(rank).group_members; }
+
+    void NoteRefileSeq(Rank rank, uint64_t refile_seq) {
+        if (refile_seq == 0) {
+            return;
+        }
+        Bucket& bucket = LookupExisting(rank);
+        if (refile_seq > bucket.last_refile_seq) {
+            bucket.last_refile_seq = refile_seq;
+        }
+    }
+
+    [[nodiscard]] bool Empty() const { return buckets_.empty(); }
 
     void ReadMatching(Rank rank, uint64_t born_cutoff, uint64_t min_refile_seq,
                       CopiedBucket& out) const {
@@ -335,32 +381,77 @@ Group::Group(std::shared_ptr<const Lease> lease, uint64_t identity,
       identity_(identity),
       born_seq_(born_seq),
       rank_(rank),
-      buckets_(buckets) {
-    buckets_.Add(rank_, *this, /*refile_seq=*/0);
-}
+      buckets_(buckets) {}
 
-Group::~Group() { buckets_.Remove(rank_, *this); }
+Group::~Group() {
+    if (hook_.is_linked()) {
+        buckets_.Remove(rank_, *this);
+    }
+}
 
 void Group::MoveTo(Rank rank, uint64_t& shard_seq) {
     if (rank == rank_) {
         return;
     }
     const uint64_t refile_seq = ++shard_seq;
-    buckets_.Remove(rank_, *this);
-    rank_ = rank;
-    refile_seq_ = refile_seq;
-    buckets_.Add(rank_, *this, refile_seq);
+    if (hook_.is_linked()) {
+        buckets_.Remove(rank_, *this);
+        rank_ = rank;
+        refile_seq_ = refile_seq;
+        buckets_.Add(rank_, *this, refile_seq);
+    } else {
+        rank_ = rank;
+        refile_seq_ = refile_seq;
+    }
 }
 
-void Group::Join(route::KeySlot& slot) {
+void Group::AttachActive(route::KeySlot& slot, uint64_t refile_seq) {
+    const bool was_empty = members_.empty();
     members_.push_back(slot);
-    buckets_.AddGroupMember(rank_);
+    if (refile_seq != 0) refile_seq_ = refile_seq;
+    if (was_empty) {
+        buckets_.Add(rank_, *this, refile_seq_);
+    } else {
+        buckets_.AddGroupMember(rank_);
+        buckets_.NoteRefileSeq(rank_, refile_seq);
+    }
 }
 
-bool Group::Leave(route::KeySlot& slot) {
-    members_.erase(members_.iterator_to(slot));
-    buckets_.RemoveGroupMember(rank_);
-    return members_.empty();
+void Group::DetachActive(route::KeySlot& slot) {
+    if (members_.size() == 1) {
+        buckets_.Remove(rank_, *this);
+        members_.erase(members_.iterator_to(slot));
+    } else {
+        members_.erase(members_.iterator_to(slot));
+        buckets_.RemoveGroupMember(rank_);
+    }
+}
+
+void Group::Join(route::KeySlot& slot, bool parked) {
+    if (parked) {
+        parked_members_.push_back(slot);
+    } else {
+        AttachActive(slot, /*refile_seq=*/0);
+    }
+}
+
+void Group::SetParked(route::KeySlot& slot, bool parked, uint64_t refile_seq) {
+    if (parked) {
+        DetachActive(slot);
+        parked_members_.push_back(slot);
+    } else {
+        parked_members_.erase(parked_members_.iterator_to(slot));
+        AttachActive(slot, refile_seq);
+    }
+}
+
+bool Group::Leave(route::KeySlot& slot, bool was_parked) {
+    if (was_parked) {
+        parked_members_.erase(parked_members_.iterator_to(slot));
+    } else {
+        DetachActive(slot);
+    }
+    return members_.empty() && parked_members_.empty();
 }
 
 const Lease* GroupLeaseOf(const ObjectMetadata& metadata) {
@@ -414,11 +505,15 @@ struct ThreadShardHint {
 struct alignas(128) LeaseEvictionIndex::Shard {
     mutable std::mutex mutex;
     Buckets buckets;
+    SlotList parked;
     // Declared after `buckets` so groups unlink before their buckets go.
     std::unordered_map<const Lease*, std::unique_ptr<Group>> groups;
+    std::unordered_map<route::KeySlot*, BusyWatchList> parked_watches;
     uint64_t seq = 0;
     uint64_t groups_created = 0;
     size_t size = 0;
+    SteadyClock::time_point last_unpark_sweep{};
+    bool has_unpark_sweep = false;
 
     static Group* GroupOf(const route::SlotEvictionState& state) {
         return static_cast<Group*>(state.group);
@@ -439,17 +534,23 @@ struct alignas(128) LeaseEvictionIndex::Shard {
 
     void FileStandalone(uint16_t shard_id, route::KeySlot& slot,
                         route::SlotEvictionState& state, Rank rank,
-                        uint64_t standalone_id) {
+                        uint64_t standalone_id, BusyWatchList busy_watches) {
         ++size;
         const uint64_t born = ++seq;
-        buckets.Add(rank, slot, /*refile_seq=*/0);
-        state.FileStandalone(shard_id, rank, standalone_id, born);
+        const bool is_parked = !busy_watches.empty();
+        if (is_parked) {
+            parked.push_back(slot);
+            parked_watches.insert_or_assign(&slot, std::move(busy_watches));
+        } else {
+            buckets.Add(rank, slot, /*refile_seq=*/0);
+        }
+        state.FileStandalone(shard_id, rank, standalone_id, born, is_parked);
     }
 
     void FileInGroup(uint16_t shard_id, route::KeySlot& slot,
                      route::SlotEvictionState& state,
                      const ObjectMetadata& metadata, const Lease* group_lease,
-                     Rank rank) {
+                     Rank rank, BusyWatchList busy_watches) {
         ++size;
         auto it = groups.find(group_lease);
         if (it == groups.end()) {
@@ -469,23 +570,61 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         } else {
             it->second->MoveTo(rank, seq);
         }
-        it->second->Join(slot);
+        const bool is_parked = !busy_watches.empty();
+        it->second->Join(slot, is_parked);
+        if (is_parked) {
+            parked_watches.insert_or_assign(&slot, std::move(busy_watches));
+        }
         state.FileGroup(shard_id, rank, it->second->identity(),
-                        it->second.get());
+                        it->second.get(), is_parked);
     }
 
-    void UpdateRank(route::KeySlot& slot, route::SlotEvictionState& state,
-                    Rank rank) {
+    void SyncSameEntry(route::KeySlot& slot, route::SlotEvictionState& state,
+                       Rank rank, BusyWatchList busy_watches) {
+        const bool want_parked = !busy_watches.empty();
+        const bool cur_parked = state.parked.load(std::memory_order_relaxed);
         Group* const filed_group = GroupOf(state);
+
         if (filed_group == nullptr) {
-            buckets.Remove(state.rank, slot);
-            const uint64_t refile_seq = ++seq;
-            state.rank = rank;
-            state.refile_seq = refile_seq;
-            buckets.Add(rank, slot, refile_seq);
+            if (cur_parked == want_parked) {
+                if (rank != state.rank) {
+                    if (!cur_parked) buckets.Remove(state.rank, slot);
+                    const uint64_t refile_seq = ++seq;
+                    state.rank = rank;
+                    state.refile_seq = refile_seq;
+                    if (!cur_parked) buckets.Add(rank, slot, refile_seq);
+                }
+            } else if (want_parked) {
+                buckets.Remove(state.rank, slot);
+                if (rank != state.rank) {
+                    state.rank = rank;
+                    state.refile_seq = ++seq;
+                }
+                parked.push_back(slot);
+            } else {
+                parked.erase(parked.iterator_to(slot));
+                const uint64_t refile_seq = ++seq;
+                state.rank = rank;
+                state.refile_seq = refile_seq;
+                buckets.Add(rank, slot, refile_seq);
+            }
         } else {
             filed_group->MoveTo(rank, seq);
             state.rank = rank;
+            if (cur_parked != want_parked) {
+                filed_group->SetParked(slot, want_parked,
+                                       want_parked ? 0 : ++seq);
+            }
+        }
+
+        if (want_parked) {
+            parked_watches.insert_or_assign(&slot, std::move(busy_watches));
+        } else if (cur_parked) {
+            parked_watches.erase(&slot);
+            ShrinkBucketsIfSparse(parked_watches);
+        }
+        if (cur_parked != want_parked) {
+            state.parked.store(want_parked, std::memory_order_release);
         }
     }
 
@@ -493,12 +632,54 @@ struct alignas(128) LeaseEvictionIndex::Shard {
         --size;
         Group* const filed_group = GroupOf(state);
         const Rank old_rank = state.rank;
+        const bool was_parked = state.parked.load(std::memory_order_relaxed);
         state.Clear();
-        if (filed_group == nullptr) {
-            buckets.Remove(old_rank, slot);
-        } else if (filed_group->Leave(slot)) {
-            groups.erase(groups.find(filed_group->lease()));
+        if (was_parked) {
+            parked_watches.erase(&slot);
+            ShrinkBucketsIfSparse(parked_watches);
         }
+        if (filed_group != nullptr) {
+            if (filed_group->Leave(slot, was_parked)) {
+                groups.erase(groups.find(filed_group->lease()));
+            }
+        } else if (was_parked) {
+            parked.erase(parked.iterator_to(slot));
+        } else {
+            buckets.Remove(old_rank, slot);
+        }
+    }
+
+    // Moves idle parked slots back into `buckets` under `shard.mutex` without
+    // touching `filed`/`shard`/`rank`/`identity`/`group`.
+    void MaybeUnparkIdle(SteadyClock::time_point now,
+                         SteadyClock::duration interval) {
+        if (parked_watches.empty()) return;
+        if (!buckets.Empty() && has_unpark_sweep && now >= last_unpark_sweep &&
+            (now - last_unpark_sweep) < interval) {
+            return;
+        }
+        last_unpark_sweep = now;
+        has_unpark_sweep = true;
+
+        bool erased_any = false;
+        for (auto it = parked_watches.begin(); it != parked_watches.end();) {
+            if (IsStillAllBusy(it->second)) {
+                ++it;
+                continue;
+            }
+            route::KeySlot& slot = *it->first;
+            const route::SlotEvictionState& state = slot.owner_state().eviction;
+            if (Group* const g = GroupOf(state); g != nullptr) {
+                g->SetParked(slot, /*parked=*/false, /*refile_seq=*/0);
+            } else {
+                parked.erase(parked.iterator_to(slot));
+                buckets.Add(state.rank, slot, state.refile_seq);
+            }
+            state.parked.store(false, std::memory_order_release);
+            it = parked_watches.erase(it);
+            erased_any = true;
+        }
+        if (erased_any) ShrinkBucketsIfSparse(parked_watches);
     }
 };
 
@@ -518,10 +699,12 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
     ShardedCursor(const LeaseEvictionIndex& index, Rank last_rank,
                   const TargetForTotal& target_for_total)
         : index_(index), last_rank_(last_rank) {
+        const auto sweep_now = SteadyClock::now();
         size_t total = 0;
         for (uint16_t s = 0; s < kShards; ++s) {
-            const Shard& shard = index_.shards_[s];
+            Shard& shard = index_.shards_[s];
             std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.MaybeUnparkIdle(sweep_now, index_.unpark_sweep_interval_);
             born_cutoff_[s] = shard.seq;
             wave_seq_[s] = shard.seq;
             total += shard.size;
@@ -792,15 +975,22 @@ class LeaseEvictionIndex::ShardedCursor final : public RangeCursor {
 
 std::atomic<uint64_t> LeaseEvictionIndex::next_index_id_{1};
 
-LeaseEvictionIndex::LeaseEvictionIndex()
+LeaseEvictionIndex::LeaseEvictionIndex(
+    std::chrono::steady_clock::duration unpark_sweep_interval)
     : EvictionIndex(/*observes_reads=*/false),
       id_(next_index_id_.fetch_add(1, std::memory_order_relaxed)),
+      unpark_sweep_interval_(unpark_sweep_interval),
       shards_(std::make_unique<Shard[]>(kShards)) {
     assert(reinterpret_cast<uintptr_t>(shards_.get()) % alignof(Shard) == 0);
 }
 
 LeaseEvictionIndex::~LeaseEvictionIndex() = default;
 
+// Qualifies() MUST ONLY inspect conditions that change strictly under the
+// key's WriteGuard. Do NOT add transient lock-free checks such as
+// `!replica.is_busy()` or `replica.is_available()` here: they can change back
+// without a WriteGuard and would permanently strand an unfiled key. Busy
+// replicas are handled via `Shard::parked` and `ReplicaBusyWatch` instead.
 bool LeaseEvictionIndex::Qualifies(const ObjectMetadata& metadata) {
     return !metadata.IsHardPinned() &&
            metadata.HasReplica([](const Replica& replica) {
@@ -824,12 +1014,16 @@ void LeaseEvictionIndex::OnWrite(const route::WriteGuard& guard) {
     const Lease* const group_lease = GroupLeaseOf(metadata);
     const uint64_t standalone_id =
         EntryIdentity::ForStandalone(guard.generation());
+    BusyWatchList busy_watches = CollectBusyWatchesIfAllBusy(metadata);
+    const bool want_parked = !busy_watches.empty();
 
     if (Shard::IsSameFiledEntry(state, group_lease, standalone_id)) {
-        if (rank != state.rank) {
-            LockRecordedShard(state).shard.UpdateRank(guard.slot(), state,
-                                                      rank);
+        const bool is_parked = state.parked.load(std::memory_order_acquire);
+        if (rank == state.rank && !want_parked && !is_parked) {
+            return;
         }
+        LockRecordedShard(state).shard.SyncSameEntry(guard.slot(), state, rank,
+                                                     std::move(busy_watches));
         return;
     }
 
@@ -840,11 +1034,11 @@ void LeaseEvictionIndex::OnWrite(const route::WriteGuard& guard) {
     if (group_lease == nullptr) {
         LockedShard target = LockAnyShardForStandalone();
         target.shard.FileStandalone(target.id, guard.slot(), state, rank,
-                                    standalone_id);
+                                    standalone_id, std::move(busy_watches));
     } else {
         LockedShard target = LockShardForGroup(group_lease);
         target.shard.FileInGroup(target.id, guard.slot(), state, metadata,
-                                 group_lease, rank);
+                                 group_lease, rank, std::move(busy_watches));
     }
 }
 
