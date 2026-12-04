@@ -2335,8 +2335,6 @@ struct AllocationReleaseRequest {
 
 struct PendingRoutePublish {
     key: ObjectKey,
-    expected_version: Option<RouteVersion>,
-    previous: Option<ObjectRoute>,
     quota_reservation: Option<mooncake_store_core::TenantQuotaReservationRequest>,
     route: ObjectRoute,
 }

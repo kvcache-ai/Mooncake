@@ -1444,7 +1444,7 @@ fn logical_object_nof_runtime_keeps_provider_owned_replication() {
 
     let updated_payload = b"provider-owned-object-v2";
     let updated_route = client
-        .put("object-nof-key", updated_payload)
+        .put_object_with_mode(&ObjectRef::new("object-nof-key"), updated_payload, None, false)
         .expect("object NoF overwrite should succeed");
     assert!(
         updated_route.version > route.version,
