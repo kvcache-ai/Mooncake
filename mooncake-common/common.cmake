@@ -240,8 +240,22 @@ option(USE_EVENT_DRIVEN_COMPLETION
        "option for using event-driven completion (store & transfer engine)" OFF)
 
 option(USE_TENT "option for building Mooncake TENT" OFF)
+# Hylink builds on the HIP runtime; enable it automatically before computing the
+# multi-protocol default below.
+if(USE_HYLINK AND NOT USE_HIP)
+  set(USE_HIP ON)
+endif()
+# ROCm/HIP builds co-install HipTransport (or HylinkTransport) alongside
+# RDMA/TCP on the local segment, which requires multi-protocol routing so
+# cross-host and host-DRAM transfers are not routed to intra-node HIP IPC.
+if(USE_HIP)
+  set(_ENABLE_MULTI_PROTOCOL_DEFAULT ON)
+else()
+  set(_ENABLE_MULTI_PROTOCOL_DEFAULT OFF)
+endif()
 option(ENABLE_MULTI_PROTOCOL
-       "option for enabling multi-protocol support in transfer engine" OFF)
+       "option for enabling multi-protocol support in transfer engine"
+       ${_ENABLE_MULTI_PROTOCOL_DEFAULT})
 if(ENABLE_MULTI_PROTOCOL)
   add_compile_definitions(ENABLE_MULTI_PROTOCOL)
   message(STATUS "Multi-protocol support is enabled")
@@ -589,11 +603,6 @@ if(USE_COREX)
   if(EXISTS "${COREX_LIB_DIR}")
     link_directories(${COREX_LIB_DIR})
   endif()
-endif()
-
-# Hylink builds on the HIP runtime; enable it automatically.
-if(USE_HYLINK AND NOT USE_HIP)
-  set(USE_HIP ON)
 endif()
 
 if(USE_HIP)
