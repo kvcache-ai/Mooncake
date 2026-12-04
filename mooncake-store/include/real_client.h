@@ -1451,7 +1451,6 @@ class RealClient : public PyClient {
         bool enable_ssd_offload);
 
     std::mutex teardown_mutex_;
-    ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
     friend class RealClientShutdownTestPeer;
     std::unique_ptr<class EmbeddedMaster> embedded_master_;

@@ -74,8 +74,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
   target_compile_definitions(real_client_shutdown_test
                              PRIVATE MOONCAKE_TEST_WRAP_UNREGISTER)
   target_link_options(
-    real_client_shutdown_test PRIVATE
-    "-Wl,--wrap=_ZN8mooncake6Client21unregisterLocalMemoryEPvb")
+    real_client_shutdown_test
+    PRIVATE
+    "-Wl,--wrap=_ZN8mooncake6Client21unregisterLocalMemoryEPvb"
+    "-Wl,--wrap=_ZN8mooncake21MetadataStoragePlugin6CreateERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+  )
 endif()
 add_store_test(batch_read_fanout_test batch_read_fanout_test.cpp)
 add_store_test(read_singleflight_test read_singleflight_test.cpp)
@@ -83,6 +86,7 @@ add_store_test(real_client_heartbeat_test real_client_heartbeat_test.cpp)
 add_store_test(real_client_heartbeat_progress_test
                real_client_heartbeat_progress_test.cpp)
 add_store_test(real_client_direct_read_test real_client_direct_read_test.cpp)
+add_store_test(offload_teardown_test offload_teardown_test.cpp)
 add_store_test(local_shm_conflict_test local_shm_conflict_test.cpp)
 add_store_test(ranged_disk_lease_test ranged_disk_lease_test.cpp)
 add_store_test(registered_pinned_memory_test registered_pinned_memory_test.cpp)
