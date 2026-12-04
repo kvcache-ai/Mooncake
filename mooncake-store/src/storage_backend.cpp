@@ -7203,9 +7203,9 @@ CreateStorageBackend(const FileStorageConfig& config) {
 #endif
             } else if (distributed_config.fs_adapter_type == "s3") {
 #ifdef HAVE_S3_ADAPTER
-                object_storage_adapter =
-                    std::make_unique<S3ObjectStorageAdapter>(
-                        distributed_config.fsdir);
+                auto adapter = CreateS3Adapter(distributed_config.fsdir);
+                if (!adapter) return tl::make_unexpected(adapter.error());
+                object_storage_adapter = std::move(*adapter);
 #else
                 LOG(ERROR) << "S3 adapter requires libcurl and OpenSSL";
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
