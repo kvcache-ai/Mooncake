@@ -342,6 +342,21 @@ TEST(ShardAllocatorTest, AllocateFreeAndFormatShardIdx) {
     EXPECT_EQ(ShardAllocator::FormatShardIdx(100, 1000), "100");
 }
 
+TEST(ShardAllocatorTest, CufileLayoutUsesPosixShardFiles) {
+    EnvGuard env;
+    ConfigurePosixDfs(env);
+    TempDir tmp("dfs_cufile_layout");
+
+    // The master never reads through cuFile, so it needs no CUDA support.
+    auto config = MakeAllocatorConfig(tmp.path(), 2, 1024 * 1024, 4096);
+    config.fs_adapter_type = "cufile";
+    ShardAllocator alloc;
+    ASSERT_TRUE(alloc.Init(config));
+    EXPECT_EQ(std::filesystem::file_size(tmp.file("dfs_shard_00.data")),
+              1024 * 1024);
+    EXPECT_TRUE(alloc.Allocate("key", 100).has_value());
+}
+
 TEST(ShardAllocatorTest, InitReturnsSpecificErrors) {
     EnvGuard env;
     ConfigurePosixDfs(env);

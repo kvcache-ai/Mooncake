@@ -1,0 +1,276 @@
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "storage/distributed/cufile_fs_adapter.h"
+#include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/shard_allocator.h"
+#include "storage_backend.h"
+
+namespace mooncake::test {
+
+namespace {
+
+// O_DIRECT does not work on every filesystem (e.g. tmpfs), so the directory
+// can be pointed at a real disk with MOONCAKE_CUFILE_TEST_DIR.
+std::filesystem::path TestRoot() {
+    const char* dir = std::getenv("MOONCAKE_CUFILE_TEST_DIR");
+    return dir && *dir ? std::filesystem::path(dir)
+                       : std::filesystem::temp_directory_path();
+}
+
+class TempDir {
+   public:
+    TempDir() {
+        static std::atomic<int64_t> counter{0};
+        path_ = TestRoot() / ("dfs_cufile_" + std::to_string(::getpid()) + "_" +
+                              std::to_string(++counter));
+        std::filesystem::create_directories(path_);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+    std::string path() const { return path_.string(); }
+    std::string file(const std::string& name) const {
+        return (path_ / name).string();
+    }
+
+   private:
+    std::filesystem::path path_;
+};
+
+// cudaMalloc'ed buffer, freed by the destructor.
+class DeviceBuffer {
+   public:
+    explicit DeviceBuffer(size_t size) : size_(size) {
+        if (cudaMalloc(&ptr_, size) != cudaSuccess) ptr_ = nullptr;
+    }
+    ~DeviceBuffer() {
+        if (ptr_) cudaFree(ptr_);
+    }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    char* data() const { return static_cast<char*>(ptr_); }
+    std::string Read(size_t offset, size_t size) const {
+        std::string out(size, '\0');
+        EXPECT_EQ(cudaMemcpy(out.data(), data() + offset, size,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        return out;
+    }
+
+   private:
+    void* ptr_ = nullptr;
+    size_t size_ = 0;
+};
+
+std::string Pattern(size_t size, uint32_t seed) {
+    std::string data(size, '\0');
+    uint32_t state = seed;
+    for (auto& byte : data) {
+        state = state * 1664525U + 1013904223U;
+        byte = static_cast<char>(state >> 24);
+    }
+    return data;
+}
+
+bool HasCudaDevice() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return count > 0;
+}
+
+}  // namespace
+
+class CufileFsAdapterTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";
+        tmp_ = std::make_unique<TempDir>();
+        auto init = adapter_.Init(tmp_->path());
+        if (!init) GTEST_SKIP() << "cuFile driver unavailable";
+        content_ = Pattern(kFileSize, 7);
+        fd_ = CreateFile("data", content_);
+        ASSERT_GE(fd_, 0);
+    }
+
+    void TearDown() override {
+        if (fd_ >= 0) EXPECT_TRUE(adapter_.CloseFile(fd_));
+        adapter_.Shutdown();
+        tmp_.reset();
+    }
+
+    int CreateFile(const std::string& name, const std::string& data) {
+        auto fd = adapter_.OpenFile(tmp_->file(name));
+        if (!fd) return -1;
+        iovec iov{const_cast<char*>(data.data()), data.size()};
+        auto written = adapter_.WriteAt(*fd, &iov, 1, 0);
+        if (!written || *written != data.size()) return -1;
+        return *fd;
+    }
+
+    static constexpr size_t kFileSize = 1 << 20;
+    CufileFsAdapter adapter_;
+    std::unique_ptr<TempDir> tmp_;
+    std::string content_;
+    int fd_ = -1;
+};
+
+TEST_F(CufileFsAdapterTest, ClassifiesDeviceBuffers) {
+    DeviceBuffer device(4096);
+    ASSERT_NE(device.data(), nullptr);
+    std::vector<char> host(4096);
+    void* pinned = nullptr;
+    ASSERT_EQ(cudaMallocHost(&pinned, 4096), cudaSuccess);
+
+    EXPECT_TRUE(adapter_.SupportsDeviceReadBuffers());
+    EXPECT_TRUE(adapter_.SupportsArbitraryHostReadBuffers());
+    EXPECT_TRUE(adapter_.IsDeviceReadBuffer(device.data()));
+    EXPECT_TRUE(adapter_.IsDeviceReadBuffer(device.data() + 100));
+    EXPECT_FALSE(adapter_.IsDeviceReadBuffer(host.data()));
+    EXPECT_FALSE(adapter_.IsDeviceReadBuffer(pinned));
+    EXPECT_FALSE(adapter_.IsDeviceReadBuffer(nullptr));
+    cudaFreeHost(pinned);
+}
+
+TEST_F(CufileFsAdapterTest, ReadsAlignedAndUnalignedRangesIntoDevice) {
+    DeviceBuffer device(kFileSize);
+    ASSERT_NE(device.data(), nullptr);
+
+    iovec aligned{device.data(), 256 * 1024};
+    auto read = adapter_.ReadAt(fd_, &aligned, 1, 4096);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, aligned.iov_len);
+    EXPECT_EQ(device.Read(0, aligned.iov_len),
+              content_.substr(4096, aligned.iov_len));
+
+    // Neither the file offset, the length nor the destination is aligned.
+    iovec unaligned{device.data() + 3, 12345};
+    read = adapter_.ReadAt(fd_, &unaligned, 1, 4097);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, unaligned.iov_len);
+    EXPECT_EQ(device.Read(3, unaligned.iov_len),
+              content_.substr(4097, unaligned.iov_len));
+}
+
+TEST_F(CufileFsAdapterTest, ReadsMixedHostAndDeviceIovecsInOrder) {
+    DeviceBuffer device(16384);
+    ASSERT_NE(device.data(), nullptr);
+    std::vector<char> host(8192);
+    std::vector<iovec> iovs{
+        {host.data(), 1000},       {device.data(), 5000},
+        {host.data() + 1000, 0},   {host.data() + 1000, 3000},
+        {device.data() + 8192, 7}, {device.data() + 8199, 4096}};
+    const int64_t offset = 100;
+    auto read = adapter_.ReadAt(fd_, iovs.data(), iovs.size(), offset);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, 1000U + 5000 + 3000 + 7 + 4096);
+
+    EXPECT_EQ(std::string(host.data(), 1000), content_.substr(offset, 1000));
+    EXPECT_EQ(device.Read(0, 5000), content_.substr(offset + 1000, 5000));
+    EXPECT_EQ(std::string(host.data() + 1000, 3000),
+              content_.substr(offset + 6000, 3000));
+    EXPECT_EQ(device.Read(8192, 4103), content_.substr(offset + 9000, 4103));
+}
+
+TEST_F(CufileFsAdapterTest, StopsAtEndOfFile) {
+    DeviceBuffer device(8192);
+    ASSERT_NE(device.data(), nullptr);
+    std::vector<char> host(4096);
+    std::vector<iovec> iovs{{device.data(), 8192}, {host.data(), 4096}};
+    const int64_t offset = kFileSize - 5000;
+    auto read = adapter_.ReadAt(fd_, iovs.data(), iovs.size(), offset);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, 5000U);
+    EXPECT_EQ(device.Read(0, 5000), content_.substr(offset));
+}
+
+TEST_F(CufileFsAdapterTest, ReusedFdNumberDoesNotReuseDeviceHandle) {
+    DeviceBuffer device(4096);
+    ASSERT_NE(device.data(), nullptr);
+    iovec iov{device.data(), 4096};
+    ASSERT_TRUE(adapter_.ReadAt(fd_, &iov, 1, 0));
+
+    const int old_fd = fd_;
+    ASSERT_TRUE(adapter_.CloseFile(fd_));
+    const auto other = Pattern(8192, 11);
+    fd_ = CreateFile("other", other);
+    ASSERT_GE(fd_, 0);
+    if (fd_ != old_fd) GTEST_SKIP() << "The kernel did not reuse fd number";
+
+    auto read = adapter_.ReadAt(fd_, &iov, 1, 0);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(*read, 4096U);
+    EXPECT_EQ(device.Read(0, 4096), other.substr(0, 4096));
+}
+
+TEST(CufileDfsBackendTest, ReadsDuplicateDeviceDestinationsSeparately) {
+    if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";
+    TempDir tmp;
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp.path();
+    DistributedStorageConfig config;
+    config.fsdir = tmp.path();
+    config.fs_adapter_type = "cufile";
+    config.shard_count = 1;
+    config.shard_capacity = 16 * 1024 * 1024;
+    config.alignment = 4096;
+    const auto shard_path =
+        tmp.file("dfs_shard_" + ShardAllocator::FormatShardIdx(0, 1) + ".data");
+    {
+        PosixFsAdapter preparer;
+        ASSERT_TRUE(preparer.Init(tmp.path()));
+        ASSERT_TRUE(
+            preparer.PreallocateFile(shard_path, config.shard_capacity));
+    }
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<CufileFsAdapter>());
+    if (!backend.Init()) GTEST_SKIP() << "cuFile driver unavailable";
+    ASSERT_TRUE(backend.SupportsDeviceReadBuffers());
+
+    const auto value = Pattern(64 * 1024, 3);
+    const DistributedFSDescriptor descriptor{.file_path = shard_path,
+                                             .offset = 8192,
+                                             .object_size = value.size(),
+                                             .aligned_size = value.size(),
+                                             .shard_idx = 0};
+    auto write = backend.BatchWrite(
+        {{"key",
+          descriptor,
+          {{const_cast<char*>(value.data()), value.size()}}}});
+    ASSERT_TRUE(write[0]);
+
+    DeviceBuffer first(value.size()), second(value.size());
+    ASSERT_NE(first.data(), nullptr);
+    ASSERT_NE(second.data(), nullptr);
+    std::vector<char> host(value.size());
+    auto request = [&](void* dst) {
+        return DfsReadRequest{.key = "key",
+                              .descriptor = descriptor,
+                              .slices = {{dst, value.size()}},
+                              .source_replica_id = 7};
+    };
+    auto reads = backend.BatchRead(
+        {request(first.data()), request(host.data()), request(second.data())});
+    ASSERT_EQ(reads.size(), 3U);
+    for (const auto& read : reads) EXPECT_TRUE(read);
+    EXPECT_EQ(first.Read(0, value.size()), value);
+    EXPECT_EQ(std::string(host.data(), host.size()), value);
+    EXPECT_EQ(second.Read(0, value.size()), value);
+}
+
+}  // namespace mooncake::test

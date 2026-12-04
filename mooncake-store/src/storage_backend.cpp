@@ -65,6 +65,9 @@ std::string ErrnoSuffix(int err) {
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/kvcs/kvcs_object_storage_adapter.h"
 #include "storage/distributed/posix_fs_adapter.h"
+#ifdef USE_DFS_CUFILE
+#include "storage/distributed/cufile_fs_adapter.h"
+#endif
 #ifdef HAVE_OSS_ADAPTER
 #include "storage/distributed/oss_adapter.h"
 #endif
@@ -7196,6 +7199,14 @@ CreateStorageBackend(const FileStorageConfig& config) {
             std::unique_ptr<ObjectStorageAdapter> object_storage_adapter;
             if (distributed_config.fs_adapter_type == "posix") {
                 fs_adapter = std::make_unique<PosixFsAdapter>();
+            } else if (distributed_config.fs_adapter_type == "cufile") {
+#ifdef USE_DFS_CUFILE
+                fs_adapter = std::make_unique<CufileFsAdapter>();
+#else
+                LOG(ERROR) << "The cufile DFS adapter requires Mooncake to be "
+                              "built with -DUSE_DFS_CUFILE=ON";
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+#endif
             } else if (distributed_config.fs_adapter_type == "hf3fs") {
 #ifdef USE_3FS
                 fs_adapter = std::make_unique<Hf3fsAdapter>();

@@ -335,6 +335,21 @@ if(ENABLE_KV_EVENTS)
   set(KV_EVENTS_ZMQ_FOUND TRUE)
 endif()
 
+if(USE_DFS_CUFILE)
+  # Client only: the master keeps using the POSIX adapter for cufile layouts.
+  find_library(STORE_CUFILE_LIB cufile HINTS ${CUDAToolkit_LIBRARY_DIR})
+  find_path(STORE_CUFILE_INCLUDE cufile.h HINTS ${CUDAToolkit_INCLUDE_DIRS})
+  if(NOT (STORE_CUFILE_LIB AND STORE_CUFILE_INCLUDE))
+    message(
+      FATAL_ERROR
+        "USE_DFS_CUFILE=ON requires cufile.h and libcufile.so from the CUDA "
+        "toolkit (found STORE_CUFILE_INCLUDE='${STORE_CUFILE_INCLUDE}', "
+        "STORE_CUFILE_LIB='${STORE_CUFILE_LIB}').")
+  endif()
+  list(APPEND MOONCAKE_STORE_CLIENT_SOURCES
+       storage/distributed/cufile_fs_adapter.cpp)
+endif()
+
 if(USE_3FS)
   add_subdirectory(hf3fs)
   list(APPEND MOONCAKE_STORE_SHARED_SOURCES ${HF3FS_SOURCES})
@@ -709,6 +724,10 @@ if(USE_ASCEND
   target_include_directories(mooncake_store_client_objects
                              PRIVATE $ENV{ASCEND_PATH}/include)
 endif()
+if(USE_DFS_CUFILE)
+  target_include_directories(mooncake_store_client_objects
+                             PRIVATE ${STORE_CUFILE_INCLUDE})
+endif()
 if(USE_TENT)
   target_compile_definitions(mooncake_store_client_objects PRIVATE USE_TENT)
   target_link_libraries(mooncake_store_client_objects PRIVATE tent)
@@ -797,6 +816,10 @@ endif()
 if(TARGET Mooncake::liburing)
   target_compile_definitions(mooncake_store PUBLIC USE_URING)
   target_link_libraries(mooncake_store PUBLIC Mooncake::liburing)
+endif()
+if(USE_DFS_CUFILE)
+  target_link_libraries(mooncake_store PRIVATE ${STORE_CUFILE_LIB}
+                                               CUDA::cuda_driver)
 endif()
 if(USE_CUDA)
   target_link_libraries(mooncake_store PRIVATE CUDA::cudart)

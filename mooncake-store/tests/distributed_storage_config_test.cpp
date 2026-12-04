@@ -275,6 +275,14 @@ TEST(DistributedStorageConfigValidationTest, KvcsUsesDfsEvictionSettings) {
     EXPECT_FALSE(config.Validate());
 }
 
+TEST(DistributedStorageConfigValidationTest, AcceptsCufileAdapter) {
+    // The cufile layout is the POSIX one; only the client read path differs.
+    auto config = ValidConfig();
+    config.fs_adapter_type = "cufile";
+    EXPECT_TRUE(config.Validate());
+    EXPECT_FALSE(config.UsesObjectStorage());
+}
+
 TEST(DistributedStorageConfigValidationTest, RejectsInvalidBaseSettings) {
     using Mutation =
         std::pair<const char*, std::function<void(DistributedStorageConfig&)>>;

@@ -86,7 +86,7 @@ bool DistributedStorageConfig::Validate() const {
         return false;
     }
     if (fs_adapter_type != "hf3fs" && fs_adapter_type != "posix" &&
-        !UsesObjectStorage()) {
+        fs_adapter_type != "cufile" && !UsesObjectStorage()) {
         LOG(ERROR) << "DistributedStorageConfig: unsupported fs_adapter_type: "
                    << fs_adapter_type;
         return false;
