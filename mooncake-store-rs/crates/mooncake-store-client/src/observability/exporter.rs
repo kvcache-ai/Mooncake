@@ -4,9 +4,9 @@ use super::registry::{
     PreferredSegmentSkipKey, ReplicaDistributionKey, RequestBytesKey, RequestInflightKey,
     RequestKey, ResultKey, RuntimeKey, RuntimeStatusKey, TenantKey, TransportBytesKey,
     TransportOperationKey, CHECKSUM_VALIDATION_TOTAL, COLD_TIER_IO_BUCKETS,
-    DELETE_MARKER_BUDGET_BYTES, DELETE_MARKER_BYTES, DELETE_MARKER_ENTRIES,
-    DELETE_MARKER_EVENT_TOTAL, EVICTED_BYTES_TOTAL, EVICTED_REPLICAS_TOTAL, EVICTION_DURATION,
-    EVICTION_GUARD_EVENT_TOTAL, EVICTION_GUARD_PENDING_TOTAL, EVICTION_TOTAL,
+    CONTAINS_FILTERED_PRESENCE_TOTAL, DELETE_MARKER_BUDGET_BYTES, DELETE_MARKER_BYTES,
+    DELETE_MARKER_ENTRIES, DELETE_MARKER_EVENT_TOTAL, EVICTED_BYTES_TOTAL, EVICTED_REPLICAS_TOTAL,
+    EVICTION_DURATION, EVICTION_GUARD_EVENT_TOTAL, EVICTION_GUARD_PENDING_TOTAL, EVICTION_TOTAL,
     HEARTBEAT_CONSECUTIVE_FAILURES, HEARTBEAT_LAST_SUCCESS_MS, MEMBERSHIP_REFRESH_DURATION,
     MEMBERSHIP_REFRESH_TOTAL, METADATA_OPERATION_DURATION, METADATA_OPERATION_INFLIGHT,
     METADATA_OPERATION_TOTAL, OBJECT_ROUTES, PREFERRED_SEGMENT_SKIP_TOTAL, REBALANCE_BYTES_TOTAL,
@@ -425,6 +425,18 @@ fn render_consistency_metrics(output: &mut String, snapshot: &MetricsSnapshot) {
 
     counter_family(output, ROUTE_CAS_TOTAL, "Route CAS outcomes.");
     for_result_counter(output, ROUTE_CAS_TOTAL, &tenant, &snapshot.route_cas);
+
+    counter_family(
+        output,
+        CONTAINS_FILTERED_PRESENCE_TOTAL,
+        "Filtered-presence contains optimization outcomes.",
+    );
+    for_result_counter(
+        output,
+        CONTAINS_FILTERED_PRESENCE_TOTAL,
+        &tenant,
+        &snapshot.contains_filtered_presence,
+    );
 
     counter_family(output, REPLICATION_PUBLISH_TOTAL, "Route publish outcomes.");
     for_result_counter(

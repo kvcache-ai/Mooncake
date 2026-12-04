@@ -12,6 +12,8 @@ pub trait RouteMetricsSink: Send + Sync {
 
     fn record_route_cas(&self, outcome: &'static str);
 
+    fn record_contains_filtered_presence(&self, _outcome: &'static str) {}
+
     fn record_delete_marker_state(&self, entries: u64, bytes: u64, budget_bytes: u64);
 
     fn record_delete_marker_event(&self, event: &'static str, count: u64);
@@ -23,6 +25,8 @@ impl RouteMetricsSink for NoopRouteMetricsSink {
     fn record_route_repair(&self, _operation: &'static str) {}
 
     fn record_route_cas(&self, _outcome: &'static str) {}
+
+    fn record_contains_filtered_presence(&self, _outcome: &'static str) {}
 
     fn record_delete_marker_state(&self, _entries: u64, _bytes: u64, _budget_bytes: u64) {}
 
@@ -48,6 +52,12 @@ pub(crate) fn record_cas_outcome(cas: &CasResult) {
         return;
     }
     route_metrics_sink().read().record_route_cas("conflict");
+}
+
+pub(crate) fn record_contains_filtered_presence(outcome: &'static str) {
+    route_metrics_sink()
+        .read()
+        .record_contains_filtered_presence(outcome);
 }
 
 pub(crate) fn record_delete_marker_state(entries: u64, bytes: u64, budget_bytes: u64) {

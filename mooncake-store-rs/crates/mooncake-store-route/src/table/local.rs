@@ -648,6 +648,8 @@ mod tests {
             self.cas_outcomes.lock().unwrap().push(outcome);
         }
 
+        fn record_contains_filtered_presence(&self, _outcome: &'static str) {}
+
         fn record_delete_marker_state(&self, _entries: u64, _bytes: u64, _budget_bytes: u64) {}
 
         fn record_delete_marker_event(&self, event: &'static str, count: u64) {

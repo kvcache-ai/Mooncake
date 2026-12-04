@@ -89,6 +89,14 @@ pub(crate) fn authority_get_presence_many(
     LocalRouteAuthority::new(namespace, authority.clone()).get_route_presence_many(keys)
 }
 
+pub(crate) fn authority_get_filtered_presence_many(
+    namespace: &str,
+    authority: &ClientStableId,
+    keys: &[ObjectKey],
+) -> Result<Vec<RouteAuthorityPresence>> {
+    LocalRouteAuthority::new(namespace, authority.clone()).get_filtered_route_presence_many(keys)
+}
+
 pub(crate) fn authority_get_allocation_route_references(
     namespace: &str,
     authority: &ClientStableId,
@@ -237,6 +245,10 @@ impl RouteMetricsSink for ClientRouteMetricsSink {
 
     fn record_route_cas(&self, outcome: &'static str) {
         registry::record_route_cas(outcome);
+    }
+
+    fn record_contains_filtered_presence(&self, outcome: &'static str) {
+        registry::record_contains_filtered_presence(outcome);
     }
 
     fn record_delete_marker_state(&self, entries: u64, bytes: u64, budget_bytes: u64) {

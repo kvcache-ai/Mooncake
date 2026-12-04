@@ -108,6 +108,21 @@ pub(crate) fn authority_get_presence_many(
     Ok(slot.table.get_presence_many(keys))
 }
 
+pub(crate) fn authority_get_filtered_presence_many(
+    namespace: &str,
+    authority: &ClientStableId,
+    keys: &[ObjectKey],
+) -> Result<Vec<RouteAuthorityPresence>> {
+    let mesh = route_mesh(namespace);
+    let filter = mesh.readable_filter.lock().clone();
+    match filter {
+        None => with_attached_authority(&mesh, authority, |table| table.get_presence_many(keys)),
+        Some(readable) => with_readable_authority(&mesh, authority, keys, &readable, |table, _| {
+            table.get_presence_many(keys)
+        }),
+    }
+}
+
 pub(crate) fn authority_contains_many(
     namespace: &str,
     authority: &ClientStableId,
@@ -116,37 +131,53 @@ pub(crate) fn authority_contains_many(
     let mesh = route_mesh(namespace);
     let filter = mesh.readable_filter.lock().clone();
     match filter {
-        None => {
-            let slot = mesh
-                .authorities
-                .get(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
-            Ok(slot.table.contains_many(keys))
-        }
+        None => with_attached_authority(&mesh, authority, |table| table.contains_many(keys)),
         Some(readable) => {
-            let mut slot = mesh
-                .authorities
-                .get_mut(&authority.0)
-                .ok_or_else(|| not_attached(authority))?;
-            if slot.ref_count == 0 {
-                return Err(not_attached(authority));
-            }
-            let results = slot.table.contains_readable_many(keys, &readable);
-            if results.iter().any(|r| !r) {
-                let evict_keys: Vec<_> = keys
-                    .iter()
-                    .zip(results.iter())
-                    .filter(|(_, &r)| !r)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                slot.table.evict_unreadable_routes(&evict_keys, &readable);
-            }
-            Ok(results)
+            with_readable_authority(&mesh, authority, keys, &readable, |_, results| results)
         }
     }
+}
+
+fn with_attached_authority<T>(
+    mesh: &ClusterRouteMesh,
+    authority: &ClientStableId,
+    read: impl FnOnce(&LocalRouteTable) -> T,
+) -> Result<T> {
+    let slot = mesh
+        .authorities
+        .get(&authority.0)
+        .ok_or_else(|| not_attached(authority))?;
+    if slot.ref_count == 0 {
+        return Err(not_attached(authority));
+    }
+    Ok(read(&slot.table))
+}
+
+fn with_readable_authority<T>(
+    mesh: &ClusterRouteMesh,
+    authority: &ClientStableId,
+    keys: &[ObjectKey],
+    readable: &BTreeSet<ClientRuntimeId>,
+    read: impl FnOnce(&LocalRouteTable, Vec<bool>) -> T,
+) -> Result<T> {
+    let mut slot = mesh
+        .authorities
+        .get_mut(&authority.0)
+        .ok_or_else(|| not_attached(authority))?;
+    if slot.ref_count == 0 {
+        return Err(not_attached(authority));
+    }
+    let results = slot.table.contains_readable_many(keys, readable);
+    if results.iter().any(|result| !result) {
+        let evict_keys = keys
+            .iter()
+            .zip(&results)
+            .filter(|(_, result)| !**result)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        slot.table.evict_unreadable_routes(&evict_keys, readable);
+    }
+    Ok(read(&slot.table, results))
 }
 
 pub(crate) fn authority_get_delete_marker(
