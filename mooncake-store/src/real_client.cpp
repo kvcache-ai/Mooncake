@@ -6008,6 +6008,14 @@ RealClient::build_ranged_read_metadata_from_query_result(
 
 std::string RealClient::get_hostname() const { return local_hostname; }
 
+tl::expected<std::string, ErrorCode> RealClient::get_hostname_internal() {
+    std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
+    if (dummy_ping_client_.expired()) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    return local_hostname;
+}
+
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
     const std::vector<size_t> &sizes, const ReplicateConfig &config) {
