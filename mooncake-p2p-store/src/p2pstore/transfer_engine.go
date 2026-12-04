@@ -159,12 +159,23 @@ func (engine *TransferEngine) getTransferStatus(batchID BatchID, taskID int) (in
 	return int(status.status), uint64(status.transferred_bytes), nil
 }
 
+// BATCH_CLEANUP_DEFERRED mirrors the freeBatchID return code of the same name
+// in transfer_engine_c.h: the engine has taken ownership of the batch, but its
+// physical cleanup waits for completion callbacks that are still unwinding.
+const BATCH_CLEANUP_DEFERRED = int(C.BATCH_CLEANUP_DEFERRED)
+
 func (engine *TransferEngine) freeBatchID(batchID BatchID) error {
 	ret := C.freeBatchID(engine.engine, C.batch_id_t(batchID))
-	if ret != 0 {
-		return ErrTransferEngine
+	return freeBatchIDError(int(ret))
+}
+
+// freeBatchIDError maps a freeBatchID return code to an error. Both 0 and
+// BATCH_CLEANUP_DEFERRED invalidate the batch ID, so neither is a failure.
+func freeBatchIDError(ret int) error {
+	if ret == 0 || ret == BATCH_CLEANUP_DEFERRED {
+		return nil
 	}
-	return nil
+	return ErrTransferEngine
 }
 
 func (engine *TransferEngine) openSegment(segmentName string, useCache bool) (int64, error) {
