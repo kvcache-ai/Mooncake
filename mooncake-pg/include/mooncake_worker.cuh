@@ -171,6 +171,9 @@ struct TransferGroupMeta {
     // Highest active InGroupRank plus one.
     std::atomic<int> activeSize{0};
     int taskCount;
+    // The experimental pipeline is restricted to one eager caller stream.
+    std::optional<cudaStream_t> pipelineCallerStream;
+    bool pipelineDisabled = false;
     // Runs of each buffer half so far, counted by the host worker. A half has
     // two sets of sync flags and a run uses the set of its count's parity; its
     // flags carry the count as the run's number (see syncFlagTag), so ranks
@@ -259,7 +262,8 @@ class MooncakeWorker {
         const std::function<void(void* dst, size_t pos, size_t realSize,
                                  cudaStream_t)>& copyToSendBuffer,
         const std::function<void(void* src, size_t pos, size_t realSize,
-                                 cudaStream_t)>& copyFromRecvBuffer);
+                                 cudaStream_t)>& copyFromRecvBuffer,
+        bool pipeline = false);
 
     void Start();
 
@@ -300,6 +304,7 @@ class MooncakeWorker {
     std::atomic<bool> started_{false};
     int cuda_device_index_;
     std::array<std::optional<GpuStream>, kNumCudaTasks_> enqueue_streams_;
+    std::array<std::optional<GpuStream>, kNumCudaTasks_> copy_streams_;
 
     Task *tasks_, *tasks_device_;
     bool hasCallback_[kNumTasks_]{};
