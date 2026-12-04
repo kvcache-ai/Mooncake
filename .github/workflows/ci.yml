@@ -1,142 +1,58 @@
-name: 'Build & Test (Linux)'
+name: 'Build & Test (Linux and macOS)'
 
+# Execution only: the comment handler or automatic PR/push workflow supplies
+# immutable source revisions and trusted path selection.
 on:
-  push:
-    branches:
-      - "main"
-      - "release/**"
-  merge_group:
-    types: [checks_requested]
-    branches: [main]
-  pull_request:
-    branches:
-      - "main"
-      - "release/**"
-    # Labels must not restart or cancel in-progress runs. Heavy jobs wait for
-    # maintainer PR approval (auto-retriggered by ci-retrigger.yml) or a manual
-    # `run-ci` label followed by re-running the existing Actions run.
-    types: [opened, synchronize, reopened]
-  workflow_dispatch: {}
+  workflow_call:
+    inputs:
+      checkout_ref:
+        type: string
+        required: true
+      base_sha:
+        type: string
+        required: true
+      run_heavy:
+        type: boolean
+        required: true
+      src:
+        type: boolean
+        required: true
+      tent:
+        type: boolean
+        required: true
+      store_rs:
+        type: boolean
+        required: true
+      macos:
+        type: boolean
+        required: true
+      docs:
+        type: boolean
+        required: true
+    outputs:
+      ordinary_result:
+        value: ${{ jobs.results.outputs.ordinary }}
+      heavy_result:
+        value: ${{ jobs.results.outputs.heavy }}
 
 permissions:
   contents: read
 
-# A branch push lets the running build finish: a full run outlasts the gap
-# between merges, so cancelling on every push left main with no completed
-# result. Newer pushes still replace the one pending run.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
-
 env:
-  # Only push/schedule builds write: PR-scoped entries are invisible to
-  # other PRs and would evict the main entries every PR reads.
-  SCCACHE_GHA_RW_MODE: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && 'READ_WRITE' || 'READ_ONLY' }}
+  # Only trusted branch pushes may update the shared compiler caches.
+  SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
 
 jobs:
   fast-checks:
     name: Fast lint, format, contract, and path checks
     runs-on: ubuntu-22.04
     timeout-minutes: 30
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      run_ci: ${{ steps.approval.outputs.run_ci }}
-      src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
-      tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
-      store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
-      docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.checkout_ref }}
         fetch-depth: 0
         persist-credentials: false
-
-    - uses: dorny/paths-filter@v3
-      if: github.event_name != 'workflow_dispatch'
-      id: filter
-      with:
-        # Queue builds compare the entire group between its recorded base and head.
-        # Branch pushes compare against the previous push on the same ref.
-        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
-        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
-        filters: |
-          src:
-            - 'mooncake-common/**'
-            - 'mooncake-conductor/**'
-            - 'mooncake-ep/**'
-            - 'mooncake-integration/**'
-            - 'mooncake-p2p-store/**'
-            - 'mooncake-pg/**'
-            - 'mooncake-reshard/**'
-            - 'mooncake-rl/**'
-            - 'mooncake-store/**'
-            - 'mooncake-transfer-engine/**'
-            - 'mooncake-wheel/**'
-            - 'python/**'
-            - 'extern/**'
-            - 'cmake/**'
-            - 'CMakeLists.txt'
-            - 'dependencies.sh'
-            - 'scripts/build_wheel.sh'
-            - 'scripts/smoke_conductor_wheel.py'
-            - 'scripts/test_installation.sh'
-            - 'scripts/run_standalone_store_e2e.sh'
-            - 'scripts/test_upsert_api.py'
-            - 'scripts/test_copy_move_api.py'
-            - 'scripts/test_drain_http_api.py'
-            - 'scripts/ci/check_wheel_typing.sh'
-            - 'scripts/ci/cmake_lld.cmake'
-            - 'scripts/ci/wheel_typing/**'
-            - 'scripts/ci/run_rpc_smoke.sh'
-            - 'scripts/ci/run_ssd_offload_smoke.sh'
-            - 'scripts/ci/run_store_api_smoke.sh'
-            - 'scripts/ci/services.sh'
-            - 'scripts/e2e/python/verify_rocm_wheel.py'
-            - 'scripts/e2e/python/verify_xpu_wheel.py'
-            - '.github/actions/**'
-            - '.github/workflows/ci.yml'
-            - '.github/workflows/_build-wheel.yaml'
-            - '.github/workflows/ci_rocm.yml'
-            - '.github/workflows/ci_xpu.yml'
-          tent:
-            - 'mooncake-transfer-engine/**'
-            - 'mooncake-store/src/transfer_task.cpp'
-            - 'mooncake-store/tests/transfer_task_test.cpp'
-            - 'mooncake-store/tests/CMakeLists.txt'
-            - 'mooncake-common/**'
-            - 'extern/**'
-            - 'cmake/**'
-            - 'CMakeLists.txt'
-            - 'dependencies.sh'
-            - 'scripts/ci/cmake_lld.cmake'
-            - 'scripts/ci/run_tent_cpu_profile.sh'
-            - 'scripts/ci/run_transfer_engine_rust_smoke.sh'
-            - 'scripts/ci/services.sh'
-            - '.github/actions/**'
-            - '.github/workflows/ci.yml'
-          store_rs:
-            - 'mooncake-store-rs/**'
-            - 'python/mooncake/store/__init__.py'
-            - 'python/mooncake/store/rs/**'
-            - 'python/tests/store/rs/**'
-            - 'mooncake-common/include/**'
-            - 'mooncake-common/FindYLT.cmake'
-            - 'mooncake-transfer-engine/include/**'
-            - 'mooncake-transfer-engine/tent/include/**'
-            - 'scripts/ci/cmake_lld.cmake'
-            - 'scripts/ci/run_store_rs_smoke.sh'
-            - 'CMakeLists.txt'
-            - 'dependencies.sh'
-            - '.github/workflows/ci.yml'
-          docs:
-            - 'docs/**'
-            - '.github/workflows/ci.yml'
-
-    - name: Check CI approval
-      id: approval
-      uses: ./.github/actions/check-approval
 
     - name: Set up Python 3.10 and 3.12
       uses: actions/setup-python@v5
@@ -156,32 +72,11 @@ jobs:
 
     - name: Resolve base ref
       env:
-        EVENT_NAME: ${{ github.event_name }}
-        PR_BASE_REF: ${{ github.base_ref }}
-        EVENT_BEFORE: ${{ github.event.before }}
-        MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        BASE_SHA: ${{ inputs.base_sha }}
       run: |
-        if [ "${EVENT_NAME}" = "pull_request" ]; then
-          # For PRs: compare against the target branch.
-          base_ref="origin/${PR_BASE_REF}"
-        elif [ "${EVENT_NAME}" = "merge_group" ]; then
-          # Include changes from every PR in the group, not just HEAD^.
-          base_ref="${MERGE_GROUP_BASE_SHA:?Missing merge group base SHA}"
-        elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-          # Manual runs have no previous push SHA.
-          base_ref="origin/${DEFAULT_BRANCH}"
-        elif [ "${EVENT_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
-          # New branch push, compare against default branch.
-          base_ref="origin/${DEFAULT_BRANCH}"
-        elif [ -n "${EVENT_BEFORE}" ]; then
-          # Normal push (single or multiple commits).
-          base_ref="${EVENT_BEFORE}"
-        else
-          base_ref="HEAD^"
-        fi
-        echo "Comparing against: ${base_ref}"
-        echo "BASE_REF=${base_ref}" >> "$GITHUB_ENV"
+        [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+        git cat-file -e "$BASE_SHA^{commit}"
+        echo "BASE_REF=$BASE_SHA" >> "$GITHUB_ENV"
       shell: bash
 
     - name: Spell Check Repo
@@ -323,13 +218,30 @@ jobs:
         fi
       shell: bash
 
+  ordinary-gate:
+    name: Ordinary CI result
+    if: always()
+    needs: [fast-checks, docs-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check ordinary jobs
+        env:
+          FAST: ${{ needs.fast-checks.result }}
+          DOCS: ${{ needs.docs-check.result }}
+          EXPECTED_DOCS: ${{ inputs.docs && 'success' || 'skipped' }}
+        run: |
+          test "$FAST" = success
+          test "$DOCS" = "$EXPECTED_DOCS"
+
   # Build the artifact tested below through the exact release wheel path. The
   # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
   build-wheel:
-    needs: [fast-checks]
-    if: &run-ci-for-source-changes needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true'
+    needs: [ordinary-gate]
+    if: &run-ci-for-source-changes inputs.run_heavy && inputs.src
     uses: ./.github/workflows/_build-wheel.yaml
     with:
+      checkout_ref: ${{ inputs.checkout_ref }}
       python-versions: '["3.10", "3.12"]'
       artifact-prefix: mooncake-wheel-ci
       version-override: 0.0.0.dev0
@@ -352,6 +264,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.checkout_ref }}
         persist-credentials: false
 
     - name: Set up Python ${{ matrix.python-version }}
@@ -529,7 +442,7 @@ jobs:
 
   unit-tests:
     name: CTest unit tests (Python 3.12)
-    needs: [fast-checks]
+    needs: [ordinary-gate]
     if: *run-ci-for-source-changes
     runs-on: ubuntu-22.04
     timeout-minutes: 120
@@ -539,6 +452,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.checkout_ref }}
         persist-credentials: false
 
     - name: Set up Python 3.12
@@ -550,6 +464,7 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
 
     - name: Cache Mooncake Store Rust Cargo artifacts
+      if: github.event_name != 'issue_comment'
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: mooncake-store/rust
@@ -673,12 +588,13 @@ jobs:
   docs-check:
     name: Check Sphinx docs build
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.docs == 'true'
+    if: inputs.docs
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.checkout_ref }}
         persist-credentials: false
 
     - name: Set up Python
@@ -696,10 +612,11 @@ jobs:
       run: make html SPHINXOPTS=-W
 
   build-wheel-cu13:
-    needs: [fast-checks]
+    needs: [ordinary-gate]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/_build-wheel.yaml
     with:
+      checkout_ref: ${{ inputs.checkout_ref }}
       variant: cuda13
       python-versions: '["3.12"]'
       artifact-prefix: mooncake-wheel-cu130
@@ -713,10 +630,11 @@ jobs:
   # arm64 default wheels use a different transport set (USE_MNNVL) than
   # x86_64 (USE_INTRA_NVLINK), so build one here instead of only at release.
   build-wheel-cu13-arm64:
-    needs: [fast-checks]
+    needs: [ordinary-gate]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/_build-wheel.yaml
     with:
+      checkout_ref: ${{ inputs.checkout_ref }}
       variant: cuda13
       architecture: arm64
       python-versions: '["3.12"]'
@@ -724,23 +642,25 @@ jobs:
       version-override: 0.0.0.dev0
 
   build-wheel-rocm:
-    needs: [fast-checks]
+    needs: [ordinary-gate]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_rocm.yml
     with:
+      checkout_ref: ${{ inputs.checkout_ref }}
       # PR CI validates ROCm C++/HIP compilation, wheel repair, and smoke
       # import once on Python 3.12; e2e-ci.yml and nightly.yml build 3.10 & 3.12.
       python_versions: '["3.12"]'
-    secrets: inherit
 
   build-wheel-xpu:
-    needs: [fast-checks]
+    needs: [ordinary-gate]
     if: *run-ci-for-source-changes
     uses: ./.github/workflows/ci_xpu.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
 
   tent-ci:
-    needs: [fast-checks]
-    if: needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true'
+    needs: [ordinary-gate]
+    if: inputs.run_heavy && inputs.tent
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -765,6 +685,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.checkout_ref }}
         persist-credentials: false
 
     - name: Free up disk space
@@ -795,6 +716,7 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
 
     - name: Cache Transfer Engine Rust Cargo artifacts
+      if: github.event_name != 'issue_comment'
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: mooncake-transfer-engine/rust
@@ -930,8 +852,8 @@ jobs:
 
   store-rs-ci:
     name: Store-RS Classic TE smoke
-    needs: [fast-checks]
-    if: needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true'
+    needs: [ordinary-gate]
+    if: inputs.run_heavy && inputs.store_rs
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -949,6 +871,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        ref: ${{ inputs.checkout_ref }}
         persist-credentials: false
 
     - name: Set up Python 3.12
@@ -972,6 +895,7 @@ jobs:
       run: cargo fmt --all --manifest-path mooncake-store-rs/Cargo.toml -- --check
 
     - name: Cache Store-RS Cargo artifacts
+      if: github.event_name != 'issue_comment'
       uses: Swatinem/rust-cache@v2
       with:
         workspaces: |
@@ -1052,12 +976,67 @@ jobs:
       shell: bash
       run: ${SCCACHE_PATH} --show-stats
 
+  # Only mooncake_master builds on macOS today (no RDMA/NUMA), so this job
+  # guards that target from Linux-only regressions.
+  build-master-macos:
+    name: Build mooncake_master (macOS)
+    needs: [ordinary-gate]
+    if: inputs.run_heavy && inputs.macos
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      BREW_PACKAGES: >-
+        ninja boost fmt gflags glog jsoncpp msgpack-cxx yaml-cpp xxhash zstd
+        openssl@3
+
+    steps:
+    # extern/pybind11 is required at configure time. Linux CI gets it from
+    # dependencies.sh, which this job does not run.
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ inputs.checkout_ref }}
+        persist-credentials: false
+        submodules: recursive
+
+    # Cache downloaded bottles only. ImageVersion changes with the runner
+    # image, which also pins the formula versions (auto-update is off).
+    - name: Cache Homebrew downloads
+      if: github.event_name != 'issue_comment'
+      uses: actions/cache@v4
+      with:
+        path: ~/Library/Caches/Homebrew/downloads
+        key: brew-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ env.BREW_PACKAGES }}
+        restore-keys: |
+          brew-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-
+          brew-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install dependencies
+      run: brew install $BREW_PACKAGES
+      shell: bash
+
+    - name: Configure
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_UNIT_TESTS=OFF \
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_BENCHMARK=OFF
+      shell: bash
+
+    - name: Build mooncake_master
+      run: cmake --build build --target mooncake_master --parallel "$(sysctl -n hw.ncpu)"
+      shell: bash
+
+    - name: Smoke test
+      run: ./build/mooncake-store/src/mooncake_master --version
+      shell: bash
+
   ci-gate:
     name: CI Gate
-    # A cancelled branch push run reports no result rather than a failed gate.
-    # Everywhere else the gate must fail: a skipped gate would satisfy the
-    # required check for a PR head whose run was cancelled.
-    if: ${{ (github.event_name != 'push' && always()) || !cancelled() }}
+    if: always()
     needs:
       - fast-checks
       - docs-check
@@ -1070,6 +1049,8 @@ jobs:
       - build-wheel-xpu
       - tent-ci
       - store-rs-ci
+      - build-master-macos
+      - ordinary-gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1078,38 +1059,20 @@ jobs:
       - name: Check unconditional jobs
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-          PASSED: ${{ needs.fast-checks.result == 'success' }}
+          PASSED: ${{ needs.ordinary-gate.result == 'success' }}
         run: |
           echo "$NEEDS_JSON"
           test "$PASSED" = true
 
       - name: Check documentation job
         env:
-          EXPECTED: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
+          EXPECTED: ${{ inputs.docs && 'success' || 'skipped' }}
           RESULT: ${{ needs.docs-check.result }}
         run: test "$RESULT" = "$EXPECTED"
 
-      - name: Require approval for heavy CI
-        env:
-          RUN_CI: ${{ needs.fast-checks.outputs.run_ci }}
-          NEEDS_HEAVY_CI: >-
-            ${{ needs.fast-checks.outputs.src == 'true' ||
-                needs.fast-checks.outputs.tent == 'true' ||
-                needs.fast-checks.outputs.store_rs == 'true' }}
-        run: |
-          if [ "$NEEDS_HEAVY_CI" = "true" ] && [ "$RUN_CI" != "true" ]; then
-            echo "::notice::Fast checks passed. Full CI will run automatically after a maintainer approves this PR (or after adding the 'run-ci' label and re-running jobs)."
-            {
-              echo "### Waiting for Maintainer Approval"
-              echo ""
-              echo "All fast checks passed. Heavy build and test jobs will run automatically after a maintainer approves this PR. To run them before approval, add the \`run-ci\` label and select **Re-run jobs** on this workflow run (or push a new commit)."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
       - name: Check source jobs
         env:
-          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true') && 'success' || 'skipped' }}
+          EXPECTED: ${{ (inputs.run_heavy && inputs.src) && 'success' || 'skipped' }}
           RESULTS: >-
             ${{ needs.build-wheel.result }}
             ${{ needs.unit-tests.result }}
@@ -1125,12 +1088,36 @@ jobs:
 
       - name: Check TENT jobs
         env:
-          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true') && 'success' || 'skipped' }}
+          EXPECTED: ${{ (inputs.run_heavy && inputs.tent) && 'success' || 'skipped' }}
           RESULT: ${{ needs.tent-ci.result }}
         run: test "$RESULT" = "$EXPECTED"
 
       - name: Check Store-RS job
         env:
-          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true') && 'success' || 'skipped' }}
+          EXPECTED: ${{ (inputs.run_heavy && inputs.store_rs) && 'success' || 'skipped' }}
           RESULT: ${{ needs.store-rs-ci.result }}
         run: test "$RESULT" = "$EXPECTED"
+
+      - name: Check macOS build job
+        env:
+          EXPECTED: ${{ (inputs.run_heavy && inputs.macos) && 'success' || 'skipped' }}
+          RESULT: ${{ needs.build-master-macos.result }}
+        run: test "$RESULT" = "$EXPECTED"
+
+  results:
+    if: always()
+    needs: [ordinary-gate, ci-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ordinary: ${{ steps.results.outputs.ordinary }}
+      heavy: ${{ steps.results.outputs.heavy }}
+    steps:
+      - name: Export job conclusions for the trusted reporter
+        id: results
+        env:
+          ORDINARY: ${{ needs.ordinary-gate.result }}
+          HEAVY: ${{ needs.ci-gate.result }}
+        run: |
+          echo "ordinary=$ORDINARY" >> "$GITHUB_OUTPUT"
+          echo "heavy=$HEAVY" >> "$GITHUB_OUTPUT"
