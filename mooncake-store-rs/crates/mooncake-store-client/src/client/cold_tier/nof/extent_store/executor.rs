@@ -1,11 +1,12 @@
 //! Mooncake-managed ExtentStore executor for NVMe-oF targets.
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use mooncake_store_core::{Result, StoreError};
 
@@ -48,6 +49,19 @@ impl ExtentStoreExecutorConfig {
 
 struct AllocatorState {
     free: FreeSpanSet,
+    releasing: BTreeMap<u64, ExtentRelease>,
+}
+
+struct ExtentRelease {
+    record_len: u64,
+    waiters: usize,
+    outcome: Option<ExtentReleaseOutcome>,
+}
+
+#[derive(Clone)]
+enum ExtentReleaseOutcome {
+    Done,
+    Failed(String),
 }
 
 /// Block I/O surface required by the managed ExtentStore executor.
@@ -69,6 +83,7 @@ pub struct ExtentStoreExecutor {
     config: ExtentStoreExecutorConfig,
     limits: NofManagedLimits,
     state: Mutex<AllocatorState>,
+    release_cv: Condvar,
     buffer_pool: Arc<ExtentStoreBufferPool>,
 }
 
@@ -86,7 +101,9 @@ impl ExtentStoreExecutor {
             .validate()?,
             state: Mutex::new(AllocatorState {
                 free: FreeSpanSet::from_range(config.start_offset, free_len),
+                releasing: BTreeMap::new(),
             }),
+            release_cv: Condvar::new(),
             buffer_pool: ExtentStoreBufferPool::new_untracked(buffer_pool_bytes),
             config,
         })
@@ -233,26 +250,225 @@ impl ExtentStoreExecutor {
     }
 
     fn release_one(&self, request: &NofManagedReadRequest) -> Result<()> {
-        let locator =
-            self.validate_locator(locator_from_managed(&request.locator)?, request.length)?;
+        self.release_many(std::slice::from_ref(request))
+            .pop()
+            .unwrap_or_else(|| {
+                Err(StoreError::InvalidState(
+                    "managed ExtentStore release produced no result".to_string(),
+                ))
+            })
+    }
+
+    /// Releases a batch with one tombstone write per record and a single flush
+    /// for the whole batch. A physical extent stays allocated until every
+    /// release that claimed it has finished, so a second release cannot write
+    /// a tombstone after the extent has been reused.
+    fn release_many(&self, requests: &[NofManagedReadRequest]) -> Vec<Result<()>> {
+        let mut results: Vec<Result<()>> = requests.iter().map(|_| Ok(())).collect();
+        let mut leaders = Vec::with_capacity(requests.len());
+        let mut followers = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            let locator = match locator_from_managed(&request.locator)
+                .and_then(|locator| self.validate_locator(locator, request.length))
+            {
+                Ok(locator) => locator,
+                Err(error) => {
+                    results[index] = Err(error);
+                    continue;
+                }
+            };
+            let mut state = self.state.lock();
+            if state.free.contains(locator.offset, locator.record_len) {
+                continue;
+            }
+            if state.free.overlaps(locator.offset, locator.record_len)
+                || release_overlaps_other(&state, locator.offset, locator.record_len)
+            {
+                results[index] = Err(StoreError::InvalidState(
+                    "managed ExtentStore release overlaps an existing free range".to_string(),
+                ));
+                continue;
+            }
+            if let Some(existing) = state.releasing.get_mut(&locator.offset) {
+                if existing.record_len != locator.record_len {
+                    results[index] = Err(StoreError::InvalidState(
+                        "managed ExtentStore release overlaps an existing free range".to_string(),
+                    ));
+                    continue;
+                }
+                match existing.waiters.checked_add(1) {
+                    Some(waiters) => existing.waiters = waiters,
+                    None => {
+                        results[index] = Err(StoreError::InvalidState(
+                            "managed ExtentStore release waiters overflow".to_string(),
+                        ));
+                        continue;
+                    }
+                }
+                followers.push((index, locator));
+                continue;
+            }
+            state.releasing.insert(
+                locator.offset,
+                ExtentRelease {
+                    record_len: locator.record_len,
+                    waiters: 1,
+                    outcome: None,
+                },
+            );
+            leaders.push((index, locator));
+        }
+
+        if !leaders.is_empty() {
+            // One zero-filled sector is enough to make a record header
+            // unparsable; the rest of the slot stays owned by the allocator
+            // and is overwritten when the extent is reused.
+            match usize::try_from(self.device.sector_size())
+                .ok()
+                .and_then(|len| self.buffer_pool.lease(len).ok())
+            {
+                Some(mut tombstone) => {
+                    tombstone.fill(0);
+                    let mut invalidated = 0usize;
+                    for (index, locator) in &leaders {
+                        match self.device.write_all(locator.offset, &tombstone) {
+                            Ok(()) => invalidated += 1,
+                            Err(error) => results[*index] = Err(error),
+                        }
+                    }
+                    if invalidated > 0 {
+                        if let Err(error) = self.device.flush() {
+                            let message =
+                                format!("managed ExtentStore release flush failed: {error}");
+                            for (index, _) in &leaders {
+                                if results[*index].is_ok() {
+                                    results[*index] = Err(StoreError::Transport(message.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for (index, _) in &leaders {
+                        results[*index] = Err(StoreError::InvalidState(
+                            "managed ExtentStore tombstone buffer is unavailable".to_string(),
+                        ));
+                    }
+                }
+            }
+            self.finish_release_leaders(&leaders, &mut results);
+        }
+        self.finish_release_followers(&followers, &mut results);
+        results
+    }
+
+    fn finish_release_leaders(
+        &self,
+        leaders: &[(usize, ExtentStoreLocator)],
+        results: &mut [Result<()>],
+    ) {
         let mut state = self.state.lock();
-        if state.free.contains(locator.offset, locator.record_len) {
-            return Ok(());
+        for (index, locator) in leaders {
+            let outcome = extent_release_outcome(&results[*index]);
+            let Some(entry) = state.releasing.get_mut(&locator.offset) else {
+                continue;
+            };
+            entry.outcome = Some(outcome);
+            entry.waiters = entry.waiters.saturating_sub(1);
+            if entry.waiters == 0 {
+                if results[*index].is_ok() {
+                    if let Err(error) = insert_released_extent(&mut state, locator) {
+                        results[*index] = Err(error);
+                    }
+                }
+                state.releasing.remove(&locator.offset);
+            }
         }
-        if state.free.overlaps(locator.offset, locator.record_len) {
-            return Err(StoreError::InvalidState(
-                "managed ExtentStore release overlaps an existing free range".to_string(),
-            ));
+        self.release_cv.notify_all();
+    }
+
+    fn finish_release_followers(
+        &self,
+        followers: &[(usize, ExtentStoreLocator)],
+        results: &mut [Result<()>],
+    ) {
+        for (index, locator) in followers {
+            let mut state = self.state.lock();
+            loop {
+                let Some(entry) = state.releasing.get_mut(&locator.offset) else {
+                    if !state.free.contains(locator.offset, locator.record_len) {
+                        results[*index] = Err(StoreError::InvalidState(
+                            "managed ExtentStore release lost its in-flight claim".to_string(),
+                        ));
+                    }
+                    break;
+                };
+                if entry.outcome.is_none() {
+                    self.release_cv.wait(&mut state);
+                    continue;
+                }
+                let outcome = entry.outcome.clone().unwrap_or_else(|| {
+                    ExtentReleaseOutcome::Failed(
+                        "managed ExtentStore release finished without an outcome".to_string(),
+                    )
+                });
+                entry.waiters = entry.waiters.saturating_sub(1);
+                if entry.waiters == 0 {
+                    if matches!(outcome, ExtentReleaseOutcome::Done) {
+                        if let Err(error) = insert_released_extent(&mut state, locator) {
+                            results[*index] = Err(error);
+                            state.releasing.remove(&locator.offset);
+                            self.release_cv.notify_all();
+                            break;
+                        }
+                    }
+                    state.releasing.remove(&locator.offset);
+                    self.release_cv.notify_all();
+                }
+                if results[*index].is_ok() {
+                    results[*index] = result_from_release_outcome(&outcome);
+                }
+                break;
+            }
         }
-        let tombstone_len = usize::try_from(self.config.alignment).map_err(|_| {
-            StoreError::InvalidState("managed ExtentStore alignment is too large".to_string())
-        })?;
-        let mut tombstone = self.buffer_pool.lease(tombstone_len)?;
-        tombstone.fill(0);
-        self.device.write_all(locator.offset, &tombstone)?;
-        self.device.flush()?;
-        state.free.insert(locator.offset, locator.record_len);
-        Ok(())
+    }
+}
+
+fn release_overlaps_other(state: &AllocatorState, offset: u64, record_len: u64) -> bool {
+    let end = offset.saturating_add(record_len);
+    state.releasing.iter().any(|(other_offset, release)| {
+        if *other_offset == offset {
+            return false;
+        }
+        let other_end = other_offset.saturating_add(release.record_len);
+        offset < other_end && *other_offset < end
+    })
+}
+
+fn insert_released_extent(state: &mut AllocatorState, locator: &ExtentStoreLocator) -> Result<()> {
+    if state.free.contains(locator.offset, locator.record_len) {
+        return Ok(());
+    }
+    if state.free.overlaps(locator.offset, locator.record_len) {
+        return Err(StoreError::InvalidState(
+            "managed ExtentStore release overlaps an existing free range".to_string(),
+        ));
+    }
+    state.free.insert(locator.offset, locator.record_len);
+    Ok(())
+}
+
+fn extent_release_outcome(result: &Result<()>) -> ExtentReleaseOutcome {
+    match result {
+        Ok(()) => ExtentReleaseOutcome::Done,
+        Err(error) => ExtentReleaseOutcome::Failed(error.to_string()),
+    }
+}
+
+fn result_from_release_outcome(outcome: &ExtentReleaseOutcome) -> Result<()> {
+    match outcome {
+        ExtentReleaseOutcome::Done => Ok(()),
+        ExtentReleaseOutcome::Failed(error) => Err(StoreError::Transport(error.clone())),
     }
 }
 
@@ -333,10 +549,7 @@ impl NofManagedAllocator for ExtentStoreExecutor {
     }
 
     fn release_batch(&self, requests: &[NofManagedReadRequest]) -> Vec<Result<()>> {
-        requests
-            .iter()
-            .map(|request| self.release_one(request))
-            .collect()
+        self.release_many(requests)
     }
 }
 
@@ -875,6 +1088,7 @@ mod tests {
     use super::*;
     use crate::client::cold_tier::nof::managed::NofManagedRouteIdentity;
     use mooncake_store_core::{ObjectKey, RouteVersion};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const SECTOR: u32 = 512;
     const DEVICE_BYTES: u64 = 64 * 1024;
@@ -882,6 +1096,10 @@ mod tests {
     struct FakeBlockIo {
         data: Mutex<Vec<u8>>,
         writes: Mutex<Vec<(u64, usize)>>,
+        flushes: AtomicUsize,
+        fail_flush: AtomicBool,
+        block_writes: AtomicBool,
+        blocked_writes: AtomicUsize,
     }
 
     impl FakeBlockIo {
@@ -889,7 +1107,19 @@ mod tests {
             Self {
                 data: Mutex::new(vec![0u8; DEVICE_BYTES as usize]),
                 writes: Mutex::new(Vec::new()),
+                flushes: AtomicUsize::new(0),
+                fail_flush: AtomicBool::new(false),
+                block_writes: AtomicBool::new(false),
+                blocked_writes: AtomicUsize::new(0),
             }
+        }
+
+        fn writes(&self) -> Vec<(u64, usize)> {
+            self.writes.lock().clone()
+        }
+
+        fn flushes(&self) -> usize {
+            self.flushes.load(Ordering::Relaxed)
         }
 
         fn last_write(&self) -> (u64, usize) {
@@ -913,6 +1143,12 @@ mod tests {
         fn write_all(&self, offset: u64, src: &[u8]) -> Result<()> {
             assert!(offset.is_multiple_of(u64::from(SECTOR)));
             assert!(src.len().is_multiple_of(SECTOR as usize));
+            if self.block_writes.load(Ordering::SeqCst) {
+                self.blocked_writes.fetch_add(1, Ordering::SeqCst);
+                while self.block_writes.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             self.writes.lock().push((offset, src.len()));
             let start = usize::try_from(offset).unwrap();
             self.data.lock()[start..start + src.len()].copy_from_slice(src);
@@ -926,6 +1162,10 @@ mod tests {
         }
 
         fn flush(&self) -> Result<()> {
+            if self.fail_flush.load(Ordering::Relaxed) {
+                return Err(StoreError::Transport("fake flush failure".to_string()));
+            }
+            self.flushes.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
 
@@ -998,6 +1238,149 @@ mod tests {
             .get_batch(&[request])
             .pop()
             .expect("one read result")
+    }
+
+    fn release(executor: &ExtentStoreExecutor, locators: &[ExtentStoreLocator]) -> Vec<Result<()>> {
+        let requests = locators
+            .iter()
+            .map(|locator| NofManagedReadRequest {
+                locator: locator_to_managed(*locator).unwrap(),
+                length: locator.value_len,
+                checksum: None,
+            })
+            .collect::<Vec<_>>();
+        executor.release_batch(&requests)
+    }
+
+    #[test]
+    fn release_batch_writes_one_tombstone_sector_per_record_and_flushes_once() {
+        let device = Arc::new(FakeBlockIo::new());
+        let executor = executor(&device);
+        let values = [vec![7u8; 1024], vec![8u8; 2048], vec![9u8; 512]];
+        let locators = values
+            .iter()
+            .map(|value| {
+                let locator = allocate(&executor, value.len() as u64);
+                put(&executor, &locator, value);
+                locator
+            })
+            .collect::<Vec<_>>();
+        device.writes.lock().clear();
+
+        let results = release(&executor, &locators);
+        assert!(results.into_iter().all(|result| result.is_ok()));
+
+        let writes = device.writes();
+        assert_eq!(writes.len(), locators.len());
+        for (write, locator) in writes.iter().zip(locators.iter()) {
+            assert_eq!(write.0, locator.offset);
+            assert_eq!(write.1, SECTOR as usize);
+        }
+        assert_eq!(device.flushes(), 1);
+        for locator in &locators {
+            assert!(matches!(
+                read(&executor, locator),
+                Err(StoreError::NotFound(_))
+            ));
+        }
+        let state = executor.state.lock();
+        for locator in &locators {
+            assert!(state.free.contains(locator.offset, locator.record_len));
+        }
+    }
+
+    #[test]
+    fn failed_flush_keeps_the_extents_allocated() {
+        let device = Arc::new(FakeBlockIo::new());
+        let executor = executor(&device);
+        let value = vec![5u8; 1024];
+        let locator = allocate(&executor, value.len() as u64);
+        put(&executor, &locator, &value);
+        device.fail_flush.store(true, Ordering::Relaxed);
+
+        let results = release(&executor, &[locator]);
+        assert!(results.into_iter().all(|result| result.is_err()));
+        let state = executor.state.lock();
+        assert!(!state.free.contains(locator.offset, locator.record_len));
+    }
+
+    #[test]
+    fn concurrent_release_of_one_extent_tombstones_once_and_defers_reuse() {
+        let device = Arc::new(FakeBlockIo::new());
+        let executor = Arc::new(executor(&device));
+        let value = vec![7u8; 1024];
+        let locator = allocate(&executor, value.len() as u64);
+        put(&executor, &locator, &value);
+        device.writes.lock().clear();
+        device.block_writes.store(true, Ordering::SeqCst);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let executor = Arc::clone(&executor);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                release(&executor, &[locator])
+            }));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while executor
+            .state
+            .lock()
+            .releasing
+            .get(&locator.offset)
+            .map(|release| release.waiters)
+            .unwrap_or(0)
+            < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second release did not join the in-flight release"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            device.blocked_writes.load(Ordering::SeqCst),
+            1,
+            "the joined release must not write a second tombstone"
+        );
+        assert!(
+            !executor
+                .state
+                .lock()
+                .free
+                .contains(locator.offset, locator.record_len),
+            "the extent must stay allocated while a release is still in flight"
+        );
+        device.block_writes.store(false, Ordering::SeqCst);
+
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("release thread should finish"))
+            .collect::<Vec<_>>();
+        assert!(results.iter().all(|result| result[0].is_ok()));
+        assert_eq!(device.writes().len(), 1);
+        assert_eq!(device.flushes(), 1);
+        assert!(executor
+            .state
+            .lock()
+            .free
+            .contains(locator.offset, locator.record_len));
+
+        device.writes.lock().clear();
+        let again = release(&executor, &[locator]);
+        assert!(again.into_iter().all(|result| result.is_ok()));
+        assert!(
+            device.writes().is_empty(),
+            "an already-freed extent must not be tombstoned again"
+        );
+
+        let replacement = vec![9u8; 1024];
+        let reused = allocate(&executor, replacement.len() as u64);
+        assert_eq!(reused.offset, locator.offset);
+        put(&executor, &reused, &replacement);
+        assert_eq!(read(&executor, &reused).unwrap().unwrap(), replacement);
     }
 
     #[test]

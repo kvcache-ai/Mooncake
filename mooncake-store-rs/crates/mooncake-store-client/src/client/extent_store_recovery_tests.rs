@@ -303,6 +303,178 @@
     }
 
     #[test]
+    fn extent_store_concurrent_deletes_group_commit_and_recover() {
+        let root = test_extent_store_root("delete-group-commit");
+        let payload = vec![0x5au8; 128];
+        let delete_count = 32;
+        let engine = Arc::new(
+            ExtentStoreEngine::new_with_segment_size(
+                root.path(),
+                EXTENT_STORE_ALIGNMENT * (delete_count as u64 + 2),
+            )
+            .expect("extent store should start"),
+        );
+        let locators = (0..delete_count)
+            .map(|index| {
+                engine
+                    .put(&format!("logical/group-delete/{index}"), &payload)
+                    .expect("extent store write should succeed")
+            })
+            .collect::<Vec<_>>();
+        let journal = engine.inner.lock().delete_journal.clone();
+        journal.state.lock().commit_delay = std::time::Duration::from_millis(250);
+
+        let barrier = Arc::new(std::sync::Barrier::new(delete_count));
+        let handles = locators
+            .clone()
+            .into_iter()
+            .map(|locator| {
+                let engine = Arc::clone(&engine);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    engine.delete(&locator)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_pending = false;
+        loop {
+            let pending = journal.state.lock().pending.len();
+            saw_pending |= pending > 0;
+            if pending == delete_count {
+                journal.commit_cv.notify_all();
+            }
+            if saw_pending && pending == 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "concurrent deletes did not reach the journal batch"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for handle in handles {
+            assert!(handle.join().expect("delete thread should finish").expect("delete should succeed"));
+        }
+        let batches = journal.state.lock().committed_batch_sizes.clone();
+        assert_eq!(batches.iter().sum::<usize>(), delete_count);
+        assert!(
+            batches.iter().any(|size| *size > 1),
+            "concurrent deletes should share a journal commit"
+        );
+        assert!(
+            engine.inner.lock().pending_deletes.is_empty(),
+            "concurrent deletes should release every pending extent"
+        );
+        drop(journal);
+        drop(engine);
+
+        let recovered = ExtentStoreEngine::new_with_segment_size(
+            root.path(),
+            EXTENT_STORE_ALIGNMENT * (delete_count as u64 + 2),
+        )
+        .expect("extent store should restart after concurrent deletes");
+        for locator in locators {
+            assert!(
+                recovered.get(&locator, payload.len() as u64).is_err(),
+                "recovered delete journal must suppress the object"
+            );
+        }
+    }
+
+    #[test]
+    fn extent_store_delete_journal_failure_is_not_acknowledged_later() {
+        let root = test_extent_store_root("delete-journal-terminal-failure");
+        let payload = b"keep-after-journal-failure".to_vec();
+        let engine = Arc::new(
+            ExtentStoreEngine::new_with_segment_size(root.path(), EXTENT_STORE_ALIGNMENT * 8)
+                .expect("extent store should start"),
+        );
+        let first = engine
+            .put("logical/journal-fail/first", &payload)
+            .expect("first write should succeed");
+        let second = engine
+            .put("logical/journal-fail/second", &payload)
+            .expect("second write should succeed");
+        let third = engine
+            .put("logical/journal-fail/third", &payload)
+            .expect("third write should succeed");
+        let journal = engine.inner.lock().delete_journal.clone();
+        {
+            let mut state = journal.state.lock();
+            state.commit_delay = std::time::Duration::from_millis(1000);
+            state.fail_next_persists = 1;
+        }
+
+        let leader_engine = Arc::clone(&engine);
+        let leader_locator = first.clone();
+        let leader = std::thread::spawn(move || leader_engine.delete(&leader_locator));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while journal.state.lock().pending.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader delete did not reach the journal"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let waiter_engine = Arc::clone(&engine);
+        let waiter_locator = second.clone();
+        let waiter = std::thread::spawn(move || waiter_engine.delete(&waiter_locator));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while journal.state.lock().pending.len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued delete did not join the failed journal batch"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let leader_result = leader.join().expect("leader delete should finish");
+        let waiter_result = waiter.join().expect("waiter delete should finish");
+        assert!(
+            leader_result.is_err(),
+            "failed journal commit must not be reported as durable: {leader_result:?}"
+        );
+        assert!(
+            waiter_result.is_err(),
+            "a delete discarded by the failed commit must not succeed: {waiter_result:?}"
+        );
+        let later = engine.delete(&third);
+        assert!(
+            later.is_err(),
+            "a later commit must not run after journal persistence fails: {later:?}"
+        );
+
+        {
+            let state = journal.state.lock();
+            assert!(
+                state.committed_batch_sizes.is_empty(),
+                "failed persistence must not count as a committed batch"
+            );
+            assert_eq!(state.durable_sequence, 0);
+            assert!(state.terminal_error.is_some());
+            assert!(state.pending.is_empty());
+        }
+        assert_eq!(
+            std::fs::metadata(delete_journal_path(root.path()))
+                .expect("delete journal should exist")
+                .len(),
+            0,
+            "the failed batch must not leave a durable delete record"
+        );
+        for locator in [&first, &second, &third] {
+            let value = engine
+                .get(locator, payload.len() as u64)
+                .expect("read should stay available")
+                .expect("object must remain after the failed delete");
+            assert_eq!(value, payload);
+        }
+    }
+
+    #[test]
     fn extent_store_recovery_removes_fully_dead_sealed_segment() {
         let root = test_extent_store_root("delete-sealed-restart");
         let segment_size = EXTENT_STORE_ALIGNMENT * 2;
