@@ -1118,8 +1118,13 @@ struct ExtentStoreDeleteJournalState {
     durable_sequence: u64,
     failed_through_sequence: u64,
     last_error: Option<String>,
+    /// Sticky failure. A later successful batch must not move the durable
+    /// watermark past sequences whose records were discarded.
+    terminal_error: Option<String>,
     flushing: bool,
     commit_delay: std::time::Duration,
+    #[cfg(test)]
+    fail_next_persists: u32,
     #[cfg(test)]
     committed_batch_sizes: Vec<usize>,
 }
