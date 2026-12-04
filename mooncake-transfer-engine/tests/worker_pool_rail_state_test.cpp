@@ -132,11 +132,11 @@ class WorkerPoolTestPeer {
         size_t admitted = 0;
         for (int owner = 0; owner < pool.worker_count_; ++owner) {
             for (auto &entry : pool.worker_slice_queue_[owner]) {
-                pool.adaptive_congestion_control_.prepare(entry.second,
-                                                          entry.first);
-                admitted +=
-                    pool.adaptive_congestion_control_.gate(entry.second);
-                for (auto *slice : entry.second)
+                RdmaPendingSlices slices(entry.second.begin(),
+                                         entry.second.end());
+                pool.adaptive_congestion_control_.prepare(slices, entry.first);
+                admitted += pool.adaptive_congestion_control_.gate(slices);
+                for (auto *slice : slices)
                     pool.adaptive_congestion_control_.releaseUnposted(slice);
             }
             pool.worker_slice_queue_[owner].clear();
