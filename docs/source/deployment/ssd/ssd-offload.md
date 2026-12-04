@@ -173,11 +173,11 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 | `MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS` | `500` | How long the directory-scan result is cached before re-scanning, to bound the cost of the physical-usage check. `<= 0` scans on every check. |
 | `MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS` | `10` | Interval between passes that reclaim buckets of objects the master removed; `0` disables reclaim. See {ref}`Reclaim of removed objects <ssd-offload-reclaim>` |
 | `MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS` | `120` | Target time for the passes to check every stored key against the master once. A lap takes longer when passes hit their time limit. |
-| `MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ` | `false` | Enable bounded local streaming CPU restores on `bucket_storage_backend` when the requesting client owns the `LOCAL_DISK` replica |
-| `MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES` | `1048576` (1 MiB) | Per-slot staging size (`1 B–64 MiB`) when local streaming read is enabled |
-| `MOONCAKE_OFFLOAD_STREAM_SLOTS` | `4` | Reusable staging slot count (`1–64`); `slots * normalized_slot_bytes` must fit in the 4 KiB-aligned staging arena |
+| `MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ` | `false` | Enable bounded local streaming CPU restores on `bucket_storage_backend` when the requesting client owns the `LOCAL_DISK` replica (falls back to `false` with an error log if environment streaming limits are invalid) |
+| `MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES` | `1048576` (1 MiB) | Maximum per-slot staging size (`1 B–64 MiB`) when local streaming read is enabled; smaller reads allocate `min(slot_bytes, max_chunk_bytes)` |
+| `MOONCAKE_OFFLOAD_STREAM_SLOTS` | `4` | Reusable staging slot count (`1–64`); `slots * normalized_slot_bytes` must fit in `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` |
 | `MOONCAKE_OFFLOAD_STREAM_READ_THREADS` | `4` | Lazily created `pread` worker threads (`1–64`, must be `<= MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING`) for local streaming reads |
-| `MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING` | `64` | Upper bound (`slots–65536`) on accepted streaming read tasks and unique open bucket file leases |
+| `MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING` | `64` | Upper bound (`slots–65536`) on accepted streaming read tasks and unique open bucket file descriptors |
 
 LRU is the default both for environment-based configuration and for a directly
 constructed `BucketBackendConfig`. Set the policy to `fifo` to retain creation-order

@@ -369,5 +369,84 @@ TEST(SsdReadPipeline, RestoresRealFileAcrossSlicesWithOutOfOrderCompletions) {
     EXPECT_EQ(second[6007], std::byte{0});
 }
 
+TEST(SsdReadPlan, CoalescesSameSourceSmallObjectsAndCatchesShortCoalescedRead) {
+    // 1000 x 16 KiB objects in the same bucket with 24-byte key-header gaps,
+    // presented in scrambled hash order, coalesce into 16 <= 1 MiB chunks.
+    constexpr size_t kObjectCount = 1000;
+    constexpr size_t kObjectBytes = 16 * 1024;
+    constexpr size_t kKeyHeaderGap = 24;
+    constexpr size_t kSlotBytes = 1024 * 1024;
+
+    ReadPlan batch_plan;
+    batch_plan.slot_bytes = kSlotBytes;
+    batch_plan.alignment = 1;
+    std::vector<size_t> chunk_sources;
+    batch_plan.chunks.reserve(kObjectCount);
+    chunk_sources.reserve(kObjectCount);
+
+    for (size_t step = 0; step < kObjectCount; ++step) {
+        // Scramble iteration order via a coprime stride mod 1000.
+        const size_t idx = (step * 397 + 17) % kObjectCount;
+        const uint64_t value_offset =
+            idx * (kObjectBytes + kKeyHeaderGap) + kKeyHeaderGap;
+        auto sub = BuildReadPlan({kObjectBytes,
+                                  value_offset,
+                                  0,
+                                  {Destination(0, kObjectBytes, idx)}},
+                                 {kSlotBytes, 1, 8, 8});
+        ASSERT_EQ(sub.error, Error::kOk);
+        ASSERT_EQ(sub.plan.chunks.size(), 1u);
+        batch_plan.payload_bytes += sub.plan.payload_bytes;
+        batch_plan.io_bytes += sub.plan.io_bytes;
+        batch_plan.chunks.push_back(std::move(sub.plan.chunks[0]));
+        chunk_sources.push_back(0);
+    }
+
+    ASSERT_EQ(CoalesceReadPlan(batch_plan, chunk_sources), Error::kOk);
+    EXPECT_EQ(batch_plan.chunks.size(), 16u);
+    EXPECT_EQ(chunk_sources.size(), 16u);
+    EXPECT_EQ(batch_plan.payload_bytes, kObjectCount * kObjectBytes);
+
+    // Distinct sources or gaps > kDefaultMaxCoalesceGapBytes do not merge, and
+    // a short read truncating the second coalesced fragment fails ReadDrained.
+    ReadPlan two_obj_plan;
+    two_obj_plan.slot_bytes = 4096;
+    two_obj_plan.alignment = 1;
+    auto a = BuildReadPlan({1000, 32, 0, {Destination(0, 1000, 0)}},
+                           {4096, 1, 8, 8});
+    auto b = BuildReadPlan({1000, 1064, 0, {Destination(0, 1000, 1)}},
+                           {4096, 1, 8, 8});
+    auto c = BuildReadPlan({1000, 32, 0, {Destination(0, 1000, 2)}},
+                           {4096, 1, 8, 8});
+    ASSERT_EQ(a.error, Error::kOk);
+    ASSERT_EQ(b.error, Error::kOk);
+    ASSERT_EQ(c.error, Error::kOk);
+    two_obj_plan.payload_bytes = 3000;
+    two_obj_plan.io_bytes = 3000;
+    two_obj_plan.chunks = {b.plan.chunks[0], c.plan.chunks[0],
+                           a.plan.chunks[0]};
+    std::vector<size_t> two_sources = {0, 1, 0};
+    ASSERT_EQ(CoalesceReadPlan(two_obj_plan, two_sources), Error::kOk);
+    ASSERT_EQ(two_obj_plan.chunks.size(), 2u);
+    EXPECT_EQ(two_sources, (std::vector<size_t>{0, 1}));
+    // Coalesced chunk 0 spans [32, 2064) -> read_bytes = 2032, payload = 2000.
+    EXPECT_EQ(two_obj_plan.chunks[0].read_bytes, 2032u);
+    EXPECT_EQ(two_obj_plan.chunks[0].payload_bytes, 2000u);
+
+    Arena arena;
+    RecordingDriver driver;
+    ReadPipeline pipeline(std::move(two_obj_plan), arena.Buffers(), driver);
+    ASSERT_EQ(pipeline.Start(), Error::kOk);
+    ASSERT_EQ(driver.reads.size(), 2u);
+    // Returning 2000 bytes (enough for payload_bytes sum, but 32 bytes short of
+    // the second fragment's end at 2032) must abort with kIoError!
+    EXPECT_EQ(pipeline.ReadDrained(driver.reads[0].token, 2000), Error::kOk);
+    EXPECT_EQ(pipeline.state(), PipelineState::kDraining);
+    EXPECT_TRUE(driver.writes.empty());
+    EXPECT_EQ(pipeline.ReadDrained(driver.reads[1].token, 1000), Error::kOk);
+    EXPECT_EQ(pipeline.state(), PipelineState::kFailed);
+    EXPECT_EQ(pipeline.error(), Error::kIoError);
+}
+
 }  // namespace
 }  // namespace mooncake::ssd_offload

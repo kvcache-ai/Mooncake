@@ -100,12 +100,15 @@ TEST(SsdReadSource, RejectsShortFileDirectoryAndMissingPath) {
 }
 
 TEST(SsdReadSource, PinsFileAndLifetimeAfterUnlink) {
+    struct LifetimeToken {
+        std::shared_ptr<std::atomic<bool>> flag;
+        explicit LifetimeToken(std::shared_ptr<std::atomic<bool>> f)
+            : flag(std::move(f)) {}
+        ~LifetimeToken() { flag->store(true); }
+    };
     SourceFile file;
     auto destroyed = std::make_shared<std::atomic<bool>>(false);
-    auto lifetime = std::shared_ptr<void>(new int(0), [destroyed](void* value) {
-        delete static_cast<int*>(value);
-        destroyed->store(true);
-    });
+    std::shared_ptr<void> lifetime = std::make_shared<LifetimeToken>(destroyed);
     auto result = OpenPosixReadSource(file.path, file.bytes.size(), lifetime);
     ASSERT_EQ(result.error, Error::kOk);
     lifetime.reset();

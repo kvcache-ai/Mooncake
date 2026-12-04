@@ -2401,10 +2401,16 @@ BucketStorageBackend::AcquireReadSources(
 
     result.sources.reserve(pending_buckets.size());
     for (auto& pending : pending_buckets) {
+        // Hold BucketReadGuard only until OpenPosixReadSource opens and
+        // validates the regular file descriptor. Once the fd is open,
+        // concurrent DeleteBucket / eviction can unlink the path immediately
+        // without affecting pread(fd, ...) or timing out after 10s.
+        auto guard = std::move(pending.guard);
         auto path = GetBucketDataPath(pending.bucket_id, pending.disk_index);
         if (!path) return tl::make_unexpected(path.error());
-        auto opened = ssd_offload::OpenPosixReadSource(
-            *path, pending.min_file_bytes, std::move(pending.guard));
+        auto opened =
+            ssd_offload::OpenPosixReadSource(*path, pending.min_file_bytes);
+        guard.reset();
         if (opened.error != ssd_offload::Error::kOk) {
             LOG(ERROR) << "Failed to open bucket read source: bucket_id="
                        << pending.bucket_id << ", path=" << *path
@@ -3753,13 +3759,6 @@ BucketStorageBackend::SelectEvictionCandidate(int disk_index) {
                     ++pos;
                     continue;
                 }
-                if (bucket_it->second->inflight_reads_.load(
-                        std::memory_order_acquire) > 0) {
-                    VLOG(1) << "SelectEvictionCandidate: skipping read-pinned "
-                            << "bucket_id=" << bucket_it->first;
-                    ++pos;
-                    continue;
-                }
                 return bucket_it;
             }
             return buckets_.end();
@@ -3795,13 +3794,6 @@ BucketStorageBackend::SelectEvictionCandidate(int disk_index) {
                 if (bucket_it->second->scan_pins_.load(
                         std::memory_order_relaxed) > 0) {
                     VLOG(1) << "SelectEvictionCandidate: skipping scan-pinned "
-                            << "bucket_id=" << id;
-                    ++it;
-                    continue;
-                }
-                if (bucket_it->second->inflight_reads_.load(
-                        std::memory_order_acquire) > 0) {
-                    VLOG(1) << "SelectEvictionCandidate: skipping read-pinned "
                             << "bucket_id=" << id;
                     ++it;
                     continue;

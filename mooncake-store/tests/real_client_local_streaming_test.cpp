@@ -27,6 +27,9 @@ class FileStorageShutdownTestPeer {
    public:
     static auto Register(FileStorage& s) { return s.RegisterLocalMemory(); }
     static auto Backend(FileStorage& s) { return s.storage_backend_; }
+    static void* StagingBase(FileStorage& s) {
+        return s.client_buffer_allocator_->getBase();
+    }
     static uint64_t NextBatchId(const FileStorage& s) {
         return s.next_batch_id_.load(std::memory_order_relaxed);
     }
@@ -87,6 +90,17 @@ class RealClientShutdownTestPeer {
             "127.0.0.1:" + std::to_string(c.offload_rpc_server_->port());
         c.file_storage_ =
             std::make_shared<FileStorage>(cfg, c.client_, c.local_rpc_addr);
+        c.local_streaming_enabled_.store(
+            c.file_storage_->SupportsLocalStreamingRead(),
+            std::memory_order_release);
+    }
+    static void StopOffloadDrainForTest(RealClient& c) {
+        (void)c.offload_rpc_drain_.drain_for(std::chrono::milliseconds(0));
+    }
+    static void RefreshLocalStreamingEnabled(RealClient& c) {
+        c.local_streaming_enabled_.store(
+            c.file_storage_ && c.file_storage_->SupportsLocalStreamingRead(),
+            std::memory_order_release);
     }
     static std::string LocalRpcAddr(const RealClient& c) {
         return c.local_rpc_addr;
@@ -192,6 +206,8 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
     }
     const std::string holder_key = "e2e-arena-holder-key";
     std::string holder_payload(1920 * 1024, 'H');
+    const std::string tail_holder_key = "e2e-arena-tail-holder-key";
+    std::string tail_holder_payload(128 * 1024, 'T');
     const std::string fallback_key = "e2e-local-fallback-key";
     std::string fallback_payload(8192, '\0');
     for (size_t i = 0; i < fallback_payload.size(); ++i) {
@@ -205,6 +221,8 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
           {{second_payload.data(), second_payload.size()}}},
          {tenant.MakeScopedKey(holder_key),
           {{holder_payload.data(), holder_payload.size()}}},
+         {tenant.MakeScopedKey(tail_holder_key),
+          {{tail_holder_payload.data(), tail_holder_payload.size()}}},
          {tenant.MakeScopedKey(fallback_key),
           {{fallback_payload.data(), fallback_payload.size()}}}},
         nullptr));
@@ -259,10 +277,13 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
               0);
     EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*file_storage), 1u);
 
-    // 3) Direct hard-error propagation (no fallback to legacy RPC path):
+    // 3) Direct hard-error propagation and right-sized slot / full-arena
+    // behavior:
     //    a) INVALID_KEY on missing object
     //    b) INVALID_PARAMS on out-of-bounds range
-    //    c) BUFFER_OVERFLOW when live remote BatchGet lease leaves < 1 slot
+    //    c) Right-sized 8 KiB slot succeeds when 128 KiB (< 256 KiB slot_bytes)
+    //       remains free; when 0 bytes remain free, ReadLocalStreaming returns
+    //       NO_AVAILABLE_HANDLE and fallback BatchGet returns BUFFER_OVERFLOW.
     std::vector<char> missing_out(64, '\0');
     std::unordered_map<std::string, std::vector<Slice>> missing_req{
         {"missing-key", {{missing_out.data(), missing_out.size()}}}};
@@ -287,6 +308,35 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
     const uint64_t after_holder_batch_id =
         FileStorageShutdownTestPeer::NextBatchId(*file_storage);
     EXPECT_GT(after_holder_batch_id, 1u);
+
+    // With 128 KiB free (< 256 KiB slot_bytes), an 8 KiB read succeeds via a
+    // right-sized 8 KiB streaming slot without touching BatchGet!
+    std::vector<char> small_under_pressure(fallback_payload.size(), '\0');
+    std::unordered_map<std::string, std::vector<Slice>> small_pressure_req{
+        {fallback_key,
+         {{small_under_pressure.data(), small_under_pressure.size()}}}};
+    const int64_t stream_count_before =
+        client->get_local_streaming_read_count();
+    const int64_t rpc_count_before = client->get_offload_rpc_read_count();
+    auto small_pressure_res =
+        RealClientShutdownTestPeer::BatchGetIntoOffloadObjectInternal(
+            *client, local_addr, small_pressure_req);
+    ASSERT_TRUE(small_pressure_res.has_value()) << small_pressure_res.error();
+    EXPECT_EQ(std::memcmp(small_under_pressure.data(), fallback_payload.data(),
+                          fallback_payload.size()),
+              0);
+    EXPECT_EQ(client->get_local_streaming_read_count(),
+              stream_count_before + 1);
+    EXPECT_EQ(client->get_offload_rpc_read_count(), rpc_count_before);
+    EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*file_storage),
+              after_holder_batch_id);
+
+    // Exhaust the remaining 128 KiB: streaming returns NO_AVAILABLE_HANDLE and
+    // fallback BatchGet surfaces BUFFER_OVERFLOW.
+    auto tail_lease = file_storage->BatchGet(
+        {tenant.MakeScopedKey(tail_holder_key)},
+        {static_cast<int64_t>(tail_holder_payload.size())});
+    ASSERT_TRUE(tail_lease.has_value()) << tail_lease.error();
     std::vector<char> overflow_out(fallback_payload.size(), '\0');
     std::unordered_map<std::string, std::vector<Slice>> overflow_req{
         {fallback_key, {{overflow_out.data(), overflow_out.size()}}}};
@@ -296,14 +346,16 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
     ASSERT_FALSE(overflow_res.has_value());
     EXPECT_EQ(overflow_res.error(), ErrorCode::BUFFER_OVERFLOW);
     EXPECT_TRUE(RealClientShutdownTestPeer::ReleaseOffloadBuffer(
+        *client, tail_lease->batch_id));
+    EXPECT_TRUE(RealClientShutdownTestPeer::ReleaseOffloadBuffer(
         *client, holder_lease->batch_id));
-    EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*file_storage),
-              after_holder_batch_id);
+    const uint64_t after_overflow_batch_id =
+        FileStorageShutdownTestPeer::NextBatchId(*file_storage);
 
     // 4) Real legacy fallback on batch_get_into_offload_object_internal
-    // (max_fragments exceeded -> NO_AVAILABLE_HANDLE) AND on
-    // execute_ranged_read (when max_chunks is tightened to 2 ->
-    // NO_AVAILABLE_HANDLE).
+    // (max_fragments exceeded -> NO_AVAILABLE_HANDLE, and destination
+    // overlapping staging arena -> NOT_SUPPORTED) AND on execute_ranged_read
+    // (when max_chunks is tightened to 2 -> NO_AVAILABLE_HANDLE).
     std::vector<char> fallback_out(fallback_payload.size(), '\0');
     std::vector<Slice> fallback_slices;
     fallback_slices.reserve(32);
@@ -317,8 +369,28 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
             *client, local_addr, fallback_req);
     ASSERT_TRUE(fallback_ok.has_value()) << fallback_ok.error();
     EXPECT_GT(FileStorageShutdownTestPeer::NextBatchId(*file_storage),
-              after_holder_batch_id);
+              after_overflow_batch_id);
     EXPECT_EQ(std::memcmp(fallback_out.data(), fallback_payload.data(),
+                          fallback_payload.size()),
+              0);
+
+    // Destination inside the staging arena returns NOT_SUPPORTED from
+    // ReadLocalStreaming and falls back cleanly to restore_offload_objects
+    // (copying into the non-overlapping tail of the 2 MiB arena).
+    char* arena_tail_dst =
+        static_cast<char*>(
+            FileStorageShutdownTestPeer::StagingBase(*file_storage)) +
+        (2 * 1024 * 1024 - 16384);
+    std::memset(arena_tail_dst, 0, fallback_payload.size());
+    std::unordered_map<std::string, std::vector<Slice>> arena_overlap_req{
+        {fallback_key, {{arena_tail_dst, fallback_payload.size()}}}};
+    const int64_t rpc_before_overlap = client->get_offload_rpc_read_count();
+    auto arena_overlap_ok =
+        RealClientShutdownTestPeer::BatchGetIntoOffloadObjectInternal(
+            *client, local_addr, arena_overlap_req);
+    ASSERT_TRUE(arena_overlap_ok.has_value()) << arena_overlap_ok.error();
+    EXPECT_EQ(client->get_offload_rpc_read_count(), rpc_before_overlap + 1);
+    EXPECT_EQ(std::memcmp(arena_tail_dst, fallback_payload.data(),
                           fallback_payload.size()),
               0);
 
@@ -330,6 +402,7 @@ TEST(RealClientLocalStreamingTest, LocalStreamingEndToEndAndFallbackSemantics) {
     file_storage = std::make_shared<FileStorage>(
         stream_config, RealClientShutdownTestPeer::ClientPtr(*client),
         local_addr);
+    RealClientShutdownTestPeer::RefreshLocalStreamingEnabled(*client);
     ASSERT_TRUE(FileStorageShutdownTestPeer::Register(*file_storage));
     ASSERT_TRUE(FileStorageShutdownTestPeer::Backend(*file_storage)->Init());
     EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*file_storage), 1u);
@@ -451,6 +524,7 @@ TEST(RealClientPublicOffloadStreamingTest,
     ASSERT_EQ(e2e_client->register_buffer(reg_buf.data(), reg_buf.size()), 0);
     reg_buf_registered = true;
     EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
+    EXPECT_EQ(e2e_client->get_local_streaming_read_count(), 0);
     auto& e2e_storage = RealClientShutdownTestPeer::FileStorageRef(*e2e_client);
     ASSERT_NE(e2e_storage, nullptr);
     EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*e2e_storage), 1u);
@@ -459,7 +533,8 @@ TEST(RealClientPublicOffloadStreamingTest,
     ASSERT_EQ(e2e_client->get_into(key_a, reg_buf.data(), val_a.size()),
               static_cast<int64_t>(val_a.size()));
     EXPECT_EQ(std::memcmp(reg_buf.data(), val_a.data(), val_a.size()), 0);
-    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 1);
+    EXPECT_EQ(e2e_client->get_local_streaming_read_count(), 1);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
 
     // 2) batch_get_into reading both keys (> 3.5 MiB total) in one batch.
     std::fill(reg_buf.begin(), reg_buf.end(), '\0');
@@ -472,7 +547,8 @@ TEST(RealClientPublicOffloadStreamingTest,
                                     static_cast<int64_t>(val_b.size())}));
     EXPECT_EQ(std::memcmp(dst_a, val_a.data(), val_a.size()), 0);
     EXPECT_EQ(std::memcmp(dst_b, val_b.data(), val_b.size()), 0);
-    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 2);
+    EXPECT_EQ(e2e_client->get_local_streaming_read_count(), 2);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
 
     // 3) batch_get_into_multi_buffers splitting key_b across two registered
     // destination slices.
@@ -483,7 +559,8 @@ TEST(RealClientPublicOffloadStreamingTest,
         {{split, val_b.size() - split}}, /*prefer_alloc_in_same_node=*/false);
     ASSERT_EQ(multi_res, (std::vector<int>{static_cast<int>(val_b.size())}));
     EXPECT_EQ(std::memcmp(reg_buf.data(), val_b.data(), val_b.size()), 0);
-    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 3);
+    EXPECT_EQ(e2e_client->get_local_streaming_read_count(), 3);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
 
     // 4) get_into_ranges sub-range read from LOCAL_DISK without touching legacy
     // BatchGet batch_ids.
@@ -501,7 +578,8 @@ TEST(RealClientPublicOffloadStreamingTest,
     EXPECT_EQ(std::memcmp(reg_buf.data() + 8192,
                           val_b.data() + 1024 * 1024 + 23, 4096),
               0);
-    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 5);
+    EXPECT_EQ(e2e_client->get_local_streaming_read_count(), 5);
+    EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
     EXPECT_EQ(FileStorageShutdownTestPeer::NextBatchId(*e2e_storage), 1u);
 
     // 5) When process-wide object checksums are active (MOONCAKE_STORE_CHECKSUM
@@ -540,12 +618,160 @@ TEST(RealClientPublicOffloadStreamingTest,
         ASSERT_TRUE(corrupted_bucket);
         EXPECT_EQ(e2e_client->get_into(key_a, reg_buf.data(), val_a.size()),
                   static_cast<int64_t>(toInt(ErrorCode::CHECKSUM_MISMATCH)));
-        EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 6);
+        EXPECT_EQ(e2e_client->get_local_streaming_read_count(), 6);
+        EXPECT_EQ(e2e_client->get_offload_rpc_read_count(), 0);
     }
 
     EXPECT_EQ(e2e_client->unregister_buffer(reg_buf.data()), 0);
     reg_buf_registered = false;
     EXPECT_EQ(e2e_client->tearDownAll(), 0);
+}
+
+TEST(RealClientPublicOffloadStreamingTest,
+     DefaultFlagOffAndInvalidStreamingConfigPreserveDefaultPath) {
+    ScopedTestEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
+    ScopedTestEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS",
+                               "1");
+    ScopedTestEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+    ScopedTestEnvVar local_buf("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                               "4194304");
+    ScopedTestEnvVar streaming_off("MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ",
+                                   nullptr);
+
+    const auto base_dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_default_off_" + std::to_string(getFreeTcpPort()));
+    const auto owner_dir = base_dir / "owner";
+    const auto bad_cfg_dir = base_dir / "bad_cfg";
+    std::filesystem::create_directories(owner_dir);
+    std::filesystem::create_directories(bad_cfg_dir);
+
+    testing::InProcMaster offload_master;
+    std::shared_ptr<RealClient> owner_client;
+    std::shared_ptr<RealClient> reader_client;
+    std::shared_ptr<RealClient> bad_cfg_client;
+    std::vector<char> reg_buf(256 * 1024, '\0');
+    bool owner_reg = false;
+    bool reader_reg = false;
+    struct ScopedCleanup {
+        std::shared_ptr<RealClient>& owner;
+        std::shared_ptr<RealClient>& reader;
+        std::shared_ptr<RealClient>& bad_cfg;
+        std::vector<char>& buf;
+        bool& owner_reg;
+        bool& reader_reg;
+        testing::InProcMaster& master;
+        const std::filesystem::path& dir;
+        ~ScopedCleanup() {
+            if (owner) {
+                if (owner_reg) (void)owner->unregister_buffer(buf.data());
+                (void)owner->tearDownAll();
+            }
+            if (reader) {
+                if (reader_reg) (void)reader->unregister_buffer(buf.data());
+                (void)reader->tearDownAll();
+            }
+            if (bad_cfg) (void)bad_cfg->tearDownAll();
+            master.Stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{owner_client, reader_client, bad_cfg_client, reg_buf,
+              owner_reg,    reader_reg,    offload_master, base_dir};
+
+    ASSERT_TRUE(offload_master.Start(InProcMasterConfigBuilder()
+                                         .set_enable_offload(true)
+                                         .set_default_kv_lease_ttl(500)
+                                         .build()));
+
+    // 1) With flag off (default), owner and remote reader do not touch
+    // local_streaming_read_count_, and closing reader's offload_rpc_drain_ does
+    // NOT block remote offload reads because local_streaming_enabled_ == false!
+    const std::string owner_host =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    owner_client = RealClient::create();
+    ASSERT_EQ(owner_client->setup_real(
+                  owner_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                  16 * 1024 * 1024, "tcp", "", offload_master.master_address(),
+                  nullptr, "", /*enable_ssd_offload=*/true, owner_dir.string()),
+              0);
+    auto& owner_storage =
+        RealClientShutdownTestPeer::FileStorageRef(*owner_client);
+    ASSERT_NE(owner_storage, nullptr);
+    EXPECT_FALSE(owner_storage->SupportsLocalStreamingRead());
+
+    std::vector<char> payload(64 * 1024, 'D');
+    const std::string key = "default-off-key";
+    ASSERT_EQ(owner_client->put(key, payload), 0);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    bool disk_ready = false;
+    while (std::chrono::steady_clock::now() < deadline && !disk_ready) {
+        for (const auto& r : owner_client->get_replica_desc(key)) {
+            if (r.is_local_disk_replica()) disk_ready = true;
+        }
+        if (!disk_ready) std::this_thread::yield();
+    }
+    ASSERT_TRUE(disk_ready);
+    const auto clear_deadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < clear_deadline) {
+        if (owner_client->batch_replica_clear({key}, owner_host).size() == 1) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+
+    ASSERT_EQ(owner_client->register_buffer(reg_buf.data(), reg_buf.size()), 0);
+    owner_reg = true;
+    ASSERT_EQ(owner_client->get_into(key, reg_buf.data(), payload.size()),
+              static_cast<int64_t>(payload.size()));
+    EXPECT_EQ(std::memcmp(reg_buf.data(), payload.data(), payload.size()), 0);
+    EXPECT_EQ(owner_client->get_local_streaming_read_count(), 0);
+    EXPECT_EQ(owner_client->get_offload_rpc_read_count(), 1);
+    EXPECT_GT(FileStorageShutdownTestPeer::NextBatchId(*owner_storage), 1u);
+
+    const std::string reader_host =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    reader_client = RealClient::create();
+    ASSERT_EQ(reader_client->setup_real(
+                  reader_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                  16 * 1024 * 1024, "tcp", "", offload_master.master_address(),
+                  nullptr, "", /*enable_ssd_offload=*/false),
+              0);
+    ASSERT_EQ(reader_client->register_buffer(reg_buf.data(), reg_buf.size()),
+              0);
+    reader_reg = true;
+    // Stop reader_client's own offload_rpc_drain_ to prove flag-off reads do
+    // NOT enter offload_rpc_drain_ in execute_ranged_read or
+    // batch_get_into_offload_object_internal.
+    RealClientShutdownTestPeer::StopOffloadDrainForTest(*reader_client);
+    std::fill(reg_buf.begin(), reg_buf.end(), '\0');
+    ASSERT_EQ(reader_client->get_into(key, reg_buf.data(), payload.size()),
+              static_cast<int64_t>(payload.size()));
+    EXPECT_EQ(std::memcmp(reg_buf.data(), payload.data(), payload.size()), 0);
+    auto ranged = reader_client->get_into_ranges(
+        {reg_buf.data()}, {{key}}, {{{0}}}, {{{1024}}}, {{{4096}}});
+    ASSERT_EQ(ranged.size(), 1u);
+    EXPECT_EQ(ranged[0][0], (std::vector<int64_t>{4096}));
+    EXPECT_EQ(reader_client->get_local_streaming_read_count(), 0);
+    EXPECT_EQ(reader_client->get_offload_rpc_read_count(), 2);
+
+    // 2) A bad MOONCAKE_OFFLOAD_STREAM_* config logs an error and disables
+    // streaming without failing client setup!
+    ScopedTestEnvVar streaming_on("MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ",
+                                  "true");
+    ScopedTestEnvVar bad_slots("MOONCAKE_OFFLOAD_STREAM_SLOTS", "0");
+    const std::string bad_host =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    bad_cfg_client = RealClient::create();
+    ASSERT_EQ(bad_cfg_client->setup_real(
+                  bad_host, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                  "tcp", "", offload_master.master_address(), nullptr, "",
+                  /*enable_ssd_offload=*/true, bad_cfg_dir.string()),
+              0);
+    auto& bad_cfg_storage =
+        RealClientShutdownTestPeer::FileStorageRef(*bad_cfg_client);
+    ASSERT_NE(bad_cfg_storage, nullptr);
+    EXPECT_FALSE(bad_cfg_storage->SupportsLocalStreamingRead());
 }
 
 }  // namespace

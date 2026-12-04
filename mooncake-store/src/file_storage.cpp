@@ -193,7 +193,9 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     storage_backend_ = create_storage_backend_result.value();
     streaming_bucket_ready_ =
         config_.streaming_read.enabled && client_buffer_allocator_ != nullptr &&
-        config_.streaming_read.Validate(client_buffer_allocator_->size()) &&
+        config_.local_buffer_size > 0 &&
+        config_.streaming_read.Validate(
+            static_cast<uint64_t>(config_.local_buffer_size)) &&
         std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_) !=
             nullptr;
     if (auto distributed_backend =
@@ -788,7 +790,8 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     if (!buckets) return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     if (!client_buffer_allocator_)
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    if (!config.Validate(client_buffer_allocator_->size()))
+    if (config_.local_buffer_size <= 0 ||
+        !config.Validate(static_cast<uint64_t>(config_.local_buffer_size)))
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
     const auto arena_begin =
@@ -796,9 +799,10 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     const auto arena_end = arena_begin + client_buffer_allocator_->size();
     size_t non_empty_slices = 0;
     size_t total_slices = 0;
-    // Validate caller parameters on every slice before checking plan/handle
-    // limits so invalid buffers or staging-arena aliasing always surface
-    // INVALID_PARAMS rather than falling back on NO_AVAILABLE_HANDLE.
+    bool overlaps_staging_arena = false;
+    // Validate caller pointer/size parameters on every slice first so nullptr
+    // or overflow always surfaces INVALID_PARAMS, while destination buffers
+    // overlapping the staging arena return NOT_SUPPORTED for clean fallback.
     for (const auto& request : requests) {
         total_slices += request.destinations.size();
         for (const auto& slice : request.destinations) {
@@ -808,13 +812,16 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
             if (slice.size > std::numeric_limits<uintptr_t>::max() - begin)
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             const auto end = begin + slice.size;
-            if (slice.size && begin < arena_end && end > arena_begin)
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            if (slice.size && begin < arena_end && end > arena_begin) {
+                overlaps_staging_arena = true;
+            }
             if (slice.size) {
                 ++non_empty_slices;
             }
         }
     }
+    if (overlaps_staging_arena)
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     if (non_empty_slices > config.max_fragments)
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
 
@@ -945,8 +952,19 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
         observe_read_metrics(0);
         return {};
     }
+    if (CoalesceReadPlan(batch_plan, chunk_sources) != Error::kOk) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     if (disk_fenced_.load())
         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+
+    size_t max_chunk_read_bytes = 0;
+    for (const auto& chunk : batch_plan.chunks) {
+        max_chunk_read_bytes = std::max(max_chunk_read_bytes, chunk.read_bytes);
+    }
+    const size_t effective_slot_bytes =
+        std::min(config.slot_bytes, max_chunk_read_bytes);
+    batch_plan.slot_bytes = effective_slot_bytes;
 
     const uint64_t payload_bytes = batch_plan.payload_bytes;
     std::vector<BufferHandle> handles;
@@ -955,21 +973,21 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
     const size_t desired_slots =
         std::min(config.slots, batch_plan.chunks.size());
     for (size_t i = 0; i < desired_slots; ++i) {
-        auto handle = client_buffer_allocator_->allocate(config.slot_bytes);
+        auto handle = client_buffer_allocator_->allocate(effective_slot_bytes);
         if (!handle && !gc_triggered) {
             gc_triggered = true;
             ReapExpiredClientBuffers();
-            handle = client_buffer_allocator_->allocate(config.slot_bytes);
+            handle = client_buffer_allocator_->allocate(effective_slot_bytes);
         }
         if (!handle) {
             if (handles.empty())
-                return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
+                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             // Degrade gracefully to the slots already reserved when concurrent
             // remote leases occupy part of the shared staging arena.
             break;
         }
         buffers.push_back(
-            {static_cast<std::byte*>(handle->ptr()), config.slot_bytes});
+            {static_cast<std::byte*>(handle->ptr()), effective_slot_bytes});
         handles.push_back(std::move(*handle));
     }
 
@@ -2349,7 +2367,7 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
     // access" (the pool is only reachable through the address-range lookup,
     // and with remote_accessible=false the rkey array is left empty).
     auto error_code = client_->RegisterLocalMemory(
-        client_buffer_allocator_->getBase(), client_buffer_allocator_->size(),
+        client_buffer_allocator_->getBase(), config_.local_buffer_size,
         kWildcardLocation, true, true);
     if (!error_code) {
         LOG(ERROR) << "Failed to register local memory: " << error_code.error();

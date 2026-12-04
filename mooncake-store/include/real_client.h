@@ -1041,6 +1041,10 @@ class RealClient : public PyClient {
         return offload_rpc_read_count_.load(std::memory_order_relaxed);
     }
 
+    int64_t get_local_streaming_read_count() const {
+        return local_streaming_read_count_.load(std::memory_order_relaxed);
+    }
+
     /**
      * @brief Mount a shared memory file region and return segment ids.
      *        Protocols with a registration limit split larger regions into
@@ -1383,6 +1387,10 @@ class RealClient : public PyClient {
 
     // Counts every LOCAL_DISK read served via peer offload-RPC.
     std::atomic<int64_t> offload_rpc_read_count_{0};
+
+    // Fast-path gate and counter for same-client local streaming SSD restores.
+    std::atomic<bool> local_streaming_enabled_{false};
+    std::atomic<int64_t> local_streaming_read_count_{0};
 
     // Dummy Client manage related members
     void dummy_client_monitor_func();

@@ -212,7 +212,7 @@ TEST(SsdExecutor, ShutdownWakesBlockedWaitSubmitWaiter) {
     EXPECT_EQ(blocked.wait_for(20ms), std::future_status::timeout);
 
     std::thread unblocker([&] {
-        std::this_thread::sleep_for(20ms);
+        (void)blocked.wait_for(10s);
         gate.release.set_value();
     });
     executor.Shutdown();

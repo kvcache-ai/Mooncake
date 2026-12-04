@@ -1029,9 +1029,10 @@ class BucketStorageBackend : public StorageBackendInterface {
     };
 
     // Resolves a batch of keys under one shared metadata lock, deduplicates
-    // open descriptors and BucketReadGuards per bucket, and calls
-    // reserve_credits(unique_bucket_count) before opening any file.
-    tl::expected<AcquiredReadSources, ErrorCode> AcquireReadSources(
+    // open descriptors per bucket, calls reserve_credits(unique_bucket_count)
+    // before opening any file, and releases each BucketReadGuard immediately
+    // after OpenPosixReadSource opens and validates the file descriptor.
+    virtual tl::expected<AcquiredReadSources, ErrorCode> AcquireReadSources(
         const std::vector<ReadSourceRequest>& requests,
         const std::function<bool(size_t)>& reserve_credits = nullptr);
 

@@ -1698,6 +1698,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             });
     }
     client_requester_ = std::make_shared<ClientRequester>();
+    local_streaming_enabled_.store(
+        file_storage_ && file_storage_->SupportsLocalStreamingRead(),
+        std::memory_order_release);
     if (enable_ssd_prefetch_) {
         // Prefetch needs the master-facing client for metadata and task
         // registration; local promotion additionally needs file_storage_.
@@ -1969,6 +1972,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     std::lock_guard teardown_lock(teardown_mutex_);
     // Serialize complete cleanup, including retries after a failed unregister.
     closed_.store(true, std::memory_order_release);
+    local_streaming_enabled_.store(false, std::memory_order_release);
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
@@ -5331,7 +5335,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         }
 
         bool tried_local_streaming = false;
-        {
+        if (local_streaming_enabled_.load(std::memory_order_acquire)) {
             RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
             if (!inflight.ok() || !client_) {
                 return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -5349,13 +5353,13 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
                     objects.at(key),
                 }});
                 if (result) {
-                    offload_rpc_read_count_.fetch_add(
+                    local_streaming_read_count_.fetch_add(
                         1, std::memory_order_relaxed);
                     return static_cast<int64_t>(size);
                 }
                 if (result.error() != ErrorCode::NO_AVAILABLE_HANDLE &&
                     result.error() != ErrorCode::NOT_SUPPORTED) {
-                    offload_rpc_read_count_.fetch_add(
+                    local_streaming_read_count_.fetch_add(
                         1, std::memory_order_relaxed);
                     return tl::unexpected(result.error());
                 }
@@ -10272,7 +10276,8 @@ RealClient::batch_get_into_offload_object_internal(
         sizes.emplace_back(storage_size);
     }
 
-    if (allow_local_streaming) {
+    if (allow_local_streaming &&
+        local_streaming_enabled_.load(std::memory_order_acquire)) {
         RpcDrainGuard::ScopedCall local_inflight(offload_rpc_drain_);
         if (!local_inflight.ok()) {
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -10298,7 +10303,8 @@ RealClient::batch_get_into_offload_object_internal(
             auto result = storage->ReadLocalStreaming(requests);
             if (result || (result.error() != ErrorCode::NO_AVAILABLE_HANDLE &&
                            result.error() != ErrorCode::NOT_SUPPORTED)) {
-                offload_rpc_read_count_.fetch_add(1, std::memory_order_relaxed);
+                local_streaming_read_count_.fetch_add(
+                    1, std::memory_order_relaxed);
                 return result;
             }
         }

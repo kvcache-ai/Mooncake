@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <limits>
+#include <numeric>
 #include <tuple>
 #include <utility>
 
@@ -23,6 +24,14 @@ bool Add(uint64_t& total, uint64_t amount) {
     if (amount > std::numeric_limits<uint64_t>::max() - total) return false;
     total += amount;
     return true;
+}
+
+size_t RequiredBufferEnd(const ReadChunk& chunk) {
+    if (chunk.fragments.empty()) {
+        return chunk.payload_offset + chunk.payload_bytes;
+    }
+    const auto& last = chunk.fragments.back();
+    return last.buffer_offset + static_cast<size_t>(last.destination.length);
 }
 
 bool DisjointDestinations(std::vector<DestinationSlice>& destinations) {
@@ -133,6 +142,79 @@ PlanResult BuildReadPlan(const ObjectRead& object, PlanOptions options) {
     return {Error::kOk, std::move(plan)};
 }
 
+Error CoalesceReadPlan(ReadPlan& plan, std::vector<size_t>& chunk_sources,
+                       uint64_t max_gap_bytes) {
+    if (!ValidShape(plan.slot_bytes, plan.alignment) ||
+        plan.chunks.size() != chunk_sources.size()) {
+        return Error::kInvalidArgument;
+    }
+    if (plan.chunks.size() <= 1) return Error::kOk;
+
+    std::vector<size_t> order(plan.chunks.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (chunk_sources[a] != chunk_sources[b]) {
+            return chunk_sources[a] < chunk_sources[b];
+        }
+        return plan.chunks[a].file_offset < plan.chunks[b].file_offset;
+    });
+
+    std::vector<ReadChunk> merged_chunks;
+    std::vector<size_t> merged_sources;
+    merged_chunks.reserve(plan.chunks.size());
+    merged_sources.reserve(chunk_sources.size());
+
+    uint64_t new_io_bytes = 0;
+    size_t cur_source = chunk_sources[order[0]];
+    ReadChunk cur_chunk = std::move(plan.chunks[order[0]]);
+
+    for (size_t idx = 1; idx < order.size(); ++idx) {
+        const size_t next_source = chunk_sources[order[idx]];
+        ReadChunk& next_chunk = plan.chunks[order[idx]];
+        if (cur_chunk.read_bytes > kMaxFileOffset - cur_chunk.file_offset ||
+            next_chunk.read_bytes > kMaxFileOffset - next_chunk.file_offset) {
+            return Error::kOverflow;
+        }
+        const uint64_t cur_end = cur_chunk.file_offset + cur_chunk.read_bytes;
+        const uint64_t next_end =
+            next_chunk.file_offset + next_chunk.read_bytes;
+        const bool can_coalesce =
+            next_source == cur_source && next_chunk.file_offset >= cur_end &&
+            (next_chunk.file_offset - cur_end) <= max_gap_bytes &&
+            (next_end - cur_chunk.file_offset) <= plan.slot_bytes &&
+            next_chunk.payload_bytes <=
+                std::numeric_limits<size_t>::max() - cur_chunk.payload_bytes;
+        if (can_coalesce) {
+            const size_t delta = static_cast<size_t>(next_chunk.file_offset -
+                                                     cur_chunk.file_offset);
+            cur_chunk.read_bytes =
+                static_cast<size_t>(next_end - cur_chunk.file_offset);
+            cur_chunk.payload_bytes += next_chunk.payload_bytes;
+            cur_chunk.fragments.reserve(cur_chunk.fragments.size() +
+                                        next_chunk.fragments.size());
+            for (auto& fragment : next_chunk.fragments) {
+                fragment.buffer_offset += delta;
+                cur_chunk.fragments.push_back(fragment);
+            }
+            continue;
+        }
+        if (!Add(new_io_bytes, cur_chunk.read_bytes)) return Error::kOverflow;
+        merged_chunks.push_back(std::move(cur_chunk));
+        merged_sources.push_back(cur_source);
+        cur_source = next_source;
+        cur_chunk = std::move(next_chunk);
+    }
+
+    if (!Add(new_io_bytes, cur_chunk.read_bytes)) return Error::kOverflow;
+    merged_chunks.push_back(std::move(cur_chunk));
+    merged_sources.push_back(cur_source);
+
+    plan.chunks = std::move(merged_chunks);
+    chunk_sources = std::move(merged_sources);
+    plan.io_bytes = new_io_bytes;
+    return Error::kOk;
+}
+
 ReadPipeline::ReadPipeline(ReadPlan plan, std::vector<SlotBuffer> buffers,
                            PipelineDriver& driver)
     : plan_(std::move(plan)), driver_(driver) {
@@ -149,21 +231,31 @@ Error ReadPipeline::Validate() const {
             chunk.file_offset % plan_.alignment != 0 ||
             chunk.file_offset > kMaxFileOffset ||
             chunk.read_bytes > kMaxFileOffset - chunk.file_offset ||
-            chunk.payload_bytes == 0 ||
+            chunk.payload_bytes == 0 || chunk.fragments.empty() ||
             chunk.payload_offset > chunk.read_bytes ||
             chunk.payload_bytes > chunk.read_bytes - chunk.payload_offset)
             return Error::kInvalidArgument;
         size_t cursor = chunk.payload_offset;
-        const size_t end = cursor + chunk.payload_bytes;
-        for (const auto& fragment : chunk.fragments) {
+        size_t fragment_payload_sum = 0;
+        for (size_t i = 0; i < chunk.fragments.size(); ++i) {
+            const auto& fragment = chunk.fragments[i];
             const auto& destination = fragment.destination;
-            if (fragment.buffer_offset != cursor || destination.length == 0 ||
+            const bool valid_offset =
+                i == 0 ? (fragment.buffer_offset == chunk.payload_offset)
+                       : (fragment.buffer_offset >= cursor);
+            if (!valid_offset || fragment.buffer_offset > chunk.read_bytes ||
+                destination.length == 0 ||
                 destination.length > UINT64_MAX - destination.offset ||
-                destination.length > end - cursor)
+                destination.length >
+                    chunk.read_bytes - fragment.buffer_offset ||
+                destination.length > chunk.payload_bytes - fragment_payload_sum)
                 return Error::kInvalidArgument;
-            cursor += static_cast<size_t>(destination.length);
+            const size_t len = static_cast<size_t>(destination.length);
+            cursor = fragment.buffer_offset + len;
+            fragment_payload_sum += len;
         }
-        if (cursor != end || !Add(payload_bytes, chunk.payload_bytes) ||
+        if (fragment_payload_sum != chunk.payload_bytes ||
+            !Add(payload_bytes, chunk.payload_bytes) ||
             !Add(io_bytes, chunk.read_bytes))
             return Error::kInvalidArgument;
     }
@@ -265,8 +357,7 @@ Error ReadPipeline::ReadDrained(const SlotToken& token, size_t bytes_read,
     const auto& chunk = plan_.chunks[slot.chunk_index];
     if (state_ == PipelineState::kDraining) {
         Release(token.slot_index);
-    } else if (result != Error::kOk ||
-               bytes_read < chunk.payload_offset + chunk.payload_bytes ||
+    } else if (result != Error::kOk || bytes_read < RequiredBufferEnd(chunk) ||
                bytes_read > chunk.read_bytes) {
         Release(token.slot_index);
         Abort(Error::kIoError);

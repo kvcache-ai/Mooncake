@@ -188,6 +188,14 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     stream.max_outstanding =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING,
                         uint32_t(stream.max_outstanding));
+    if (stream.enabled &&
+        config.storage_backend_type == StorageBackendType::kBucket &&
+        (config.local_buffer_size <= 0 ||
+         !stream.Validate(static_cast<uint64_t>(config.local_buffer_size)))) {
+        LOG(ERROR) << "Invalid local streaming read environment configuration; "
+                      "disabling MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ";
+        stream.enabled = false;
+    }
 
     return config;
 }
@@ -256,15 +264,9 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
 bool FileStorageConfig::Validate() const {
     if (streaming_read.enabled &&
         storage_backend_type == StorageBackendType::kBucket) {
-        constexpr uint64_t kAlign = 4096;
-        const uint64_t raw_arena =
-            local_buffer_size > 0 ? static_cast<uint64_t>(local_buffer_size)
-                                  : 0;
-        const bool align_overflow =
-            raw_arena > std::numeric_limits<uint64_t>::max() - (kAlign - 1);
-        const uint64_t aligned_arena =
-            align_overflow ? 0 : ((raw_arena + kAlign - 1) & ~(kAlign - 1));
-        if (aligned_arena == 0 || !streaming_read.Validate(aligned_arena)) {
+        if (local_buffer_size <= 0 ||
+            !streaming_read.Validate(
+                static_cast<uint64_t>(local_buffer_size))) {
             LOG(ERROR) << "Invalid SSD streaming limits or staging arena size";
             return false;
         }

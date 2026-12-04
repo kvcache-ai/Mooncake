@@ -70,6 +70,15 @@ struct PlanResult {
 // Any failure returns an empty plan; no partial plan may be submitted.
 PlanResult BuildReadPlan(const ObjectRead& object, PlanOptions options);
 
+inline constexpr uint64_t kDefaultMaxCoalesceGapBytes = 64 * 1024;
+
+// Sorts multi-object chunks by (source_index, file_offset) and coalesces
+// non-overlapping chunks on the same source whose inter-chunk file gap is at
+// most max_gap_bytes and whose combined read span fits within plan.slot_bytes.
+// Destination slices across chunks must already be mutually disjoint.
+Error CoalesceReadPlan(ReadPlan& plan, std::vector<size_t>& chunk_sources,
+                       uint64_t max_gap_bytes = kDefaultMaxCoalesceGapBytes);
+
 enum class SlotStage { kFree, kReading, kWriting };
 enum class PipelineState {
     kReady,

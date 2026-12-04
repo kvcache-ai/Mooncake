@@ -1586,6 +1586,17 @@ class FileStorageTest : public ::testing::Test {
         return storage.client_buffer_allocator_->allocate(size).has_value();
     }
 
+    static std::optional<BufferHandle> AllocateStagingBufferForTest(
+        FileStorage& storage, size_t size) {
+        return storage.client_buffer_allocator_->allocate(size);
+    }
+
+    static void SetStorageBackendForTest(
+        FileStorage& storage,
+        std::shared_ptr<StorageBackendInterface> backend) {
+        storage.storage_backend_ = std::move(backend);
+    }
+
     static char* StagingArenaBaseForTest(FileStorage& storage) {
         return static_cast<char*>(storage.client_buffer_allocator_->getBase());
     }
@@ -4010,11 +4021,15 @@ TEST_F(FileStorageTest, LocalStreamingPlanLimitsReturnNoAvailableHandle) {
     EXPECT_EQ(too_many_fragments.error(), ErrorCode::NO_AVAILABLE_HANDLE);
     EXPECT_EQ(std::string(frag_a.data(), 8), std::string(8, 'z'));
 
-    // Invalid destination parameters (nullptr or staging-arena aliasing) must
-    // return INVALID_PARAMS even when the batch also exceeds max_fragments,
-    // while zero-length slices do not consume fragment budget.
+    // Invalid destination parameters (nullptr) must return INVALID_PARAMS even
+    // when another slice overlaps the staging arena or the batch exceeds
+    // max_fragments, while staging-arena overlap returns NOT_SUPPORTED for
+    // fallback and zero-length slices do not consume fragment budget.
     auto invalid_beats_limit = storage.ReadLocalStreaming(
-        {{"plan-limit-key", value.size(), 0, {{frag_a.data(), frag_a.size()}}},
+        {{"plan-limit-key",
+          value.size(),
+          0,
+          {{StagingArenaBaseForTest(storage), 8}}},
          {"plan-limit-key", value.size(), 0, {{nullptr, 8}}}});
     ASSERT_FALSE(invalid_beats_limit);
     EXPECT_EQ(invalid_beats_limit.error(), ErrorCode::INVALID_PARAMS);
@@ -4026,7 +4041,7 @@ TEST_F(FileStorageTest, LocalStreamingPlanLimitsReturnNoAvailableHandle) {
           0,
           {{StagingArenaBaseForTest(storage), 8}}}});
     ASSERT_FALSE(alias_beats_limit);
-    EXPECT_EQ(alias_beats_limit.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(alias_beats_limit.error(), ErrorCode::NOT_SUPPORTED);
 
     ASSERT_TRUE(storage.ReadLocalStreaming(
         {{"plan-limit-key", value.size(), 0, {{frag_a.data(), 0}}},
@@ -4158,7 +4173,8 @@ TEST_F(FileStorageTest, LocalStreamingDefersReadPoolUntilNeeded) {
 TEST_F(FileStorageTest,
        LocalStreamingConcurrentReadersLiveOverflowTruncationAndShutdown) {
     // 1) Live unexpired remote leases occupying 100% of the arena return
-    // BUFFER_OVERFLOW; zero-length requests still succeed and update ops.
+    // NO_AVAILABLE_HANDLE so RealClient can fall back cleanly; zero-length
+    // requests still succeed and update ops.
     {
         const std::string overflow_dir = data_path + "/live-overflow";
         ASSERT_TRUE(fs::create_directories(overflow_dir));
@@ -4186,7 +4202,7 @@ TEST_F(FileStorageTest,
         auto overflow = storage.ReadLocalStreaming(
             {{"live-a", half_a.size(), 0, {{out.data(), out.size()}}}});
         ASSERT_FALSE(overflow);
-        EXPECT_EQ(overflow.error(), ErrorCode::BUFFER_OVERFLOW);
+        EXPECT_EQ(overflow.error(), ErrorCode::NO_AVAILABLE_HANDLE);
 
         // Zero-length slice / zero-payload read succeeds without needing a slot
         // and increments ssd_read_ops.
@@ -4242,22 +4258,27 @@ TEST_F(FileStorageTest,
                             std::memcmp(buf.data(), payloads[t].data(), kBytes),
                             0);
                     } else {
-                        // Under extreme slot contention, BUFFER_OVERFLOW is
+                        // Under extreme slot contention, NO_AVAILABLE_HANDLE is
                         // the only allowed transient rejection before Shutdown.
-                        EXPECT_EQ(res.error(), ErrorCode::BUFFER_OVERFLOW);
+                        EXPECT_EQ(res.error(), ErrorCode::NO_AVAILABLE_HANDLE);
                     }
                 }
             }));
         }
         for (auto& w : workers) w.get();
 
-        // Race active streaming loop against Shutdown().
+        // Race active streaming loop against Shutdown() with an RAII scope
+        // guard clearing keep_running so an assertion failure can never hang.
         std::atomic<bool> keep_running{true};
+        std::promise<void> first_read_done;
+        std::once_flag first_read_flag;
         auto racer = std::async(std::launch::async, [&] {
             std::vector<char> buf(kBytes, '\0');
             while (keep_running.load(std::memory_order_relaxed)) {
                 auto res = storage.ReadLocalStreaming(
                     {{"conc-0", kBytes, 0, {{buf.data(), kBytes}}}});
+                std::call_once(first_read_flag,
+                               [&] { first_read_done.set_value(); });
                 if (res) {
                     EXPECT_EQ(
                         std::memcmp(buf.data(), payloads[0].data(), kBytes), 0);
@@ -4268,7 +4289,17 @@ TEST_F(FileStorageTest,
                 }
             }
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        struct ScopedRacerCleanup {
+            std::atomic<bool>& flag;
+            std::future<void>& task;
+            ~ScopedRacerCleanup() {
+                flag.store(false, std::memory_order_relaxed);
+                if (task.valid()) task.wait();
+            }
+        } racer_cleanup{keep_running, racer};
+        ASSERT_EQ(
+            first_read_done.get_future().wait_for(std::chrono::seconds(5)),
+            std::future_status::ready);
         ASSERT_TRUE(storage.Shutdown());
         keep_running.store(false, std::memory_order_relaxed);
         racer.get();
@@ -4350,8 +4381,9 @@ TEST_F(FileStorageTest,
         ASSERT_FALSE(bucket_path.empty());
 
         std::vector<char> out(payload.size(), 'z');
+        std::future<tl::expected<void, ErrorCode>> reader;
         auto init_gate = LockStreamingInitForTest(storage);
-        auto reader = std::async(std::launch::async, [&] {
+        reader = std::async(std::launch::async, [&] {
             return storage.ReadLocalStreaming({{"post-trunc-key",
                                                 payload.size(),
                                                 0,
@@ -4379,6 +4411,282 @@ TEST_F(FileStorageTest,
         EXPECT_EQ(ActiveStreamingSourcesForTest(storage), 0u);
         EXPECT_TRUE(CanAllocateStagingBytesForTest(storage, 8192));
     }
+}
+
+TEST_F(FileStorageTest,
+       LocalStreamingSmallReadSucceedsAndLargeReadFallsBackUnderFragmentation) {
+    const std::string frag_dir = data_path + "/fragmented-arena";
+    ASSERT_TRUE(fs::create_directories(frag_dir));
+    FileStorageConfig config;
+    config.storage_filepath = frag_dir;
+    config.local_buffer_size = 2 * 1024 * 1024;
+    config.streaming_read.enabled = true;
+    config.streaming_read.slot_bytes = 1024 * 1024;
+    config.streaming_read.slots = 1;
+    FileStorage storage(config, nullptr, "local");
+
+    std::string small_val(4096, '\0');
+    for (size_t i = 0; i < small_val.size(); ++i) {
+        small_val[i] = static_cast<char>((i * 37 + 9) % 251);
+    }
+    std::string big_val(512 * 1024, 'L');
+    PrepareStreamingObjects(
+        storage, {{"frag-small", &small_val}, {"frag-big", &big_val}});
+
+    // Fragment the 2 MiB staging arena into alternating 64 KiB live blocks and
+    // 64 KiB free holes so no 1 MiB or 512 KiB contiguous block exists.
+    std::vector<BufferHandle> all_blocks;
+    while (auto h = AllocateStagingBufferForTest(storage, 64 * 1024)) {
+        all_blocks.push_back(std::move(*h));
+    }
+    ASSERT_GE(all_blocks.size(), 16u);
+    std::vector<BufferHandle> pinned_even;
+    for (size_t i = 0; i < all_blocks.size(); i += 2) {
+        pinned_even.push_back(std::move(all_blocks[i]));
+    }
+    all_blocks.clear();
+    ASSERT_FALSE(CanAllocateStagingBytesForTest(storage, 1024 * 1024));
+    ASSERT_FALSE(CanAllocateStagingBytesForTest(storage, 512 * 1024));
+
+    // A 4 KiB read allocates min(slot_bytes, 4 KiB) = 4 KiB and succeeds!
+    std::vector<char> small_out(small_val.size(), '\0');
+    auto small_res =
+        storage.ReadLocalStreaming({{"frag-small",
+                                     small_val.size(),
+                                     0,
+                                     {{small_out.data(), small_out.size()}}}});
+    ASSERT_TRUE(small_res.has_value()) << small_res.error();
+    EXPECT_EQ(std::memcmp(small_out.data(), small_val.data(), small_val.size()),
+              0);
+
+    // A 512 KiB single-chunk read cannot allocate a 512 KiB contiguous slot
+    // under 64 KiB holes and returns NO_AVAILABLE_HANDLE (fallback code) rather
+    // than BUFFER_OVERFLOW.
+    std::vector<char> big_out(big_val.size(), '\0');
+    auto big_res = storage.ReadLocalStreaming(
+        {{"frag-big", big_val.size(), 0, {{big_out.data(), big_out.size()}}}});
+    ASSERT_FALSE(big_res.has_value());
+    EXPECT_EQ(big_res.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+}
+
+TEST_F(FileStorageTest, LocalStreamingCoalescesThousandSmallObjectsInBucket) {
+    const std::string batch_dir = data_path + "/coalesced-small-batch";
+    ASSERT_TRUE(fs::create_directories(batch_dir));
+    FileStorageConfig config;
+    config.storage_filepath = batch_dir;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    config.streaming_read.enabled = true;
+    config.streaming_read.slot_bytes = 1024 * 1024;
+    config.streaming_read.slots = 4;
+    FileStorage storage(config, nullptr, "local");
+
+    BucketBackendConfig bucket_cfg;
+    // Linux pwritev caps iovecs at IOV_MAX (1024 = 512 key+value pairs per
+    // bucket), matching BucketBackendConfig's default 500 keys per bucket so
+    // 1000 x 16 KiB objects pack into 2 buckets (~8 MiB each) and coalesce
+    // from 1000 reads down to 16 ~1 MiB reads.
+    bucket_cfg.bucket_keys_limit = 500;
+    bucket_cfg.bucket_size_limit = 32 * 1024 * 1024;
+    auto backend = std::make_shared<BucketStorageBackend>(config, bucket_cfg);
+    ASSERT_TRUE(backend->Init());
+    SetStorageBackendForTest(storage, backend);
+
+    constexpr size_t kNumKeys = 1000;
+    constexpr size_t kValBytes = 16 * 1024;
+    std::vector<std::string> payloads(kNumKeys);
+    std::unordered_map<std::string, std::vector<Slice>> offload_batch_first;
+    std::unordered_map<std::string, std::vector<Slice>> offload_batch_second;
+    offload_batch_first.reserve(500);
+    offload_batch_second.reserve(500);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        payloads[i].resize(kValBytes);
+        for (size_t b = 0; b < kValBytes; b += 64) {
+            payloads[i][b] = static_cast<char>((i * 47 + b + 3) % 251);
+        }
+        payloads[i].back() = static_cast<char>((i * 19 + 7) % 251);
+        auto& target_batch =
+            i < 500 ? offload_batch_first : offload_batch_second;
+        target_batch.emplace(
+            "small-key-" + std::to_string(i),
+            std::vector<Slice>{{payloads[i].data(), kValBytes}});
+    }
+    ASSERT_TRUE(backend->BatchOffload(offload_batch_first, nullptr));
+    ASSERT_TRUE(backend->BatchOffload(offload_batch_second, nullptr));
+
+    size_t bucket_count = 0;
+    for (const auto& entry : fs::directory_iterator(batch_dir)) {
+        if (entry.path().extension() == ".bucket") ++bucket_count;
+    }
+    EXPECT_EQ(bucket_count, 2u);
+
+    // Issue in scrambled order (simulating unordered_map iteration in
+    // batch_get_into) and verify all 1000 x 16 KiB payloads match exactly.
+    std::vector<char> out(kNumKeys * kValBytes, '\0');
+    std::vector<FileStorage::LocalReadRequest> requests;
+    requests.reserve(kNumKeys);
+    for (size_t step = 0; step < kNumKeys; ++step) {
+        const size_t idx = (step * 397 + 23) % kNumKeys;
+        requests.push_back({"small-key-" + std::to_string(idx),
+                            kValBytes,
+                            0,
+                            {{out.data() + idx * kValBytes, kValBytes}}});
+    }
+    ASSERT_TRUE(storage.ReadLocalStreaming(requests));
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        ASSERT_EQ(std::memcmp(out.data() + i * kValBytes, payloads[i].data(),
+                              kValBytes),
+                  0)
+            << "key=" << i;
+    }
+}
+
+TEST_F(FileStorageTest,
+       LocalStreamingRacesConcurrentDeleteBucketAndEvictionWithoutOrphans) {
+    const std::string race_dir = data_path + "/stream-delete-race";
+    ASSERT_TRUE(fs::create_directories(race_dir));
+    FileStorageConfig config;
+    config.storage_filepath = race_dir;
+    config.local_buffer_size = 8192;
+    config.streaming_read.enabled = true;
+    config.streaming_read.slot_bytes = 4096;
+    config.streaming_read.slots = 2;
+    FileStorage storage(config, nullptr, "local");
+
+    class AcquireNotifyingBucketBackend final : public BucketStorageBackend {
+       public:
+        using BucketStorageBackend::BucketStorageBackend;
+        tl::expected<AcquiredReadSources, ErrorCode> AcquireReadSources(
+            const std::vector<ReadSourceRequest>& requests,
+            const std::function<bool(size_t)>& reserve_sources) override {
+            auto res = BucketStorageBackend::AcquireReadSources(
+                requests, reserve_sources);
+            if (res.has_value()) {
+                acquired_count.fetch_add(1, std::memory_order_release);
+            }
+            return res;
+        }
+        std::atomic<size_t> acquired_count{0};
+    };
+
+    BucketBackendConfig bucket_cfg;
+    bucket_cfg.eviction_policy = BucketEvictionPolicy::FIFO;
+    bucket_cfg.bucket_size_limit = 32 * 1024;
+    // Allow two ~32 KiB buckets, so a third ~32 KiB bucket evicts the first.
+    bucket_cfg.max_total_size = 75 * 1024;
+    auto backend =
+        std::make_shared<AcquireNotifyingBucketBackend>(config, bucket_cfg);
+    ASSERT_TRUE(backend->Init());
+    SetStorageBackendForTest(storage, backend);
+
+    std::string val_evict(32 * 1024, '\0');
+    std::string val_delete(32 * 1024, '\0');
+    std::string val_filler(32 * 1024, 'F');
+    for (size_t i = 0; i < val_evict.size(); ++i) {
+        val_evict[i] = static_cast<char>((i * 29 + 5) % 251);
+        val_delete[i] = static_cast<char>((i * 61 + 17) % 251);
+    }
+    ASSERT_TRUE(backend->BatchOffload(
+        {{"race-evict", {{val_evict.data(), val_evict.size()}}}}, nullptr));
+    ASSERT_TRUE(backend->BatchOffload(
+        {{"race-delete", {{val_delete.data(), val_delete.size()}}}}, nullptr));
+
+    // 1) Pause ReadLocalStreaming on "race-evict" after AcquireReadSources has
+    // opened the .bucket fd and released BucketReadGuard, declaring `reader`
+    // before `init_gate` so early assertion returns always unlock `init_gate`
+    // first.
+    std::vector<char> out_evict(val_evict.size(), '\0');
+    {
+        std::future<tl::expected<void, ErrorCode>> reader;
+        auto init_gate = LockStreamingInitForTest(storage);
+        reader = std::async(std::launch::async, [&] {
+            return storage.ReadLocalStreaming(
+                {{"race-evict",
+                  val_evict.size(),
+                  0,
+                  {{out_evict.data(), out_evict.size()}}}});
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (backend->acquired_count.load(std::memory_order_acquire) < 1u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_EQ(backend->acquired_count.load(std::memory_order_acquire), 1u);
+
+        std::vector<std::string> evicted;
+        const auto evict_start = std::chrono::steady_clock::now();
+        ASSERT_TRUE(backend->BatchOffload(
+            {{"race-filler", {{val_filler.data(), val_filler.size()}}}},
+            nullptr,
+            [&](const std::vector<std::string>& keys)
+                -> tl::expected<void, ErrorCode> {
+                evicted.insert(evicted.end(), keys.begin(), keys.end());
+                return {};
+            }));
+        EXPECT_LT(std::chrono::steady_clock::now() - evict_start,
+                  std::chrono::seconds(2));
+        EXPECT_EQ(evicted, std::vector<std::string>{"race-evict"});
+        EXPECT_FALSE(*backend->IsExist("race-evict"));
+
+        init_gate.unlock();
+        auto res = reader.get();
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_EQ(
+            std::memcmp(out_evict.data(), val_evict.data(), val_evict.size()),
+            0);
+    }
+
+    // 2) Pause a second stream (creating a fresh FileStorage over the existing
+    // backend so streaming_reads_ is uninitialized again) and race concurrent
+    // DeleteBucket("race-delete").
+    FileStorage storage2(config, nullptr, "local");
+    SetStorageBackendForTest(storage2, backend);
+    std::unordered_map<std::string, StorageObjectMetadata> meta_del;
+    ASSERT_TRUE(backend->BatchQuery({"race-delete"}, meta_del));
+    const int64_t del_bucket_id = meta_del.at("race-delete").bucket_id;
+
+    std::vector<char> out_delete(val_delete.size(), '\0');
+    {
+        std::future<tl::expected<void, ErrorCode>> reader;
+        auto init_gate = LockStreamingInitForTest(storage2);
+        reader = std::async(std::launch::async, [&] {
+            return storage2.ReadLocalStreaming(
+                {{"race-delete",
+                  val_delete.size(),
+                  0,
+                  {{out_delete.data(), out_delete.size()}}}});
+        });
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (backend->acquired_count.load(std::memory_order_acquire) < 2u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_EQ(backend->acquired_count.load(std::memory_order_acquire), 2u);
+
+        const auto del_start = std::chrono::steady_clock::now();
+        ASSERT_TRUE(backend->DeleteBucket(del_bucket_id));
+        EXPECT_LT(std::chrono::steady_clock::now() - del_start,
+                  std::chrono::seconds(2));
+        EXPECT_FALSE(*backend->IsExist("race-delete"));
+
+        init_gate.unlock();
+        auto res = reader.get();
+        ASSERT_TRUE(res.has_value()) << res.error();
+        EXPECT_EQ(std::memcmp(out_delete.data(), val_delete.data(),
+                              val_delete.size()),
+                  0);
+    }
+
+    // Only "race-filler"'s .bucket and .meta remain — zero orphan files.
+    size_t bucket_files = 0;
+    size_t meta_files = 0;
+    for (const auto& entry : fs::directory_iterator(race_dir)) {
+        if (entry.path().extension() == ".bucket") ++bucket_files;
+        if (entry.path().extension() == ".meta") ++meta_files;
+    }
+    EXPECT_EQ(bucket_files, 1u);
+    EXPECT_EQ(meta_files, 1u);
 }
 
 }  // namespace mooncake

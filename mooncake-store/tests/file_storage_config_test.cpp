@@ -468,16 +468,24 @@ TEST_F(FileStorageConfigTest, StreamingReadEnvAndValidation) {
               (std::pair<uint64_t, uint64_t>{0, 0}));
 
     // OffsetAllocator rounds non-exact bin sizes up (1150976 -> 1179648) and
-    // FileStorageConfig::Validate aligns local_buffer_size up to 4 KiB to
-    // match AlignedClientBufferAllocator::create().
+    // FileStorageConfig::Validate checks against local_buffer_size directly to
+    // match RegisterLocalMemory().
     config.streaming_read.slots = 4;
     config.streaming_read.slot_bytes = 1150976;  // 1 MiB + 100 KiB
     config.local_buffer_size = 4 * 1150976;
     EXPECT_FALSE(config.Validate());
-    config.local_buffer_size = 4 * 1179648 - 1024;  // rounds up to 4 * 1179648
-    EXPECT_TRUE(config.Validate());
+    config.local_buffer_size = 4 * 1179648 - 1024;
+    EXPECT_FALSE(config.Validate());
     config.local_buffer_size = 4 * 1179648;
     EXPECT_TRUE(config.Validate());
+
+    // Invalid streaming environment limits disable streaming_read gracefully
+    // instead of failing whole-client setup validation.
+    env.stream_slots.Set("32");  // 32 * 1 MiB > 16 MiB local_buffer_size
+    auto fallback_cfg = FileStorageConfig::FromEnvironment();
+    EXPECT_FALSE(fallback_cfg.streaming_read.enabled);
+    EXPECT_TRUE(fallback_cfg.Validate());
+    env.stream_slots.Set("4");
 
     for (uint64_t arena : {4ULL * 1024 * 1024, 8ULL * 1024 * 1024 * 1024}) {
         auto allocator =
