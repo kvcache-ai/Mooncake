@@ -584,12 +584,22 @@ class MooncakeConnectorWorker:
                 logger.error("Error in _sender_worker: %s", e)
 
     async def send_kv_to_decode(self, meta: MooncakeAgentMetadata):
+        missing = [
+            req_id for req_id in meta.request_ids if req_id not in self.reqs_need_send
+        ]
+        if missing:
+            # Fail the whole pull so the decoder gets TRANS_ERROR instead of
+            # TRANS_DONE for KV that was never written. Check before touching
+            # any entry: the requests that were found keep their expiry
+            # timers, so their blocks are still freed.
+            raise RuntimeError(
+                f"Requests {missing} not found in reqs_need_send; they may "
+                "have expired before the decoder pulled them"
+            )
+
         send_reqs: list[tuple[ReqId, SendBlockMeta]] = []
         for req_id in meta.request_ids:
-            send_meta = self.reqs_need_send.get(req_id)
-            if send_meta is None:
-                logger.warning("Request %s not found in reqs_need_send", req_id)
-                return
+            send_meta = self.reqs_need_send[req_id]
             # Mark it as not expired. We will send it now.
             send_meta.expire_time = float("inf")
             send_reqs.append((req_id, send_meta))
