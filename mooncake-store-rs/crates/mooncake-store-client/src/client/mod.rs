@@ -442,6 +442,9 @@ include!("runtime_io.rs");
 include!("runtime_write.rs");
 include!("facade.rs");
 
+mod local_read_session;
+pub use local_read_session::{LocalReadBorrow, LocalReadSession};
+
 pub fn stable_phase_spread_ms(identity: &str, interval_ms: u64, salt: &str) -> u64 {
     if interval_ms == 0 {
         return 0;
