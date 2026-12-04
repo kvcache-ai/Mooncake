@@ -41,8 +41,10 @@ bindings built with -DUSE_XPU=ON) and reuses its vLLM shims.
 """
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -335,29 +337,36 @@ def run_local(args: argparse.Namespace) -> int:
             common += [f"--{name.replace('_', '-')}", str(value)]
     common += ["--result", result, "--reference", result, "--done-file", done]
 
+    def stop_process(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            proc.wait()
+
     def spawn(role: str, xpu: int):
         # One Level Zero device per role; the master (if any) belongs to prefill.
         env = dict(os.environ, ONEAPI_DEVICE_SELECTOR=f"level_zero:{xpu}")
         if args.log_dir is not None:
             env["PYTHONUNBUFFERED"] = "1"
-        log = open(log_paths[role], "w")
+        log = stack.enter_context(open(log_paths[role], "w"))
         proc = subprocess.Popen(
-            [*common, "--role", role], env=env, stdout=log, stderr=subprocess.STDOUT
+            [*common, "--role", role],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        return proc, log
+        stack.callback(stop_process, proc)
+        return proc
 
-    prefill, plog = spawn("prefill", args.prefill_xpu)
-    decode, dlog = spawn("decode", args.decode_xpu)
-    try:
+    with ExitStack() as stack:
+        prefill = spawn("prefill", args.prefill_xpu)
+        decode = spawn("decode", args.decode_xpu)
         decode_rc = decode.wait(timeout=args.wait_timeout + 600)
         open(done, "w").close()
         prefill_rc = prefill.wait(timeout=120)
-    finally:
-        for proc in (prefill, decode):
-            if proc.poll() is None:
-                proc.kill()
-        plog.close()
-        dlog.close()
 
     for role, log_path in log_paths.items():
         with open(log_path) as f:
