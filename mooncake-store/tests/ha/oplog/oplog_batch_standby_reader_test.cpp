@@ -7,6 +7,7 @@
 #include <functional>
 #include <string_view>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ha/kv/ha_kv_backend.h"
@@ -65,6 +66,9 @@ class FakeHaKvBackend : public HaKvBackend {
     int range_calls() const { return range_calls_; }
     int serializable_range_calls() const { return serializable_range_calls_; }
     int batch_get_calls() const { return batch_get_calls_; }
+    std::vector<std::string> TakeRangeBeginKeys() {
+        return std::exchange(range_begin_keys_, {});
+    }
     std::function<void()> before_range;
     std::function<void()> before_serializable_range;
     void Erase(std::string_view key) { values_.erase(std::string(key)); }
@@ -89,6 +93,7 @@ class FakeHaKvBackend : public HaKvBackend {
             next_range_error_ = ErrorCode::OK;
             return error;
         }
+        range_begin_keys_.emplace_back(begin_key);
         kvs.clear();
         for (const auto& [key, value] : values) {
             if (key >= begin_key && key < end_key) {
@@ -100,6 +105,7 @@ class FakeHaKvBackend : public HaKvBackend {
     }
     std::map<std::string, std::string> values_;
     std::map<std::string, std::string> local_values_;
+    std::vector<std::string> range_begin_keys_;
     bool local_view_enabled_{false};
     int range_calls_{0};
     int serializable_range_calls_{0};
@@ -653,6 +659,38 @@ TEST(OpLogBatchStandbyReaderTest, FullPageContinuesOnNextPoll) {
     ASSERT_TRUE(first_page_prefix.has_value());
     EXPECT_EQ(2u, first_page_prefix->batch_id);
     EXPECT_EQ(2u, first_page_prefix->last_seq);
+    auto first_cursor = reader.GetResumeCursor();
+    ASSERT_TRUE(first_cursor.has_value());
+    EXPECT_EQ(2u, first_cursor->batch_id);
+    EXPECT_EQ(2u, first_cursor->last_seq);
+
+    MockMetadataStore resumed_metadata;
+    OpLogApplier resumed_applier(&resumed_metadata, "clusterA");
+    resumed_applier.Recover(first_cursor->last_seq);
+    OpLogBatchStandbyReader resumed_reader("clusterA", backend,
+                                           resumed_applier);
+    ASSERT_EQ(ErrorCode::OK, resumed_reader.SetBaselineCursor(*first_cursor));
+    backend.TakeRangeBeginKeys();
+
+    auto resumed = resumed_reader.PollOnce(/*max_batches=*/2);
+    ASSERT_EQ(ErrorCode::OK, resumed.error);
+    EXPECT_EQ(1u, resumed.applied_batches);
+    EXPECT_EQ(1u, resumed.applied_entries);
+    EXPECT_FALSE(resumed.has_more_pages);
+    EXPECT_EQ(4u, resumed_applier.GetExpectedSequenceId());
+    auto resumed_cursor = resumed_reader.GetResumeCursor();
+    ASSERT_TRUE(resumed_cursor.has_value());
+    EXPECT_EQ(3u, resumed_cursor->batch_id);
+    EXPECT_EQ(3u, resumed_cursor->last_seq);
+    const auto range_begin_keys = backend.TakeRangeBeginKeys();
+    ASSERT_FALSE(range_begin_keys.empty());
+    EXPECT_EQ(BuildBatchRecordRange("clusterA", 2).begin_key,
+              range_begin_keys.front());
+    const std::string first_batch_key =
+        BuildBatchRecordRange("clusterA", 0).begin_key;
+    for (const auto& key : range_begin_keys) {
+        EXPECT_NE(first_batch_key, key);
+    }
 
     auto second = reader.PollOnce(/*max_batches=*/2);
     ASSERT_EQ(ErrorCode::OK, second.error);
@@ -665,6 +703,45 @@ TEST(OpLogBatchStandbyReaderTest, FullPageContinuesOnNextPoll) {
     ASSERT_TRUE(applied_prefix.has_value());
     EXPECT_EQ(3u, applied_prefix->batch_id);
     EXPECT_EQ(3u, applied_prefix->last_seq);
+}
+
+TEST(OpLogBatchStandbyReaderTest, GetResumeCursorRequiresExactApplierMatch) {
+    FakeHaKvBackend backend;
+    MockMetadataStore metadata_store;
+    OpLogApplier applier(&metadata_store, "clusterA");
+    OpLogBatchStandbyReader reader("clusterA", backend, applier);
+    EXPECT_FALSE(reader.GetResumeCursor().has_value());
+
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildDurablePrefixKey("clusterA"),
+                          EncodeDurablePrefix({.batch_id = 2, .last_seq = 4})));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildBatchRecordKey("clusterA", 1),
+                          EncodeOpLogBatchRecord(MakeBatch(1, 1, 2))));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Put(BuildBatchRecordKey("clusterA", 2),
+                          EncodeOpLogBatchRecord(MakeBatch(2, 3, 4))));
+    ASSERT_EQ(ErrorCode::OK, reader.PollOnce(/*max_batches=*/1).error);
+    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
+    auto resume_cursor = reader.GetResumeCursor();
+    ASSERT_TRUE(resume_cursor.has_value());
+    EXPECT_EQ(1u, resume_cursor->batch_id);
+    EXPECT_EQ(2u, resume_cursor->last_seq);
+
+    applier.Recover(3);
+    EXPECT_EQ(4u, applier.GetExpectedSequenceId());
+    EXPECT_FALSE(reader.GetResumeCursor().has_value());
+
+    applier.Recover(1);
+    EXPECT_EQ(2u, applier.GetExpectedSequenceId());
+    EXPECT_FALSE(reader.GetResumeCursor().has_value());
+
+    applier.Recover(2);
+    EXPECT_EQ(3u, applier.GetExpectedSequenceId());
+    resume_cursor = reader.GetResumeCursor();
+    ASSERT_TRUE(resume_cursor.has_value());
+    EXPECT_EQ(1u, resume_cursor->batch_id);
+    EXPECT_EQ(2u, resume_cursor->last_seq);
 }
 
 TEST(OpLogBatchStandbyReaderTest, DefaultPageLimitBoundsPollProgress) {
