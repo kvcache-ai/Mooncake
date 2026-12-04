@@ -1,7 +1,8 @@
 from dataclasses import dataclass
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 from mooncake.reshard.weight.stream_chunks import (
     chunk_nbytes,
     chunk_table,
