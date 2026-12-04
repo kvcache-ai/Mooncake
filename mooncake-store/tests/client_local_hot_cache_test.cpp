@@ -106,7 +106,9 @@ class LocalHotCacheTest : public ::testing::Test {
 
     void SetUp() override {}
 
-    void TearDown() override {}
+    void TearDown() override {
+        if (test_client_) CleanupTestClient(*test_client_);
+    }
 
     // Helper to create a slice with test data
     Slice CreateSlice(size_t size, char fill_char = 'A') {
@@ -170,9 +172,9 @@ class LocalHotCacheTest : public ::testing::Test {
     // Helper to setup client with hot cache enabled and mount segment
     struct TestClientContext {
         std::shared_ptr<Client> client;
-        void* segment_ptr;
-        size_t segment_size;
-        const char* original_env;
+        void* segment_ptr = nullptr;
+        size_t segment_size = 0;
+        std::optional<std::string> original_env;
     };
 
     // Helper to create client with common parameters
@@ -189,9 +191,12 @@ class LocalHotCacheTest : public ::testing::Test {
     static std::string master_address_;
     static std::string metadata_url_;
 
-    TestClientContext SetupTestClientWithHotCache() {
-        TestClientContext ctx;
-        ctx.original_env = std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE");
+    TestClientContext& SetupTestClientWithHotCache() {
+        auto& ctx = test_client_.emplace();
+        if (const char* previous =
+                std::getenv("MC_STORE_LOCAL_HOT_CACHE_SIZE")) {
+            ctx.original_env = previous;
+        }
         setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", "33554432",
                1);  // 32MB = 2 blocks
 
@@ -233,7 +238,8 @@ class LocalHotCacheTest : public ::testing::Test {
             free_memory("", ctx.segment_ptr);
         }
         if (ctx.original_env) {
-            setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", ctx.original_env, 1);
+            setenv("MC_STORE_LOCAL_HOT_CACHE_SIZE", ctx.original_env->c_str(),
+                   1);
         } else {
             unsetenv("MC_STORE_LOCAL_HOT_CACHE_SIZE");
         }
@@ -248,11 +254,11 @@ class LocalHotCacheTest : public ::testing::Test {
         std::vector<Slice> put_slices;
         put_slices.emplace_back(Slice{put_buffer.data(), data.size()});
         auto put_result = client->Put(key, put_slices, config);
-        (void)put_result;  // Suppress unused variable warning
-        // If Put fails, the test will fail when trying to Get the data
+        ASSERT_TRUE(put_result.has_value()) << toString(put_result.error());
     }
 
    private:
+    std::optional<TestClientContext> test_client_;
     std::vector<std::vector<char>> test_data_;  // Keep test data alive
 };
 
@@ -260,6 +266,67 @@ class LocalHotCacheTest : public ::testing::Test {
 mooncake::testing::InProcMaster LocalHotCacheTest::master_;
 std::string LocalHotCacheTest::master_address_;
 std::string LocalHotCacheTest::metadata_url_;
+
+TEST_F(LocalHotCacheTest, PrefixRemovalInvalidatesOnlyMatchingCachedKeys) {
+    LocalHotCache cache(4096, 1024, false);
+    const auto slice = CreateSlice(32, 'A');
+    for (const auto& key :
+         {"session.1/a", "session.1/b", "session.10/a", "keep/a"}) {
+        ASSERT_TRUE(PutHotKeyHelper(cache, key, slice));
+    }
+    EXPECT_EQ(cache.RemoveHotKeysByPrefixes(
+                  {"session.1/a", "session.1/", "session.1/"}),
+              2u);
+    EXPECT_FALSE(cache.HasHotKey("session.1/a"));
+    EXPECT_FALSE(cache.HasHotKey("session.1/b"));
+    EXPECT_TRUE(cache.HasHotKey("session.10/a"));
+    EXPECT_TRUE(cache.HasHotKey("keep/a"));
+    EXPECT_EQ(cache.RemoveHotKeysByPrefixes({}), 0u);
+}
+
+TEST_F(LocalHotCacheTest, ClientPrefixRemovalReachesMasterAndInvalidatesCache) {
+    auto& ctx = SetupTestClientWithHotCache();
+    ASSERT_NE(ctx.client, nullptr);
+    ASSERT_NE(ctx.segment_ptr, nullptr);
+    const std::string target = "prefix-delete/session.1/chunk";
+    const std::string keep = "prefix-delete/session.10/chunk";
+    PutTestData(ctx.client.get(), target, "target");
+    PutTestData(ctx.client.get(), keep, std::string(32, 'B'));
+    auto cache = ctx.client->GetHotCache();
+    ASSERT_NE(cache, nullptr);
+    ASSERT_TRUE(PutHotKeyHelper(*cache, target, CreateSlice(32, 'A')));
+    ASSERT_TRUE(PutHotKeyHelper(*cache, keep, CreateSlice(32, 'B')));
+    const auto result =
+        ctx.client->RemoveByPrefixes({"prefix-delete/session.1/"}, true);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, 1);
+    EXPECT_FALSE(cache->HasHotKey(target));
+    EXPECT_TRUE(cache->HasHotKey(keep));
+    EXPECT_FALSE(ctx.client->Query(target).has_value());
+    EXPECT_TRUE(ctx.client->Query(keep).has_value());
+    const auto invalid =
+        ctx.client->RemoveByPrefixes({"prefix-delete/", ""}, true);
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_TRUE(ctx.client->Query(keep).has_value());
+
+    // A peer deletes the remaining key. A zero-count prefix cleanup must still
+    // invalidate this client's cached value before the peer reuses the key.
+    auto peer = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(peer.has_value());
+    ASSERT_TRUE((*peer)->Remove(keep, true).has_value());
+    const auto empty = ctx.client->RemoveByPrefixes({"prefix-delete/"}, true);
+    ASSERT_TRUE(empty.has_value());
+    EXPECT_EQ(*empty, 0);
+    EXPECT_FALSE(cache->HasHotKey(keep));
+
+    const std::string replacement(32, 'C');
+    PutTestData(peer->get(), keep, replacement);
+    std::string readback(replacement.size(), ' ');
+    std::vector<Slice> slices{{readback.data(), readback.size()}};
+    ASSERT_TRUE(ctx.client->Get(keep, slices).has_value());
+    EXPECT_EQ(readback, replacement);
+}
 
 // Test LocalHotCache construction
 TEST_F(LocalHotCacheTest, Construction) {

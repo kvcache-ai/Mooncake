@@ -4052,6 +4052,25 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
     return {};
 }
 
+tl::expected<long, ErrorCode> Client::RemoveByPrefixes(
+    const std::vector<std::string>& prefixes, bool force) {
+    if (prefixes.empty()) return 0L;
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (!hot_cache_) return master_client_.RemoveByPrefixes(prefixes, force);
+    if (std::find(prefixes.begin(), prefixes.end(), "") != prefixes.end()) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    hot_cache_->BumpCacheEpoch();
+    auto result = master_client_.RemoveByPrefixes(prefixes, force);
+    // A peer may already have removed the key (zero count), or this RPC
+    // may have deleted some matches before reporting a persistence error.
+    hot_cache_->BumpCacheEpoch();
+    hot_cache_->RemoveHotKeysByPrefixes(prefixes);
+    return result;
+}
+
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
     // KVCS has no provider-side key listing or conditional bulk delete yet.

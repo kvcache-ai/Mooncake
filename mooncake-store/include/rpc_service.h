@@ -173,6 +173,10 @@ class WrappedMasterService {
         const std::string& key, bool force = false,
         const std::string& tenant_id = "default");
 
+    tl::expected<long, ErrorCode> RemoveByPrefixes(
+        const std::vector<std::string>& prefixes, bool force = false,
+        const std::string& tenant_id = "default");
+
     tl::expected<long, ErrorCode> RemoveByRegex(
         const std::string& str, bool force = false,
         const std::string& tenant_id = "default");
