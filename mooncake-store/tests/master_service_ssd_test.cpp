@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "master_metric_manager.h"
+#include "object_test_helpers.h"
 #include "types.h"
 
 namespace mooncake::test {
@@ -88,6 +89,65 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                          .size = object_size};
     ASSERT_TRUE(service.NotifyOffloadSuccess(client_id, {task}, {metadata})
                     .has_value());
+}
+
+TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    const UUID client_id = generate_uuid();
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "idle-node";
+    segment.te_endpoint = segment.name;
+    segment.base = 0x310000000;
+    segment.size = 16 * 1024 * 1024;
+    ASSERT_TRUE(service.MountSegment(segment, client_id));
+    ASSERT_TRUE(service.MountLocalDiskSegment(client_id, false));
+
+    const auto tenant = TenantId::Default();
+    const std::string key = "idle-key";
+    auto expect_idle = [&] {
+        auto object = MasterServiceTestPeer::ReadObject(service, {tenant, key});
+        ASSERT_TRUE(object);
+        EXPECT_FALSE(object->state().HasTaskFields());
+    };
+
+    ASSERT_TRUE(service.PutStart(client_id, key, tenant, 1024, {}));
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    expect_idle();
+    ASSERT_TRUE(service.UpsertStart(client_id, key, tenant, 1024, {}));
+    expect_idle();
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(service.NotifyPromotionFailure(client_id, key, tenant));
+        expect_idle();
+    }
+    ASSERT_TRUE(service.Remove(key, tenant, true));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, key}));
+}
+
+TEST_F(MasterServiceSSDTest,
+       EraseMetadataKeepsIdleTaskFieldsAbsentUntilTearDown) {
+    // Inspect after service cleanup, while the route still owns the record.
+    struct Observer : metadata::NamespaceObserver {
+        bool saw_teardown = false;
+        void OnBeforeTearDown(const TenantId&,
+                              const route::WriteGuard& guard) override {
+            saw_teardown = true;
+            EXPECT_FALSE(guard.state().HasTaskFields());
+        }
+        void OnWriteRelease(const TenantId&,
+                            const route::WriteGuard&) override {}
+    } observer;
+    MasterService service(MasterServiceConfig{});
+    metadata::Namespace ns(TenantId::Default(), nullptr, nullptr, nullptr,
+                           &observer);
+    auto guard = ns.objects.WriteKey("idle");
+    PublishEnvelope(guard);
+    MasterServiceTestPeer(service).EraseMetadata(ns, guard);
+    EXPECT_TRUE(observer.saw_teardown);
 }
 
 TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
