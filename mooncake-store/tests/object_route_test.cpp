@@ -98,38 +98,29 @@ TEST(ObjectRouteTest, PublishMakesTheObjectReachableUnderItsKey) {
     EXPECT_FALSE(route.Write("missing").has_value());
 }
 
-TEST(ObjectRouteTest, ReclaimsIdleTaskFieldsButKeepsActiveCooldown) {
-    ObjectRoute route;
-    {
-        auto write = route.WriteKey("key");
-        test::PublishEnvelope(write);
-        EXPECT_FALSE(write.state().Tasks().offloading_task);
-        EXPECT_EQ(write.state().ExistingTasks(), nullptr);
-        auto& tasks = write.state().MutableTasks();
-        tasks.offloading_task.emplace();
-        EXPECT_TRUE(write.state().HasWorkInFlight());
-        tasks.offloading_task.reset();
-        tasks.dynamic_replication_cooldown =
-            std::chrono::steady_clock::time_point::max();
-    }
-    for (auto object : route.WriteCursor()) {
-        auto* tasks = object.state().ExistingTasks();
-        ASSERT_NE(tasks, nullptr);
-        EXPECT_FALSE(object.state().HasWorkInFlight());
-        EXPECT_EQ(tasks->dynamic_replication_cooldown,
-                  std::chrono::steady_clock::time_point::max());
-        tasks->dynamic_replication_cooldown =
-            std::chrono::steady_clock::time_point::min();
-        break;
-    }
-    {
-        auto write = route.Write("key");
-        ASSERT_TRUE(write);
-        EXPECT_EQ(write->state().ExistingTasks(), nullptr);
-        write->state().MutableTasks().promotion_candidate.emplace();
-        write->state().MutableTasks().promotion_candidate.reset();
-    }
-    EXPECT_EQ(route.Write("key")->state().ExistingTasks(), nullptr);
+TEST(ObjectRouteTest, ClearingTasksReclaimsOnlyIdleState) {
+    route::ObjectState state;
+    EXPECT_FALSE(state.HasTaskFields());
+    state.ClearOffloadingTask();
+    EXPECT_FALSE(state.HasTaskFields());
+    state.EmplaceOffloadingTask({});
+    state.EmplacePromotionTask({});
+    state.ClearOffloadingTask();
+    ASSERT_NE(state.promotion_task(), nullptr);
+    EXPECT_TRUE(state.HasWorkInFlight());
+    state.ClearPromotionTask();
+    EXPECT_FALSE(state.HasTaskFields());
+
+    state.EmplaceDynamicReplicaPending({});
+    state.SetDynamicReplicationCooldown(
+        std::chrono::steady_clock::time_point::max());
+    state.ClearDynamicReplicaPending();
+    EXPECT_FALSE(state.HasWorkInFlight());
+    EXPECT_TRUE(state.HasTaskFields());
+    EXPECT_EQ(state.dynamic_replication_cooldown(),
+              std::chrono::steady_clock::time_point::max());
+    state.SetDynamicReplicationCooldown({});
+    EXPECT_FALSE(state.HasTaskFields());
 }
 
 TEST(ObjectRouteTest, WriteKeyLocksAnAbsentKeyWithoutPublishing) {
@@ -643,24 +634,22 @@ TEST(ObjectRouteTest, WriteCursorChangesMetadataAndState) {
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.WriteKey(key);
         test::PublishEnvelope(guard);
-        guard.state().MutableTasks().offloading_task.emplace();
+        guard.state().EmplaceOffloadingTask({});
     }
 
     // A write cursor may change a task, but not whether the object has work
     // in flight: it does not run the observer.
     for (auto object : route.WriteCursor()) {
         object.metadata().MutablePart(0).SetChecksum(42);
-        object.state().MutableTasks().offloading_task->mirror_clients.push_back(
-            UUID{3, 4});
+        object.state().offloading_task()->mirror_clients.push_back(UUID{3, 4});
     }
     for (const char* key : {"k1", "k2"}) {
         auto guard = route.Read(key);
         ASSERT_TRUE(guard.has_value());
         ASSERT_TRUE(guard->metadata().GetPart(0).checksum().has_value());
         EXPECT_EQ(*guard->metadata().GetPart(0).checksum(), 42u);
-        ASSERT_TRUE(guard->state().Tasks().offloading_task.has_value());
-        EXPECT_EQ(guard->state().Tasks().offloading_task->mirror_clients.size(),
-                  1u);
+        ASSERT_TRUE(guard->state().offloading_task());
+        EXPECT_EQ(guard->state().offloading_task()->mirror_clients.size(), 1u);
     }
 }
 

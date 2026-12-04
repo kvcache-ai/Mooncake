@@ -860,13 +860,12 @@ class MasterServiceHATest : public ::testing::Test {
         auto hold = MasterServiceTestPeer::WriteObject(
             *service, MasterServiceTestPeer::ObjectIdentity{tenant, key});
         ASSERT_TRUE(hold.has_value());
-        hold->state().MutableTasks().promotion_task =
-            MasterServiceTestPeer::PromotionTask{
-                .source_id = 0,
-                .alloc_id = alloc_id,
-                .object_size = object_size,
-                .start_time = std::chrono::system_clock::now(),
-                .holder_id = holder_id};
+        hold->state().EmplacePromotionTask(
+            {.source_id = 0,
+             .alloc_id = alloc_id,
+             .object_size = object_size,
+             .start_time = std::chrono::system_clock::now(),
+             .holder_id = holder_id});
     }
 
     static bool NeedMemoryEvictionForTesting(const MasterService& service) {

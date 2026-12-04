@@ -13,7 +13,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <new>
 #include <set>
 #include <shared_mutex>
 #include <sstream>
@@ -1693,8 +1692,7 @@ bool MasterService::QueueManagedWeightMemberOffload(
         return metadata.group_id == revision.manifest.payload_group_id &&
                metadata.data_type == ObjectDataType::WEIGHT;
     }
-    auto& offloading_task = accessor.GetState().MutableTasks().offloading_task;
-    if (offloading_task) {
+    if (auto* offloading_task = accessor.GetState().offloading_task()) {
         if (offloading_task->weight_operation_id.has_value() &&
             offloading_task->weight_operation_id != revision.operation_id) {
             return false;
@@ -1726,13 +1724,13 @@ bool MasterService::QueueManagedWeightMemberOffload(
         });
     if (source_pin.Active()) {
         const ReplicaID source_id = source_pin.replica_id();
-        offloading_task = OffloadingTask{
+        accessor.GetState().EmplaceOffloadingTask({
             .source_id = source_id,
             .start_time = std::chrono::system_clock::now(),
             .mirror_clients = std::move(mirror_clients),
             .source_pin = std::move(source_pin),
             .weight_operation_id = revision.operation_id,
-        };
+        });
         return true;
     }
     return false;
@@ -2197,15 +2195,15 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     // ReplicaPin automatically). When BatchEvict deletes metadata, Store
     // Worker may still have an in-flight offload for this key. Without this
     // cleanup the task becomes an orphan that only expires after 600s.
-    if (state.Tasks().offloading_task) {
-        state.MutableTasks().offloading_task.reset();
+    if (state.offloading_task()) {
+        state.ClearOffloadingTask();
 
         // The mailbox entry must be dropped too, otherwise the next
         // OffloadObjectHeartbeat drains a task-less key back to the client and
         // produces an orphan bucket.
         local_ssd_manager_.RemoveOffloadFromAll(tenant_id, key);
     }
-    state.MutableTasks().replication_task.reset();
+    state.ClearReplicationTask();
     ErasePromotionTaskIfPresent(state);
     dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
     // The candidate leaves the retry index with the object, or the index would
@@ -5652,6 +5650,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 
     if (replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
+        !accessor.GetState().offloading_task() &&
         !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
@@ -5671,11 +5670,11 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                     source_pin = replica.Pin();
                 }
             });
-        if (source_pin.Active() && !state.Tasks().offloading_task) {
+        if (source_pin.Active()) {
             const ReplicaID source_id = source_pin.replica_id();
-            state.MutableTasks().offloading_task = OffloadingTask{
-                source_id, std::chrono::system_clock::now(),
-                std::move(mirror_clients), std::move(source_pin)};
+            state.EmplaceOffloadingTask(
+                {source_id, std::chrono::system_clock::now(),
+                 std::move(mirror_clients), std::move(source_pin)});
         }
     }
 
@@ -6104,14 +6103,14 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
 
                 // Reject if a Copy/Move task is actively reading this key's
                 // replicas.
-                if (state.Tasks().replication_task) {
+                if (state.replication_task()) {
                     LOG(INFO) << "key=" << key
                               << ", error=object_has_replication_task";
                     return tl::make_unexpected(
                         ErrorCode::OBJECT_HAS_REPLICATION_TASK);
                 }
 
-                if (state.Tasks().promotion_task) {
+                if (state.promotion_task()) {
                     LOG(INFO)
                         << "key=" << key << ", error=object_has_promotion_task";
                     return tl::make_unexpected(
@@ -6850,11 +6849,10 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
 
     // Create replication task for tracking, pinning source to protect it from
     // eviction until the task ends or is discarded.
-    auto& replication_task = state.MutableTasks().replication_task;
-    if (replication_task) {
+    if (state.replication_task()) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
-    replication_task.emplace(ReplicationTask{
+    auto& replication_task = state.EmplaceReplicationTask({
         .client_id = client_id,
         .start_time = std::chrono::system_clock::now(),
         .type = ReplicationTask::Type::COPY,
@@ -6868,7 +6866,7 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     dynamic_replication_.RegisterCopyStartLocked(
         metadata, state, src_segment,
         DynamicReplicationController::VersionEpoch(metadata),
-        new_target_segments, replication_task->replica_ids);
+        new_target_segments, replication_task.replica_ids);
     pending_guard.Release();
 
     // Add replicas to the object.
@@ -7153,7 +7151,7 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
                    << ", replica not found or not completed";
         return tl::make_unexpected(ErrorCode::REPLICA_NOT_FOUND);
     }
-    if (accessor.InProcessing() || accessor.GetState().Tasks().offloading_task ||
+    if (accessor.InProcessing() || accessor.GetState().offloading_task() ||
         source->is_busy()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
@@ -7214,11 +7212,10 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
 
     // Create replication task for tracking, pinning source to protect it from
     // eviction until the move ends or is discarded.
-    auto& replication_task = accessor.GetState().MutableTasks().replication_task;
-    if (replication_task) {
+    if (accessor.GetState().replication_task()) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
-    replication_task.emplace(ReplicationTask{
+    auto& replication_task = accessor.GetState().EmplaceReplicationTask({
         .client_id = client_id,
         .start_time = std::chrono::system_clock::now(),
         .type = ReplicationTask::Type::MOVE,
@@ -7227,7 +7224,7 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         .source_pin = source->Pin(),
     });
     if (target != nullptr) {
-        replication_task->existing_move_target = target->id();
+        replication_task.existing_move_target = target->id();
     }
 
     // Add replicas to the object.
@@ -7296,7 +7293,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
 
     // The Move owns one reference. A task that still needs the source must
     // release its reference while the replica is still in the metadata.
-    if (source->get_refcnt() != 1 || accessor.GetState().Tasks().offloading_task) {
+    if (source->get_refcnt() != 1 || accessor.GetState().offloading_task()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
@@ -7554,7 +7551,7 @@ tl::expected<void, ErrorCode> MasterService::CheckRemovable(
     if (!metadata.AllReplicas(&Replica::fn_is_completed)) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
-    if (state.Tasks().replication_task) {
+    if (state.replication_task()) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
     }
     return {};
@@ -7827,7 +7824,7 @@ void MasterService::CancelPromotionTaskForRemovedReplicas(
     }
 
     auto& state = accessor.GetState();
-    const auto& task = state.MutableTasks().promotion_task;
+    const auto* task = state.promotion_task();
     if (!task || task->alloc_id == 0 ||
         std::find(removed_replica_ids.begin(), removed_replica_ids.end(),
                   task->alloc_id) == removed_replica_ids.end()) {
@@ -8385,7 +8382,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
             MakeObjectIdentity(task.key, TenantId(task.tenant_id));
         MetadataAccessorRW accessor(this, object_id);
         if (accessor.Exists()) {
-            accessor.GetState().MutableTasks().offloading_task.reset();
+            accessor.GetState().ClearOffloadingTask();
         }
     }
     return std::vector<OffloadTaskItem>{};
@@ -8470,13 +8467,13 @@ auto MasterService::NotifyOffloadSuccess(
                 master_state_mutex_);
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
-                auto& offloading_task = accessor.GetState().MutableTasks().offloading_task;
-                if (offloading_task) {
+                if (auto* offloading_task =
+                        accessor.GetState().offloading_task()) {
                     if (offloading_task->weight_operation_id.has_value()) {
                         failed_weight_operation_ids.push_back(
                             *offloading_task->weight_operation_id);
                     }
-                    offloading_task.reset();
+                    accessor.GetState().ClearOffloadingTask();
                     MasterMetricManager::instance().inc_offload_failed(
                         UuidToString(client_id));
                 }
@@ -8512,7 +8509,7 @@ auto MasterService::NotifyOffloadSuccess(
             MetadataAccessorRW accessor(this, request_object_id);
             if (accessor.Exists()) {
                 auto& obj_metadata = accessor.Get();
-                auto& offloading_task = accessor.GetState().MutableTasks().offloading_task;
+                auto* offloading_task = accessor.GetState().offloading_task();
                 if (offloading_task &&
                     replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
@@ -8525,7 +8522,7 @@ auto MasterService::NotifyOffloadSuccess(
                 // for a master-admitted offload completion. Without this task
                 // marker, fall through to the regular registration check.
                 if (offloading_task) {
-                    offloading_task.reset();
+                    accessor.GetState().ClearOffloadingTask();
 
                     if (!segment_mounted) {
                         // The offload bookkeeping above still ran; only the
@@ -8656,10 +8653,6 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     if (!source_session->IsServing()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    if (mirror_clients) {
-        mirror_clients->reserve(mirror_clients->size() + 1);
-    }
-    const auto client_id_str = UuidToString(*client_id);
     ErrorCode err;
     {
         auto allocator_access = segment_manager_.getAllocatorAccess();
@@ -8683,24 +8676,21 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     if (err != ErrorCode::OK) {
         if (err == ErrorCode::KEYS_ULTRA_LIMIT) {
             MasterMetricManager::instance().inc_offload_enqueue_rejected(
-                client_id_str);
+                UuidToString(*client_id));
         }
         return tl::make_unexpected(err);
     }
     if (mirror_clients) {
         mirror_clients->push_back(*client_id);
     }
-    try {
-        MasterMetricManager::instance().inc_offload_enqueued(client_id_str);
-    } catch (const std::bad_alloc&) {
-        // The mailbox owns the task even if its metric could not be recorded.
-    }
+    MasterMetricManager::instance().inc_offload_enqueued(
+        UuidToString(*client_id));
     return {};
 }
 
 bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
                                             const ObjectIdentity& object_id) {
-    auto& offloading_task = state.MutableTasks().offloading_task;
+    auto* offloading_task = state.offloading_task();
     if (!offloading_task) {
         return true;
     }
@@ -8716,7 +8706,7 @@ bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
 
     MasterMetricManager::instance().inc_offload_cancelled(
         UuidToString(mirror_clients[0]));
-    offloading_task.reset();
+    state.ClearOffloadingTask();
     return true;
 }
 
@@ -8819,7 +8809,7 @@ size_t MasterService::RunPromotionCandidateRetry() {
             // Quick pre-filter under the key's lock to avoid adding
             // candidates that are obviously ineligible.
             if (!metadata.IsValid() || state.is_processing ||
-                state.Tasks().promotion_task ||
+                state.promotion_task() ||
                 metadata.HasReplica(&Replica::fn_is_memory_replica) ||
                 !metadata.HasReplica(&Replica::fn_is_local_disk_replica)) {
                 promotion_candidates_.EraseLocked(object_id.tenant_id,
@@ -8883,7 +8873,7 @@ void MasterService::CleanupExpiredDynamicReplicationState() {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key},
                                     MetadataAccessorRW::AsIs{});
         if (!accessor.IsPublished() ||
-            !accessor.GetState().Tasks().dynamic_replication_pending) {
+            !accessor.GetState().dynamic_replication_pending()) {
             dynamic_replication_.UnindexPendingLocked(tenant_id, key);
             continue;
         }
@@ -8892,7 +8882,7 @@ void MasterService::CleanupExpiredDynamicReplicationState() {
             continue;
         }
         task_manager_.get_write_access().fail_task_if_pending(
-            state.MutableTasks().dynamic_replication_pending->task_id,
+            state.dynamic_replication_pending()->task_id,
             "dynamic replica lease expired");
         dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
     }
@@ -9094,8 +9084,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
 
     // Dedup: don't queue twice if a promotion is already in flight or if a
     // MEMORY replica has appeared since GetReplicaList observed only-disk.
-    auto& promotion_task = state.MutableTasks().promotion_task;
-    if (promotion_task) {
+    if (auto* promotion_task = state.promotion_task()) {
         // A read hit an already in-flight promotion: re-mark the queued
         // entry's recency so the next heartbeat delivers it ahead of stale
         // admissions. No-op if the heartbeat already took the entry (the
@@ -9181,7 +9170,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // execution-failure cycles; an absent candidate means a fresh chain (0).
     const uint32_t execution_failures =
         promotion_candidates_.ConsumeLocked(object_id.tenant_id, key, state);
-    promotion_task = PromotionTask{
+    state.EmplacePromotionTask({
         .source_id = source->id(),
         .alloc_id = 0,
         .object_size = object_size,
@@ -9189,7 +9178,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         .holder_id = holder_id,
         .execution_failures = execution_failures,
         .source_pin = std::move(source_pin),
-    };
+    });
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_admitted();
@@ -9223,9 +9212,8 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
     // promotion-on-hit task): a normal outcome for best-effort prefetch,
     // reported distinctly so the caller can skip silently instead of
     // running the promotion chain into a guaranteed failure.
-    auto& promotion_task = accessor.GetState().MutableTasks().promotion_task;
     if (metadata.HasReplica(&Replica::fn_is_memory_replica) ||
-        promotion_task.has_value()) {
+        accessor.GetState().promotion_task()) {
         return tl::make_unexpected(ErrorCode::PROMOTION_ALREADY_EXISTS);
     }
 
@@ -9270,7 +9258,7 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
         source->get_descriptor().get_local_disk_descriptor().object_size;
     const uint32_t execution_failures = promotion_candidates_.ConsumeLocked(
         object_id.tenant_id, object_id.user_key, accessor.GetState());
-    promotion_task = PromotionTask{
+    accessor.GetState().EmplacePromotionTask({
         .source_id = source->id(),
         .alloc_id = 0,
         .object_size = object_size,
@@ -9279,7 +9267,7 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
         .execution_failures = execution_failures,
         .from_prefetch = true,
         .source_pin = source->Pin(),
-    };
+    });
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     VLOG(1) << "prefetch_task_registered key=" << object_id.user_key
@@ -9336,7 +9324,7 @@ auto MasterService::PromotionAllocStart(
     // nothing left to reclaim, leaking the buffer until the object is
     // removed or evicted. The key's lock is held for the rest of this
     // function, so the task stays in place across the allocation step.
-    auto& promotion_task = accessor.GetState().MutableTasks().promotion_task;
+    auto* promotion_task = accessor.GetState().promotion_task();
     if (!promotion_task) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
@@ -9448,7 +9436,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     // replicas, so we must not just "mark first PROCESSING memory
     // complete" — that would risk committing someone else's half-written
     // replica.
-    auto& promotion_task = accessor.GetState().MutableTasks().promotion_task;
+    auto* promotion_task = accessor.GetState().promotion_task();
     if (!promotion_task || promotion_task->alloc_id == 0) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
@@ -9507,7 +9495,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
 
     // Erase the task (automatically releasing source_pin).
     const uint64_t completed_bytes = promotion_task->object_size;
-    promotion_task.reset();
+    accessor.GetState().ClearPromotionTask();
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
     MasterMetricManager::instance().dec_promotion_in_flight();
     if (committed) {
@@ -9553,7 +9541,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     }
     auto& metadata = accessor.Get();
 
-    auto& promotion_task = accessor.GetState().MutableTasks().promotion_task;
+    auto* promotion_task = accessor.GetState().promotion_task();
     if (!promotion_task) {
         // No task to release. Either the reaper already swept it, or the
         // client never had a task here. Return OK to keep this RPC
@@ -9580,7 +9568,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     // (the iterator is invalidated by the erase).
     const uint32_t prior_failures = promotion_task->execution_failures;
     const bool from_prefetch = promotion_task->from_prefetch;
-    promotion_task.reset();
+    accessor.GetState().ClearPromotionTask();
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
     MasterMetricManager::instance().dec_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_failed();
@@ -9856,7 +9844,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         if (!accessor.HasReplicationTask()) {
             continue;
         }
-        auto& task = accessor.GetState().MutableTasks().replication_task;
+        auto* task = accessor.GetState().replication_task();
 
         const auto ttl = task->start_time + put_start_release_timeout_sec_;
         if (ttl > now || task->durable_cleanup_pending) {
@@ -9932,7 +9920,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         if (!metadata.IsValid()) {
             accessor.Erase();
         } else {
-            task.reset();
+            accessor.GetState().ClearReplicationTask();
         }
     }
 
@@ -9942,7 +9930,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         if (!accessor.IsPublished()) {
             continue;
         }
-        auto& task = accessor.GetState().MutableTasks().offloading_task;
+        auto* task = accessor.GetState().offloading_task();
         if (!task) {
             continue;
         }
@@ -9952,7 +9940,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         }
         LOG(WARNING) << "Offloading task expired for key: " << key
                      << " tenant=" << tenant_id;
-        task.reset();
+        accessor.GetState().ClearOffloadingTask();
     }
 
     for (const auto& key : keys) {
@@ -9962,7 +9950,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
         auto& metadata = accessor.Get();
-        auto& task = accessor.GetState().MutableTasks().promotion_task;
+        auto* task = accessor.GetState().promotion_task();
         if (!task) {
             continue;
         }
@@ -9984,7 +9972,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             }
         }
         LOG(WARNING) << "Promotion task expired for key: " << key;
-        task.reset();
+        accessor.GetState().ClearPromotionTask();
         promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
         MasterMetricManager::instance().dec_promotion_in_flight();
         MasterMetricManager::instance().inc_promotion_expired();
@@ -11231,7 +11219,7 @@ void MasterService::RefreshDrainJobTasks(DrainJob& job) {
             MetadataAccessorRO accessor(this, candidate.tenant_id,
                                         candidate.object.key);
             if (accessor.IsPublished() &&
-                accessor.GetState().Tasks().replication_task) {
+                accessor.GetState().replication_task()) {
                 continue;
             }
         }
@@ -11322,8 +11310,8 @@ tl::expected<MasterService::DrainMove, ErrorCode> MasterService::PlanDrainMove(
         !enable_ha_ && metadata.AllReplicas(&Replica::fn_is_memory_replica);
     if ((!can_move_with_read_lease && !metadata.IsLeaseExpired()) ||
         !metadata.AllReplicas(&Replica::fn_is_completed) ||
-        state.is_processing || state.Tasks().replication_task ||
-        state.Tasks().offloading_task) {
+        state.is_processing || state.replication_task() ||
+        state.offloading_task()) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
