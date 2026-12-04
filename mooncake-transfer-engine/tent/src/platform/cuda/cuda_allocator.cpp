@@ -17,7 +17,7 @@
 #include "tent/common/status.h"
 
 #include <bits/stdint-uintn.h>
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 #include <glog/logging.h>
 #include <limits>
@@ -38,10 +38,12 @@ namespace {
 bool cudaPrimaryContextIsActive(int device) {
     if (!ensureCudaDriverInit()) return false;
     CUdevice cu_dev = 0;
-    if (cuDeviceGet(&cu_dev, device) != CUDA_SUCCESS) return false;
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_dev, device) != CUDA_SUCCESS)
+        return false;
     unsigned int flags = 0;
     int active = 0;
-    if (cuDevicePrimaryCtxGetState(cu_dev, &flags, &active) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxGetState)(
+            cu_dev, &flags, &active) != CUDA_SUCCESS) {
         return false;
     }
     return active != 0;
@@ -52,7 +54,8 @@ bool cudaPrimaryContextIsActive(int device) {
 bool cudaHasCurrentContext() {
     if (!ensureCudaDriverInit()) return false;
     CUcontext ctx = nullptr;
-    return cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx != nullptr;
+    return MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&ctx) == CUDA_SUCCESS &&
+           ctx != nullptr;
 }
 
 }  // namespace
@@ -141,7 +144,7 @@ Status CudaPlatform::copy(void* dst, void* src, size_t length) {
     // this copy creates. Save the exact identity through the driver API.
     CUcontext caller_ctx = nullptr;
     if (ensureCudaDriverInit() &&
-        cuCtxGetCurrent(&caller_ctx) != CUDA_SUCCESS) {
+        MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&caller_ctx) != CUDA_SUCCESS) {
         return Status::InternalError(std::string("cuCtxGetCurrent failed") +
                                      LOC_MARK);
     }
@@ -194,7 +197,8 @@ Status CudaPlatform::copy(void* dst, void* src, size_t length) {
                                       cudaGetErrorString(err) + LOC_MARK);
         }
     }
-    const CUresult restore_rc = cuCtxSetCurrent(caller_ctx);
+    const CUresult restore_rc =
+        MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller_ctx);
     if (status.ok() && restore_rc != CUDA_SUCCESS) {
         status = Status::InternalError(
             std::string("cuCtxSetCurrent failed to restore the caller "
@@ -278,39 +282,41 @@ Status CudaPlatform::exportDmabuf(void* addr, size_t length,
 
     CUcontext caller_ctx = nullptr;
     if (!ensureCudaDriverInit() ||
-        cuCtxGetCurrent(&caller_ctx) != CUDA_SUCCESS) {
+        MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&caller_ctx) != CUDA_SUCCESS) {
         return Status::InternalError("cuCtxGetCurrent failed" LOC_MARK);
     }
     CUdevice cu_dev = 0;
-    CHECK_CU(cuDeviceGet(&cu_dev, info.device));
+    CHECK_CU(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&cu_dev, info.device));
     int dma_buf_supported = 0;
-    if (cuDeviceGetAttribute(&dma_buf_supported,
-                             CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
-                             cu_dev) != CUDA_SUCCESS ||
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
+            &dma_buf_supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,
+            cu_dev) != CUDA_SUCCESS ||
         !dma_buf_supported) {
         return Status::NotImplemented(
             "CUDA device does not support DMA-BUF export" LOC_MARK);
     }
     CUcontext primary_ctx = nullptr;
-    CHECK_CU(cuDevicePrimaryCtxRetain(&primary_ctx, cu_dev));
+    CHECK_CU(
+        MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRetain)(&primary_ctx, cu_dev));
 
     auto restore_ctx = [&]() -> CUresult {
-        const CUresult set_rc = cuCtxSetCurrent(caller_ctx);
-        (void)cuDevicePrimaryCtxRelease(cu_dev);
+        const CUresult set_rc =
+            MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller_ctx);
+        (void)MOONCAKE_CUDA_SYMBOL(cuDevicePrimaryCtxRelease)(cu_dev);
         return set_rc;
     };
-    if (cuCtxSetCurrent(primary_ctx) != CUDA_SUCCESS) {
+    if (MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(primary_ctx) != CUDA_SUCCESS) {
         (void)restore_ctx();
         return Status::InternalError("cuCtxSetCurrent failed" LOC_MARK);
     }
 
     CUdeviceptr alloc_base = 0;
     size_t alloc_size = 0;
-    CUresult rc =
-        cuMemGetAddressRange(&alloc_base, &alloc_size, (CUdeviceptr)addr);
+    CUresult rc = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
+        &alloc_base, &alloc_size, (CUdeviceptr)addr);
     if (rc != CUDA_SUCCESS) {
         const char* err_str = nullptr;
-        cuGetErrorString(rc, &err_str);
+        MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(rc, &err_str);
         (void)restore_ctx();
         return Status::InternalError(
             std::string("cuMemGetAddressRange failed: ") +
@@ -351,15 +357,15 @@ Status CudaPlatform::exportDmabuf(void* addr, size_t length,
     const size_t export_size = (raw_size + page - 1) & ~(page - 1);
 
     int fd = -1;
-    rc = cuMemGetHandleForAddressRange(&fd, export_base, export_size,
-                                       CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
+    rc = MOONCAKE_CUDA_SYMBOL(cuMemGetHandleForAddressRange)(
+        &fd, export_base, export_size, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
     const CUresult restore_rc = restore_ctx();
     if (rc != CUDA_SUCCESS) {
         if (fd >= 0) {
             ::close(fd);
         }
         const char* err_str = nullptr;
-        cuGetErrorString(rc, &err_str);
+        MOONCAKE_CUDA_SYMBOL(cuGetErrorString)(rc, &err_str);
         return Status::InternalError(
             std::string("cuMemGetHandleForAddressRange failed: ") +
             (err_str ? err_str : "unknown") + LOC_MARK);

@@ -407,7 +407,6 @@ if(USE_CUDA)
       PRIVATE
       "-Wl,--wrap=cudaEventRecord"
       "-Wl,--wrap=cudaEventQuery"
-      "-Wl,--wrap=cuDeviceGetAttribute"
       "-Wl,--wrap=dlsym"
       "-Wl,--wrap=cudaMemcpyAsync"
       "-Wl,--wrap=cudaStreamSynchronize")

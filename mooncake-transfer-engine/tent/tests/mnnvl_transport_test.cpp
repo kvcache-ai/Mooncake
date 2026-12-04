@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-#include <cuda.h>
+#include "cuda_driver.h"
 #include <cuda_runtime.h>
 
 #include "cuda_memcpy_batch_compat.h"
@@ -50,20 +50,21 @@ std::atomic<bool> fail_completion_record{false};
 std::atomic<cudaEvent_t> fail_completion_query{nullptr};
 std::atomic<bool> hide_fabric_support{false};
 std::atomic<int> fabric_queries{0};
-}  // namespace
-extern "C" CUresult CUDAAPI __real_cuDeviceGetAttribute(int*,
-                                                        CUdevice_attribute,
-                                                        CUdevice);
-extern "C" CUresult CUDAAPI __wrap_cuDeviceGetAttribute(
-    int* value, CUdevice_attribute attribute, CUdevice device) {
+using DeviceGetAttributeFn = decltype(&::cuDeviceGetAttribute);
+std::atomic<DeviceGetAttributeFn> real_device_get_attribute{nullptr};
+
+CUresult CUDAAPI interceptedDeviceGetAttribute(int* value,
+                                               CUdevice_attribute attribute,
+                                               CUdevice device) {
     if (hide_fabric_support.load() &&
         attribute == CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED) {
         ++fabric_queries;
         *value = 0;
         return CUDA_SUCCESS;
     }
-    return __real_cuDeviceGetAttribute(value, attribute, device);
+    return real_device_get_attribute.load()(value, attribute, device);
 }
+}  // namespace
 extern "C" cudaError_t CUDARTAPI __real_cudaEventRecord(cudaEvent_t,
                                                         cudaStream_t);
 extern "C" cudaError_t CUDARTAPI __real_cudaEventQuery(cudaEvent_t);
@@ -119,6 +120,11 @@ cudaError_t interceptedBatchCopy(void** dsts, void** srcs, size_t* sizes,
 extern "C" void* __real_dlsym(void*, const char*);
 extern "C" void* __wrap_dlsym(void* handle, const char* name) {
     void* symbol = __real_dlsym(handle, name);
+    if (symbol && std::strcmp(name, "cuDeviceGetAttribute") == 0) {
+        real_device_get_attribute.store(
+            reinterpret_cast<DeviceGetAttributeFn>(symbol));
+        return reinterpret_cast<void*>(&interceptedDeviceGetAttribute);
+    }
 #if CUDART_VERSION >= 12080 && CUDART_VERSION < 13000
     if (symbol && std::strcmp(name, "cudaMemcpyBatchAsync") == 0) {
         real_batch_copy.store(
@@ -386,9 +392,10 @@ class PeerFdExporter {
             return 2;
 
         CUdevice device;
-        if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) return 3;
+        if (MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, 0) != CUDA_SUCCESS)
+            return 3;
         int fd_supported = 0;
-        cuDeviceGetAttribute(
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
             &fd_supported,
             CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED,
             device);
@@ -403,8 +410,8 @@ class PeerFdExporter {
         prop.location.id = device;
         prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
         size_t granularity = 0;
-        if (cuMemGetAllocationGranularity(&granularity, &prop,
-                                          CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+        if (MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+                &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
             CUDA_SUCCESS)
             return 4;
         size_t size =
@@ -414,13 +421,21 @@ class PeerFdExporter {
 
         CUmemGenericAllocationHandle handle;
         CUdeviceptr ptr = 0;
-        if (cuMemCreate(&handle, size, &prop, 0) != CUDA_SUCCESS) return 5;
-        if (cuMemAddressReserve(&ptr, size, 0, 0, 0) != CUDA_SUCCESS) return 6;
-        if (cuMemMap(ptr, size, 0, handle, 0) != CUDA_SUCCESS) return 7;
+        if (MOONCAKE_CUDA_SYMBOL(cuMemCreate)(&handle, size, &prop, 0) !=
+            CUDA_SUCCESS)
+            return 5;
+        if (MOONCAKE_CUDA_SYMBOL(cuMemAddressReserve)(&ptr, size, 0, 0, 0) !=
+            CUDA_SUCCESS)
+            return 6;
+        if (MOONCAKE_CUDA_SYMBOL(cuMemMap)(ptr, size, 0, handle, 0) !=
+            CUDA_SUCCESS)
+            return 7;
         CUmemAccessDesc access = {};
         access.location = prop.location;
         access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        if (cuMemSetAccess(ptr, size, &access, 1) != CUDA_SUCCESS) return 8;
+        if (MOONCAKE_CUDA_SYMBOL(cuMemSetAccess)(ptr, size, &access, 1) !=
+            CUDA_SUCCESS)
+            return 8;
 
         std::vector<uint32_t> pattern(kBufferLength / sizeof(uint32_t),
                                       kPattern);
@@ -431,7 +446,7 @@ class PeerFdExporter {
             return 9;
 
         int shared_fd = -1;
-        if (cuMemExportToShareableHandle(
+        if (MOONCAKE_CUDA_SYMBOL(cuMemExportToShareableHandle)(
                 &shared_fd, handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
                 0) != CUDA_SUCCESS)
             return 10;
@@ -787,7 +802,8 @@ TEST(MnnvlTransportTest, RelocateImportsPosixFdHandle) {
     CUmemLocation location{};
     location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     location.id = 0;
-    EXPECT_NE(cuMemGetAccess(&flags, &location, (CUdeviceptr)old_mapping),
+    EXPECT_NE(MOONCAKE_CUDA_SYMBOL(cuMemGetAccess)(&flags, &location,
+                                                   (CUdeviceptr)old_mapping),
               CUDA_SUCCESS);
     ASSERT_TRUE(
         transport
@@ -971,8 +987,10 @@ TEST(MnnvlTransportTest, PosixSharedMemoryCreationMappingAndTeardown) {
         transport.allocateLocalMemory(&local, kBufferLength + 1, options);
     ASSERT_TRUE(status.ok()) << status.ToString();
     CUmemGenericAllocationHandle allocation;
-    ASSERT_EQ(cuMemRetainAllocationHandle(&allocation, local), CUDA_SUCCESS);
-    ASSERT_EQ(cuMemRelease(allocation), CUDA_SUCCESS);
+    ASSERT_EQ(
+        MOONCAKE_CUDA_SYMBOL(cuMemRetainAllocationHandle)(&allocation, local),
+        CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuMemRelease)(allocation), CUDA_SUCCESS);
     ASSERT_EQ(cudaMemset(local, 0x35, kBufferLength + 1), cudaSuccess);
     ASSERT_TRUE(transport.freeLocalMemory(local, kBufferLength + 1).ok());
 
@@ -1261,10 +1279,10 @@ static void checkIndependentExports(uint64_t global_address) {
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     ASSERT_EQ(cudaFree(0), cudaSuccess);
     CUdevice device;
-    ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, 0), CUDA_SUCCESS);
     int fd_supported = 0;
     ASSERT_EQ(
-        cuDeviceGetAttribute(
+        MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
             &fd_supported,
             CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED,
             device),
@@ -1315,11 +1333,13 @@ static void checkIndependentExports(uint64_t global_address) {
     ASSERT_FALSE(first.mnnvl_handle.empty());
     std::thread registration_thread([&] {
         CUcontext context = nullptr;
-        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context),
+                  CUDA_SUCCESS);
         ASSERT_EQ(context, nullptr);
         auto registered = transport.addMemoryBuffer(second, options);
         ASSERT_TRUE(registered.ok()) << registered.ToString();
-        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context),
+                  CUDA_SUCCESS);
         EXPECT_NE(context, nullptr);
     });
     registration_thread.join();
@@ -1351,12 +1371,12 @@ static void checkIndependentExports(uint64_t global_address) {
     EXPECT_GE(fcntl(second_fd, F_GETFD), 0);
     // The surviving published FD must remain importable, not merely open.
     CUmemGenericAllocationHandle imported;
-    ASSERT_EQ(cuMemImportFromShareableHandle(
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuMemImportFromShareableHandle)(
                   &imported,
                   reinterpret_cast<void*>(static_cast<uintptr_t>(second_fd)),
                   CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR),
               CUDA_SUCCESS);
-    EXPECT_EQ(cuMemRelease(imported), CUDA_SUCCESS);
+    EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuMemRelease)(imported), CUDA_SUCCESS);
     EXPECT_TRUE(transport.removeMemoryBuffer(second).ok());
     EXPECT_EQ(fcntl(second_fd, F_GETFD), -1);
     EXPECT_EQ(errno, EBADF);
@@ -1376,15 +1396,17 @@ TEST(MnnvlTransportTest, PeerAccessInitializesCudaContextOnFreshThread) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
         GTEST_SKIP() << "No CUDA device available";
-    ASSERT_EQ(cuInit(0), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuInit)(0), CUDA_SUCCESS);
     std::thread worker([] {
         CUcontext context = nullptr;
-        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context),
+                  CUDA_SUCCESS);
         ASSERT_EQ(context, nullptr);
         MnnvlTransport transport;
         auto status = MnnvlTransportTestPeer::setupPeerAccess(transport);
         ASSERT_TRUE(status.ok()) << status.ToString();
-        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&context),
+                  CUDA_SUCCESS);
         EXPECT_NE(context, nullptr);
     });
     worker.join();
@@ -1398,12 +1420,12 @@ TEST(MnnvlTransportTest, PreservesCurrentCudaContext) {
     ASSERT_EQ(cudaSetDevice(device_count - 1), cudaSuccess);
     ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
     CUcontext before = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&before), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before), CUDA_SUCCESS);
     ASSERT_NE(before, nullptr);
     auto status = MnnvlTransportTestPeer::ensureContext();
     ASSERT_TRUE(status.ok()) << status.ToString();
     CUcontext after = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&after), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after), CUDA_SUCCESS);
     EXPECT_EQ(after, before);
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
 }
@@ -1847,21 +1869,23 @@ TEST_F(MnnvlCompletionTest, DestroyedContextsDoNotConsumePoolCapacity) {
     GTEST_SKIP() << "Context lifetime detection requires CUDA 12+ headers";
 #else
     CUcontext caller = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&caller), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&caller), CUDA_SUCCESS);
     CUdevice device;
-    ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, 0), CUDA_SUCCESS);
     auto destroy_context = [caller](CUcontext context) {
-        EXPECT_EQ(cuCtxDestroy(context), CUDA_SUCCESS);
-        EXPECT_EQ(cuCtxSetCurrent(caller), CUDA_SUCCESS);
+        EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(context), CUDA_SUCCESS);
+        EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller), CUDA_SUCCESS);
     };
     for (bool acquire_before_destroy : {false, true}) {
         SCOPED_TRACE(::testing::Message()
                      << "acquire_before_destroy=" << acquire_before_destroy);
         CUcontext raw = nullptr;
 #if CUDA_VERSION >= 13000
-        ASSERT_EQ(cuCtxCreate(&raw, nullptr, 0, device), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&raw, nullptr, 0, device),
+                  CUDA_SUCCESS);
 #else
-        ASSERT_EQ(cuCtxCreate(&raw, 0, device), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&raw, 0, device),
+                  CUDA_SUCCESS);
 #endif
         std::unique_ptr<CUctx_st, decltype(destroy_context)> context_a(
             raw, destroy_context);
@@ -1878,7 +1902,7 @@ TEST_F(MnnvlCompletionTest, DestroyedContextsDoNotConsumePoolCapacity) {
             ASSERT_EQ(cudaEventSynchronize(cached.event), cudaSuccess);
         }
         ASSERT_EQ(MnnvlTransportTestPeer::idle(*pool, 0), 1);
-        ASSERT_EQ(cuCtxSetCurrent(caller), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller), CUDA_SUCCESS);
 
         // Cover both a fresh acquisition after A dies and an event already
         // in flight when A dies. Acquisition-only pruning misses the latter.
@@ -1899,7 +1923,8 @@ TEST_F(MnnvlCompletionTest, DestroyedContextsDoNotConsumePoolCapacity) {
         }
         EXPECT_EQ(MnnvlTransportTestPeer::idle(*pool, 0), 1);
         CUcontext current = nullptr;
-        ASSERT_EQ(cuCtxGetCurrent(&current), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&current),
+                  CUDA_SUCCESS);
         EXPECT_EQ(current, caller);
         {
             MnnvlCompletion reused;
@@ -1923,19 +1948,19 @@ TEST_F(MnnvlCompletionTest, DestroyedContextsDoNotConsumePoolCapacity) {
 
 TEST_F(MnnvlCompletionTest, OverlappingContextsNeverShareCompletionEvents) {
     CUcontext caller = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&caller), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&caller), CUDA_SUCCESS);
     CUdevice device;
-    ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, 0), CUDA_SUCCESS);
     auto create_context = [&](CUcontext& context) {
 #if CUDA_VERSION >= 13000
-        return cuCtxCreate(&context, nullptr, 0, device);
+        return MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&context, nullptr, 0, device);
 #else
-        return cuCtxCreate(&context, 0, device);
+        return MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&context, 0, device);
 #endif
     };
     auto destroy_context = [caller](CUcontext context) {
-        EXPECT_EQ(cuCtxDestroy(context), CUDA_SUCCESS);
-        EXPECT_EQ(cuCtxSetCurrent(caller), CUDA_SUCCESS);
+        EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(context), CUDA_SUCCESS);
+        EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller), CUDA_SUCCESS);
     };
     CUcontext raw = nullptr;
     ASSERT_EQ(create_context(raw), CUDA_SUCCESS);
@@ -1944,7 +1969,7 @@ TEST_F(MnnvlCompletionTest, OverlappingContextsNeverShareCompletionEvents) {
     ASSERT_EQ(create_context(raw), CUDA_SUCCESS);
     std::unique_ptr<CUctx_st, decltype(destroy_context)> context_b(
         raw, destroy_context);
-    ASSERT_EQ(cuCtxSetCurrent(caller), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(caller), CUDA_SUCCESS);
 
     // Keep both contexts alive until all batches AND idle events are released.
     {
@@ -1963,8 +1988,9 @@ TEST_F(MnnvlCompletionTest, OverlappingContextsNeverShareCompletionEvents) {
             Request request;
             ~ContextBatch() {
                 CUcontext saved = nullptr;
-                (void)cuCtxGetCurrent(&saved);
-                if (cuCtxSetCurrent(context) == CUDA_SUCCESS) {
+                (void)MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&saved);
+                if (MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(context) ==
+                    CUDA_SUCCESS) {
                     if (batch) EXPECT_TRUE(transport.freeSubBatch(batch).ok());
                     if (stream)
                         EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
@@ -1973,14 +1999,17 @@ TEST_F(MnnvlCompletionTest, OverlappingContextsNeverShareCompletionEvents) {
                     if (source) EXPECT_EQ(cudaFree(source), cudaSuccess);
                     if (target) EXPECT_EQ(cudaFree(target), cudaSuccess);
                 }
-                EXPECT_EQ(cuCtxSetCurrent(saved), CUDA_SUCCESS);
+                EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(saved),
+                          CUDA_SUCCESS);
             }
         } a{transport, context_a.get()}, b{transport, context_b.get()};
         auto on_context = [](CUcontext context, auto action) {
             std::thread worker([&] {
-                ASSERT_EQ(cuCtxSetCurrent(context), CUDA_SUCCESS);
+                ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(context),
+                          CUDA_SUCCESS);
                 action();
-                EXPECT_EQ(cuCtxSetCurrent(nullptr), CUDA_SUCCESS);
+                EXPECT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxSetCurrent)(nullptr),
+                          CUDA_SUCCESS);
             });
             worker.join();
         };
@@ -2079,13 +2108,14 @@ TEST_F(MnnvlCompletionTest, OverlappingContextsNeverShareCompletionEvents) {
         on_context(b.context, [&] {
             pool->release(0, reused, true);
             CUcontext current = nullptr;
-            ASSERT_EQ(cuCtxGetCurrent(&current), CUDA_SUCCESS);
+            ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&current),
+                      CUDA_SUCCESS);
             EXPECT_EQ(current, b.context);
         });
     }
     // Destruction of the idle pool also restores the exact calling context.
     CUcontext after = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&after), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after), CUDA_SUCCESS);
     EXPECT_EQ(after, caller);
 }
 
@@ -2364,9 +2394,9 @@ TEST_F(MnnvlCompletionTest, MalformedFabricHandlesReturnValidationErrors) {
 
 TEST_F(MnnvlCompletionTest, StrictOwnedVmmAllocationExportsTrackedExtent) {
     int supported = 0;
-    if (cuDeviceGetAttribute(&supported,
-                             CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
-                             0) != CUDA_SUCCESS ||
+    if (MOONCAKE_CUDA_SYMBOL(cuDeviceGetAttribute)(
+            &supported, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0) !=
+            CUDA_SUCCESS ||
         !supported)
         GTEST_SKIP() << "No CUDA FABRIC allocation support";
     MemoryOptions options;
@@ -2405,8 +2435,8 @@ TEST_F(MnnvlCompletionTest,
     prop.location.id = 0;
     prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     size_t granularity = 0;
-    if (cuMemGetAllocationGranularity(&granularity, &prop,
-                                      CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+    if (MOONCAKE_CUDA_SYMBOL(cuMemGetAllocationGranularity)(
+            &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
         CUDA_SUCCESS)
         GTEST_SKIP() << "No CUDA POSIX-FD VMM allocation support";
     TransferEngineImpl engine(makeRegistrationEngineConfig());
@@ -2629,28 +2659,32 @@ void expectCrossDeviceDrainKeepsCallerContext(bool custom_context,
     CUcontext custom = nullptr;
     if (custom_context) {
         CUdevice device;
-        ASSERT_EQ(cuDeviceGet(&device, caller_device), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuDeviceGet)(&device, caller_device),
+                  CUDA_SUCCESS);
 #if CUDA_VERSION >= 13000
-        ASSERT_EQ(cuCtxCreate(&custom, nullptr, 0, device), CUDA_SUCCESS);
+        ASSERT_EQ(
+            MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom, nullptr, 0, device),
+            CUDA_SUCCESS);
 #else
-        ASSERT_EQ(cuCtxCreate(&custom, 0, device), CUDA_SUCCESS);
+        ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxCreate)(&custom, 0, device),
+                  CUDA_SUCCESS);
 #endif
     } else {
         ASSERT_EQ(cudaSetDevice(caller_device), cudaSuccess);
         ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
     }
     CUcontext before = nullptr;
-    ASSERT_EQ(cuCtxGetCurrent(&before), CUDA_SUCCESS);
+    ASSERT_EQ(MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&before), CUDA_SUCCESS);
     ASSERT_NE(before, nullptr);
 
     auto status = drain(transport, batch);
     CUcontext after = nullptr;
-    auto query = cuCtxGetCurrent(&after);
+    auto query = MOONCAKE_CUDA_SYMBOL(cuCtxGetCurrent)(&after);
     int device_after = -1;
     auto device_query = cudaGetDevice(&device_after);
 
     // Clean up before asserting so a failure cannot leak the context.
-    if (custom) cuCtxDestroy(custom);
+    if (custom) MOONCAKE_CUDA_SYMBOL(cuCtxDestroy)(custom);
     ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
     if (batch) EXPECT_TRUE(transport.freeSubBatch(batch).ok());
     EXPECT_EQ(cudaFree(buffer), cudaSuccess);

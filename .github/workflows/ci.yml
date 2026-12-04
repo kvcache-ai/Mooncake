@@ -382,37 +382,16 @@ jobs:
         method: 'network'
         sub-packages: '["nvcc"]'
 
-    - name: Configure CUDA stub and PG JIT headers
+    - name: Install PG JIT headers
+      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
       run: |
-        if [ "${{ matrix.ubuntu-version }}" = "ubuntu-22.04" ] && \
-           [ "${{ matrix.python-version }}" = "3.12" ]; then
-          # PyTorch's ATen/cuda/CUDAContext.h includes cuBLAS/cuSPARSE/cuSOLVER/cuRAND
-          # headers from /usr/local/cuda/include when JIT-compiling mooncake-pg.
-          sudo apt-get install -y --no-install-recommends \
-            libcublas-dev-12-8 \
-            libcusparse-dev-12-8 \
-            libcusolver-dev-12-8 \
-            libcurand-dev-12-8
-        fi
-
-        cuda_stub=""
-        for candidate in /usr/local/cuda/lib64/stubs/libcuda.so \
-                         /usr/local/cuda/targets/*/lib/stubs/libcuda.so; do
-          if [ -f "$candidate" ]; then
-            cuda_stub="$candidate"
-            break
-          fi
-        done
-        if [ -z "$cuda_stub" ]; then
-          echo "::error::CUDA driver stub libcuda.so not found"
-          exit 1
-        fi
-        stub_dir="$(dirname "$cuda_stub")"
-        if [ ! -e "$stub_dir/libcuda.so.1" ]; then
-          sudo ln -s "$(basename "$cuda_stub")" "$stub_dir/libcuda.so.1"
-        fi
-        echo "LD_LIBRARY_PATH=$stub_dir:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-        echo "LIBRARY_PATH=$stub_dir:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+        # PyTorch's ATen/cuda/CUDAContext.h includes cuBLAS/cuSPARSE/cuSOLVER/cuRAND
+        # headers from /usr/local/cuda/include when JIT-compiling mooncake-pg.
+        sudo apt-get install -y --no-install-recommends \
+          libcublas-dev-12-8 \
+          libcusparse-dev-12-8 \
+          libcusolver-dev-12-8 \
+          libcurand-dev-12-8
       shell: bash
 
     - name: Run installation test script
@@ -619,9 +598,6 @@ jobs:
           -DENABLE_SCCACHE=ON
       shell: bash
 
-    - name: Configure CUDA driver runtime
-      uses: ./.github/actions/setup-cuda-runtime
-
     - name: Build project and unit tests
       run: |
         cmake --build build --parallel 2
@@ -816,7 +792,6 @@ jobs:
           -DCMAKE_PROJECT_INCLUDE="$GITHUB_WORKSPACE/scripts/ci/cmake_lld.cmake" \
           -DENABLE_DEBUG_SYMBOLS=OFF \
           -DUSE_CUDA=ON \
-          -DCMAKE_EXE_LINKER_FLAGS=-L/usr/local/cuda/lib64/stubs \
           -DWITH_STORE=OFF \
           -DWITH_STORE_RUST=OFF
       shell: bash
@@ -824,8 +799,6 @@ jobs:
     - name: Build project with TENT (cuda-on)
       if: matrix.need_cuda
       run: |
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH:-}
-        export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:${LIBRARY_PATH:-}
         cd build-tent
         cmake --build .
         sudo cmake --install .
@@ -837,11 +810,6 @@ jobs:
       if: matrix.need_cuda
       timeout-minutes: 30
       run: |
-        if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && \
-           [ ! -e /usr/local/cuda/lib64/stubs/libcuda.so.1 ]; then
-          sudo ln -s libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
-        fi
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
         cd mooncake-transfer-engine/rust
         export MOONCAKE_BUILD_DIR=$GITHUB_WORKSPACE/build-tent
         export MOONCAKE_TE_LIB_DIR=$GITHUB_WORKSPACE/build-tent/mooncake-transfer-engine/src

@@ -233,9 +233,7 @@ fn main() {
         .or_else(|_| env::var("CUDA_PATH"))
         .unwrap_or_else(|_| "/usr/local/cuda".to_string());
     for dir in [
-        PathBuf::from(&cuda_home).join("lib64/stubs"),
         PathBuf::from(&cuda_home).join("lib64"),
-        PathBuf::from(&cuda_home).join("lib/stubs"),
         PathBuf::from(&cuda_home).join("lib"),
     ] {
         push_dir(&mut search_dirs, dir);
@@ -279,7 +277,6 @@ fn main() {
             println!("cargo:rustc-link-arg=-ltent_metrics");
         }
         println!("cargo:rustc-link-arg=-Wl,--end-group");
-        println!("cargo:rustc-link-lib=dl");
         if has_library(&search_dirs, "uring") {
             println!("cargo:rustc-link-lib=uring");
         }
@@ -342,15 +339,13 @@ fn main() {
         }
     }
 
-    if flag_on("MOONCAKE_WITH_CUDA")
-        || has_library(&search_dirs, "cudart")
-        || has_library(&search_dirs, "cuda")
-    {
+    let link_cuda = flag_on("MOONCAKE_WITH_CUDA") || has_library(&search_dirs, "cudart");
+    if link_cuda {
         println!("cargo:rustc-link-lib=cudart");
-        if has_library(&search_dirs, "cuda") {
-            println!("cargo:rustc-link-lib=cuda");
-        }
         println!("cargo:rustc-link-lib=rt");
+    }
+    if (link_tent || link_cuda) && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
     }
 
     for name in ["hiredis", "mlx5"] {

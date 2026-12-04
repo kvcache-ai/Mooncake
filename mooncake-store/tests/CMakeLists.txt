@@ -52,7 +52,7 @@ if(USE_CUDA)
   find_package(CUDAToolkit REQUIRED)
   add_executable(cuda_ipc_buffer_test cuda_ipc_buffer_test.cpp)
   target_link_libraries(cuda_ipc_buffer_test
-                        PRIVATE mooncake_store CUDA::cuda_driver CUDA::cudart)
+                        PRIVATE mooncake_store ${CMAKE_DL_LIBS} CUDA::cudart)
   add_test(NAME cuda_ipc_buffer_test COMMAND cuda_ipc_buffer_test)
   set_tests_properties(cuda_ipc_buffer_test PROPERTIES SKIP_RETURN_CODE 77
                                                        TIMEOUT 60)

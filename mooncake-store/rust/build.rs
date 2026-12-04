@@ -397,12 +397,14 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib={library}");
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
 
     for (link_name, candidates) in [
         ("etcd_wrapper", &["etcd_wrapper"] as &[&str]),
         ("hiredis", &["hiredis"]),
         ("curl", &["curl"]),
-        ("cuda", &["cuda"]),
         ("cudart", &["cudart"]),
         ("mlx5", &["mlx5"]), // IBGDA device transport (mlx5 DevX) pulled into transfer_engine, CUDA-only
         ("uring", &["uring"]),
