@@ -1,5 +1,7 @@
 #include <gflags/gflags.h>
-#include <csignal>
+#include <chrono>
+#include <thread>
+#include <utility>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 
 #include "allocator_status.h"
@@ -9,6 +11,7 @@
 #include "common/byte_size.h"
 #include "glog_compat.h"
 #include "real_client.h"
+#include "shutdown_request.h"
 #include "version.h"
 
 using namespace mooncake;
@@ -137,11 +140,9 @@ void RegisterClientRpcService(coro_rpc::coro_rpc_server &server,
 }  // namespace mooncake
 
 int main(int argc, char *argv[]) {
-    // Attention !!!
-    // Initialization of ResourceTracker must be the most earliest.
-    // Otherwise, the main thread will not apply signal mask before other
-    // spawning threads, leading to missing signal processing.
-    mooncake::ResourceTracker::getInstance();
+    // Go c-shared libraries may have already started threads that did not
+    // inherit a signal mask from main. This executable owns signal handling.
+    ResourceTracker::DisableSignalHandling();
 
     gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -178,6 +179,13 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
+    // Device SDK initialization can replace signal dispositions. Install once
+    // after setup; signals during setup retain the runtime's startup behavior.
+    if (!InstallShutdownSignalHandlers(/*include_sighup=*/true)) {
+        PLOG(ERROR) << "Failed to install client shutdown signal handlers";
+        return 1;
+    }
+
     if (client_inst->start_dummy_client_monitor()) {
         LOG(FATAL) << "Failed to start dummy client monitor thread";
         return -1;
@@ -190,5 +198,26 @@ int main(int argc, char *argv[]) {
     LOG(INFO) << "Starting real client service on " << rpc_bind_host << ":"
               << FLAGS_port;
 
-    return server.start();
+    if (ShutdownRequested()) {
+        return 0;
+    }
+
+    auto server_result = server.async_start();
+    while (!ShutdownRequested() && !server_result.hasResult()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    // Preserve startup errors if a shutdown signal arrived during startup.
+    if (server_result.hasResult()) {
+        auto ec = std::move(server_result).get();
+        server.stop();
+        client_inst.reset();
+        return ec;
+    }
+
+    LOG(INFO) << "Shutdown signal received, stopping client service";
+    // Finish RPCs before releasing their client, and keep the server object
+    // alive while RealClient drains its other services and unmounts segments.
+    server.stop();
+    client_inst.reset();
+    return 0;
 }
