@@ -23,6 +23,9 @@
 // - Subsequent rank updates and removals go straight to `LockRecordedShard`.
 // - A scan schedules due (rank, shard) buckets in ascending rank order, taking
 //   only the oldest age band needed for small targets and widening on demand.
+// - Keys whose completed memory replicas are all transiently busy stay filed
+//   but are parked with `ReplicaBusyWatch` handles until `OnWrite` sees an
+//   idle replica or `Scan`/`ScanRanges` periodically unparks them.
 
 #include <atomic>
 #include <bit>
@@ -42,14 +45,22 @@ class LeaseEvictionIndex final : public EvictionIndex {
    public:
     static constexpr Clock::duration kBucketWidth =
         std::chrono::milliseconds(100);
+    static constexpr std::chrono::steady_clock::duration
+        kDefaultUnparkSweepInterval = std::chrono::seconds(1);
     static constexpr size_t kShardBits = 9;
     static constexpr size_t kShards = size_t{1} << kShardBits;
     static_assert(std::has_single_bit(kShards));
 
-    LeaseEvictionIndex();
+    explicit LeaseEvictionIndex(
+        std::chrono::steady_clock::duration unpark_sweep_interval =
+            kDefaultUnparkSweepInterval);
     ~LeaseEvictionIndex() override;
 
     // Whether eviction may ever take memory from `metadata`.
+    //
+    // CONTRACT: Must ONLY inspect conditions that change strictly under the
+    // key's WriteGuard. Transient lock-free predicates (`Replica::is_busy()`,
+    // `Replica::is_available()`) are strictly forbidden here.
     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata);
 
     void OnRead(const route::ReadGuard& guard) override;
@@ -84,6 +95,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
     static std::atomic<uint64_t> next_index_id_;
 
     const uint64_t id_;
+    const std::chrono::steady_clock::duration unpark_sweep_interval_;
     mutable std::atomic<uint16_t> next_writer_shard_{0};
     const std::unique_ptr<Shard[]> shards_;
 };

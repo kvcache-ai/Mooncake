@@ -1722,14 +1722,14 @@ bool MasterService::QueueManagedWeightMemberOffload(
         }
         return true;
     }
-    ReplicaPin source_pin;
+    ReplicaBusyGuard source_busy_guard;
     std::vector<UUID> mirror_clients;
     metadata.VisitReplicas(
         [this](const Replica& replica) {
             return replica.is_memory_replica() && IsReplicaReadable(replica);
         },
         [&, this](Replica& replica) {
-            if (source_pin.Active()) {
+            if (source_busy_guard.Active()) {
                 return;
             }
             std::vector<UUID> replica_mirror_clients;
@@ -1737,17 +1737,17 @@ bool MasterService::QueueManagedWeightMemberOffload(
                 PushOffloadingQueue(MakeObjectIdentity(member_key, tenant_id),
                                     replica, &replica_mirror_clients);
             if (queued) {
-                source_pin = replica.Pin();
+                source_busy_guard = replica.AcquireBusy();
                 mirror_clients = std::move(replica_mirror_clients);
             }
         });
-    if (source_pin.Active()) {
-        const ReplicaID source_id = source_pin.replica_id();
+    if (source_busy_guard.Active()) {
+        const ReplicaID source_id = source_busy_guard.replica_id();
         offloading_task = OffloadingTask{
             .source_id = source_id,
             .start_time = std::chrono::system_clock::now(),
             .mirror_clients = std::move(mirror_clients),
-            .source_pin = std::move(source_pin),
+            .source_busy_guard = std::move(source_busy_guard),
             .weight_operation_id = revision.operation_id,
         };
         return true;
@@ -2211,7 +2211,7 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
     }
 
     // Clean up offloading_task before erasing metadata (releasing its
-    // ReplicaPin automatically). When BatchEvict deletes metadata, Store
+    // ReplicaBusyGuard automatically). When BatchEvict deletes metadata, Store
     // Worker may still have an in-flight offload for this key. Without this
     // cleanup the task becomes an orphan that only expires after 600s.
     if (state.offloading_task) {
@@ -5676,24 +5676,25 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         auto& state = accessor.GetState();
         // One marker covers every mirror pushed below, so the mirrors are
         // collected before the marker is recorded.
-        ReplicaPin source_pin;
+        ReplicaBusyGuard source_busy_guard;
         std::vector<UUID> mirror_clients;
         metadata.VisitReplicas(
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
             },
-            [this, &object_id, &source_pin, &mirror_clients](Replica& replica) {
+            [this, &object_id, &source_busy_guard,
+             &mirror_clients](Replica& replica) {
                 auto result =
                     PushOffloadingQueue(object_id, replica, &mirror_clients);
-                if (result && !source_pin.Active()) {
-                    source_pin = replica.Pin();
+                if (result && !source_busy_guard.Active()) {
+                    source_busy_guard = replica.AcquireBusy();
                 }
             });
-        if (source_pin.Active() && !state.offloading_task) {
-            const ReplicaID source_id = source_pin.replica_id();
+        if (source_busy_guard.Active() && !state.offloading_task) {
+            const ReplicaID source_id = source_busy_guard.replica_id();
             state.offloading_task = OffloadingTask{
                 source_id, std::chrono::system_clock::now(),
-                std::move(mirror_clients), std::move(source_pin)};
+                std::move(mirror_clients), std::move(source_busy_guard)};
         }
     }
 
@@ -6903,7 +6904,7 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
         .replica_ids = std::move(replica_ids),
         .dynamic_replication_lease_id = dynamic_replication_lease_id,
         .dynamic_replication_version_epoch = dynamic_replication_version_epoch,
-        .source_pin = source->Pin(),
+        .source_busy_guard = source->AcquireBusy(),
     });
 
     dynamic_replication_.RegisterCopyStartLocked(
@@ -6973,7 +6974,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
                    << ", status=" << (source == nullptr ? "nullptr" : "invalid")
                    << ", copy source becomes invalid during data transfer";
         // Discard target replicas and clear the replication task (releasing
-        // source_pin automatically).
+        // source_busy_guard automatically).
         EraseReplicasWithCacheTotalAccounting(
             accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
@@ -7265,7 +7266,7 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         .type = ReplicationTask::Type::MOVE,
         .source_id = source->id(),
         .replica_ids = std::move(replica_ids),
-        .source_pin = source->Pin(),
+        .source_busy_guard = source->AcquireBusy(),
     });
     if (target != nullptr) {
         replication_task->existing_move_target = target->id();
@@ -7320,7 +7321,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
                    << ", status=" << (source == nullptr ? "nullptr" : "invalid")
                    << ", move source becomes invalid during data transfer";
         // Discard target replica and clear the replication task (releasing
-        // source_pin automatically).
+        // source_busy_guard automatically).
         EraseReplicasWithCacheTotalAccounting(
             accessor, [&task](const Replica& replica) {
                 return std::find(task.replica_ids.begin(),
@@ -7352,7 +7353,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
     }
 
     // Validate the target replica before any mutation. Target mark_complete
-    // and releasing the source ReplicaPin (via EraseReplicationTask) are
+    // and releasing the source ReplicaBusyGuard (via EraseReplicationTask) are
     // deferred until after persist.
     if (task.existing_move_target) {
         const auto* target =
@@ -7370,7 +7371,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
                 << "key=" << key << ", replica_id=" << target_id
                 << ", move target becomes invalid during data transfer";
             // Discard target replica and clear the replication task (releasing
-            // source_pin automatically).
+            // source_busy_guard automatically).
             EraseReplicasWithCacheTotalAccounting(
                 accessor, [&task](const Replica& replica) {
                     return std::find(task.replica_ids.begin(),
@@ -8449,7 +8450,7 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
     // Offloading is disabled: clear the pending queue to prevent unbounded
     // growth that would trigger KEYS_ULTRA_LIMIT in PushOffloadingQueue. We
     // must also clean up the corresponding offloading tasks (releasing their
-    // source ReplicaPins) to avoid resource leaks and blocked writes
+    // source ReplicaBusyGuards) to avoid resource leaks and blocked writes
     // (OBJECT_HAS_REPLICATION_TASK).
     for (auto& task : *pending) {
         const auto object_id =
@@ -8534,7 +8535,7 @@ auto MasterService::NotifyOffloadSuccess(
             MakeObjectIdentityForRequest(task.key, task_tenant);
 
         // NACK sentinel: offload failed on worker. Clean up the
-        // offloading_task (auto-unpinning source via ReplicaPin) and skip
+        // offloading_task (auto-releasing source via ReplicaBusyGuard) and skip
         // AddReplica.
         if (metadata.data_size < 0) {
             std::shared_lock<std::shared_mutex> shared_lock(
@@ -9229,13 +9230,14 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         return PromotionQueueResult::kQueueCapRejected;
     }
 
-    // Pin the source replica; auto-unpins on early return if enqueue fails.
-    ReplicaPin source_pin = source->Pin();
+    // Mark the source replica busy; auto-releases on early return if enqueue
+    // fails.
+    ReplicaBusyGuard source_busy_guard = source->AcquireBusy();
     const uint64_t object_size =
         source->get_descriptor().get_local_disk_descriptor().object_size;
 
-    // Try to enqueue on the holder client. On failure, source_pin releases on
-    // scope exit.
+    // Try to enqueue on the holder client. On failure, source_busy_guard
+    // releases on scope exit.
     auto push_result = PushPromotionQueue(object_id, *source);
     if (!push_result) {
         VLOG(1) << "promotion_push_failed key=" << key
@@ -9276,7 +9278,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
         .start_time = std::chrono::system_clock::now(),
         .holder_id = holder_id,
         .execution_failures = execution_failures,
-        .source_pin = std::move(source_pin),
+        .source_busy_guard = std::move(source_busy_guard),
     };
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
@@ -9366,7 +9368,7 @@ auto MasterService::RegisterPrefetchTask(const UUID& client_id,
         .holder_id = holder_id.value(),
         .execution_failures = execution_failures,
         .from_prefetch = true,
-        .source_pin = source->Pin(),
+        .source_busy_guard = source->AcquireBusy(),
     };
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
@@ -9593,7 +9595,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         }
     }
 
-    // Erase the task (automatically releasing source_pin).
+    // Erase the task (automatically releasing source_busy_guard).
     const uint64_t completed_bytes = promotion_task->object_size;
     promotion_task.reset();
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
