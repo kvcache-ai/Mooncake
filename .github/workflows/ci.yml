@@ -3,6 +3,7 @@ name: 'Build & Test (Linux)'
 on:
   push:
     branches:
+      - "main"
       - "release/**"
   merge_group:
     types: [checks_requested]
@@ -56,9 +57,10 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       id: filter
       with:
-        # Queue builds compare the entire group against its recorded base.
-        # Release pushes compare against the previous push on the same ref.
+        # Queue builds compare the entire group between its recorded base and head.
+        # Branch pushes compare against the previous push on the same ref.
         base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
+        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
         filters: |
           src:
             - 'mooncake-common/**'
