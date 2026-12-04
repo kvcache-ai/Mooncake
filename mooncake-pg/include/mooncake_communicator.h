@@ -13,6 +13,7 @@
 
 #include <transfer_engine.h>
 
+#include "collective_peer_mappings.h"
 #include "common_types.h"
 #include "control_plane/agent_host.h"
 #include "control_plane/coordinator_host.h"
@@ -333,6 +334,7 @@ class MooncakeCommunicator {
     std::array<void*, 2> recv_buffer_{};
     std::array<int32_t*, 2> cpu_sync_send_region_{};
     std::array<int32_t*, 2> cpu_sync_recv_region_{};
+    CollectivePeerMappings peer_mappings_;
     std::shared_ptr<TransferGroupMeta> meta_;
 
     // P2P async infrastructure. p2p_proxy_ is created by this communicator but

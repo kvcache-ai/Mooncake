@@ -185,6 +185,21 @@ struct DeviceGroupEndpoint {
     bool operator==(const DeviceGroupEndpoint&) const = default;
 };
 
+// Transfer Engine P2P exports of the two collective receive buffers. A peer
+// whose host_id is equal and whose peer-copy policy (MOONCAKE_PG_NVLINK_COPY)
+// admits device_uuid may map them and store chunks directly instead of going
+// through Transfer Engine writes.
+struct CollectivePeerEndpoint {
+    // Kernel boot id of the publishing process.
+    std::string host_id;
+    // GPU that holds the receive buffers.
+    DeviceUUID device_uuid{};
+    // One device::exportP2pMemory() result per collective receive buffer.
+    std::vector<std::vector<int32_t>> recv_buffer_handles;
+
+    bool operator==(const CollectivePeerEndpoint&) const = default;
+};
+
 // Group-level, per-(group_id, rank) buffer/sync/P2P addresses.
 struct GroupEndpointInfo {
     // Coordinator-assigned endpoint version.
@@ -204,6 +219,11 @@ struct GroupEndpointInfo {
 
     // Empty for CPU communicators and ranks without device algorithms.
     DeviceGroupEndpoint device_collective;
+
+    // Absent when the rank does not export its receive buffers. A plain field
+    // would change struct_pack's wire type hash. compatible keeps the schema
+    // of older builds, which decode it as absent.
+    struct_pack::compatible<CollectivePeerEndpoint, 20261126> collective_peer;
 
     bool operator==(const GroupEndpointInfo&) const = default;
 };
