@@ -585,8 +585,7 @@ class MooncakeConnectorWorker:
 
     async def send_kv_to_decode(self, meta: MooncakeAgentMetadata):
         missing = [
-            req_id for req_id in meta.request_ids
-            if req_id not in self.reqs_need_send
+            req_id for req_id in meta.request_ids if req_id not in self.reqs_need_send
         ]
         if missing:
             # Fail the whole pull so the decoder gets TRANS_ERROR instead of
@@ -595,7 +594,8 @@ class MooncakeConnectorWorker:
             # timers, so their blocks are still freed.
             raise RuntimeError(
                 f"Requests {missing} not found in reqs_need_send; they may "
-                "have expired before the decoder pulled them")
+                "have expired before the decoder pulled them"
+            )
 
         send_reqs: list[tuple[ReqId, SendBlockMeta]] = []
         for req_id in meta.request_ids:
