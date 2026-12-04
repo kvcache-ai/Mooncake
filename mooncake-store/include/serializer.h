@@ -263,13 +263,21 @@ class SerializerReader {
      * bounds
      */
     void read(void* data, const size_t data_size) {
-        if (offset_ + data_size > size_) {
+        if (data_size > size_ - offset_) {
             throw std::runtime_error("buffer_overflow");
         }
         std::memcpy(data, static_cast<const uint8_t*>(buffer_) + offset_,
                     data_size);
         offset_ += data_size;
     }
+
+    /**
+     * @brief Returns the number of unread bytes remaining in the buffer.
+     *
+     * Optional deserializer capability used by deserializers to validate
+     * payload sizes before performing allocations.
+     */
+    size_t remaining() const { return size_ - offset_; }
 
     /**
      * @brief Checks if all data in the buffer has been read
@@ -367,6 +375,8 @@ template <typename T>
             return nullptr;
         }
         return ret;
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (const std::exception& e) {
         // The deserialization method may throw an exception if it fails.
         LOG(ERROR) << "Deserializing failed, error=" << e.what();
