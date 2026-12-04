@@ -26,9 +26,9 @@
 #include "common/transparent_string_hash.h"
 #include "metadata/eviction_index.h"
 #include "metadata/lease_eviction_index.h"
+#include "metadata/writeback_index.h"
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
-#include "metadata/object_view.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -51,10 +51,14 @@ class Namespace final : private route::RouteObserver {
     // `policy` and `observer`, when set, outlive the namespace; `attachment`
     // is what `policy` hung on this namespace when it was created. Without an
     // `eviction_index` the namespace uses the sharded lease bucket index.
-    explicit Namespace(TenantId id = {}, NamespacePolicy* policy = nullptr,
-                       std::unique_ptr<PolicyAttachment> attachment = nullptr,
-                       std::unique_ptr<EvictionIndex> eviction_index = nullptr,
-                       NamespaceObserver* observer = nullptr)
+    // `writeback_age_threshold_ms` is the age threshold the namespace's
+    // writeback index files writes under; zero disables writeback filing.
+    explicit Namespace(
+        TenantId id = {}, NamespacePolicy* policy = nullptr,
+        std::unique_ptr<PolicyAttachment> attachment = nullptr,
+        std::unique_ptr<EvictionIndex> eviction_index = nullptr,
+        NamespaceObserver* observer = nullptr,
+        uint64_t writeback_age_threshold_ms = 0)
         // The route is built first, so it reads the index before it moves.
         : objects(this, eviction_index != nullptr &&
                             eviction_index->observes_reads()),
@@ -64,54 +68,14 @@ class Namespace final : private route::RouteObserver {
           attachment_(std::move(attachment)),
           eviction_index_(eviction_index != nullptr
                               ? std::move(eviction_index)
-                              : std::make_unique<LeaseEvictionIndex>()) {}
+                              : std::make_unique<LeaseEvictionIndex>()),
+          writeback_age_threshold_ms_(writeback_age_threshold_ms) {}
     Namespace(const Namespace&) = delete;
     Namespace& operator=(const Namespace&) = delete;
 
     route::ObjectRoute objects;
 
     const TenantId& id() const { return id_; }
-
-    // Binds a published object held through this namespace's route to the
-    // authoritative TenantId and key owned by this namespace and its slot.
-    // Rvalue guards and rvalue namespaces are deleted so a view cannot be
-    // produced from a temporary lock that releases at the end of the
-    // expression.
-    [[nodiscard]] ObjectView View(
-        const route::WriteGuard& guard) const& noexcept {
-        assert(guard.BelongsTo(objects) && guard.has_object());
-        return ObjectView(id_, guard.key(), guard.metadata());
-    }
-    ObjectView View(const route::WriteGuard&&) const& = delete;
-    ObjectView View(const route::WriteGuard&) const&& = delete;
-    ObjectView View(const route::WriteGuard&&) const&& = delete;
-
-    [[nodiscard]] ObjectView View(
-        const route::ReadGuard& guard) const& noexcept {
-        assert(guard.BelongsTo(objects) && guard.has_object());
-        return ObjectView(id_, guard.key(), guard.metadata());
-    }
-    ObjectView View(const route::ReadGuard&&) const& = delete;
-    ObjectView View(const route::ReadGuard&) const&& = delete;
-    ObjectView View(const route::ReadGuard&&) const&& = delete;
-
-    [[nodiscard]] ObjectView View(
-        const route::ObjectRoute::Cursor<LockMode::kRead>::Object& object)
-        const& noexcept {
-        assert(object.BelongsTo(objects));
-        return ObjectView(id_, object.key(), object.metadata());
-    }
-    ObjectView View(const route::ObjectRoute::Cursor<LockMode::kRead>::Object&)
-        const&& = delete;
-
-    [[nodiscard]] ObjectView View(
-        const route::ObjectRoute::Cursor<LockMode::kWrite>::Object& object)
-        const& noexcept {
-        assert(object.BelongsTo(objects));
-        return ObjectView(id_, object.key(), object.metadata());
-    }
-    ObjectView View(const route::ObjectRoute::Cursor<LockMode::kWrite>::Object&)
-        const&& = delete;
 
     // The policy's say on the object `guard` holds taking `bytes` more memory,
     // asked before the memory is allocated; zero bytes asks only whether the
@@ -144,6 +108,13 @@ class Namespace final : private route::RouteObserver {
     // The order eviction visits this namespace's objects in.
     [[nodiscard]] const EvictionIndex& eviction_index() const {
         return *eviction_index_;
+    }
+
+    // The index a writeback sweep walks to find objects whose DRAM copy has
+    // aged past its threshold. Its buckets key on write time, not leases.
+    [[nodiscard]] WritebackIndex& writeback_index() { return writeback_index_; }
+    [[nodiscard]] const WritebackIndex& writeback_index() const {
+        return writeback_index_;
     }
 
     // --- Work in flight ------------------------------------------------------
@@ -183,6 +154,8 @@ class Namespace final : private route::RouteObserver {
     void OnWriteRelease(const route::WriteGuard& guard) override {
         SyncInFlight(guard);
         eviction_index_->OnWrite(guard);
+        writeback_index_.OnWrite(guard, WritebackIndex::Clock::now(),
+                                 writeback_age_threshold_ms_);
         if (policy_ != nullptr) {
             policy_->OnWriteRelease(Context(guard));
         }
@@ -198,6 +171,7 @@ class Namespace final : private route::RouteObserver {
     static bool IsInitial(const route::SlotOwnerState& owner) {
         return !owner.in_flight_listed &&
                owner.eviction == route::SlotEvictionState{} &&
+               owner.writeback == route::SlotWritebackState{} &&
                owner.policy_words == decltype(owner.policy_words){};
     }
 
@@ -252,6 +226,8 @@ class Namespace final : private route::RouteObserver {
     // must outlive the hooks the lists hold.
     std::array<InFlightStripe, kInFlightStripeCount> in_flight_;
     const std::unique_ptr<EvictionIndex> eviction_index_;
+    WritebackIndex writeback_index_;
+    const uint64_t writeback_age_threshold_ms_;
 };
 
 }  // namespace metadata

@@ -73,7 +73,8 @@ if(BUILD_UNIT_TESTS OR BUILD_BENCHMARK)
               tests/master_service/master_service_test_peer.cpp)
   target_include_directories(master_service_test_peer
                              PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-  target_link_libraries(master_service_test_peer PUBLIC mooncake_store)
+  target_link_libraries(master_service_test_peer PUBLIC mooncake_store_master
+                                                yalantinglibs::yalantinglibs)
 endif()
 
 if (BUILD_UNIT_TESTS)

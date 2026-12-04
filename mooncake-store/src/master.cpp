@@ -3,7 +3,6 @@
 
 #include <atomic>  // For std::atomic
 #include <chrono>  // For std::chrono
-#include <cmath>
 #include <csignal>
 #include <cstdlib>  // For std::getenv
 #include <fstream>  // For std::ifstream
@@ -18,14 +17,12 @@
 
 #include "allocator_status.h"
 #include "config/metrics_bootstrap_config_loader.h"
-#include "config/offload_config.h"
 #include "config/rpc_protocol_config.h"
 #include "default_config.h"
 #include "duration_utils.h"
 #include "etcd_helper.h"
 #include "ha/ha_types.h"
 #include "ha/leadership/master_service_supervisor.h"
-#include "ha/oplog/oplog_batch_config.h"
 #include "ha/snapshot/batch_oplog/config.h"
 
 #include "http_metadata_server.h"
@@ -84,15 +81,6 @@ uint64_t ParseDurationFlagOrDie(const char* flag_name,
                    << ". " << error;
     }
     return parsed_value;
-}
-
-bool ValidatePositiveWeightLimitFlag(const char* flagname, uint64_t value) {
-    if (value == 0) {
-        LOG(ERROR) << "Invalid value for --" << flagname
-                   << ": expected a positive integer";
-        return false;
-    }
-    return true;
 }
 
 // Derive the metadata server address for cleanup when it is deployed
@@ -169,24 +157,12 @@ DEFINE_string(max_kv_soft_pin_ttl, kDefaultMaxKvSoftPinTtlFlagValue,
               "Maximum request-level soft pin TTL for kv objects. Supports "
               "raw milliseconds or duration strings with ms, s, m, or h "
               "suffixes");
-DEFINE_uint64(weight_migration_max_members_per_round,
-              mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND,
-              "Maximum managed weight members migrated per revision round; "
-              "background rounds also share a 32-member tick budget");
-DEFINE_uint64(weight_migration_max_bytes_per_round,
-              mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND,
-              "Maximum managed weight logical bytes migrated per revision "
-              "round");
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
 DEFINE_validator(default_kv_lease_ttl, ValidateDurationFlag);
 DEFINE_validator(default_kv_soft_pin_ttl, ValidateDurationFlag);
 DEFINE_validator(max_kv_soft_pin_ttl, ValidateDurationFlag);
-DEFINE_validator(weight_migration_max_members_per_round,
-                 ValidatePositiveWeightLimitFlag);
-DEFINE_validator(weight_migration_max_bytes_per_round,
-                 ValidatePositiveWeightLimitFlag);
 DEFINE_double(eviction_ratio, mooncake::DEFAULT_EVICTION_RATIO,
               "Ratio of objects to evict when Memory space is full");
 DEFINE_double(eviction_high_watermark_ratio,
@@ -294,17 +270,17 @@ DEFINE_validator(offloading_queue_limit, [](const char* flagname,
                                             uint64_t value) {
     // Zero would cause PushOffloadingQueue to always return
     // KEYS_ULTRA_LIMIT, disabling offload entirely. The upper
-    // bound keeps `offloading_queue_limit * offload_cap_ratio`
-    // well within signed long range to avoid overflow when
-    // computing offload_cap in BatchEvict / EvictNamespaceMemory.
+    // bound (1e8) keeps `offloading_queue_limit_ *
+    // offload_cap_ratio_` well within signed long range to
+    // avoid overflow when computing offload_cap in
+    // BatchEvict / EvictNamespaceMemory.
     if (value == 0) {
         LOG(FATAL) << "offloading_queue_limit must be greater than 0";
         return false;
     }
-    if (value > mooncake::OffloadConfig::kMaxOffloadingQueueLimit) {
+    if (value > 100'000'000ULL) {
         LOG(FATAL) << "offloading_queue_limit must be <= "
-                   << mooncake::OffloadConfig::kMaxOffloadingQueueLimit
-                   << " to avoid overflow";
+                      "100000000 to avoid overflow";
         return false;
     }
     return true;
@@ -314,7 +290,7 @@ DEFINE_double(offload_cap_ratio, 0.5,
               "Controls how many objects can be queued for offload in a single "
               "eviction cycle before falling back to force-evict");
 DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
-    if (std::isnan(value) || value < 0.0 || value > 1.0) {
+    if (value < 0.0 || value > 1.0) {
         LOG(FATAL) << "offload_cap_ratio must be between 0.0 and 1.0";
         return false;
     }
@@ -323,6 +299,13 @@ DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
 DEFINE_bool(promotion_on_hit, false,
             "Promote LOCAL_DISK-only keys to MEMORY on read access (mirror of "
             "offload_on_evict)");
+DEFINE_uint64(writeback_age_threshold_ms, 0,
+              "Write an SSD copy of every object whose DRAM contents are older "
+              "than this many milliseconds, checked by a periodic sweep. "
+              "Writeback only: the DRAM copy is kept. 0 disables");
+DEFINE_uint64(writeback_sweep_interval_ms, 1000,
+              "How often the timed DRAM writeback sweep runs, in "
+              "milliseconds");
 DEFINE_uint32(promotion_admission_threshold, 2,
               "Min CountMinSketch count for a key before promotion fires "
               "(set 1 to disable second-touch gating)");
@@ -441,10 +424,6 @@ DEFINE_uint64(weight_import_idle_timeout_ms, 5 * 60 * 1000,
               "without accepted member writes");
 DEFINE_uint64(snapshot_chunk_object_count, 1000000,
               "Maximum objects per standby batch OpLog snapshot chunk");
-DEFINE_uint64(oplog_prune_chunk_batch_count, 10,
-              "Maximum historical OpLog batches deleted per pruning request");
-DEFINE_uint64(oplog_prune_max_batches_per_second, 50,
-              "Maximum historical OpLog batch IDs deleted per second");
 DEFINE_uint64(snapshot_interval_seconds, 600,
               "Interval between standby batch OpLog snapshots in seconds");
 DEFINE_string(snapshot_object_store_type, "",
@@ -454,10 +433,6 @@ DEFINE_int32(oplog_poll_interval_ms, 1000,
 DEFINE_uint32(oplog_batch_max_entries, 1024,
               "Maximum number of committed/reserved entries in the open "
               "batch-record OpLog waiting batch.");
-DEFINE_uint32(oplog_standby_max_batches_per_poll,
-              mooncake::kDefaultOpLogStandbyMaxBatchesPerPoll,
-              "Maximum number of durable batch records fetched per standby "
-              "poll.");
 DEFINE_uint32(batch_oplog_retry_timeout_sec, 180,
               "Maximum time to retry transient batch OpLog standby errors.");
 
@@ -616,14 +591,6 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDurationMs("max_kv_soft_pin_ttl",
                                  &master_config.max_kv_soft_pin_ttl,
                                  mooncake::DEFAULT_MAX_KV_SOFT_PIN_TTL_MS);
-    default_config.GetUInt64(
-        "weight_migration_max_members_per_round",
-        &master_config.weight_migration_max_members_per_round,
-        FLAGS_weight_migration_max_members_per_round);
-    default_config.GetUInt64(
-        "weight_migration_max_bytes_per_round",
-        &master_config.weight_migration_max_bytes_per_round,
-        FLAGS_weight_migration_max_bytes_per_round);
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
@@ -675,6 +642,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDouble("offload_cap_ratio",
                              &master_config.offload_cap_ratio,
                              FLAGS_offload_cap_ratio);
+    default_config.GetUInt64("writeback_age_threshold_ms",
+                             &master_config.writeback_age_threshold_ms,
+                             FLAGS_writeback_age_threshold_ms);
+    default_config.GetUInt64("writeback_sweep_interval_ms",
+                             &master_config.writeback_sweep_interval_ms,
+                             FLAGS_writeback_sweep_interval_ms);
     default_config.GetBool("promotion_on_hit", &master_config.promotion_on_hit,
                            FLAGS_promotion_on_hit);
     default_config.GetUInt32("promotion_admission_threshold",
@@ -775,12 +748,6 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt64("snapshot_chunk_object_count",
                              &master_config.snapshot_chunk_object_count,
                              FLAGS_snapshot_chunk_object_count);
-    default_config.GetUInt64("oplog_prune_chunk_batch_count",
-                             &master_config.oplog_prune_chunk_batch_count,
-                             FLAGS_oplog_prune_chunk_batch_count);
-    default_config.GetUInt64("oplog_prune_max_batches_per_second",
-                             &master_config.oplog_prune_max_batches_per_second,
-                             FLAGS_oplog_prune_max_batches_per_second);
     default_config.GetUInt64("snapshot_interval_seconds",
                              &master_config.snapshot_interval_seconds, 600);
     default_config.GetString("snapshot_object_store_type",
@@ -791,9 +758,6 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("oplog_batch_max_entries",
                              &master_config.oplog_batch_max_entries,
                              FLAGS_oplog_batch_max_entries);
-    default_config.GetUInt32("oplog_standby_max_batches_per_poll",
-                             &master_config.oplog_standby_max_batches_per_poll,
-                             FLAGS_oplog_standby_max_batches_per_poll);
     default_config.GetUInt32("batch_oplog_retry_timeout_sec",
                              &master_config.batch_oplog_retry_timeout_sec,
                              FLAGS_batch_oplog_retry_timeout_sec);
@@ -975,20 +939,6 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.max_kv_soft_pin_ttl = ParseDurationFlagOrDie(
             "max_kv_soft_pin_ttl", FLAGS_max_kv_soft_pin_ttl);
     }
-    if ((google::GetCommandLineFlagInfo(
-             "weight_migration_max_members_per_round", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.weight_migration_max_members_per_round =
-            FLAGS_weight_migration_max_members_per_round;
-    }
-    if ((google::GetCommandLineFlagInfo("weight_migration_max_bytes_per_round",
-                                        &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.weight_migration_max_bytes_per_round =
-            FLAGS_weight_migration_max_bytes_per_round;
-    }
     if ((google::GetCommandLineFlagInfo("allow_evict_soft_pinned_objects",
                                         &info) &&
          !info.is_default) ||
@@ -1062,6 +1012,18 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_cap_ratio = FLAGS_offload_cap_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("writeback_age_threshold_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.writeback_age_threshold_ms =
+            FLAGS_writeback_age_threshold_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("writeback_sweep_interval_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.writeback_sweep_interval_ms =
+            FLAGS_writeback_sweep_interval_ms;
     }
     if ((google::GetCommandLineFlagInfo("promotion_on_hit", &info) &&
          !info.is_default) ||
@@ -1308,20 +1270,6 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.snapshot_chunk_object_count =
             FLAGS_snapshot_chunk_object_count;
     }
-    if ((google::GetCommandLineFlagInfo("oplog_prune_chunk_batch_count",
-                                        &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.oplog_prune_chunk_batch_count =
-            FLAGS_oplog_prune_chunk_batch_count;
-    }
-    if ((google::GetCommandLineFlagInfo("oplog_prune_max_batches_per_second",
-                                        &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.oplog_prune_max_batches_per_second =
-            FLAGS_oplog_prune_max_batches_per_second;
-    }
     if ((google::GetCommandLineFlagInfo("snapshot_interval_seconds", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1343,13 +1291,6 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.oplog_batch_max_entries = FLAGS_oplog_batch_max_entries;
-    }
-    if ((google::GetCommandLineFlagInfo("oplog_standby_max_batches_per_poll",
-                                        &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.oplog_standby_max_batches_per_poll =
-            FLAGS_oplog_standby_max_batches_per_poll;
     }
     if ((google::GetCommandLineFlagInfo("batch_oplog_retry_timeout_sec",
                                         &info) &&
@@ -1627,12 +1568,6 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
         return 1;
     }
-    if (master_config.weight_migration_max_members_per_round == 0 ||
-        master_config.weight_migration_max_bytes_per_round == 0) {
-        LOG(ERROR) << "weight_migration_max_members_per_round and "
-                   << "weight_migration_max_bytes_per_round must be positive";
-        return 1;
-    }
     ResolveRpcAddressFromInterfaceOrDie(master_config);
 
     // Fall back to environment variables for pod identity (K8s Downward API)
@@ -1666,10 +1601,6 @@ int main(int argc, char* argv[]) {
     }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;
-        return 1;
-    }
-    if (master_config.oplog_standby_max_batches_per_poll == 0) {
-        LOG(FATAL) << "oplog_standby_max_batches_per_poll must be positive";
         return 1;
     }
     if (!master_config.enable_ha && (!ha_backend_connstring.empty() ||
@@ -1764,10 +1695,6 @@ int main(int argc, char* argv[]) {
         << ", default_kv_lease_ttl=" << master_config.default_kv_lease_ttl
         << ", default_kv_soft_pin_ttl=" << master_config.default_kv_soft_pin_ttl
         << ", max_kv_soft_pin_ttl=" << master_config.max_kv_soft_pin_ttl
-        << ", weight_migration_max_members_per_round="
-        << master_config.weight_migration_max_members_per_round
-        << ", weight_migration_max_bytes_per_round="
-        << master_config.weight_migration_max_bytes_per_round
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
         << ", eviction_ratio=" << master_config.eviction_ratio
@@ -1783,10 +1710,6 @@ int main(int argc, char* argv[]) {
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
-        << ", oplog_prune_chunk_batch_count="
-        << master_config.oplog_prune_chunk_batch_count
-        << ", oplog_prune_max_batches_per_second="
-        << master_config.oplog_prune_max_batches_per_second
         << ", enable_offload=" << master_config.enable_offload
         << ", enable_kv_events=" << master_config.enable_kv_events
         << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
