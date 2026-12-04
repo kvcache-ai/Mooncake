@@ -80,10 +80,13 @@ class ScopedSegmentAccess {
         : segment_manager_(segment_manager), lock_(mutex) {}
 
     /**
-     * @brief Mount a segment under its non-null owner's client ID.
+     * @brief Mount a segment under its non-null owner's client ID, optionally
+     * adopting a prebuilt allocator (e.g. imported from standby replicas) so a
+     * fresh empty allocator does not have to be created and discarded.
      */
-    ErrorCode MountSegment(const Segment& segment,
-                           ClientSessionSharedPtr owner_session);
+    ErrorCode MountSegment(
+        const Segment& segment, ClientSessionSharedPtr owner_session,
+        std::shared_ptr<BufferAllocatorBase> prebuilt_allocator = nullptr);
 
     /**
      * @brief Re-mount a segment. To avoid infinite remount trying, only the
@@ -109,6 +112,19 @@ class ScopedSegmentAccess {
     };
     bool ReplaceAllocators(
         const std::vector<AllocatorReplacement>& replacements);
+
+    struct RemountSegmentSpec {
+        const Segment* segment = nullptr;
+        std::shared_ptr<BufferAllocatorBase> prebuilt_allocator;
+        std::vector<std::unique_ptr<AllocatedBuffer>>* buffers = nullptr;
+    };
+
+    // Atomically mounts new segments (adopting `prebuilt_allocator` when
+    // given), binds `owner_session` and imported buffers, and rolls back any
+    // newly mounted segments on failure. Refuses to overwrite an already
+    // mounted allocator when `prebuilt_allocator` is supplied.
+    ErrorCode ApplyRemountSegments(const std::vector<RemountSegmentSpec>& specs,
+                                   const ClientSessionSharedPtr& owner_session);
 
     std::shared_ptr<BufferAllocatorBase> GetAllocator(
         const UUID& segment_id) const;

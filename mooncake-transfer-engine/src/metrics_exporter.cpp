@@ -11,6 +11,7 @@
 // limitations under the License.
 
 #include "metrics_exporter.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 
@@ -136,6 +137,8 @@ void MetricsExporter::startHttpServer(const ExporterConfig& config) {
     try {
         http_server_ = std::make_unique<coro_http_server>(
             config.http_server_threads, config.http_port, config.http_host);
+        // Copied onto each connection at accept time.
+        http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
         auto serve = [this](std::string path, std::string content_type,
                             std::function<std::string()> body) {
