@@ -651,6 +651,19 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Device identity when a UB device fails to initialize (#6053). The end-to-end
+  # case needs the mock URMA device, so skip it when linking real liburma.
+  if(NOT URMA_LIBRARY)
+    add_executable(ub_device_identity_test
+                   ${WORKSPACE}/ub_device_identity_test.cpp)
+    target_link_libraries(
+      ub_device_identity_test PUBLIC transfer_engine gtest gtest_main
+                                     glog::glog pthread)
+    target_include_directories(ub_device_identity_test
+                               PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)
