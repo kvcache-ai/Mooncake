@@ -1452,7 +1452,9 @@ class RealClient : public PyClient {
 
     class OffloadReadThreadPool;
     OffloadReadThreadPool *GetOrCreateOffloadReadPool();
+    OffloadReadThreadPool *GetOrCreateOffloadVerifyPool();
     void StopOffloadReadPool();
+    void StopOffloadVerifyPool();
 
     std::mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
@@ -1460,6 +1462,8 @@ class RealClient : public PyClient {
     std::mutex offload_read_pool_mutex_;
     std::unique_ptr<OffloadReadThreadPool> offload_read_pool_;
     std::atomic<OffloadReadThreadPool *> offload_read_pool_fast_{nullptr};
+    std::unique_ptr<OffloadReadThreadPool> offload_verify_pool_;
+    std::atomic<OffloadReadThreadPool *> offload_verify_pool_fast_{nullptr};
     friend class RealClientShutdownTestPeer;
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
 

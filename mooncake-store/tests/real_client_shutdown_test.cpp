@@ -1,5 +1,6 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "device/accelerator_registry.h"
@@ -71,6 +73,11 @@ class RealClientShutdownTestPeer {
         std::lock_guard lock(c.offload_read_pool_mutex_);
         return c.offload_read_pool_ != nullptr;
     }
+    static bool HasOffloadVerifyPool(RealClient& c) {
+        std::lock_guard lock(c.offload_read_pool_mutex_);
+        return c.offload_verify_pool_ != nullptr;
+    }
+    static void StopOffloadReadPool(RealClient& c) { c.StopOffloadReadPool(); }
     static coro_rpc::coro_rpc_server* OffloadServerPtr(RealClient& c) {
         return c.offload_rpc_server_.get();
     }
@@ -441,6 +448,7 @@ TEST_F(RealClientShutdownTest,
        VerifyDiskReplicaAndRangesDrainAndRejectDuringTeardown) {
     ScopedTestEnvVar offload_threads("MOONCAKE_OFFLOAD_READ_IO_THREADS", "2");
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
     auto init_backend =
         FileStorageShutdownTestPeer::Backend(*client->file_storage_);
     ASSERT_TRUE(init_backend->Init());
@@ -464,7 +472,8 @@ TEST_F(RealClientShutdownTest,
         async_simple::coro::syncAwait(client->verify_disk_replica(idless_req));
     ASSERT_TRUE(idless_resp.has_value());
     ASSERT_EQ(idless_resp->states, (std::vector<uint8_t>{2u}));
-    EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
 
     // Block both batch_get_offload_object_ranges and verify_disk_replica
     // simultaneously on the 2-thread offload read pool, then begin tearDownAll.
@@ -492,7 +501,13 @@ TEST_F(RealClientShutdownTest,
 
     auto closing =
         std::async(std::launch::async, [&] { return client->tearDownAll(); });
-    const auto closing_status = closing.wait_for(100ms);
+    const auto drain_deadline = std::chrono::steady_clock::now() + 5s;
+    while (RealClientShutdownTestPeer::Enter(*client)->ok() &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client)->ok());
+    const auto closing_status = closing.wait_for(50ms);
     EXPECT_EQ(closing_status, std::future_status::timeout);
 
     // While draining, new offload RPC calls must be rejected immediately with
@@ -520,6 +535,221 @@ TEST_F(RealClientShutdownTest,
     EXPECT_EQ(ranges_res.error(), ErrorCode::FILE_READ_FAIL);
     ASSERT_TRUE(verify_res.has_value());
     EXPECT_EQ(verify_res->states, (std::vector<uint8_t>{2u}));
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
+}
+
+class BlockedVerifyOnlyBackend : public BucketStorageBackend {
+   public:
+    BlockedVerifyOnlyBackend(const FileStorageConfig& config,
+                             std::shared_future<void> release_verify)
+        : BucketStorageBackend(config, BucketBackendConfig{}),
+          release_verify_(std::move(release_verify)) {}
+
+    tl::expected<bool, ErrorCode> IsExist(const std::string&) override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++entered_verify_;
+#if defined(__linux__)
+            char name[16]{};
+            if (pthread_getname_np(pthread_self(), name, sizeof(name)) == 0) {
+                verify_thread_name_ = name;
+            }
+#endif
+        }
+        cv_.notify_all();
+        release_verify_.wait();
+        return false;
+    }
+
+    tl::expected<void, ErrorCode> BatchLoad(
+        std::unordered_map<std::string, Slice>& batched_slices) override {
+#if defined(__linux__)
+        char name[16]{};
+        if (pthread_getname_np(pthread_self(), name, sizeof(name)) == 0) {
+            std::lock_guard<std::mutex> lock(mu_);
+            read_thread_name_ = name;
+        }
+#endif
+        return BucketStorageBackend::BatchLoad(batched_slices);
+    }
+
+    bool WaitForVerifyCount(int target, std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout,
+                            [&] { return entered_verify_ >= target; });
+    }
+
+    std::string VerifyThreadName() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return verify_thread_name_;
+    }
+
+    std::string ReadThreadName() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return read_thread_name_;
+    }
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    int entered_verify_{0};
+    std::string verify_thread_name_;
+    std::string read_thread_name_;
+    std::shared_future<void> release_verify_;
+};
+
+TEST_F(RealClientShutdownTest,
+       SlowVerifyPoolDoesNotStarveOffloadReadPoolAndNamesWorkers) {
+    ScopedTestEnvVar offload_threads("MOONCAKE_OFFLOAD_READ_IO_THREADS", "1");
+    std::promise<void> release_verify;
+    auto backend = std::make_shared<BlockedVerifyOnlyBackend>(
+        client->file_storage_->config_, release_verify.get_future().share());
+    ASSERT_TRUE(backend->Init());
+    FileStorageShutdownTestPeer::SetBackend(*client->file_storage_, backend);
+
+    const TenantId tenant(client->client_->tenant_id());
+    const std::string payload = "unstarved-offload-read-payload";
+    ASSERT_TRUE(backend->BatchOffload(
+        {{tenant.MakeScopedKey("read-key"),
+          {{const_cast<char*>(payload.data()), payload.size()}}}},
+        nullptr));
+
+    // Saturate all kOffloadVerifyIoThreads (2) verify workers plus one queued
+    // verify call to simulate slow/stalled Master eviction RPCs.
+    std::vector<std::future<tl::expected<VerifyDiskReplicaResponse, ErrorCode>>>
+        verifies;
+    for (int i = 0; i < 3; ++i) {
+        verifies.push_back(std::async(std::launch::async, [&, i] {
+            return async_simple::coro::syncAwait(
+                client->verify_disk_replica(VerifyDiskReplicaRequest{
+                    "default", {"slow-verify-" + std::to_string(i)}}));
+        }));
+    }
+    if (!backend->WaitForVerifyCount(2, 5s)) {
+        release_verify.set_value();
+        for (auto& f : verifies) f.wait();
+        FAIL() << "Verify pool workers did not enter BlockedVerifyOnlyBackend";
+    }
+
+    // Offload data reads must still complete promptly on offload_read_pool_.
+    auto read_future = std::async(std::launch::async, [&] {
+        return async_simple::coro::syncAwait(client->batch_get_offload_object(
+            {tenant.MakeScopedKey("read-key")},
+            {static_cast<int64_t>(payload.size())}));
+    });
+    const auto read_status = read_future.wait_for(5s);
+    release_verify.set_value();
+    for (auto& f : verifies) {
+        auto v = f.get();
+        EXPECT_TRUE(v.has_value());
+    }
+    ASSERT_EQ(read_status, std::future_status::ready);
+    auto read_res = read_future.get();
+    ASSERT_TRUE(read_res.has_value()) << read_res.error();
+    ASSERT_EQ(read_res->pointers.size(), 1u);
+    EXPECT_EQ(std::memcmp(reinterpret_cast<const void*>(read_res->pointers[0]),
+                          payload.data(), payload.size()),
+              0);
+    EXPECT_TRUE(client->release_offload_buffer(read_res->batch_id));
+#if defined(__linux__)
+    EXPECT_EQ(backend->VerifyThreadName(), "mc_offload_vf");
+    EXPECT_EQ(backend->ReadThreadName(), "mc_offload_rd");
+#endif
+}
+
+class GateFirstReadBackend : public BucketStorageBackend {
+   public:
+    GateFirstReadBackend(const FileStorageConfig& config,
+                         std::shared_future<void> release_first)
+        : BucketStorageBackend(config, BucketBackendConfig{}),
+          release_first_(std::move(release_first)) {}
+
+    tl::expected<void, ErrorCode> BatchLoad(
+        std::unordered_map<std::string, Slice>& batched_slices) override {
+        const int idx = calls_.fetch_add(1, std::memory_order_relaxed);
+        if (idx == 0) {
+            first_entered.set_value();
+            release_first_.wait();
+        }
+        return BucketStorageBackend::BatchLoad(batched_slices);
+    }
+
+    int CallCount() const { return calls_.load(std::memory_order_relaxed); }
+    std::promise<void> first_entered;
+
+   private:
+    std::atomic<int> calls_{0};
+    std::shared_future<void> release_first_;
+};
+
+TEST_F(RealClientShutdownTest, StopOffloadReadPoolDrainsQueuedTasks) {
+    ScopedTestEnvVar offload_threads("MOONCAKE_OFFLOAD_READ_IO_THREADS", "1");
+    std::promise<void> release_first;
+    auto backend = std::make_shared<GateFirstReadBackend>(
+        client->file_storage_->config_, release_first.get_future().share());
+    ASSERT_TRUE(backend->Init());
+    FileStorageShutdownTestPeer::SetBackend(*client->file_storage_, backend);
+
+    const TenantId tenant(client->client_->tenant_id());
+    std::vector<std::string> payloads(4);
+    std::vector<std::vector<std::string>> call_keys(4);
+    std::vector<std::vector<int64_t>> call_sizes(4);
+    for (int i = 0; i < 4; ++i) {
+        payloads[i] = "queued-read-payload-" + std::to_string(i);
+        const std::string scoped =
+            tenant.MakeScopedKey("q-key-" + std::to_string(i));
+        call_keys[i] = {scoped};
+        call_sizes[i] = {static_cast<int64_t>(payloads[i].size())};
+        ASSERT_TRUE(backend->BatchOffload(
+            {{scoped, {{payloads[i].data(), payloads[i].size()}}}}, nullptr));
+    }
+
+    const long base_use_count = client->file_storage_.use_count();
+    auto first_call = std::async(std::launch::async, [&] {
+        return async_simple::coro::syncAwait(
+            client->batch_get_offload_object(call_keys[0], call_sizes[0]));
+    });
+    ASSERT_EQ(backend->first_entered.get_future().wait_for(5s),
+              std::future_status::ready);
+
+    // Launch 3 more batch_get_offload_object coroutines that capture
+    // file_storage_ in CallState and post queued tasks behind the single
+    // blocked worker, then invoke StopOffloadReadPool() directly: join()
+    // semantics must drain all queued tasks so none of the coroutines hang.
+    std::vector<
+        std::future<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>>
+        queued_calls;
+    for (int i = 1; i < 4; ++i) {
+        queued_calls.push_back(std::async(std::launch::async, [&, i] {
+            return async_simple::coro::syncAwait(
+                client->batch_get_offload_object(call_keys[i], call_sizes[i]));
+        }));
+    }
+    const auto post_deadline = std::chrono::steady_clock::now() + 5s;
+    while (client->file_storage_.use_count() < base_use_count + 4 &&
+           std::chrono::steady_clock::now() < post_deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_GE(client->file_storage_.use_count(), base_use_count + 4);
+
+    auto stopper = std::async(std::launch::async, [&] {
+        RealClientShutdownTestPeer::StopOffloadReadPool(*client);
+    });
+    release_first.set_value();
+
+    ASSERT_EQ(stopper.wait_for(5s), std::future_status::ready);
+    stopper.get();
+    auto r0 = first_call.get();
+    ASSERT_TRUE(r0.has_value()) << r0.error();
+    EXPECT_TRUE(client->release_offload_buffer(r0->batch_id));
+    for (auto& f : queued_calls) {
+        ASSERT_EQ(f.wait_for(5s), std::future_status::ready);
+        auto ri = f.get();
+        ASSERT_TRUE(ri.has_value()) << ri.error();
+        EXPECT_TRUE(client->release_offload_buffer(ri->batch_id));
+    }
+    EXPECT_EQ(backend->CallCount(), 4);
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
 }
 
@@ -593,15 +823,34 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     ASSERT_EQ(get_resp->pointers.size(), 1u);
     EXPECT_TRUE(client->release_offload_buffer(get_resp->batch_id));
     EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
     EXPECT_EQ(client->tearDownAll(), 0);
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
+
+    // 3) Re-setup without SSD offload or KVCS preserves legacy host:50052
+    // local_rpc_addr compatibility.
+    const std::string non_offload_host =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(client->setup_real(non_offload_host, "P2PHANDSHAKE",
+                                 16 * 1024 * 1024, 16 * 1024 * 1024, "tcp", "",
+                                 offload_master.master_address(), nullptr, "",
+                                 /*enable_ssd_offload=*/false),
+              0);
+    EXPECT_EQ(client->local_rpc_addr, "127.0.0.1:50052");
+    EXPECT_EQ(client->tearDownAll(), 0);
+    EXPECT_TRUE(client->local_rpc_addr.empty());
 }
 
 TEST_F(RealClientShutdownTest,
        LocalPinnedRestoreLeaseHoldsDrainAndStorageAcrossTeardown) {
-    alignas(4096) std::vector<char> pinned_arena(256 * 1024, '\0');
+    constexpr size_t kArenaBytes = 256 * 1024;
+    std::vector<char> pinned_arena_storage(kArenaBytes + 4096, '\0');
+    void* aligned_ptr = pinned_arena_storage.data();
+    size_t space = pinned_arena_storage.size();
+    ASSERT_NE(std::align(4096, kArenaBytes, aligned_ptr, space), nullptr);
     FileStorageShutdownTestPeer::SetPinnedRestoreArena(
-        *client->file_storage_, pinned_arena.data(), pinned_arena.size());
+        *client->file_storage_, aligned_ptr, kArenaBytes);
     const std::string local_addr =
         "127.0.0.1:" + std::to_string(client->offload_rpc_server_->port());
     RealClientShutdownTestPeer::SetLocalRpcAddr(*client, local_addr);
@@ -647,7 +896,13 @@ TEST_F(RealClientShutdownTest,
     // BatchGetOffloadObject -> Copy(). tearDownAll() must stay blocked in
     // offload_rpc_drain_.drain_for(), keeping FileStorage (and its pinned
     // restore arena) and Client alive until the H2D copy finishes.
-    const auto closing_status = closing.wait_for(100ms);
+    const auto drain_deadline = std::chrono::steady_clock::now() + 5s;
+    while (RealClientShutdownTestPeer::Enter(*client)->ok() &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client)->ok());
+    const auto closing_status = closing.wait_for(50ms);
     const bool storage_expired_during_copy = weak_storage.expired();
     const bool client_expired_during_copy = weak_client.expired();
 

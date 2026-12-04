@@ -8,7 +8,8 @@
 #include <thread>
 #include <stop_token>
 
-#include <asio/thread_pool.hpp>
+#include <asio/executor_work_guard.hpp>
+#include <asio/io_context.hpp>
 #include <gflags/gflags.h>
 #include <dlfcn.h>  // for dlsym (Python detection)
 #include <cstdlib>  // for atexit
@@ -96,12 +97,23 @@ namespace mooncake {
 
 class RealClient::OffloadReadThreadPool {
    public:
-    explicit OffloadReadThreadPool(size_t thread_count) : pool_(0) {
+    OffloadReadThreadPool(size_t thread_count, const char *thread_name)
+        : io_ctx_(static_cast<int>(std::max<size_t>(thread_count, 1))),
+          work_guard_(asio::make_work_guard(io_ctx_)) {
         const size_t count = std::max<size_t>(thread_count, 1);
         workers_.reserve(count);
         try {
             for (size_t i = 0; i < count; ++i) {
-                workers_.emplace_back([this] { pool_.attach(); });
+                workers_.emplace_back([this, thread_name] {
+#if defined(__linux__)
+                    if (thread_name != nullptr && *thread_name != '\0') {
+                        (void)pthread_setname_np(pthread_self(), thread_name);
+                    }
+#else
+                    (void)thread_name;
+#endif
+                    io_ctx_.run();
+                });
             }
         } catch (...) {
             Stop();
@@ -114,12 +126,15 @@ class RealClient::OffloadReadThreadPool {
     OffloadReadThreadPool(const OffloadReadThreadPool &) = delete;
     OffloadReadThreadPool &operator=(const OffloadReadThreadPool &) = delete;
 
-    asio::thread_pool::executor_type executor() noexcept {
-        return pool_.get_executor();
+    asio::io_context::executor_type executor() noexcept {
+        return io_ctx_.get_executor();
     }
 
     void Stop() noexcept {
-        pool_.stop();
+        // Reset the initial work guard without calling io_ctx_.stop() so all
+        // already-posted tasks execute to completion before io_ctx_.run()
+        // returns on each worker thread, never stranding an awaiting coroutine.
+        work_guard_.reset();
         for (auto &worker : workers_) {
             if (worker.joinable()) {
                 worker.join();
@@ -129,7 +144,9 @@ class RealClient::OffloadReadThreadPool {
     }
 
    private:
-    asio::thread_pool pool_;
+    asio::io_context io_ctx_;
+    std::optional<asio::executor_work_guard<asio::io_context::executor_type>>
+        work_guard_;
     std::vector<std::thread> workers_;
 };
 
@@ -143,16 +160,17 @@ RealClient::OffloadReadThreadPool *RealClient::GetOrCreateOffloadReadPool() {
             FileStorageEnvironmentVariables::MOONCAKE_OFFLOAD_READ_IO_THREADS
                 .name);
         const char *value = env_value ? env_value->c_str() : nullptr;
-        const auto configured = detail::ParseOffloadReadIoThreads(value);
-        const auto threads =
-            configured.value_or(detail::kDefaultOffloadReadIoThreads);
+        const uint32_t default_threads = detail::DefaultOffloadReadIoThreads();
+        const auto configured =
+            detail::ParseOffloadReadIoThreads(value, default_threads);
+        const auto threads = configured.value_or(default_threads);
         if (!configured) {
             LOG(WARNING) << "Invalid MOONCAKE_OFFLOAD_READ_IO_THREADS; using "
                          << threads << " threads";
         }
         try {
-            offload_read_pool_ =
-                std::make_unique<OffloadReadThreadPool>(threads);
+            offload_read_pool_ = std::make_unique<OffloadReadThreadPool>(
+                threads, "mc_offload_rd");
             offload_read_pool_fast_.store(offload_read_pool_.get(),
                                           std::memory_order_release);
         } catch (const std::exception &e) {
@@ -164,12 +182,45 @@ RealClient::OffloadReadThreadPool *RealClient::GetOrCreateOffloadReadPool() {
     return offload_read_pool_.get();
 }
 
+RealClient::OffloadReadThreadPool *RealClient::GetOrCreateOffloadVerifyPool() {
+    if (auto *fast =
+            offload_verify_pool_fast_.load(std::memory_order_acquire)) {
+        return fast;
+    }
+    std::lock_guard lock(offload_read_pool_mutex_);
+    if (!offload_verify_pool_) {
+        try {
+            offload_verify_pool_ = std::make_unique<OffloadReadThreadPool>(
+                detail::kOffloadVerifyIoThreads, "mc_offload_vf");
+            offload_verify_pool_fast_.store(offload_verify_pool_.get(),
+                                            std::memory_order_release);
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Failed to initialize offload verify thread pool: "
+                       << e.what();
+            return nullptr;
+        }
+    }
+    return offload_verify_pool_.get();
+}
+
 void RealClient::StopOffloadReadPool() {
     std::unique_ptr<OffloadReadThreadPool> pool;
     {
         std::lock_guard lock(offload_read_pool_mutex_);
         offload_read_pool_fast_.store(nullptr, std::memory_order_release);
         pool = std::move(offload_read_pool_);
+    }
+    if (pool) {
+        pool->Stop();
+    }
+}
+
+void RealClient::StopOffloadVerifyPool() {
+    std::unique_ptr<OffloadReadThreadPool> pool;
+    {
+        std::lock_guard lock(offload_read_pool_mutex_);
+        offload_verify_pool_fast_.store(nullptr, std::memory_order_release);
+        pool = std::move(offload_verify_pool_);
     }
     if (pool) {
         pool->Stop();
@@ -1205,9 +1256,17 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
     }
-    // Reset the teardown latch so this instance can be torn down again.
+    // Reset the teardown latch so this instance can be torn down again, and
+    // keep offload RPC admission closed throughout setup so local_rpc_addr
+    // mutations, offload_rpc_server_ startup, FileStorage::Init(), and
+    // prefetcher_->Init() never race with incoming RPCs or expose a
+    // half-initialized FileStorage.
     closed_.store(false, std::memory_order_release);
-    offload_rpc_drain_.set_admitting(true);
+    offload_rpc_drain_.set_admitting(false);
+    struct ScopedSetupAdmissionRestore {
+        RpcDrainGuard &guard;
+        ~ScopedSetupAdmissionRestore() { guard.set_admitting(true); }
+    } restore_admission_on_exit{offload_rpc_drain_};
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
@@ -1740,11 +1799,9 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
     if (enable_ssd_offload && start_offload_rpc_server) {
-        // Gate RPC admission while offload_rpc_server_ starts and file_storage_
-        // is constructed so incoming handlers never race with assigning
-        // file_storage_.
-        offload_rpc_drain_.set_admitting(false);
         // Start RPC server for offload operations (batch_get / release_buffer).
+        // Admission remains closed via ScopedSetupAdmissionRestore until
+        // FileStorage::Init() and prefetcher initialization complete.
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
             std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "0.0.0.0");
@@ -1765,7 +1822,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             LOG(ERROR) << "Failed to start offload RPC server: "
                        << err.message();
             offload_rpc_server_.reset();
-            offload_rpc_drain_.set_admitting(true);
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
         offload_rpc_port_ = offload_rpc_server_->port();
@@ -1775,7 +1831,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
-    if ((enable_ssd_offload || enable_kvcs) && this->local_rpc_addr.empty()) {
+    if (this->local_rpc_addr.empty()) {
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), local_rpc_port);
     }
@@ -1790,7 +1846,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 offload_rpc_server_->stop();
                 offload_rpc_server_.reset();
             }
-            offload_rpc_drain_.set_admitting(true);
             this->local_rpc_addr.clear();
             this->offload_rpc_port_ = 0;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1800,31 +1855,29 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                 offload_rpc_server_->stop();
                 offload_rpc_server_.reset();
             }
-            offload_rpc_drain_.set_admitting(true);
             this->local_rpc_addr.clear();
             this->offload_rpc_port_ = 0;
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
-        offload_rpc_drain_.set_admitting(true);
         auto init_result = file_storage_->Init();
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
-            while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
-                LOG(WARNING) << "Waiting for in-flight offload RPCs after "
-                                "failed FileStorage init";
-            }
             if (offload_rpc_server_) {
                 offload_rpc_server_->stop();
                 offload_rpc_server_.reset();
             }
+            if (!offload_rpc_drain_.drain_for(std::chrono::seconds(5))) {
+                LOG(ERROR) << "Timed out waiting for in-flight offload RPCs "
+                              "after failed FileStorage init";
+            }
             StopOffloadReadPool();
+            StopOffloadVerifyPool();
             auto shutdown_result = file_storage_->Shutdown();
             if (!shutdown_result) {
                 storage_shutdown_error_ = shutdown_result.error();
             }
             file_storage_.reset();
-            offload_rpc_drain_.set_admitting(true);
             this->local_rpc_addr.clear();
             this->offload_rpc_port_ = 0;
             return init_result;
@@ -2148,6 +2201,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         offload_rpc_server_.reset();
     }
     StopOffloadReadPool();
+    StopOffloadVerifyPool();
     std::unique_lock<std::shared_mutex> lock(dummy_client_mutex_);
     {
         std::lock_guard<std::mutex> heartbeat_lock(dummy_heartbeat_mutex_);
@@ -6839,6 +6893,9 @@ RealClient::batch_get_into_dummy_helper(
     state->lock = std::move(lock);
     state->device_id = device_id;
 
+    // Dummy-client SHM reads are coordinated via dummy_client_mutex_ and do not
+    // touch this RealClient's FileStorage directly, so they remain on ylt's
+    // general block pool rather than the SSD owner's offload_read_pool_.
     auto *s = state.get();
     auto try_result = co_await coro_io::post([this, s]() {
 #ifdef USE_ASCEND_DIRECT
@@ -10171,8 +10228,10 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
                       "is null";
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
-    auto *read_pool = GetOrCreateOffloadReadPool();
-    if (!read_pool) {
+    // Use a separate small pool so blocking Master EvictDiskReplicaIfCurrent
+    // RPCs inside verify_disk_replica cannot starve SSD data read RPCs.
+    auto *verify_pool = GetOrCreateOffloadVerifyPool();
+    if (!verify_pool) {
         co_return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     // The write path scopes offload files by the object's recorded tenant,
@@ -10310,7 +10369,7 @@ RealClient::verify_disk_replica(const VerifyDiskReplicaRequest &request) {
             }
             return states;
         },
-        read_pool->executor());
+        verify_pool->executor());
     co_await RescheduleOnExecutor{rpc_exec};
     co_return VerifyDiskReplicaResponse(std::move(try_result.value()));
 }
