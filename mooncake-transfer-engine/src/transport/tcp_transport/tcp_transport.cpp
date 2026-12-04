@@ -272,6 +272,7 @@ size_t tcpTransportStagingDeviceQueryCountForTest() noexcept {
 #endif
 
 #include "tcp_transport_session_impl.h"
+#include "tcp_transport_window_impl.h"
 
 namespace {
 constexpr size_t kMaxTcpLanesPerPeer = 16;
@@ -377,6 +378,10 @@ TcpTransport::TcpTransport()
             "MC_TCP_ADMISSION_TIMEOUT_MS",
             getenv("MC_TCP_ADMISSION_TIMEOUT_MS"), kDefaultAdmissionTimeoutMs,
             1, kMaxAdmissionTimeoutMs));
+
+    transfer_window_ = std::make_unique<TcpTransferWindow>(
+        lane_state_->max_queued_transfers_per_peer,
+        lane_state_->max_queued_bytes_per_peer);
 
     constexpr size_t kDefaultNumIoThreads = 1;
     constexpr size_t kMaxNumIoThreads = 32;
