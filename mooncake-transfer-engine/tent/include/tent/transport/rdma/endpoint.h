@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "context.h"
+#include "rdma_common/wr_chain.h"
 #include "tent/common/concurrent/ticket_lock.h"
 
 namespace mooncake {
@@ -215,7 +216,8 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // returns, so whatever the poller must find in place (the posted
     // device, the set entry) has to be written first. Slices the hardware
     // rejects come back with `failed` set; the caller undoes what it did for
-    // them.
+    // them. The callback runs under the per-QP posting lock: it must not
+    // re-enter this endpoint, wait for a CQE, or invoke a user callback.
     int submitSlices(std::vector<RdmaSlice*>& slice_list, int qp_index,
                      const std::function<void(RdmaSlice*)>& on_post = {});
 
@@ -314,6 +316,8 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     std::atomic<int> inflight_slices_;
     uint32_t padding_[7];
     RWSpinlock lock_;
+    // Protected by the same per-QP lock as the posting-order queue.
+    std::unique_ptr<mooncake::rdma::WrChainScratch[]> qp_wr_scratch_;
 
     // Two-phase destruction: timestamp when EP entered EP_DESTROYING
     std::atomic<uint64_t> destroy_start_time_;
