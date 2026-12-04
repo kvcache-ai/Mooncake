@@ -248,6 +248,11 @@ bool DistributedStorageBackend::SupportsArbitraryHostReadBuffers() const {
            fs_adapter_->SupportsArbitraryHostReadBuffers();
 }
 
+bool DistributedStorageBackend::SupportsDeviceReadBuffers() const {
+    return !UsesObjectStorage() && fs_adapter_ &&
+           fs_adapter_->SupportsDeviceReadBuffers();
+}
+
 tl::expected<void, ErrorCode> DistributedStorageBackend::Init() {
     if (initialized_) {
         LOG(WARNING) << "DistributedStorageBackend is already initialized";
@@ -1015,9 +1020,22 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
         valid[i] = true;
     }
     bool aliased_destinations = false;
-    const auto shareable = ShareableReadDestinations(
+    auto shareable = ShareableReadDestinations(
         validated, valid,
         UsesObjectStorage() ? &aliased_destinations : nullptr);
+    // A shared read copies bytes between destinations with memcpy, which
+    // cannot touch device memory, so device destinations read on their own.
+    if (SupportsDeviceReadBuffers()) {
+        for (size_t i = 0; i < requests.size(); ++i) {
+            if (!shareable[i]) continue;
+            for (const auto& slice : validated[i].slices) {
+                if (fs_adapter_->IsDeviceReadBuffer(slice.ptr)) {
+                    shareable[i] = false;
+                    break;
+                }
+            }
+        }
+    }
     std::vector<std::optional<ReadFlights::Ticket>> tickets(requests.size());
     std::vector<DfsReadRequest> leaders;
     std::vector<size_t> leader_indices;

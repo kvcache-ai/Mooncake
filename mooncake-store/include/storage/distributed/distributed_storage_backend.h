@@ -79,6 +79,10 @@ class DistributedStorageBackend : public StorageBackendInterface {
     // into arbitrary host memory without an intermediate buffer.
     bool SupportsArbitraryHostReadBuffers() const;
 
+    // True when reads go through a filesystem adapter that can read straight
+    // into accelerator device memory without a host staging buffer.
+    bool SupportsDeviceReadBuffers() const;
+
     tl::expected<void, ErrorCode> Init() override;
 
     tl::expected<int64_t, ErrorCode> BatchOffload(
