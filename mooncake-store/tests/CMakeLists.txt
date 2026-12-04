@@ -709,7 +709,7 @@ add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
 
 add_store_test(weight_cold_import_e2e_test weight_cold_import_e2e_test.cpp)
 target_link_options(weight_cold_import_e2e_test PRIVATE
-                    "-Wl,--wrap=posix_memalign")
+                    "-Wl,--wrap=posix_memalign" "-Wl,--wrap=pread")
 add_store_test(weight_cold_process_e2e_test weight_cold_process_e2e_test.cpp)
 set_tests_properties(weight_cold_process_e2e_test PROPERTIES TIMEOUT 300)
 set_tests_properties(weight_cold_import_e2e_test PROPERTIES TIMEOUT 420)
