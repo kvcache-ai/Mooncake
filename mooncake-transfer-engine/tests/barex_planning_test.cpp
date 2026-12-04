@@ -94,6 +94,40 @@ TEST(BarexPlanSlicesTest, UnsetLimitsAreIgnored) {
     EXPECT_EQ(plan.slice_count, 16u);
 }
 
+// MC_SLICE_SIZE drives the grid so that barex can trade message count for
+// message size the same way the RDMA transport does. The default grid is the
+// built-in 64 KiB one, so an explicit zero has to fall back to it.
+TEST(BarexPlanSlicesTest, ConfiguredBlockSizeSetsTheGrid) {
+    auto plan = planSlices(kMiB, kMaxSlices, kRegChunk, 256 * 1024);
+    EXPECT_EQ(plan.block_size, 256 * 1024);
+    EXPECT_EQ(plan.slice_count, 4u);
+}
+
+TEST(BarexPlanSlicesTest, OneMebibyteFitsInOneWideBlock) {
+    auto plan = planSlices(kMiB, kMaxSlices, kRegChunk, kMiB);
+    EXPECT_EQ(plan.block_size, kMiB);
+    EXPECT_EQ(plan.slice_count, 1u);
+}
+
+TEST(BarexPlanSlicesTest, ZeroBlockFallsBackToDefaultGrid) {
+    auto plan = planSlices(kMiB, kMaxSlices, kRegChunk, 0);
+    EXPECT_EQ(plan.block_size, kPlanningBlockSize);
+    EXPECT_EQ(plan.slice_count, 16u);
+}
+
+// A wide configured block must not override the two existing caps.
+TEST(BarexPlanSlicesTest, ConfiguredBlockIsStillCappedBySliceCount) {
+    auto plan = planSlices(4 * kMiB, 2, kRegChunk, kMiB);
+    EXPECT_EQ(plan.slice_count, 2u);
+    EXPECT_EQ(plan.block_size, 2 * kMiB);
+}
+
+TEST(BarexPlanSlicesTest, ConfiguredBlockIsStillCappedByRegistrationChunk) {
+    auto plan = planSlices(kMiB, kMaxSlices, 256 * 1024, kMiB);
+    EXPECT_EQ(plan.block_size, 256 * 1024);
+    EXPECT_EQ(plan.slice_count, 4u);
+}
+
 // Mirror of the slice loop in BarexTransport::submitTransferTask: emit a block
 // per step and stop as soon as the tail is folded. Returns the emitted slices
 // so a test can check the properties the transport relies on.

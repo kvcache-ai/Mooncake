@@ -157,14 +157,20 @@ class BarexTransport : public Transport {
     // Binary search over address-sorted buffers, with a cheap reuse check for
     // the previously matched buffer. Returns 2 when the last buffer was reused,
     // 1 when the transfer must be split across two buffers, 0 for a single
-    // buffer. `local` selects a NIC for the matched buffer.
+    // buffer. `local` selects a NIC for the matched buffer; `hint` is an HCA
+    // name the local side prefers, and is ignored for the peer side.
     int selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
-                                size_t length, int &buffer_id, int &device_id,
+                                size_t length, std::string_view hint,
+                                int &buffer_id, int &device_id,
                                 int &last_buffer_id, int &last_device_id,
                                 bool local, int retry_cnt = 0);
     int GetRandomDevice();
 
    private:
+    // Maps TransferRequest::nic_hint, an index into the local HCA list (the
+    // same value the RDMA transport resolves), to an HCA name. Empty when the
+    // hint is unset or out of range, i.e. no preference.
+    std::string_view nicHintName(int nic_hint) const;
 #ifdef USE_BAREX
     std::vector<std::shared_ptr<BarexContext>> server_context_list_;
     std::vector<std::shared_ptr<BarexContext>> client_context_list_;

@@ -544,6 +544,12 @@ Status BarexTransport::submitTransferTask(
     const int kMaxRetryCount = globalConfig().retry_cnt;
     const size_t kFragmentSize = globalConfig().fragment_limit;
     const size_t kMaxSlices = globalConfig().eic_max_slices;
+    // Slice granularity. Honouring MC_SLICE_SIZE is what lets barex post wide
+    // messages the way the RDMA transport does (its kBlockSize is the same
+    // setting): the SDK pays a fixed cost per message, so 1 MiB as 16 x 64 KiB
+    // messages is roughly half the bandwidth of the same bytes in fewer, wider
+    // ones. The default stays 64 KiB, i.e. unchanged behaviour.
+    const size_t kPlanningBlock = globalConfig().slice_size;
 
     std::unordered_map<SegmentID, std::shared_ptr<SegmentDesc>>
         segment_desc_map;
@@ -619,17 +625,22 @@ Status BarexTransport::submitTransferTask(
                 "BarexTransport: peer_segment_desc not found");
         }
 
-        // Cut the request into blocks of about 64KB (rounded up to 4KB) so
-        // consecutive slices stay aligned, capped by eic_max_slices and by the
-        // registration chunk size.
+        // Cut the request into blocks of about MC_SLICE_SIZE (rounded up to
+        // 4KB) so consecutive slices stay aligned, capped by eic_max_slices and
+        // by the registration chunk size.
         const size_t kRegChunkMax = globalConfig().eic_max_block_size;
-        const barex::SlicePlan plan =
-            barex::planSlices(request.length, kMaxSlices, kRegChunkMax);
+        const barex::SlicePlan plan = barex::planSlices(
+            request.length, kMaxSlices, kRegChunkMax, kPlanningBlock);
         const size_t kBlockSize = plan.block_size;
 
         // Resolve the whole request once. When both ends land inside a single
         // buffer the split decision is identical for every slice, which
         // replaces num_slices device lookups with one.
+        //
+        // nic_hint is an index into the local HCA list; turn it into the name
+        // Topology understands, exactly like the RDMA transport does, so the
+        // bench flag keeps one meaning across backends.
+        const std::string_view local_hint = nicHintName(request.nic_hint);
         int req_local_buf = -1, req_local_dev = -1;
         int req_peer_buf = -1, req_peer_dev = -1;
         bool req_cache_valid = false;
@@ -642,14 +653,14 @@ Status BarexTransport::submitTransferTask(
             int tmp_last_peer_dev = last_peer_device_id;
             int ret_local = selectDeviceByDichotomy(
                 local_segment_desc.get(), (uint64_t)request.source,
-                request.length, req_local_buf, req_local_dev,
+                request.length, local_hint, req_local_buf, req_local_dev,
                 tmp_last_local_buf, tmp_last_local_dev, true,
                 request.advise_retry_cnt);
             if (ret_local == 0) {
                 int ret_peer = selectDeviceByDichotomy(
                     peer_segment_desc.get(), request.target_offset,
-                    request.length, req_peer_buf, req_peer_dev,
-                    tmp_last_peer_buf, tmp_last_peer_dev, false,
+                    request.length, std::string_view{}, req_peer_buf,
+                    req_peer_dev, tmp_last_peer_buf, tmp_last_peer_dev, false,
                     request.advise_retry_cnt);
                 if (ret_peer == 0 && req_local_dev >= 0 &&
                     req_local_dev <
@@ -662,8 +673,9 @@ Status BarexTransport::submitTransferTask(
                     req_cache_valid = true;
                     // A request wide enough to need several slices can spread
                     // over several NICs: without the round-robin below a
-                    // 256MB request would only ever touch one of them.
-                    if (plan.slice_count > 1) {
+                    // 256MB request would only ever touch one of them. A
+                    // nic_hint pins the request to one NIC and disables it.
+                    if (plan.slice_count > 1 && local_hint.empty()) {
                         active_devs =
                             active_devices_ptr_.load(std::memory_order_acquire);
                         multi_device = active_devs && active_devs->size() > 1;
@@ -716,8 +728,10 @@ Status BarexTransport::submitTransferTask(
                     device_id = req_local_dev;
                 }
                 // BAREX_USE_RANDOM_DEV has to apply here as well, otherwise
-                // the knob only affects requests that miss the fast path.
-                if (use_random_dev_) device_id = GetRandomDevice();
+                // the knob only affects requests that miss the fast path, but
+                // it must not override an explicit nic_hint.
+                if (use_random_dev_ && local_hint.empty())
+                    device_id = GetRandomDevice();
                 if (device_id < 0 ||
                     device_id >=
                         static_cast<int>(client_context_list_.size()) ||
@@ -751,7 +765,7 @@ Status BarexTransport::submitTransferTask(
             while (retry_cnt < kMaxRetryCount) {
                 int ret = selectDeviceByDichotomy(
                     local_segment_desc.get(), (uint64_t)slice->source_addr,
-                    slice->length, local_buffer_id, device_id,
+                    slice->length, local_hint, local_buffer_id, device_id,
                     last_local_buffer_id, last_local_device_id, true,
                     retry_cnt++);
                 if (ret) {
@@ -768,9 +782,9 @@ Status BarexTransport::submitTransferTask(
                 }
                 ret = selectDeviceByDichotomy(
                     peer_segment_desc.get(), slice->rdma.dest_addr,
-                    slice->length, peer_buffer_id, peer_device_id,
-                    last_peer_buffer_id, last_peer_device_id, false,
-                    slice->rdma.retry_cnt);
+                    slice->length, std::string_view{}, peer_buffer_id,
+                    peer_device_id, last_peer_buffer_id, last_peer_device_id,
+                    false, slice->rdma.retry_cnt);
                 if (ret) {
                     if (ret == 2) {
                         // Served from the last-buffer cache.
@@ -785,7 +799,7 @@ Status BarexTransport::submitTransferTask(
                 assert(device_id >= 0);
                 if (device_id >=
                         static_cast<int>(client_context_list_.size()) ||
-                    use_random_dev_) {
+                    (use_random_dev_ && local_hint.empty())) {
                     device_id = GetRandomDevice();
                 }
                 auto &context = client_context_list_[device_id];
@@ -1687,15 +1701,19 @@ int BarexTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
 }
 
 int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
-                                            size_t length, int &buffer_id,
-                                            int &device_id, int &last_buffer_id,
+                                            size_t length,
+                                            std::string_view hint,
+                                            int &buffer_id, int &device_id,
+                                            int &last_buffer_id,
                                             int &last_device_id, bool local,
                                             int retry_count) {
     if (!desc) return ERR_ADDRESS_NOT_REGISTERED;
     const auto &buffers = desc->buffers;
 
-    // Fast path: check if offset falls in the last used buffer
-    if (last_buffer_id >= 0 &&
+    // Fast path: check if offset falls in the last used buffer. The cached
+    // device only answers requests without a nic_hint, which must be resolved
+    // from the topology every time.
+    if (hint.empty() && last_buffer_id >= 0 &&
         last_buffer_id < static_cast<int>(buffers.size())) {
         const auto &buffer_desc = buffers[last_buffer_id];
         if ((offset >= buffer_desc.addr) &&
@@ -1722,8 +1740,10 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
         } else {
             buffer_id = mid;
             if (offset + length <= buffer_desc.addr + buffer_desc.length) {
-                // Found within single buffer
-                last_buffer_id = buffer_id;
+                // Found within single buffer. A hinted lookup must not warm the
+                // cache: the pair it would store belongs to another request's
+                // NIC preference.
+                if (hint.empty()) last_buffer_id = buffer_id;
             } else {
                 // MR crosses two buffers, need to split into two parts
                 if (buffer_id + 1 < total_size) {
@@ -1777,6 +1797,23 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
             constexpr int kMaxTopoTries = 4;
             int num_ctx = static_cast<int>(client_context_list_.size());
             bool found_active = false;
+            // A nic_hint only biases the initial placement: retries fall back
+            // to the NUMA order, so a hint pointing at a dead NIC can never
+            // pin the slice there. Resolve the name exactly, buffer location
+            // first and then the global HCA set, like the RDMA transport: the
+            // hint-taking selectDevice() overload would apply normal selection
+            // immediately on a miss and make the wildcard attempt unreachable.
+            if (retry_count == 0 && !hint.empty()) {
+                int did = desc->topology.getDeviceIndex(location, hint);
+                if (did < 0)
+                    did = desc->topology.getDeviceIndex(kWildcardLocation,
+                                                        hint);
+                if (did >= 0 && did < num_ctx &&
+                    client_context_list_[did]->active()) {
+                    device_id = did;
+                    found_active = true;
+                }
+            }
             for (int t = 0; t < kMaxTopoTries && !found_active; ++t) {
                 int try_retry = retry_count + t;
                 int did = desc->topology.selectDevice(location, try_retry);
@@ -1816,6 +1853,19 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
                      << " offset=" << (void *)offset << " length=" << length;
     }
     return ERR_ADDRESS_NOT_REGISTERED;
+}
+
+std::string_view BarexTransport::nicHintName(int nic_hint) const {
+    if (!local_topology_ || nic_hint < 0) return {};
+    const auto &hca_list = local_topology_->getHcaList();
+    if (static_cast<size_t>(nic_hint) >= hca_list.size()) {
+        // Once per process: this runs on the submit path for every request.
+        LOG_FIRST_N(WARNING, 1) << "BarexTransport: ignoring nic_hint "
+                                 << nic_hint << ", only " << hca_list.size()
+                                 << " local HCAs";
+        return {};
+    }
+    return hca_list[static_cast<size_t>(nic_hint)];
 }
 
 int BarexTransport::GetRandomDevice() {
