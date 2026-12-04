@@ -4,6 +4,7 @@
 #include <chrono>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include "master_config.h"
@@ -45,6 +46,41 @@ class ServingStateGate {
    private:
     std::atomic<bool> shutdown_requested_{false};
     std::mutex transition_mutex_;
+};
+
+class FarBehindElectionGate {
+   public:
+    struct Decision {
+        bool hold_back{false};
+        bool started_hold{false};
+    };
+
+    explicit FarBehindElectionGate(std::chrono::steady_clock::duration holdback)
+        : holdback_(holdback) {}
+
+    Decision Evaluate(bool far_behind,
+                      std::chrono::steady_clock::time_point now) {
+        if (!far_behind) {
+            return {};
+        }
+        bool started = false;
+        if (!empty_view_since_.has_value()) {
+            empty_view_since_ = now;
+            started = true;
+        }
+        if (now - *empty_view_since_ < holdback_) {
+            return {.hold_back = true, .started_hold = started};
+        }
+        return {};
+    }
+
+    void Reset() { empty_view_since_.reset(); }
+
+    bool IsTrackingEmptyView() const { return empty_view_since_.has_value(); }
+
+   private:
+    std::chrono::steady_clock::duration holdback_;
+    std::optional<std::chrono::steady_clock::time_point> empty_view_since_;
 };
 
 }  // namespace detail
