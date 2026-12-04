@@ -894,6 +894,7 @@ complete. A nonempty name clears completed replicas on that segment.
 metadata-management
 high-availability
 ssd-offload
+ssd-generations
 ssd-prefetch
 immutable-dfs-bucket-allocator
 ssd-free-ratio-first-allocation

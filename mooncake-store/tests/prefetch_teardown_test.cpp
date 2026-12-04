@@ -325,4 +325,72 @@ TEST_F(PrefetchTeardownTest, DummyExistFallsBackToLegacyServer) {
               (std::vector<int>{1, 0}));
 }
 
+TEST(SsdPrefetchRouteTest,
+     ClassifyRouteRespectsStoragePresenceClientIdAndV6StorageKey) {
+    auto make_disk_replica = [](UUID client_id, const std::string& endpoint,
+                                const std::string& storage_key,
+                                uint64_t size = 4096) {
+        Replica::Descriptor desc;
+        desc.status = ReplicaStatus::COMPLETE;
+        LocalDiskDescriptor disk;
+        disk.client_id = client_id;
+        disk.object_size = size;
+        disk.transport_endpoint = endpoint;
+        if (!storage_key.empty()) {
+            disk.storage_key = storage_key;
+        }
+        desc.descriptor_variant = std::move(disk);
+        return desc;
+    };
+
+    const UUID stale_local_client{1, 1};
+    const UUID current_local_client{2, 2};
+    const UUID remote_client{3, 3};
+    const std::string v6_key = "@mcssd2:4:gen2my-key";
+
+    // Read-only client (no FileStorage -> empty local_rpc_addr & nullopt
+    // client_id): must prefer a valid remote holder over a legacy
+    // empty-endpoint replica regardless of replica ordering.
+    {
+        auto legacy_empty = make_disk_replica(stale_local_client, "", "");
+        auto remote_v6 =
+            make_disk_replica(remote_client, "10.0.0.2:50051", v6_key);
+        for (const auto& replicas :
+             {std::vector<Replica::Descriptor>{legacy_empty, remote_v6},
+              std::vector<Replica::Descriptor>{remote_v6, legacy_empty}}) {
+            auto route = SsdPrefetcher::ClassifyRouteForTest(replicas);
+            ASSERT_TRUE(route.has_value());
+            EXPECT_EQ(route->holder_endpoint, "10.0.0.2:50051");
+            EXPECT_EQ(route->storage_key, v6_key);
+            EXPECT_EQ(route->local_disk_size, 4096);
+        }
+    }
+
+    // Local holder with FileStorage: exact client_id match beats a stale
+    // same-endpoint replica and preserves the V6 physical storage_key.
+    {
+        auto stale_same_ep = make_disk_replica(
+            stale_local_client, "10.0.0.1:50051", "@mcssd2:4:gen1my-key");
+        auto current_local =
+            make_disk_replica(current_local_client, "10.0.0.1:50051", v6_key);
+        auto route = SsdPrefetcher::ClassifyRouteForTest(
+            {stale_same_ep, current_local}, "10.0.0.1:50051",
+            current_local_client);
+        ASSERT_TRUE(route.has_value());
+        EXPECT_EQ(route->holder_endpoint, "10.0.0.1:50051");
+        EXPECT_EQ(route->storage_key, v6_key);
+    }
+
+    // Legacy replica without storage_key returns empty storage_key for logical
+    // key fallback.
+    {
+        auto legacy_local =
+            make_disk_replica(current_local_client, "10.0.0.1:50051", "");
+        auto route = SsdPrefetcher::ClassifyRouteForTest(
+            {legacy_local}, "10.0.0.1:50051", current_local_client);
+        ASSERT_TRUE(route.has_value());
+        EXPECT_TRUE(route->storage_key.empty());
+    }
+}
+
 }  // namespace mooncake::test

@@ -5,6 +5,7 @@
 // MasterService unchanged; each record is small state, not a container.
 
 #include <chrono>
+#include <map>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -50,8 +51,12 @@ struct OffloadingTask {
     // offload is pushed once per completed MEMORY replica and those
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
-    // RAII pin on the source MEMORY replica; auto-unpins when erased.
-    ReplicaPin source_pin{};
+    std::string object_generation;
+    std::string task_id;
+    // One RAII ReplicaPin per delivered Owner, even if two Owners share a
+    // source; erasing an owner or resetting OffloadingTask unpins
+    // automatically.
+    std::map<UUID, ReplicaPin> owner_sources;
     std::optional<uint64_t> weight_operation_id;
 };
 
@@ -129,6 +134,7 @@ struct PromotionTask {
     // SSD prefetch admission. NotifyPromotionSuccess grants a read lease
     // so the promoted replica survives until the follow-up get.
     bool from_prefetch{false};
+    std::string task_id;
     // RAII pin on the source LOCAL_DISK replica; auto-unpins when erased.
     ReplicaPin source_pin{};
 };

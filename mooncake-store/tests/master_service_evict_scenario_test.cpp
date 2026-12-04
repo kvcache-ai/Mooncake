@@ -670,7 +670,7 @@ TEST_P(MasterServiceEvictScenarioTest,
         .When(PutStart("writer-failure", kObjectSize)
                   .OnNode("memory")
                   .WithHardPin())
-        .When(PutEnd("writer-failure"));
+        .When(PutEnd("writer-failure").ExpectError(ErrorCode::INTERNAL_ERROR));
     ASSERT_TRUE(backend->WaitForTransactionCalls(1));
 
     scenario.When(WaitForOpLogFailure())
@@ -981,33 +981,42 @@ TEST_P(MasterServiceEvictScenarioTest,
         // Top up to 12/16 MB (75%, strictly below 80% watermark).
         while (service.GetKeyCount() < 12) {
             const std::string key = prefix + "_fill_" + std::to_string(seq++);
-            ASSERT_TRUE(service
-                            .PutStart(owner_id, key, TenantId::Default(),
-                                      kObjBytes, rep_cfg)
-                            .has_value());
-            ASSERT_TRUE(service
-                            .PutEnd(owner_id, key, TenantId::Default(),
-                                    ReplicaType::MEMORY)
-                            .has_value());
+            auto fill_start = service.PutStart(
+                owner_id, key, TenantId::Default(), kObjBytes, rep_cfg);
+            ASSERT_TRUE(fill_start.has_value());
+            ASSERT_FALSE(fill_start->empty());
+            ASSERT_TRUE(
+                service
+                    .PutEnd(owner_id,
+                            ObjectMeta{key, std::nullopt,
+                                       fill_start->front().write_generation},
+                            TenantId::Default(), ReplicaType::MEMORY)
+                    .has_value());
         }
         // Writing the 13th 1MB object crosses 80% (13/16 = 81.25%) and
-        // immediately wakes eviction, which drops key count to <= 11.
+        // immediately wakes eviction (eviction_ratio=0.25 -> 4 keys evicted,
+        // dropping key count from 13 to 9). Wait for the full 4-key batch to
+        // settle so the previous wave's BatchEvict cannot race the next wave's
+        // top-up loop.
         const std::string trigger_key = prefix + "_trigger";
-        ASSERT_TRUE(service
-                        .PutStart(owner_id, trigger_key, TenantId::Default(),
-                                  kObjBytes, rep_cfg)
-                        .has_value());
-        ASSERT_TRUE(service
-                        .PutEnd(owner_id, trigger_key, TenantId::Default(),
-                                ReplicaType::MEMORY)
-                        .has_value());
+        auto trigger_start = service.PutStart(
+            owner_id, trigger_key, TenantId::Default(), kObjBytes, rep_cfg);
+        ASSERT_TRUE(trigger_start.has_value());
+        ASSERT_FALSE(trigger_start->empty());
+        ASSERT_TRUE(
+            service
+                .PutEnd(owner_id,
+                        ObjectMeta{trigger_key, std::nullopt,
+                                   trigger_start->front().write_generation},
+                        TenantId::Default(), ReplicaType::MEMORY)
+                .has_value());
 
         const auto wave_start = std::chrono::steady_clock::now();
         bool evicted = false;
         while (std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - wave_start)
                    .count() < 200) {
-            if (service.GetKeyCount() <= 11) {
+            if (service.GetKeyCount() <= 9) {
                 evicted = true;
                 break;
             }

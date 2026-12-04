@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "offload_storage_key.h"
 #include "weight_management.h"
 
 namespace mooncake::test {
@@ -118,10 +119,27 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
                                     const UUID& client_id,
                                     const std::string& key, int64_t size,
                                     const std::string& endpoint) {
+        auto pending_offloads = service.OffloadObjectHeartbeat(client_id, true);
+        if (pending_offloads && !pending_offloads->empty()) {
+            std::vector<StorageObjectMetadata> nacks(pending_offloads->size());
+            for (auto& meta : nacks) meta.data_size = -1;
+            ASSERT_TRUE(service.NotifyOffloadSuccess(client_id,
+                                                     *pending_offloads, nacks));
+        }
+        const auto generation =
+            CapturedPrimaryGrantsForTesting::Meta(&service, client_id, key,
+                                                  TenantId::Default())
+                .write_generation.value_or("");
+        ASSERT_FALSE(generation.empty());
         std::vector<OffloadTaskItem> tasks{
-            OffloadTaskItem{.tenant_id = "default", .key = key, .size = size}};
+            OffloadTaskItem{.tenant_id = "default",
+                            .key = key,
+                            .size = size,
+                            .object_generation = generation,
+                            .restoring = true}};
         StorageObjectMetadata metadata;
-        metadata.key_size = key.size();
+        metadata.key_size =
+            static_cast<int64_t>(MakeOffloadStorageKey(key, generation).size());
         metadata.data_size = size;
         metadata.transport_endpoint = endpoint;
         ASSERT_TRUE(service.NotifyOffloadSuccess(client_id, tasks, {metadata}));
@@ -163,8 +181,9 @@ TEST_F(WeightGroupLifecycleTest,
     const auto ready = PublishReadyWithPayloads(
         service, context.client_id,
         {{"payload-a", 1024, "affinity-a"}, {"payload-b", 3072, "affinity-b"}});
-    ASSERT_TRUE(service.PutEnd(context.client_id, "payload-a",
-                               TenantId::Default(), ReplicaType::DISK));
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, context.client_id,
+                                          "payload-a", TenantId::Default(),
+                                          ReplicaType::DISK));
     {
         MasterServiceTestPeer::MetadataAccessorRW member(
             &service, MasterServiceTestPeer::ObjectIdentity{TenantId::Default(),
@@ -318,8 +337,9 @@ TEST_F(WeightGroupLifecycleTest, HotManifestDoesNotChangeColdPayloadResidency) {
                               .build());
     const auto context = PrepareSimpleSegment(service);
     const auto ready = PublishReady(service, context.client_id);
-    ASSERT_TRUE(service.PutEnd(context.client_id, "payload-a",
-                               TenantId::Default(), ReplicaType::DISK));
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, context.client_id,
+                                          "payload-a", TenantId::Default(),
+                                          ReplicaType::DISK));
     {
         MasterServiceTestPeer::MetadataAccessorRW member(
             &service, MasterServiceTestPeer::ObjectIdentity{TenantId::Default(),
@@ -345,8 +365,9 @@ TEST_F(WeightGroupLifecycleTest, RevisionLeasePreventsPhysicalDemotion) {
     const auto context = PrepareSimpleSegment(service);
     const auto ready = PublishReady(service, context.client_id);
     for (const auto& key : {std::string("payload-a"), ManifestKey()}) {
-        ASSERT_TRUE(service.PutEnd(context.client_id, key, TenantId::Default(),
-                                   ReplicaType::DISK));
+        ASSERT_TRUE(PutEndWithGrantForTesting(service, context.client_id, key,
+                                              TenantId::Default(),
+                                              ReplicaType::DISK));
     }
     const auto lease = service.AcquireWeightRevisionLease({
         .identity = ready.identity,
@@ -615,8 +636,8 @@ TEST_F(WeightGroupLifecycleTest, OperationRemainsPendingUntilTargetObserved) {
     auto ready = PublishReady(service, client_id);
 
     for (const auto& key : {std::string("payload-a"), ManifestKey()}) {
-        ASSERT_TRUE(service.PutEnd(client_id, key, TenantId::Default(),
-                                   ReplicaType::DISK));
+        ASSERT_TRUE(PutEndWithGrantForTesting(
+            service, client_id, key, TenantId::Default(), ReplicaType::DISK));
         ASSERT_TRUE(service.GetReplicaList(key, TenantId::Default()));
     }
     auto started = service.StartWeightResidencyOperation(
@@ -658,8 +679,9 @@ TEST_F(WeightGroupLifecycleTest,
         {{"payload-a", 1024, "affinity-a"}, {"payload-b", 1024, "affinity-b"}});
     for (const auto& key :
          {std::string("payload-a"), std::string("payload-b"), ManifestKey()}) {
-        ASSERT_TRUE(service.PutEnd(context.client_id, key, TenantId::Default(),
-                                   ReplicaType::DISK));
+        ASSERT_TRUE(PutEndWithGrantForTesting(service, context.client_id, key,
+                                              TenantId::Default(),
+                                              ReplicaType::DISK));
     }
     ASSERT_TRUE(service.StartWeightResidencyOperation({
         .identity = ready.identity,
@@ -701,13 +723,13 @@ TEST_F(WeightGroupLifecycleTest, ColdOperationEvictsWholeManagedGroup) {
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
     const UUID client_id = generate_uuid();
     auto ready = PublishReady(service, client_id);
-    ASSERT_TRUE(service
-                    .PutEnd(client_id, "payload-a", TenantId::Default(),
-                            ReplicaType::DISK)
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, client_id, "payload-a",
+                                          TenantId::Default(),
+                                          ReplicaType::DISK)
                     .has_value());
-    ASSERT_TRUE(service
-                    .PutEnd(client_id, ManifestKey(), TenantId::Default(),
-                            ReplicaType::DISK)
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, client_id, ManifestKey(),
+                                          TenantId::Default(),
+                                          ReplicaType::DISK)
                     .has_value());
     auto started = service.StartWeightResidencyOperation(
         StartWeightResidencyOperationRequest{
@@ -741,13 +763,13 @@ TEST_F(WeightGroupLifecycleTest, RehydrateQueuesAndCompletesWholeManagedGroup) {
     const UUID client_id = generate_uuid();
     ASSERT_TRUE(service.MountLocalDiskSegment(client_id, true));
     auto ready = PublishReady(service, client_id);
-    ASSERT_TRUE(service
-                    .PutEnd(client_id, "payload-a", TenantId::Default(),
-                            ReplicaType::DISK)
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, client_id, "payload-a",
+                                          TenantId::Default(),
+                                          ReplicaType::DISK)
                     .has_value());
-    ASSERT_TRUE(service
-                    .PutEnd(client_id, ManifestKey(), TenantId::Default(),
-                            ReplicaType::DISK)
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, client_id, ManifestKey(),
+                                          TenantId::Default(),
+                                          ReplicaType::DISK)
                     .has_value());
     AddLocalDiskReplica(service, client_id, "payload-a", 1024, "test_segment");
     AddLocalDiskReplica(service, client_id, ManifestKey(), 128, "test_segment");
@@ -780,9 +802,12 @@ TEST_F(WeightGroupLifecycleTest, RehydrateQueuesAndCompletesWholeManagedGroup) {
         ASSERT_FALSE(pending->empty());
         for (const auto& task : *pending) {
             ASSERT_TRUE(service.PromotionAllocStart(
-                client_id, task.key, TenantId(task.tenant_id), task.size, {}));
+                client_id, task.key, TenantId(task.tenant_id), task.size, {},
+                false, task.task_id.value_or("")));
             ASSERT_TRUE(service.NotifyPromotionSuccess(
-                client_id, task.key, TenantId(task.tenant_id)));
+                client_id, task.key, TenantId(task.tenant_id),
+                task.object_generation.value_or(""),
+                task.task_id.value_or("")));
             ++promoted;
         }
     }
@@ -810,8 +835,9 @@ TEST_F(WeightGroupLifecycleTest, RecreatedMetadataStartsFreshMemberSelection) {
     ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
     const auto ready = PublishReady(service, context.client_id);
     const auto attach_cold = [&](const std::string& key, uint64_t size) {
-        ASSERT_TRUE(service.PutEnd(context.client_id, key, TenantId::Default(),
-                                   ReplicaType::DISK));
+        ASSERT_TRUE(PutEndWithGrantForTesting(service, context.client_id, key,
+                                              TenantId::Default(),
+                                              ReplicaType::DISK));
         AddLocalDiskReplica(service, context.client_id, key, size,
                             "test_segment");
     };
@@ -884,8 +910,8 @@ TEST_F(WeightGroupLifecycleTest, UnitBudgetBoundsEvictionAndPromotion) {
                                                  {keys[2], 1024, "unit-b"},
                                                  {keys[3], 1024, "unit-b"}});
     for (const auto& key : keys) {
-        ASSERT_TRUE(service.PutEnd(client_id, key, TenantId::Default(),
-                                   ReplicaType::DISK));
+        ASSERT_TRUE(PutEndWithGrantForTesting(
+            service, client_id, key, TenantId::Default(), ReplicaType::DISK));
         AddLocalDiskReplica(service, client_id, key, 1024, "test_segment");
     }
     ASSERT_TRUE(service.StartWeightResidencyOperation({
@@ -938,9 +964,12 @@ TEST_F(WeightGroupLifecycleTest, UnitBudgetBoundsEvictionAndPromotion) {
         EXPECT_TRUE(extra->empty());
         for (const auto& task : pending) {
             ASSERT_TRUE(service.PromotionAllocStart(
-                client_id, task.key, TenantId(task.tenant_id), task.size, {}));
+                client_id, task.key, TenantId(task.tenant_id), task.size, {},
+                false, task.task_id.value_or("")));
             ASSERT_TRUE(service.NotifyPromotionSuccess(
-                client_id, task.key, TenantId(task.tenant_id)));
+                client_id, task.key, TenantId(task.tenant_id),
+                task.object_generation.value_or(""),
+                task.task_id.value_or("")));
         }
         EXPECT_EQ(static_cast<size_t>(i + 1),
                   std::count_if(keys.begin(), keys.end(), has_memory));
@@ -1024,8 +1053,9 @@ TEST_F(WeightGroupLifecycleTest, ColdOperationCompletesAfterReadLeaseExpires) {
                               .build());
     const auto context = PrepareSimpleSegment(service);
     const auto ready = PublishReady(service, context.client_id);
-    ASSERT_TRUE(service.PutEnd(context.client_id, "payload-a",
-                               TenantId::Default(), ReplicaType::DISK));
+    ASSERT_TRUE(PutEndWithGrantForTesting(service, context.client_id,
+                                          "payload-a", TenantId::Default(),
+                                          ReplicaType::DISK));
     ASSERT_TRUE(service.GetReplicaList("payload-a", TenantId::Default()));
     const auto started = service.StartWeightResidencyOperation({
         .identity = ready.identity,
@@ -1157,36 +1187,63 @@ TEST_F(WeightGroupLifecycleTest, PendingReplicationDoesNotAdmitManagedOffload) {
 }
 
 TEST_F(WeightGroupLifecycleTest, OffloadFailureSurvivesLaterBatchTenantError) {
-    auto config = MakeStrictTenantConfig({"default"});
-    config.default_kv_lease_ttl = 0;
-    config.offload_config.enable_offload = true;
-    config.offload_config.offload_on_evict = true;
-    MasterService service(config);
-    const auto source = PrepareSimpleSegment(service);
-    ASSERT_TRUE(service.MountLocalDiskSegment(source.client_id, true));
-    const auto ready = PublishReady(service, source.client_id);
-    const auto operation = service.StartWeightResidencyOperation({
-        .identity = ready.identity,
-        .expected_metadata_generation = ready.metadata_generation,
-        .target_residency = WeightResidencyState::COLD,
-    });
-    ASSERT_TRUE(operation);
-    ASSERT_TRUE(service.ReconcileWeightRevision({.identity = ready.identity}));
-    auto queue = service.OffloadObjectHeartbeat(source.client_id, true);
-    ASSERT_TRUE(queue);
-    ASSERT_EQ(queue->size(), 1u);
-    queue->push_back(
-        {.tenant_id = "unregistered", .key = "missing", .size = 1});
-    auto result = service.NotifyOffloadSuccess(
-        source.client_id, *queue,
-        {StorageObjectMetadata{-1, 0, 0, -1, ""},
-         StorageObjectMetadata{7, 0, 0, 1, "test_segment"}});
-    ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), ErrorCode::TENANT_NOT_REGISTERED);
-    auto failed =
-        service.QueryWeightOperation({.operation_id = operation->operation_id});
-    ASSERT_TRUE(failed);
-    EXPECT_EQ(failed->message, "cold replica write failed");
+    for (const bool unmount_batch_error : {false, true}) {
+        SCOPED_TRACE(unmount_batch_error);
+        auto config = MakeStrictTenantConfig({"default"});
+        config.default_kv_lease_ttl = 0;
+        config.offload_config.enable_offload = true;
+        config.offload_config.offload_on_evict = true;
+        MasterService service(config);
+        const auto source = PrepareSimpleSegment(service);
+        ASSERT_TRUE(service.MountLocalDiskSegment(source.client_id, true));
+        const auto ready = PublishReady(service, source.client_id);
+        const auto operation = service.StartWeightResidencyOperation({
+            .identity = ready.identity,
+            .expected_metadata_generation = ready.metadata_generation,
+            .target_residency = WeightResidencyState::COLD,
+        });
+        ASSERT_TRUE(operation);
+        ASSERT_TRUE(
+            service.ReconcileWeightRevision({.identity = ready.identity}));
+        auto queue = service.OffloadObjectHeartbeat(source.client_id, true);
+        ASSERT_TRUE(queue);
+        ASSERT_EQ(queue->size(), 1u);
+        if (!unmount_batch_error) {
+            queue->push_back(
+                {.tenant_id = "unregistered", .key = "missing", .size = 1});
+            auto result = service.NotifyOffloadSuccess(
+                source.client_id, *queue,
+                {StorageObjectMetadata{-1, 0, 0, -1, ""},
+                 StorageObjectMetadata{7, 0, 0, 1, "test_segment"}});
+            ASSERT_TRUE(result);
+            EXPECT_EQ(MasterServiceTestPeer::Namespaces(service).Lookup(
+                          TenantId("unregistered")),
+                      nullptr);
+        } else {
+            const auto manifest_generation =
+                CapturedPrimaryGrantsForTesting::Meta(
+                    &service, source.client_id, ManifestKey(),
+                    TenantId::Default())
+                    .write_generation.value_or("");
+            ASSERT_FALSE(manifest_generation.empty());
+            ASSERT_TRUE(service.UnmountLocalDiskSegment(source.client_id));
+            queue->push_back({.tenant_id = "default",
+                              .key = ManifestKey(),
+                              .size = 128,
+                              .object_generation = manifest_generation,
+                              .restoring = true});
+            auto result = service.NotifyOffloadSuccess(
+                source.client_id, *queue,
+                {StorageObjectMetadata{-1, 0, 0, -1, ""},
+                 StorageObjectMetadata{7, 0, 0, 128, "test_segment"}});
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error(), ErrorCode::SEGMENT_NOT_FOUND);
+        }
+        auto failed = service.QueryWeightOperation(
+            {.operation_id = operation->operation_id});
+        ASSERT_TRUE(failed);
+        EXPECT_EQ(failed->message, "cold replica write failed");
+    }
 }
 
 TEST_F(WeightGroupLifecycleTest,
