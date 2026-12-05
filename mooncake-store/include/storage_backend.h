@@ -1425,6 +1425,12 @@ class BucketStorageBackend : public StorageBackendInterface {
                                           std::memory_order_relaxed);
     }
 
+    // Test-only: make the next count aligned direct bucket writes fail with
+    // EFAULT, as O_DIRECT does on value buffers the kernel cannot pin.
+    void SetDirectWriteEfaultsForTest(int count) {
+        test_direct_write_efaults_.store(count, std::memory_order_relaxed);
+    }
+
    private:
     void NotifyDiskError(int err, const char* op) const {
         if (err != 0 && disk_error_observer_) disk_error_observer_(err, op);
@@ -1449,6 +1455,11 @@ class BucketStorageBackend : public StorageBackendInterface {
     std::atomic<bool> test_datasync_failure_{false};
     std::atomic<size_t> last_aligned_copy_bytes_{0};
     std::atomic<bool> test_direct_io_unavailable_{false};
+    std::atomic<int> test_direct_write_efaults_{0};
+    // Set once an aligned direct write fails with EFAULT; from then on
+    // BuildAlignedDirectBucket copies every value instead of writing from
+    // the caller's buffers.
+    std::atomic<bool> aligned_direct_copy_values_{false};
     // Alignment helper functions for O_DIRECT I/O
     static constexpr size_t kDirectIOAlignment = 4096;
 

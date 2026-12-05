@@ -7498,6 +7498,51 @@ TEST_F(StorageBackendTest, AlignedDirectWriteFallsBackToPageCache) {
     ExpectLoadsBack(storage_backend, objects);
 }
 
+// O_DIRECT fails with EFAULT on buffers the kernel cannot pin (Ascend
+// aclrtMallocHost segments). The bucket is copied and written again, and the
+// next bucket copies every value instead of writing from the caller's
+// buffers.
+TEST_F(StorageBackendTest, AlignedDirectWriteCopiesValuesAfterEfault) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(1);
+
+    const auto objects = MixedAlignedTestObjects();
+    auto offload_result =
+        storage_backend.BatchOffload(BatchOf(objects), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    ExpectAlignedLayout(storage_backend, objects, data_path);
+    ExpectLoadsBack(storage_backend, objects);
+
+    std::vector<AlignedTestObject> second;
+    second.push_back(MakeAlignedTestObject("ad_after_efault", {{0, 65536}}, 7));
+    offload_result = storage_backend.BatchOffload(BatchOf(second), AcceptAll);
+    ASSERT_TRUE(offload_result.has_value()) << offload_result.error();
+    // The key block and the whole aligned value.
+    EXPECT_EQ(storage_backend.GetLastAlignedCopyBytesForTest(), 4096u + 65536u);
+    ExpectLoadsBack(storage_backend, second);
+}
+
+// A bucket whose copy also fails is reported, not retried again.
+TEST_F(StorageBackendTest, AlignedDirectWriteRetriesEfaultOnce) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_direct_write = true;
+    BucketStorageBackend storage_backend(config, bucket_config);
+    ASSERT_TRUE(storage_backend.Init().has_value());
+    storage_backend.SetDirectWriteEfaultsForTest(2);
+
+    auto offload_result = storage_backend.BatchOffload(
+        BatchOf(MixedAlignedTestObjects()), AcceptAll);
+    ASSERT_FALSE(offload_result.has_value());
+    EXPECT_EQ(offload_result.error(), ErrorCode::FILE_WRITE_FAIL);
+}
+
 // A backend with the option off reads aligned direct buckets after a
 // restart, and the restart counts the same total size as the writer did
 // (logical sizes, not the padded file).
