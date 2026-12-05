@@ -4,6 +4,8 @@
 #include <glog/logging.h>
 
 #include "ascii_string.h"
+#include "environ.h"
+#include "environment_variables.h"
 #include "allocator.h"
 #include "segment.h"
 #include "nof/nof_runtime.h"
@@ -585,7 +587,8 @@ Client::~Client() {
 
 ReplicateConfig Client::AttachHostId(const ReplicateConfig& config) const {
     ReplicateConfig client_cfg = config;
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs() &&
+        kvcs_sync_write_) {
         // KVCS is represented by one Mooncake DFS descriptor. The adapter
         // independently handles target placement and provider replicas, so a
         // Mooncake replica count greater than one must not create a policy the
@@ -4713,6 +4716,9 @@ tl::expected<void, ErrorCode> Client::NotifyOffloadSuccess(
 void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
     dfs_storage_backend_ = std::move(backend);
+    using Variables = KvcsEnvironmentVariables;
+    kvcs_sync_write_ = Environ::ReadOr(
+        Variables::MOONCAKE_KVCS_SYNC_WRITE, kvcs_sync_write_);
     EnsureStorageControlPlaneStarted();
 }
 

@@ -178,6 +178,7 @@ struct KvcsEnvironmentVariables {
     MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_SIMPLE_WORKERS);
     MC_DEFINE_ENV_VAR(int, MOONCAKE_KVCS_READ_WINDOW);
     MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_KVCS_OPERATION_TIMEOUT_MS);
+    MC_DEFINE_ENV_VAR(bool, MOONCAKE_KVCS_SYNC_WRITE);
 };
 
 struct OssAdapterEnvironmentVariables {
