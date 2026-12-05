@@ -120,6 +120,35 @@ Submits new `TransferRequest` tasks to `batch_id`. The task is asynchronously su
 - `entries`: Array of `TransferRequest`;
 - Return value: If successful, returns an OK status; otherwise, returns a non-OK status.
 
+#### Repeating a prepared batch
+
+```cpp
+TransferEngine::PreparedBatch handle;
+Status prepareBatch(std::vector<TransferRequest> requests, PreparedBatch& handle);
+Status submitPreparedBatch(const PreparedBatch& handle);
+int checkPreparedBatchStatus(const PreparedBatch& handle);
+Status freePreparedBatch(const PreparedBatch& handle);
+```
+
+Prepare the requests once after opening the target segments and registering the buffers.
+Each submit posts the same ranges and uses their current contents. Copies of the handle
+share its state. A second submit or a release while a submission is outstanding returns
+`BatchBusy`. Poll after a submission error as a transport may already have posted work.
+
+Polling returns 0 while pending, 1 on success, -1 on drained failure, and -2 while
+drainage after an error or timeout is unconfirmed. Keep polling on 0 or -2.
+Terminal results remain available until the next submit. Release idle handles before
+closing segments or changing registrations. Both endpoints use their existing wire
+protocol. Only the submitting engine needs the prepared-batch API. Rebuild
+out-of-tree C++ transports against the updated transport interfaces before using
+prepared batches with them.
+
+Classic TCP and RDMA retain the slice layout for ordinary ranges. Classic RDMA
+retains local memory keys and resolves peer keys and rail availability when posting.
+Other classic transports use their usual posting path with the prepared requests.
+TENT retains its merged request and route plan and the public batch allocation.
+Transport-specific work and completion resources may still be acquired per submission.
+
 #### TransferEngine::getTransferStatus
 
 ```cpp

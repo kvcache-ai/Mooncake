@@ -2234,6 +2234,7 @@ struct TransferEngineImpl::PreparedSubmit {
         std::vector<size_t> derived_task_ids;
         Request request{};
         SelectionResult route{};
+        std::shared_ptr<const std::vector<Request>> queued_request;
         bool unreachable{false};
         bool staging{false};
         std::vector<std::string> staging_params;
@@ -2244,6 +2245,47 @@ struct TransferEngineImpl::PreparedSubmit {
     bool require_post_submit_cancellation{false};
     std::vector<Task> tasks;
     std::vector<Owner> owners;
+
+    struct Group {
+        std::vector<size_t> task_ids;
+        std::vector<Request> requests;
+    };
+    struct DirectPlan {
+        size_t owner_count{0};
+        std::vector<Group> groups;
+    };
+    using DirectPlans = std::array<DirectPlan, kSupportedTransportTypes>;
+    std::unique_ptr<DirectPlans> direct;
+
+    std::vector<Group> groupRequests(size_t type,
+                                     const std::vector<size_t>& ids) const {
+        // Each RDMA/UB post carries one device mask and QP pool.
+        std::vector<Group> groups;
+        if (ids.empty()) return groups;
+        auto ownerFor = [&](size_t id) -> const Owner& {
+            return owners[tasks[id - tasks.front().task_id].merged_task_index];
+        };
+        if (type == RDMA || type == UB) {
+            std::map<std::pair<uint64_t, std::string>, size_t> by_policy;
+            for (size_t id : ids) {
+                const auto& route = ownerFor(id).route;
+                auto [it, inserted] = by_policy.emplace(
+                    std::make_pair(route.device_mask,
+                                   route.qp_pool.value_or("")),
+                    groups.size());
+                if (inserted) groups.emplace_back();
+                groups[it->second].task_ids.push_back(id);
+            }
+        } else {
+            groups.emplace_back().task_ids = ids;
+        }
+        for (auto& group : groups) {
+            group.requests.reserve(group.task_ids.size());
+            for (size_t id : group.task_ids)
+                group.requests.push_back(ownerFor(id).request);
+        }
+        return groups;
+    }
 };
 
 namespace {
@@ -2988,28 +3030,18 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
         auto& transport = transport_list_[type];
         auto& sub_batch = batch->sub_batch[type];
 
-        // SubBatch carries one policy per submit call. Requests using the
-        // same transport may still resolve to different device masks or QP
-        // pools, so RDMA and UB owners must be submitted in homogeneous
-        // groups. RdmaTransport copies these scalar fields into each RdmaTask
-        // before returning, so groups can safely share one SubBatch.
-        std::vector<std::vector<size_t>> submit_groups;
-        if (type == RDMA || type == UB) {
-            std::map<std::pair<uint64_t, std::string>, size_t> group_by_policy;
-            for (const auto task_id : physical_task_id_list[type]) {
-                const auto& task = batch->task_list[task_id];
-                auto key = std::make_pair(task.device_mask, task.qp_pool);
-                auto [it, inserted] = group_by_policy.emplace(
-                    std::move(key), submit_groups.size());
-                if (inserted) submit_groups.emplace_back();
-                submit_groups[it->second].push_back(task_id);
-            }
-        } else {
-            submit_groups.push_back(physical_task_id_list[type]);
+        std::vector<PreparedSubmit::Group> scratch;
+        const auto* cached =
+            prepared.direct ? &(*prepared.direct)[type] : nullptr;
+        // Allocation failure can omit individual owners. Rebuild just that
+        // transport's groups from the owners that actually obtained a slot.
+        if (!cached ||
+            cached->owner_count != physical_task_id_list[type].size()) {
+            scratch = prepared.groupRequests(type, physical_task_id_list[type]);
+            cached = nullptr;
         }
-
-        for (const auto& group : submit_groups) {
-            if (group.empty()) continue;
+        for (const auto& dispatch : cached ? cached->groups : scratch) {
+            const auto& group = dispatch.task_ids;
 
             // A synchronous failure is allowed to return without appending
             // anything to the SubBatch. Resolve IDs from the actual current
@@ -3033,18 +3065,14 @@ Status TransferEngineImpl::commitPreparedSubmit(Batch* batch,
                 if (type == RDMA) sub_batch->qp_pool = first_task.qp_pool;
             }
 
-            std::vector<Request> requests;
-            requests.reserve(group.size());
-            for (const auto task_id : group)
-                requests.push_back(batch->task_list[task_id].request);
-
             auto attempt_start = std::chrono::steady_clock::now();
             for (const auto task_id : group) {
                 startTransportAttempt(batch->task_list[task_id],
                                       static_cast<TransportType>(type),
                                       attempt_start);
             }
-            auto status = transport->submitTransferTasks(sub_batch, requests);
+            auto status =
+                transport->submitTransferTasks(sub_batch, dispatch.requests);
             if (!status.ok()) {
                 auto attempt_end = std::chrono::steady_clock::now();
                 // failure_stage must be marked in this first segment, before
@@ -3168,6 +3196,7 @@ Status TransferEngineImpl::enqueuePreparedSubmit(Batch* batch,
         queued.owner_task_id = prepared.owners[i].owner_task_id;
         queued.byte_charge = prepared.owners[i].request.length;
         queued.unreachable = prepared.owners[i].unreachable;
+        queued.prepared_request = prepared.owners[i].queued_request;
         queued.public_task_ids.push_back(prepared.owners[i].owner_task_id);
         queued.public_task_ids.insert(
             queued.public_task_ids.end(),
@@ -3378,7 +3407,11 @@ Status TransferEngineImpl::dispatchQueuedOwner(QueueOwnerId owner_id) {
     }
     task.sub_task_id = sub_batch->size();
     startTransportAttempt(task, task.type, std::chrono::steady_clock::now());
-    auto status = transport->submitTransferTasks(sub_batch, {task.request});
+    auto status =
+        queued.prepared_request
+            ? transport->submitTransferTasks(sub_batch,
+                                             *queued.prepared_request)
+            : transport->submitTransferTasks(sub_batch, {task.request});
     if (!status.ok()) {
         if (task.failure_stage < 0) task.failure_stage = 0;
         finishTransportAttempt(task, FAILED, std::chrono::steady_clock::now());
@@ -3519,13 +3552,8 @@ bool TransferEngineImpl::shouldQueueSubmit(const PreparedSubmit& prepared,
         [](const PreparedSubmit::Owner& owner) { return owner.staging; });
 }
 
-Status TransferEngineImpl::submitTransfer(
-    BatchID batch_id, const std::vector<Request>& request_list,
-    const Notification* notifi, QueueOwnerKind owner_kind,
-    bool require_post_submit_cancellation) {
-    Batch* batch = nullptr;
-    CHECK_STATUS(retainBatch(batch_id, batch));
-    BatchRef batch_ref(*this, batch);
+std::unordered_set<SegmentID> TransferEngineImpl::prefetchTargets(
+    const std::vector<Request>& request_list) {
     // A descriptor cache miss is a remote fetch, which waits out its timeout
     // when the remote hangs. Fetch before taking the batch lock, which other
     // batches share. A target that fails here is not fetched again under the
@@ -3542,6 +3570,116 @@ Status TransferEngineImpl::submitTransfer(
         if (!metadata_->segmentManager().getRemoteCached(desc, target).ok())
             unreachable.insert(target);
     }
+    return unreachable;
+}
+
+Status TransferEngineImpl::postPreparedSubmit(Batch* batch,
+                                              const PreparedSubmit& prepared,
+                                              QueueOwnerKind owner_kind) {
+    if (shouldQueueSubmit(prepared, owner_kind)) {
+        CHECK_STATUS(enqueuePreparedSubmit(batch, prepared, owner_kind));
+        auto dispatch_status = refillDispatchWindow();
+        if (!dispatch_status.ok()) {
+            LOG(WARNING) << "runtime queue dispatch failed after admission: "
+                         << dispatch_status.ToString();
+        }
+        notifyRuntimeQueueReady();
+    } else {
+        CHECK_STATUS(commitPreparedSubmit(batch, prepared, owner_kind));
+    }
+
+    return Status::OK();
+}
+
+Status TransferEngineImpl::prepareReusableBatch(
+    BatchID id, const std::vector<Request>& requests,
+    std::shared_ptr<PreparedSubmit>& plan) {
+    auto unreachable = prefetchTargets(requests);
+    if (!unreachable.empty())
+        return Status::InvalidArgument("Unreachable prepared batch peer");
+    std::lock_guard<std::recursive_mutex> lock(progressLockFor(id));
+    plan = std::make_shared<PreparedSubmit>();
+    CHECK_STATUS(prepareSubmit(reinterpret_cast<Batch*>(id), requests, *plan,
+                               unreachable, false));
+    std::array<std::vector<size_t>, kSupportedTransportTypes> ids;
+    const bool queued = shouldQueueSubmit(*plan, QueueOwnerKind::User);
+    for (const auto& task : plan->tasks) {
+        auto& owner = plan->owners[task.merged_task_index];
+        if (task.task_id != owner.owner_task_id) continue;
+        if (owner.route.transport == UNSPEC)
+            return Status::AddressNotRegistered(
+                "No route for prepared transfer");
+        if (queued) {
+            owner.queued_request =
+                std::make_shared<const std::vector<Request>>(1, owner.request);
+        } else if (!owner.staging) {
+            ids[owner.route.transport].push_back(task.task_id);
+        }
+    }
+    if (!queued) {
+        plan->direct = std::make_unique<PreparedSubmit::DirectPlans>();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            auto& cached = (*plan->direct)[i];
+            cached.owner_count = ids[i].size();
+            cached.groups = plan->groupRequests(i, ids[i]);
+        }
+    }
+    return Status::OK();
+}
+
+Status TransferEngineImpl::submitPreparedBatch(BatchID id,
+                                               PreparedSubmit& plan) {
+    std::lock_guard<std::recursive_mutex> lock(progressLockFor(id));
+    plan.submit_time = std::chrono::steady_clock::now();
+    return postPreparedSubmit(reinterpret_cast<Batch*>(id), plan,
+                              QueueOwnerKind::User);
+}
+
+int TransferEngineImpl::pollPreparedBatch(BatchID id, bool failed) {
+    std::lock_guard<std::recursive_mutex> lock(progressLockFor(id));
+    auto* batch = reinterpret_cast<Batch*>(id);
+    TransferStatus status{};
+    bool observed_failure = false;
+    if (!getBatchStatus(id, status, false, &observed_failure).ok()) return -2;
+    if (status.s == PENDING) return (failed || observed_failure) ? -2 : 0;
+    std::array<bool, kSupportedTransportTypes> uncertain{};
+    if (observed_failure) {
+        for (const auto& task : batch->task_list) {
+            if (task.derived || task.status == COMPLETED ||
+                task.status == FAILED)
+                continue;
+            if (task.status == TIMEOUT && !failed) return -2;
+            // A queued owner canceled before dispatch never reached a
+            // transport.
+            if (task.status == CANCELED && task.type == UNSPEC && !task.staging)
+                continue;
+            if (task.type == UNSPEC || !batch->sub_batch[task.type]) return -2;
+            uncertain[task.type] = true;
+        }
+    }
+    failed |= observed_failure;
+    if (batch->runtime_refs != 0) return failed ? -2 : 0;
+    for (size_t i = 0; i < kSupportedTransportTypes; ++i) {
+        auto* sub = batch->sub_batch[i];
+        if (sub && !sub->drainedForReuse(uncertain[i])) return failed ? -2 : 0;
+    }
+    if (batch->queue_token && !retireQueueForBatch(batch).ok()) return -2;
+    for (size_t i = 0; i < kSupportedTransportTypes; ++i) {
+        auto& sub = batch->sub_batch[i];
+        if (sub && !transport_list_[i]->recycleSubBatch(sub).ok()) return -2;
+    }
+    batch->task_list.clear();
+    return failed ? -1 : 1;
+}
+
+Status TransferEngineImpl::submitTransfer(
+    BatchID batch_id, const std::vector<Request>& request_list,
+    const Notification* notifi, QueueOwnerKind owner_kind,
+    bool require_post_submit_cancellation) {
+    Batch* batch = nullptr;
+    CHECK_STATUS(retainBatch(batch_id, batch));
+    BatchRef batch_ref(*this, batch);
+    auto unreachable = prefetchTargets(request_list);
     {
         // Publish the task list, sub-batch IDs and submit hook together with
         // respect to polling, cancellation and other submits on this batch.
@@ -3553,20 +3691,7 @@ Status TransferEngineImpl::submitTransfer(
                                    unreachable,
                                    require_post_submit_cancellation));
 
-        if (shouldQueueSubmit(prepared, owner_kind)) {
-            CHECK_STATUS(
-                enqueuePreparedSubmit(batch_ref.get(), prepared, owner_kind));
-            auto dispatch_status = refillDispatchWindow();
-            if (!dispatch_status.ok()) {
-                LOG(WARNING)
-                    << "runtime queue dispatch failed after admission: "
-                    << dispatch_status.ToString();
-            }
-            notifyRuntimeQueueReady();
-        } else {
-            CHECK_STATUS(
-                commitPreparedSubmit(batch_ref.get(), prepared, owner_kind));
-        }
+        CHECK_STATUS(postPreparedSubmit(batch_ref.get(), prepared, owner_kind));
 
         if (notifi) {
             addSubmitHook(batch_ref.get(), start_task_id, request_list,
@@ -4234,7 +4359,8 @@ Status TransferEngineImpl::getTransferStatus(
 
 Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
                                           TransferStatus& overall_status,
-                                          bool force_failover) {
+                                          bool force_failover,
+                                          bool* observed_failure) {
     if (!batch_id) return Status::InvalidArgument("Invalid batch ID" LOC_MARK);
     std::lock_guard<std::recursive_mutex> lk(progressLockFor(batch_id));
     if (!isBatchAlive(batch_id))
@@ -4327,6 +4453,7 @@ Status TransferEngineImpl::getBatchStatus(BatchID batch_id,
                                         task_status.s);
         }
     }
+    if (observed_failure) *observed_failure = failed_tasks != 0;
     // Determine overall status: COMPLETED only when all succeed; FAILED only
     // when all tasks are terminal (no in-flight work) and at least one failed;
     // otherwise PENDING (some tasks still running).

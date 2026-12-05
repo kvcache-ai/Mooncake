@@ -56,6 +56,12 @@ class Transport {
             if (notify_progress) notify_progress(progress_batch_id);
         }
 
+        // Called after all public tasks settle. A timeout can leave hardware
+        // work outstanding even though the logical status is terminal.
+        virtual bool drainedForReuse(bool uncertain_status) const {
+            return !uncertain_status;
+        }
+
         uint64_t device_mask;  // Device mask for transport selection
         // Named QP pool for this batch's transfers (RFC #2568 step 3). Empty =
         // no pool (default spray). Carried like device_mask, from the matched
@@ -212,6 +218,14 @@ class Transport {
     // Worker submission must preserve caller-thread context and execution
     // dependencies. Ordinary failure/timeout and cleanup semantics still apply.
     virtual bool supportsParallelBatchSubmit() const { return false; }
+
+    // The default releases append-only transport storage. Transports that
+    // can retain it reset their per-submission state here.
+    virtual Status recycleSubBatch(SubBatchRef& batch) {
+        auto status = freeSubBatch(batch);
+        if (status.ok()) batch = nullptr;
+        return status;
+    }
 
    protected:
     Capabilities caps;

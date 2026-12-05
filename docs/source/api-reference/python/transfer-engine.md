@@ -495,6 +495,47 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 **Returns:**
 - `int`: Batch ID for tracking the operation, or 0 on failure
 
+#### Repeating a prepared batch
+
+`prepare_batch(target_hostname, buffers, peer_buffer_addresses, lengths, opcode, transport_hint="", nic_hint="")`
+returns a `PreparedBatch` for the supplied addresses and byte lengths, or `None` on failure.
+Preparation resolves the peer and copies the descriptors. It transfers no data.
+The lists may be discarded after preparation. Keep both engines, the segment, and all
+referenced buffer registrations alive until release. Prepare a new handle after a
+peer restart, memory re-registration, or change of address.
+
+`submit_prepared_batch(handle)` returns 0 on acceptance and -1 on error.
+At most one submission may be outstanding. Poll that submission before reusing
+or releasing the handle, including after a submission error that may have posted
+some of the work. Each submission reads the current buffer contents.
+
+| `check_prepared_batch_status(handle)` | Caller action |
+| --- | --- |
+| 0 | Transfer in progress. Poll again. |
+| 1 | Transfer completed. The handle may be submitted again or released. |
+| -1 | The submission failed and drained. The handle may be reused or released. This value also reports a never-submitted, released, or foreign handle. |
+| -2 | A timeout or error occurred and drainage is unconfirmed. Keep memory pinned and continue polling. |
+
+`free_prepared_batch(handle)` returns 0 on release and -1 for an outstanding
+submission or invalid handle. A terminal poll can be repeated until the next submit.
+Use the prepared operations with the engine that created the handle.
+
+```python
+handle = engine.prepare_batch(peer, local_addrs, remote_addrs, lengths, TransferOpcode.Write)
+if handle is None:
+    raise RuntimeError("Could not prepare transfer")
+for step in steps:
+    update_registered_buffers(step)
+    submitted = engine.submit_prepared_batch(handle)
+    status = engine.check_prepared_batch_status(handle)
+    while status in (0, -2):
+        status = engine.check_prepared_batch_status(handle)
+    if submitted != 0 or status != 1:
+        engine.free_prepared_batch(handle)
+        raise RuntimeError("Transfer failed")
+engine.free_prepared_batch(handle)
+```
+
 #### get_batch_transfer_status()
 
 ```python

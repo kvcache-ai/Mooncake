@@ -1260,6 +1260,69 @@ int TransferEnginePy::batchTransferSync(
     return -1;
 }
 
+std::optional<std::vector<TransferRequest>>
+TransferEnginePy::buildBatchRequests(
+    const char* target_hostname, const std::vector<uintptr_t>& buffers,
+    const std::vector<uintptr_t>& peer_buffer_addresses,
+    const std::vector<size_t>& lengths, TransferOpcode opcode,
+    const std::string& transport_hint, const std::string& nic_hint) {
+    if (!engine_ || buffers.size() != peer_buffer_addresses.size() ||
+        buffers.size() != lengths.size())
+        return std::nullopt;
+
+    Transport::SegmentHandle handle;
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        auto it = handle_map_.find(target_hostname);
+        if (it != handle_map_.end()) {
+            handle = it->second;
+        } else {
+            handle = engine_->openSegment(target_hostname);
+            if (handle == static_cast<Transport::SegmentHandle>(-1))
+                return std::nullopt;
+            handle_map_.emplace(target_hostname, handle);
+        }
+    }
+    const int transport =
+        buffers.empty() ? 0 : parseTransportHint(transport_hint);
+    const int nic = resolveNicHint(nic_hint);
+    std::vector<TransferRequest> requests;
+    requests.reserve(buffers.size());
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        auto& request = requests.emplace_back();
+        request.opcode = opcode == TransferOpcode::WRITE
+                             ? TransferRequest::WRITE
+                             : TransferRequest::READ;
+        request.source = reinterpret_cast<void*>(buffers[i]);
+        request.target_id = handle;
+        request.target_offset = peer_buffer_addresses[i];
+        request.length = lengths[i];
+        request.transport_hint = transport;
+        request.nic_hint = nic;
+    }
+    return requests;
+}
+
+std::optional<TransferEnginePy::PreparedBatch> TransferEnginePy::prepareBatch(
+    const char* target_hostname, const std::vector<uintptr_t>& buffers,
+    const std::vector<uintptr_t>& peer_buffer_addresses,
+    const std::vector<size_t>& lengths, TransferOpcode opcode,
+    const std::string& transport_hint, const std::string& nic_hint) {
+    py::gil_scoped_release release;
+    auto entries =
+        buildBatchRequests(target_hostname, buffers, peer_buffer_addresses,
+                           lengths, opcode, transport_hint, nic_hint);
+    if (!entries) return std::nullopt;
+    PreparedBatch handle;
+    auto status = engine_->prepareBatch(std::move(*entries), handle);
+    if (!status.ok()) {
+        LOG(ERROR) << "prepare_batch for " << target_hostname << ": "
+                   << status.ToString();
+        return std::nullopt;
+    }
+    return handle;
+}
+
 batch_id_t TransferEnginePy::batchTransferAsync(
     const char* target_hostname, const std::vector<uintptr_t>& buffers,
     const std::vector<uintptr_t>& peer_buffer_addresses,
@@ -1267,51 +1330,14 @@ batch_id_t TransferEnginePy::batchTransferAsync(
     const std::string& transport_hint, const std::string& nic_hint,
     bool enable_completion_notification) {
     py::gil_scoped_release release;
-    Transport::SegmentHandle handle;
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (handle_map_.count(target_hostname)) {
-            handle = handle_map_[target_hostname];
-        } else {
-            handle = engine_->openSegment(target_hostname);
-            // batch_id_t is unsigned; 0 is the documented failure sentinel
-            // (-1 would surface as 2^64 - 1 in Python).
-            if (handle == (Transport::SegmentHandle)-1) {
-                return 0;
-            }
-            handle_map_[target_hostname] = handle;
-        }
-    }
-
-    if (buffers.size() != peer_buffer_addresses.size() ||
-        buffers.size() != lengths.size()) {
-        LOG(ERROR)
-            << "buffers, peer_buffer_addresses and lengths have different size";
-        return 0;
-    }
-
+    auto requests =
+        buildBatchRequests(target_hostname, buffers, peer_buffer_addresses,
+                           lengths, opcode, transport_hint, nic_hint);
+    if (!requests) return 0;
+    auto& entries = *requests;
+    const size_t batch_size = entries.size();
     const int max_retry = engine_->numContexts() + 1;
-    auto batch_size = buffers.size();
-    const int nic_hint_id = resolveNicHint(nic_hint);
-    std::vector<TransferRequest> entries;
     batch_id_t batch_id = 0;
-    for (size_t i = 0; i < batch_size; ++i) {
-        TransferRequest entry;
-        if (opcode == TransferOpcode::WRITE) {
-            entry.opcode = TransferRequest::WRITE;
-        } else {
-            entry.opcode = TransferRequest::READ;
-        }
-        entry.length = lengths[i];
-        entry.source = (void*)buffers[i];
-        entry.target_id = handle;
-        entry.target_offset = peer_buffer_addresses[i];
-        entry.advise_retry_cnt = 0;
-        entry.transport_hint = parseTransportHint(transport_hint);
-        entry.nic_hint = nic_hint_id;
-        entries.push_back(entry);
-    }
-
     for (int retry = 0; retry < max_retry; ++retry) {
         batch_id = engine_->allocateBatchID(batch_size);
         if (!Transport::isValidBatchID(batch_id)) {
@@ -2038,6 +2064,8 @@ NB_MODULE(engine, m) {
         .value("COMPLETION_UNKNOWN",
                ScatterTransferCompletionStatus::COMPLETION_UNKNOWN);
 
+    py::class_<TransferEnginePy::PreparedBatch>(m, "PreparedBatch");
+
     py::class_<ScatterTransferTicket>(
         m, "ScatterTransferTicket",
         "Keeps a scatter operation alive until native DMA is drained.")
@@ -2189,6 +2217,40 @@ NB_MODULE(engine, m) {
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
                  py::arg("opcode"), py::arg("notify").none() = py::none(),
                  py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+            .def("prepare_batch", &TransferEnginePy::prepareBatch,
+                 py::arg("target_hostname"), py::arg("buffers"),
+                 py::arg("peer_buffer_addresses"), py::arg("lengths"),
+                 py::arg("opcode"), py::arg("transport_hint") = "",
+                 py::arg("nic_hint") = "", py::keep_alive<0, 1>())
+            .def(
+                "submit_prepared_batch",
+                [](TransferEnginePy& self,
+                   const TransferEnginePy::PreparedBatch& handle) {
+                    auto engine = self.getEngine();
+                    return engine && engine->submitPreparedBatch(handle).ok()
+                               ? 0
+                               : -1;
+                },
+                py::arg("handle"), py::call_guard<py::gil_scoped_release>())
+            .def(
+                "check_prepared_batch_status",
+                [](TransferEnginePy& self,
+                   const TransferEnginePy::PreparedBatch& handle) {
+                    auto engine = self.getEngine();
+                    return engine ? engine->checkPreparedBatchStatus(handle)
+                                  : -1;
+                },
+                py::arg("handle"), py::call_guard<py::gil_scoped_release>())
+            .def(
+                "free_prepared_batch",
+                [](TransferEnginePy& self,
+                   const TransferEnginePy::PreparedBatch& handle) {
+                    auto engine = self.getEngine();
+                    return engine && engine->freePreparedBatch(handle).ok()
+                               ? 0
+                               : -1;
+                },
+                py::arg("handle"), py::call_guard<py::gil_scoped_release>())
             .def("batch_transfer_async", &TransferEnginePy::batchTransferAsync,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),

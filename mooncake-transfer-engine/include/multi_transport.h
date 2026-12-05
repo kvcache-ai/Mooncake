@@ -73,6 +73,24 @@ class MultiTransport {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries);
 
+    struct PreparedTransfer {
+        struct Group {
+            std::vector<Transport::TransferTask *> tasks;
+            Transport::PreparedPost post;
+        };
+        std::vector<TransferRequest> requests;
+        std::vector<bool> drained;
+#ifdef USE_ASCEND_HETEROGENEOUS
+        // The staging transport rewrites the source in its working requests.
+        std::vector<TransferRequest> working_requests;
+#endif
+        std::map<Transport *, Group> groups;
+    };
+
+    Status prepareBatch(BatchID id, PreparedTransfer &plan);
+    Status submitPreparedBatch(BatchID id, PreparedTransfer &plan);
+    int pollPreparedBatch(BatchID id, PreparedTransfer &plan, bool failed);
+
     Status submitScatter(const std::vector<TransferRequest> &entries,
                          ScatterSubmission &submission);
 

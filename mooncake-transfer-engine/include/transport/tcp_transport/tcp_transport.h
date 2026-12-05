@@ -163,6 +163,9 @@ class TcpTransport : public Transport {
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest> &entries) override;
 
+    Status prepareTransferTasks(const std::vector<TransferTask *> &tasks,
+                                PreparedPost &post) override;
+
     Status submitTransferTask(
         const std::vector<TransferTask *> &task_list) override;
 
@@ -200,9 +203,10 @@ class TcpTransport : public Transport {
 
     Slice *prepareTransfer(TransferTask *task, const TransferRequest &request);
 
-    void startTransfer(Slice *slice,
-                       std::function<void()> continuation = nullptr,
-                       bool reuse_connection = false);
+    void startTransfer(
+        Slice *slice, std::function<void()> continuation = nullptr,
+        bool reuse_connection = false,
+        const std::shared_ptr<SegmentDesc> &prepared_peer = nullptr);
 
     void startTransferSequence(std::vector<Slice *> slices);
 
