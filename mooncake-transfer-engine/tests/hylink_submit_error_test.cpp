@@ -3,7 +3,8 @@
 // does not: the earlier task stays WAITING and freeBatchID is deferred.
 //
 // Build: -DUSE_CUDA=OFF, with the HIP mock (mock_hip.cpp + hip/hip_runtime.h).
-//        hylink_transport.cpp is compiled unmodified; only test/mock files are added.
+//        hylink_transport.cpp is compiled unmodified; only test/mock files are
+//        added.
 // Run:   ./build/.../hylink_submit_error_test
 
 #include <gtest/gtest.h>
@@ -154,8 +155,8 @@ TEST_F(HylinkSubmitErrorTest, ValidControlCompletes) {
     ok2.source = src_ + 8192;
 
     auto status = multi_->submitTransfer(batch, {ok1, ok2});
-    EXPECT_TRUE(status.ok()) << "valid/valid should succeed: "
-                             << status.ToString();
+    EXPECT_TRUE(status.ok())
+        << "valid/valid should succeed: " << status.ToString();
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
