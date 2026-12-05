@@ -224,6 +224,8 @@ class MooncakeEpXpuElasticBuffer {
     // it, so calls run in issue order whichever streams they come from.
     sycl::event last_event_;
     std::optional<sycl::queue> last_queue_;
+    // Whether the current call's queue records into a graph.
+    bool recording_ = false;
 
     // Ranks on other nodes, and those connected over RDMA.
     std::vector<int> remote_;

@@ -497,19 +497,29 @@ void MooncakeEpXpuElasticBuffer::orderAfterLast(sycl::queue& q) {
 }
 
 sycl::queue& MooncakeEpXpuElasticBuffer::launchQueue(sycl::queue& q) {
+    // A graph capture only records the launch, and its event is valid only
+    // within that graph: such a launch is neither ordered after last_event_
+    // nor kept as it by finish. A replay is ordered by its stream.
+    recording_ = is_recording(q);
+    XPU_EP_CHECK(!recording_ || !hybrid_,
+                 "graph capture is not supported with RDMA peers");
+    // The private queue would run the launch eagerly, outside the graph.
+    XPU_EP_CHECK(!recording_ || !comm_queue_,
+                 "graph capture is not supported with "
+                 "MOONCAKE_EP_XPU_ASYNC_WITH_COMPUTE_STREAM_ENABLE");
     if (comm_queue_) {
         // In order, so after every earlier call; and after the compute
         // stream's queued work, which produces the inputs.
         comm_queue_->ext_oneapi_submit_barrier({q.ext_oneapi_submit_barrier()});
         return *comm_queue_;
     }
-    orderAfterLast(q);
+    if (!recording_) orderAfterLast(q);
     return q;
 }
 
 std::optional<XpuEventHandle> MooncakeEpXpuElasticBuffer::finish(
     sycl::queue& q, sycl::event done, bool async_with_compute_stream) {
-    last_event_ = done;
+    if (!recording_) last_event_ = done;
     if (comm_queue_) {
         if (async_with_compute_stream) return XpuEventHandle(std::move(done));
         q.ext_oneapi_submit_barrier({done});
