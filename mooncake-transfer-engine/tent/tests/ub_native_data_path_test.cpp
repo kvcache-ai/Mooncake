@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -1037,6 +1038,162 @@ TEST(UbNativeDataPathTest, UbTransportRunsSelfReadWriteOverNativeControlPlane) {
     EXPECT_FALSE(transport.uninstall().ok());
     EXPECT_EQ(adapter->pendingCount(), 0U);
     EXPECT_TRUE(transport.freeSubBatch(draining_batch).ok());
+    EXPECT_TRUE(transport.uninstall().ok());
+}
+
+TEST(UbNativeDataPathTest,
+     ChunkedSubmitRespectsSliceCapWarmupAndBatchIsolation) {
+    struct ScopedMaxSegSize {
+        explicit ScopedMaxSegSize(const char* value) {
+            const char* existing = std::getenv("MC_MAX_SEG_SIZE");
+            if (existing != nullptr) {
+                had_previous = true;
+                previous = existing;
+            }
+            setenv("MC_MAX_SEG_SIZE", value, 1);
+        }
+        ~ScopedMaxSegSize() {
+            if (had_previous) {
+                setenv("MC_MAX_SEG_SIZE", previous.c_str(), 1);
+            } else {
+                unsetenv("MC_MAX_SEG_SIZE");
+            }
+        }
+        bool had_previous{false};
+        std::string previous;
+    } env_guard("24");
+
+    auto adapter = std::make_shared<FakeUrmaAdapter>(fakeDevice());
+    auto topology = fakeTopology(false);
+    auto control = std::make_shared<ControlService>("p2p", "", nullptr);
+    uint16_t port = 0;
+    ASSERT_TRUE(control->start(port).ok());
+    const std::string segment_name =
+        "127.0.0.1:" + std::to_string(static_cast<unsigned>(port));
+    ASSERT_TRUE(control->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment.name = segment_name;
+                        segment.rpc_server_addr = segment_name;
+                        segment.machine_id = "fake-machine";
+                        segment.type = SegmentType::Memory;
+                        segment.detail = MemorySegmentDesc{};
+                        std::get<MemorySegmentDesc>(segment.detail).topology =
+                            *topology;
+                        return Status::OK();
+                    })
+                    .ok());
+
+    auto config = std::make_shared<Config>();
+    config->set("transports/ub/enable", true);
+    config->set("transports/ub/worker_count", 1);
+    config->set("transports/ub/poller_count", 1);
+    config->set("transports/ub/jfc_per_context", 1);
+    config->set("transports/ub/jetty_per_endpoint", 1);
+    config->set("transports/ub/max_endpoints", 16);
+    config->set("transports/ub/slice_size", 16);
+    config->set("transports/ub/max_slices_per_task", 4);
+    config->set("transports/ub/max_retries", 0);
+    config->set("transports/ub/slice_timeout_ms", 1000);
+    config->set("transports/ub/endpoint_cooldown_ms", 100);
+
+    UbTransport transport(adapter);
+    std::string mutable_segment_name = segment_name;
+    ASSERT_TRUE(
+        transport.install(mutable_segment_name, control, topology, config)
+            .ok());
+
+    std::array<char, 64> source{};
+    std::array<char, 64> target{};
+    std::array<char, 32> unregistered_local{};
+    std::array<char, 32> unregistered_remote{};
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<char>(i + 1);
+    }
+
+    EXPECT_TRUE(transport.warmupMemory(source.data(), 24));
+    EXPECT_FALSE(transport.warmupMemory(source.data(), 25));
+
+    BufferDesc source_desc{};
+    source_desc.addr = reinterpret_cast<uint64_t>(source.data());
+    source_desc.length = source.size();
+    source_desc.location = kWildcardLocation;
+    BufferDesc target_desc{};
+    target_desc.addr = reinterpret_cast<uint64_t>(target.data());
+    target_desc.length = target.size();
+    target_desc.location = kWildcardLocation;
+    MemoryOptions options;
+    options.perm = kGlobalReadWrite;
+    std::vector<BufferDesc> descriptors{source_desc, target_desc};
+    ASSERT_TRUE(transport.addMemoryBuffer(descriptors, options).ok());
+    ASSERT_TRUE(control->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        std::get<MemorySegmentDesc>(segment.detail).buffers =
+                            descriptors;
+                        return Status::OK();
+                    })
+                    .ok());
+
+    // 64 bytes / 16-byte slices = 4 (within max_slices_per_task=4), but chunk
+    // seams at 24 and 48 split it into 5 slices -> rejected synchronously.
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(transport.allocateSubBatch(batch, 6).ok());
+    Request split_overflow{};
+    split_overflow.opcode = Request::WRITE;
+    split_overflow.source = source.data();
+    split_overflow.target_id = LOCAL_SEGMENT_ID;
+    split_overflow.target_offset = reinterpret_cast<uint64_t>(target.data());
+    split_overflow.length = 64;
+    EXPECT_TRUE(transport.submitTransferTasks(batch, {split_overflow})
+                    .IsInvalidArgument());
+    EXPECT_EQ(batch->size(), 0U);
+
+    // A mixed batch containing an unregistered local or remote request must
+    // still complete the valid sibling request instead of failing the batch.
+    Request valid_write{};
+    valid_write.opcode = Request::WRITE;
+    valid_write.source = source.data();
+    valid_write.target_id = LOCAL_SEGMENT_ID;
+    valid_write.target_offset = reinterpret_cast<uint64_t>(target.data());
+    valid_write.length = 32;  // crosses the 24-byte seam -> 3 slices <= 4
+
+    Request bad_local = valid_write;
+    bad_local.source = unregistered_local.data();
+
+    Request bad_remote = valid_write;
+    bad_remote.target_offset =
+        reinterpret_cast<uint64_t>(unregistered_remote.data());
+
+    ASSERT_TRUE(
+        transport
+            .submitTransferTasks(batch, {valid_write, bad_local, bad_remote})
+            .ok());
+    ASSERT_EQ(batch->size(), 3U);
+
+    auto waitTask = [&](int task_id) {
+        TransferStatus status{PENDING, 0};
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (status.s == PENDING &&
+               std::chrono::steady_clock::now() < deadline) {
+            EXPECT_TRUE(
+                transport.getTransferStatus(batch, task_id, status).ok());
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return status;
+    };
+
+    const auto good_status = waitTask(0);
+    const auto bad_local_status = waitTask(1);
+    const auto bad_remote_status = waitTask(2);
+    EXPECT_EQ(good_status.s, COMPLETED);
+    EXPECT_EQ(good_status.transferred_bytes, 32U);
+    for (size_t i = 0; i < 32; ++i) {
+        EXPECT_EQ(target[i], source[i]) << "offset " << i;
+    }
+    EXPECT_EQ(bad_local_status.s, FAILED);
+    EXPECT_EQ(bad_remote_status.s, FAILED);
+
+    EXPECT_TRUE(transport.freeSubBatch(batch).ok());
     EXPECT_TRUE(transport.uninstall().ok());
 }
 
