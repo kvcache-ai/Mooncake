@@ -641,9 +641,17 @@ class Transport {
         }
     };
 
+    struct PreparedSubmission {
+        std::shared_ptr<const void> lifetime;
+        std::vector<TransferRequest> requests;
+    };
+
     struct BatchDesc {
         BatchID id;
         size_t batch_size;
+        // Tasks borrow these requests. Preserve them through deferred cleanup
+        // and destroy the tasks before releasing this storage.
+        std::unique_ptr<PreparedSubmission> prepared_submission;
         std::vector<TransferTask> task_list;
         void *context;  // for transport implementers.
         int64_t start_timestamp;

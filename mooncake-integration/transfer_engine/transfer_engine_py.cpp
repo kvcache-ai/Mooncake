@@ -152,12 +152,16 @@ class ScatterTransferTicket {
     bool drained_ = false;
 };
 
+struct PreparedBatchLifetime {};
+
 class PreparedTransferBatch {
    public:
     PreparedTransferBatch(std::shared_ptr<TransferEngine> engine,
+                          std::shared_ptr<PreparedBatchLifetime> lifetime,
                           std::vector<TransferRequest> requests,
                           std::chrono::nanoseconds timeout)
         : engine_(std::move(engine)),
+          lifetime_(std::move(lifetime)),
           requests_(std::move(requests)),
           timeout_(timeout) {}
 
@@ -169,7 +173,7 @@ class PreparedTransferBatch {
     }
 
     bool belongsTo(const TransferEngine* engine) const {
-        return engine_.get() == engine;
+        return engine && engine_.get() == engine;
     }
 
     int submit() {
@@ -177,21 +181,30 @@ class PreparedTransferBatch {
         if (closed_ || busy_ || Transport::isValidBatchID(batch_id_)) {
             return -1;
         }
+        auto submission = std::make_unique<Transport::PreparedSubmission>(
+            Transport::PreparedSubmission{lifetime_, requests_});
         busy_ = true;
         lock.unlock();
 
         const auto started = Clock::now();
-        auto id = engine_->allocateBatchID(requests_.size());
+        auto id = engine_->allocateBatchID(submission->requests.size());
         int result = -1;
         if (Transport::isValidBatchID(id)) {
-            const auto status = engine_->submitTransfer(id, requests_);
+            auto& batch = Transport::toBatchDesc(id);
+            batch.prepared_submission = std::move(submission);
+            const auto status = engine_->submitTransfer(
+                id, batch.prepared_submission->requests);
             if (status.ok()) {
                 result = 0;
-            } else if (!engine_->tryFreeBatchID(id).ok()) {
-                // An error return can still leave earlier tasks in flight.
-                result = -2;
             } else {
-                id = INVALID_BATCH_ID;
+                LOG(ERROR) << "Prepared batch submission failed: "
+                           << status.ToString();
+                if (engine_->tryFreeBatchID(id).ok()) {
+                    id = INVALID_BATCH_ID;
+                } else {
+                    // An error can still leave earlier tasks in flight.
+                    result = -2;
+                }
             }
         }
 
@@ -236,18 +249,22 @@ class PreparedTransferBatch {
 
     int release() {
         std::vector<TransferRequest> requests;
+        std::shared_ptr<TransferEngine> engine;
         std::lock_guard lock(mutex_);
         if (closed_ || busy_ || Transport::isValidBatchID(batch_id_)) {
             return -1;
         }
         closed_ = true;
         requests.swap(requests_);
+        engine.swap(engine_);
+        lifetime_.reset();
         return 0;
     }
 
    private:
     using Clock = std::chrono::steady_clock;
-    const std::shared_ptr<TransferEngine> engine_;
+    std::shared_ptr<TransferEngine> engine_;
+    std::shared_ptr<PreparedBatchLifetime> lifetime_;
     std::vector<TransferRequest> requests_;
     const std::chrono::nanoseconds timeout_;
     // Serialize submit / poll / release while allowing native operations
@@ -513,6 +530,11 @@ int TransferEnginePy::initializeExt(const char* local_hostname,
                                     const char* protocol,
                                     const char* device_name,
                                     const char* metadata_type) {
+    if (prepared_batch_lifetime_ && prepared_batch_lifetime_.use_count() > 1) {
+        LOG(ERROR) << "Drain and release prepared batches before "
+                      "reinitializing the Transfer Engine";
+        return -1;
+    }
     if (protocol != nullptr && strcmp(protocol, "xgmi") == 0) {
         LOG(ERROR) << "Protocol 'xgmi' is not exposed in the Python API. "
                    << "Use 'hip' instead.";
@@ -1481,6 +1503,10 @@ std::shared_ptr<PreparedTransferBatch> TransferEnginePy::prepareBatch(
         return nullptr;
     }
     const auto nic = resolveNicHint(nic_hint);
+    if (!prepared_batch_lifetime_) {
+        prepared_batch_lifetime_ = std::make_shared<PreparedBatchLifetime>();
+    }
+    auto lifetime = prepared_batch_lifetime_;
     py::gil_scoped_release release;
     const auto handle = engine->openSegment(target_hostname);
     if (handle == static_cast<SegmentHandle>(-1) ||
@@ -1512,7 +1538,7 @@ std::shared_ptr<PreparedTransferBatch> TransferEnginePy::prepareBatch(
         requests.push_back(request);
     }
     return std::make_shared<PreparedTransferBatch>(
-        engine, std::move(requests),
+        engine, std::move(lifetime), std::move(requests),
         std::chrono::nanoseconds(transfer_timeout_nsec_));
 }
 

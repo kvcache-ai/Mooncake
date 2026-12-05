@@ -501,8 +501,8 @@ Submits a batch asynchronous transfer operation with specified opcode and return
 transport_hint="", nic_hint="")` returns an opaque `PreparedTransferBatch`, or
 `None` for invalid arguments or an unsupported backend. This API supports classic
 Transfer Engine with an empty `transport_hint` and a single peer per batch. It
-validates the range arguments and prepares the request vector once. Each
-submission still allocates its own native batch descriptor.
+validates the range arguments and prepares a request plan once. Each submission
+owns its own native batch descriptor and working copy of the requests.
 
 - `submit_prepared_batch(batch)` returns `0` when submitted, `-1` for a
   rejected or drained failure, and `-2` if a failed submission still needs
@@ -518,6 +518,13 @@ Keep both buffer owners and their registrations alive until the final
 submission has drained and the handle has been released. Use the engine that
 prepared the handle, and submit at most once at a time. When the peer or buffer
 registrations change, prepare a new handle.
+
+`initialize()` and `initialize_ext()` return `-1` while a handle is being
+prepared, a prepared handle remains unreleased, or a dropped handle's
+submission is still draining. Poll the handle and release it explicitly
+before reinitializing.
+If routing selects Ascend heterogeneous RDMA, the prepared submission returns
+`-1` before posting any work.
 
 #### get_batch_transfer_status()
 

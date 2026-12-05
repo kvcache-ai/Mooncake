@@ -40,6 +40,7 @@ using namespace mooncake;
 
 class ScatterTransferTicket;
 class PreparedTransferBatch;
+struct PreparedBatchLifetime;
 
 const static size_t kDefaultBufferCapacity = 2ull * 1024 * 1024 * 1024;
 const static size_t kSlabSizeKBTabLen = 16;
@@ -378,6 +379,9 @@ class TransferEnginePy {
 
    private:
     std::shared_ptr<TransferEngine> engine_;
+    // Accessed with the GIL. Plans and native submissions hold a reference
+    // while reinitialization would invalidate their buffer registrations.
+    std::shared_ptr<PreparedBatchLifetime> prepared_batch_lifetime_;
     Transport *xport_;
 
     std::mutex mutex_;
