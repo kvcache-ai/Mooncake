@@ -449,6 +449,13 @@ target_include_directories(tent_endpoint_store_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 add_test(NAME tent_endpoint_store_test COMMAND tent_endpoint_store_test)
 
+add_executable(tent_peer_address_cache_test peer_address_cache_test.cpp)
+target_link_libraries(tent_peer_address_cache_test PRIVATE gtest gtest_main
+                                                           tent_link_group)
+target_include_directories(tent_peer_address_cache_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+add_test(NAME tent_peer_address_cache_test COMMAND tent_peer_address_cache_test)
+
 add_executable(tent_device_selector_test device_selector_test.cpp)
 target_link_libraries(tent_device_selector_test PRIVATE gtest gtest_main
                                                         tent_link_group)
