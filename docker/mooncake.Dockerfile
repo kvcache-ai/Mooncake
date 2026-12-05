@@ -22,6 +22,7 @@ ARG CLEAN_BUILD_ARTIFACTS=0
 # Bound both CMake/Ninja and the PyTorch JIT build on small CI runners.
 ARG BUILD_JOBS=2
 ARG WITH_KVCS=0
+ARG KVCS_VERSION=0.6.0
 
 ENV PYTHON_VERSION=${PYTHON_VERSION} \
     TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
@@ -31,7 +32,7 @@ ENV PYTHON_VERSION=${PYTHON_VERSION} \
 # Install base build utilities and the requested Python version via deadsnakes PPA
 RUN kvcs_build_packages=""; \
     if [ "${WITH_KVCS}" = "1" ]; then \
-        kvcs_build_packages="libkvcs-dev=0.6.0"; \
+        kvcs_build_packages="libkvcs-dev=${KVCS_VERSION}"; \
     fi; \
     apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -122,12 +123,13 @@ ARG PYTHON_VERSION=3.10
 ARG TORCH_VERSION=2.14.1
 ARG PYPA_INDEX_URL=https://bootstrap.pypa.io
 ARG WITH_KVCS=0
+ARG KVCS_VERSION=0.6.0
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 # Install runtime dependencies and the requested Python version
 RUN kvcs_runtime_packages=""; \
     if [ "${WITH_KVCS}" = "1" ]; then \
-        kvcs_runtime_packages="libkvcs=0.6.0"; \
+        kvcs_runtime_packages="libkvcs=${KVCS_VERSION}"; \
     fi; \
     apt-get update && \
     apt-get install -y --no-install-recommends \
