@@ -76,7 +76,8 @@ class AscendDirectTransport : public Transport {
    private:
     int allocateLocalSegmentID();
     int32_t resolveLocalEngine(const TransferRequest& request,
-                               const SegmentDesc* local_desc) const;
+                               const SegmentDesc* local_desc,
+                               bool use_range_index) const;
 
     // Add one engine to segment desc
     int addEngineToSegmentDesc(int32_t device_id, aclrtContext context,

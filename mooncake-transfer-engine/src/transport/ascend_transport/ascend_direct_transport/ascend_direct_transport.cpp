@@ -43,6 +43,14 @@ bool ValidLocalMemoryRange(uintptr_t address, size_t length) {
            length <= std::numeric_limits<uintptr_t>::max() - address;
 }
 
+// A fallback submission holds one immutable descriptor, so all its requests
+// can share the choice between the range index and an original-order scan.
+bool CanUseLocalBufferIndex(const TransferMetadata::SegmentDesc* desc) {
+    if (desc == nullptr) return false;
+    const auto& index = desc->buffer_range_index;
+    return !index.overlaps() && index.size() == desc->buffers.size();
+}
+
 constexpr int32_t kNoBoundContext = -1;
 constexpr int32_t kDeviceQueryFailed = -2;
 
@@ -304,7 +312,8 @@ int AscendDirectTransport::allocateLocalSegmentID() {
 }
 
 int32_t AscendDirectTransport::resolveLocalEngine(
-    const TransferRequest& request, const SegmentDesc* local_desc) const {
+    const TransferRequest& request, const SegmentDesc* local_desc,
+    bool use_range_index) const {
     const auto address = reinterpret_cast<uintptr_t>(request.source);
     if (local_desc == nullptr ||
         !ValidLocalMemoryRange(address, request.length)) {
@@ -315,9 +324,9 @@ int32_t AscendDirectTransport::resolveLocalEngine(
                static_cast<size_t>(engine) < local_engine_contexts_.size();
     };
     const auto& buffers = local_desc->buffers;
-    const auto& index = local_desc->buffer_range_index;
-    if (!index.overlaps() && index.size() == buffers.size()) {
-        const int found = index.findCovering(address, request.length);
+    if (use_range_index) {
+        const int found = local_desc->buffer_range_index.findCovering(
+            address, request.length);
         if (found < 0) return -1;
         const int32_t engine = buffers[found].device_id;
         return valid_engine(engine) ? engine : -1;
@@ -354,12 +363,14 @@ Status AscendDirectTransport::submitTransfer(
         // against one immutable snapshot before publishing any task.
         const auto local_desc =
             metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID);
+        const bool use_range_index = CanUseLocalBufferIndex(local_desc.get());
         engine_ids.reserve(entries.size());
         for (const auto& request : entries) {
             const int32_t engine =
-                resolveLocalEngine(request, local_desc.get());
+                resolveLocalEngine(request, local_desc.get(), use_range_index);
             if (engine < 0) {
-                return LocalEngineResolutionError(current_engine_id);
+                return Status::Context(
+                    "Cannot resolve Ascend local memory engine");
             }
             engine_ids.push_back(engine);
         }
@@ -401,6 +412,8 @@ Status AscendDirectTransport::submitTransferTask(
         route_by_registration
             ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
             : std::shared_ptr<SegmentDesc>{};
+    const bool use_range_index =
+        route_by_registration && CanUseLocalBufferIndex(local_desc.get());
     bool routing_failed = current_engine_id < 0 && !route_by_registration;
     std::vector<Slice*> slice_list;
     slice_list.reserve(task_list.size());
@@ -414,7 +427,7 @@ Status AscendDirectTransport::submitTransferTask(
         Slice* slice = getSliceCache().allocate();
         const int32_t engine =
             route_by_registration
-                ? resolveLocalEngine(request, local_desc.get())
+                ? resolveLocalEngine(request, local_desc.get(), use_range_index)
                 : current_engine_id;
         routing_failed |= engine < 0;
         InitializeSlice(request, engine, &task, slice);
