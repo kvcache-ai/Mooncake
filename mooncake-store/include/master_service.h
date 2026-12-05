@@ -32,9 +32,12 @@
 #include "background_worker.h"
 #include "client_liveness.h"
 #include "client_offboarding.h"
+#include "client_session_event.h"
+#include "client_session_registry.h"
 #include "count_min_sketch.h"
 #include "deadline_scheduler.h"
 #include "dynamic_replication_controller.h"
+#include "eviction/coordinator.h"
 #include "lease.h"
 #include "master_metric_manager.h"
 #include "mutex.h"
@@ -52,7 +55,9 @@
 #include "promotion_candidate_tracker.h"
 #include "rpc_types.h"
 #include "replica.h"
+#include "shared_nvme_kv_id_allocator.h"
 #include "ha/ha_types.h"
+#include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
@@ -74,6 +79,7 @@ class HaKvBackend;
 class HttpMetadataServer;
 class OpLogBatchStorage;
 class OrderedOpLogWriter;
+class BatchOpLogPruningWorker;
 
 namespace test {
 class MasterServiceTestPeer;
@@ -83,7 +89,7 @@ class PrefetchTaskMasterTest;
 /*
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
- * 1. client_mutex_
+ * 1. the session registry mutex
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
  * 3. master_state_mutex_
@@ -119,6 +125,11 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    [[nodiscard]] KVCacheEvictControl EvictControlForKind(
+        KVCacheKind kind) const {
+        return kv_cache_kind_policy_.ControlFor(kind);
+    }
+
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
     // Whether requests name their tenant, which multi-tenancy turns on.
     bool IsTenantQuotaEnabled() const {
@@ -146,6 +157,8 @@ class MasterService {
     WeightMetadataStore::Result<WeightRevisionMetadata> DeleteWeightRevision(
         const DeleteWeightRevisionRequest& request);
 
+    WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
     WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
@@ -159,6 +172,10 @@ class MasterService {
 
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
+    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
+                                           uint64_t max_batches_per_second);
+    void RequestStopBatchOpLogPruningWorker();
+    void StopBatchOpLogPruningWorker();
     void StopBatchOpLogWriter();
 
     /**
@@ -458,7 +475,8 @@ class MasterService {
      * found, ErrorCode::INVALID_WRITE if replica status is invalid
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
-                   const TenantId& tenant_id, ReplicaType replica_type)
+                   const TenantId& tenant_id, ReplicaType replica_type,
+                   uint64_t expected_shared_allocation_id = 0)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -534,6 +552,10 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchUpsertRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id);
+
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, const TenantId& tenant_id,
+        uint64_t expected_allocation_id);
 
     /**
      * @brief Evict a disk replica for a key (triggered by client-side disk
@@ -730,8 +752,8 @@ class MasterService {
      * function is idempotent.
      *
      * Drops the client's LOCAL_DISK registration and then its LOCAL_DISK
-     * replicas -- the outcome the client-expiry branch of ClientMonitorFunc
-     * reaches after one client_ttl. Exposing it as an operation lets a store
+     * replicas -- the outcome of client offboarding after liveness expiry.
+     * Exposing it as an operation lets a store
      * that is shutting down deregister while it can still serve, instead of
      * leaving the master advertising it as an owner until the TTL elapses.
      * Object metadata whose last replica was on that disk is erased, exactly
@@ -894,15 +916,24 @@ class MasterService {
     tl::expected<UUID, ErrorCode> CreateDrainJob(
         const CreateDrainJobRequest& request);
 
+    /** Start a drain with a relative timeout in milliseconds; zero disables it.
+     */
+    tl::expected<UUID, ErrorCode> CreateTimedDrainJob(
+        const CreateDrainJobRequest& request, uint64_t timeout_ms);
+
     /**
      * @brief Query the status of a drain job.
      */
     tl::expected<QueryJobResponse, ErrorCode> QueryDrainJob(const UUID& job_id);
 
     /**
-     * @brief Cancel an in-flight drain job and restore draining segments to OK.
+     * @brief Request cancellation; in-flight moves settle before segments are
+     * restored and the job becomes CANCELED.
      */
     tl::expected<void, ErrorCode> CancelDrainJob(const UUID& job_id);
+
+    tl::expected<ListDrainJobsResponse, ErrorCode> ListDrainJobs(
+        const DrainJobListRequest& request);
 
     /**
      * @brief Query current segment lifecycle state by segment name.
@@ -1021,6 +1052,14 @@ class MasterService {
      */
     tl::expected<QueryTaskResponse, ErrorCode> QueryTask(const UUID& task_id);
 
+    tl::expected<void, ErrorCode> CancelTask(const UUID& task_id,
+                                             const TenantId& tenant_id);
+    tl::expected<bool, ErrorCode> IsTaskCancellationRequested(
+        const UUID& client_id, const UUID& task_id);
+
+    tl::expected<ListTasksResponse, ErrorCode> ListTasks(
+        const TaskListRequest& request);
+
     /**
      * @brief fetch tasks assigned to a client
      * @return list of tasks
@@ -1110,18 +1149,14 @@ class MasterService {
     // A standby object whose replicas are built and that waits to be
     // published under its own tenant and key.
     struct PreparedObject;
-    // Publishes each of `objects` and records the publication in `installed`.
+    // Publishes each of `objects`, records the publication in `installed`, and
+    // indexes live memory replicas onto their matching orphaned segments.
     // Publishes nothing if a key already holds an object when it starts.
     tl::expected<void, ErrorCode> PublishRestoredObjects(
         std::vector<PreparedObject>& objects,
-        std::vector<std::pair<TenantId, route::ObjectRef>>& installed);
-
-    // A restored local-disk replica reads only while its owner has a liveness
-    // record; share the existing one or stage a fresh record for install.
-    std::shared_ptr<ClientLivenessRecord> RecordRestoreKnownOwner(
-        std::unordered_map<UUID, std::shared_ptr<ClientLivenessRecord>,
-                           boost::hash<UUID>>& new_known_owner_records,
-        const UUID& owner);
+        std::vector<std::pair<TenantId, route::ObjectRef>>& installed,
+        const std::unordered_map<std::string, OrphanedSegment*>&
+            orphan_by_alias);
 
     // Shared lookup path for ExistKey/ProbeKey (and their batch variants).
     // When grant_lease is false, the check acquires no read lease and is a
@@ -1150,7 +1185,7 @@ class MasterService {
     // `evict_ratio_lowerbound`. It consumes the allocation-pressure signal and
     // raises it again when the round could free nothing that was there to
     // free.
-    void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
+    bool BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
@@ -1160,38 +1195,28 @@ class MasterService {
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
                                                  uint64_t target_bytes);
 
-    std::shared_ptr<ClientLivenessRecord> FindClientRecord(
-        const UUID& client_id) const;
     // Caller holds the Replica owner's retaining guard.
     auto AddReplicaForRetainedClient(const UUID& client_id,
                                      const std::string& key,
                                      const TenantId& tenant_id,
                                      Replica& replica)
         -> tl::expected<bool, ErrorCode>;
-    // Caller must hold client_mutex_.
-    std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
-        const;
-    void UpdateClientHostId(const UUID& client_id, const std::string& host_id);
-    std::string GetClientHostId(const UUID& client_id) const;
 
     void ClearInvalidHandles();
     // Caller owns master_state_mutex_ (shared) while metadata is swept.
-    void ClearInvalidHandles(
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients);
-    // Clear completed LOCAL_DISK replicas owned by exactly this client, in
-    // every tenant. Owner-targeted on purpose: a liveness-complement sweep
-    // classifies by absence from a point-in-time set, so an owner that
-    // mounts and registers between taking that set and the sweep reaching
-    // its object would be swept as stale. A predicate on the owner id cannot
-    // misclassify a concurrent mount, whatever the interleaving.
+    void ClearInvalidHandlesLocked();
+    // Clear completed LOCAL_DISK replicas owned by exactly this client during
+    // explicit unmount, even if its session still retains resources.
     void ClearLocalDiskHandlesOwnedBy(const UUID& owner);
     // Walk shared by the two sweeps above; removes completed replicas
     // matching is_stale, erasing a key when no valid replica remains. Each
     // tenant is first read to pick the objects that match, and only those are
     // cleaned, each under its own write lock, since a mass client expiry marks
-    // handles stale table-wide.
+    // handles stale table-wide. Caller owns master_state_mutex_ (shared) while
+    // metadata is swept.
     tl::expected<void, ErrorCode> ClearStaleHandles(
         const std::function<bool(const Replica&)>& is_stale);
+    void OnClientSessionChanged(const ClientSessionEvent& event);
     bool ProcessClientOffboardingJob(ClientOffboardingJob& job);
     // We need to clean up finished tasks periodically to avoid memory leak
     // And also we can add some task ttl mechanism in the future
@@ -1229,13 +1254,33 @@ class MasterService {
     // the namespaces so that it outlives them.
     NamespacePolicy* policy_ = nullptr;
 
+    // Subscribes KV event state transitions to every namespace's object route.
+    // Declared before `namespaces_` so it outlives every namespace.
+    class KvRouteObserver final : public metadata::NamespaceObserver {
+       public:
+        explicit KvRouteObserver(MasterService& service) : service_(service) {}
+        void OnBeforeTearDown(const TenantId& tenant_id,
+                              const route::WriteGuard& guard) override {
+            service_.OnKvBeforeTearDown(tenant_id, guard);
+        }
+        void OnWriteRelease(const TenantId& tenant_id,
+                            const route::WriteGuard& guard) override {
+            service_.OnKvWriteRelease(tenant_id, guard);
+        }
+
+       private:
+        MasterService& service_;
+    };
+    KvRouteObserver kv_route_observer_{*this};
+
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable).
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id));
+                               : policy_->OnNamespaceCreated(tenant_id),
+            nullptr, &kv_route_observer_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1296,8 +1341,9 @@ class MasterService {
         const std::function<bool(const Replica&)>& pred_fn);
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata);
+    class MetadataAccessorRW;
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr);
 
@@ -1323,6 +1369,8 @@ class MasterService {
     void EvictManagedWeightMembersToCold(
         const WeightRevisionMetadata& metadata,
         const std::vector<std::string>& member_keys);
+    bool QueueManagedWeightMemberOffload(const WeightRevisionMetadata& metadata,
+                                         const std::string& member_key);
 
     void ReleaseLocalDiskUsage(std::span<const Replica> replicas);
     // How an erase is published to KV-event subscribers: as the object's
@@ -1345,10 +1393,8 @@ class MasterService {
     // its key, under that key's lock: the tasks in flight on it, its replicas'
     // resources and its KV events. The key stays held, so the caller may
     // publish a replacement.
-    void EraseMetadata(
-        metadata::Namespace& ns, const route::WriteGuard& hold,
-        EraseMode erase_mode,
-        const std::vector<std::string>& previous_media_hint = {});
+    void EraseMetadata(metadata::Namespace& ns, const route::WriteGuard& hold,
+                       EraseMode erase_mode = EraseMode::kFull);
     void FinalizeRemovedReplicasAfterDurable(
         const OpLogEntry& durable_entry,
         const std::vector<ReplicaID>& replica_ids);
@@ -1369,13 +1415,10 @@ class MasterService {
         const std::chrono::system_clock::time_point& ttl);
     struct StaleHandleCleanupPlan {
         std::vector<ReplicaID> removed_ids;
-        std::vector<Replica::Descriptor> remaining;
         bool would_invalidate{false};
     };
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
-        const ObjectMetadata& metadata,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
-        const;
+        const ObjectMetadata& metadata) const;
     StaleHandleCleanupPlan BuildStaleHandleCleanupPlan(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& is_stale) const;
@@ -1411,11 +1454,16 @@ class MasterService {
         std::chrono::system_clock::time_point now,
         const std::function<bool(const std::string& key)>& matches_key);
     static void ApplySoftPinMetricDelta(int metric_delta);
+    KVCacheEvictControl KindEvictControl(const ObjectMetadata& metadata) const {
+        return metadata.data_type == ObjectDataType::KVCACHE
+                   ? kv_cache_kind_policy_.ControlFor(metadata.kv_cache_kind)
+                   : KVCacheEvictControl::NORMAL;
+    }
     void ApplySoftPinEvaluation(
-        const ObjectMetadata& metadata,
+        const metadata::ObjectView& object,
         const ObjectMetadata::SoftPinEvaluation& result) const;
     bool IsSoftPinActive(
-        const ObjectMetadata& metadata,
+        const metadata::ObjectView& object,
         const std::chrono::system_clock::time_point& now) const;
     void CleanupExpiredSoftPins(
         const std::chrono::system_clock::time_point& now);
@@ -1424,16 +1472,12 @@ class MasterService {
 
     // Helper to clean up stale handles pointing to unmounted segments
     // or local_disk replicas whose owner client no longer retains resources.
-    bool CleanupStaleHandles(
-        const std::string& key, const TenantId& tenant_id,
-        ObjectMetadata& metadata, route::ObjectState& state,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients);
+    bool CleanupStaleHandles(MetadataAccessorRW& accessor);
     // Predicate form, so the owner-targeted LOCAL_DISK sweep can reuse the
     // accounting (promotion-task cancellation) instead of
     // duplicating it.
     bool CleanupStaleHandles(
-        const std::string& key, const TenantId& tenant_id,
-        ObjectMetadata& metadata, route::ObjectState& state,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& is_stale);
 
     // True when client_id currently has a LOCAL_DISK registration.
@@ -1454,7 +1498,6 @@ class MasterService {
                           bool* dfs_allocation_failed = nullptr)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
-    class MetadataAccessorRW;
     // Publishes a new object under the key `accessor` holds, which must hold
     // none.
     auto InsertMetadata(MetadataAccessorRW& accessor, const UUID& client_id,
@@ -1505,9 +1548,7 @@ class MasterService {
     // replica handles and, without the oplog, the object itself when none is
     // left. With the oplog the cleanup is only queued and the write is refused
     // with OBJECT_ALREADY_EXISTS.
-    auto CleanupStaleBeforeWrite(
-        const char* why, MetadataAccessorRW& accessor,
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients)
+    auto CleanupStaleBeforeWrite(const char* why, MetadataAccessorRW& accessor)
         -> tl::expected<void, ErrorCode>;
     // Runs a write's admission, which reports through its argument whether
     // DFS allocation itself ran out of capacity. Only then is the admission
@@ -1515,11 +1556,8 @@ class MasterService {
     // after one forced bucket eviction. Memory or NoF exhaustion is left to
     // the background eviction, so it cannot delete unrelated DFS data. Each
     // attempt takes the key afresh, since recovery evicts other keys.
-    auto AdmitWithDfsRecovery(
-        const ReplicateConfig& config,
-        const std::function<
-            tl::expected<std::vector<Replica::Descriptor>, ErrorCode>(
-                bool* dfs_allocation_failed)>& admit)
+    template <typename Admit>
+    auto AdmitWithDfsRecovery(const ReplicateConfig& config, const Admit& admit)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
     // The first step of an accessor that holds a key by name: drops the held
     // object's memory replicas whose segment is gone, and the object with them
@@ -1527,7 +1565,7 @@ class MasterService {
     void CleanupInvalidMemoryReplicas(MetadataAccessorRW& accessor);
 
     // Discards the namespace's expired processing replicas and expired tasks.
-    void DiscardExpiredProcessingReplicas(
+    uint64_t DiscardExpiredProcessingReplicas(
         const metadata::Namespace& ns,
         const std::chrono::system_clock::time_point& now);
     void FreeDfsReplicas(const std::string& key,
@@ -1564,12 +1602,11 @@ class MasterService {
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr);
 
-    // Cancels the offload task on `object_id`, releasing the source refcnt
-    // and dropping the task marker along with its mirrors. Returns false
+    // Cancels the offload task on `object_id`, dropping the task marker
+    // (releasing its source ReplicaPin) along with its mirrors. Returns false
     // without touching the task if any mirror has already been drained by a
     // store worker.
-    bool CancelQueuedOffloadTask(ObjectMetadata& metadata,
-                                 route::ObjectState& state,
+    bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
 
     struct GracefulUnmountDeadlineRecord {
@@ -1620,7 +1657,7 @@ class MasterService {
         }
     }
     void CancelPromotionTaskForRemovedReplicas(
-        ObjectMetadata& metadata, route::ObjectState& state,
+        MetadataAccessorRW& accessor,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
 
@@ -1629,15 +1666,16 @@ class MasterService {
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
     const bool allow_evict_soft_pinned_objects_;
+    const KVCacheKindPolicy kv_cache_kind_policy_;
 
     // Eviction related members
     std::atomic<bool> need_mem_eviction_{
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the
@@ -1654,6 +1692,8 @@ class MasterService {
     std::atomic<bool> eviction_running_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
+
+    SharedNvmeKvIdAllocator shared_kv_id_allocator_;
 
     // Task cleanup thread related members
     std::thread task_cleanup_thread_;
@@ -1681,18 +1721,17 @@ class MasterService {
         // Holds the key only while it holds an object, and leaves that object
         // as it is, without the invalid-replica cleanup: for a pass that acts
         // on what the object's own state says, such as an expiry sweep.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           AsIs)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, AsIs)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(service_->namespaces_.Lookup(object_id_.tenant_id)),
+              ns_(service_->namespaces_.Lookup(object_id.tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
-                                    : ns_->objects.Write(object_id_.user_key)) {
-        }
+                                    : ns_->objects.Write(object_id.user_key)) {}
 
         // Holds the key only while it holds an object.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id)
-            : MetadataAccessorRW(service, std::move(object_id), AsIs{}) {
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id)
+            : MetadataAccessorRW(service, object_id, AsIs{}) {
             // Invalid memory replicas go first, which may tear the object down.
             if (IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
@@ -1704,12 +1743,11 @@ class MasterService {
         };
         // Holds the key whether or not it holds an object, creating the
         // namespace if needed, so the caller can publish one under it.
-        MetadataAccessorRW(MasterService* service, ObjectIdentity object_id,
-                           CreateKey options)
+        MetadataAccessorRW(MasterService* service,
+                           const ObjectIdentity& object_id, CreateKey options)
             : service_(service),
-              object_id_(std::move(object_id)),
-              ns_(&service_->namespaces_.GetOrCreate(object_id_.tenant_id)),
-              guard_(ns_->objects.WriteKey(object_id_.user_key)) {
+              ns_(&service_->namespaces_.GetOrCreate(object_id.tenant_id)),
+              guard_(ns_->objects.WriteKey(object_id.user_key)) {
             if (options.cleanup_invalid && IsPublished()) {
                 service_->CleanupInvalidMemoryReplicas(*this);
             }
@@ -1724,7 +1762,6 @@ class MasterService {
         MetadataAccessorRW(MasterService* service, const TenantId& tenant_id,
                            const route::ObjectRef& ref)
             : service_(service),
-              object_id_{tenant_id, ref.key},
               ns_(service_->namespaces_.Lookup(tenant_id)),
               guard_(ns_ == nullptr ? std::optional<route::WriteGuard>()
                                     : ns_->objects.Write(ref)) {}
@@ -1750,11 +1787,19 @@ class MasterService {
             return IsPublished() && guard_->state().replication_task;
         }
 
-        const std::string& GetKey() const { return object_id_.user_key; }
-        // The tenant the object was resolved under.
-        const TenantId& GetTenantId() const { return object_id_.tenant_id; }
+        // The held key and its tenant; only while a key is held.
+        const std::string& GetKey() const { return guard_->key(); }
+        const TenantId& GetTenantId() const { return ns_->id(); }
         // The held publication; like `Get()`, only while one is held.
         route::ObjectRef GetRef() const { return guard_->ref(); }
+        // Bound read-only view of the held publication (only call when
+        // IsPublished()). Deleted on rvalues so a view cannot outlive a
+        // temporary accessor.
+        [[nodiscard]] metadata::ObjectView View() const& {
+            assert(IsPublished());
+            return ns_->View(*guard_);
+        }
+        metadata::ObjectView View() const&& = delete;
 
         // The namespace policy's say on the held key taking `bytes` more
         // memory, asked before it is allocated; zero bytes asks only whether
@@ -1793,13 +1838,8 @@ class MasterService {
 
         // Erases the held object and everything keyed to it; the key stays
         // held, so the caller may publish a replacement under it.
-        void Erase(const std::vector<std::string>& previous_media_hint = {}) {
-            Erase(EraseMode::kFull, previous_media_hint);
-        }
-        void Erase(EraseMode erase_mode,
-                   const std::vector<std::string>& previous_media_hint = {}) {
-            service_->EraseMetadata(*ns_, *guard_, erase_mode,
-                                    previous_media_hint);
+        void Erase(EraseMode erase_mode = EraseMode::kFull) {
+            service_->EraseMetadata(*ns_, *guard_, erase_mode);
         }
 
         void EraseFromProcessing() {
@@ -1816,7 +1856,6 @@ class MasterService {
 
        private:
         MasterService* service_;
-        ObjectIdentity object_id_;
         // Null when the namespace does not exist; a namespace stays put once
         // created, so the pointer outlives the guard.
         metadata::Namespace* ns_;
@@ -1830,11 +1869,14 @@ class MasterService {
         MetadataAccessorRO(const MasterService* service,
                            const TenantId& tenant_id,
                            const std::string& user_key)
-            : guard_(Hold(service->namespaces_.Lookup(tenant_id), user_key)) {}
+            : ns_(service->namespaces_.Lookup(tenant_id)),
+              guard_(Hold(ns_, user_key)) {}
         MetadataAccessorRO(const MasterService* service,
                            const ObjectIdentity& object_id)
             : MetadataAccessorRO(service, object_id.tenant_id,
                                  object_id.user_key) {}
+        MetadataAccessorRO(const MetadataAccessorRO&) = delete;
+        MetadataAccessorRO& operator=(const MetadataAccessorRO&) = delete;
 
         // Check if metadata exists
         bool Exists() const {
@@ -1844,9 +1886,23 @@ class MasterService {
         // Holds an object, whether or not a replica is still valid.
         bool IsPublished() const { return guard_.has_value(); }
 
+        route::Generation Generation() const { return guard_->generation(); }
+
         bool InProcessing() const {
             return IsPublished() && guard_->state().is_processing;
         }
+
+        // The held key and its tenant (only call when IsPublished() is true).
+        const std::string& GetKey() const { return guard_->key(); }
+        const TenantId& GetTenantId() const { return ns_->id(); }
+        // Bound read-only view of the held publication (only call when
+        // IsPublished()). Deleted on rvalues so a view cannot outlive a
+        // temporary accessor.
+        [[nodiscard]] metadata::ObjectView View() const& {
+            assert(IsPublished());
+            return ns_->View(*guard_);
+        }
+        metadata::ObjectView View() const&& = delete;
 
         // Get metadata (only call when Exists() is true)
         const ObjectMetadata& Get() const { return guard_->metadata(); }
@@ -1864,6 +1920,7 @@ class MasterService {
             return ns->objects.Read(user_key);
         }
 
+        const metadata::Namespace* ns_;
         std::optional<route::ReadGuard> guard_;
     };
 
@@ -1904,8 +1961,12 @@ class MasterService {
     };
 
     // What ExistKey answers for an object: whether it has a replica to read,
-    // granting it a read lease if it does and `grant_lease` is set.
-    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    // extending its read lease to `lease_deadline` when set.
+    bool ReadExistence(const ObjectMetadata& metadata,
+                       std::optional<std::chrono::system_clock::time_point>
+                           lease_deadline) const;
+    std::optional<std::chrono::system_clock::time_point> MakeReadLeaseDeadline(
+        bool grant_lease) const;
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
@@ -1919,22 +1980,11 @@ class MasterService {
 
     ViewVersionId view_version_;
 
-    // Client related members
-    mutable std::shared_mutex client_mutex_;
-    std::unordered_map<UUID, std::shared_ptr<ClientLivenessRecord>,
-                       boost::hash<UUID>>
-        client_liveness_records_;
-    std::unordered_set<UUID, boost::hash<UUID>>
-        ok_client_;  // client with ok status
-    std::unordered_map<UUID, std::string, boost::hash<UUID>> client_host_id_;
-    ClientOffboardingWorker client_offboarding_worker_{this};
-    void ClientMonitorFunc();
-    std::thread client_monitor_thread_;
-    std::atomic<bool> client_monitor_running_{false};
-    static constexpr uint64_t kClientMonitorSleepMs =
-        1000;  // 1000 ms sleep between client monitor checks
-    const int64_t client_active_ttl_sec_;
-    const int64_t client_suspicion_ttl_sec_;
+    // Client session plane, declared in dependency order so the registry is
+    // destroyed before the offboarding worker its listener feeds. Resource
+    // coordination is a session listener, not a session responsibility.
+    ClientOffboardingWorker client_offboarding_worker_;
+    ClientSessionRegistry client_sessions_;
     const std::chrono::seconds nof_heartbeat_interval_sec_;
     const std::chrono::milliseconds nof_heartbeat_probe_timeout_ms_;
     const uint32_t nof_heartbeat_failures_threshold_;
@@ -1964,12 +2014,6 @@ class MasterService {
 
     // if high availability features enabled
     const bool enable_ha_;
-
-    const bool enable_offload_;
-
-    // Offload-on-evict: defer disk offload to eviction time
-    // (config: offload_on_evict)
-    bool offload_on_evict_{false};
 
     // Promotion-on-hit: opt-in flag enabling LOCAL_DISK -> MEMORY promotion
     // when a Get observes a key with only LOCAL_DISK replicas.
@@ -2087,7 +2131,8 @@ class MasterService {
     // a different frozen bucket.
     std::mutex dfs_bucket_recovery_mutex_;
 
-    // Segment management
+    // Segment & LocalSSD management
+    const OffloadConfig offload_config_;
     SegmentManager segment_manager_;
     LocalSsdManager local_ssd_manager_;
     NoFSegmentManager nof_segment_manager_;
@@ -2153,84 +2198,138 @@ class MasterService {
     std::mutex discarded_replicas_mutex_;
     std::list<DiscardedReplicas> discarded_replicas_
         GUARDED_BY(discarded_replicas_mutex_);
-    size_t offloading_queue_limit_ = 50000;
 
     // Task manager
     ClientTaskManager task_manager_;
 
-    struct ActiveDrainTask {
-        UUID task_id;
+    struct DrainCandidate {
         TenantId tenant_id;
-        std::string key;
-        std::string source_segment;
-        std::string target_segment;
-        size_t bytes;
-        std::string unit_key;
+        route::ObjectRef object;
+        size_t source_index;
+        uint32_t failed_attempts{0};
+        std::chrono::steady_clock::time_point retry_at{};
+        bool blocked{false};
+        std::unique_ptr<std::unordered_set<std::string>> failed_targets{};
     };
 
+    struct ActiveDrainTask {
+        DrainCandidate candidate;
+        size_t bytes;
+        std::string target;
+    };
+
+    enum class DrainSourceState {
+        kPendingScan,
+        kAwaitingReclamation,
+        kExhausted,
+        kDrained,
+    };
+
+    struct DrainSourceProgress {
+        // Queued and active candidates keep the source in kPendingScan.
+        size_t outstanding{0};
+        DrainSourceState state{DrainSourceState::kPendingScan};
+        std::chrono::steady_clock::time_point verify_after{};
+        std::unordered_map<std::string, route::Generation> exhausted_attempts;
+    };
+
+    struct DrainPlan {
+        // Indexed by the source's position in CreateDrainJobRequest::segments.
+        std::vector<DrainSourceProgress> sources;
+        std::deque<DrainCandidate> ready;
+        std::deque<DrainCandidate> delayed;
+        uint64_t blocked_units{0};
+    };
+
+    enum class DrainStopReason { NONE, USER, TIMEOUT };
+
     struct DrainJob {
+        // Caller holds mutex.
+        QueryJobResponse ToResponse() const;
+
         mutable std::mutex mutex;
+        // Set without mutex so a long planning walk can observe a stop while
+        // the caller or deadline scheduler is waiting for the job lock.
+        std::atomic<DrainStopReason> stop_reason{DrainStopReason::NONE};
         UUID id;
         JobType type{JobType::DRAIN};
         JobStatus status{JobStatus::CREATED};
         CreateDrainJobRequest request;
+        std::optional<std::chrono::steady_clock::time_point> deadline;
         std::chrono::system_clock::time_point created_at;
         std::chrono::system_clock::time_point last_updated_at;
         std::string message;
         uint64_t succeeded_units{0};
         uint64_t failed_units{0};
-        uint64_t blocked_units{0};
         uint64_t migrated_bytes{0};
         std::unordered_map<UUID, ActiveDrainTask, boost::hash<UUID>>
             active_tasks;
-        std::unordered_set<std::string> completed_unit_keys;
-        std::unordered_map<std::string, uint32_t> retry_counts;
-        std::unordered_set<std::string> terminal_failed_unit_keys;
+        std::optional<DrainPlan> plan;
+    };
+
+    struct DrainMove {
+        std::string target;
+        size_t bytes;
     };
 
     static constexpr uint32_t kMaxDrainUnitRetries = 3;
+    static constexpr auto kDrainSourceVerificationInterval =
+        std::chrono::seconds(5);
 
+    static bool IsDrainJobTerminal(JobStatus status);
+    static bool DrainJobStopRequested(const DrainJob& job);
     tl::expected<void, ErrorCode> ValidateDrainRequestLocked(
         ScopedSegmentAccess& segment_access,
         const CreateDrainJobRequest& request);
+    tl::expected<UUID, ErrorCode> CreateMoveTaskInternal(
+        const std::string& key, const TenantId& tenant_id,
+        const std::string& source, const std::string& target,
+        bool retained_by_drain);
     void ProcessDrainJobs();
+    void ProcessDrainJobStop(DrainJob& job);
+    void HandleDrainJobTimeout(const std::weak_ptr<DrainJob>& job);
     void RefreshDrainJobTasks(DrainJob& job);
+    bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);
+    void DelayDrainCandidate(DrainPlan& plan, DrainCandidate candidate,
+                             bool blocked);
+    void RequestDrainTaskCancellation(DrainJob& job);
+    void FinishDrainJobCancellation(DrainJob& job);
     void ScheduleDrainJobTasks(DrainJob& job);
+    std::vector<bool> ScanDrainSources(
+        DrainJob& job, const std::vector<size_t>& source_indices);
     bool MaybeCompleteDrainJob(DrainJob& job);
+    tl::expected<DrainMove, ErrorCode> PlanDrainMove(
+        DrainCandidate& candidate, const CreateDrainJobRequest& request);
     std::optional<std::string> SelectDrainTargetForKey(
-        const ObjectMetadata& metadata, const std::string& source_segment,
-        const std::vector<std::string>& requested_targets);
-    std::string MakeDrainUnitKey(const TenantId& tenant_id,
-                                 const std::string& key,
-                                 const std::string& source_segment) const;
+        const std::vector<std::string>& existing_segments, size_t object_size,
+        const std::string& source_segment, const CreateDrainJobRequest& request,
+        const std::unordered_set<std::string>* failed_targets);
 
     std::thread job_dispatch_thread_;
     std::atomic<bool> job_dispatch_running_{false};
+    DeadlineScheduler<std::weak_ptr<DrainJob>> drain_job_deadline_scheduler_;
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
     std::mutex job_mutex_;
-    std::unordered_map<UUID, std::shared_ptr<DrainJob>, boost::hash<UUID>>
-        drain_jobs_ GUARDED_BY(job_mutex_);
+    std::map<UUID, std::shared_ptr<DrainJob>> drain_jobs_
+        GUARDED_BY(job_mutex_);
 
     std::unique_ptr<KvEventPublisher> kv_event_publisher_;
+    bool kv_events_enabled_{false};
 
     // RemoveAll holds no lock across its walk, so a concurrent commit can land
     // in a tenant or stripe it already passed. Publishing `cleared` from the
     // scan's own bookkeeping would then order it after that commit's `stored`
-    // and tell subscribers to drop a live object. Every
-    // announcement of a newly available object bumps its tenant's epoch, and a
-    // clear is published only if the epoch still matches the value read before
-    // the scan began. A racing commit therefore suppresses the
-    // clear instead of superseding it; subscribers fall back to the per-object
-    // `removed` stream, which is what they saw before `cleared` existed.
+    // and tell subscribers to drop a live object. Every announcement of a new
+    // or recovered tier bumps its tenant's atomic epoch before taking the
+    // publisher's queue lock, and `cleared` re-checks that epoch under the same
+    // queue lock before enqueuing.
     //
     // Slots are a fixed hashed array rather than a per-tenant map so the
     // structure cannot grow with tenant churn. A hash collision makes two
     // tenants share an epoch, which can only suppress a clear that was safe to
     // send — never publish one that was not.
     static constexpr size_t kKvTenantEpochSlots = 1024;
-    mutable std::mutex kv_tenant_epoch_mutex_;
-    std::array<uint64_t, kKvTenantEpochSlots> kv_tenant_epochs_
-        GUARDED_BY(kv_tenant_epoch_mutex_) = {};
+    std::array<std::atomic<uint64_t>, kKvTenantEpochSlots> kv_tenant_epochs_{};
     // Set from KvEventsEnabled() at construction. Kept separate so tests can
     // exercise the ordering rule without a live ZMQ publisher.
     bool kv_track_tenant_epochs_{false};
@@ -2243,84 +2342,62 @@ class MasterService {
     static size_t KvTenantEpochSlot(const std::string& tenant) {
         return std::hash<std::string>{}(tenant) % kKvTenantEpochSlots;
     }
-    // Called while the object's key lock is held, before the `stored` is
-    // enqueued, so any clear that observes the old epoch has not yet published.
     void BumpKvTenantEpoch(const std::string& tenant) {
         if (!kv_track_tenant_epochs_) {
             return;
         }
-        std::lock_guard<std::mutex> lock(kv_tenant_epoch_mutex_);
-        ++kv_tenant_epochs_[KvTenantEpochSlot(tenant)];
+        kv_tenant_epochs_[KvTenantEpochSlot(tenant)].fetch_add(
+            1, std::memory_order_acq_rel);
     }
-    uint64_t ReadKvTenantEpoch(const std::string& tenant) {
+    uint64_t ReadKvTenantEpoch(const std::string& tenant) const {
         if (!kv_track_tenant_epochs_) {
             return 0;
         }
-        std::lock_guard<std::mutex> lock(kv_tenant_epoch_mutex_);
-        return kv_tenant_epochs_[KvTenantEpochSlot(tenant)];
+        return kv_tenant_epochs_[KvTenantEpochSlot(tenant)].load(
+            std::memory_order_acquire);
     }
-    // A whole-array copy taken before a scan begins. The global RemoveAll does
-    // not know which tenants it will meet, and reading a tenant's epoch only
-    // once the scan reaches it is too late — see the call site.
     std::array<uint64_t, kKvTenantEpochSlots> SnapshotKvTenantEpochs(
-        bool needed) {
+        bool needed) const {
+        std::array<uint64_t, kKvTenantEpochSlots> snapshot{};
         if (!needed || !kv_track_tenant_epochs_) {
-            return {};
+            return snapshot;
         }
-        std::lock_guard<std::mutex> lock(kv_tenant_epoch_mutex_);
-        return kv_tenant_epochs_;
+        for (size_t i = 0; i < kKvTenantEpochSlots; ++i) {
+            snapshot[i] = kv_tenant_epochs_[i].load(std::memory_order_acquire);
+        }
+        return snapshot;
     }
-    // Re-reads the epoch and publishes under the same lock that guards the
-    // bump, so a commit cannot slip between the check and the enqueue.
     void PublishKvClearedIfEpochUnchanged(const TenantId& tenant_id,
                                           uint64_t expected_epoch);
 
-    // Gated snapshots for the call sites that capture a pre-mutation medium
-    // set. They run on hot metadata paths, so skip the VisitReplicas walk
-    // entirely when no publisher is listening.
-    std::vector<std::string> KvMediaSnapshot(const ObjectMetadata& metadata) {
-        return KvEventsEnabled() ? KvMediaForMetadata(metadata)
-                                 : std::vector<std::string>{};
-    }
-    std::vector<std::string> KvRemovalSnapshot(const ObjectMetadata& metadata) {
-        return KvEventsEnabled() ? KvMediaForRemoval(metadata)
-                                 : std::vector<std::string>{};
-    }
+    struct KvMediaMasks {
+        // COMPLETE replicas whose handles are still valid (eligible to be
+        // announced as `stored`).
+        uint8_t live{0};
+        // COMPLETE and pending REMOVED replicas still resident in `metadata`.
+        // Keep already-announced tiers until cleanup or durable finalization
+        // erases their records; REMOVED replicas cannot announce new tiers.
+        uint8_t retained{0};
+    };
 
     static KvEventConfig BuildKvEventConfig(const MasterServiceConfig& config);
-    static std::vector<std::string> KvMediaForMetadata(
-        const ObjectMetadata& metadata);
-    // Removal paths may run after replicas have transitioned to PROCESSING or
-    // REMOVED. Keep their former medium visible as a conservative hint even
-    // though only COMPLETE replicas count as currently available media.
-    static std::vector<std::string> KvMediaForRemoval(
-        const ObjectMetadata& metadata);
-    // The medium is derived from the object's full replica set, not from the
-    // replica type that triggered the commit, so no replica type is taken.
-    void PublishKvStored(const std::string& key, const ObjectMetadata& metadata,
-                         const TenantId& tenant_id);
-    void SyncKvObjectState(
-        const std::string& key, const ObjectMetadata& metadata,
-        const TenantId& tenant_id,
-        const std::vector<std::string>& previous_media_hint = {});
-    void PublishKvRemoved(
-        const std::string& key, const ObjectMetadata& metadata,
-        const TenantId& tenant_id,
-        const std::vector<std::string>& previous_media_hint = {});
-    // evicted_replica_count is the number of replicas the caller actually
-    // dropped. It is deliberately not a byte count: a zero-length object still
-    // needs its removal announced.
-    void PublishKvRemovedAfterEvict(const std::string& key,
-                                    size_t evicted_replica_count,
-                                    const std::string& medium,
-                                    const ObjectMetadata& metadata,
-                                    const TenantId& tenant_id);
+    static KvMediaMasks KvMediaMasksForMetadata(const ObjectMetadata& metadata);
+    void OnKvBeforeTearDown(const TenantId& tenant_id,
+                            const route::WriteGuard& guard);
+    void OnKvWriteRelease(const TenantId& tenant_id,
+                          const route::WriteGuard& guard);
     void PublishKvCleared(const TenantId& tenant_id);
 
     // OpLog publishing
     std::shared_ptr<HaKvBackend> batch_oplog_kv_backend_;
     std::unique_ptr<OpLogBatchStorage> batch_oplog_storage_;
     std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;
+    std::unique_ptr<BatchOpLogPruningWorker> batch_oplog_pruning_worker_;
+    // Serializes the pruning worker's pointer publication with asynchronous
+    // stop requests. The stop latch belongs to this service instance and is
+    // intentionally not cleared by a later worker Start().
+    std::mutex batch_oplog_pruning_mutex_;
+    bool batch_oplog_pruning_stop_requested_{false};
     BatchOpLogWriterFactory batch_oplog_writer_factory_;
 
     // OpLog publishing helpers
@@ -2348,22 +2425,52 @@ class MasterService {
         const std::string& tenant_id, const std::string& key,
         const std::string& payload, DurableFinalizeCallback callback);
 
-    // Standby-restored memory endpoints remain unreadable until the owning
-    // Client has successfully remounted them.
-    std::unordered_set<std::string> invalid_replica_endpoints_;
+    // Guarded by master_state_mutex_.
+    OrphanedSegments orphaned_segments_;
+    // Keeps the allocators behind restored NoF replicas alive. No remount
+    // adopts them, so they last until the next restore.
+    std::vector<std::shared_ptr<BufferAllocatorBase>> restored_nof_allocators_;
 
-    // Keep DummyBufferAllocator alive after standby restore.
-    // Key: transport_endpoint, Value: allocator.
-    std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>
-        standby_allocator_keepalive_;
-    std::vector<StandbySegmentInfo> standby_memory_segments_;
-    std::unordered_map<std::string, uint64_t> standby_accounted_memory_bytes_;
+    struct RemountSegmentPlan {
+        struct ReplicaTarget {
+            TenantId tenant_id;
+            route::ObjectRef object;
+            ReplicaID replica_id = 0;
+        };
 
-    ErrorCode ValidateStandbyRemountSegment(const Segment& segment) const;
+        Segment segment;
+        std::shared_ptr<BufferAllocatorBase> old_allocator;
+        bool expects_orphan = false;
+        std::vector<ReplicaTarget> targets;
+        std::vector<AllocatedBuffer::Descriptor> descriptors;
+        // Declared before `buffers` so unwinding destroys buffers (returning
+        // their allocations) before releasing the allocator.
+        std::shared_ptr<BufferAllocatorBase> restored_allocator;
+        std::vector<std::unique_ptr<AllocatedBuffer>> buffers;
+    };
+    enum class RemountPrepareStatus {
+        kAlreadyRemounted,
+        kCommittedFastPath,
+        kNeedsImport,
+    };
+    static ErrorCode ImportRemountAllocator(RemountSegmentPlan& plan,
+                                            BufferAllocatorType allocator_type);
+    // Phase 1 of ReMountSegment under shared master_state_mutex_: validates
+    // segments, finishes immediately for already-remounted or non-orphan
+    // clients, or populates `plans` with surviving standby descriptors for
+    // lock-free allocator import.
+    tl::expected<RemountPrepareStatus, ErrorCode> PrepareRemountPlans(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        ClientSessionRegistry::Registration& remount,
+        std::vector<RemountSegmentPlan>& plans);
+    // Phase 3 of ReMountSegment under exclusive master_state_mutex_: returns
+    // true once committed, or false if concurrent state changes require a
+    // retry from Phase 1.
+    tl::expected<bool, ErrorCode> CommitRemountPlans(
+        const std::vector<Segment>& segments,
+        ClientSessionRegistry::Registration& remount,
+        std::vector<RemountSegmentPlan>& plans);
 
-    // True while the replica sits on an endpoint in
-    // invalid_replica_endpoints_. The read path asks only this, never the set.
-    bool IsAwaitingRemount(const Replica& replica) const;
     bool TryGetReadableReplicaDescriptor(const Replica& replica,
                                          Replica::Descriptor& descriptor) const;
     std::vector<Replica::Descriptor> GetReadableReplicaDescriptors(
@@ -2373,14 +2480,12 @@ class MasterService {
     bool IsEvictableMemoryReplica(const Replica& replica) const;
 
     /**
-     * Appends a SEGMENT_MOUNT / SEGMENT_UNMOUNT entry without waiting for it
-     * to become durable. The local segment change has already happened and
-     * cannot be rolled back, so a failed append is only logged; nothing
-     * retries it.
+     * Commits a segment event using capacity reserved before the local change.
+     * Does not wait for durability; commit failures are returned to the caller.
      */
-    void PersistSegmentOpForHA(const char* why, OpType type,
-                               const std::string& key,
-                               const std::string& payload);
+    tl::expected<void, ErrorCode> PersistSegmentOpForHA(
+        const char* why, OrderedOpLogWriter::Reservation&& reservation,
+        const OpLogEntry& entry, DurableFinalizeCallback callback = nullptr);
 
     /**
      * Appends a REMOVE entry for the key, without waiting for it to become
