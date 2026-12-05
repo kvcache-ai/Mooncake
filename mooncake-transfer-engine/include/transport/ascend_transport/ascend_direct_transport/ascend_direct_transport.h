@@ -17,7 +17,6 @@
 #define ASCEND_DIRECT_TRANSPORT_H
 
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 #include <condition_variable>
@@ -42,6 +41,8 @@ class AscendDirectTransport : public Transport {
 
     ~AscendDirectTransport() override;
 
+    // In agent mode, bound callers use their current engine. Context-less
+    // callers resolve each local buffer from its registration.
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 
@@ -75,8 +76,7 @@ class AscendDirectTransport : public Transport {
    private:
     int allocateLocalSegmentID();
     int32_t resolveLocalEngine(const TransferRequest& request,
-                               const SegmentDesc* local_desc,
-                               std::optional<int32_t>& caller_engine) const;
+                               const SegmentDesc* local_desc) const;
 
     // Add one engine to segment desc
     int addEngineToSegmentDesc(int32_t device_id, aclrtContext context,

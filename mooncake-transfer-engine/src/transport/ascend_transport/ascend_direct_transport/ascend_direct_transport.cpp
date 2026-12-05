@@ -43,16 +43,33 @@ bool ValidLocalMemoryRange(uintptr_t address, size_t length) {
            length <= std::numeric_limits<uintptr_t>::max() - address;
 }
 
-// Avoid aclrtGetDevice on a thread with no context. Registration routing can
-// still select an engine for such background submitters.
-int32_t CurrentEngineIfBound() {
+constexpr int32_t kNoBoundContext = -1;
+constexpr int32_t kDeviceQueryFailed = -2;
+
+int32_t ResolveCurrentEngineId(bool agent_mode) {
+    if (!agent_mode) return 0;
+    // A context-less background submitter can use registration routing without
+    // calling aclrtGetDevice, which would report an error for this normal case.
     aclrtContext context = nullptr;
     if (aclrtGetCurrentContext(&context) != ACL_ERROR_NONE ||
         context == nullptr) {
-        return -1;
+        return kNoBoundContext;
     }
     int32_t device = -1;
-    return aclrtGetDevice(&device) == ACL_ERROR_NONE ? device : -1;
+    if (aclrtGetDevice(&device) != ACL_ERROR_NONE) {
+        LOG(ERROR) << "aclrtGetDevice failed, errmsg: " << aclGetRecentErrMsg();
+        return kDeviceQueryFailed;
+    }
+    return device;
+}
+
+Status LocalEngineResolutionError(int32_t caller_engine) {
+    if (caller_engine == kDeviceQueryFailed) {
+        const char* detail = aclGetRecentErrMsg();
+        return Status::Context(std::string("aclrtGetDevice failed") +
+                               (detail ? ": " + std::string(detail) : ""));
+    }
+    return Status::Context("Cannot resolve Ascend local memory engine");
 }
 
 int ResolveAscendMemType(const std::string& location, void* addr,
@@ -287,51 +304,35 @@ int AscendDirectTransport::allocateLocalSegmentID() {
 }
 
 int32_t AscendDirectTransport::resolveLocalEngine(
-    const TransferRequest& request, const SegmentDesc* local_desc,
-    std::optional<int32_t>& caller_engine) const {
-    // A non-agent transport has one engine, regardless of its ACL device id.
-    if (!agent_mode_) return 0;
+    const TransferRequest& request, const SegmentDesc* local_desc) const {
     const auto address = reinterpret_cast<uintptr_t>(request.source);
-    if (!ValidLocalMemoryRange(address, request.length)) return -1;
+    if (local_desc == nullptr ||
+        !ValidLocalMemoryRange(address, request.length)) {
+        return -1;
+    }
     const auto valid_engine = [this](int32_t engine) {
         return engine >= 0 &&
                static_cast<size_t>(engine) < local_engine_contexts_.size();
     };
-    if (local_desc != nullptr) {
-        const auto& buffers = local_desc->buffers;
-        const auto& index = local_desc->buffer_range_index;
-        if (!index.overlaps() && index.size() == buffers.size()) {
-            const int found = index.findCovering(address, request.length);
-            if (found >= 0) {
-                const int32_t engine = buffers[found].device_id;
-                return valid_engine(engine) ? engine : -1;
-            }
-        }
-
-        bool overlaps = false;
-        for (const auto& buffer : buffers) {
-            // Duplicate aliases and nested ranges cannot use findCovering.
-            // Match RDMA's original-order scan and use the first valid engine.
-            if (bufferCoversRange(buffer.addr, buffer.length, address,
-                                  request.length)) {
-                if (valid_engine(buffer.device_id)) return buffer.device_id;
-                overlaps = true;
-            } else if (buffer.length != 0) {
-                overlaps |= address >= buffer.addr
-                                ? address - buffer.addr < buffer.length
-                                : buffer.addr - address < request.length;
-            }
-        }
-        // A partial overlap or an unusable covering record is not an unknown
-        // buffer. Do not route a cross-registration span through caller TLS.
-        if (overlaps) return -1;
+    const auto& buffers = local_desc->buffers;
+    const auto& index = local_desc->buffer_range_index;
+    if (!index.overlaps() && index.size() == buffers.size()) {
+        const int found = index.findCovering(address, request.length);
+        if (found < 0) return -1;
+        const int32_t engine = buffers[found].device_id;
+        return valid_engine(engine) ? engine : -1;
     }
 
-    // Preserve the legacy caller-context contract only for unknown ranges.
-    // Cache negative results as well, and never share this cache across
-    // submits.
-    if (!caller_engine.has_value()) caller_engine = CurrentEngineIfBound();
-    return valid_engine(*caller_engine) ? *caller_engine : -1;
+    // Duplicate aliases and nested ranges cannot use findCovering. Match
+    // RDMA's original-order scan and use the first valid covering engine.
+    for (const auto& buffer : buffers) {
+        if (bufferCoversRange(buffer.addr, buffer.length, address,
+                              request.length) &&
+            valid_engine(buffer.device_id)) {
+            return buffer.device_id;
+        }
+    }
+    return -1;
 }
 
 Status AscendDirectTransport::submitTransfer(
@@ -346,22 +347,24 @@ Status AscendDirectTransport::submitTransfer(
             std::to_string(batch_id));
     }
 
-    // Copy only the shared_ptr under the metadata lock. All requests in this
-    // submit use the same immutable snapshot, without another routing table.
-    const auto local_desc =
-        agent_mode_ ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
-                    : std::shared_ptr<SegmentDesc>{};
-    // Preflight every local range before publishing any task in this batch.
+    const int32_t current_engine_id = ResolveCurrentEngineId(agent_mode_);
     std::vector<int32_t> engine_ids;
-    engine_ids.reserve(entries.size());
-    std::optional<int32_t> caller_engine;
-    for (const auto& request : entries) {
-        const int32_t engine =
-            resolveLocalEngine(request, local_desc.get(), caller_engine);
-        if (engine < 0) {
-            return Status::Context("Cannot resolve Ascend local memory engine");
+    if (current_engine_id == kNoBoundContext && !entries.empty()) {
+        // Only context-less submitters need metadata. Preflight every range
+        // against one immutable snapshot before publishing any task.
+        const auto local_desc =
+            metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID);
+        engine_ids.reserve(entries.size());
+        for (const auto& request : entries) {
+            const int32_t engine =
+                resolveLocalEngine(request, local_desc.get());
+            if (engine < 0) {
+                return LocalEngineResolutionError(current_engine_id);
+            }
+            engine_ids.push_back(engine);
         }
-        engine_ids.push_back(engine);
+    } else if (current_engine_id < 0) {
+        return LocalEngineResolutionError(current_engine_id);
     }
 
     auto cur_task_size = batch_desc.task_list.size();
@@ -375,7 +378,10 @@ Status AscendDirectTransport::submitTransfer(
         ++cur_task_size;
         task.total_bytes = request.length;
         Slice* slice = getSliceCache().allocate();
-        InitializeSlice(request, engine_ids[request_index++], &task, slice);
+        const int32_t engine = current_engine_id >= 0
+                                   ? current_engine_id
+                                   : engine_ids[request_index++];
+        InitializeSlice(request, engine, &task, slice);
         task.slice_list.push_back(slice);
         __sync_fetch_and_add(&task.slice_count, 1);
         slice_list.push_back(slice);
@@ -388,11 +394,14 @@ Status AscendDirectTransport::submitTransfer(
 
 Status AscendDirectTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
+    const int32_t current_engine_id = ResolveCurrentEngineId(agent_mode_);
+    const bool route_by_registration =
+        current_engine_id == kNoBoundContext && !task_list.empty();
     const auto local_desc =
-        agent_mode_ ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
-                    : std::shared_ptr<SegmentDesc>{};
-    std::optional<int32_t> caller_engine;
-    bool routing_failed = false;
+        route_by_registration
+            ? metadata_->getCachedSegmentDescByID(LOCAL_SEGMENT_ID)
+            : std::shared_ptr<SegmentDesc>{};
+    bool routing_failed = current_engine_id < 0 && !route_by_registration;
     std::vector<Slice*> slice_list;
     slice_list.reserve(task_list.size());
 
@@ -404,7 +413,9 @@ Status AscendDirectTransport::submitTransferTask(
         task.total_bytes = request.length;
         Slice* slice = getSliceCache().allocate();
         const int32_t engine =
-            resolveLocalEngine(request, local_desc.get(), caller_engine);
+            route_by_registration
+                ? resolveLocalEngine(request, local_desc.get())
+                : current_engine_id;
         routing_failed |= engine < 0;
         InitializeSlice(request, engine, &task, slice);
         task.slice_list.push_back(slice);
@@ -416,7 +427,7 @@ Status AscendDirectTransport::submitTransferTask(
         // MultiTransport already published these tasks. Attach every slice
         // before completing any, so rejected tasks cannot look successful.
         for (auto* slice : slice_list) slice->markFailed();
-        return Status::Context("Cannot resolve Ascend local memory engine");
+        return LocalEngineResolutionError(current_engine_id);
     }
 
     if (dispatcher_) {

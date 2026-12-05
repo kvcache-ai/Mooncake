@@ -1722,10 +1722,13 @@ TEST_F(AscendDirectTransportTest,
               0);
     initTestData(kTransferBufSize);
 
+    const auto saved_context = g_context;
+    g_context = nullptr;
     g_get_device_result = 1;
     auto result = runLocalCopy(transport.get(), test_buffer_src_,
                                test_buffer_dst_, kTransferBufSize);
     g_get_device_result = ACL_ERROR_NONE;
+    g_context = saved_context;
     ASSERT_TRUE(result.finished);
     EXPECT_FALSE(result.failed)
         << "Registered local memory must route without aclrtGetDevice";
@@ -1734,7 +1737,7 @@ TEST_F(AscendDirectTransportTest,
 }
 
 // The local buffer in READ is the destination; in WRITE it is the source.
-// Both submission APIs must route it independently of the submitter's context.
+// Both submission APIs must route it when the submitter has no context.
 TEST_F(AscendDirectTransportTest, RegisteredHostBatchFromFreshWorker) {
     for (bool roce : {false, true}) {
         if (roce)
@@ -1778,10 +1781,16 @@ TEST_F(AscendDirectTransportTest, RegisteredHostBatchFromFreshWorker) {
                         1;  // would fail the old submission path
                     const int context_calls = g_thread_get_context_call_count;
                     const int device_calls = g_thread_get_device_call_count;
-                    ASSERT_TRUE(submitRoutingRequests(transport.get(), batch_id,
-                                                      requests, task_entry)
-                                    .ok());
-                    EXPECT_EQ(g_thread_get_context_call_count, context_calls);
+                    ::testing::internal::CaptureStderr();
+                    const auto status = submitRoutingRequests(
+                        transport.get(), batch_id, requests, task_entry);
+                    const auto log = ::testing::internal::GetCapturedStderr();
+                    ASSERT_TRUE(status.ok()) << status.message();
+                    EXPECT_EQ(log.find("aclrtGetDevice failed"),
+                              std::string::npos)
+                        << log;
+                    EXPECT_EQ(g_thread_get_context_call_count - context_calls,
+                              1);
                     EXPECT_EQ(g_thread_get_device_call_count, device_calls);
                     const auto result = waitForTransfer(
                         transport.get(), batch_id, requests.size());
@@ -1801,7 +1810,7 @@ TEST_F(AscendDirectTransportTest, RegisteredHostBatchFromFreshWorker) {
     }
 }
 
-TEST_F(AscendDirectTransportTest, MetadataRoutesMixedBatchWithoutCallerLookup) {
+TEST_F(AscendDirectTransportTest, FallbackRoutesMixedBatchWithoutDeviceLookup) {
     for (bool task_entry : {false, true}) {
         SCOPED_TRACE(task_entry ? "task API" : "batch API");
         globalConfig().ascend_standalone_single_segment = true;
@@ -1837,10 +1846,11 @@ TEST_F(AscendDirectTransportTest, MetadataRoutesMixedBatchWithoutCallerLookup) {
         requests[1].opcode = Transport::TransferRequest::READ;
         const auto batch_id = transport->allocateBatchID(2 * requests.size());
         size_t task_count = 0;
-        // Metadata routes covered buffers independently of caller context,
+        // Context-less submits route each registered buffer independently,
         // including repeated submissions under the same BatchID.
         for (int caller : {0, 2}) {
             ASSERT_EQ(aclrtSetDevice(caller), ACL_ERROR_NONE);
+            g_context = nullptr;
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 g_transfer_devices.clear();
@@ -1850,9 +1860,9 @@ TEST_F(AscendDirectTransportTest, MetadataRoutesMixedBatchWithoutCallerLookup) {
             ASSERT_TRUE(submitRoutingRequests(transport.get(), batch_id,
                                               requests, task_entry)
                             .ok());
-            EXPECT_EQ(g_thread_get_context_call_count - context_calls, 0);
+            EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
             EXPECT_EQ(g_thread_get_device_call_count - device_calls, 0);
-            EXPECT_EQ(g_context, ContextForDevice(caller));
+            EXPECT_EQ(g_context, nullptr);
             task_count += requests.size();
             const auto result =
                 waitForTransfer(transport.get(), batch_id, task_count);
@@ -1923,7 +1933,7 @@ TEST_F(AscendDirectTransportTest, UntrackedHostBuffersShareCallerLookup) {
     }
 }
 
-TEST_F(AscendDirectTransportTest, RegisteredRangesIgnoreCallerAclFailures) {
+TEST_F(AscendDirectTransportTest, RegisteredRangesHandleAbsentCallerContext) {
     for (bool task_entry : {false, true}) {
         globalConfig().ascend_standalone_single_segment = true;
         auto transport = createRoutingTransport();
@@ -1947,7 +1957,7 @@ TEST_F(AscendDirectTransportTest, RegisteredRangesIgnoreCallerAclFailures) {
             request.target_offset = 0x10000;
             request.length = kTransferBufSize;
         }
-        for (int failure : {0, 1, 2}) {
+        for (int failure : {0, 1}) {
             const auto batch_id = transport->allocateBatchID(requests.size());
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
@@ -1956,16 +1966,15 @@ TEST_F(AscendDirectTransportTest, RegisteredRangesIgnoreCallerAclFailures) {
             std::thread worker([&] {
                 SCOPED_TRACE(task_entry ? "task API" : "batch API");
                 SCOPED_TRACE(failure);
-                // Null context, context query error, or device query error.
+                // ACL may report an unbound thread as null or a query error.
                 if (failure == 0) g_context = nullptr;
                 if (failure == 1) g_get_context_result = 1;
-                if (failure == 2) g_get_device_result = 1;
                 const int context_calls = g_thread_get_context_call_count;
                 const int device_calls = g_thread_get_device_call_count;
                 ASSERT_TRUE(submitRoutingRequests(transport.get(), batch_id,
                                                   requests, task_entry)
                                 .ok());
-                EXPECT_EQ(g_thread_get_context_call_count - context_calls, 0);
+                EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
                 EXPECT_EQ(g_thread_get_device_call_count - device_calls, 0);
                 const auto result =
                     waitForTransfer(transport.get(), batch_id, requests.size());
@@ -2001,7 +2010,9 @@ TEST_F(AscendDirectTransportTest, MetadataRejectsInvalidSpansBeforeDispatch) {
         ASSERT_EQ(
             transport->registerLocalMemory(second, 0x1000, "cpu:0", true, true),
             0);
-        ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
+        addRemoteSegment(transport->meta(),
+                         {1, "remote_server", "192.168.1.200", 40000});
+        g_context = nullptr;
         struct InvalidSpan {
             void* address;
             size_t length;
@@ -2016,22 +2027,32 @@ TEST_F(AscendDirectTransportTest, MetadataRejectsInvalidSpansBeforeDispatch) {
         };
         for (const auto& span : spans) {
             SCOPED_TRACE(task_entry ? "task API" : "batch API");
-            const auto batch_id = transport->allocateBatchID(1);
-            std::vector<Transport::TransferRequest> requests(1);
-            requests[0].source = span.address;
-            requests[0].length = span.length;
+            const auto batch_id = transport->allocateBatchID(2);
+            std::vector<Transport::TransferRequest> requests(2);
+            for (auto& request : requests) {
+                request.source = first;
+                request.length = kTransferBufSize;
+                request.opcode = Transport::TransferRequest::WRITE;
+                request.target_id = 1;
+                request.target_offset = 0x10000;
+            }
+            // A valid first request must not hide an invalid later span.
+            requests[1].source = span.address;
+            requests[1].length = span.length;
             const int context_calls = g_thread_get_context_call_count;
             const int device_calls = g_thread_get_device_call_count;
             EXPECT_FALSE(submitRoutingRequests(transport.get(), batch_id,
                                                requests, task_entry)
                              .ok());
-            EXPECT_EQ(g_thread_get_context_call_count, context_calls);
+            EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
             EXPECT_EQ(g_thread_get_device_call_count, device_calls);
             if (task_entry) {
-                Transport::TransferStatus status;
-                ASSERT_TRUE(
-                    transport->getTransferStatus(batch_id, 0, status).ok());
-                EXPECT_EQ(status.s, Transport::FAILED);
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    Transport::TransferStatus status;
+                    ASSERT_TRUE(
+                        transport->getTransferStatus(batch_id, i, status).ok());
+                    EXPECT_EQ(status.s, Transport::FAILED);
+                }
             } else {
                 EXPECT_TRUE(Transport::toBatchDesc(batch_id).task_list.empty());
             }
@@ -2045,6 +2066,7 @@ TEST_F(AscendDirectTransportTest, MetadataRejectsInvalidEngineIds) {
     for (bool task_entry : {false, true}) {
         auto transport = createRoutingTransport();
         ASSERT_NE(transport, nullptr);
+        g_context = nullptr;
         for (int engine : {-1, 4}) {
             TransferMetadata::BufferDesc buffer{};
             buffer.addr = reinterpret_cast<uintptr_t>(test_buffer_src_);
@@ -2060,7 +2082,7 @@ TEST_F(AscendDirectTransportTest, MetadataRejectsInvalidEngineIds) {
             EXPECT_FALSE(submitRoutingRequests(transport.get(), batch_id,
                                                requests, task_entry)
                              .ok());
-            EXPECT_EQ(g_thread_get_context_call_count, context_calls);
+            EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
             if (task_entry) {
                 Transport::TransferStatus status;
                 ASSERT_TRUE(
@@ -2091,10 +2113,13 @@ TEST_F(AscendDirectTransportTest, MetadataScansNestedRegistrationRanges) {
                     ->buffer_range_index.overlaps());
     addRemoteSegment(transport->meta(),
                      {1, "remote_server", "192.168.1.200", 40000});
+    const auto saved_context = g_context;
+    g_context = nullptr;
     g_get_device_result = 1;
     const auto result = runRemoteTransfer(
         transport.get(), test_buffer_src_ + 0x140, 1, 0x10000, 0x200);
     g_get_device_result = ACL_ERROR_NONE;
+    g_context = saved_context;
     EXPECT_TRUE(result.finished);
     EXPECT_FALSE(result.failed);
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -2102,11 +2127,17 @@ TEST_F(AscendDirectTransportTest, MetadataScansNestedRegistrationRanges) {
     EXPECT_EQ(g_transfer_devices.back(), 3);
 }
 
-TEST_F(AscendDirectTransportTest, MetadataSnapshotIsScopedToOneSubmit) {
+TEST_F(AscendDirectTransportTest, FallbackRefreshesMetadataOnNextSubmit) {
     for (bool task_entry : {false, true}) {
         setenv("MC_ASCEND_BUFFER_POOL", "4:8", 1);
         auto transport = createRoutingTransport();
         ASSERT_NE(transport, nullptr);
+        ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+        for (void* buffer : {test_buffer_src_, test_buffer_dst_}) {
+            ASSERT_EQ(transport->registerLocalMemory(buffer, kRegisterMemSize,
+                                                     "cpu:0", true, true),
+                      0);
+        }
         addRemoteSegment(transport->meta(),
                          {1, "remote_server", "192.168.1.200", 40000});
         std::vector<Transport::TransferRequest> requests(2);
@@ -2118,80 +2149,213 @@ TEST_F(AscendDirectTransportTest, MetadataSnapshotIsScopedToOneSubmit) {
         }
         requests[0].source = test_buffer_src_;
         requests[1].source = test_buffer_dst_;
-        const auto batch_id = transport->allocateBatchID(requests.size());
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_transfer_devices.clear();
-        }
-        mock_acl::arm_get_current_context_block();
-        std::thread worker([&] {
-            ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+        const auto batch_id = transport->allocateBatchID(2 * requests.size());
+        for (size_t submit = 0; submit < 2; ++submit) {
+            g_context = nullptr;
             const int context_calls = g_thread_get_context_call_count;
+            const int device_calls = g_thread_get_device_call_count;
             ASSERT_TRUE(submitRoutingRequests(transport.get(), batch_id,
                                               requests, task_entry)
                             .ok());
             EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
-            const auto result =
-                waitForTransfer(transport.get(), batch_id, requests.size());
-            EXPECT_TRUE(result.finished);
+            EXPECT_EQ(g_thread_get_device_call_count, device_calls);
+            const auto result = waitForTransfer(transport.get(), batch_id,
+                                                (submit + 1) * requests.size());
+            ASSERT_TRUE(result.finished);
             EXPECT_FALSE(result.failed);
-        });
-        const bool entered = mock_acl::wait_get_current_context_entered();
-        if (entered) {
-            // The worker already acquired its empty snapshot. Publishing a
-            // new registration must not change the remaining request's view.
-            EXPECT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
-            EXPECT_EQ(
-                transport->registerLocalMemory(
-                    test_buffer_dst_, kRegisterMemSize, "cpu:0", true, true),
-                0);
-        }
-        mock_acl::release_get_current_context_block();
-        worker.join();
-        ASSERT_TRUE(entered);
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            EXPECT_EQ(g_transfer_devices, (std::vector<int>{3}));
-            g_transfer_devices.clear();
+            auto& batch = Transport::toBatchDesc(batch_id);
+            EXPECT_EQ(batch.task_list[submit * 2]
+                          .slice_list[0]
+                          ->ascend_direct.engine_id,
+                      3);
+            EXPECT_EQ(batch.task_list[submit * 2 + 1]
+                          .slice_list[0]
+                          ->ascend_direct.engine_id,
+                      submit == 0 ? 3 : 1);
+            if (submit == 0) {
+                // The next submit under the same BatchID must see the new
+                // registration instead of retaining an earlier snapshot.
+                ASSERT_EQ(
+                    transport->unregisterLocalMemory(test_buffer_dst_, true),
+                    0);
+                ASSERT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
+                ASSERT_EQ(transport->registerLocalMemory(test_buffer_dst_,
+                                                         kRegisterMemSize,
+                                                         "cpu:0", true, true),
+                          0);
+            }
         }
         EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
-        // A later submit sees the new metadata even though the caller still
-        // selects engine 3. A registered pool buffer follows its descriptor.
-        ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
-        const auto next_batch = transport->allocateBatchID(1);
-        std::vector<Transport::TransferRequest> next_requests{requests[1]};
-        const int context_calls = g_thread_get_context_call_count;
-        ASSERT_TRUE(submitRoutingRequests(transport.get(), next_batch,
-                                          next_requests, task_entry)
-                        .ok());
-        EXPECT_EQ(g_thread_get_context_call_count, context_calls);
-        const auto result = waitForTransfer(transport.get(), next_batch);
-        EXPECT_TRUE(result.finished);
-        EXPECT_FALSE(result.failed);
-        EXPECT_TRUE(transport->freeBatchID(next_batch).ok());
-        std::lock_guard<std::mutex> lock(g_mutex);
-        EXPECT_EQ(g_transfer_devices, (std::vector<int>{1}));
     }
 }
 
-TEST_F(AscendDirectTransportTest, RegisteredHostOverridesWrongWorkerContext) {
-    auto transport = createRoutingTransport();
-    ASSERT_NE(transport, nullptr);
-    ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
-    ASSERT_EQ(transport->registerLocalMemory(test_buffer_src_, kRegisterMemSize,
-                                             "cpu:0", true, true),
-              0);
-    addRemoteSegment(transport->meta(),
-                     {1, "remote_server", "192.168.1.200", 40000});
-    ASSERT_EQ(aclrtSetDevice(0), ACL_ERROR_NONE);
-    const auto result = runRemoteTransfer(transport.get(), test_buffer_src_, 1,
-                                          0x10000, kTransferBufSize);
-    EXPECT_TRUE(result.finished);
-    EXPECT_FALSE(result.failed);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    ASSERT_FALSE(g_transfer_devices.empty());
-    EXPECT_EQ(g_transfer_devices.back(), 3);
-    EXPECT_EQ(g_context, ContextForDevice(0));
+TEST_F(AscendDirectTransportTest, BoundContextBatchKeepsCallerEngine) {
+    for (bool task_entry : {false, true}) {
+        auto transport = createRoutingTransport();
+        ASSERT_NE(transport, nullptr);
+        ASSERT_EQ(aclrtSetDevice(3), ACL_ERROR_NONE);
+        ASSERT_EQ(transport->registerLocalMemory(
+                      test_buffer_src_, kRegisterMemSize, "cpu:0", true, true),
+                  0);
+        ASSERT_EQ(aclrtSetDevice(1), ACL_ERROR_NONE);
+        ASSERT_EQ(transport->registerLocalMemory(
+                      test_buffer_dst_, kRegisterMemSize, "cpu:0", true, true),
+                  0);
+        addRemoteSegment(transport->meta(),
+                         {1, "remote_server", "192.168.1.200", 40000});
+        std::vector<Transport::TransferRequest> requests(8);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            requests[i].source =
+                i % 2 == 0 ? test_buffer_src_ : test_buffer_dst_;
+            requests[i].opcode = Transport::TransferRequest::WRITE;
+            requests[i].target_id = 1;
+            requests[i].target_offset = 0x10000;
+            requests[i].length = kTransferBufSize;
+        }
+        // Each submit keeps the caller-selected engine, even when registered
+        // ranges name other engines. Caller lookups do not scale with the
+        // batch.
+        const auto batch_id = transport->allocateBatchID(2 * requests.size());
+        size_t task_count = 0;
+        for (int caller : {0, 2}) {
+            ASSERT_EQ(aclrtSetDevice(caller), ACL_ERROR_NONE);
+            const int context_calls = g_thread_get_context_call_count;
+            const int device_calls = g_thread_get_device_call_count;
+            ASSERT_TRUE(submitRoutingRequests(transport.get(), batch_id,
+                                              requests, task_entry)
+                            .ok());
+            EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
+            EXPECT_EQ(g_thread_get_device_call_count - device_calls, 1);
+            task_count += requests.size();
+            const auto result =
+                waitForTransfer(transport.get(), batch_id, task_count);
+            ASSERT_TRUE(result.finished);
+            EXPECT_FALSE(result.failed);
+            auto& batch = Transport::toBatchDesc(batch_id);
+            for (size_t i = task_count - requests.size(); i < task_count; ++i) {
+                ASSERT_EQ(batch.task_list[i].slice_list.size(), 1);
+                EXPECT_EQ(
+                    batch.task_list[i].slice_list[0]->ascend_direct.engine_id,
+                    caller);
+            }
+            EXPECT_EQ(g_context, ContextForDevice(caller));
+        }
+        EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
+    }
+}
+
+TEST_F(AscendDirectTransportTest, BoundContextDeviceQueryFailureRejectsSubmit) {
+    for (bool task_entry : {false, true}) {
+        auto transport = createRoutingTransport();
+        ASSERT_NE(transport, nullptr);
+        ASSERT_EQ(transport->registerLocalMemory(
+                      test_buffer_src_, kRegisterMemSize, "cpu:0", true, true),
+                  0);
+        addRemoteSegment(transport->meta(),
+                         {1, "remote_server", "192.168.1.200", 40000});
+        const auto batch_id = transport->allocateBatchID(2);
+        std::vector<Transport::TransferRequest> requests(2);
+        for (auto& request : requests) {
+            request.source = test_buffer_src_;
+            request.opcode = Transport::TransferRequest::WRITE;
+            request.target_id = 1;
+            request.target_offset = 0x10000;
+            request.length = kTransferBufSize;
+        }
+        g_get_device_result = 1;
+        const int context_calls = g_thread_get_context_call_count;
+        const int device_calls = g_thread_get_device_call_count;
+        ::testing::internal::CaptureStderr();
+        const auto status = submitRoutingRequests(transport.get(), batch_id,
+                                                  requests, task_entry);
+        const auto log = ::testing::internal::GetCapturedStderr();
+        g_get_device_result = ACL_ERROR_NONE;
+        EXPECT_NE(log.find("aclrtGetDevice failed"), std::string::npos) << log;
+        EXPECT_NE(log.find("mock acl error message"), std::string::npos) << log;
+        if (status.ok()) {
+            const auto result =
+                waitForTransfer(transport.get(), batch_id, requests.size());
+            EXPECT_TRUE(result.finished);
+        }
+        EXPECT_FALSE(status.ok());
+        EXPECT_EQ(status.code(), Status::Code::kContext);
+        EXPECT_NE(status.message().find("aclrtGetDevice failed"),
+                  std::string_view::npos);
+        EXPECT_NE(status.message().find("mock acl error message"),
+                  std::string_view::npos);
+        EXPECT_EQ(g_thread_get_context_call_count - context_calls, 1);
+        EXPECT_EQ(g_thread_get_device_call_count - device_calls, 1);
+        if (task_entry) {
+            for (size_t i = 0; i < requests.size(); ++i) {
+                Transport::TransferStatus task_status;
+                ASSERT_TRUE(
+                    transport->getTransferStatus(batch_id, i, task_status)
+                        .ok());
+                EXPECT_EQ(task_status.s, Transport::FAILED);
+            }
+        } else {
+            EXPECT_TRUE(Transport::toBatchDesc(batch_id).task_list.empty());
+        }
+        EXPECT_EQ(adxl_mock::get_transfer_count(), 0);
+        EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
+    }
+}
+
+TEST_F(AscendDirectTransportTest, EmbeddedSubmitSkipsCallerAclLookup) {
+    for (bool task_entry : {false, true}) {
+        auto transport = createTransport();
+        ASSERT_NE(transport, nullptr);
+        ASSERT_EQ(transport->registerLocalMemory(
+                      test_buffer_src_, kRegisterMemSize, "cpu:0", true, true),
+                  0);
+        addRemoteSegment(transport->meta(),
+                         {1, "remote_server", "192.168.1.200", 40000});
+        std::vector<Transport::TransferRequest> requests(2);
+        for (auto& request : requests) {
+            request.source = test_buffer_src_;
+            request.opcode = Transport::TransferRequest::WRITE;
+            request.target_id = 1;
+            request.target_offset = 0x10000;
+            request.length = kTransferBufSize;
+        }
+        const auto batch_id = transport->allocateBatchID(requests.size());
+        g_get_context_result = 1;
+        g_get_device_result = 1;
+        const int context_calls = g_thread_get_context_call_count;
+        const int device_calls = g_thread_get_device_call_count;
+        const auto status = submitRoutingRequests(transport.get(), batch_id,
+                                                  requests, task_entry);
+        g_get_context_result = ACL_ERROR_NONE;
+        g_get_device_result = ACL_ERROR_NONE;
+        ASSERT_TRUE(status.ok());
+        EXPECT_EQ(g_thread_get_context_call_count, context_calls);
+        EXPECT_EQ(g_thread_get_device_call_count, device_calls);
+        const auto result =
+            waitForTransfer(transport.get(), batch_id, requests.size());
+        EXPECT_TRUE(result.finished);
+        EXPECT_FALSE(result.failed);
+        EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
+    }
+}
+
+TEST_F(AscendDirectTransportTest, EmptySubmitHandlesMissingContext) {
+    for (bool task_entry : {false, true}) {
+        auto transport = createRoutingTransport();
+        ASSERT_NE(transport, nullptr);
+        const auto batch_id = transport->allocateBatchID(1);
+        std::vector<Transport::TransferRequest> requests;
+        EXPECT_TRUE(submitRoutingRequests(transport.get(), batch_id, requests,
+                                          task_entry)
+                        .ok());
+        g_context = nullptr;
+        const int device_calls = g_thread_get_device_call_count;
+        EXPECT_FALSE(submitRoutingRequests(transport.get(), batch_id, requests,
+                                           task_entry)
+                         .ok());
+        EXPECT_EQ(g_thread_get_device_call_count, device_calls);
+        EXPECT_TRUE(Transport::toBatchDesc(batch_id).task_list.empty());
+        EXPECT_TRUE(transport->freeBatchID(batch_id).ok());
+    }
 }
 
 TEST_F(AscendDirectTransportTest, RegisteredHostAllEnginesUsesEligibleEngine) {
