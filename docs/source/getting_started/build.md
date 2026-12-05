@@ -450,21 +450,10 @@ cd /Mooncake-main/build/mooncake-transfer-engine/example
 ./transfer_engine_bench --device_name=ibp6s0 --metadata_server=10.1.101.3:2379 --mode=target --local_server_name=10.1.100.3
 ```
 
-To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build downloads and checksum-verifies KVCS SDK 0.6.0 for x86_64 or aarch64 and installs it under `/opt/kvcs-sdk`. The build fails if CMake cannot find the SDK or the built wheel does not link `libkvcs`; the runtime image keeps the default environment unchanged and registers the SDK library with `ldconfig`. The SDK tarball is a vendor binary distributed under its own terms, not the Mooncake license.
+To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build installs `libkvcs-dev=0.6.0` from the signed KVCacheStore apt repository, and the runtime image installs `libkvcs=0.6.0`. The build fails if the built wheel does not link `libkvcs`. The SDK packages are vendor binaries distributed under their own terms, not the Mooncake license.
 
 ```bash
 sudo docker build -f docker/mooncake.Dockerfile --build-arg WITH_KVCS=1 -t mooncake:kvcs .
-```
-
-
-`KVCS_SDK_VERSION` and `KVCS_SDK_URL` can override the SDK version or full tarball URL. When either is overridden, also pass the matching `KVCS_SDK_SHA256`:
-
-```bash
-sudo docker build -f docker/mooncake.Dockerfile \
-  --build-arg WITH_KVCS=1 \
-  --build-arg KVCS_SDK_VERSION=<version> \
-  --build-arg KVCS_SDK_SHA256=<sha256> \
-  -t mooncake:kvcs .
 ```
 
 For SGLang HiCache deployments inside Docker, reserve HugeTLB pages on the host before starting the container and pass the allocator settings through the container environment:

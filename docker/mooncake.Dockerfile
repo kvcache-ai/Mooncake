@@ -22,9 +22,6 @@ ARG CLEAN_BUILD_ARTIFACTS=0
 # Bound both CMake/Ninja and the PyTorch JIT build on small CI runners.
 ARG BUILD_JOBS=2
 ARG WITH_KVCS=0
-ARG KVCS_SDK_VERSION=0.6.0
-ARG KVCS_SDK_URL=
-ARG KVCS_SDK_SHA256=
 
 ENV PYTHON_VERSION=${PYTHON_VERSION} \
     TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
@@ -32,7 +29,11 @@ ENV PYTHON_VERSION=${PYTHON_VERSION} \
     PATH="/usr/local/go/bin:${PATH}"
 
 # Install base build utilities and the requested Python version via deadsnakes PPA
-RUN apt-get update && \
+RUN kvcs_build_packages=""; \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        kvcs_build_packages="libkvcs-dev=0.6.0"; \
+    fi; \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -40,12 +41,20 @@ RUN apt-get update && \
         ninja-build \
         software-properties-common \
         pkg-config && \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        install -d -m 0755 /etc/apt/keyrings; \
+        curl -fsSL https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/gpg/kvcachestore-release.asc \
+            -o /etc/apt/keyrings/kvcachestore-release.asc; \
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/kvcachestore-release.asc] https://kvcachestore.oss-cn-hangzhou.aliyuncs.com stable main" \
+            > /etc/apt/sources.list.d/kvcachestore.list; \
+    fi && \
     add-apt-repository -y ppa:deadsnakes/ppa && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         python${PYTHON_VERSION} \
         python${PYTHON_VERSION}-dev \
-        python${PYTHON_VERSION}-venv && \
+        python${PYTHON_VERSION}-venv \
+        ${kvcs_build_packages} && \
     curl -sS ${PYPA_INDEX_URL}/get-pip.py | python${PYTHON_VERSION} && \
     python${PYTHON_VERSION} -m pip install --no-cache-dir "torch==${TORCH_VERSION}" && \
     update-alternatives --install /usr/bin/python  python  /usr/bin/python${PYTHON_VERSION} 1 && \
@@ -59,49 +68,11 @@ COPY . /workspace
 # Install Mooncake dependencies (submodules, Go, etc.)
 RUN bash dependencies.sh -y
 
-# Optional KVCS low-level backend. The default image stays SDK-free.
-RUN if [ "${WITH_KVCS}" = "1" ]; then \
-        set -eux; \
-        arch="$(uname -m)"; \
-        case "${arch}" in \
-            x86_64) sdk_arch="x86_64" ;; \
-            aarch64) sdk_arch="aarch64" ;; \
-            *) echo "ERROR: unsupported architecture for KVCS SDK: ${arch}" >&2; exit 1 ;; \
-        esac; \
-        if [ -n "${KVCS_SDK_URL}" ]; then \
-            sdk_url="${KVCS_SDK_URL}"; \
-        else \
-            sdk_url="https://kvcachestore.oss-accelerate.aliyuncs.com/sdk/kvcs-sdk-${KVCS_SDK_VERSION}-${sdk_arch}.tar.gz"; \
-        fi; \
-        if [ -n "${KVCS_SDK_SHA256}" ]; then \
-            sdk_sha256="${KVCS_SDK_SHA256}"; \
-        elif [ "${KVCS_SDK_VERSION}" = "0.6.0" ] && [ -z "${KVCS_SDK_URL}" ]; then \
-            case "${sdk_arch}" in \
-                x86_64) sdk_sha256="87d9ea69997bd359a14670ec4192fcd7ad95fe7a2638e4254becdfeb99f3e424" ;; \
-                aarch64) sdk_sha256="75a17418e1974d664bb6c0f2df1880075b1db7e756bd2be8d8517b8b70a47c16" ;; \
-            esac; \
-        else \
-            echo "ERROR: KVCS_SDK_SHA256 is required when KVCS_SDK_VERSION or KVCS_SDK_URL is overridden" >&2; \
-            exit 1; \
-        fi; \
-        curl -fsSL "${sdk_url}" -o /tmp/kvcs-sdk.tar.gz; \
-        echo "${sdk_sha256}  /tmp/kvcs-sdk.tar.gz" | sha256sum -c -; \
-        mkdir -p /opt/kvcs-sdk; \
-        tar -xzf /tmp/kvcs-sdk.tar.gz -C /opt/kvcs-sdk --strip-components=1; \
-        rm -f /tmp/kvcs-sdk.tar.gz; \
-    else \
-        mkdir -p /opt/kvcs-sdk; \
-    fi
-
 # Configure and build the wheel in one layer, then remove build/ only after
 # auditwheel has resolved libraries from it. The large intermediate tree is
 # therefore not retained in the builder image or BuildKit cache.
-RUN bash -c 'set -euxo pipefail; \
-    if [ "${WITH_KVCS}" = "1" ]; then \
-        source /opt/kvcs-sdk/env.sh; \
-    fi; \
-    mkdir -p build; \
-    cd build; \
+RUN mkdir -p build && \
+    cd build && \
     cmake -G Ninja .. \
         -DBUILD_UNIT_TESTS=OFF \
         -DUSE_HTTP=ON \
@@ -111,27 +82,24 @@ RUN bash -c 'set -euxo pipefail; \
         -DWITH_CONDUCTOR=ON \
         -DSTORE_USE_ETCD=ON \
         -DPython3_EXECUTABLE=/usr/bin/python${PYTHON_VERSION} \
-        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} 2>&1 | tee /tmp/mooncake-cmake.log; \
-    if [ "${WITH_KVCS}" = "1" ]; then \
-        grep -Fq "KVCS SDK 0.6.0+ found" /tmp/mooncake-cmake.log; \
-    fi; \
-    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH; \
-    cmake --build . --parallel "${BUILD_JOBS}"; \
-    cd /workspace; \
-    export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH; \
-    export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH; \
-    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH; \
-    mkdir -p build/mooncake-transfer-engine/nvlink-allocator; \
-    cd mooncake-transfer-engine/nvlink-allocator; \
-    bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/; \
-    cd /workspace; \
-    OUTPUT_DIR=dist ./scripts/build_wheel.sh; \
-    python${PYTHON_VERSION} -m pip install --no-cache-dir mooncake-wheel/dist/*.whl; \
-    ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1; \
-    python${PYTHON_VERSION} -m mooncake.pg --prebuild; \
+        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} && \
+    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH && \
+    cmake --build . --parallel "${BUILD_JOBS}" && \
+    cd /workspace && \
+    export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH && \
+    export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH && \
+    export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH && \
+    mkdir -p build/mooncake-transfer-engine/nvlink-allocator && \
+    cd mooncake-transfer-engine/nvlink-allocator && \
+    bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/ && \
+    cd /workspace && \
+    OUTPUT_DIR=dist ./scripts/build_wheel.sh && \
+    python${PYTHON_VERSION} -m pip install --no-cache-dir mooncake-wheel/dist/*.whl && \
+    ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1 && \
+    python${PYTHON_VERSION} -m mooncake.pg --prebuild && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then \
         rm -rf build; \
-    fi'
+    fi
 
 # Verify that the installed wheel really links the KVCS library. auditwheel
 # renames bundled libraries, so match the generic libkvcs prefix.
@@ -157,7 +125,11 @@ ARG WITH_KVCS=0
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 # Install runtime dependencies and the requested Python version
-RUN apt-get update && \
+RUN kvcs_runtime_packages=""; \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        kvcs_runtime_packages="libkvcs=0.6.0"; \
+    fi; \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -170,10 +142,18 @@ RUN apt-get update && \
         liburing2 \
         libyaml-0-2 \
         libcurl4 && \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        install -d -m 0755 /etc/apt/keyrings; \
+        curl -fsSL https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/gpg/kvcachestore-release.asc \
+            -o /etc/apt/keyrings/kvcachestore-release.asc; \
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/kvcachestore-release.asc] https://kvcachestore.oss-cn-hangzhou.aliyuncs.com stable main" \
+            > /etc/apt/sources.list.d/kvcachestore.list; \
+    fi && \
     add-apt-repository -y ppa:deadsnakes/ppa && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        python${PYTHON_VERSION} && \
+        python${PYTHON_VERSION} \
+        ${kvcs_runtime_packages} && \
     curl -sS ${PYPA_INDEX_URL}/get-pip.py | python${PYTHON_VERSION} && \
     python${PYTHON_VERSION} -m pip install --no-cache-dir "torch==${TORCH_VERSION}" && \
     update-alternatives --install /usr/bin/python  python  /usr/bin/python${PYTHON_VERSION} 1 && \
@@ -182,18 +162,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy wheels produced in builder stage and install them via pip
-COPY --from=builder /opt/kvcs-sdk /opt/kvcs-sdk
 COPY --from=builder /workspace/mooncake-wheel/dist /tmp/mooncake-wheel
 COPY --from=builder /root/.cache/mooncake/pg_jit /root/.cache/mooncake/pg_jit
 COPY --chmod=755 scripts/check_hicache_hugepage_requirements.py /usr/local/bin/mooncake-hicache-sizing
-
-# Keep the default runtime environment unchanged. When KVCS is enabled,
-# register the SDK library with the dynamic linker instead of replacing the
-# base image's LD_LIBRARY_PATH.
-RUN if [ "${WITH_KVCS}" = "1" ]; then \
-        printf '%s\n' /opt/kvcs-sdk/lib > /etc/ld.so.conf.d/kvcs.conf && \
-        ldconfig; \
-    fi
 
 RUN python${PYTHON_VERSION} -m pip install --no-cache-dir /tmp/mooncake-wheel/*.whl && rm -rf /tmp/mooncake-wheel /root/.cache/pip
 
