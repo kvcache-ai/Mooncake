@@ -568,6 +568,10 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                 LOG(INFO) << "HIP transport installed for intra-node GPU P2P";
             }
         }
+#elif defined(USE_HIP)
+        LOG(INFO) << "Skipping automatic HIP transport installation because "
+                     "ENABLE_MULTI_PROTOCOL is OFF; configure with "
+                     "-DENABLE_MULTI_PROTOCOL=ON to enable intra-node HIP P2P";
 #endif
     }
 
