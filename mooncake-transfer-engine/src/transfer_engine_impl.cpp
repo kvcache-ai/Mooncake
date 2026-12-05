@@ -552,7 +552,12 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         }
 #endif
 
-#ifdef USE_HIP
+#if defined(USE_HIP) && defined(ENABLE_MULTI_PROTOCOL)
+        // Co-installing HipTransport onto LOCAL_SEGMENT_ID alongside RDMA/TCP
+        // requires ENABLE_MULTI_PROTOCOL so the segment advertises "rdma,hip"
+        // or "tcp,hip". Without multi-protocol routing, HipTransport::install
+        // would overwrite the segment protocol with "hip" and route cross-host
+        // or host-DRAM transfers through intra-node HIP IPC.
         if (!multi_transports_->getTransport("hylink")) {
             Transport* hip_transport =
                 multi_transports_->installTransport("hip", nullptr);
@@ -563,6 +568,10 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                 LOG(INFO) << "HIP transport installed for intra-node GPU P2P";
             }
         }
+#elif defined(USE_HIP)
+        LOG(INFO) << "Skipping automatic HIP transport installation because "
+                     "ENABLE_MULTI_PROTOCOL is OFF; configure with "
+                     "-DENABLE_MULTI_PROTOCOL=ON to enable intra-node HIP P2P";
 #endif
     }
 
