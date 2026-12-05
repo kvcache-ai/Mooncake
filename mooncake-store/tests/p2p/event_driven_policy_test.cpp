@@ -342,6 +342,134 @@ TEST(MultiLRUPolicyTest, ZeroSizeCommitProducesNoVictim) {
     EXPECT_TRUE(movements.empty());
 }
 
+TEST(MultiLRUPolicyTest,
+     DecideEvictSkipsAndPrunesMissingReplicasWithoutStarvingLiveVictims) {
+    TieredBackend backend;
+    ASSERT_TRUE(backend
+                    .Init(TwoTierConfig(4 * kMB, 64 * kMB), nullptr, nullptr,
+                          nullptr, nullptr)
+                    .has_value());
+    const UUID fast = FastTier(backend);
+    MultiLRUPolicy::Config cfg = TestConfig();
+    cfg.sketch_capacity = 256;  // default sample_size = 2560 (low collision)
+    // Exercise candidate_scan_limit = 1 so pruning a leading phantom must
+    // refill and still reclaim the live key in a single synchronous pass.
+    cfg.candidate_scan_limit = 1;
+    MultiLRUPolicy policy(cfg);
+    policy.Init(&backend, fast, std::nullopt);
+
+    constexpr size_t kObj = 512 * 1024;
+    // 1) Phantom warm entry (not present in backend, simulating a delayed
+    //    OnCommit after Delete) older than a live cold key.
+    policy.OnCommit(CommitContext{"phantom_warm", fast, kObj, 0, false});
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FALSE(policy.OnAccess(AccessContext{"phantom_warm", fast, kObj})
+                         .has_value());
+    }
+    ASSERT_TRUE(Put(backend, "live_cold", fast, kObj));
+    policy.OnCommit(CommitContext{"live_cold", fast, kObj, 0, false});
+
+    // Trigger sketch reset (4 -> 2 < warm=3) using 200 keys x 13 hits = 2600
+    // increments (keeps 256-word sketch occupancy <20% so phantom_warm decays).
+    for (int i = 0; i < 200; ++i) {
+        const std::string fk = "rf_" + std::to_string(i);
+        for (int r = 0; r < 13; ++r) {
+            (void)policy.OnAccess(AccessContext{fk, fast, 64});
+        }
+    }
+    auto has_hot_key = [&](std::string_view key) {
+        const auto stats = policy.GetHotKeyStats(4);
+        for (const auto& entry : stats.hot_keys) {
+            if (entry.key == key) {
+                return true;
+            }
+        }
+        return false;
+    };
+    ASSERT_TRUE(has_hot_key("phantom_warm"));
+
+    // Reclaiming half an object must skip & self-heal phantom_warm and select
+    // live_cold instead of stopping on the missing entry.
+    auto reclaim = policy.DecideEvict(/*min_reclaim_bytes=*/kObj / 2);
+    ASSERT_EQ(reclaim.size(), 1u);
+    EXPECT_EQ(reclaim[0].key, "live_cold");
+    EXPECT_FALSE(has_hot_key("phantom_warm"));
+    EXPECT_TRUE(has_hot_key("live_cold"));
+
+    // 2) Concurrent delete race: replica removed from backend before OnDelete
+    //    lands in policy. DecideEvict must skip & prune the gone key and plan
+    //    the next live victim instead of stopping early.
+    ASSERT_TRUE(Put(backend, "live_cold_2", fast, kObj));
+    policy.OnCommit(CommitContext{"live_cold_2", fast, kObj, 0, false});
+    ASSERT_TRUE(backend.Delete("live_cold", fast).has_value());
+    reclaim = policy.DecideEvict(/*min_reclaim_bytes=*/kObj / 2);
+    ASSERT_EQ(reclaim.size(), 1u);
+    EXPECT_EQ(reclaim[0].key, "live_cold_2");
+    EXPECT_FALSE(has_hot_key("live_cold"));
+}
+
+// End-to-end minimal regression repro for the TinyLFU + MultiLRU starvation
+// bug: after filling the fast tier with stale warm entries and active hot keys,
+// committing fresh cold keys and evicting must shed stale warm entries instead
+// of immediately thrashing the newly written cold keys or evicting active hot
+// keys.
+TEST(MultiLRUPolicyTest, StaleWarmChurnProtectsFreshColdAndActiveHot) {
+    constexpr size_t kBlock = 64 * 1024;
+    TieredBackend backend;
+    ASSERT_TRUE(backend
+                    .Init(TwoTierConfig(8 * kMB, 64 * kMB), nullptr, nullptr,
+                          nullptr, nullptr)
+                    .has_value());
+    const UUID fast = FastTier(backend);
+    MultiLRUPolicy::Config cfg = TestConfig();
+    cfg.sketch_capacity = 4096;  // power-of-2 capacity (previously aliased 16x)
+    MultiLRUPolicy policy(cfg);
+    policy.Init(&backend, fast, std::nullopt);
+
+    // 1) Active hot prefix (8 blocks, repeatedly hit).
+    for (int i = 0; i < 8; ++i) {
+        const std::string k = "hot_" + std::to_string(i);
+        ASSERT_TRUE(Put(backend, k, fast, kBlock));
+        policy.OnCommit(CommitContext{k, fast, kBlock, 0, false});
+        for (int r = 0; r < 15; ++r) {
+            (void)policy.OnAccess(AccessContext{k, fast, kBlock});
+        }
+    }
+
+    // 2) Stale warm blocks (64 blocks = 4 MB, each hit 4x then idle).
+    for (int i = 0; i < 64; ++i) {
+        const std::string k = "stale_warm_" + std::to_string(i);
+        ASSERT_TRUE(Put(backend, k, fast, kBlock));
+        policy.OnCommit(CommitContext{k, fast, kBlock, 0, false});
+        for (int r = 0; r < 4; ++r) {
+            (void)policy.OnAccess(AccessContext{k, fast, kBlock});
+        }
+    }
+
+    // 3) Commit 16 fresh cold blocks (16 / 88 = 18.2% < 30% admission floor),
+    //    then reclaim 16 blocks' worth of space.
+    for (int i = 0; i < 16; ++i) {
+        const std::string k = "fresh_cold_" + std::to_string(i);
+        ASSERT_TRUE(Put(backend, k, fast, kBlock));
+        policy.OnCommit(CommitContext{k, fast, kBlock, 0, false});
+    }
+
+    const auto victims = policy.DecideEvict(/*min_reclaim_bytes=*/16 * kBlock);
+    ASSERT_EQ(victims.size(), 16u);
+    size_t fresh_cold_evicted = 0;
+    size_t hot_evicted = 0;
+    for (const auto& mv : victims) {
+        if (mv.key.rfind("fresh_cold_", 0) == 0) {
+            ++fresh_cold_evicted;
+        }
+        if (mv.key.rfind("hot_", 0) == 0) {
+            ++hot_evicted;
+        }
+    }
+    EXPECT_EQ(fresh_cold_evicted, 0u);
+    EXPECT_EQ(hot_evicted, 0u);
+}
+
 // Factory configuration for candidate_scan_limit.
 
 TEST(SchedulerFactoryConfigTest, CandidateScanLimitUsesOwnKey) {

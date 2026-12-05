@@ -67,10 +67,14 @@ std::optional<MovementRequest> MultiLRUPolicy::OnAccess(
                    << "; no movement decided";
         return std::nullopt;
     }
+    // Single-tier topology: no slow tier exists, so neither offload nor onboard
+    // can ever be emitted — skip redundant frequency/backend lookups.
+    if (!slow_tier_.has_value()) {
+        return std::nullopt;
+    }
 
     const bool from_fast = (ctx.served_tier_id == fast_tier_);
-    const bool from_slow =
-        slow_tier_.has_value() && ctx.served_tier_id == *slow_tier_;
+    const bool from_slow = (ctx.served_tier_id == *slow_tier_);
     if (!from_fast && !from_slow) {
         return std::nullopt;
     }
@@ -97,9 +101,6 @@ std::optional<MovementRequest> MultiLRUPolicy::OnAccess(
     const size_t size = BestEffortSize(ctx.key, ctx.size_bytes);
 
     if (from_fast) {
-        if (!slow_tier_.has_value()) {
-            return std::nullopt;
-        }
         const TierView* slow = FindView(views, *slow_tier_);
         if (slow == nullptr) {
             LOG(ERROR) << "MultiLRU OnAccess: slow tier view missing for "
@@ -243,24 +244,50 @@ std::vector<MovementRequest> MultiLRUPolicy::DecideEvict(
     // separately.
     // Sole copies may be evicted: this policy requires reconstructible cache
     // data.
-    const auto candidates =
-        collector_.CollectEvictionCandidates(config_.candidate_scan_limit);
+    // If missing/phantom entries are pruned and the pass still falls short of
+    // `target` (e.g. with a small `candidate_scan_limit`), retry up to a
+    // bounded number of rounds from a clean plan so phantoms cannot starve
+    // synchronous reclaim or produce duplicate eviction requests.
+    constexpr int kMaxPruneRefillRounds = 8;
     size_t planned = 0;
-    for (const auto& e : candidates) {
-        if (e.size_bytes == 0) {
-            // A zero-size victim cannot advance `planned`, so it would never
-            // help meet the target and only churns the loop. Commits already
-            // reject zero size, so this is defensive.
-            continue;
+    size_t total_scanned = 0;
+    for (int round = 0; round <= kMaxPruneRefillRounds; ++round) {
+        out.clear();
+        planned = 0;
+        const auto candidates =
+            collector_.CollectEvictionCandidates(config_.candidate_scan_limit);
+        total_scanned += candidates.size();
+        size_t skipped_missing = 0;
+        for (const auto& e : candidates) {
+            if (e.size_bytes == 0) {
+                // A zero-size victim cannot advance `planned`, so it would
+                // never help meet the target and only churns the loop. Commits
+                // already reject zero size, so this is defensive.
+                continue;
+            }
+            // Skip and self-heal entries whose fast-tier replica is already
+            // absent (e.g. an in-flight Delete whose OnDelete callback has not
+            // landed yet, a Delete+OnDelete that completed right after
+            // candidate snapshotting, or a phantom left behind by callback
+            // reordering) so a missing key cannot fill `planned >= target` or
+            // consume the sole slot under a small `candidate_scan_limit`.
+            if (!backend_->Exist(e.key, fast_tier_)) {
+                collector_.PruneIfUnchanged(e.key, e.version);
+                ++skipped_missing;
+                continue;
+            }
+            MovementRequest mv;
+            mv.kind = MovementRequest::Kind::kEvict;
+            mv.key = e.key;
+            mv.source_tier = fast_tier_;
+            mv.size_bytes = e.size_bytes;
+            out.push_back(std::move(mv));
+            planned += e.size_bytes;
+            if (planned >= target) {
+                break;
+            }
         }
-        MovementRequest mv;
-        mv.kind = MovementRequest::Kind::kEvict;
-        mv.key = e.key;
-        mv.source_tier = fast_tier_;
-        mv.size_bytes = e.size_bytes;
-        out.push_back(std::move(mv));
-        planned += e.size_bytes;
-        if (planned >= target) {
+        if (planned >= target || skipped_missing == 0) {
             break;
         }
     }
@@ -272,7 +299,7 @@ std::vector<MovementRequest> MultiLRUPolicy::DecideEvict(
         LOG_EVERY_N(WARNING, 50)
             << "MultiLRU allocation-failure reclaim fell short: freed "
             << planned << " < required " << min_reclaim_bytes << " (scanned "
-            << candidates.size() << " candidates, scan_limit "
+            << total_scanned << " candidates, scan_limit "
             << config_.candidate_scan_limit << ")";
     }
     return out;

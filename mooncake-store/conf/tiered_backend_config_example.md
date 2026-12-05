@@ -172,12 +172,12 @@ Because roles come from priority/tags, any tier type (DRAM, NVMe, CXL, NPU, …)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `sketch_capacity` | integer | `65536` | *(advanced)* Counter count of the TinyLFU Count-Min frequency sketch (table = `capacity/4` 64-bit words; the halving-decay sample size derives from it). Larger = more accurate frequency estimates at higher memory cost. |
-| `candidate_scan_limit` | integer | `4096` | *(advanced)* Max eviction-candidate victims scanned per pass. `0` = unlimited (scan all). |
+| `sketch_capacity` | integer | `65536` | *(advanced)* Sizing parameter of the TinyLFU Count-Min frequency sketch (table = `max(1, capacity)` 64-bit words = `4 * max(1, capacity)` 4-bit counters per row across 4 rows, i.e. `8 * max(1, capacity)` bytes — 512 KiB at default `65536`; the halving-decay sample size defaults to `min(10 * max(1, capacity), UINT32_MAX)`). Larger = more accurate frequency estimates at higher memory cost. |
+| `candidate_scan_limit` | integer | `4096` | *(advanced)* Max eviction-candidate victims returned per pass (`0` = unlimited / scan all). Eviction selection samples bounded LRU tails (at least 64 entries from `cold`, and from non-cold bands up to 512 before the first sketch reset or up to 4096 after a reset — plus enough entries to fill `candidate_scan_limit` or cover `warm` when the cold admission floor applies) to re-rank live frequencies accurately. |
 
 *Heat bands (MultiLRU):* — *(advanced — defaults are fine for most; active in single- and multi-tier victim ranking)*
 
-Eviction candidates are ordered coldest-first across four heat bands derived from a key's TinyLFU frequency: cold `[0, warm)`, warm `[warm, hot)`, hot `[hot, very_hot)`, very-hot `[very_hot, ∞)`. These cutoffs set how aggressively rising frequency protects a key from eviction.
+Eviction candidates are ranked across four heat bands derived from a key's TinyLFU frequency: cold `[0, warm)`, warm `[warm, hot)`, hot `[hot, very_hot)`, very-hot `[very_hot, ∞)`. Eviction selection re-evaluates live sketch frequencies over bounded LRU tail samples (handling both decayed entries and keys promoted via slow-tier reads) and merges candidates by live band and recency; to prevent stale `warm` entries from starving fresh `cold` arrivals between sketch resets, older live `warm` keys in the sampled pool yield ahead of a stored `cold` key whenever evicting that `cold` key would drop remaining live `cold` bytes below 30% of remaining resident bytes (`hot` and `very-hot` remain strictly protected above `cold` within the sampled pool). These cutoffs set how aggressively rising frequency protects a key from eviction.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|

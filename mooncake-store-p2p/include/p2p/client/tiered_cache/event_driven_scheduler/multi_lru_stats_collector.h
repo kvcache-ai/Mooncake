@@ -25,8 +25,8 @@ namespace mooncake {
  * lives in the slow tier (so "last replica gone" would never fire).
  *
  * Locking: none of its own — sketch_ and fast_lru_ are each internally
- * thread-safe, and no operation needs them updated atomically together (a
- * commit's freq estimate is only a hint for the initial band).
+ * thread-safe and are never locked simultaneously (every method acquires
+ * sketch_'s lock and fast_lru_'s lock separately).
  */
 class MultiLRUStatsCollector : public EventDrivenStatsCollector {
    public:
@@ -44,10 +44,32 @@ class MultiLRUStatsCollector : public EventDrivenStatsCollector {
     AccessStats GetHotKeyStats(size_t hot_key_num) const override;
 
     // Concrete-type extension used by EventDrivenClientScheduler's evict loop:
-    // coldest-first fast-tier residents (cold band LRU->MRU, then warm, ...).
+    // returns up to `max_n` eviction candidates by re-evaluating live sketch
+    // frequencies over bounded LRU tail samples (`max(max_n, 64)` from kCold,
+    // up to `512` from other bands before any sketch reset — or up to `4096`
+    // after a reset — and wider when kCold needs more or may cross the
+    // admission floor), ranking candidates by live band and recency while
+    // keeping a 30% projected kCold admission floor against older live kWarm
+    // entries within the sampled pool.
     std::vector<MultiLRUEntry> CollectEvictionCandidates(size_t max_n) const;
 
+    // Remove `key` from fast_lru_ only if its mutation token still equals
+    // `expected_version` (used by MultiLRUPolicy::DecideEvict to prune missing
+    // phantom entries without dropping concurrently re-committed or refreshed
+    // keys).
+    bool PruneIfUnchanged(std::string_view key, uint64_t expected_version);
+
    private:
+    // Protect kCold from being starved by stale kWarm entries between sketch
+    // resets: whenever evicting a stored-cold entry would drop live kCold bytes
+    // below 30% of remaining resident bytes, older live kWarm entries (smaller
+    // seq) in the sampled pool yield ahead of it, while kHot / kVeryHot remain
+    // strictly protected above kCold within the sampled pool.
+    static constexpr double kMinColdByteRatio = 0.30;
+    static constexpr size_t kMinTailProbe = 64;
+    static constexpr size_t kNonColdTailProbe = 512;
+    static constexpr size_t kMaxDecayedTailProbe = 4096;
+
     static uint64_t HashKey(std::string_view key) {
         return std::hash<std::string_view>{}(key);
     }

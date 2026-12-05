@@ -168,7 +168,7 @@ bool EventDrivenClientScheduler::OnAllocationFailure(
     // Reclaim only the fast tier; other tiers handle their own allocation
     // pressure.
     if (!running_.load() || !roles_resolved_.load() ||
-        ctx.tier_id != fast_tier_id_) {
+        ctx.tier_id != fast_tier_id_ || ctx.required_bytes == 0) {
         return false;
     }
     // Nudge the periodic loop, then synchronously reclaim at least the

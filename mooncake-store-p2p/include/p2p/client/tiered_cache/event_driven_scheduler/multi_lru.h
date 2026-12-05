@@ -93,6 +93,8 @@ struct MultiLRUEntry {
     std::string key;
     size_t size_bytes = 0;
     HeatBand band = HeatBand::kCold;
+    uint64_t seq = 0;      // recency order (higher = more recent)
+    uint64_t version = 0;  // per-mutation token for compare-and-remove
 };
 
 /**
@@ -104,6 +106,9 @@ struct MultiLRUEntry {
  * band is its frequency band; re-classification on access moves it between
  * bands while preserving recency within a band. Thread-safe — every public
  * method locks an internal mutex.
+ *
+ * Precondition: the aggregate `size_bytes` of all simultaneously resident keys
+ * must fit in `size_t` (always true for physical cache capacity).
  */
 class MultiLRU {
    public:
@@ -111,6 +116,8 @@ class MultiLRU {
     // configured (and validated) thresholds to override.
     explicit MultiLRU(BandThresholds thresholds = {})
         : thresholds_(thresholds) {}
+
+    const BandThresholds& thresholds() const { return thresholds_; }
 
     // Insert (or refresh) a key at the MRU of the band derived from `freq`. If
     // the key is already present, its size is updated and it is moved to that
@@ -121,8 +128,17 @@ class MultiLRU {
         const HeatBand band = BandOf(freq, thresholds_);
         auto it = index_.find(key);
         if (it != index_.end()) {
-            it->second->size_bytes = size_bytes;
-            MoveToBand(it->second, band, Recency::kMru);
+            auto node_it = it->second;
+            const int old_b = static_cast<int>(node_it->band);
+            const size_t old_size = node_it->size_bytes;
+            band_bytes_[old_b] -= old_size;
+            total_bytes_ -= old_size;
+            node_it->size_bytes = size_bytes;
+            node_it->seq = ++next_mru_seq_;
+            node_it->version = ++next_version_;
+            MoveToBand(node_it, band, Recency::kMru);
+            band_bytes_[static_cast<int>(band)] += size_bytes;
+            total_bytes_ += size_bytes;
             return;
         }
         InsertNodeLocked(key, size_bytes, band, Recency::kMru);
@@ -134,16 +150,26 @@ class MultiLRU {
     // not, and entering at the MRU would push it past keys that really were
     // touched. A key that is already resident keeps its position unless its
     // band changed, because that position is real evidence this call has none
-    // of.
+    // of. Every refresh advances `version` so compare-and-remove tokens stay
+    // invalidated across size updates as well as moves.
     void InsertColdest(std::string_view key, size_t size_bytes, uint64_t freq) {
         std::lock_guard<std::mutex> lock(mu_);
         const HeatBand band = BandOf(freq, thresholds_);
         auto it = index_.find(key);
         if (it != index_.end()) {
-            it->second->size_bytes = size_bytes;
-            if (it->second->band != band) {
-                MoveToBand(it->second, band, Recency::kLru);
+            auto node_it = it->second;
+            const int old_b = static_cast<int>(node_it->band);
+            const size_t old_size = node_it->size_bytes;
+            band_bytes_[old_b] -= old_size;
+            total_bytes_ -= old_size;
+            node_it->size_bytes = size_bytes;
+            node_it->version = ++next_version_;
+            if (node_it->band != band) {
+                node_it->seq = --next_lru_seq_;
+                MoveToBand(node_it, band, Recency::kLru);
             }
+            band_bytes_[static_cast<int>(node_it->band)] += size_bytes;
+            total_bytes_ += size_bytes;
             return;
         }
         InsertNodeLocked(key, size_bytes, band, Recency::kLru);
@@ -157,7 +183,17 @@ class MultiLRU {
         if (it == index_.end()) {
             return false;
         }
-        MoveToBand(it->second, BandOf(freq, thresholds_), Recency::kMru);
+        auto node_it = it->second;
+        const HeatBand band = BandOf(freq, thresholds_);
+        const int src_b = static_cast<int>(node_it->band);
+        const int dst_b = static_cast<int>(band);
+        if (src_b != dst_b) {
+            band_bytes_[src_b] -= node_it->size_bytes;
+            band_bytes_[dst_b] += node_it->size_bytes;
+        }
+        node_it->seq = ++next_mru_seq_;
+        node_it->version = ++next_version_;
+        MoveToBand(node_it, band, Recency::kMru);
         return true;
     }
 
@@ -168,9 +204,21 @@ class MultiLRU {
         if (it == index_.end()) {
             return false;
         }
-        auto node_it = it->second;
-        index_.erase(it);
-        lists_[static_cast<int>(node_it->band)].erase(node_it);
+        EraseLocked(it);
+        return true;
+    }
+
+    // Remove `key` only if its current mutation token still equals
+    // `expected_version`. Used to self-heal stale/phantom entries without
+    // dropping a key that was concurrently re-committed or refreshed.
+    bool RemoveIfVersionMatches(std::string_view key,
+                                uint64_t expected_version) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = index_.find(key);
+        if (it == index_.end() || it->second->version != expected_version) {
+            return false;
+        }
+        EraseLocked(it);
         return true;
     }
 
@@ -194,8 +242,8 @@ class MultiLRU {
         for (int band = kNumHeatBands - 1; band >= 0; --band) {
             for (const auto& node : lists_[band]) {  // front(MRU) -> back(LRU)
                 if (out.size() >= n) return out;
-                out.push_back(
-                    MultiLRUEntry{node.key, node.size_bytes, node.band});
+                out.push_back(MultiLRUEntry{node.key, node.size_bytes,
+                                            node.band, node.seq, node.version});
             }
         }
         return out;
@@ -212,24 +260,125 @@ class MultiLRU {
             const auto& list = lists_[band];
             for (auto rit = list.rbegin(); rit != list.rend(); ++rit) {
                 if (out.size() >= max_n) return out;
-                out.push_back(
-                    MultiLRUEntry{rit->key, rit->size_bytes, rit->band});
+                out.push_back(MultiLRUEntry{rit->key, rit->size_bytes,
+                                            rit->band, rit->seq, rit->version});
             }
         }
         return out;
     }
 
+    // Sample a bounded eviction candidate pool under a single lock acquisition
+    // for live frequency re-ranking outside `mu_`:
+    //  - First appends up to `max(max_n, min_tail_probe)` entries from kCold
+    //    (LRU->MRU) and writes the count to `*out_cold_count`.
+    //  - Then appends bounded LRU tails from non-cold bands (at least
+    //    `min(non_cold_tail_limit, max(max_n, min_tail_probe))` per band, and
+    //    up to `max(max_n, min_tail_probe)` from kWarm whenever evicting the
+    //    sampled kCold prefix could drop kCold below `min_cold_byte_ratio`),
+    //    always guaranteeing `out_pool.size() >= min(max_n, Size())`.
+    void CollectEvictionPool(size_t max_n, double min_cold_byte_ratio,
+                             size_t min_tail_probe, size_t non_cold_tail_limit,
+                             std::vector<MultiLRUEntry>& out_pool,
+                             size_t* out_cold_count, size_t* out_cold_bytes,
+                             size_t* out_total_bytes) const {
+        out_pool.clear();
+        std::lock_guard<std::mutex> lock(mu_);
+        const size_t cold_bytes = band_bytes_[0];
+        const size_t total_bytes = total_bytes_;
+        if (out_cold_count != nullptr) {
+            *out_cold_count = 0;
+        }
+        if (out_cold_bytes != nullptr) {
+            *out_cold_bytes = cold_bytes;
+        }
+        if (out_total_bytes != nullptr) {
+            *out_total_bytes = total_bytes;
+        }
+        if (max_n == 0 || index_.empty()) {
+            return;
+        }
+
+        const size_t cold_probe = std::max(max_n, min_tail_probe);
+        const size_t cold_take = std::min(cold_probe, lists_[0].size());
+        out_pool.reserve(
+            std::min(index_.size(), cold_take + non_cold_tail_limit));
+        size_t cold_sampled_bytes = 0;
+        for (auto rit = lists_[0].rbegin();
+             rit != lists_[0].rend() && out_pool.size() < cold_take; ++rit) {
+            cold_sampled_bytes += rit->size_bytes;
+            out_pool.push_back(MultiLRUEntry{
+                rit->key, rit->size_bytes, rit->band, rit->seq, rit->version});
+        }
+        if (out_cold_count != nullptr) {
+            *out_cold_count = out_pool.size();
+        }
+
+        const size_t rem_cold_bytes = cold_bytes > cold_sampled_bytes
+                                          ? cold_bytes - cold_sampled_bytes
+                                          : 0;
+        const size_t rem_total_bytes = total_bytes > cold_sampled_bytes
+                                           ? total_bytes - cold_sampled_bytes
+                                           : 0;
+        const bool cold_may_cross_floor =
+            (total_bytes > 0 &&
+             static_cast<double>(cold_bytes) <
+                 min_cold_byte_ratio * static_cast<double>(total_bytes)) ||
+            (rem_total_bytes > 0 &&
+             static_cast<double>(rem_cold_bytes) <
+                 min_cold_byte_ratio * static_cast<double>(rem_total_bytes));
+
+        size_t remaining_needed =
+            (max_n > out_pool.size()) ? (max_n - out_pool.size()) : 0;
+        const size_t probe_floor =
+            std::min(non_cold_tail_limit, std::max(max_n, min_tail_probe));
+        for (int b = 1; b < kNumHeatBands; ++b) {
+            const auto& list = lists_[b];
+            if (list.empty()) {
+                continue;
+            }
+            const size_t tail_probe = (b == 1 && cold_may_cross_floor)
+                                          ? std::max(max_n, min_tail_probe)
+                                          : probe_floor;
+            const size_t take =
+                std::min(std::max(remaining_needed, tail_probe), list.size());
+            size_t taken = 0;
+            for (auto rit = list.rbegin(); rit != list.rend() && taken < take;
+                 ++rit, ++taken) {
+                out_pool.push_back(MultiLRUEntry{rit->key, rit->size_bytes,
+                                                 rit->band, rit->seq,
+                                                 rit->version});
+            }
+            remaining_needed =
+                remaining_needed > taken ? remaining_needed - taken : 0;
+        }
+    }
+
    private:
+    static constexpr uint64_t kSeqOrigin = uint64_t{1} << 63;
+
     struct Node {
         std::string key;
         size_t size_bytes = 0;
         HeatBand band = HeatBand::kCold;
+        uint64_t seq = 0;
+        uint64_t version = 0;
     };
     using ListIter = std::list<Node>::iterator;
+    using IndexMap =
+        std::unordered_map<std::string, ListIter, StringHash, std::equal_to<>>;
 
     // Which end of a band's list a node lands on: kMru = front (evicted last),
     // kLru = back (evicted first).
     enum class Recency { kMru, kLru };
+
+    void EraseLocked(IndexMap::iterator it) {
+        auto node_it = it->second;
+        const int src_b = static_cast<int>(node_it->band);
+        band_bytes_[src_b] -= node_it->size_bytes;
+        total_bytes_ -= node_it->size_bytes;
+        index_.erase(it);
+        lists_[src_b].erase(node_it);
+    }
 
     // Splice `node_it` to one end of `target_band`'s list, updating its band
     // tag. std::list::splice preserves the iterator, so `index_` stays valid
@@ -254,19 +403,38 @@ class MultiLRU {
     void InsertNodeLocked(std::string_view key, size_t size_bytes,
                           HeatBand band, Recency where) {
         std::list<Node> staged;
-        staged.push_front(Node{std::string(key), size_bytes, band});
+        const uint64_t seq = (where == Recency::kMru) ? (next_mru_seq_ + 1)
+                                                      : (next_lru_seq_ - 1);
+        const uint64_t version = next_version_ + 1;
+        staged.push_front(
+            Node{std::string(key), size_bytes, band, seq, version});
         index_.emplace(staged.front().key, staged.begin());
-        auto& list = lists_[static_cast<int>(band)];
+        if (where == Recency::kMru) {
+            ++next_mru_seq_;
+        } else {
+            --next_lru_seq_;
+        }
+        ++next_version_;
+        const int b = static_cast<int>(band);
+        auto& list = lists_[b];
         list.splice(where == Recency::kMru ? list.begin() : list.end(), staged,
                     staged.begin());
+        band_bytes_[b] += size_bytes;
+        total_bytes_ += size_bytes;
     }
 
     const BandThresholds thresholds_;  // frequency -> band cutoffs (immutable)
     mutable std::mutex mu_;
-    // lists_[band]: front = MRU, back = LRU.
+    // lists_[band]: front = MRU (highest seq), back = LRU (lowest seq).
     std::list<Node> lists_[kNumHeatBands];
-    std::unordered_map<std::string, ListIter, StringHash, std::equal_to<>>
-        index_;
+    size_t band_bytes_[kNumHeatBands]{};
+    size_t total_bytes_ = 0;
+    // Dual-direction monotonic sequence numbers preserve strict LRU->MRU order
+    // across both MRU inserts/touches and InsertColdest() LRU placements.
+    uint64_t next_mru_seq_ = kSeqOrigin;
+    uint64_t next_lru_seq_ = kSeqOrigin;
+    uint64_t next_version_ = 0;
+    IndexMap index_;
 };
 
 }  // namespace mooncake
