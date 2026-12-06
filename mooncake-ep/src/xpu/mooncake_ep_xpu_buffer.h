@@ -137,6 +137,7 @@ class MooncakeEpXpuBuffer {
     sycl::queue& queueFor(uint64_t stream_ptr);
     // These need mu_ held. track keeps a launch's event as last_event_.
     void orderAfterLast(sycl::queue& q);
+    void rejectCaptureWithRdma(sycl::queue& q) const;
     void track(sycl::event e);
     RecvTable recvTable(int slot);
     int64_t timeoutTicks(int timeout_us) const;
