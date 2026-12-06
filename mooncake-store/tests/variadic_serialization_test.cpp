@@ -44,6 +44,33 @@ struct SharedKvReplicateConfigV5 {
     struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
 };
 
+// Frozen layout after #5471 added per-key KV cache kinds.
+struct KvKindReplicateConfigV6 {
+    size_t replica_num{1};
+    size_t nof_replica_num{0};
+    size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
+    SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
+    std::optional<uint64_t> soft_pin_ttl_ms{};
+    bool with_hard_pin{false};
+    std::vector<std::string> preferred_segments{};
+    std::string preferred_segment{};
+    std::vector<std::string> preferred_nof_segments{};
+    bool prefer_alloc_in_same_node{false};
+    ObjectDataType data_type{ObjectDataType::UNKNOWN};
+    std::string host_id{};
+    std::optional<std::vector<std::string>> group_ids{};
+    struct_pack::compatible<std::vector<std::string>, 1> session_ids;
+    struct_pack::compatible<std::vector<std::string>, 2> preferred_hca_names;
+    struct_pack::compatible<std::vector<std::vector<std::string>>, 3>
+        per_key_preferred_hca_names;
+    struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    struct_pack::compatible<std::string, 5> requester_self_id;
+    struct_pack::compatible<std::string, 5> fabric_domain;
+    struct_pack::compatible<PhysicalPlacement, 5> requester_placement;
+    struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+};
+
 template <typename Config>
 Config FabricConfig() {
     Config config;
@@ -109,6 +136,29 @@ TEST(VariadicSerializationTest, StrictExtensionPreservesFabricV5Fields) {
         EXPECT_EQ(std::get<3>(*current).allowed_memory_segments,
                   config.allowed_memory_segments);
     }
+}
+
+TEST(VariadicSerializationTest, StrictAllowlistPreservesV6CacheKinds) {
+    auto v6 = FabricConfig<KvKindReplicateConfigV6>();
+    v6.kv_cache_kinds = std::vector<KVCacheKind>{KVCacheKind::MAMBA};
+    auto decoded = DecodeRpcConfig<ReplicateConfig>(v6);
+    ASSERT_TRUE(decoded);
+    auto& current = std::get<3>(*decoded);
+    ExpectFabricConfig(current, v6);
+    EXPECT_EQ(current.kv_cache_kinds, v6.kv_cache_kinds);
+    EXPECT_FALSE(current.allowed_memory_segments);
+
+    current.allowed_memory_segments = std::vector<std::string>{"home"};
+    auto old = DecodeRpcConfig<KvKindReplicateConfigV6>(current);
+    ASSERT_TRUE(old);
+    ExpectFabricConfig(std::get<3>(*old), current);
+    EXPECT_EQ(std::get<3>(*old).kv_cache_kinds, v6.kv_cache_kinds);
+
+    auto round_trip = DecodeRpcConfig<ReplicateConfig>(current);
+    ASSERT_TRUE(round_trip);
+    EXPECT_EQ(std::get<3>(*round_trip).kv_cache_kinds, v6.kv_cache_kinds);
+    EXPECT_EQ(std::get<3>(*round_trip).allowed_memory_segments,
+              current.allowed_memory_segments);
 }
 
 TEST(VariadicSerializationTest, PreservesAllCompatibleFields) {

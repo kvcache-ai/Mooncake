@@ -209,9 +209,20 @@ jobs:
               printf '%s\n' "$jobs_json" | jq -s -e '
                 [.[].jobs[]] as $jobs
                 | ($jobs | map(select(.name == "Check CI approval")) | first) as $ap
-                | ($jobs | map(select(.name != "Check CI approval"))) as $heavy
-                | ($ap != null and ($ap.conclusion // "") == "failure")
+                | ($jobs | map(select(.name == "macOS Gate")) | first) as $gate
+                | ($jobs | map(select(
+                    ((.name // "") | IN("Check CI approval", "macOS Gate") | not)
+                  ))) as $heavy
+                | (($heavy | length) > 0)
                   and ($heavy | all((.conclusion // "") == "skipped"))
+                  and (
+                    if $gate == null then
+                      ($ap != null and ($ap.conclusion // "") == "failure")
+                    else
+                      ($ap != null and ($ap.conclusion // "") == "success"
+                        and ($gate.conclusion // "") == "failure")
+                    end
+                  )
               ' >/dev/null
             fi
           }
