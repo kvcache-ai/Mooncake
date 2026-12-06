@@ -667,12 +667,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
     nof_probe_fn_ = &DefaultProbeNofSegment;
 #endif
 
-    // Offload-on-evict: defer LOCAL_DISK offload to eviction time
+    // Offload-on-evict can also run while writeback slots are enabled.
     const bool offload_on_evict = offload_config_.ShouldOffloadOnEvict();
     if (offload_on_evict) {
-        LOG(INFO) << "Offload-on-evict mode enabled: DRAM offload to "
-                     "LOCAL_DISK will occur at eviction time instead of "
-                     "PutEnd";
+        LOG(INFO) << "Offload-on-evict enabled for LOCAL_DISK";
         if (offload_config_.offload_force_evict) {
             LOG(INFO) << "Force-evict enabled: objects exceeding offload "
                          "cap will be evicted without disk offload";
@@ -781,6 +779,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
     // expiry can retire a session.
     client_offboarding_worker_.Start();
     client_sessions_.Start();
+    if (offload_config_.ShouldWriteBackBySlot()) {
+        writeback_worker_.Start();
+    }
     VLOG(1) << "action=start_client_session_plane";
     if (dfs_kvcs_capacity_provider_) kvcs_capacity_refresh_worker_.Start();
 
@@ -972,6 +973,7 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 }
 
 MasterService::~MasterService() {
+    writeback_worker_.Stop();
     StopBatchOpLogPruningWorker();
     // Stop and join the threads
     eviction_running_ = false;
@@ -5637,17 +5639,20 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             return replica.is_processing() && is_target_replica(replica);
         });
     bool completed_pending_replica = false;
+    bool completed_memory_replica = false;
     metadata.VisitReplicas(
         [&is_target_replica](const Replica& replica) {
             return replica.is_processing() && is_target_replica(replica);
         },
-        [this, &key, &metadata, &completed_pending_replica](Replica& replica) {
+        [this, &key, &metadata, &completed_pending_replica,
+         &completed_memory_replica](Replica& replica) {
             if (replica.is_processing() &&
                 metadata.PendingSoftPinOwnsReplica(replica.id())) {
                 completed_pending_replica = true;
             }
             metadata.CommitSessionTag(replica.id());
             replica.mark_complete();
+            completed_memory_replica |= replica.is_memory_replica();
             if (replica.is_dfs_replica() && dfs_allocator_) {
                 const auto& desc = replica.get_dfs_descriptor();
                 dfs_allocator_->UpdateAccess(key, desc);
@@ -5718,6 +5723,13 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     }
     if (advanced_primary_write) {
         import_write->Accept();
+    }
+    if (completed_memory_replica && offload_config_.ShouldWriteBackBySlot() &&
+        writeback_queue_.Track(
+            object_id.tenant_id.MakeScopedKey(key),
+            std::chrono::milliseconds(
+                offload_config_.writeback_slot_duration_ms))) {
+        writeback_worker_.Schedule();
     }
     return {};
 }
@@ -8806,6 +8818,81 @@ bool MasterService::CancelQueuedOffloadTask(route::ObjectState& state,
         UuidToString(mirror_clients[0]));
     offloading_task.reset();
     return true;
+}
+
+void MasterService::ForgetSlotWritebackIfIneligible(
+    const TenantId& tenant_id, const route::WriteGuard& guard) {
+    const auto& metadata = guard.metadata();
+    const bool has_memory = metadata.HasReplica([](const Replica& replica) {
+        return replica.is_memory_replica() && replica.is_completed();
+    });
+    const bool has_disk = metadata.HasReplica([this](const Replica& replica) {
+        return replica.is_local_disk_replica() && IsReplicaReadable(replica);
+    });
+    if (!has_memory || has_disk) {
+        writeback_queue_.Forget(tenant_id.MakeScopedKey(guard.key()));
+    }
+}
+
+void MasterService::WriteBackSealedSlots() {
+    for (;;) {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        if (!AdmitsBusinessWorkers()) {
+            return;
+        }
+        auto batch = writeback_queue_.TakeSealed();
+        if (batch.empty()) {
+            return;
+        }
+        for (auto& entry : batch) {
+            auto [tenant, key] = TenantId::ParseScopedKey(entry.key);
+            const ObjectIdentity object_id{std::move(tenant), std::move(key)};
+            MetadataAccessorRW accessor(this, object_id,
+                                        MetadataAccessorRW::AsIs{});
+            if (!accessor.IsPublished() || !writeback_queue_.IsCurrent(entry)) {
+                continue;
+            }
+            auto& state = accessor.GetState();
+            auto& metadata = accessor.Get();
+            if (metadata.HasReplica([this](const Replica& replica) {
+                    return replica.is_local_disk_replica() &&
+                           IsReplicaReadable(replica);
+                })) {
+                continue;
+            }
+            // If this copy is pending or cannot be admitted now, the next
+            // PutEnd rollover can retry it. SSD completion invalidates the
+            // entry.
+            writeback_queue_.RetryOnRollover(std::move(entry));
+            if (state.is_processing || state.offloading_task) {
+                continue;
+            }
+            metadata.VisitReplicas(
+                [&state, this](const Replica& replica) {
+                    return !state.offloading_task &&
+                           replica.is_memory_replica() &&
+                           IsReplicaReadable(replica);
+                },
+                [&](Replica& source) {
+                    std::vector<UUID> mirror_clients;
+                    auto result =
+                        PushOffloadingQueue(object_id, source, &mirror_clients);
+                    // A partial enqueue still needs to hold its source pin.
+                    if (!mirror_clients.empty()) {
+                        state.offloading_task = OffloadingTask{
+                            source.id(), std::chrono::system_clock::now(),
+                            std::move(mirror_clients), source.Pin()};
+                    }
+                    if (!result) {
+                        VLOG(1)
+                            << "Slot writeback enqueue failed for key="
+                            << object_id.user_key
+                            << ", tenant=" << object_id.tenant_id
+                            << ", error=" << static_cast<int>(result.error());
+                    }
+                });
+        }
+    }
 }
 
 // Promotion-on-hit

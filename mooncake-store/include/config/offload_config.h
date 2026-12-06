@@ -2,8 +2,10 @@
 
 #include <glog/logging.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace mooncake {
@@ -16,8 +18,12 @@ struct OffloadConfig {
     bool offload_force_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
+    uint64_t writeback_slot_duration_ms = 0;
 
     void Validate() const {
+        CHECK_LE(
+            writeback_slot_duration_ms,
+            static_cast<uint64_t>(std::chrono::milliseconds::max().count()));
         if (std::isnan(offload_cap_ratio) || offload_cap_ratio < 0.0 ||
             offload_cap_ratio > 1.0) {
             LOG(ERROR) << "offload_cap_ratio must be between 0.0 and 1.0, "
@@ -42,7 +48,11 @@ struct OffloadConfig {
     }
 
     bool ShouldOffloadOnPutEnd() const {
-        return enable_offload && !offload_on_evict;
+        return enable_offload && !offload_on_evict && !ShouldWriteBackBySlot();
+    }
+
+    bool ShouldWriteBackBySlot() const {
+        return enable_offload && writeback_slot_duration_ms != 0;
     }
 
     long OffloadCap() const {

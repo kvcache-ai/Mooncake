@@ -290,7 +290,12 @@ DEFINE_bool(enable_ha, false,
             "Enable high availability using the configured HA backend");
 DEFINE_bool(enable_offload, false, "Enable offload availability");
 DEFINE_bool(offload_on_evict, false,
-            "Defer LOCAL_DISK offload to eviction time instead of PutEnd");
+            "Queue LOCAL_DISK offload under memory pressure");
+DEFINE_uint64(writeback_slot_duration_ms, 0,
+              "Duration of a PutEnd-driven LOCAL_DISK writeback slot in "
+              "milliseconds. Replaces eager offload and can be combined with "
+              "offload_on_evict. Requires enable_offload. 0 disables slot "
+              "writeback");
 DEFINE_bool(offload_force_evict, false,
             "Force-evict objects exceeding offload cap without disk offload");
 DEFINE_uint64(offloading_queue_limit, 50000,
@@ -672,6 +677,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                            FLAGS_enable_offload);
     default_config.GetBool("offload_on_evict", &master_config.offload_on_evict,
                            FLAGS_offload_on_evict);
+    default_config.GetUInt64("writeback_slot_duration_ms",
+                             &master_config.writeback_slot_duration_ms,
+                             FLAGS_writeback_slot_duration_ms);
     default_config.GetBool("offload_force_evict",
                            &master_config.offload_force_evict,
                            FLAGS_offload_force_evict);
@@ -1062,6 +1070,12 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.offload_on_evict = FLAGS_offload_on_evict;
+    }
+    if ((google::GetCommandLineFlagInfo("writeback_slot_duration_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.writeback_slot_duration_ms =
+            FLAGS_writeback_slot_duration_ms;
     }
     if ((google::GetCommandLineFlagInfo("offload_force_evict", &info) &&
          !info.is_default) ||
@@ -1811,6 +1825,8 @@ int main(int argc, char* argv[]) {
         << ", kv_events_bind_endpoint=" << master_config.kv_events_bind_endpoint
         << ", kv_events_backend_id=" << master_config.kv_events_backend_id
         << ", offload_on_evict=" << master_config.offload_on_evict
+        << ", writeback_slot_duration_ms="
+        << master_config.writeback_slot_duration_ms
         << ", offload_force_evict=" << master_config.offload_force_evict
         << ", offloading_queue_limit=" << master_config.offloading_queue_limit
         << ", offload_cap_ratio=" << master_config.offload_cap_ratio
