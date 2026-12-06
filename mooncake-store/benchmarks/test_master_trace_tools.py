@@ -785,12 +785,15 @@ class TestSuite(unittest.TestCase):
             suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
             self.assertEqual(suite["reports"][0]["verdict"], "invalid")
 
-    def test_malformed_gate_is_invalid(self):
-        with tempfile.TemporaryDirectory() as td:
-            completed, suite_dir = self.run_suite(td, "--stub-gate-raw={")
-            self.assertEqual(completed.returncode, 2, completed.stderr)
-            suite = json.loads((suite_dir / "suite.json").read_text(encoding="utf-8"))
-            self.assertEqual(suite["reports"][0]["verdict"], "invalid")
+    def test_malformed_gate_is_invalid(self) -> None:
+        for raw in ("{", '{"verdict":[]}', '{"verdict":{}}'):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as td:
+                completed, suite_dir = self.run_suite(td, f"--stub-gate-raw={raw}")
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                suite = json.loads(
+                    (suite_dir / "suite.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(suite["reports"][0]["verdict"], "invalid")
 
     def test_managed_flags_cannot_be_forwarded(self):
         with tempfile.TemporaryDirectory() as td:

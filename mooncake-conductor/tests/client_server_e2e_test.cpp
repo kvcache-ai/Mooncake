@@ -1382,7 +1382,9 @@ TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
         msgpack::sbuffer buffer;
         msgpack::packer<msgpack::sbuffer> packer(&buffer);
         packer.pack_array(3);
-        packer.pack(1.0);
+        // msgpack-c 6 packs an integral double as an integer, which the vLLM
+        // decoder rejects as a timestamp, so write the float64 encoding.
+        RouterEventPublisher::PackFloat64(buffer, 1.0);
         packer.pack_array(1);
         packer.pack_map(removed ? 4 : 9);
         packer.pack("type");
