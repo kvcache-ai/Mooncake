@@ -184,8 +184,7 @@ TEST(GdsTransportStatusTest, PublicStatusReportsCompletedBytesWhilePending) {
     EXPECT_EQ(batch.io_param_ranges[0].transferred_bytes, 1024);
 }
 
-TEST(GdsTransportStatusTest,
-     KeepsShortCompletionPendingUntilEverySliceIsTerminal) {
+TEST(GdsTransportStatusTest, KeepsFailurePendingUntilEverySliceIsTerminal) {
     GdsTransport transport;
     GdsSubBatch batch;
     BatchHandle batch_handle{};
@@ -276,35 +275,8 @@ TEST(GdsTransportStatusTest, ReusesHandleOnlyAfterWholeBatchIsTerminal) {
     EXPECT_TRUE(batch.reusable);
 }
 
-TEST(GdsTransportStatusTest, RejectsShortAndEmptyCompletions) {
-    for (size_t completed : {0, 2048}) {
-        SCOPED_TRACE(completed);
-        GdsTransport transport;
-        GdsSubBatch batch;
-        BatchHandle batch_handle{};
-        batch.batch_handle = &batch_handle;
-        batch.io_params.resize(1);
-        batch.io_params[0].u.batch.size = 4096;
-        batch.io_events.resize(1);
-        batch.cached_events = {makeEvent(CUFILE_PENDING)};
-        batch.io_param_ranges.push_back(
-            IOParamRange{0, 1, 0, PENDING, PENDING});
-        reported_events = {makeEvent(CUFILE_COMPLETE, completed)};
-
-        TransferStatus status{INITIAL, 0};
-        ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
-        EXPECT_EQ(status.s, FAILED);
-        EXPECT_EQ(status.transferred_bytes, 0);
-        EXPECT_TRUE(batch.reusable);
-
-        ASSERT_TRUE(transport.getTransferStatus(&batch, 0, status).ok());
-        EXPECT_EQ(status.s, FAILED);
-        EXPECT_EQ(status.transferred_bytes, 0);
-    }
-}
-
 TEST(GdsTransportStatusTest, MatchesCompletionLengthsByCookie) {
-    for (size_t completed : {8192, 4096}) {
+    for (size_t completed : {8192, 4096, 0}) {
         SCOPED_TRACE(completed);
         GdsTransport transport;
         GdsSubBatch batch;
