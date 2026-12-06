@@ -12,8 +12,15 @@
 
 namespace mooncake {
 
+inline std::string NormalizeEgmStoreProtocol(const std::string& protocol) {
+    return protocol == "nvlink_host" ? "mnnvl" : protocol;
+}
+
 struct EgmStorePoolConfig {
     bool enabled = false;
+    // Auto discovery covers every GPU-local host NUMA node that supports
+    // host-NUMA VMM and fabric handles. MC_FABRIC_NUMA (nvlink_host only)
+    // pins the pool to one node by clearing this flag.
     bool auto_numa_nodes = true;
     std::vector<int> numa_nodes;
 };
