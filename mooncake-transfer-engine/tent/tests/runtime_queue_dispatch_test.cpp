@@ -474,6 +474,30 @@ TEST(StrictMnnvlLifecycle, DrainFailureAndDuplicateRegistrationsPreventFree) {
     EXPECT_TRUE(engine.freeLocalMemory(base).ok());
 }
 
+TEST(StrictMnnvlLifecycle, SubrangeExportBlocksFreeOfWholeAllocation) {
+    auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
+    cfg->set("enable_runtime_queue", false);
+    TransferEngineImpl engine(cfg);
+    ASSERT_TRUE(engine.available());
+    auto fake = std::make_shared<FakeTransport>(MNNVL);
+    engine.swapTransportForTest(MNNVL, fake);
+    MemoryOptions options;
+    options.type = MNNVL;
+    options.location = "cpu:0";
+    options.require_remote_export = true;
+
+    // A strict export of a sub-range still pins the whole allocation, so the
+    // free must be refused while any part of it stays remotely addressable.
+    void* base = nullptr;
+    ASSERT_TRUE(engine.allocateLocalMemory(&base, 64, options).ok());
+    ASSERT_TRUE(engine.registerLocalMemory({base}, {16}, options).ok());
+    EXPECT_FALSE(engine.freeLocalMemory(base).ok());
+
+    // Releasing the export makes the allocation freeable again.
+    ASSERT_TRUE(engine.unregisterLocalMemory(base).ok());
+    EXPECT_TRUE(engine.freeLocalMemory(base).ok());
+}
+
 TEST(StrictMnnvlLifecycle, RemoteExportRejectsLocalOnlyPermission) {
     auto cfg = makeRuntimeQueueConfig(1, 1UL << 20);
     cfg->set("enable_runtime_queue", false);
