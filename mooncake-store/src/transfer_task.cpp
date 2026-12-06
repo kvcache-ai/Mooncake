@@ -907,6 +907,7 @@ void TransferEngineOperationState::check_task_status() {
     // could cause issues when freeBatchID is called in the destructor.
     bool all_terminated = true;
     std::vector<size_t> failed_task_ids;
+    std::vector<size_t> timed_out_task_ids;
 
     for (size_t i = 0; i < batch_size_; ++i) {
         TransferStatus status;
@@ -951,6 +952,14 @@ void TransferEngineOperationState::check_task_status() {
             case TransferStatusEnum::COMPLETED:
                 // This transfer is done successfully
                 break;
+            case TransferStatusEnum::TIMEOUT:
+                // TIMEOUT is a terminal state in the transport layer (see
+                // TransferEngineImpl's is_terminal check). Without this case
+                // TIMEOUT falls into `default`, leaving the batch "in progress"
+                // until the 60 s fallback timeout once MC_SLICE_TIMEOUT is
+                // enabled.
+                timed_out_task_ids.push_back(i);
+                break;
             case TransferStatusEnum::FAILED:
             case TransferStatusEnum::CANCELED:
             case TransferStatusEnum::INVALID:
@@ -983,6 +992,17 @@ void TransferEngineOperationState::check_task_status() {
         }
         LOG(ERROR) << "Batch " << batch_id_
                    << " completed with task failures: task_ids=[" << oss.str()
+                   << "]";
+        ec = ErrorCode::TRANSFER_FAIL;
+    }
+    if (!timed_out_task_ids.empty()) {
+        std::ostringstream oss;
+        for (size_t j = 0; j < timed_out_task_ids.size(); ++j) {
+            if (j > 0) oss << ", ";
+            oss << timed_out_task_ids[j];
+        }
+        LOG(ERROR) << "Batch " << batch_id_
+                   << " completed with timed-out tasks: task_ids=[" << oss.str()
                    << "]";
         ec = ErrorCode::TRANSFER_FAIL;
     }

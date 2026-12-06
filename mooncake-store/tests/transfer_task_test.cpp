@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "config.h"
 #include "types.h"
 #include "pinned_buffer_pool.h"
 #if defined(USE_CUDA) || defined(MOONCAKE_TEST_CUDA_H2D)
@@ -117,6 +118,147 @@ TEST_F(TransferTaskTest, MemcpyOperationState) {
     state->set_completed(ErrorCode::OK);
     EXPECT_TRUE(state->is_completed());
     EXPECT_EQ(state->get_result(), ErrorCode::OK);
+}
+
+namespace {
+
+class ScopedSliceTimeout {
+   public:
+    explicit ScopedSliceTimeout(int64_t timeout_sec)
+        : prev_(globalConfig().slice_timeout) {
+        globalConfig().slice_timeout = timeout_sec;
+    }
+
+    ~ScopedSliceTimeout() { globalConfig().slice_timeout = prev_; }
+
+   private:
+    int64_t prev_;
+};
+
+struct SliceCacheAccessor : Transport {
+    static Slice* Allocate() { return getSliceCache().allocate(); }
+};
+
+void AppendSyntheticTask(Transport::BatchDesc& batch_desc, BatchID batch_id,
+                         TransferStatusEnum status) {
+    auto& task = batch_desc.task_list.emplace_back();
+    task.slice_count = 1;
+    task.batch_id = batch_id;
+    switch (status) {
+        case TransferStatusEnum::COMPLETED:
+            task.success_slice_count = 1;
+            break;
+        case TransferStatusEnum::FAILED:
+            task.failed_slice_count = 1;
+            break;
+        case TransferStatusEnum::TIMEOUT: {
+            auto* slice = SliceCacheAccessor::Allocate();
+            // Any positive timestamp far in the past trips checkSliceTimeout()
+            // immediately without sleeping.
+            slice->ts = 1;
+            task.slice_list.push_back(slice);
+            break;
+        }
+        case TransferStatusEnum::WAITING:
+            break;
+        default:
+            FAIL() << "Unsupported synthetic status";
+    }
+}
+
+void MarkSyntheticTasksFinished(Transport::BatchDesc& batch_desc) {
+    for (auto& task : batch_desc.task_list) {
+        task.is_finished = true;
+    }
+}
+
+}  // namespace
+
+TEST_F(TransferTaskTest, TransferEngineStateTreatsTimeoutAsTerminal) {
+    ScopedEnvVar disable_tent("MC_USE_TENT", "0");
+    ScopedSliceTimeout slice_timeout(1);
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+
+    const BatchID batch_id = engine.allocateBatchID(1);
+    ASSERT_NE(batch_id, INVALID_BATCH_ID);
+    auto& batch_desc = Transport::toBatchDesc(batch_id);
+    AppendSyntheticTask(batch_desc, batch_id, TransferStatusEnum::TIMEOUT);
+
+    {
+        auto state =
+            std::make_shared<TransferEngineOperationState>(engine, batch_id, 1);
+        TransferFuture future(state);
+
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_EQ(future.wait(), ErrorCode::TRANSFER_FAIL);
+        EXPECT_LT(std::chrono::steady_clock::now() - start,
+                  std::chrono::seconds(5));
+        EXPECT_TRUE(state->is_completed());
+        EXPECT_EQ(state->get_result(), ErrorCode::TRANSFER_FAIL);
+
+        MarkSyntheticTasksFinished(batch_desc);
+    }
+
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, TransferEngineStateTimeoutWaitsForInFlightSibling) {
+    ScopedEnvVar disable_tent("MC_USE_TENT", "0");
+    ScopedSliceTimeout slice_timeout(1);
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+
+    const BatchID batch_id = engine.allocateBatchID(2);
+    ASSERT_NE(batch_id, INVALID_BATCH_ID);
+    auto& batch_desc = Transport::toBatchDesc(batch_id);
+    AppendSyntheticTask(batch_desc, batch_id, TransferStatusEnum::TIMEOUT);
+    AppendSyntheticTask(batch_desc, batch_id, TransferStatusEnum::WAITING);
+
+    {
+        auto state =
+            std::make_shared<TransferEngineOperationState>(engine, batch_id, 2);
+
+        // Task 1 is still in flight; the batch must not settle early.
+        EXPECT_FALSE(state->is_completed());
+
+        batch_desc.task_list[1].success_slice_count = 1;
+        EXPECT_TRUE(state->is_completed());
+        EXPECT_EQ(state->get_result(), ErrorCode::TRANSFER_FAIL);
+
+        MarkSyntheticTasksFinished(batch_desc);
+    }
+
+    EXPECT_EQ(engine.freeEngine(), 0);
+}
+
+TEST_F(TransferTaskTest, TransferEngineStateMixedFailedAndTimeoutIsTerminal) {
+    ScopedEnvVar disable_tent("MC_USE_TENT", "0");
+    ScopedSliceTimeout slice_timeout(1);
+
+    TransferEngine engine(false);
+    ASSERT_EQ(engine.init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+
+    const BatchID batch_id = engine.allocateBatchID(3);
+    ASSERT_NE(batch_id, INVALID_BATCH_ID);
+    auto& batch_desc = Transport::toBatchDesc(batch_id);
+    AppendSyntheticTask(batch_desc, batch_id, TransferStatusEnum::COMPLETED);
+    AppendSyntheticTask(batch_desc, batch_id, TransferStatusEnum::FAILED);
+    AppendSyntheticTask(batch_desc, batch_id, TransferStatusEnum::TIMEOUT);
+
+    {
+        auto state =
+            std::make_shared<TransferEngineOperationState>(engine, batch_id, 3);
+
+        EXPECT_TRUE(state->is_completed());
+        EXPECT_EQ(state->get_result(), ErrorCode::TRANSFER_FAIL);
+
+        MarkSyntheticTasksFinished(batch_desc);
+    }
+
+    EXPECT_EQ(engine.freeEngine(), 0);
 }
 
 // Test MemcpyWorkerPool basic functionality
