@@ -1717,6 +1717,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     {
         std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
         dummy_ping_client_ = client_;
+        dummy_hostname_ = this->local_hostname;
     }
 
     return {};
@@ -1979,6 +1980,7 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     {
         std::lock_guard<std::mutex> heartbeat_lock(dummy_heartbeat_mutex_);
         dummy_ping_client_.reset();
+        dummy_hostname_.clear();
         dummy_heartbeats_.clear();
     }
     if (file_storage_) {
@@ -6007,6 +6009,14 @@ RealClient::build_ranged_read_metadata_from_query_result(
 }
 
 std::string RealClient::get_hostname() const { return local_hostname; }
+
+tl::expected<std::string, ErrorCode> RealClient::get_hostname_internal() {
+    std::lock_guard<std::mutex> lock(dummy_heartbeat_mutex_);
+    if (dummy_ping_client_.expired()) {
+        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    return dummy_hostname_;
+}
 
 std::vector<int> RealClient::batch_put_from(
     const std::vector<std::string> &keys, const std::vector<void *> &buffers,
