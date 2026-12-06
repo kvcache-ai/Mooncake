@@ -233,9 +233,15 @@ class RdmaTransport : public Transport {
 
     // Notification worker thread
     void notifyWorkerThread();
+    // Arms every notification CQ and sleeps on their completion channels
+    // until one fires, the wakeup fd is written or timeout_ms passes.
+    // Returns false when some notification CQ cannot be waited on, so the
+    // caller falls back to polling.
+    bool waitNotifyEvents(int timeout_ms);
     std::thread notify_worker_;
     std::atomic<bool> notify_worker_running_;
-    int notify_poll_interval_us_;                   // Adaptive polling interval
+    int notify_wakeup_fd_ = -1;    // eventfd: wakes the worker for shutdown
+    int notify_poll_interval_us_;  // Polling interval without CQ events
     static constexpr int kNotifyMinPollUs = 100;    // 100us
     static constexpr int kNotifyMaxPollUs = 10000;  // 10ms
 };
