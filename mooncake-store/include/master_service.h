@@ -1938,11 +1938,28 @@ class MasterService {
         const std::function<void(const TenantId&, metadata::Namespace&)>& visit)
         const;
 
+    // Accumulated cache-hit metrics for a point or batch replica read, flushed
+    // once per request instead of per key.
+    struct ReadHitCounters {
+        int64_t mem_hit_nums = 0;
+        int64_t mem_hit_bytes = 0;
+        int64_t file_hit_nums = 0;
+        int64_t file_hit_bytes = 0;
+        int64_t valid_get_nums = 0;
+
+        void Flush() const;
+    };
+
     // The work client reads leave for when they hold no lock on any key:
-    // queueing a promotion for each read served only from LOCAL_DISK, and
-    // counting each object's access towards another memory replica once.
+    // updating DFS LRU state, queueing a promotion for each read served only
+    // from LOCAL_DISK, and counting each object's access towards another memory
+    // replica once.
     class ReadFollowUps {
        public:
+        void RecordDfsAccess(const std::string& key,
+                             DistributedFSDescriptor descriptor) {
+            dfs_accesses_.push_back({key, std::move(descriptor)});
+        }
         void Promote(const TenantId& tenant_id, const std::string& key) {
             promotions_.push_back({tenant_id, key});
         }
@@ -1955,6 +1972,12 @@ class MasterService {
         void Run(MasterService& service) const;
 
        private:
+        struct DfsAccess {
+            std::string key;
+            DistributedFSDescriptor descriptor;
+        };
+
+        std::vector<DfsAccess> dfs_accesses_;
         std::vector<ObjectIdentity> promotions_;
         std::vector<ObjectIdentity> accesses_;
         std::unordered_set<std::string> accessed_;
@@ -1967,12 +1990,14 @@ class MasterService {
                            lease_deadline) const;
     std::optional<std::chrono::system_clock::time_point> MakeReadLeaseDeadline(
         bool grant_lease) const;
-    // A client read of an object: its readable replicas, after the read's
-    // effects on it (the read lease, the DFS LRU, hit metrics). What is left
-    // for when no key is held goes to `follow_ups`.
+    // A client read of an object: its readable replicas, after extending its
+    // read lease to `lease_deadline` and recording hit metrics. Work that must
+    // run without holding stripe or key locks goes to `follow_ups`.
     auto ReadReplicaList(const TenantId& tenant_id, const std::string& key,
                          const ObjectMetadata& metadata,
-                         ReadFollowUps& follow_ups)
+                         std::chrono::system_clock::time_point lease_deadline,
+                         ReadFollowUps& follow_ups,
+                         ReadHitCounters& hit_counters) const
         -> tl::expected<GetReplicaListResponse, ErrorCode>;
     // An admin read of an object, which leaves it as it is.
     auto ReadReplicaListForAdmin(const ObjectMetadata& metadata) const

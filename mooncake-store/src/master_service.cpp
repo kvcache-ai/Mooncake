@@ -4730,6 +4730,7 @@ auto MasterService::GetReplicaList(const std::string& key,
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
 
     ReadFollowUps follow_ups;
+    ReadHitCounters hit_counters;
     auto resp = [&]() -> tl::expected<GetReplicaListResponse, ErrorCode> {
         MetadataAccessorRO accessor(this, object_id);
 
@@ -4740,24 +4741,41 @@ auto MasterService::GetReplicaList(const std::string& key,
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         return ReadReplicaList(object_id.tenant_id, key, accessor.Get(),
-                               follow_ups);
+                               *MakeReadLeaseDeadline(/*grant_lease=*/true),
+                               follow_ups, hit_counters);
     }();
+    hit_counters.Flush();
     // RO accessor released. Safe to take a fresh RW accessor now.
     follow_ups.Run(*this);
     return resp;
 }
 
-auto MasterService::ReadReplicaList(const TenantId& tenant_id,
-                                    const std::string& key,
-                                    const ObjectMetadata& metadata,
-                                    ReadFollowUps& follow_ups)
+void MasterService::ReadHitCounters::Flush() const {
+    auto& metrics = MasterMetricManager::instance();
+    if (mem_hit_nums > 0) {
+        metrics.inc_mem_cache_hit_nums(mem_hit_nums);
+        metrics.inc_mem_cache_hit_bytes(mem_hit_bytes);
+    }
+    if (file_hit_nums > 0) {
+        metrics.inc_file_cache_hit_nums(file_hit_nums);
+        metrics.inc_file_cache_hit_bytes(file_hit_bytes);
+    }
+    if (valid_get_nums > 0) {
+        metrics.inc_valid_get_nums(valid_get_nums);
+    }
+}
+
+auto MasterService::ReadReplicaList(
+    const TenantId& tenant_id, const std::string& key,
+    const ObjectMetadata& metadata,
+    std::chrono::system_clock::time_point lease_deadline,
+    ReadFollowUps& follow_ups, ReadHitCounters& hit_counters) const
     -> tl::expected<GetReplicaListResponse, ErrorCode> {
     auto replica_list = GetReadableReplicaDescriptors(metadata);
     if (dfs_allocator_) {
         for (const auto& replica : replica_list) {
             if (replica.is_dfs_replica()) {
-                const auto& desc = replica.get_dfs_descriptor();
-                dfs_allocator_->UpdateAccess(key, desc);
+                follow_ups.RecordDfsAccess(key, replica.get_dfs_descriptor());
             }
         }
     }
@@ -4774,18 +4792,18 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 
     // TODO: NoF SSD support (ranhaojia)
     if (replica_list[0].is_memory_replica()) {
-        MasterMetricManager::instance().inc_mem_cache_hit_nums();
-        MasterMetricManager::instance().inc_mem_cache_hit_bytes(
-            static_cast<int64_t>(metadata.TotalLength()));
+        ++hit_counters.mem_hit_nums;
+        hit_counters.mem_hit_bytes +=
+            static_cast<int64_t>(metadata.TotalLength());
     } else if (replica_list[0].is_local_disk_replica() ||
                replica_list[0].is_disk_replica()) {
-        MasterMetricManager::instance().inc_file_cache_hit_nums();
-        MasterMetricManager::instance().inc_file_cache_hit_bytes(
-            static_cast<int64_t>(metadata.TotalLength()));
+        ++hit_counters.file_hit_nums;
+        hit_counters.file_hit_bytes +=
+            static_cast<int64_t>(metadata.TotalLength());
     }
-    MasterMetricManager::instance().inc_valid_get_nums();
-    // Grant the lease while the key still protects the advertised replicas.
-    metadata.GrantReadLease(std::chrono::milliseconds(default_kv_lease_ttl_));
+    ++hit_counters.valid_get_nums;
+    // Extend the lease while the key still protects the advertised replicas.
+    metadata.ExtendReadLeaseTo(lease_deadline);
 
     // Promotion-on-hit eligibility: only when no MEMORY replica is
     // present but at least one LOCAL_DISK replica is. Decided here while
@@ -4823,6 +4841,11 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
 }
 
 void MasterService::ReadFollowUps::Run(MasterService& service) const {
+    if (service.dfs_allocator_) {
+        for (const auto& entry : dfs_accesses_) {
+            service.dfs_allocator_->UpdateAccess(entry.key, entry.descriptor);
+        }
+    }
     for (const auto& object_id : promotions_) {
         service.TryPushPromotionQueue(object_id);
     }
@@ -4879,18 +4902,26 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     }
 
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
-    ReadFollowUps follow_ups;
+    MasterMetricManager::instance().inc_total_get_nums(
+        static_cast<int64_t>(keys.size()));
+
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-        MasterMetricManager::instance().inc_total_get_nums();
-        MetadataAccessorRO accessor(this, normalized_tenant, keys[i]);
-        if (!accessor.Exists()) {
-            VLOG(1) << "key=" << keys[i] << ", info=object_not_found";
-            continue;
-        }
-        results[i] = ReadReplicaList(normalized_tenant, keys[i], accessor.Get(),
-                                     follow_ups);
+    const metadata::Namespace* ns = namespaces_.Lookup(normalized_tenant);
+    if (ns == nullptr) {
+        return results;
     }
+
+    const auto lease_deadline = *MakeReadLeaseDeadline(/*grant_lease=*/true);
+    ReadFollowUps follow_ups;
+    ReadHitCounters hit_counters;
+    ns->objects.BatchRead(keys, [&](size_t i, const ObjectMetadata& metadata) {
+        if (!metadata.IsValid()) {
+            return;
+        }
+        results[i] = ReadReplicaList(normalized_tenant, keys[i], metadata,
+                                     lease_deadline, follow_ups, hit_counters);
+    });
+    hit_counters.Flush();
     follow_ups.Run(*this);
     return results;
 }
@@ -4909,12 +4940,17 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
     }
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-        MetadataAccessorRO accessor(this, tenant_id, keys[i]);
-        if (accessor.Exists()) {
-            results[i] = ReadReplicaListForAdmin(accessor.Get());
-        }
+    const metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
+    if (ns == nullptr) {
+        return results;
     }
+
+    ns->objects.BatchRead(keys, [&](size_t i, const ObjectMetadata& metadata) {
+        if (!metadata.IsValid()) {
+            return;
+        }
+        results[i] = ReadReplicaListForAdmin(metadata);
+    });
     return results;
 }
 

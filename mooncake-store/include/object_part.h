@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <span>
@@ -62,9 +63,11 @@ class ObjectPart {
     // decides how to isolate, defer or release them.
     template <typename Pred>
     [[nodiscard]] std::vector<Replica> PopReplicas(Pred&& pred) {
-        auto partition_point = std::partition(
-            replicas_.begin(), replicas_.end(),
-            [&pred](const Replica& replica) { return !pred(replica); });
+        auto partition_point =
+            std::partition(replicas_.begin(), replicas_.end(),
+                           [&pred](const Replica& replica) {
+                               return !std::invoke(pred, replica);
+                           });
 
         std::vector<Replica> popped_replicas;
         if (partition_point != replicas_.end()) {

@@ -307,25 +307,26 @@ struct ObjectMetadata {
         MutablePart(0).AddReplicas(std::move(replicas));
     }
 
-    std::vector<Replica> PopReplicas(
-        const std::function<bool(const Replica&)>& pred_fn) {
-        return MutablePart(0).PopReplicas(pred_fn);
+    template <typename Pred>
+    std::vector<Replica> PopReplicas(Pred&& pred_fn) {
+        return MutablePart(0).PopReplicas(std::forward<Pred>(pred_fn));
     }
 
     std::vector<Replica> PopReplicas() { return MutablePart(0).PopReplicas(); }
 
-    size_t EraseReplicas(const std::function<bool(const Replica&)>& pred_fn) {
-        return MutablePart(0).PopReplicas(pred_fn).size();
+    template <typename Pred>
+    size_t EraseReplicas(Pred&& pred_fn) {
+        return MutablePart(0).PopReplicas(std::forward<Pred>(pred_fn)).size();
     }
 
     // visit_fn may modify the replica but must not add or pop replicas.
-    size_t VisitReplicas(const std::function<bool(const Replica&)>& pred_fn,
-                         const std::function<void(Replica&)>& visit_fn) {
+    template <typename Pred, typename Visit>
+    size_t VisitReplicas(Pred&& pred_fn, Visit&& visit_fn) {
         size_t num_visited = 0;
 
         for (auto& replica : MutablePart(0).replicas()) {
-            if (pred_fn(replica)) {
-                visit_fn(replica);
+            if (std::invoke(pred_fn, replica)) {
+                std::invoke(visit_fn, replica);
                 num_visited++;
             }
         }
@@ -333,14 +334,13 @@ struct ObjectMetadata {
         return num_visited;
     }
 
-    size_t VisitReplicas(
-        const std::function<bool(const Replica&)>& pred_fn,
-        const std::function<void(const Replica&)>& visit_fn) const {
+    template <typename Pred, typename Visit>
+    size_t VisitReplicas(Pred&& pred_fn, Visit&& visit_fn) const {
         size_t num_visited = 0;
 
         for (const auto& replica : GetPart(0).replicas()) {
-            if (pred_fn(replica)) {
-                visit_fn(replica);
+            if (std::invoke(pred_fn, replica)) {
+                std::invoke(visit_fn, replica);
                 num_visited++;
             }
         }
@@ -354,14 +354,16 @@ struct ObjectMetadata {
                                    std::forward<Pred>(pred_fn));
     }
 
-    bool AllReplicas(const std::function<bool(const Replica&)>& pred_fn) const {
-        return std::ranges::all_of(GetPart(0).replicas(), pred_fn);
+    template <typename Pred>
+    bool AllReplicas(Pred&& pred_fn) const {
+        return std::ranges::all_of(GetPart(0).replicas(),
+                                   std::forward<Pred>(pred_fn));
     }
 
-    size_t CountReplicas(
-        const std::function<bool(const Replica&)>& pred_fn) const {
-        return static_cast<size_t>(
-            std::ranges::count_if(GetPart(0).replicas(), pred_fn));
+    template <typename Pred>
+    size_t CountReplicas(Pred&& pred_fn) const {
+        return static_cast<size_t>(std::ranges::count_if(
+            GetPart(0).replicas(), std::forward<Pred>(pred_fn)));
     }
 
     size_t CountReplicas() const { return GetPart(0).replicas().size(); }
@@ -370,10 +372,11 @@ struct ObjectMetadata {
         return GetPart(0).replicas();
     }
 
-    Replica* GetFirstReplica(
-        const std::function<bool(const Replica&)>& pred_fn) {
+    template <typename Pred>
+    Replica* GetFirstReplica(Pred&& pred_fn) {
         auto replicas = MutablePart(0).replicas();
-        const auto it = std::ranges::find_if(replicas, pred_fn);
+        const auto it =
+            std::ranges::find_if(replicas, std::forward<Pred>(pred_fn));
         return it != replicas.end() ? &(*it) : nullptr;
     }
 

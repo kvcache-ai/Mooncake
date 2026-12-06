@@ -233,4 +233,61 @@ TEST_F(BatchReadTest, LargeBatchExistMatchesPointReadsAndGrantsLeases) {
               ErrorCode::OBJECT_HAS_LEASE);
 }
 
+TEST_F(BatchReadTest,
+       LargeBatchGetReplicaListMatchesPointReadsAndGrantsLeases) {
+    MasterService service(MultiTenantConfig());
+    const auto context = PrepareSimpleSegment(service);
+    Populate(service, context.client_id);
+
+    std::vector<std::string> keys;
+    constexpr int kLargeCount = 3000;
+    keys.reserve(kLargeCount + 5);
+    for (int i = 0; i < kLargeCount; ++i) {
+        keys.push_back("a" + std::to_string(i % kKeysPerTenant));
+    }
+    keys.push_back("a7");
+    keys.push_back("a-pending");
+    keys.push_back("absent");
+    keys.push_back("b3");
+    keys.push_back("a7");
+
+    // Admin batch reads return replicas for readable keys without leasing them.
+    const auto admin_results =
+        service.BatchGetReplicaListForAdmin(keys, kTenantA);
+    ASSERT_EQ(admin_results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (ReadableInTenantA(keys[i])) {
+            ASSERT_TRUE(admin_results[i].has_value()) << keys[i];
+            EXPECT_FALSE(admin_results[i]->replicas.empty()) << keys[i];
+        } else if (keys[i] == "a-pending") {
+            ASSERT_FALSE(admin_results[i].has_value());
+            EXPECT_EQ(admin_results[i].error(),
+                      ErrorCode::REPLICA_IS_NOT_READY);
+        } else {
+            ASSERT_FALSE(admin_results[i].has_value());
+            EXPECT_EQ(admin_results[i].error(), ErrorCode::OBJECT_NOT_FOUND);
+        }
+    }
+    EXPECT_TRUE(service.Remove("a0", kTenantA).has_value());
+
+    // Client batch reads match point reads and grant leases on readable hits.
+    const auto client_results = service.BatchGetReplicaList(keys, kTenantA);
+    ASSERT_EQ(client_results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i] != "a0" && ReadableInTenantA(keys[i])) {
+            ASSERT_TRUE(client_results[i].has_value()) << keys[i];
+            EXPECT_FALSE(client_results[i]->replicas.empty()) << keys[i];
+        } else if (keys[i] == "a-pending") {
+            ASSERT_FALSE(client_results[i].has_value());
+            EXPECT_EQ(client_results[i].error(),
+                      ErrorCode::REPLICA_IS_NOT_READY);
+        } else {
+            ASSERT_FALSE(client_results[i].has_value());
+            EXPECT_EQ(client_results[i].error(), ErrorCode::OBJECT_NOT_FOUND);
+        }
+    }
+    EXPECT_EQ(service.Remove("a1", kTenantA).error(),
+              ErrorCode::OBJECT_HAS_LEASE);
+}
+
 }  // namespace mooncake::test
