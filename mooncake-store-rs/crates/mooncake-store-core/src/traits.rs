@@ -122,6 +122,11 @@ pub trait MetadataBackend: Send + Sync {
             .find(|lease| lease.runtime.stable_id == *stable_id))
     }
 
+    /// Lists client leases whose expiry has not yet passed.
+    ///
+    /// Backends must exclude leases with `expires_at_ms` in the past, matching
+    /// [`Self::get_client_lease`], so callers never observe a lease that a
+    /// point lookup already reports as absent.
     fn list_live_clients(&self) -> Result<Vec<ClientLease>>;
 
     fn publish_segment(&self, segment: &SegmentAnnouncement) -> Result<()>;

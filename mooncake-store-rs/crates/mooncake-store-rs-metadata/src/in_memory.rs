@@ -423,11 +423,13 @@ impl MetadataBackend for InMemoryMetadataBackend {
             .clients
             .values()
             .filter(|lease| {
-                self.tenant_storage_prefix()
-                    .as_deref()
-                    .is_none_or(|prefix| {
-                        lease.runtime.stable_id.0.starts_with(&format!("{prefix}/"))
-                    })
+                Self::is_present_lease(lease)
+                    && self
+                        .tenant_storage_prefix()
+                        .as_deref()
+                        .is_none_or(|prefix| {
+                            lease.runtime.stable_id.0.starts_with(&format!("{prefix}/"))
+                        })
             })
             .cloned()
             .map(|lease| self.unscope_lease(lease))
@@ -1523,6 +1525,29 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(tenant_a.get_object_route(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn list_live_clients_excludes_expired_leases() {
+        let metadata = InMemoryMetadataBackend::new();
+        let live = active_lease("live-client", 1);
+        let mut expired = active_lease("expired-client", 1);
+        expired.expires_at_ms = now_ms().saturating_sub(1);
+
+        metadata
+            .upsert_client_lease(&live)
+            .expect("live lease should write");
+        metadata
+            .upsert_client_lease(&expired)
+            .expect("expired lease should still be stored");
+
+        let listed = metadata.list_live_clients().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].runtime, live.runtime);
+        assert!(metadata
+            .get_client_lease(&expired.runtime)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
