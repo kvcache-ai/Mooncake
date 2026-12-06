@@ -25,6 +25,8 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <numeric>
 
 #include "context.h"
@@ -240,7 +242,10 @@ class Workers {
     // hardware reports as up.
     void resumePausedContexts();
 
-    Status generatePostPath(RdmaSlice* slice);
+    // With `pending` (the worker loop), a remote descriptor that is not
+    // cached yet is fetched in the background instead of inline: `pending` is
+    // set and the slice should be retried. Without it the lookup may block.
+    Status generatePostPath(RdmaSlice* slice, bool* pending = nullptr);
 
    private:
     struct RouteHint {
@@ -255,7 +260,8 @@ class Workers {
     };
 
     Status getRouteHint(RouteHint& hint, SegmentID segment_id, uint64_t addr,
-                        uint64_t length);
+                        uint64_t length, bool* pending = nullptr,
+                        uint64_t fresh_since = 0);
 
     uint64_t allocationDeviceMask(const RouteHint& source,
                                   const RouteHint& target);
@@ -288,6 +294,28 @@ class Workers {
     std::atomic<bool> running_;
     std::atomic<bool> accepting_submits_{true};
 
+    struct ConnectJob {
+        std::string key;
+        std::shared_ptr<RdmaEndPoint> endpoint;
+        std::string segment_name, device_name, rpc_server_addr;
+    };
+    struct ConnectState {
+        bool inflight = false;
+        uint64_t failed_at = 0;
+    };
+    static constexpr uint64_t kConnectFailureHoldNs = 1000000000ull;  // 1 s
+    // How long a slice that is waiting for a background descriptor fetch or
+    // endpoint setup stays out of path generation after being put back.
+    static constexpr uint64_t kPendingRetryNs = 200000;  // 200 us
+    static constexpr int kMaxConnectThreads = 8;
+    std::mutex connect_mu_;
+    std::condition_variable connect_cv_;
+    std::deque<ConnectJob> connect_queue_;
+    std::unordered_map<std::string, ConnectState> connect_states_;
+    std::vector<std::thread> connect_threads_;
+    size_t connect_idle_ = 0;
+    bool connect_stop_ = false;
+
     struct PostPath {
         int local_device_id;
         SegmentID remote_segment_id;
@@ -309,7 +337,24 @@ class Workers {
         }
     };
 
-    std::shared_ptr<RdmaEndPoint> getEndpoint(PostPath path);
+    // Returns nullptr with `pending` set while the remote descriptor is being
+    // fetched or the endpoint is being connected in the background; the
+    // worker never waits on a peer here.
+    std::shared_ptr<RdmaEndPoint> getEndpoint(PostPath path, bool& pending,
+                                              uint64_t fresh_since);
+
+    // Background endpoint setup. ControlClient::bootstrap() waits out its RPC
+    // timeout on an unresponsive peer, so it runs on setup threads and never
+    // on a worker, which would stall every other peer's slices on its lane.
+    // Returns true while a setup for `key` is queued or running (`pending`)
+    // and false if the last one failed less than kConnectFailureHoldNs ago.
+    bool scheduleConnect(const std::string& key,
+                         std::shared_ptr<RdmaEndPoint> endpoint,
+                         const std::string& segment_name,
+                         const std::string& device_name,
+                         const std::string& rpc_server_addr);
+    void connectLoop();
+    void stopConnectThreads();
 
     void disableEndpoint(RdmaSlice* slice);
 

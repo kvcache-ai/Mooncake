@@ -26,12 +26,16 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "tent/common/utils/os.h"
 #include "tent/runtime/segment_manager.h"
 #include "tent/runtime/segment_registry.h"
 #include "tent/runtime/segment_tracker.h"
@@ -960,6 +964,337 @@ TEST(SegmentTrackerTest, ConcurrentWritersVsSnapshotReaders) {
 
     EXPECT_EQ(failures.load(), 0);
     EXPECT_TRUE(buffersOf(manager->getLocal()).empty());
+}
+
+namespace {
+
+// Registry whose lookups block until released, standing in for a peer that
+// has stopped answering GetSegmentDesc.
+class GatedRegistry : public SegmentRegistry {
+   public:
+    Status getSegmentDesc(SegmentDescRef& desc,
+                          const std::string& segment_name) override {
+        calls.fetch_add(1);
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return open_; });
+        if (fail) return Status::RpcServiceError("peer unavailable");
+        auto result = std::make_shared<SegmentDesc>();
+        result->name = segment_name;
+        result->type = SegmentType::Memory;
+        result->detail = MemorySegmentDesc{};
+        desc = result;
+        return Status::OK();
+    }
+    Status putSegmentDesc(SegmentDescRef&) override { return Status::OK(); }
+    Status deleteSegmentDesc(const std::string&) override {
+        return Status::OK();
+    }
+
+    void open() {
+        std::lock_guard<std::mutex> lock(mu_);
+        open_ = true;
+        cv_.notify_all();
+    }
+
+    std::atomic<int> calls{0};
+    std::atomic<bool> fail{false};
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool open_ = false;
+};
+
+// Calls withCachedSegmentNoWait until the background fetch has finished.
+Status waitNoWait(SegmentManager& manager, SegmentID id, std::string& name) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (true) {
+        SegmentDescRef pin;
+        bool pending = false;
+        auto status = manager.withCachedSegmentNoWait(id, pin, pending, 0,
+                                                      [&](SegmentDesc* desc) {
+                                                          name = desc->name;
+                                                          return Status::OK();
+                                                      });
+        if (!pending) return status;
+        if (std::chrono::steady_clock::now() > deadline)
+            return Status::InternalError("fetch did not finish");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+}  // namespace
+
+TEST(SegmentManagerTest, NoWaitLookupDoesNotBlockOnUnresponsivePeer) {
+    auto owned = std::make_unique<GatedRegistry>();
+    auto* registry = owned.get();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    for (int i = 0; i < 3; ++i) {
+        SegmentDescRef pin;
+        bool pending = false;
+        auto start = std::chrono::steady_clock::now();
+        auto status = manager.withCachedSegmentNoWait(
+            id, pin, pending, 0, [](SegmentDesc*) { return Status::OK(); });
+        EXPECT_LT(std::chrono::steady_clock::now() - start,
+                  std::chrono::milliseconds(100));
+        EXPECT_TRUE(pending);
+        EXPECT_FALSE(status.ok());
+    }
+    // Repeated misses share one background fetch.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (registry->calls.load() == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(registry->calls.load(), 1);
+
+    registry->open();
+    std::string name;
+    ASSERT_TRUE(waitNoWait(manager, id, name).ok());
+    EXPECT_EQ(name, "peer");
+
+    // Another thread finds the descriptor in the shared cache.
+    std::thread other([&] {
+        std::string other_name;
+        SegmentDescRef pin;
+        bool pending = true;
+        auto status = manager.withCachedSegmentNoWait(
+            id, pin, pending, 0, [&](SegmentDesc* desc) {
+                other_name = desc->name;
+                return Status::OK();
+            });
+        EXPECT_TRUE(status.ok());
+        EXPECT_FALSE(pending);
+        EXPECT_EQ(other_name, "peer");
+    });
+    other.join();
+    EXPECT_EQ(registry->calls.load(), 1);
+}
+
+TEST(SegmentManagerTest, BlockingLookupFillsSharedCache) {
+    auto owned = std::make_unique<GatedRegistry>();
+    auto* registry = owned.get();
+    registry->open();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    std::thread fetcher([&] {
+        SegmentDescRef pin;
+        EXPECT_TRUE(manager
+                        .withCachedSegment(
+                            id, pin, [](SegmentDesc*) { return Status::OK(); })
+                        .ok());
+    });
+    fetcher.join();
+    SegmentDescRef pin;
+    bool pending = true;
+    EXPECT_TRUE(
+        manager
+            .withCachedSegmentNoWait(id, pin, pending, 0,
+                                     [](SegmentDesc*) { return Status::OK(); })
+            .ok());
+    EXPECT_FALSE(pending);
+    EXPECT_EQ(registry->calls.load(), 1);
+
+    // invalidateRemote drops the shared copy too.
+    ASSERT_TRUE(manager.invalidateRemote(id).ok());
+    std::string name;
+    ASSERT_TRUE(waitNoWait(manager, id, name).ok());
+    EXPECT_EQ(registry->calls.load(), 2);
+}
+
+TEST(SegmentManagerTest, FailedBackgroundFetchIsHeldBeforeRetry) {
+    auto owned = std::make_unique<GatedRegistry>();
+    auto* registry = owned.get();
+    registry->fail = true;
+    registry->open();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    std::string name;
+    auto status = waitNoWait(manager, id, name);
+    EXPECT_TRUE(status.IsRpcServiceError()) << status.ToString();
+    // During the hold the error is returned without another lookup.
+    status = waitNoWait(manager, id, name);
+    EXPECT_TRUE(status.IsRpcServiceError()) << status.ToString();
+    EXPECT_EQ(registry->calls.load(), 1);
+
+    // After the hold one new lookup is made, and it succeeds.
+    registry->fail = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        status = waitNoWait(manager, id, name);
+        if (status.ok()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(name, "peer");
+    EXPECT_EQ(registry->calls.load(), 2);
+}
+
+namespace {
+
+// Registry whose n-th lookup returns a descriptor named "v<n>"; with
+// gate_first, the first lookup waits until open() is called.
+class SequenceRegistry : public SegmentRegistry {
+   public:
+    explicit SequenceRegistry(bool gate_first) : gated_(gate_first) {}
+
+    Status getSegmentDesc(SegmentDescRef& desc, const std::string&) override {
+        const int n = calls.fetch_add(1) + 1;
+        if (n == 1) {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [this] { return !gated_; });
+        }
+        auto result = std::make_shared<SegmentDesc>();
+        result->name = "v" + std::to_string(n);
+        result->type = SegmentType::Memory;
+        result->detail = MemorySegmentDesc{};
+        desc = result;
+        return Status::OK();
+    }
+    Status putSegmentDesc(SegmentDescRef&) override { return Status::OK(); }
+    Status deleteSegmentDesc(const std::string&) override {
+        return Status::OK();
+    }
+
+    void open() {
+        std::lock_guard<std::mutex> lock(mu_);
+        gated_ = false;
+        cv_.notify_all();
+    }
+
+    std::atomic<int> calls{0};
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool gated_;
+};
+
+std::string cachedName(SegmentManager& manager, SegmentID id) {
+    SegmentDescRef desc;
+    EXPECT_TRUE(manager.getRemoteCached(desc, id).ok());
+    return desc ? desc->name : "";
+}
+
+}  // namespace
+
+// The descriptor that failed was dropped and another thread had already
+// published a newer one: the operation must run again on that one.
+TEST(SegmentManagerTest, NoWaitLookupRerunsOperationOnNewerSnapshot) {
+    auto owned = std::make_unique<SequenceRegistry>(false);
+    auto* registry = owned.get();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+    ASSERT_EQ(cachedName(manager, id), "v1");  // this thread caches v1
+
+    std::thread other([&] {
+        ASSERT_TRUE(manager.invalidateRemote(id).ok());
+        EXPECT_EQ(cachedName(manager, id), "v2");  // publishes v2
+    });
+    other.join();
+    ASSERT_EQ(registry->calls.load(), 2);
+
+    int runs = 0;
+    std::string seen;
+    SegmentDescRef pin;
+    bool pending = true;
+    auto status = manager.withCachedSegmentNoWait(
+        id, pin, pending, getCurrentTimeInNano(), [&](SegmentDesc* desc) {
+            ++runs;
+            if (desc->name == "v1")
+                return Status::NeedsRefreshCache("no such buffer in v1");
+            seen = desc->name;
+            return Status::OK();
+        });
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_FALSE(pending);
+    EXPECT_EQ(runs, 2);
+    EXPECT_EQ(seen, "v2");
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin->name, "v2");
+    EXPECT_EQ(registry->calls.load(), 2);
+}
+
+// A descriptor fetched after the request was submitted that still fails is
+// final, as withCachedSegment()'s single refetch is.
+TEST(SegmentManagerTest, NoWaitLookupFailsWhenFreshFetchStillInvalid) {
+    auto owned = std::make_unique<SequenceRegistry>(false);
+    auto* registry = owned.get();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+    ASSERT_EQ(cachedName(manager, id), "v1");
+    const uint64_t submitted = getCurrentTimeInNano();
+
+    std::vector<std::string> seen;
+    auto stale = [&](SegmentDesc* desc) {
+        seen.push_back(desc->name);
+        return Status::NeedsRefreshCache("no such buffer");
+    };
+    SegmentDescRef pin;
+    bool pending = false;
+    auto status =
+        manager.withCachedSegmentNoWait(id, pin, pending, submitted, stale);
+    EXPECT_TRUE(pending) << status.ToString();
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (pending && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        status =
+            manager.withCachedSegmentNoWait(id, pin, pending, submitted, stale);
+    }
+    EXPECT_FALSE(pending);
+    EXPECT_TRUE(status.IsInvalidEntry()) << status.ToString();
+    EXPECT_EQ(seen, (std::vector<std::string>{"v1", "v2"}));
+    EXPECT_EQ(registry->calls.load(), 2);
+}
+
+// A fetch that started earlier but returned later must not replace the
+// shared entry; and a thread taking the entry gets its own copy.
+TEST(SegmentManagerTest, OlderFetchDoesNotReplaceNewerSharedEntry) {
+    auto owned = std::make_unique<SequenceRegistry>(true);
+    auto* registry = owned.get();
+    SegmentManager manager(std::move(owned));
+    SegmentID id;
+    ASSERT_TRUE(manager.openRemote(id, "peer").ok());
+
+    std::thread slow([&] { EXPECT_EQ(cachedName(manager, id), "v1"); });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (registry->calls.load() == 0 &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_EQ(registry->calls.load(), 1);
+
+    SegmentDescRef mine;
+    ASSERT_TRUE(manager.getRemoteCached(mine, id).ok());
+    EXPECT_EQ(mine->name, "v2");
+    registry->open();
+    slow.join();
+
+    // Two threads taking the shared entry each get their own copy, so they
+    // never contend on one reference count.
+    SegmentDescRef first, second;
+    for (auto* out : {&first, &second}) {
+        std::thread reader([&manager, id, out] {
+            bool pending = true;
+            ASSERT_TRUE(manager.tryGetRemoteCached(*out, id, pending).ok());
+            EXPECT_FALSE(pending);
+        });
+        reader.join();
+    }
+    ASSERT_TRUE(first && second);
+    EXPECT_EQ(first->name, "v2");
+    EXPECT_EQ(second->name, "v2");
+    EXPECT_NE(first.get(), second.get());
+    EXPECT_NE(first.get(), mine.get());
+    EXPECT_EQ(registry->calls.load(), 2);
 }
 
 }  // namespace tent
