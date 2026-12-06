@@ -1780,7 +1780,7 @@ impl PyMooncakeDistributedStore {
         let mut src_offsets = Vec::new();
         let mut sizes = Vec::new();
 
-        if split_dim == 0 {
+        if split_dim == 0 && sources.iter().all(|source| source.split_dim == 0) {
             let total_data_size: usize = sources.iter().map(|s| s.data_bytes).sum();
             let (target_offset, _) =
                 calculate_shard_range(total_data_size, target_rank, target_tp_size);
@@ -1808,9 +1808,9 @@ impl PyMooncakeDistributedStore {
             }
         } else {
             for source in &sources {
-                let ranges = calculate_strided_shard_ranges(
+                let ranges = mooncake_store_rs_tensor::calculate_reshard_ranges(
                     &global_shape,
-                    split_dim,
+                    (source.split_dim as usize, split_dim),
                     element_size,
                     source.src_rank,
                     src_count,
@@ -1924,7 +1924,7 @@ impl PyMooncakeDistributedStore {
 
         let mut result_data = vec![0u8; target_size];
 
-        if split_dim == 0 {
+        if split_dim == 0 && sources.iter().all(|source| source.split_dim == 0) {
             let total_data_size: usize = sources.iter().map(|s| s.data_bytes).sum();
             let (target_offset, _) =
                 calculate_shard_range(total_data_size, target_rank, target_tp_size);
@@ -1957,9 +1957,9 @@ impl PyMooncakeDistributedStore {
             }
         } else {
             for source in &sources {
-                let ranges = calculate_strided_shard_ranges(
+                let ranges = mooncake_store_rs_tensor::calculate_reshard_ranges(
                     &global_shape,
-                    split_dim,
+                    (source.split_dim as usize, split_dim),
                     element_size,
                     source.src_rank,
                     src_count,
