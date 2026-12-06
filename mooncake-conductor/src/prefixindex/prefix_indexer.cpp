@@ -488,7 +488,7 @@ RegistrationResult PrefixCacheTable::Register(
         auto [it, inserted] =
             contexts_.try_emplace(registration.context, std::move(candidate));
         if (inserted) {
-            return {.inserted = true, .error = ""};
+            return {.inserted = true, .created_context = true, .error = ""};
         }
         state = it->second;
     }
@@ -680,6 +680,20 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
     }
     EraseEmptyBlocks(*state);
     return "";
+}
+
+void PrefixCacheTable::DiscardUnusedContext(const ContextKey& context) {
+    std::unique_lock map_lock(context_map_mutex_);
+    auto it = contexts_.find(context);
+    if (it == contexts_.end()) {
+        return;
+    }
+    std::shared_lock state_lock(it->second->mutex);
+    if (it->second->instance_ranks.empty() &&
+        it->second->instance_publishers.empty() && it->second->blocks.empty()) {
+        state_lock.unlock();
+        contexts_.erase(it);
+    }
 }
 
 std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {

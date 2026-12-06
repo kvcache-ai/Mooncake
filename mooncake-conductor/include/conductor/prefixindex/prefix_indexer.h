@@ -24,6 +24,8 @@ struct SourceLayout;
 
 struct RegistrationResult {
     bool inserted = false;
+    // This call created the context, so a failed setup can discard it.
+    bool created_context = false;
     std::string error;
 };
 
@@ -134,6 +136,8 @@ class PrefixCacheTable {
         std::shared_ptr<const CacheLayout> layout = nullptr) const;
     std::string Unregister(const ContextKey& context,
                            const std::string& instance_id, int64_t dp_rank);
+    // Erases the context if no engine is registered and no block is indexed.
+    void DiscardUnusedContext(const ContextKey& context);
 
     std::string StoreEngine(const EngineMutation& mutation);
     std::string RemoveEngine(const EngineMutation& mutation);

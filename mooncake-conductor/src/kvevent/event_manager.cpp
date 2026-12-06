@@ -968,6 +968,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     }
 
     bool inserted_registration = false;
+    bool created_context = false;
     if (svc.publisher_kind == common::PublisherKind::kVllm ||
         svc.publisher_kind == common::PublisherKind::kSglang) {
         auto registration = RegistrationFromService(svc);
@@ -979,6 +980,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
                                registration_result.error};
         }
         inserted_registration = registration_result.inserted;
+        created_context = registration_result.created_context;
     } else {
         if (layout.layout) {
             if (auto error =
@@ -1005,6 +1007,9 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
             if (!rollback_error.empty()) {
                 LOG(ERROR) << "Registration rollback failed service_key="
                            << svc_key << " error=" << rollback_error;
+            } else if (created_context) {
+                // A stale context would reject a retry with another profile.
+                indexer_.DiscardUnusedContext(ContextFromService(svc));
             }
         }
         return {false, "failed to start ZMQ client: " + err};
