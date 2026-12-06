@@ -193,6 +193,7 @@ class MooncakeEpXpuElasticBuffer {
     // returns what dispatch and combine return.
     void orderAfterLast(sycl::queue& q);
     Half takeHalf(size_t need_bytes);
+    void rejectCapture(sycl::queue& q) const;
     sycl::queue& launchQueue(sycl::queue& q);
     std::optional<XpuEventHandle> finish(sycl::queue& q, sycl::event done,
                                          bool async_with_compute_stream);

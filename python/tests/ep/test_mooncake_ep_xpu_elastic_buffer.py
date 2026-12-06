@@ -154,6 +154,21 @@ def check_graph_capture(buf, args, tag):
     torch.xpu.current_stream().wait_stream(side)
     torch.xpu.synchronize()
     _check_combined(out, x_cpu, idx_cpu, E, f"{tag} warm-up: rank {rank}")
+    async_env = os.environ.get("MOONCAKE_EP_XPU_ASYNC_WITH_COMPUTE_STREAM_ENABLE", "")
+    if async_env.upper() in ("1", "ON", "TRUE", "YES"):
+        # The private queue would run the launch outside the graph: capture
+        # must fail cleanly and leave the buffer usable for eager rounds.
+        try:
+            with torch.xpu.graph(torch.xpu.XPUGraph(), stream=side):
+                round_()
+        except RuntimeError as e:
+            if "graph capture is not supported" not in str(e):
+                raise
+        else:
+            raise AssertionError(f"{tag}: capture was not rejected")
+        for i in range(args.rounds):
+            run_round(buf, 1100 + i, args, f"{tag} eager round {i} after reject")
+        return
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph, stream=side):
         out = round_()
