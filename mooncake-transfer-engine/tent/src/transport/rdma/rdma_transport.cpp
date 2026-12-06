@@ -17,6 +17,8 @@
 #include "tent/transport/rdma/quota.h"
 
 #include <glog/logging.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -406,6 +408,8 @@ Status RdmaTransport::install(std::string& local_segment_name,
     workers_->start();
 
     // Start notification worker thread
+    notify_wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (notify_wakeup_fd_ < 0) PLOG(WARNING) << "eventfd for notify worker";
     notify_worker_running_ = true;
     notify_worker_ = std::thread(&RdmaTransport::notifyWorkerThread, this);
 
@@ -454,8 +458,17 @@ Status RdmaTransport::uninstall() {
     if (installed_) {
         // Stop notification worker thread
         notify_worker_running_ = false;
+        if (notify_wakeup_fd_ >= 0) {
+            const uint64_t one = 1;
+            if (write(notify_wakeup_fd_, &one, sizeof(one)) < 0)
+                PLOG(WARNING) << "wake notify worker";
+        }
         if (notify_worker_.joinable()) {
             notify_worker_.join();
+        }
+        if (notify_wakeup_fd_ >= 0) {
+            close(notify_wakeup_fd_);
+            notify_wakeup_fd_ = -1;
         }
 
         workers_.reset();
@@ -1127,6 +1140,7 @@ int RdmaTransport::processNotifyCompletions() {
         }
 
         if (completed == 0) continue;
+        total_completions += completed;
 
         // Process each completion
         for (int i = 0; i < completed; ++i) {
@@ -1217,10 +1231,56 @@ void RdmaTransport::unregisterNotifyQp(uint32_t qp_num) {
 }
 
 void RdmaTransport::notifyWorkerThread() {
+    // Sleep on the notification CQs' completion channels instead of polling
+    // every notify_poll_interval_us_. With the kernel's default 50 us timer
+    // slack that poll woke this thread about 16,000 times a second even with
+    // no notification traffic, preempting whatever shared its CPU.
+    constexpr int kWaitTimeoutMs = 100;
     while (notify_worker_running_) {
-        processNotifyCompletions();
-        usleep(notify_poll_interval_us_);
+        if (processNotifyCompletions() > 0) continue;  // drain while busy
+        if (!waitNotifyEvents(kWaitTimeoutMs))
+            usleep(notify_poll_interval_us_);  // previous polling behavior
     }
+}
+
+bool RdmaTransport::waitNotifyEvents(int timeout_ms) {
+    std::vector<pollfd> fds;
+    std::vector<ibv_comp_channel*> channels;
+    for (auto& context : context_set_) {
+        if (!context) continue;
+        auto* notify_cq = context->notifyCq();
+        if (!notify_cq || !notify_cq->cq()) continue;
+        ibv_cq* cq = notify_cq->cq();
+        if (!cq->channel) return false;
+        if (ibv_req_notify_cq(cq, 0)) return false;
+        if (std::find(channels.begin(), channels.end(), cq->channel) !=
+            channels.end())
+            continue;
+        channels.push_back(cq->channel);
+        fds.push_back({cq->channel->fd, POLLIN, 0});
+    }
+    if (channels.empty()) {
+        // Nothing to wait on (no context yet, or all disabled). Nothing to
+        // poll either, so there is no point waking up often.
+        usleep(1000);
+        return true;
+    }
+    // A completion queued before its CQ was armed raises no event.
+    if (processNotifyCompletions() > 0) return true;
+    if (notify_wakeup_fd_ >= 0) fds.push_back({notify_wakeup_fd_, POLLIN, 0});
+    int ready = poll(fds.data(), fds.size(), timeout_ms);
+    if (ready <= 0) return true;  // timeout or EINTR: the caller loops
+    auto& verbs = IbvLoader::Instance().sym();
+    for (size_t i = 0; i < channels.size(); ++i) {
+        if (!(fds[i].revents & POLLIN)) continue;
+        // The channel fds are non-blocking (RdmaContext puts them in its
+        // epoll set), so this drains the events queued so far.
+        ibv_cq* event_cq = nullptr;
+        void* event_ctx = nullptr;
+        while (verbs.ibv_get_cq_event(channels[i], &event_cq, &event_ctx) == 0)
+            verbs.ibv_ack_cq_events(event_cq, 1);
+    }
+    return true;
 }
 
 double RdmaTransport::getEstimatedBandwidth() const {
