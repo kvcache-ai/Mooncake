@@ -42,7 +42,16 @@ SegmentManager::SegmentManager(std::unique_ptr<SegmentRegistry> agent)
     subscribers_ = std::make_shared<std::unordered_set<std::string>>();
 }
 
-SegmentManager::~SegmentManager() {}
+SegmentManager::~SegmentManager() {
+    {
+        std::lock_guard<std::mutex> guard(shared_mu_);
+        fetch_stop_ = true;
+    }
+    fetch_cv_.notify_all();
+    // A fetch blocked on an unresponsive peer holds its thread until the RPC
+    // times out, as a blocking getRemoteCached() would.
+    for (auto &thread : fetch_threads_) thread.join();
+}
 
 Status SegmentManager::openRemote(SegmentID &handle,
                                   const std::string &segment_name) {
@@ -60,13 +69,20 @@ Status SegmentManager::openRemote(SegmentID &handle,
 }
 
 Status SegmentManager::closeRemote(SegmentID handle) {
-    RWSpinlock::WriteGuard guard(lock_);
-    if (!id_to_name_map_.count(handle))
-        return Status::InvalidArgument("Invalid segment handle" LOC_MARK);
-    auto segment_name = id_to_name_map_[handle];
-    name_to_id_map_.erase(segment_name);
-    id_to_name_map_.erase(handle);
-    version_.fetch_add(1, std::memory_order_relaxed);
+    {
+        RWSpinlock::WriteGuard guard(lock_);
+        if (!id_to_name_map_.count(handle))
+            return Status::InvalidArgument("Invalid segment handle" LOC_MARK);
+        auto segment_name = id_to_name_map_[handle];
+        name_to_id_map_.erase(segment_name);
+        id_to_name_map_.erase(handle);
+        version_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Not under lock_: a spinlock holder must not wait on a mutex. A fetch
+    // still in flight finds its state gone and records nothing.
+    std::lock_guard<std::mutex> shared_guard(shared_mu_);
+    shared_remote_.erase(handle);
+    remote_fetches_.erase(handle);
     return Status::OK();
 }
 
@@ -112,8 +128,7 @@ Status SegmentManager::getRemoteCached(SegmentDesc *&desc, SegmentID handle) {
     return Status::OK();
 }
 
-Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
-    auto &cache = tl_remote_cache_.get();
+uint64_t SegmentManager::refreshThreadCache(RemoteSegmentCache &cache) {
     auto current_ts = getCurrentTimeInNano();
     auto current_version = version_.load(std::memory_order_relaxed);
     if (current_ts - cache.last_refresh >
@@ -123,30 +138,155 @@ Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
         cache.last_refresh = current_ts;
         cache.version = current_version;
     }
-    if (!cache.id_to_desc_map.count(handle)) {
+    return current_ts;
+}
+
+const SegmentManager::CachedRemote *SegmentManager::findThreadEntry(
+    RemoteSegmentCache &cache, SegmentID handle, uint64_t now) {
+    auto it = cache.id_to_desc_map.find(handle);
+    if (it == cache.id_to_desc_map.end()) return nullptr;
+    if (now > it->second.fetched_at +
+                  static_cast<uint64_t>(TENT_SEGMENT_DESC_TTL_MS) * 1000000) {
+        cache.id_to_desc_map.erase(it);
+        return nullptr;
+    }
+    return &it->second;
+}
+
+const SegmentManager::CachedRemote *SegmentManager::adoptShared(
+    RemoteSegmentCache &cache, SegmentID handle, uint64_t now) {
+    SharedRemoteEntry entry;
+    {
+        std::lock_guard<std::mutex> guard(shared_mu_);
+        auto it = shared_remote_.find(handle);
+        if (it == shared_remote_.end()) return nullptr;
+        entry = it->second;
+    }
+    if (entry.version != cache.version ||
+        now > entry.fetched_at +
+                  static_cast<uint64_t>(TENT_SEGMENT_DESC_TTL_MS) * 1000000)
+        return nullptr;
+    auto &slot = cache.id_to_desc_map[handle];
+    slot.desc = std::make_shared<SegmentDesc>(*entry.desc);
+    slot.fetched_at = entry.fetched_at;
+    return &slot;
+}
+
+void SegmentManager::publishRemote(SegmentID handle, const SegmentDescRef &desc,
+                                   uint64_t version, uint64_t fetched_at) {
+    {
+        // A fetch that raced with openRemote/closeRemote is stale already.
+        // Nor may a fetch that started earlier replace a later one.
+        std::lock_guard<std::mutex> guard(shared_mu_);
+        auto it = shared_remote_.find(handle);
+        if (version_.load(std::memory_order_relaxed) == version &&
+            (it == shared_remote_.end() || it->second.version != version ||
+             it->second.fetched_at <= fetched_at))
+            shared_remote_[handle] = {desc, version, fetched_at};
+    }
+    std::string peer_rpc_addr = desc->rpc_server_addr;
+    std::string local_rpc_addr = getLocal()->rpc_server_addr;
+    if (!peer_rpc_addr.empty() && !local_rpc_addr.empty()) {
+        // Send a subscription request to enable proactive cache
+        // invalidation. This is a best-effort mechanism to reduce stale
+        // cache hits. Errors are logged and ignored; correctness should not
+        // depend on this.
+        ControlClient::subscribeSegmentUpdateAsync(peer_rpc_addr,
+                                                   local_rpc_addr);
+    } else {
+        LOG(ERROR) << "Unexpected empty RPC address, peer: '" << peer_rpc_addr
+                   << "', local: '" << local_rpc_addr << "'.";
+    }
+}
+
+Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
+    auto &cache = tl_remote_cache_.get();
+    const auto now = refreshThreadCache(cache);
+    const CachedRemote *entry = findThreadEntry(cache, handle, now);
+    if (!entry) entry = adoptShared(cache, handle, now);
+    if (!entry) {
+        const auto version = version_.load(std::memory_order_relaxed);
         SegmentDescRef desc_ref;
         auto status = getRemote(desc_ref, handle);
         if (!status.ok()) return status;
-        cache.id_to_desc_map[handle] = desc_ref;
-
-        std::string peer_rpc_addr = desc_ref->rpc_server_addr;
-        std::string local_rpc_addr = getLocal()->rpc_server_addr;
-        if (!peer_rpc_addr.empty() && !local_rpc_addr.empty()) {
-            // Send a subscription request to enable proactive cache
-            // invalidation. This is a best-effort mechanism to reduce stale
-            // cache hits. Errors are logged and ignored; correctness should not
-            // depend on this.
-            ControlClient::subscribeSegmentUpdateAsync(peer_rpc_addr,
-                                                       local_rpc_addr);
-        } else {
-            LOG(ERROR) << "Unexpected empty RPC address, peer: '"
-                       << peer_rpc_addr << "', local: '" << local_rpc_addr
-                       << "'.";
-        }
+        // The shared cache gets its own copy for the same reason.
+        publishRemote(handle, std::make_shared<SegmentDesc>(*desc_ref), version,
+                      now);
+        entry = &(cache.id_to_desc_map[handle] = {desc_ref, now});
     }
-    desc = cache.id_to_desc_map[handle];
+    desc = entry->desc;
     assert(desc);
     return Status::OK();
+}
+
+Status SegmentManager::tryGetRemoteCached(SegmentDescRef &desc,
+                                          SegmentID handle, bool &pending,
+                                          uint64_t *fetched_at) {
+    pending = false;
+    auto &cache = tl_remote_cache_.get();
+    const auto now = refreshThreadCache(cache);
+    const CachedRemote *entry = findThreadEntry(cache, handle, now);
+    if (!entry) entry = adoptShared(cache, handle, now);
+    if (entry) {
+        desc = entry->desc;
+        if (fetched_at) *fetched_at = entry->fetched_at;
+        return Status::OK();
+    }
+    {
+        std::lock_guard<std::mutex> guard(shared_mu_);
+        auto it = remote_fetches_.find(handle);
+        if (it != remote_fetches_.end() && !it->second.inflight &&
+            now < it->second.failed_at + kFailedFetchHoldNs)
+            return it->second.error;
+        startFetchLocked(handle);
+    }
+    pending = true;
+    return Status::InternalError(
+        "Segment descriptor is being fetched in the background" LOC_MARK);
+}
+
+void SegmentManager::startFetchLocked(SegmentID handle) {
+    auto &fetch = remote_fetches_[handle];
+    if (fetch.inflight || fetch_stop_) return;
+    fetch.inflight = true;
+    fetch_queue_.push_back(handle);
+    // Grow while every thread is busy, so fetches stuck on unresponsive
+    // peers do not hold up the others.
+    if (fetch_queue_.size() > fetch_idle_ &&
+        fetch_threads_.size() < kMaxFetchThreads)
+        fetch_threads_.emplace_back([this] { fetchLoop(); });
+    fetch_cv_.notify_one();
+}
+
+void SegmentManager::fetchLoop() {
+    std::unique_lock<std::mutex> guard(shared_mu_);
+    while (true) {
+        ++fetch_idle_;
+        fetch_cv_.wait(guard,
+                       [this] { return fetch_stop_ || !fetch_queue_.empty(); });
+        --fetch_idle_;
+        if (fetch_stop_) return;
+        const SegmentID handle = fetch_queue_.front();
+        fetch_queue_.pop_front();
+        guard.unlock();
+        const auto version = version_.load(std::memory_order_relaxed);
+        const auto started = getCurrentTimeInNano();
+        SegmentDescRef desc;
+        Status status = getRemote(desc, handle);
+        if (status.ok()) publishRemote(handle, desc, version, started);
+        guard.lock();
+        // Only a failure is remembered, for the hold; closeRemote() may have
+        // removed the state meanwhile.
+        auto it = remote_fetches_.find(handle);
+        if (it == remote_fetches_.end()) continue;
+        if (status.ok()) {
+            remote_fetches_.erase(it);
+        } else {
+            it->second.inflight = false;
+            it->second.failed_at = getCurrentTimeInNano();
+            it->second.error = status;
+        }
+    }
 }
 
 Status SegmentManager::getRemote(SegmentDescRef &desc, SegmentID handle) {
@@ -173,10 +313,20 @@ Status SegmentManager::getRemote(SegmentDescRef &desc,
     return registry_->getSegmentDesc(desc, segment_name);
 }
 
+void SegmentManager::dropUnlessNewer(SegmentID handle, uint64_t fetched_at) {
+    tl_remote_cache_.get().id_to_desc_map.erase(handle);
+    std::lock_guard<std::mutex> guard(shared_mu_);
+    auto it = shared_remote_.find(handle);
+    if (it != shared_remote_.end() && it->second.fetched_at <= fetched_at)
+        shared_remote_.erase(it);
+}
+
 Status SegmentManager::invalidateRemote(SegmentID handle) {
     if (handle == LOCAL_SEGMENT_ID) return Status::OK();
     auto &cache = tl_remote_cache_.get();
     cache.id_to_desc_map.erase(handle);
+    std::lock_guard<std::mutex> guard(shared_mu_);
+    shared_remote_.erase(handle);
     return Status::OK();
 }
 

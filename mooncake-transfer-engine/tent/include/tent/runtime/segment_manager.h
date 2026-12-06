@@ -19,7 +19,9 @@
 #include <netdb.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -29,6 +31,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
+#include <vector>
 
 #include "tent/runtime/segment.h"
 
@@ -66,8 +69,19 @@ class SegmentManager {
 
     Status getRemote(SegmentDescRef &desc, const std::string &segment_name);
 
-    // Invalidates the thread-local cache.
-    // This only affects the calling thread's cache.
+    // Non-blocking getRemoteCached() for threads that must never wait on a
+    // peer, such as RDMA workers. Returns OK on a hit in this thread's cache
+    // or in the shared cache that every successful fetch fills. Otherwise it
+    // starts a background fetch (at most one per segment at a time), sets
+    // `pending` and returns a non-OK status: retry later. If the last
+    // background fetch failed less than kFailedFetchHoldNs ago, that error is
+    // returned instead, with `pending` false. On OK, `fetched_at` (if given)
+    // is when the fetch that produced `desc` started.
+    Status tryGetRemoteCached(SegmentDescRef &desc, SegmentID handle,
+                              bool &pending, uint64_t *fetched_at = nullptr);
+
+    // Drops `handle` from the calling thread's cache and from the shared
+    // cache, so the next lookup fetches it again.
     Status invalidateRemote(SegmentID handle);
 
     // Invalidates all threads' caches.
@@ -133,6 +147,42 @@ class SegmentManager {
                 std::string{res.message()});
         }
         return res;
+    }
+
+    // withCachedSegment() for threads that must never wait on a peer: the
+    // lookup goes through tryGetRemoteCached(), and NeedsRefreshCache drops
+    // the descriptor and starts a background refetch instead of fetching
+    // inline. When `pending` is set on return, retry later. A descriptor
+    // whose fetch started at or after `fresh_since` (e.g. the request's
+    // submit time) counts as the refetch withCachedSegment() would make.
+    template <typename Func>
+    Status withCachedSegmentNoWait(SegmentID segment_id, SegmentDescRef &pin,
+                                   bool &pending, uint64_t fresh_since,
+                                   Func operation) {
+        static_assert(
+            std::is_same_v<std::invoke_result_t<Func &, SegmentDesc *>, Status>,
+            "operation must return Status");
+        pending = false;
+        if (segment_id == LOCAL_SEGMENT_ID) {
+            pin = getLocal();
+            return operation(pin.get());
+        }
+        // Ends: every pass either returns or drops a descriptor fetched
+        // before `fresh_since`, and the next one found was fetched later
+        // still (or is fetched in the background).
+        while (true) {
+            uint64_t fetched_at = 0;
+            CHECK_STATUS(
+                tryGetRemoteCached(pin, segment_id, pending, &fetched_at));
+            Status res = operation(pin.get());
+            if (!res.IsNeedsRefreshCache()) return res;
+            if (fetched_at >= fresh_since) {
+                return Status::InvalidEntry(
+                    "Segment refetched from registry but still invalid: " +
+                    std::string{res.message()});
+            }
+            dropUnlessNewer(segment_id, fetched_at);
+        }
     }
 
    public:
@@ -203,14 +253,43 @@ class SegmentManager {
    private:
     Status getRemote(SegmentDescRef &desc, SegmentID handle);
 
+    struct RemoteSegmentCache;
+    struct CachedRemote;
+    // Clears `cache` when its TTL ran out or the global version moved, and
+    // returns the current time.
+    uint64_t refreshThreadCache(RemoteSegmentCache &cache);
+    // This thread's entry for `handle`, or nullptr; an entry whose fetch is
+    // older than the TTL is dropped.
+    const CachedRemote *findThreadEntry(RemoteSegmentCache &cache,
+                                        SegmentID handle, uint64_t now);
+    // Shared-cache lookup into this thread's cache. The thread gets its own
+    // copy, so threads never share one descriptor's reference count on the
+    // data path, as with per-thread fetches before.
+    const CachedRemote *adoptShared(RemoteSegmentCache &cache, SegmentID handle,
+                                    uint64_t now);
+    // Records a fetched descriptor, tagged with the version and time sampled
+    // before the fetch started, and subscribes to the peer's update pushes.
+    void publishRemote(SegmentID handle, const SegmentDescRef &desc,
+                       uint64_t version, uint64_t fetched_at);
+    // Like invalidateRemote(), but keeps a shared entry fetched after
+    // `fetched_at`: another thread already refreshed it.
+    void dropUnlessNewer(SegmentID handle, uint64_t fetched_at);
+    // Queues a background fetch unless one is in flight; holds shared_mu_.
+    void startFetchLocked(SegmentID handle);
+    void fetchLoop();
+
     Status makeFileRemote(SegmentDescRef &desc,
                           const std::string &segment_name);
 
    private:
+    struct CachedRemote {
+        SegmentDescRef desc;
+        uint64_t fetched_at = 0;
+    };
     struct RemoteSegmentCache {
         uint64_t last_refresh = 0;
         uint64_t version = 0;
-        std::unordered_map<SegmentID, SegmentDescRef> id_to_desc_map;
+        std::unordered_map<SegmentID, CachedRemote> id_to_desc_map;
     };
 
    private:
@@ -241,6 +320,30 @@ class SegmentManager {
     const uint64_t manager_id_;
 
     ThreadLocalStorage<RemoteSegmentCache> tl_remote_cache_;
+
+    // Descriptors fetched by any thread, so that a thread that must not wait
+    // on a peer (an RDMA worker) finds the one the submitting thread fetched.
+    // Valid while `version` equals version_ and the TTL has not run out.
+    struct SharedRemoteEntry {
+        SegmentDescRef desc;
+        uint64_t version = 0;
+        uint64_t fetched_at = 0;
+    };
+    struct RemoteFetchState {
+        bool inflight = false;
+        uint64_t failed_at = 0;
+        Status error;
+    };
+    static constexpr uint64_t kFailedFetchHoldNs = 1000000000ull;  // 1 s
+    static constexpr int kMaxFetchThreads = 8;
+    std::mutex shared_mu_;
+    std::unordered_map<SegmentID, SharedRemoteEntry> shared_remote_;
+    std::unordered_map<SegmentID, RemoteFetchState> remote_fetches_;
+    std::deque<SegmentID> fetch_queue_;
+    std::condition_variable fetch_cv_;
+    std::vector<std::thread> fetch_threads_;
+    size_t fetch_idle_ = 0;
+    bool fetch_stop_ = false;
 
     std::unique_ptr<SegmentRegistry> registry_;
 
