@@ -89,7 +89,10 @@ struct HandShakePlugin {
 
 std::vector<std::string> findLocalIpAddresses();
 
-uint16_t findAvailableTcpPort(int &sockfd, bool set_range = false);
+// Binds the chosen port on bind_ip when it is a numeric address of the local
+// family, else on every interface (a hostname, or empty).
+uint16_t findAvailableTcpPort(int &sockfd, bool set_range = false,
+                              const std::string &bind_ip = "");
 
 }  // namespace mooncake
 
