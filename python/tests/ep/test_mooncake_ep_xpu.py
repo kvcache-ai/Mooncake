@@ -430,6 +430,14 @@ def check_cross_stream(buffer, group, rank, world, args):
         _check_identity_combine(rnd, out, f"cross-stream round {i}")
 
 
+def _has_rdma_peers(world):
+    """Whether some rank is on another (possibly virtual) node."""
+    per_node = int(os.environ.get("MC_EP_RANKS_PER_NODE", "0") or 0)
+    if per_node > 0:
+        return world > per_node
+    return int(os.environ.get("LOCAL_WORLD_SIZE", world)) < world
+
+
 def check_graph_capture(buffer, group, rank, world, args):
     """A round captured into a torch.xpu graph, as vLLM's graph mode does:
     the capture only records the launches, so the eager rounds after it must
@@ -446,6 +454,24 @@ def check_graph_capture(buffer, group, rank, world, args):
         out, _, _ = buffer.combine(recv, idx, w, active, timeout_us, handle)
     torch.xpu.current_stream().wait_stream(side)
     _check_identity_combine(rnd, out, "warm-up round on the capture stream")
+    if _has_rdma_peers(world):
+        # The proxy's RDMA writes cannot be recorded: capture must fail
+        # cleanly and leave the buffer usable for eager rounds.
+        try:
+            with torch.xpu.graph(torch.xpu.XPUGraph(), stream=side):
+                _dispatch(buffer, args, rnd)
+        except RuntimeError as e:
+            if "not supported with RDMA peers" not in str(e):
+                raise
+        else:
+            raise AssertionError("capture with RDMA peers was not rejected")
+        eager = _identity_round(buffer, world, args, n, 5_000_000)
+        recv_e, handle_e = _dispatch(buffer, args, eager)
+        out_e, _, _ = buffer.combine(
+            recv_e, eager[1], eager[2], eager[3], eager[4], handle_e
+        )
+        _check_identity_combine(eager, out_e, "eager round after rejection")
+        return
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph, stream=side):
         recv, handle = _dispatch(buffer, args, rnd)
