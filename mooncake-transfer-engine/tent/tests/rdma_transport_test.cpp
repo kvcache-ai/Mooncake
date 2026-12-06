@@ -215,6 +215,14 @@ class RdmaTransportTestPeer {
         return status;
     }
 
+    using RouteHint = Workers::RouteHint;
+
+    static Status getRouteHint(Workers& workers, RouteHint& hint,
+                               SegmentID segment_id, uint64_t addr,
+                               uint64_t length) {
+        return workers.getRouteHint(hint, segment_id, addr, length);
+    }
+
     static void addInflight(Workers& workers, size_t worker_id, int64_t delta) {
         workers.worker_context_[worker_id].inflight_slices.fetch_add(delta);
     }
@@ -1307,6 +1315,87 @@ TEST_F(RdmaSliceMetadataLifetimeTest,
     EXPECT_EQ(RdmaTransportTestPeer::railLocalTopology(*workers_, machine_id),
               fallback_local);
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &fallback, 0, 0);
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest,
+       RouteHintFailedPeerLookupDoesNotCorruptCachedPeer) {
+    auto peer_b = std::make_shared<ControlService>("p2p", "", nullptr);
+    uint16_t port_b = 0;
+    ASSERT_TRUE(peer_b->start(port_b).ok());
+    const std::string peer_b_name = "127.0.0.1:" + std::to_string(port_b);
+    ASSERT_TRUE(peer_b->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) {
+                        segment = *metadata_->segmentManager().getLocal();
+                        segment.name = peer_b_name;
+                        segment.rpc_server_addr = peer_b_name;
+                        segment.machine_id = "peer-b-machine";
+                        return Status::OK();
+                    })
+                    .ok());
+    SegmentID peer_b_id = 0;
+    ASSERT_TRUE(
+        metadata_->segmentManager().openRemote(peer_b_id, peer_b_name).ok());
+    ASSERT_NE(peer_b_id, request_.target_id);
+
+    RdmaTransportTestPeer::RouteHint hint;
+    const uint64_t addr = reinterpret_cast<uint64_t>(buffer_.data());
+    ASSERT_TRUE(RdmaTransportTestPeer::getRouteHint(
+                    *workers_, hint, request_.target_id, addr, buffer_.size())
+                    .ok());
+    const SegmentDesc* peer_a_seg = hint.segment;
+    const BufferDesc* peer_a_buf = hint.buffer;
+    ASSERT_NE(peer_a_seg, nullptr);
+    ASSERT_NE(peer_a_buf, nullptr);
+    EXPECT_EQ(peer_a_seg->machine_id, "different-machine");
+
+    // A lookup on peer B for an unmapped address fails inside withCachedSegment
+    // after peer B's snapshot was fetched; it must not overwrite peer A's cache
+    // while leaving hint.segment_id set to peer A.
+    EXPECT_FALSE(RdmaTransportTestPeer::getRouteHint(
+                     *workers_, hint, peer_b_id, addr + buffer_.size() * 4, 64)
+                     .ok());
+    EXPECT_EQ(hint.segment_id, request_.target_id);
+    EXPECT_EQ(hint.segment, peer_a_seg);
+    EXPECT_EQ(hint.buffer, peer_a_buf);
+
+    ASSERT_TRUE(RdmaTransportTestPeer::getRouteHint(
+                    *workers_, hint, request_.target_id, addr, buffer_.size())
+                    .ok());
+    EXPECT_EQ(hint.segment, peer_a_seg);
+    EXPECT_EQ(hint.buffer, peer_a_buf);
+    EXPECT_EQ(hint.segment->machine_id, "different-machine");
+}
+
+TEST_F(RdmaSliceMetadataLifetimeTest, HostMemorySlicesSkipGdrMetadataStrings) {
+    ASSERT_TRUE(metadata_->segmentManager()
+                    .updateLocal([](SegmentDesc& segment) {
+                        auto& memory =
+                            std::get<MemorySegmentDesc>(segment.detail);
+                        memory.buffers[0].location = "cpu:0";
+                        return Status::OK();
+                    })
+                    .ok());
+    publishPeer();
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice slice;
+    slice.task = &task;
+    slice.source_addr = request_.source;
+    slice.target_addr = request_.target_offset;
+    slice.length = request_.length;
+    slice.source_nic_name = "stale-src";
+    slice.target_nic_name = "stale-dst";
+    slice.target_machine_id = "stale-machine";
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &slice).ok());
+    EXPECT_EQ(slice.source_gpu_ordinal, -1);
+    EXPECT_EQ(slice.target_gpu_ordinal, -1);
+    EXPECT_TRUE(slice.source_nic_name.empty());
+    EXPECT_TRUE(slice.target_nic_name.empty());
+    EXPECT_TRUE(slice.target_machine_id.empty());
+    EXPECT_NE(slice.rail_monitor, nullptr);
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
 }
 
 bool waitBatchDone(TransferEngine& engine, BatchID batch) {
