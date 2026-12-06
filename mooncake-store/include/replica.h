@@ -232,6 +232,8 @@ struct ReplicateConfig {
     // Version 5 is physical placement on main, so the kind is the next
     // extension and stays behind those fields on the wire.
     struct_pack::compatible<std::vector<KVCacheKind>, 6> kv_cache_kinds;
+    struct_pack::compatible<std::vector<std::string>, 7>
+        allowed_memory_segments;
 
     bool ValidSessionIds(size_t key_count) const {
         return !session_ids ||
