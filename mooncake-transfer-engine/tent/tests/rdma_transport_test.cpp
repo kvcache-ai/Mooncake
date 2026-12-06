@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <cerrno>
 #include <dlfcn.h>
 #include <gtest/gtest.h>
@@ -87,6 +90,16 @@ class RdmaTransportTestPeer {
         const int previous = tl_wid;
         tl_wid = 0;
         auto status = workers.generatePostPath(slice);
+        tl_wid = previous;
+        return status;
+    }
+
+    // The worker's form: reports `pending` instead of waiting on the peer.
+    static Status generatePostPathNoWait(Workers& workers, RdmaSlice* slice,
+                                         bool& pending) {
+        const int previous = tl_wid;
+        tl_wid = 0;
+        auto status = workers.generatePostPath(slice, &pending);
         tl_wid = previous;
         return status;
     }
@@ -792,6 +805,83 @@ TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     EXPECT_EQ(workers_->getDeviceSelector()->getInflightBytes(pinned),
               slice.length);
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &slice, 0, 0);
+}
+
+// An RDMA worker must not wait on a peer that stopped answering: one frozen
+// target used to hold every slice on the worker for the RPC timeout. Path
+// generation for that peer reports pending at once, a healthy peer still
+// resolves on the same thread, and the frozen one fails once it goes away.
+TEST_F(RdmaSliceMetadataLifetimeTest,
+       UnresponsivePeerDoesNotBlockPathGeneration) {
+    // Completes TCP handshakes in the kernel but never answers, like a
+    // stopped process. Closing it resets the queued connection.
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(
+        ::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    ASSERT_EQ(::listen(listener, 16), 0);
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len),
+              0);
+    const std::string silent_name =
+        "127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+    SegmentID silent_id = 0;
+    ASSERT_TRUE(
+        metadata_->segmentManager().openRemote(silent_id, silent_name).ok());
+
+    RdmaTask stuck_task;
+    stuck_task.request = request_;
+    stuck_task.request.target_id = silent_id;
+    RdmaSlice stuck;
+    stuck.task = &stuck_task;
+    stuck.source_addr = request_.source;
+    stuck.target_addr = request_.target_offset;
+    stuck.length = request_.length;
+    bool pending = false;
+    auto start = std::chrono::steady_clock::now();
+    auto status = RdmaTransportTestPeer::generatePostPathNoWait(
+        *workers_, &stuck, pending);
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::milliseconds(500));
+    EXPECT_TRUE(pending) << status.ToString();
+    EXPECT_EQ(stuck.charged_dev.load(), -1);
+
+    // Polls a slice until its descriptor fetch has finished.
+    auto resolve = [&](RdmaSlice* slice, std::chrono::seconds limit) {
+        auto deadline = std::chrono::steady_clock::now() + limit;
+        Status result;
+        do {
+            result = RdmaTransportTestPeer::generatePostPathNoWait(
+                *workers_, slice, pending);
+            if (!pending) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return result;
+    };
+
+    RdmaTask task;
+    task.request = request_;
+    RdmaSlice healthy;
+    healthy.task = &task;
+    healthy.source_addr = request_.source;
+    healthy.target_addr = request_.target_offset;
+    healthy.length = request_.length;
+    status = resolve(&healthy, std::chrono::seconds(5));
+    ASSERT_FALSE(pending);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    RdmaTransportTestPeer::releaseSliceQuota(*workers_, &healthy, 0, 0);
+
+    RdmaTransportTestPeer::generatePostPathNoWait(*workers_, &stuck, pending);
+    EXPECT_TRUE(pending);
+
+    ::close(listener);
+    status = resolve(&stuck, std::chrono::seconds(10));
+    EXPECT_FALSE(pending);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(stuck.charged_dev.load(), -1);
 }
 
 // The switch cannot pin a rail when the peer has no NIC of the same name. That

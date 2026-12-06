@@ -631,6 +631,7 @@ Status RdmaTransport::submitTransferTasks(
             slice->length = length;
             slice->task = task;
             slice->retry_count = 0;
+            slice->not_before_ts = 0;
             slice->last_fallback_idx = -1;
             slice->charged_dev = -1;
             slice->posted_dev = -1;

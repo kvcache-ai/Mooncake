@@ -275,11 +275,16 @@ Workers::Workers(RdmaTransport* transport)
 
 Workers::~Workers() {
     if (running_) stop();
+    stopConnectThreads();
 }
 
 Status Workers::start() {
     const static uint64_t kDefaultMaxTimeoutNs = 10000000000ull;
     if (!running_) {
+        {
+            std::lock_guard<std::mutex> lock(connect_mu_);
+            connect_stop_ = false;
+        }
         accepting_submits_.store(true, std::memory_order_release);
         running_ = true;
         monitor_ = std::thread([this] { monitorThread(); });
@@ -308,6 +313,7 @@ Status Workers::stop() {
         worker.thread.join();
     }
     monitor_.join();
+    stopConnectThreads();
     delete[] worker_context_;
     worker_context_ = nullptr;
     return Status::OK();
@@ -635,7 +641,9 @@ void Workers::markPosted(WorkerContext& worker, RdmaSlice* slice,
     worker.inflight_slice_set.insert(slice);
 }
 
-std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
+std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path,
+                                                   bool& pending,
+                                                   uint64_t fresh_since) {
     std::string rpc_server_addr, target_seg_name, target_dev_name,
         target_nic_path_name;
     RouteHint hint;
@@ -643,8 +651,8 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
     auto target_id = path.remote_segment_id;
     auto device_id = path.remote_device_id;
 
-    auto status = segment_manager.withCachedSegment(
-        target_id, hint.pin, [&](SegmentDesc* segment) {
+    auto status = segment_manager.withCachedSegmentNoWait(
+        target_id, hint.pin, pending, fresh_since, [&](SegmentDesc* segment) {
             hint.segment = segment;
             if (segment->type != SegmentType::Memory) {
                 return Status::NeedsRefreshCache(
@@ -664,6 +672,7 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
             return Status::OK();
         });
 
+    if (pending) return nullptr;
     if (!status.ok()) {
         LOG(ERROR) << status.ToString();
         return nullptr;
@@ -683,20 +692,88 @@ std::shared_ptr<RdmaEndPoint> Workers::getEndpoint(Workers::PostPath path) {
         return nullptr;
     }
     if (endpoint->status() != RdmaEndPoint::EP_READY) {
-        auto status = endpoint->connect(target_seg_name, target_dev_name,
-                                        rpc_server_addr);
+        pending = scheduleConnect(
+            std::to_string(path.local_device_id) + "/" + peer_name, endpoint,
+            target_seg_name, target_dev_name, rpc_server_addr);
+        return nullptr;
+    }
+    return endpoint;
+}
+
+bool Workers::scheduleConnect(const std::string& key,
+                              std::shared_ptr<RdmaEndPoint> endpoint,
+                              const std::string& segment_name,
+                              const std::string& device_name,
+                              const std::string& rpc_server_addr) {
+    std::lock_guard<std::mutex> lock(connect_mu_);
+    auto it = connect_states_.find(key);
+    if (it != connect_states_.end()) {
+        if (it->second.inflight) return true;
+        if (getCurrentTimeInNano() <
+            it->second.failed_at + kConnectFailureHoldNs)
+            return false;
+    }
+    if (connect_stop_) return false;
+    connect_states_[key] = {true, 0};
+    connect_queue_.push_back(
+        {key, std::move(endpoint), segment_name, device_name, rpc_server_addr});
+    // Grow while every thread is busy, so setups stuck on unresponsive peers
+    // do not hold up the others.
+    if (connect_queue_.size() > connect_idle_ &&
+        connect_threads_.size() < kMaxConnectThreads)
+        connect_threads_.emplace_back([this] { connectLoop(); });
+    connect_cv_.notify_one();
+    return true;
+}
+
+void Workers::connectLoop() {
+    std::unique_lock<std::mutex> lock(connect_mu_);
+    while (true) {
+        ++connect_idle_;
+        connect_cv_.wait(
+            lock, [this] { return connect_stop_ || !connect_queue_.empty(); });
+        --connect_idle_;
+        if (connect_stop_) return;
+        ConnectJob job = std::move(connect_queue_.front());
+        connect_queue_.pop_front();
+        lock.unlock();
+        // connect() releases the endpoint lock around the bootstrap RPC and
+        // re-validates afterwards, so a concurrent passive setup is safe.
+        auto status = job.endpoint->connect(job.segment_name, job.device_name,
+                                            job.rpc_server_addr);
         if (!status.ok()) {
             thread_local uint64_t tl_last_output_ts = 0;
             uint64_t current_ts = getCurrentTimeInNano();
             if (current_ts - tl_last_output_ts > 10000000000ull) {
                 tl_last_output_ts = current_ts;
-                LOG(ERROR) << "Unable to connect endpoint " << peer_name << ": "
+                LOG(ERROR) << "Unable to connect endpoint " << job.key << ": "
                            << status.ToString();
             }
-            return nullptr;
         }
+        job.endpoint.reset();
+        lock.lock();
+        // Only a failure is remembered, for the hold.
+        if (status.ok())
+            connect_states_.erase(job.key);
+        else
+            connect_states_[job.key] = {false, getCurrentTimeInNano()};
     }
-    return endpoint;
+}
+
+void Workers::stopConnectThreads() {
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(connect_mu_);
+        connect_stop_ = true;
+        connect_queue_.clear();
+        threads.swap(connect_threads_);
+    }
+    connect_cv_.notify_all();
+    // A setup blocked on an unresponsive peer holds its thread until the RPC
+    // times out, as a worker blocked in connect() did before.
+    for (auto& thread : threads) thread.join();
+    std::lock_guard<std::mutex> lock(connect_mu_);
+    connect_states_.clear();
 }
 
 void Workers::disableEndpoint(RdmaSlice* slice) {
@@ -728,12 +805,22 @@ void Workers::asyncPostSend() {
     // drained before the shared queues, so a parked retry can never starve
     // behind producers that keep refilling freed slots (issue #3637).
     auto& overflow = worker.requeue_overflow;
+    // Read the clock only when a parked slice needs it, not on every pass.
+    uint64_t pass_ts = 0;
+    auto now = [&pass_ts] {
+        if (!pass_ts) pass_ts = getCurrentTimeInNano();
+        return pass_ts;
+    };
     for (int prio = PRIO_HIGH; prio < kNumPriorityLevels; ++prio) {
         if (shared_quota && !shared_quota->canSend(prio)) continue;
         for (auto it = overflow.begin();
              it != overflow.end() &&
              (deadline_bw_arbitration_ || new_slices < slice_budget);) {
-            if (it->first == prio) {
+            // A parked slice still waiting for background setup must not
+            // stop this lane from draining its queue.
+            if (it->first == prio &&
+                (!it->second.first->not_before_ts ||
+                 it->second.first->not_before_ts <= now())) {
                 new_slices += it->second.num_slices;
                 result.push_back(it->second);
                 it = overflow.erase(it);
@@ -765,7 +852,27 @@ void Workers::asyncPostSend() {
                 slice = slice->next;
                 continue;
             }
-            auto status = generatePostPath(slice);
+            bool pending = false;
+            if (slice->not_before_ts) {
+                if (slice->not_before_ts > now())
+                    pending = true;
+                else
+                    slice->not_before_ts = 0;
+            }
+            Status status;
+            if (!pending) status = generatePostPath(slice, &pending);
+            if (pending) {
+                // Its peer's descriptor is being fetched in the background.
+                // Put it back instead of waiting here, which would hold up
+                // every other slice on this lane.
+                auto next = slice->next;
+                if (!slice->not_before_ts)
+                    slice->not_before_ts = now() + kPendingRetryNs;
+                cancelSliceProbe(slice);
+                submitFromTick(worker, slice);
+                slice = next;
+                continue;
+            }
             if (!status.ok()) {
                 VLOG(1) << "Failed to generate post path for slice " << slice
                         << ": " << status.ToString();
@@ -818,7 +925,11 @@ void Workers::asyncPostSend() {
                                     }),
                      slices.end());
         if (slices.empty()) continue;
-        auto endpoint = getEndpoint(path);
+        bool pending = false;
+        uint64_t fresh_since = UINT64_MAX;
+        for (auto slice : slices)
+            fresh_since = std::min(fresh_since, slice->enqueue_ts);
+        auto endpoint = getEndpoint(path, pending, fresh_since);
         if (!endpoint) {
             std::vector<RdmaSlice*> clone;
             slices.swap(clone);
@@ -828,7 +939,12 @@ void Workers::asyncPostSend() {
                     cancelSliceProbe(slice);
                     continue;
                 }
-                slice->retry_count++;
+                // Waiting for a background descriptor fetch or endpoint
+                // setup is not a failed attempt.
+                if (pending)
+                    slice->not_before_ts = now() + kPendingRetryNs;
+                else
+                    slice->retry_count++;
                 releaseSliceQuota(slice, getCurrentTimeInNano());
                 if (slice->retry_count >=
                     transport_->params_->workers.max_retry_count) {
@@ -1638,21 +1754,28 @@ void Workers::monitorThread() {
 }
 
 Status Workers::getRouteHint(RouteHint& hint, SegmentID segment_id,
-                             uint64_t addr, uint64_t length) {
+                             uint64_t addr, uint64_t length, bool* pending,
+                             uint64_t fresh_since) {
     auto& segment_manager = transport_->metadata_->segmentManager();
-    CHECK_STATUS(segment_manager.withCachedSegment(
-        segment_id, hint.pin, [&](SegmentDesc* segment) {
-            hint.segment = segment;
-            hint.buffer = segment->findBuffer(addr, length);
-            if (!hint.buffer)
-                return Status::NeedsRefreshCache(
-                    "No matched buffer in given address range" LOC_MARK);
+    auto resolve = [&](SegmentDesc* segment) {
+        hint.segment = segment;
+        hint.buffer = segment->findBuffer(addr, length);
+        if (!hint.buffer)
+            return Status::NeedsRefreshCache(
+                "No matched buffer in given address range" LOC_MARK);
 
-            if (hint.segment->type != SegmentType::Memory)
-                return Status::NeedsRefreshCache(
-                    "Segment type not memory" LOC_MARK);
-            return Status::OK();
-        }));
+        if (hint.segment->type != SegmentType::Memory)
+            return Status::NeedsRefreshCache(
+                "Segment type not memory" LOC_MARK);
+        return Status::OK();
+    };
+    if (pending) {
+        CHECK_STATUS(segment_manager.withCachedSegmentNoWait(
+            segment_id, hint.pin, *pending, fresh_since, resolve));
+    } else {
+        CHECK_STATUS(
+            segment_manager.withCachedSegment(segment_id, hint.pin, resolve));
+    }
 
     hint.topo = &std::get<MemorySegmentDesc>(hint.segment->detail).topology;
     std::string location = hint.buffer->location;
@@ -2031,7 +2154,7 @@ Status Workers::selectFallbackDevice(RouteHint& source, RouteHint& target,
     return Status::DeviceNotFound("No available path" LOC_MARK);
 }
 
-Status Workers::generatePostPath(RdmaSlice* slice) {
+Status Workers::generatePostPath(RdmaSlice* slice, bool* pending) {
     // Retries acquire a fresh admission. Do not carry an earlier attempt's
     // ownership token across route resolution or fallback selection.
     slice->rail_monitor.reset();
@@ -2042,7 +2165,7 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
 
     auto target_id = slice->task->request.target_id;
     CHECK_STATUS(getRouteHint(target, target_id, (uint64_t)slice->target_addr,
-                              slice->length));
+                              slice->length, pending, slice->enqueue_ts));
 
     // Stay on the optimal path for a retry only when this local NIC is
     // actually pinned to a same-name peer. The affinity switch alone must
