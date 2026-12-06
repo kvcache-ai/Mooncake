@@ -1730,6 +1730,17 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         return tl::unexpected(err);
     }
 
+    // A lease that ran out during the transfer means the replicas behind these
+    // bytes may already have been reused for another write. Judge it before the
+    // checksum: a stale read is then reported as LEASE_EXPIRED instead of
+    // passing for data corruption, and bytes that are already unusable skip an
+    // O(object_size) comparison.
+    if (query_result.IsLeaseExpired()) {
+        LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
+                     << object_key;
+        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
+    }
+
     auto checksum_result =
         VerifyObjectChecksum(object_key, slices, calculate_total_size(replica),
                              query_result.object_checksum);
@@ -1749,11 +1760,6 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
         ProcessSlicesAsync(object_key, slices, replica);
     }
 
-    if (query_result.IsLeaseExpired()) {
-        LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                     << object_key;
-        return tl::unexpected(ErrorCode::LEASE_EXPIRED);
-    }
     // Log cache hit statistics
     if (hot_cache_ && replica.is_memory_replica()) {
         VLOG(1) << "Get completed: key=" << object_key
@@ -1915,6 +1921,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             results[i] = tl::unexpected(ErrorCode::TRANSFER_FAIL);
             continue;
         }
+        // Judge the lease here as well as after the transfers: this rejects a
+        // key whose lease is already gone without paying for its transfer. The
+        // post-transfer check stays authoritative, because this one cannot see
+        // a lease that runs out while the transfer is in flight.
         if (query_result.IsLeaseExpired()) {
             results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
             continue;
@@ -2061,6 +2071,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 // distinguishable.
                 ++dfs_success_keys;
                 dfs_success_bytes += request.descriptor.object_size;
+                // The lease gates the payload before the checksum reads it.
+                if (query_results[index].IsLeaseExpired()) {
+                    LOG(WARNING)
+                        << "lease_expired_before_data_transfer_completed key="
+                        << request.key;
+                    results[index] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                    continue;
+                }
                 auto checksum_result = VerifyObjectChecksum(
                     request.key, request.slices, request.descriptor.object_size,
                     query_results[index].object_checksum);
@@ -2093,6 +2111,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             const size_t index = shared_read_indices[i];
             const auto& request = shared_read_requests[i];
             results[index] = reads[i];
+            if (results[index] && query_results[index].IsLeaseExpired()) {
+                results[index] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+            }
             if (results[index]) {
                 results[index] =
                     VerifyObjectChecksum(request.key, *request.slice_lists,
@@ -2123,6 +2144,16 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                 results[index] = tl::unexpected(ErrorCode::INVALID_PARAMS);
                 continue;
             }
+            // Same order as the single-key Get: the lease gates the data
+            // before the checksum looks at it, so an expired read is not
+            // reported as corruption and its comparison is skipped.
+            if (query_results[index].IsLeaseExpired()) {
+                LOG(WARNING)
+                    << "lease_expired_before_data_transfer_completed key="
+                    << key;
+                results[index] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
+                continue;
+            }
             auto checksum_result = VerifyObjectChecksum(
                 key, slices_it->second, calculate_total_size(stored_replica),
                 query_results[index].object_checksum);
@@ -2141,18 +2172,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
                     ProcessSlicesAsync(key, slices_it->second, stored_replica);
                 }
             }
-        }
-    }
-
-    // As lease expired is a rare case, we check all the results with the same
-    // time_point to avoid too many syscalls
-    std::chrono::steady_clock::time_point now =
-        std::chrono::steady_clock::now();
-    for (size_t i = 0; i < object_keys.size(); ++i) {
-        if (results[i].has_value() && query_results[i].IsLeaseExpired(now)) {
-            LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
-                         << object_keys[i];
-            results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
         }
     }
 
