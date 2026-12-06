@@ -14,6 +14,52 @@
 
 namespace mooncake::test {
 
+TEST(SlotWritebackQueueTest, OnlyLaterWritesSealTheGlobalSlot) {
+    using namespace std::chrono_literals;
+    SlotWritebackQueue queue;
+    const auto start = SlotWritebackQueue::Clock::time_point{} + 1s;
+    const auto first = TenantId("tenant-a").MakeScopedKey("prefix");
+    const auto second = TenantId("tenant-b").MakeScopedKey("prefix");
+    EXPECT_FALSE(queue.Track(first, 1s, start + 1ms));
+    EXPECT_FALSE(queue.Track(second, 1s, start + 999ms));
+    EXPECT_TRUE(queue.TakeSealed().empty());
+
+    ASSERT_TRUE(queue.Track("next", 1s, start + 1s));
+    auto sealed = queue.TakeSealed();
+    ASSERT_EQ(sealed.size(), 2u);
+    EXPECT_EQ(sealed[0].key, first);
+    EXPECT_EQ(sealed[1].key, second);
+    EXPECT_TRUE(queue.IsCurrent(sealed[0]));
+    EXPECT_TRUE(queue.IsCurrent(sealed[1]));
+    EXPECT_TRUE(queue.TakeSealed().empty());
+}
+
+TEST(SlotWritebackQueueTest, RewrittenKeysInvalidateTheSealedEntry) {
+    using namespace std::chrono_literals;
+    SlotWritebackQueue queue;
+    const auto start = SlotWritebackQueue::Clock::time_point{} + 1s;
+    EXPECT_FALSE(queue.Track("key", 1s, start));
+    queue.Forget("key");
+    ASSERT_TRUE(queue.Track("key", 1s, start + 1s));
+    auto old = queue.TakeSealed();
+    ASSERT_EQ(old.size(), 1u);
+    EXPECT_FALSE(queue.IsCurrent(old[0]));
+
+    ASSERT_TRUE(queue.Track("next", 1s, start + 2s));
+    auto updated = queue.TakeSealed();
+    ASSERT_EQ(updated.size(), 1u);
+    EXPECT_EQ(updated[0].key, "key");
+    EXPECT_TRUE(queue.IsCurrent(updated[0]));
+
+    queue.RetryOnRollover(std::move(updated[0]));
+    EXPECT_TRUE(queue.TakeSealed().empty());
+    ASSERT_TRUE(queue.Track("later", 1s, start + 3s));
+    auto retry = queue.TakeSealed();
+    ASSERT_EQ(retry.size(), 2u);
+    EXPECT_EQ(retry[1].key, "key");
+    EXPECT_TRUE(queue.IsCurrent(retry[1]));
+}
+
 class OffloadOnEvictTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -77,6 +123,82 @@ class OffloadOnEvictTest : public ::testing::Test {
         return queued;
     }
 };
+
+TEST_F(OffloadOnEvictTest, PutEndSealsSlotsAndEvictionCanOffloadAnOpenSlot) {
+    using namespace std::chrono_literals;
+    using Clock = SlotWritebackQueue::Clock;
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
+    config.offload_config.writeback_slot_duration_ms = 1000;
+    MasterService service(config);
+    MasterServiceTestPeer(service).SetKvTenantEpochTrackingForTesting(true);
+    const auto ctx = PrepareSegment(service, "slot_writeback",
+                                    kDefaultSegmentBase, 16 * 1024 * 1024);
+    ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+
+    PutObject(service, ctx.client_id, "first");
+    {
+        MasterServiceTestPeer::MetadataAccessorRO accessor(
+            &service, TenantId::Default(), "first");
+        ASSERT_TRUE(accessor.IsPublished());
+        EXPECT_EQ(accessor.GetState().announced_kv_media,
+                  KvEventPublisher::kMediumCpu);
+    }
+    const auto boundary =
+        std::chrono::ceil<std::chrono::seconds>(Clock::now() + 1ms);
+    std::this_thread::sleep_until(boundary);
+    EXPECT_TRUE(DrainOffloadQueue(service, ctx.client_id).empty());
+
+    PutObject(service, ctx.client_id, "next");
+    const auto timeout = Clock::now() + 5s;
+    std::unordered_map<std::string, int64_t> queued;
+    do {
+        queued = DrainOffloadQueue(service, ctx.client_id);
+        if (queued.empty()) {
+            std::this_thread::sleep_for(10ms);
+        }
+    } while (queued.empty() && Clock::now() < timeout);
+    ASSERT_EQ(queued.size(), 1u);
+    ASSERT_EQ(queued.count("first"), 1u);
+
+    const OffloadTaskItem task{.tenant_id = TenantId::Default().value(),
+                               .key = "first",
+                               .size = queued.at("first")};
+    StorageObjectMetadata metadata;
+    metadata.data_size = task.size;
+    metadata.transport_endpoint = "slot_writeback";
+    ASSERT_TRUE(
+        service.NotifyOffloadSuccess(ctx.client_id, {task}, {metadata}));
+    const auto before = service.GetReplicaList("first", TenantId::Default());
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before->replicas.size(), 2u);
+    MasterServiceTestPeer(service).RunBatchEvictForTesting(1.0, 1.0);
+    const auto after = service.GetReplicaList("first", TenantId::Default());
+    ASSERT_TRUE(after);
+    ASSERT_EQ(after->replicas.size(), 1u);
+    EXPECT_TRUE(after->replicas.front().is_local_disk_replica());
+    const auto evicted = DrainOffloadQueue(service, ctx.client_id);
+    ASSERT_EQ(evicted.size(), 1u);
+    EXPECT_EQ(evicted.count("next"), 1u);
+}
+
+TEST_F(OffloadOnEvictTest, SlotWritebackReplacesEagerOffload) {
+    for (bool use_slots : {false, true}) {
+        SCOPED_TRACE(use_slots);
+        MasterServiceConfig config;
+        config.offload_config.enable_offload = true;
+        config.offload_config.writeback_slot_duration_ms = use_slots ? 1000 : 0;
+        MasterService service(config);
+        const auto ctx = PrepareSegment(service, "eager_or_slot_writeback",
+                                        kDefaultSegmentBase, 16 * 1024 * 1024);
+        ASSERT_TRUE(service.MountLocalDiskSegment(ctx.client_id, true));
+        PutObject(service, ctx.client_id, "key");
+        const auto queued = DrainOffloadQueue(service, ctx.client_id);
+        EXPECT_EQ(queued.count("key"), use_slots ? 0u : 1u);
+    }
+}
 
 // =============================================================================
 // UpsertStart interaction with an outstanding offload task.

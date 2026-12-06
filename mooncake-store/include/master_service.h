@@ -44,6 +44,7 @@
 #include "segment.h"
 #include "local_ssd/manager.h"
 #include "tenant/quota_policy.h"
+#include "slot_writeback_queue.h"
 #include "types.h"
 #include "weight_store_manager.h"
 #include "master_config.h"
@@ -1273,14 +1274,44 @@ class MasterService {
     };
     KvRouteObserver kv_route_observer_{*this};
 
+    // Adds writeback bookkeeping after the KV callbacks under the key lock.
+    class ObjectRouteObserver final : public metadata::NamespaceObserver {
+       public:
+        explicit ObjectRouteObserver(MasterService& service)
+            : service_(service) {}
+        void OnBeforeTearDown(const TenantId& tenant_id,
+                              const route::WriteGuard& guard) override {
+            service_.kv_route_observer_.OnBeforeTearDown(tenant_id, guard);
+            service_.writeback_queue_.Forget(
+                tenant_id.MakeScopedKey(guard.key()));
+        }
+        void OnWriteRelease(const TenantId& tenant_id,
+                            const route::WriteGuard& guard) override {
+            service_.kv_route_observer_.OnWriteRelease(tenant_id, guard);
+            if (guard.has_object()) {
+                service_.ForgetSlotWritebackIfIneligible(tenant_id, guard);
+            }
+        }
+
+       private:
+        MasterService& service_;
+    };
+    SlotWritebackQueue writeback_queue_;
+    BackgroundWorker writeback_worker_{[this] { WriteBackSealedSlots(); }};
+    ObjectRouteObserver object_route_observer_{*this};
+
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable).
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
+        metadata::NamespaceObserver* observer = &kv_route_observer_;
+        if (offload_config_.ShouldWriteBackBySlot()) {
+            observer = &object_route_observer_;
+        }
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
                                : policy_->OnNamespaceCreated(tenant_id),
-            nullptr, &kv_route_observer_);
+            nullptr, observer);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1608,6 +1639,9 @@ class MasterService {
     // store worker.
     bool CancelQueuedOffloadTask(route::ObjectState& state,
                                  const ObjectIdentity& object_id);
+    void ForgetSlotWritebackIfIneligible(const TenantId& tenant_id,
+                                         const route::WriteGuard& guard);
+    void WriteBackSealedSlots();
 
     struct GracefulUnmountDeadlineRecord {
         UUID segment_id;
