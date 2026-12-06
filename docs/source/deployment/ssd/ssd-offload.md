@@ -2,7 +2,7 @@
 
 ## Overview
 
-Mooncake Store supports offloading KV cache objects from distributed memory to a local filesystem path, typically backed by local SSDs. With `--enable_offload=true`, for objects with a DRAM replica on an offload-enabled client, the master eagerly queues asynchronous disk persistence at `PutEnd` by default, or defers persistence until memory eviction when `--offload_on_evict=true`. On a memory cache miss, the client automatically falls back to reading from the local filesystem-backed offload path.
+Mooncake Store supports offloading KV cache objects from distributed memory to a local filesystem path, typically backed by local SSDs. With `--enable_offload=true`, the master queues asynchronous disk persistence at `PutEnd` by default. You can select slot writeback, eviction-triggered offload, or both. On a memory cache miss, the client automatically falls back to reading from the local filesystem-backed offload path.
 
 For measured TTFT and throughput impact in multi-turn workloads, see [Mooncake SSD Offload Benchmark](../../performance/mooncake/ssd-offload-benchmark-results.md).
 
@@ -115,7 +115,8 @@ These flags control when the master asks clients to persist objects to SSD, whet
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--enable_offload` | `false` | Enables the master-side SSD offload control plane. Set this on the master and on every real client that owns SSD storage |
-| `--offload_on_evict` | `false` | Defer SSD persistence until memory eviction selects an object. When `false`, successful `Put` completion queues eager SSD persistence |
+| `--offload_on_evict` | `false` | Queue SSD persistence when memory eviction selects an object. Can be combined with slot writeback |
+| `--writeback_slot_duration_ms` | `0` | Width in milliseconds of a PutEnd-driven SSD writeback slot. A positive value with `--enable_offload=true` replaces eager offload with slot writeback. The same key is available in the master config file |
 | `--offload_force_evict` | `false` | If offload-on-evict exceeds the per-cycle offload cap, force-evict excess objects instead of leaving them in DRAM |
 | `--offloading_queue_limit` | `50000` | Maximum pending offload objects per local disk segment. Must be greater than `0` and at most `100000000` |
 | `--offload_cap_ratio` | `0.5` | Per-eviction-cycle cap as a fraction of `offloading_queue_limit`; range `[0.0, 1.0]`. Default cap is `25000` objects per cycle |
@@ -124,7 +125,11 @@ These flags control when the master asks clients to persist objects to SSD, whet
 | `--promotion_max_per_heartbeat` | `1` | Maximum promotion tasks returned to one client per heartbeat. Keep conservative for large objects because each task does SSD read plus memory write |
 | `--promotion_queue_limit` | `50000` | Maximum in-flight promotion tasks tracked by the master |
 
-Start with `--enable_offload=true` for eager SSD persistence. Add `--offload_on_evict=true` when SSD writes should happen only under memory pressure. For SSD-heavy workloads where offload-on-evict is dropping too many objects, raise both `--offloading_queue_limit` and `--offload_cap_ratio`; for example, `--offloading_queue_limit=500000 --offload_cap_ratio=0.8` allows up to `400000` objects to be queued in one eviction cycle.
+Start with `--enable_offload=true` for eager SSD persistence. Set `--offload_on_evict=true` and leave `--writeback_slot_duration_ms=0` for SSD writes only under memory pressure. For SSD-heavy workloads where offload-on-evict is dropping too many objects, raise both `--offloading_queue_limit` and `--offload_cap_ratio`; for example, `--offloading_queue_limit=500000 --offload_cap_ratio=0.8` allows up to `400000` objects to be queued in one eviction cycle.
+
+To add slot writeback, set a positive `--writeback_slot_duration_ms`, for example `900000` for 15-minute slots. A `PutEnd` that completes a DRAM write assigns it to a global slot based on the completion time. When a later `PutEnd` opens a new slot, it hands the previous batch to the background worker immediately. The newest slot stays open during idle periods. The slot width sets the grouping boundary and provides no minimum DRAM residence time.
+
+Slot writeback replaces eager per-object offload at `PutEnd`. With `--offload_on_evict=true`, memory pressure can still queue an object before its slot closes. The slot worker skips objects that have a readable SSD copy or an offload already in flight. Slot writeback keeps the DRAM copy and memory reclamation follows the existing eviction policy.
 
 > **Warning:** Do not combine `--offload_on_evict=true` with OpLog (`--enable_oplog=true`) if you rely on automatic `LOCAL_DISK` offload. `--offload_on_evict=true` disables `PutEnd` enqueueing, while OpLog takes precedence in memory eviction (`OpLogReclaimer` instead of `OffloadingReclaimer`), so neither normal offload enqueue path runs.
 
@@ -512,7 +517,7 @@ mooncake_client \
 
 - Confirm `--enable_offload=true` is passed to both `mooncake_client` and `mooncake_master`. Both binaries define the same gflags boolean; hyphenated aliases may work, but the underscored spelling matches the source.
 - Check that `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` points to an existing, writable directory. If the path is invalid, real client setup fails during `FileStorageConfig::Validate()`.
-- Check the offload trigger mode: with the default `--offload_on_evict=false`, eligible objects are queued at `PutEnd` without waiting for memory pressure; with `--offload_on_evict=true`, offload runs only when memory eviction selects objects, so a large `--global_segment_size` relative to written data may never trigger eviction.
+- Check the offload triggers. With both `--offload_on_evict=false` and `--writeback_slot_duration_ms=0`, eligible objects are queued at `PutEnd`. With slot writeback enabled, a later `PutEnd` must close the batch. With `--offload_on_evict=true`, memory pressure can trigger offload independently, though a large `--global_segment_size` relative to written data may never trigger eviction.
 - If `--offload_on_evict=true` is set, verify OpLog (`--enable_oplog=true`) is not also enabled on the master — see the warning under [Master Offload Parameters](#master-offload-parameters).
 - In mixed deployments where only some clients enable SSD offload, confirm that objects place at least one DRAM replica on an offload-enabled client: the master queues offload work only to clients that own a source memory replica and does not route objects to a different SSD owner.
 
