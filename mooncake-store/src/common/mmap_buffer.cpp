@@ -2,6 +2,7 @@
 #include "common.h"
 
 #include "config/hugepage_config.h"
+#include "config/client_numa_config.h"
 #include "config/mmap_arena_config.h"
 #include "mmap_arena.h"
 
@@ -455,18 +456,40 @@ void *allocate_buffer_numa_segments(size_t total_size,
         return nullptr;
     }
 
-    // bind each region to its NUMA node
+    bool allow_fallback = ClientNumaConfig::FromEnvironment().allow_fallback;
+    if (allow_fallback) {
+        int task_mode = MPOL_DEFAULT;
+        if (get_mempolicy(&task_mode, nullptr, 0, nullptr, 0) != 0) {
+            const int policy_errno = errno;
+            LOG(WARNING) << "Cannot inspect task NUMA policy, errno="
+                         << policy_errno << "; retaining strict NUMA binding";
+            allow_fallback = false;
+        } else if ((task_mode & ~kMempolicyModeFlags) == MPOL_BIND) {
+            // A VMA preference overrides the task policy and can escape a
+            // narrower numactl --membind mask, even inside the same cpuset.
+            LOG(INFO) << "Task MPOL_BIND policy is set; retaining strict "
+                         "NUMA binding instead of cross-node fallback";
+            allow_fallback = false;
+        }
+    }
+    const int policy = allow_fallback ? MPOL_PREFERRED : MPOL_BIND;
+    // Install the policy before touching pages. A strict HugeTLB fault can
+    // deliver SIGBUS, so changing policy after a failed population is too late.
+    // Preferred mode retains the page type and permits other cpuset-allowed
+    // nodes; it does not guarantee physical locality to the chosen NIC.
     int max_node = numa_num_possible_nodes();
     for (size_t i = 0; i < n; ++i) {
         struct bitmask *mask = numa_bitmask_alloc(max_node);
         numa_bitmask_setbit(mask, numa_nodes[i]);
         char *region = static_cast<char *>(ptr) + i * region_size;
         long rc =
-            mbind(region, region_size, MPOL_BIND, mask->maskp, mask->size, 0);
+            mbind(region, region_size, policy, mask->maskp, mask->size, 0);
+        const int bind_errno = errno;
         numa_bitmask_free(mask);
         if (rc != 0) {
             LOG(ERROR) << "mbind failed for NUMA " << numa_nodes[i]
-                       << ", errno=" << errno << " (" << strerror(errno) << ")";
+                       << ", errno=" << bind_errno << " ("
+                       << strerror(bind_errno) << ")";
             munmap(ptr, map_size);
             return nullptr;
         }
@@ -476,8 +499,9 @@ void *allocate_buffer_numa_segments(size_t total_size,
     // NUMA-local workers before registration; otherwise ibv_reg_mr() calls
     // get_user_pages(), whose faults respect the mbind policy.
 
-    LOG(INFO) << "Allocated NUMA-segmented buffer: " << map_size << " bytes, "
-              << n << " regions, page_size=" << page_size
+    LOG(INFO) << "Mapped NUMA-segmented buffer: " << map_size << " bytes, " << n
+              << " regions, page_size=" << page_size << ", policy="
+              << (allow_fallback ? "MPOL_PREFERRED" : "MPOL_BIND")
               << (thp ? ", thp=madvise" : "") << ", nodes=[" <<
         [&]() {
             std::string s;

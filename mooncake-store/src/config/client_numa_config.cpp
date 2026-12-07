@@ -14,6 +14,8 @@ namespace mooncake {
 ClientNumaConfig ClientNumaConfig::FromEnvironment() {
     ClientNumaConfig config;
     using Variables = ClientNumaEnvironmentVariables;
+    config.allow_fallback =
+        Environ::ReadOr(Variables::MC_STORE_NUMA_ALLOW_FALLBACK, false);
 
     const auto raw_value = Environ::Read(Variables::MC_STORE_NUMA_SOCKET_ID);
     if (!raw_value.has_value() || raw_value->empty()) {

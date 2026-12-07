@@ -88,6 +88,7 @@ struct CxlSegmentEnvironmentVariables {
 };
 
 struct ClientNumaEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(bool, MC_STORE_NUMA_ALLOW_FALLBACK);
     // Keep the raw string to preserve the legacy strtol syntax and warning
     // behavior.
     MC_DEFINE_ENV_VAR(std::string, MC_STORE_NUMA_SOCKET_ID);
