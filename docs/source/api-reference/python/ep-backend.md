@@ -55,10 +55,24 @@ build: add `-DWITH_PG=ON` to the {ref}`Intel XPU build <build-with-intel-xpu>`
 and run with `MC_USE_TENT=1`. The `mooncake` backend then serves `xpu`
 tensors. Its Torch adapter compiles at first import against PyTorch's XPU
 headers, which need the oneAPI DPC++ compiler's SYCL headers, so source
-`/opt/intel/oneapi/setvars.sh` (or put `icpx` on `PATH`) first. Two
-limitations apply on XPU: collectives use the legacy GPU path, and XPU graph
-capture is not supported (an operation issued while its stream is capturing
-raises an error).
+`/opt/intel/oneapi/setvars.sh` (or put `icpx` on `PATH`) first.
+
+Each in-flight collective holds a thread of the SYCL host-task pool, whose
+size `SYCL_QUEUE_THREAD_POOL_SIZE` defaults to one thread. When the variable
+is unset, Mooncake PG sets it to 4 as it loads. GPU communicators fail to
+initialize if it is below 2. Set it yourself to at least 2 for each XPU
+device that the process uses Mooncake PG on. The SYCL runtime reads the
+value when the process runs its first SYCL host task, so set it before that.
+
+Three limitations apply on XPU:
+
+- Collectives use the legacy GPU path.
+- XPU graph capture is not supported: an operation issued while its stream
+  is capturing raises an error.
+- `torch.xpu.Stream.wait_stream()` and `torch.xpu.Event.wait()` block the
+  calling thread until a collective queued on the other stream completes.
+  Order a stream after a collective with `Work.wait()` instead, which does
+  not block the CPU.
 
 PG symbols are exposed through `mooncake.pg`; `mooncake.ep` is the EP entry point
 and no longer re-exports PG symbols. Existing callers should move imports such

@@ -13,9 +13,15 @@
 // meanwhile.
 //
 // The SYCL runtime runs host tasks on a pool of SYCL_QUEUE_THREAD_POOL_SIZE
-// threads (default 1). Publishing does not depend on it, so a collective on one
-// stream reaches the worker while another stream's collective is still held;
-// a hold waiting for a pool thread only delays its own stream's later work.
+// threads, one by default. A held gate keeps a pool thread busy until the
+// worker releases its task, and a released gate still needs a thread to return
+// before the work queued behind it runs. With one thread, a collective held on
+// one task slot would stop a multi-chunk collective on the other slot after
+// its first chunk, and two groups that two ranks issue in opposite orders
+// would deadlock. This library therefore raises the pool size when it loads
+// (see kPgXpuMinHostTaskThreads). The device cannot hold the stream instead:
+// it has one compute engine, and a wait there on a host-signalled Level Zero
+// event stalls every queue, as a spinning kernel does.
 
 #include <mooncake_worker_kernels.cuh>
 
@@ -24,6 +30,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <thread>
 #include <type_traits>
 
@@ -40,6 +47,16 @@ std::atomic<bool> g_unloading{false};
 struct UnloadFlag {
     ~UnloadFlag() { g_unloading.store(true, std::memory_order_relaxed); }
 } g_unload_flag;
+
+// The SYCL runtime reads the host-task pool size when it runs its first host
+// task, so setting it while this library loads takes effect unless the process
+// has run a host task before.
+struct HostTaskPoolSize {
+    HostTaskPoolSize() {
+        setenv(kPgXpuHostTaskPoolEnv, kPgXpuDefaultHostTaskThreads,
+               /*overwrite=*/0);
+    }
+} g_host_task_pool_size;
 
 // The active-rank flags and the read counts are host memory that the host
 // worker or peers write. Writes over PCIe do not update this GPU's caches, so
@@ -281,11 +298,16 @@ void preloadReduceKernels() {
     // CUDA build does, so the first collective does not pay for it. Empty
     // launches put the programs in the SYCL runtime's cache for this context
     // and device.
+    // The launches go to the current device's default queue, and only that
+    // queue is waited for: cudaFreeHost would wait for every queue of the
+    // device, including the gates of other groups' collectives.
+    sycl::queue& queue = pgXpuQueue(nullptr);
     void* scratch = nullptr;
-    if (cudaHostAlloc(&scratch, sizeof(uint32_t), cudaHostAllocMapped) !=
-        cudaSuccess) {
-        return;  // logged by the runtime; the kernels load at first launch
+    try {
+        scratch = sycl::malloc_host(sizeof(uint32_t), queue);
+    } catch (const sycl::exception&) {
     }
+    if (!scratch) return;  // the kernels load at their first launch instead
     using bf16 = sycl::ext::oneapi::bfloat16;
     launchReadDoneKernel(static_cast<uint32_t*>(scratch), nullptr);
     launchReduce<uint8_t>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
@@ -297,8 +319,11 @@ void preloadReduceKernels() {
     launchReduce<double>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bool>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bf16>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
-    // cudaFreeHost waits for the launches.
-    cudaFreeHost(scratch);
+    try {
+        queue.wait();
+    } catch (const sycl::exception&) {
+    }
+    sycl::free(scratch, queue);
 }
 
 }  // namespace mooncake
