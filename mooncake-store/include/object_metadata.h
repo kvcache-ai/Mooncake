@@ -575,6 +575,37 @@ struct ObjectMetadata {
 
     bool IsGrouped() const { return !group_id.empty(); }
 
+    // Reconcile the process-global memory/file cache-object counts with the
+    // object's currently completed replicas.
+    void SyncCacheTotalAccounting() {
+        const bool has_memory_cache_replica =
+            HasReplica([](const Replica& replica) {
+                return replica.is_memory_replica() && replica.is_completed();
+            });
+        const bool has_disk_cache_replica =
+            HasReplica([](const Replica& replica) {
+                return (replica.is_disk_replica() ||
+                        replica.is_local_disk_replica()) &&
+                       replica.is_completed();
+            });
+
+        if (!memory_cache_total_accounted && has_memory_cache_replica) {
+            MasterMetricManager::instance().inc_mem_cache_nums();
+            memory_cache_total_accounted = true;
+        } else if (memory_cache_total_accounted && !has_memory_cache_replica) {
+            MasterMetricManager::instance().dec_mem_cache_nums();
+            memory_cache_total_accounted = false;
+        }
+
+        if (!disk_cache_total_accounted && has_disk_cache_replica) {
+            MasterMetricManager::instance().inc_file_cache_nums();
+            disk_cache_total_accounted = true;
+        } else if (disk_cache_total_accounted && !has_disk_cache_replica) {
+            MasterMetricManager::instance().dec_file_cache_nums();
+            disk_cache_total_accounted = false;
+        }
+    }
+
     // Check if the metadata is valid
     // Valid means it has at least one valid replica and size is greater
     // than 0
