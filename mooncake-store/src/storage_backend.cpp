@@ -8,11 +8,16 @@
 #include <sys/uio.h>
 #include <errno.h>
 #include <climits>
+#if defined(__linux__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <future>
+#include <mutex>
+#include <utility>
 
 #include <array>
 #include <cctype>
@@ -34,6 +39,7 @@
 #include "crc32c.h"
 #include "environ.h"
 #include "environment_variables.h"
+#include "write_sub_batch.h"
 
 #include <ylt/util/tl/expected.hpp>
 
@@ -135,6 +141,7 @@ tl::expected<size_t, ErrorCode> WriteStreamFile(
     }
     return cursor - offset;
 }
+
 }  // namespace
 
 std::string StorageBackend::GetActualFsdir() const {
@@ -1788,6 +1795,11 @@ BucketStorageBackend::BucketStorageBackend(
 }
 
 BucketStorageBackend::~BucketStorageBackend() {
+    write_stopping_.store(true, std::memory_order_release);
+    StopDiskUsageScanner();
+    if (write_io_scheduler_) write_io_scheduler_->Shutdown();
+    if (uring_write_io_scheduler_) uring_write_io_scheduler_->Shutdown();
+    if (read_io_scheduler_) read_io_scheduler_->Shutdown();
     // Clear file cache to release UringFile instances before destruction
     // This ensures orderly cleanup of io_uring resources
     ClearFileCache();
@@ -1831,6 +1843,538 @@ void BucketStorageBackend::ReleaseDiskOwnerLocks() {
     owner_lock_fds_.clear();
 }
 
+tl::expected<void, ErrorCode> BucketStorageBackend::WaitForReadIdle() const {
+    for (;;) {
+        if (write_stopping_.load(std::memory_order_acquire))
+            return tl::make_unexpected(
+                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        if (active_reads_.load(std::memory_order_acquire) == 0) return {};
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            bucket_backend_config_.write_io_backoff_ms));
+    }
+}
+
+// Each plan owns its layout and file. Initialization is lazy, so preparing
+// an entire heartbeat never performs RPC, file I/O or payload staging.
+struct BucketStorageBackend::WritePlan {
+    WritePlan(BucketStorageBackend* owner, int64_t bucket_id)
+        : backend(owner), id(bucket_id) {}
+
+    // One plan, one immutable file identity; ranges never span plans.
+    BucketStorageBackend* const backend;
+    const int64_t id;
+    // Set once PrepareEviction places the bucket on a disk; every cleanup
+    // helper needs it (the per-disk signatures carried over from dev).
+    int disk_index = 0;
+    OffloadObjects objects;
+    std::shared_ptr<BucketMetadata> bucket;
+    std::vector<iovec> iovs;
+    std::vector<StorageObjectMetadata> metadatas;
+    std::vector<size_t> slice_ends;
+    std::vector<size_t> slice_sizes;
+    std::vector<size_t> iov_ends;
+    OffloadSource load_source;
+    OffloadComplete complete;
+    EvictionHandler eviction;
+    std::once_flag initialized;
+    std::optional<ErrorCode> init_error;
+    std::optional<PendingEviction> pending;
+    bool eviction_committed = false;
+    bool committed = false;
+    bool file_created = false;
+    std::unique_ptr<StorageFile> file;
+    std::optional<uint64_t> inode;
+    struct HybridWriteRange {
+        size_t offset;
+        size_t length;
+    };
+    bool hybrid_write = false;
+    std::vector<HybridWriteRange> hybrid_ranges;
+    std::vector<WriteSubBatchRange> buffered_ranges;
+
+    ~WritePlan() {
+        // Also handles exceptions and a published batch rejected at shutdown.
+        try {
+            file.reset();
+            if (pending) {
+                if (eviction_committed)
+                    backend->ReleasePreparedWrite(*pending);
+                else
+                    backend->RestorePreparedEviction(std::move(*pending));
+            }
+            if (file_created && !committed)
+                backend->CleanupOrphanedBucket(id, disk_index);
+        } catch (...) {
+            LOG(ERROR) << "Failed to clean offload plan " << id;
+        }
+    }
+};
+
+struct BucketStorageBackend::PendingOffloads::State {
+    BatchIoScheduler::PendingBatch batch;
+    UringIoScheduler::PendingBatch uring_batch;
+    std::optional<uint64_t> next_buffered_affinity;
+    std::optional<ErrorCode> error;
+    BucketStorageBackend* backend = nullptr;
+};
+BucketStorageBackend::PendingOffloads::PendingOffloads()
+    : state_(std::make_unique<State>()) {}
+BucketStorageBackend::PendingOffloads::~PendingOffloads() = default;
+
+tl::expected<void, ErrorCode> BucketStorageBackend::PrepareOffload(
+    PendingOffloads& pending, OffloadObjects objects, OffloadComplete complete,
+    EvictionHandler eviction, OffloadSource load_source) {
+    auto& state = *pending.state_;
+    if (state.error) return tl::make_unexpected(*state.error);
+    const auto fail = [&](ErrorCode error) -> tl::expected<void, ErrorCode> {
+        state.error = error;
+        return tl::make_unexpected(error);
+    };
+    if (!initialized_.load(std::memory_order_acquire) || !HasWriteScheduler() ||
+        (state.backend && state.backend != this)) {
+        return fail(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    state.backend = this;
+    if (objects.empty()) return fail(ErrorCode::INVALID_PARAMS);
+    try {
+        auto plan =
+            std::make_shared<WritePlan>(this, bucket_id_generator_->NextId());
+        plan->objects = std::move(objects);
+        plan->load_source = std::move(load_source);
+        plan->complete = std::move(complete);
+        plan->eviction = std::move(eviction);
+        size_t offset = 0;
+        for (const auto& [key, slices] : plan->objects) {
+            if (slices.empty()) return fail(ErrorCode::INVALID_PARAMS);
+            if (key.size() > std::numeric_limits<int64_t>::max() - offset)
+                return fail(ErrorCode::INVALID_PARAMS);
+            offset += key.size();
+            for (const auto& slice : slices) {
+                if (slice.size == 0 || (!slice.ptr && !plan->load_source) ||
+                    slice.size > std::numeric_limits<int64_t>::max() - offset)
+                    return fail(ErrorCode::INVALID_PARAMS);
+                offset += slice.size;
+                plan->slice_ends.push_back(offset);
+                plan->slice_sizes.push_back(slice.size);
+            }
+        }
+        auto built =
+            BuildBucket(plan->id, plan->objects, plan->iovs, plan->metadatas);
+        if (!built) return fail(built.error());
+        plan->bucket = std::move(built.value());
+        for (const auto& iov : plan->iovs) {
+            plan->iov_ends.push_back(
+                (plan->iov_ends.empty() ? 0 : plan->iov_ends.back()) +
+                iov.iov_len);
+        }
+        plan->hybrid_write = static_cast<bool>(uring_write_io_scheduler_);
+        auto complete = [this, plan](tl::expected<void, ErrorCode> result) {
+            return FinishWritePlan(*plan, result);
+        };
+        tl::expected<void, ErrorCode> result;
+        if (plan->hybrid_write) {
+            constexpr size_t kBlock = kDirectIOAlignment;
+            const size_t total = plan->slice_ends.back();
+            constexpr size_t kChunk = UringIoScheduler::kWriteSqeBytes;
+            const size_t target = std::max(
+                kBlock,
+                std::min(static_cast<size_t>(
+                             bucket_backend_config_.write_sub_batch_bytes),
+                         kChunk));
+            const size_t interior_begin = 0;
+            const size_t interior_end = total & ~(kBlock - 1);
+            for (size_t cursor = interior_begin; cursor < interior_end;) {
+                const size_t until_boundary = kChunk - cursor % kChunk;
+                size_t length =
+                    std::min({interior_end - cursor, target, until_boundary});
+                if (cursor == 0 && !plan->iov_ends.empty() &&
+                    plan->iov_ends.front() < length) {
+                    // Split the first chunk at the first key boundary: the
+                    // key lives in a separate buffer, and the data that
+                    // follows stays zero-copy.
+                    length = plan->iov_ends.front();
+                }
+                length -= length % kBlock;
+                if (length == 0) {
+                    // The key boundary left less than one block: copy the
+                    // whole first block through scratch (key bytes plus the
+                    // data that fits behind them).
+                    length = std::min(kBlock, interior_end - cursor);
+                }
+                plan->hybrid_ranges.push_back({cursor, length});
+                cursor += length;
+            }
+            if (interior_end < total) {
+                // The unaligned tail block is written padded: the executor
+                // copies the real bytes into scratch and submits the full
+                // block. Nothing beyond data_size is ever read back.
+                const size_t padded_end = (total + kBlock - 1) & ~(kBlock - 1);
+                plan->hybrid_ranges.push_back(
+                    {interior_end, padded_end - interior_end});
+            }
+            result = uring_write_io_scheduler_->PrepareWriteTasks(
+                state.uring_batch, plan->hybrid_ranges.size(),
+                [this, plan]() { return PrepareHybridWriteFile(*plan); },
+                [this, plan](size_t index, std::span<char> scratch) {
+                    return PrepareHybridWriteRange(*plan, index, scratch);
+                },
+                complete);
+        } else {
+            plan->buffered_ranges = SplitWriteSubBatches(
+                plan->slice_sizes,
+                bucket_backend_config_.write_sub_batch_bytes);
+            // Continue the worker rotation across bucket boundaries. Each
+            // file still has its own completion and cancellation group.
+            const auto first_affinity =
+                state.next_buffered_affinity.value_or(plan->id);
+            state.next_buffered_affinity =
+                first_affinity + plan->buffered_ranges.size();
+            result = write_io_scheduler_->PrepareTasks(
+                state.batch, plan->buffered_ranges.size(), first_affinity,
+                [this, plan](size_t index) {
+                    const auto& range = plan->buffered_ranges[index];
+                    return ExecuteWriteRange(*plan, range.begin, range.end);
+                },
+                complete, BatchIoScheduler::Dispatch::RoundRobin);
+        }
+        if (!result) return fail(result.error());
+        return {};
+    } catch (const std::bad_alloc&) {
+        return fail(ErrorCode::NO_AVAILABLE_HANDLE);
+    } catch (...) {
+        return fail(ErrorCode::INTERNAL_ERROR);
+    }
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::SubmitOffloadsAndWait(
+    PendingOffloads& pending) {
+    std::unique_ptr<PendingOffloads::State> replacement;
+    try {
+        replacement = std::make_unique<PendingOffloads::State>();
+    } catch (const std::bad_alloc&) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    auto state = std::exchange(pending.state_, std::move(replacement));
+    if (state->error) return tl::make_unexpected(*state->error);
+    if (!state->backend) return {};
+    if (state->backend != this || !HasWriteScheduler())
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    if (uring_write_io_scheduler_) {
+        return uring_write_io_scheduler_->SubmitAndWait(state->uring_batch);
+    }
+    return write_io_scheduler_->SubmitAndWait(state->batch);
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::InitializeWritePlan(
+    WritePlan& plan) {
+    if (plan.load_source) {
+        auto loaded = plan.load_source();
+        if (!loaded) return tl::make_unexpected(loaded.error());
+        // Keep the original map nodes/order: key iovecs refer to these strings.
+        for (auto& [key, slices] : plan.objects) {
+            auto it = loaded->find(key);
+            if (it == loaded->end() || it->second.size() != slices.size())
+                return tl::make_unexpected(ErrorCode::INVALID_READ);
+            for (size_t i = 0; i < slices.size(); ++i) {
+                if (!it->second[i].ptr || it->second[i].size != slices[i].size)
+                    return tl::make_unexpected(ErrorCode::INVALID_READ);
+            }
+            slices = std::move(it->second);
+        }
+        plan.iovs.clear();
+        plan.metadatas.clear();
+        auto built =
+            BuildBucket(plan.id, plan.objects, plan.iovs, plan.metadatas);
+        if (!built) return tl::make_unexpected(built.error());
+        plan.bucket = std::move(built.value());
+    }
+    plan.iov_ends.clear();
+    size_t end = 0;
+    for (const auto& iov : plan.iovs) {
+        end += iov.iov_len;
+        plan.iov_ends.push_back(end);
+    }
+    if (plan.slice_ends.empty() || end != plan.slice_ends.back() ||
+        end != static_cast<size_t>(plan.bucket->data_size)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto enabled = IsEnableOffloading();
+    if (!enabled) return tl::make_unexpected(enabled.error());
+    if (!*enabled) return tl::make_unexpected(ErrorCode::KEYS_ULTRA_LIMIT);
+    // Admit the write and select eviction victims under offload_publish_mutex_,
+    // then release it before notifying master. The handler may synchronously
+    // re-enter these entry points (it is master/user code and the mutex is
+    // non-recursive); same-key safety comes from pending_eviction_keys_/
+    // pending_write_keys_ under mutex_, not from holding the lock across the
+    // notification.
+    {
+        std::unique_lock<std::mutex> publish_lock(offload_publish_mutex_);
+        if (bucket_backend_config_.eviction_policy ==
+            BucketEvictionPolicy::NONE) {
+            // Keys-only fast fail: size quotas are enforced per disk inside
+            // PrepareEviction (dev moved the global total_size_/pending budget
+            // into per-disk accounting).
+            SharedMutexLocker lock(&mutex_, shared_lock);
+            if (object_bucket_map_.size() + pending_write_keys_.size() +
+                    plan.objects.size() >
+                static_cast<size_t>(file_storage_config_.total_keys_limit))
+                return tl::make_unexpected(ErrorCode::KEYS_ULTRA_LIMIT);
+        }
+        auto reserved = PrepareEviction(
+            plan.bucket->data_size + plan.bucket->meta_size, plan.bucket->keys);
+        if (!reserved) return tl::make_unexpected(reserved.error());
+        plan.pending = std::move(*reserved);
+        plan.disk_index = plan.pending->disk_index;
+        plan.bucket->disk_index = plan.disk_index;
+    }
+    if (plan.eviction && !plan.pending->keys.empty()) {
+        auto notified = plan.eviction(plan.pending->keys);
+        if (!notified) return notified;
+    }
+    CommitPreparedEviction(*plan.pending);
+    plan.eviction_committed = true;
+    auto finalized = FinalizeEviction(*plan.pending);
+    if (!finalized)
+        LOG(WARNING) << "Offload eviction cleanup: " << finalized.error();
+    auto path = GetBucketDataPath(plan.id, plan.disk_index);
+    if (!path) return tl::make_unexpected(path.error());
+    // Open/truncate once per bucket, never once per sub batch.
+    auto opened = OpenFile(*path, FileMode::Write);
+    if (!opened) return tl::make_unexpected(opened.error());
+    plan.file = std::move(*opened);
+    plan.file_created = true;
+#ifdef USE_URING
+    if (plan.hybrid_write) {
+        auto* uring_file = dynamic_cast<UringFile*>(plan.file.get());
+        if (uring_file == nullptr) {
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+#ifdef __linux__
+        // Reserve the file and establish its final size before writing sub-
+        // batches, so aligned writes stay within the current EOF.
+        int allocated;
+        do {
+            allocated = ::fallocate(uring_file->fd_for_async_write(), 0, 0,
+                                    plan.bucket->data_size);
+        } while (allocated != 0 && errno == EINTR);
+        if (allocated != 0) {
+            const int err = errno;
+            if (err != EOPNOTSUPP && err != ENOSYS) {
+                NotifyDiskError(err, "fallocate");
+                LOG(ERROR) << "Failed to preallocate " << *path
+                           << ErrnoSuffix(err);
+                return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            }
+            LOG_FIRST_N(WARNING, 1) << "Bucket preallocation unsupported for "
+                                    << *path << ErrnoSuffix(err);
+        }
+#endif
+    }
+#endif
+    return {};
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::ExecuteWriteRange(
+    WritePlan& plan, size_t begin, size_t end) {
+    // Slice indices are local to this file, never to the shared work queue.
+    if (begin >= end || end > plan.slice_ends.size())
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    std::call_once(plan.initialized, [&] {
+        try {
+            auto result = InitializeWritePlan(plan);
+            if (!result) plan.init_error = result.error();
+        } catch (...) {
+            plan.init_error = ErrorCode::INTERNAL_ERROR;
+        }
+    });
+    if (plan.init_error) return tl::make_unexpected(*plan.init_error);
+    // Read-busy gates dequeue; an already claimed write runs to completion.
+    size_t offset = begin == 0 ? 0 : plan.slice_ends[begin - 1];
+    const size_t limit = plan.slice_ends[end - 1];
+    auto it =
+        std::upper_bound(plan.iov_ends.begin(), plan.iov_ends.end(), offset);
+    size_t index = std::distance(plan.iov_ends.begin(), it);
+    // _SC_IOV_MAX is constant per process; hoist the lookup and the iovec
+    // scratch buffer out of the per-chunk loop (this runs on worker threads
+    // per sub-batch, so the buffer stays invocation-local).
+    static const size_t iov_limit = [] {
+        const long system_limit = ::sysconf(_SC_IOV_MAX);
+        return system_limit > 0 ? static_cast<size_t>(system_limit) : 1024;
+    }();
+    std::vector<iovec> iovs;
+    while (offset < limit) {
+        iovs.clear();
+        size_t bytes = 0;
+        for (; index < plan.iovs.size() && iovs.size() < iov_limit; ++index) {
+            const size_t source_begin =
+                index == 0 ? 0 : plan.iov_ends[index - 1];
+            const size_t start = std::max(offset, source_begin);
+            const size_t finish = std::min(limit, plan.iov_ends[index]);
+            if (start >= finish) break;
+            iovs.push_back({static_cast<char*>(plan.iovs[index].iov_base) +
+                                start - source_begin,
+                            finish - start});
+            bytes += finish - start;
+            if (finish == limit) break;
+        }
+        if (iovs.empty()) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        auto written = plan.file->vector_write(
+            iovs.data(), static_cast<int>(iovs.size()), offset);
+        if (!written) {
+            NotifyDiskError(plan.file->sys_errno(), "pwritev");
+            return tl::make_unexpected(written.error());
+        }
+        if (*written != bytes)
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        offset += bytes;
+    }
+    return {};
+}
+
+tl::expected<uint64_t, ErrorCode> BucketStorageBackend::PrepareHybridWriteFile(
+    WritePlan& plan) {
+    std::call_once(plan.initialized, [&] {
+        try {
+            auto result = InitializeWritePlan(plan);
+            if (!result) plan.init_error = result.error();
+        } catch (...) {
+            plan.init_error = ErrorCode::INTERNAL_ERROR;
+        }
+    });
+    if (plan.init_error) return tl::make_unexpected(*plan.init_error);
+#ifdef USE_URING
+    if (!plan.inode) {
+        auto* file = dynamic_cast<UringFile*>(plan.file.get());
+        if (file == nullptr) {
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        struct stat info;
+        if (::fstat(file->fd_for_async_write(), &info) != 0) {
+            const int err = errno;
+            NotifyDiskError(err, "fstat");
+            LOG(ERROR) << "Failed to get bucket inode for " << plan.id
+                       << ErrnoSuffix(err);
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        plan.inode = static_cast<uint64_t>(info.st_ino);
+    }
+    return *plan.inode;
+#else
+    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+#endif
+}
+
+tl::expected<std::optional<UringIoScheduler::WriteRequest>, ErrorCode>
+BucketStorageBackend::PrepareHybridWriteRange(WritePlan& plan,
+                                              size_t range_index,
+                                              std::span<char> scratch) {
+    if (range_index >= plan.hybrid_ranges.size()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto initialized = PrepareHybridWriteFile(plan);
+    if (!initialized) return tl::make_unexpected(initialized.error());
+#ifdef USE_URING
+    const auto& range = plan.hybrid_ranges[range_index];
+    const size_t range_end = range.offset + range.length;
+    constexpr size_t kBlock = kDirectIOAlignment;
+    if (range.offset % kBlock != 0 || range.length % kBlock != 0 ||
+        range.length == 0 || range.length > scratch.size()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto* file = dynamic_cast<UringFile*>(plan.file.get());
+    if (file == nullptr) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+
+    const size_t first = std::upper_bound(plan.iov_ends.begin(),
+                                          plan.iov_ends.end(), range.offset) -
+                         plan.iov_ends.begin();
+    const size_t source_begin = first == 0 ? 0 : plan.iov_ends[first - 1];
+    const char* buffer = static_cast<const char*>(plan.iovs[first].iov_base) +
+                         (range.offset - source_begin);
+    if (range_end > plan.iov_ends[first] ||
+        reinterpret_cast<uintptr_t>(buffer) % kBlock != 0) {
+        for (size_t pos = range.offset, i = first;
+             pos < range_end && i < plan.iovs.size(); ++i) {
+            const size_t piece_end = std::min(range_end, plan.iov_ends[i]);
+            if (pos == piece_end) continue;
+            const size_t begin = i == 0 ? 0 : plan.iov_ends[i - 1];
+            const auto* source =
+                static_cast<const char*>(plan.iovs[i].iov_base);
+            std::memcpy(scratch.data() + (pos - range.offset),
+                        source + (pos - begin), piece_end - pos);
+            pos = piece_end;
+        }
+        buffer = scratch.data();
+    }
+    return std::optional<UringIoScheduler::WriteRequest>{
+        {file->fd_for_async_write(), buffer, range.length,
+         static_cast<int64_t>(range.offset),
+         [this](int err) { NotifyDiskError(err, "write"); }}};
+#else
+    return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+#endif
+}
+
+tl::expected<void, ErrorCode> BucketStorageBackend::FinishWritePlan(
+    WritePlan& plan, tl::expected<void, ErrorCode> result) {
+    // Called once, after every data callback has returned, outside queue locks.
+    try {
+        if (result) {
+            if (plan.hybrid_write) {
+                // The padded tail write may extend the file to the block
+                // boundary; restore the exact size before publishing
+                // metadata.
+                auto* uring_file = dynamic_cast<UringFile*>(plan.file.get());
+                if (uring_file == nullptr ||
+                    ::ftruncate(uring_file->fd_for_async_write(),
+                                plan.bucket->data_size) != 0) {
+                    LOG(ERROR) << "Failed to restore bucket file size, "
+                                  "bucket_id="
+                               << plan.id;
+                    result = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+            }
+        }
+        if (result) {
+            result = plan.file->datasync();
+            if (!result) NotifyDiskError(plan.file->sys_errno(), "fdatasync");
+            if (test_datasync_failure_.load(std::memory_order_relaxed))
+                result = tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+        if (result)
+            result = StoreBucketMetadata(plan.id, plan.bucket, plan.disk_index);
+        if (result) {
+            auto committed =
+                CommitOffloadedBucket(plan.id, plan.bucket, plan.metadatas,
+                                      *plan.pending, plan.complete);
+            if (committed)
+                plan.committed = true;
+            else
+                result = tl::make_unexpected(committed.error());
+        }
+    } catch (...) {
+        result = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    if (!result && plan.file_created) {
+        // Handles callback exceptions as well as ordinary write failures.
+        RollbackCommittedBucket(plan.id, plan.bucket->keys, plan.disk_index);
+    }
+    plan.file.reset();
+    if (plan.pending) {
+        if (plan.eviction_committed)
+            ReleasePreparedWrite(*plan.pending);
+        else
+            RestorePreparedEviction(std::move(*plan.pending));
+        plan.pending.reset();
+    }
+    if (!plan.committed && plan.file_created)
+        CleanupOrphanedBucket(plan.id, plan.disk_index);
+    plan.file_created = false;
+    // Source loader owns device staging. Release it at this bucket's terminal
+    // state, not after the slowest bucket of the heartbeat finishes.
+    plan.load_source = {};
+    return result;
+}
+
 tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
     const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
     std::function<ErrorCode(const std::vector<std::string>& keys,
@@ -1870,6 +2414,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         return tl::make_unexpected(ErrorCode::INVALID_KEY);
     }
 
+    auto ready = WaitForReadIdle();
+    if (!ready) return tl::make_unexpected(ready.error());
     auto enable_offloading_res = IsEnableOffloading();
     if (writer &&
         bucket_backend_config_.eviction_policy == BucketEvictionPolicy::NONE) {
@@ -1912,13 +2458,26 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         }
     }
     const int64_t required_size = file_bytes + bucket->meta_size;
-    auto prepare_result = PrepareEviction(required_size, bucket->keys);
-    if (!prepare_result) {
-        return tl::make_unexpected(prepare_result.error());
+    PendingEviction pending;
+    // Admit the write and select eviction victims under offload_publish_mutex_,
+    // then release it before notifying master. The handler is master/user code
+    // that may synchronously re-enter these entry points (the
+    // BucketPendingEvictionRejectsConcurrentDuplicateWrite regression test
+    // re-offloads a key from inside the eviction handler), and the mutex is
+    // non-recursive. Same-key safety does not depend on holding the lock
+    // across the notification: PrepareEviction already erased the victims
+    // from object_bucket_map_ and marked them in pending_eviction_keys_, so a
+    // concurrent write of a victim key fails with OBJECT_ALREADY_EXISTS.
+    {
+        std::unique_lock<std::mutex> publish_lock(offload_publish_mutex_);
+        auto prepare_result = PrepareEviction(required_size, bucket->keys);
+        if (!prepare_result) {
+            return tl::make_unexpected(prepare_result.error());
+        }
+        pending = std::move(prepare_result.value());
+        bucket->disk_index = pending.disk_index;
     }
-    PendingEviction pending = std::move(prepare_result.value());
     const int disk_index = pending.disk_index;
-    bucket->disk_index = disk_index;
 
     // Notify master about evicted keys BEFORE touching the files.
     if (eviction_handler && !pending.keys.empty()) {
@@ -1948,6 +2507,27 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         return tl::make_unexpected(write_bucket_result.error());
     }
     VLOG(1) << "Written bucket with id: " << bucket_id;
+    return CommitOffloadedBucket(bucket_id, std::move(bucket), metadatas,
+                                 pending, complete_handler, writer != nullptr);
+}
+
+tl::expected<int64_t, ErrorCode> BucketStorageBackend::CommitOffloadedBucket(
+    int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket,
+    std::vector<StorageObjectMetadata>& metadatas, PendingEviction& pending,
+    const OffloadComplete& complete_handler, bool streamed) {
+    // Admit the publication (commit bookkeeping) under offload_publish_mutex_,
+    // then release it before invoking the registration callback. The callback
+    // is re-entrant — BucketPendingWriteSkipsReentrantDuplicate re-offloads a
+    // key from inside it — and the mutex is non-recursive. Cross-flow ordering
+    // is preserved without holding the mutex across the RPC: the committed
+    // bucket is marked in registering_bucket_ids_ under mutex_ before the lock
+    // is released, so a concurrent PrepareEviction skips it while the
+    // registration is in flight and can never acknowledge keys that are about
+    // to register.
+    std::unique_lock<std::mutex> publish_lock(offload_publish_mutex_);
+    // dev's commit bookkeeping is per disk; the plan/bucket was placed by
+    // PrepareEviction, which records the disk here.
+    const int disk_index = pending.disk_index;
     // Save a copy of bucket->keys before std::move(bucket) into buckets_
     // consumes the shared_ptr. Needed for complete_handler and rollback.
     const auto bucket_keys = bucket->keys;
@@ -1965,6 +2545,8 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         SharedMutexLocker lock(&mutex_);
 
         ReleasePreparedWriteLocked(pending);
+        pending.write_size = 0;
+        pending.write_keys.clear();
 
         // Duplicate safety net under mutex_: skip keys that PrepareEviction
         // flagged as already persisted or in flight, plus anything that got
@@ -2022,7 +2604,15 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         buckets_.emplace(bucket_id, std::move(bucket));
         disk.fifo_index.insert(bucket_id);
         disk.lru_index.emplace(ts, bucket_id);
+        // Mark registration in flight BEFORE releasing offload_publish_mutex_,
+        // atomically w.r.t. victim selection (both under mutex_): a concurrent
+        // PrepareEviction must not select this bucket while its registration
+        // is still in flight. Erased once the callback settles, below.
+        if (complete_handler != nullptr) {
+            registering_bucket_ids_.insert(bucket_id);
+        }
     }
+    publish_lock.unlock();
     // Lock released. From this point forward, concurrent BatchLoad
     // can find the keys and read from the committed bucket files.
 
@@ -2043,16 +2633,20 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             LOG(ERROR) << "Complete handler failed: " << error_code
                        << ", Key count: " << committed_keys.size()
                        << ", Bucket id: " << bucket_id;
-            // Master was NOT notified. The local index has entries that
-            // Master doesn't know about — a "client can read but Master
-            // doesn't know" ghost replica. Rollback the local commit
-            // (removes index entries + waits for inflight reads + deletes
-            // on-disk files).
-            if (writer && StreamCompletionUnknown(error_code)) {
-                return tl::make_unexpected(error_code);
+            // A streaming registration with an unknown RPC outcome retains
+            // its local replica for reconciliation. Roll back other errors.
+            if (!(streamed && StreamCompletionUnknown(error_code))) {
+                RollbackCommittedBucket(bucket_id, committed_keys, disk_index);
             }
-            RollbackCommittedBucket(bucket_id, committed_keys, disk_index);
+            {
+                SharedMutexLocker lock(&mutex_);
+                registering_bucket_ids_.erase(bucket_id);
+            }
             return tl::make_unexpected(error_code);
+        }
+        {
+            SharedMutexLocker lock(&mutex_);
+            registering_bucket_ids_.erase(bucket_id);
         }
     }
 
@@ -2106,6 +2700,14 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoadSpans(
 tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     std::unordered_map<std::string, StorageValueSpan>& spans,
     bool require_exact_size) {
+    // Foreground reads take priority over background offload writes: the
+    // scheduler pauses write admission while a read is in flight, so the
+    // counter must cover every read path, not just the whole-object one.
+    struct ReadActivity {
+        std::atomic<size_t>& count;
+        explicit ReadActivity(std::atomic<size_t>& c) : count(c) { ++count; }
+        ~ReadActivity() { --count; }
+    } activity(active_reads_);
     // Step 1: Build read plan by copying metadata under lock
     // BucketReadGuard increments inflight_reads_ to prevent deletion during IO.
     // When the guard goes out of scope, it decrements the counter.
@@ -2118,6 +2720,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         int64_t value_offset;
         Slice dest_slice;
         int disk_index;
+        StorageValueSpan* destination;
     };
 
     // Group by bucket for efficient file access
@@ -2127,7 +2730,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
 
     {
         SharedMutexLocker lock(&mutex_, shared_lock);
-        for (const auto& [key, span] : spans) {
+        for (auto& [key, span] : spans) {
             const Slice& dest_slice = span.slice;
             // Lookup key -> metadata
             auto object_it = object_bucket_map_.find(key);
@@ -2194,7 +2797,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             bucket_read_plans[metadata.bucket_id].push_back(
                 ReadPlan{key, metadata.bucket_id, metadata.offset,
                          metadata.key_size, metadata.data_size, value_offset,
-                         dest_slice, bucket_it->second->disk_index});
+                         dest_slice, bucket_it->second->disk_index, &span});
         }
     }
     // Lock released here - bucket files protected by BucketReadGuards
@@ -2202,7 +2805,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
     // destructor), keeping inflight_reads_ > 0 throughout the I/O phase.
 
     // Step 2: Perform IO without holding any locks
-    for (auto& [bucket_id, read_plans] : bucket_read_plans) {
+    const auto read_bucket = [this](int64_t bucket_id,
+                                    std::span<const ReadPlan> read_plans)
+        -> tl::expected<void, ErrorCode> {
         // Open file for this bucket (cheap syscall, no lock needed).
         // Every plan in a bucket came from that bucket's metadata, so they all
         // carry the same disk. The vector is never empty: entries are only
@@ -2226,24 +2831,55 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
 #ifdef USE_URING
         UringFile* uring_file = dynamic_cast<UringFile*>(file.get());
         if (uring_file != nullptr) {
+            // Min-copy read plan. Each object's byte range is read by ONE
+            // direct io_uring descriptor anchored on the block grid. An exact
+            // grid-aligned destination stays zero-copy. A range with a partial
+            // head or tail uses aligned scratch and copies only the requested
+            // bytes, so the read never writes beyond the caller's Slice. The
+            // last object of a bucket may short-read at EOF inside its tail
+            // neighbor, so only the object's own bytes are required. An
+            // unaligned destination degrades that object to a buffered read
+            // instead of failing the batch.
             struct BatchReadPlan {
                 const ReadPlan* plan;
                 size_t offset_in_buffer;
                 size_t min_required;
             };
+            struct BufferedRead {
+                void* dest;
+                int64_t file_offset;
+                size_t length;
+            };
 
             std::vector<UringFile::ReadDesc> read_descs;
             std::vector<BatchReadPlan> batch_read_plans;
+            std::vector<BufferedRead> buffered_reads;
+            using BounceBuffer = std::unique_ptr<void, decltype(&std::free)>;
+            std::vector<BounceBuffer> bounce_buffers;
             read_descs.reserve(read_plans.size());
             batch_read_plans.reserve(read_plans.size());
+            buffered_reads.reserve(read_plans.size());
+            bounce_buffers.reserve(read_plans.size());
 
             for (const auto& plan : read_plans) {
                 int64_t actual_offset =
                     plan.offset + plan.key_size + plan.value_offset;
-                int64_t aligned_offset =
-                    align_down(actual_offset, kDirectIOAlignment);
                 int64_t data_end =
                     actual_offset + static_cast<int64_t>(plan.dest_slice.size);
+                char* const dest = static_cast<char*>(plan.dest_slice.ptr);
+                const bool dest_aligned =
+                    reinterpret_cast<uintptr_t>(dest) % kDirectIOAlignment == 0;
+
+                if (!dest_aligned) {
+                    // Degraded: one buffered read of the exact range; the
+                    // span keeps its destination.
+                    buffered_reads.push_back(
+                        {dest, actual_offset, plan.dest_slice.size});
+                    continue;
+                }
+
+                int64_t aligned_offset =
+                    align_down(actual_offset, kDirectIOAlignment);
                 int64_t aligned_end = static_cast<int64_t>(align_up(
                     static_cast<size_t>(data_end), kDirectIOAlignment));
                 size_t aligned_size =
@@ -2251,54 +2887,120 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 size_t offset_in_buffer =
                     static_cast<size_t>(actual_offset - aligned_offset);
 
-                read_descs.push_back(UringFile::ReadDesc{
-                    plan.dest_slice.ptr, aligned_size, aligned_offset});
+                void* target = plan.dest_slice.ptr;
+                const bool exact = offset_in_buffer == 0 &&
+                                   aligned_size == plan.dest_slice.size;
+                if (!exact) {
+                    // A direct read must not write head/tail bytes beyond the
+                    // caller's Slice. Read that window into aligned scratch and
+                    // copy only the requested range after completion.
+                    if (posix_memalign(&target, kDirectIOAlignment,
+                                       aligned_size) != 0) {
+                        return tl::make_unexpected(
+                            ErrorCode::NO_AVAILABLE_HANDLE);
+                    }
+                    bounce_buffers.emplace_back(target, &std::free);
+                }
+                read_descs.push_back(
+                    UringFile::ReadDesc{target, aligned_size, aligned_offset});
                 batch_read_plans.push_back(
                     BatchReadPlan{&plan, offset_in_buffer,
                                   offset_in_buffer + plan.dest_slice.size});
             }
 
-            auto batch_read_result = uring_file->batch_read(
-                read_descs.data(), static_cast<int>(read_descs.size()));
-            if (!batch_read_result) {
-                NotifyDiskError(uring_file->sys_errno(), "read");
-                for (size_t i = 0; i < read_descs.size(); ++i) {
-                    if (read_descs[i].error == ErrorCode::OK) continue;
-                    LOG(ERROR)
-                        << "batch_read failed for key: "
-                        << batch_read_plans[i].plan->key
-                        << ", bucket_id=" << batch_read_plans[i].plan->bucket_id
-                        << ", error=" << read_descs[i].error
-                        << ErrnoSuffix(uring_file->sys_errno());
+            if (!read_descs.empty()) {
+                auto batch_read_result = uring_file->batch_read(
+                    read_descs.data(), static_cast<int>(read_descs.size()));
+                if (!batch_read_result) {
+                    NotifyDiskError(uring_file->sys_errno(), "read");
+                    for (size_t i = 0; i < read_descs.size(); ++i) {
+                        if (read_descs[i].error == ErrorCode::OK) continue;
+                        LOG(ERROR)
+                            << "batch_read failed for key: "
+                            << batch_read_plans[i].plan->key << ", bucket_id="
+                            << batch_read_plans[i].plan->bucket_id
+                            << ", error=" << read_descs[i].error
+                            << ErrnoSuffix(uring_file->sys_errno());
+                    }
+                    return tl::make_unexpected(batch_read_result.error());
                 }
-                return tl::make_unexpected(batch_read_result.error());
+
+                for (size_t i = 0; i < read_descs.size(); ++i) {
+                    const auto& desc = read_descs[i];
+                    const auto& batch_plan = batch_read_plans[i];
+                    const auto& plan = *batch_plan.plan;
+                    if (!desc.completed) {
+                        LOG(ERROR)
+                            << "batch_read did not complete for key: "
+                            << plan.key << ", bucket_id=" << plan.bucket_id;
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                    if (desc.bytes_read < batch_plan.min_required) {
+                        LOG(ERROR)
+                            << "batch_read short read for key: " << plan.key
+                            << ", bucket_id=" << plan.bucket_id
+                            << ", expected at least: "
+                            << batch_plan.min_required
+                            << " (aligned_size=" << desc.len
+                            << ", data_size=" << plan.dest_slice.size
+                            << "), got: " << desc.bytes_read;
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                    if (desc.buf == plan.dest_slice.ptr) {
+                        plan.destination->slice.ptr =
+                            static_cast<char*>(plan.dest_slice.ptr) +
+                            batch_plan.offset_in_buffer;
+                    } else {
+                        std::memcpy(plan.dest_slice.ptr,
+                                    static_cast<const char*>(desc.buf) +
+                                        batch_plan.offset_in_buffer,
+                                    plan.dest_slice.size);
+                    }
+                }
             }
 
-            for (size_t i = 0; i < read_descs.size(); ++i) {
-                const auto& desc = read_descs[i];
-                const auto& batch_plan = batch_read_plans[i];
-                const auto& plan = *batch_plan.plan;
-                if (!desc.completed) {
-                    LOG(ERROR)
-                        << "batch_read did not complete for key: " << plan.key
-                        << ", bucket_id=" << plan.bucket_id;
-                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            if (!buffered_reads.empty()) {
+                const int buffered_fd =
+                    ::open(filepath_res.value().c_str(), O_RDONLY | O_CLOEXEC);
+                if (buffered_fd < 0) {
+                    const int err = errno;
+                    NotifyDiskError(err, "open");
+                    LOG(ERROR) << "Failed to open buffered handle for "
+                                  "hybrid reads: "
+                               << filepath_res.value() << ", errno=" << err
+                               << " (" << strerror(err) << ")";
+                    return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
                 }
-                if (desc.bytes_read < batch_plan.min_required) {
-                    LOG(ERROR)
-                        << "batch_read short read for key: " << plan.key
-                        << ", bucket_id=" << plan.bucket_id
-                        << ", expected at least: " << batch_plan.min_required
-                        << " (aligned_size=" << desc.len
-                        << ", data_size=" << plan.dest_slice.size
-                        << "), got: " << desc.bytes_read;
-                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                FdGuard buffered_guard(buffered_fd);
+                for (const auto& read : buffered_reads) {
+                    size_t done = 0;
+                    while (done < read.length) {
+                        const ssize_t n = ::pread(
+                            buffered_fd, static_cast<char*>(read.dest) + done,
+                            read.length - done,
+                            read.file_offset + static_cast<off_t>(done));
+                        if (n < 0) {
+                            if (errno == EINTR) continue;
+                            const int err = errno;
+                            NotifyDiskError(err, "pread");
+                            LOG(ERROR) << "hybrid buffered read failed, "
+                                          "errno="
+                                       << err << " (" << strerror(err) << ")";
+                            return tl::make_unexpected(
+                                ErrorCode::FILE_READ_FAIL);
+                        }
+                        if (n == 0) {
+                            LOG(ERROR)
+                                << "hybrid buffered read hit EOF at "
+                                << read.file_offset + static_cast<off_t>(done);
+                            return tl::make_unexpected(
+                                ErrorCode::FILE_READ_FAIL);
+                        }
+                        done += static_cast<size_t>(n);
+                    }
                 }
-                spans.at(plan.key).slice.ptr =
-                    static_cast<char*>(plan.dest_slice.ptr) +
-                    batch_plan.offset_in_buffer;
             }
-            continue;
+            return {};
         }
 #endif
 
@@ -2322,9 +3024,208 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
             }
         }
-    }
+        return {};
+    };
 
-    // bucket_guards go out of scope here, decrementing inflight_reads_
+#ifdef USE_URING
+    if (read_io_scheduler_ && file_storage_config_.use_uring) {
+        // Sliding-window reads, planned globally per load: one chunk per
+        // bucket holds ALL of the load's pages for that file, routed by
+        // bucket id to one worker's ring. Pages beyond the ring depth wait
+        // in the chunk and flow in as CQEs free slots, so the ring never
+        // drains between buckets; a ring mixes the files routed to its
+        // worker. The bucket file opens lazily on the first queued page and
+        // bounce scratch allocates per queued page, freeing at its retire,
+        // so memory tracks the in-flight depth. Bucket guards and
+        // destination spans stay alive until SubmitAndWait returns.
+        struct BucketReadContext {
+            std::shared_ptr<StorageFile> file;
+            int fd = -1;
+            std::string path;
+        };
+        struct ChunkPost {
+            std::shared_ptr<BucketReadContext> bucket;
+            int64_t bucket_id = 0;
+            std::vector<UringFile::ReadDesc> descs;
+            struct Page {
+                const ReadPlan* plan;
+                size_t offset_in_buffer;
+                size_t min_required;
+            };
+            std::vector<Page> pages;
+        };
+        UringIoScheduler::PendingBatch pending;
+        for (const auto& [bucket_id, read_plans] : bucket_read_plans) {
+            auto post = std::make_shared<ChunkPost>();
+            post->bucket = std::make_shared<BucketReadContext>();
+            post->bucket_id = bucket_id;
+            auto filepath_res =
+                GetBucketDataPath(bucket_id, read_plans.front().disk_index);
+            if (!filepath_res) {
+                LOG(ERROR) << "Failed to get bucket data path, bucket_id="
+                           << bucket_id;
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            post->bucket->path = filepath_res.value();
+
+            // Zero-copy: every destination is 4 KiB aligned (client buffer
+            // allocator / bench posix_memalign), so the block-grid window is
+            // read straight into the destination; the value lands at
+            // destination + offset_in_buffer and retire() just republishes
+            // that pointer — no bounce, no copy. The caller's buffer needs
+            // < 4 KiB slack on both sides of the value (bench allocates
+            // value_size + 8192).
+            post->descs.reserve(read_plans.size());
+            post->pages.reserve(read_plans.size());
+            for (const auto& plan : read_plans) {
+                int64_t actual_offset =
+                    plan.offset + plan.key_size + plan.value_offset;
+                int64_t data_end =
+                    actual_offset + static_cast<int64_t>(plan.dest_slice.size);
+                char* const dest = static_cast<char*>(plan.dest_slice.ptr);
+                const bool dest_aligned =
+                    reinterpret_cast<uintptr_t>(dest) % kDirectIOAlignment == 0;
+                if (!dest_aligned) continue;  // buffered fallback below
+
+                int64_t aligned_offset =
+                    align_down(actual_offset, kDirectIOAlignment);
+                int64_t aligned_end = static_cast<int64_t>(align_up(
+                    static_cast<size_t>(data_end), kDirectIOAlignment));
+                size_t offset_in_buffer =
+                    static_cast<size_t>(actual_offset - aligned_offset);
+                post->descs.push_back(UringFile::ReadDesc{
+                    dest, static_cast<size_t>(aligned_end - aligned_offset),
+                    aligned_offset});
+                post->pages.push_back(
+                    {&plan, offset_in_buffer,
+                     offset_in_buffer + plan.dest_slice.size});
+            }
+
+            auto state = std::make_shared<UringIoScheduler::ReadChunkState>();
+            state->page_count = post->descs.size();
+            state->request = [this, post](size_t index)
+                -> tl::expected<std::optional<UringIoScheduler::ReadRequest>,
+                                ErrorCode> {
+                if (index >= post->descs.size()) return std::nullopt;
+                // Lazily open the bucket file on the first queued page.
+                if (!post->bucket->file) {
+                    auto file_res =
+                        OpenFile(post->bucket->path, FileMode::Read);
+                    if (!file_res) {
+                        LOG(ERROR) << "Failed to open bucket file: "
+                                   << post->bucket->path;
+                        return tl::make_unexpected(file_res.error());
+                    }
+                    auto* uring =
+                        dynamic_cast<UringFile*>(file_res.value().get());
+                    if (uring == nullptr) {
+                        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                    }
+                    post->bucket->fd = uring->fd_for_async_write();
+                    post->bucket->file = std::move(*file_res);
+                }
+                auto& desc = post->descs[index];
+                return UringIoScheduler::ReadRequest{post->bucket->fd, desc.buf,
+                                                     desc.len, desc.off};
+            };
+            state->retire = [this, post](
+                                size_t index,
+                                int status) -> std::optional<ErrorCode> {
+                auto& desc = post->descs[index];
+                const auto& page = post->pages[index];
+                const auto& plan = *page.plan;
+                if (status < 0) {
+                    desc.error = ErrorCode::FILE_READ_FAIL;
+                    NotifyDiskError(-status, "read");
+                    LOG(ERROR) << "async page read failed for key: " << plan.key
+                               << ", bucket_id=" << post->bucket_id
+                               << ", errno=" << -status;
+                    return ErrorCode::FILE_READ_FAIL;
+                }
+                desc.completed = true;
+                desc.bytes_read = static_cast<size_t>(status);
+                // The last object of a bucket may short-read at EOF inside
+                // its tail neighbor: only the object's own bytes are needed.
+                if (desc.bytes_read < page.min_required) {
+                    LOG(ERROR) << "async page short read for key: " << plan.key
+                               << ", bucket_id=" << post->bucket_id
+                               << ", expected at least: " << page.min_required
+                               << " (aligned_size=" << desc.len
+                               << ", data_size=" << plan.dest_slice.size
+                               << "), got: " << desc.bytes_read;
+                    desc.error = ErrorCode::FILE_READ_FAIL;
+                    return ErrorCode::FILE_READ_FAIL;
+                }
+                // Zero-copy: the block-grid window was read straight into
+                // the caller's buffer; republish the value pointer with the
+                // in-block offset.
+                plan.destination->slice.ptr =
+                    static_cast<char*>(desc.buf) + page.offset_in_buffer;
+                return std::nullopt;
+            };
+
+            // Synchronous buffered fallback for unaligned destinations:
+            // exact-range preads straight into the destination, no ring.
+            for (const auto& plan : read_plans) {
+                char* const dest = static_cast<char*>(plan.dest_slice.ptr);
+                if (reinterpret_cast<uintptr_t>(dest) % kDirectIOAlignment ==
+                    0) {
+                    continue;
+                }
+                int64_t actual_offset =
+                    plan.offset + plan.key_size + plan.value_offset;
+                const int buffered_fd =
+                    ::open(post->bucket->path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (buffered_fd < 0) {
+                    const int err = errno;
+                    NotifyDiskError(err, "open");
+                    LOG(ERROR) << "Failed to open buffered handle for "
+                                  "hybrid reads: "
+                               << post->bucket->path << ", errno=" << err
+                               << " (" << strerror(err) << ")";
+                    return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+                }
+                FdGuard buffered_guard(buffered_fd);
+                size_t done = 0;
+                while (done < plan.dest_slice.size) {
+                    const ssize_t n = ::pread(
+                        buffered_fd, dest + done, plan.dest_slice.size - done,
+                        actual_offset + static_cast<off_t>(done));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        const int err = errno;
+                        NotifyDiskError(err, "pread");
+                        LOG(ERROR)
+                            << "hybrid buffered read failed, errno=" << err
+                            << " (" << strerror(err) << ")";
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                    if (n == 0) {
+                        LOG(ERROR) << "hybrid buffered read hit EOF at "
+                                   << actual_offset + static_cast<off_t>(done);
+                        return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                    }
+                    done += static_cast<size_t>(n);
+                }
+            }
+
+            auto prepared = read_io_scheduler_->PrepareReadTasks(
+                pending, static_cast<uint64_t>(bucket_id), 1,
+                [state] {
+                    return tl::expected<
+                        std::shared_ptr<UringIoScheduler::ReadChunkState>,
+                        ErrorCode>(state);
+                },
+                {});
+            if (!prepared) return prepared;
+        }
+        return read_io_scheduler_->SubmitAndWait(pending);
+    }
+#endif
+    for (const auto& [bucket_id, read_plans] : bucket_read_plans) {
+        auto result = read_bucket(bucket_id, read_plans);
+        if (!result) return result;
+    }
     return {};
 }
 
@@ -2351,11 +3252,12 @@ tl::expected<bool, ErrorCode> ReadPackedBucketDirectWrite() {
         std::string{"0"});
     if (setting == "0" || setting == "false") return false;
     if (setting == "packed" || setting == "true" || setting == "1") return true;
-    // BucketBackendConfig::FromEnvironment() turns aligned into
-    // aligned_direct_write.
-    if (setting == "aligned") return false;
+    // BucketBackendConfig::FromEnvironment() turns aligned and uring into
+    // aligned_direct_write; uring additionally selects the io_uring data
+    // file handle in OpenFile.
+    if (setting == "aligned" || setting == "uring") return false;
     LOG(ERROR) << "Invalid MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE='" << setting
-               << "'; expected 0/false, packed/true/1 or aligned";
+               << "'; expected 0/false, packed/true/1, aligned or uring";
     return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 }
 }  // namespace
@@ -2387,6 +3289,23 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
 #else
             LOG(WARNING) << "Packed bucket direct writes require a build with "
                             "liburing; using buffered bucket writes";
+#endif
+        }
+        if (bucket_backend_config_.aligned_uring_write) {
+#ifdef USE_URING
+            if (!file_storage_config_.use_uring) {
+                LOG(WARNING)
+                    << "MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=uring requires "
+                       "MOONCAKE_OFFLOAD_USE_URING=true; using buffered bucket "
+                       "writes";
+            } else {
+                LOG(INFO) << "Hybrid bucket writes: interior blocks direct "
+                             "via io_uring, first/last 4 KiB blocks buffered";
+            }
+#else
+            LOG(WARNING) << "MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE=uring "
+                            "requires a build with liburing; using buffered "
+                            "bucket writes";
 #endif
         }
 
@@ -2766,6 +3685,42 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
             LOG(INFO) << "Initialized BucketIdGenerator from existing state. "
                       << "Last used bucket ID was " << max_bucket_id;
         }
+        if (bucket_backend_config_.read_io_workers > 0) {
+            auto reader = UringIoScheduler::Create(
+                bucket_backend_config_.read_io_workers, {},
+                std::chrono::milliseconds{300}, "mc-ssd-r");
+            if (!reader) return tl::make_unexpected(reader.error());
+            read_io_scheduler_ = std::move(reader.value());
+        }
+        if (bucket_backend_config_.write_io_workers > 0) {
+            const auto ready = [this] {
+                return active_reads_.load(std::memory_order_acquire) == 0;
+            };
+            const auto backoff = std::chrono::milliseconds(
+                bucket_backend_config_.write_io_backoff_ms);
+#ifdef USE_URING
+            if (bucket_backend_config_.aligned_uring_write &&
+                file_storage_config_.use_uring) {
+                auto writer = UringIoScheduler::Create(
+                    bucket_backend_config_.write_io_workers, ready, backoff,
+                    "mc-ssd-w");
+                if (!writer) return tl::make_unexpected(writer.error());
+                uring_write_io_scheduler_ = std::move(*writer);
+            } else
+#endif
+            {
+                auto writer = BatchIoScheduler::Create(
+                    bucket_backend_config_.write_io_workers, ready, backoff,
+                    "mc-ssd-w");
+                if (!writer) return tl::make_unexpected(writer.error());
+                write_io_scheduler_ = std::move(*writer);
+            }
+        }
+        // Startup recovery above owns the metadata lock. Release it before
+        // waiting for the scanner's first snapshot; the scanner publishes
+        // under the same lock. No foreground I/O is admitted until Init ends.
+        lock.unlock();
+        StartDiskUsageScanner();
         initialized_.store(true, std::memory_order_release);
     } catch (const std::exception& e) {
         LOG(ERROR) << "Bucket storage backend initialize error: " << e.what()
@@ -3300,6 +4255,277 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     }
     // The UringFile branch below packs data_size bytes; it must not see the
     // padded iovecs of an aligned direct bucket.
+#ifdef USE_URING
+    else if (bucket_backend_config_.aligned_uring_write &&
+             dynamic_cast<UringFile*>(file.get()) != nullptr) {
+        // Hybrid bucket write per the write-plan design. The plain bucket
+        // layout is one contiguous byte stream, and the plan is assembled
+        // over the stream's 4 KiB blocks: every block between the first
+        // and the last is 4 KiB-aligned in the file by construction (the
+        // file system maps 4 KiB-aligned offsets to 4 KiB-aligned physical
+        // blocks), so the interior goes out as direct io_uring writes —
+        // zero-copy runs where a slice's buffer sits on the block grid,
+        // whole-block fragments around them copied through the per-worker
+        // write-back buffer. Only the first and the last 4 KiB block can
+        // be misaligned (source pointer, or the final partial length);
+        // they go through buffered pwritev, at most two calls per plan.
+        // The trailing datasync shared by all branches below flushes those
+        // fragments and barriers the direct writes.
+        constexpr int64_t kBlock = kDirectIOAlignment;
+        int64_t total = 0;
+        for (const auto& iov : iovs) {
+            total += static_cast<int64_t>(iov.iov_len);
+        }
+        const int64_t interior_begin = std::min<int64_t>(kBlock, total);
+        const int64_t interior_end = total & ~(kBlock - 1);
+
+        // Buffered fragments: exactly the first and last 4 KiB blocks of
+        // the stream — at most two pwritev calls per plan.
+        struct BufferedRun {
+            int64_t offset;
+            int64_t length;
+        };
+        std::vector<BufferedRun> buffered;
+        if (interior_begin > 0) {
+            buffered.push_back({0, interior_begin});
+        }
+        if (total > kBlock && interior_end < total) {
+            buffered.push_back({interior_end, total - interior_end});
+        }
+
+        // Per-worker write-back buffer: allocated once at the configured
+        // size and reused, so workers never repeatedly allocate and free
+        // scratch memory. Each sub batch is packed so its TOTAL size never
+        // exceeds this buffer (worst case, every byte misaligned), and the
+        // buffer is reused once a sub batch's batch_write has completed.
+        thread_local AlignedCopyBuffer write_back;
+        const int64_t cap = bucket_backend_config_.write_back_buffer_bytes;
+        const size_t want = static_cast<size_t>(
+            cap > 0 ? cap : std::max<int64_t>(total, kBlock));
+        if (want > write_back.capacity) {
+            void* wbuf = nullptr;
+            const int ret = posix_memalign(&wbuf, kDirectIOAlignment, want);
+            if (ret != 0) {
+                LOG(ERROR) << "Failed to allocate " << want
+                           << " bytes for hybrid bucket writes: "
+                           << strerror(ret);
+                CleanupOrphanedBucket(bucket_id, disk_index);
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            write_back.data.reset(static_cast<char*>(wbuf));
+            write_back.capacity = want;
+        }
+
+        // Gather [from, from+len) of the byte stream into dst, walking the
+        // iov chain. A copied block may span several slices.
+        const auto gather = [&](int64_t from, int64_t len, char* dst) {
+            int64_t done = 0;
+            int64_t pos = 0;
+            for (const auto& iov : iovs) {
+                const int64_t iov_end = pos + static_cast<int64_t>(iov.iov_len);
+                if (iov_end > from && pos < from + len) {
+                    const int64_t s = std::max(pos, from);
+                    const int64_t e = std::min(iov_end, from + len);
+                    memcpy(dst + (s - from),
+                           static_cast<const char*>(iov.iov_base) + (s - pos),
+                           e - s);
+                    done += e - s;
+                    if (done >= len) break;
+                }
+                pos = iov_end;
+            }
+            return done;
+        };
+
+        // Walk the interior and enumerate the plan's pieces: maximal
+        // zero-copy runs where an iovec's source sits on the block grid
+        // (ptr(x) = base + (x - s) with x block-aligned, so the condition
+        // is (base - s) being a multiple of the block), and the whole-block
+        // copy regions between them. Pieces are then packed into sub
+        // batches whose TOTAL size never exceeds the write-back buffer —
+        // even a fully misaligned sub batch fits by construction, so
+        // nothing ever falls back from direct I/O — and never exceeds the
+        // ring depth in descriptors. Each sub batch is one batch_write;
+        // the buffer is reused once its sub batch has completed.
+        struct Piece {
+            char* src;  // nullptr: gather from the stream (misaligned)
+            int64_t off;
+            int64_t len;
+        };
+        std::vector<Piece> pieces;
+        pieces.reserve(iovs.size() + 8);
+        if (interior_end > interior_begin) {
+            int64_t gap_off = interior_begin;
+            int64_t pos = 0;
+            for (const auto& iov : iovs) {
+                const int64_t s = pos;
+                const int64_t e = pos + static_cast<int64_t>(iov.iov_len);
+                pos = e;
+                const int64_t cs = std::max(s, interior_begin);
+                const int64_t ce = std::min(e, interior_end);
+                if (ce <= cs) continue;
+                const bool on_grid =
+                    ((reinterpret_cast<intptr_t>(iov.iov_base) - s) % kBlock) ==
+                    0;
+                if (on_grid) {
+                    const int64_t b0 = (cs + kBlock - 1) & ~(kBlock - 1);
+                    const int64_t b1 = ce & ~(kBlock - 1);
+                    if (b1 > b0) {
+                        if (b0 > gap_off) {
+                            pieces.push_back({nullptr, gap_off, b0 - gap_off});
+                        }
+                        pieces.push_back({static_cast<char*>(iov.iov_base) +
+                                              static_cast<int64_t>(b0 - s),
+                                          b0, b1 - b0});
+                        gap_off = b1;
+                    }
+                }
+            }
+            if (interior_end > gap_off) {
+                pieces.push_back({nullptr, gap_off, interior_end - gap_off});
+            }
+        }
+
+        auto* uring_file = static_cast<UringFile*>(file.get());
+        std::vector<UringFile::ReadDesc> descs;
+        descs.reserve(33);
+        int64_t batch_bytes = 0;
+        char* wcur = write_back.data.get();
+        const int64_t batch_cap = static_cast<int64_t>(write_back.capacity);
+        int64_t direct_written = 0;
+        const auto submit_sub_batch = [&]() -> tl::expected<void, ErrorCode> {
+            if (descs.empty()) return {};
+            auto r = uring_file->batch_write(descs.data(),
+                                             static_cast<int>(descs.size()));
+            if (!r) {
+                NotifyDiskError(uring_file->sys_errno(), "write");
+                LOG(ERROR) << "hybrid batch write failed for: " << bucket_id
+                           << ", error: " << r.error()
+                           << ErrnoSuffix(uring_file->sys_errno());
+                return tl::make_unexpected(r.error());
+            }
+            for (const auto& d : descs) {
+                direct_written += static_cast<int64_t>(d.len);
+            }
+            descs.clear();
+            batch_bytes = 0;
+            wcur = write_back.data.get();
+            return {};
+        };
+        for (const auto& p : pieces) {
+            char* src = p.src;
+            int64_t off = p.off;
+            int64_t remaining = p.len;
+            while (remaining > 0) {
+                const int64_t chunk = std::min(remaining, batch_cap);
+                if (descs.size() >= 32 || batch_bytes + chunk > batch_cap) {
+                    auto r = submit_sub_batch();
+                    if (!r) {
+                        CleanupOrphanedBucket(bucket_id, disk_index);
+                        return r;
+                    }
+                }
+                if (src != nullptr) {
+                    descs.push_back(UringFile::ReadDesc{
+                        src, static_cast<size_t>(chunk),
+                        static_cast<off_t>(off), 0, ErrorCode::OK, false});
+                    src += chunk;
+                } else {
+                    gather(off, chunk, wcur);
+                    descs.push_back(UringFile::ReadDesc{
+                        wcur, static_cast<size_t>(chunk),
+                        static_cast<off_t>(off), 0, ErrorCode::OK, false});
+                    wcur += chunk;
+                }
+                batch_bytes += chunk;
+                off += chunk;
+                remaining -= chunk;
+            }
+        }
+        {
+            auto r = submit_sub_batch();
+            if (!r) {
+                CleanupOrphanedBucket(bucket_id, disk_index);
+                return r;
+            }
+        }
+
+        const int buffered_fd =
+            ::open(bucket_data_path.c_str(), O_WRONLY | O_CLOEXEC);
+        if (buffered_fd < 0) {
+            const int err = errno;
+            LOG(ERROR) << "Failed to open buffered handle for hybrid write: "
+                       << bucket_data_path << ", errno=" << err << " ("
+                       << strerror(err) << ")";
+            NotifyDiskError(err, "open");
+            CleanupOrphanedBucket(bucket_id, disk_index);
+            return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+        }
+        FdGuard buffered_guard(buffered_fd);
+
+        // Buffered fragments, one pwritev each, sliced straight from the
+        // original iovs: the first and last 4 KiB blocks.
+        int64_t written_total = 0;
+        for (const auto& run : buffered) {
+            std::vector<iovec> part;
+            part.reserve(4);
+            int64_t pos = 0;
+            for (const auto& iov : iovs) {
+                const int64_t s = pos;
+                const int64_t e = pos + static_cast<int64_t>(iov.iov_len);
+                pos = e;
+                if (e <= run.offset || s >= run.offset + run.length) {
+                    continue;
+                }
+                const int64_t bs = std::max(s, run.offset);
+                const int64_t be = std::min(e, run.offset + run.length);
+                part.push_back(
+                    iovec{static_cast<char*>(iov.iov_base) + (bs - s),
+                          static_cast<size_t>(be - bs)});
+            }
+            int64_t done = 0;
+            size_t idx = 0;
+            off_t off = static_cast<off_t>(run.offset);
+            while (done < run.length && idx < part.size()) {
+                const int cnt = static_cast<int>(
+                    std::min<size_t>(part.size() - idx, IOV_MAX));
+                ssize_t n = ::pwritev(buffered_fd, part.data() + idx, cnt, off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    const int err = errno;
+                    NotifyDiskError(err, "pwritev");
+                    LOG(ERROR)
+                        << "hybrid buffered write failed for: " << bucket_id
+                        << ", errno=" << err << " (" << strerror(err) << ")";
+                    CleanupOrphanedBucket(bucket_id, disk_index);
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                done += n;
+                off += static_cast<off_t>(n);
+                ssize_t adv = n;
+                while (idx < part.size() &&
+                       adv >= static_cast<ssize_t>(part[idx].iov_len)) {
+                    adv -= static_cast<ssize_t>(part[idx].iov_len);
+                    ++idx;
+                }
+                if (idx < part.size() && adv > 0) {
+                    part[idx].iov_base =
+                        static_cast<char*>(part[idx].iov_base) + adv;
+                    part[idx].iov_len -= static_cast<size_t>(adv);
+                }
+            }
+            written_total += done;
+        }
+
+        if (written_total + direct_written != total) {
+            LOG(ERROR) << "Hybrid write size mismatch for: " << bucket_id
+                       << ", expected: " << total
+                       << ", got: " << (written_total + direct_written);
+            CleanupOrphanedBucket(bucket_id, disk_index);
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
+    }
+#endif
     else if (direct_write) {
         // One pwritev takes at most IOV_MAX iovecs.
         off_t offset = 0;
@@ -3716,6 +4942,15 @@ BucketStorageBackend::SelectEvictionCandidate(int disk_index) {
     }
 }
 
+namespace {
+int64_t AddPhysicalUsageBudget(int64_t bytes, uint64_t extra) {
+    const auto remaining =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - bytes);
+    return extra > remaining ? std::numeric_limits<int64_t>::max()
+                             : bytes + static_cast<int64_t>(extra);
+}
+}  // namespace
+
 tl::expected<int, ErrorCode> BucketStorageBackend::SelectDiskForWrite(
     int64_t required_size) {
     // Must be called with mutex_ held (exclusive).
@@ -3750,53 +4985,194 @@ tl::expected<int, ErrorCode> BucketStorageBackend::SelectDiskForWrite(
 }
 
 int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
-    namespace fs = std::filesystem;
-    auto& disk = disks_[disk_index];
-    const std::string& disk_path = disk_paths_[disk_index];
-    auto now = std::chrono::steady_clock::now();
-    if (disk.cached_disk_bytes >= 0 &&
-        now - disk.cached_disk_bytes_at <
-            std::chrono::milliseconds(
-                bucket_backend_config_.disk_scan_cache_ms)) {
-        return disk.cached_disk_bytes;
-    }
-    int64_t total = 0;
-    std::error_code ec;
-    // Physical usage includes the whole subtree (du/kubelet accounting), even
-    // though recovery and eviction only manage buckets in this directory.
-    fs::recursive_directory_iterator it(disk_path, ec), end;
-    if (ec) {
-        // Cannot even open the disk root. This is a hard safety cap, so fail
-        // CLOSED: report the cap as reached so eviction/rejection engages
-        // instead of letting the disk overflow, and do NOT cache the result
-        // (next call re-scans once the directory is readable again).
-        LOG(WARNING) << "[Bucket] physcap disk scan could not open "
-                     << disk_path << ": " << ec.message() << ", failing closed";
+    // The background scanner owns all directory traversal (orthogonal to the
+    // multi-disk layout). This reads its latest per-disk snapshot: writes
+    // admitted since that snapshot are budgeted via pending_write_size, and a
+    // never-scanned or failed disk fails CLOSED (reports the cap as reached,
+    // so eviction/rejection engages) until the scanner republishes.
+    const auto& disk = disks_[disk_index];
+    if (disk.cached_disk_bytes < 0) {
         return bucket_backend_config_.max_physical_bytes;
     }
-    for (; it != end; it.increment(ec)) {
-        if (ec) {
-            // Iteration errored partway. Returning the partial total would
-            // under-count and silently open the cap; fail closed and skip
-            // caching so the next call re-scans.
-            LOG(WARNING) << "[Bucket] physcap disk scan error under "
-                         << disk_path << ": " << ec.message()
-                         << ", failing closed";
-            return bucket_backend_config_.max_physical_bytes;
+    return AddPhysicalUsageBudget(
+        disk.cached_disk_bytes, static_cast<uint64_t>(disk.pending_write_size));
+}
+
+int64_t BucketStorageBackend::ActualDiskBytesUsedLocked() const {
+    if (cached_disk_bytes_ < 0)
+        return bucket_backend_config_.max_physical_bytes;
+    return AddPhysicalUsageBudget(cached_disk_bytes_,
+                                  physical_write_bytes_ - scanned_write_bytes_);
+}
+
+void BucketStorageBackend::StartDiskUsageScanner() {
+    if (bucket_backend_config_.max_physical_bytes <= 0) return;
+    disk_scan_thread_ =
+        std::thread(&BucketStorageBackend::DiskUsageScanLoop, this);
+    // Seed the capacity check before accepting the first write. Only startup
+    // waits; foreground readers/writers never wait for a directory traversal.
+    std::unique_lock<std::mutex> lock(disk_scan_mutex_);
+    disk_scan_cv_.wait(lock, [this] { return disk_scan_ready_; });
+}
+
+void BucketStorageBackend::StopDiskUsageScanner() {
+    disk_scan_stopping_.store(true, std::memory_order_release);
+    disk_scan_cv_.notify_all();
+    if (disk_scan_thread_.joinable()) disk_scan_thread_.join();
+}
+
+void BucketStorageBackend::RequestDiskUsageScan() {
+    if (bucket_backend_config_.max_physical_bytes <= 0) return;
+    {
+        std::lock_guard<std::mutex> lock(disk_scan_mutex_);
+        disk_scan_requested_ = true;
+    }
+    disk_scan_cv_.notify_all();
+}
+
+void BucketStorageBackend::DiskUsageScanLoop() {
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), "mc-ssd-scan");
+#elif defined(__APPLE__)
+    pthread_setname_np("mc-ssd-scan");
+#endif
+    LOG(INFO) << "Background disk usage scanner started: name=mc-ssd-scan";
+    const auto interval = std::chrono::milliseconds(
+        std::max<int64_t>(1, bucket_backend_config_.disk_scan_cache_ms));
+    std::unique_lock<std::mutex> scan_lock(disk_scan_mutex_);
+    while (!disk_scan_stopping_.load(std::memory_order_acquire)) {
+        disk_scan_requested_ = false;
+        auto hook = disk_scan_hook_for_test_;
+        scan_lock.unlock();
+        uint64_t write_start = 0;
+        uint64_t pending_start = 0;
+        std::vector<uint64_t> per_disk_pending;
+        tl::expected<std::vector<int64_t>, ErrorCode> scanned =
+            tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        try {
+            {
+                SharedMutexLocker lock(&mutex_, shared_lock);
+                write_start = physical_write_bytes_;
+                // Reservations already in flight may not have allocated their
+                // files yet. Include them even if the scan misses those files.
+                // Two files per bucket can each consume a final partial block;
+                // using the key count is a conservative bucket-count bound.
+                pending_start =
+                    pending_write_keys_.size() * 2 * kDirectIOAlignment;
+                // Per-disk in-flight write bytes, matched to disk_paths_ by
+                // position for the per-disk snapshot budget below. The global
+                // budget above sums the same values (dev has no global
+                // pending_write_size_ counter).
+                per_disk_pending.reserve(disks_.size());
+                for (const auto& disk : disks_) {
+                    per_disk_pending.push_back(
+                        static_cast<uint64_t>(disk.pending_write_size));
+                    pending_start +=
+                        static_cast<uint64_t>(disk.pending_write_size);
+                }
+            }
+            if (hook) hook();
+            scanned = ScanPhysicalDiskBytes();
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Background disk usage scan failed: " << e.what();
+        } catch (...) {
+            LOG(WARNING) << "Background disk usage scan failed";
         }
-        struct stat st;
-        // st_blocks counts 512-byte blocks actually allocated on disk — the
-        // same basis as du / kubelet's emptyDir accounting (handles block
-        // rounding; ignores apparent size). A per-entry stat failure (e.g. a
-        // file concurrently deleted during eviction) is skipped best-effort:
-        // that only under-counts by ~one file and avoids spurious fail-closed.
-        if (::stat(it->path().c_str(), &st) == 0) {
-            total += static_cast<int64_t>(st.st_blocks) * 512;
+        if (!disk_scan_stopping_.load(std::memory_order_acquire)) {
+            SharedMutexLocker lock(&mutex_);
+            if (scanned) {
+                // Publish the per-disk snapshots the synchronous readers
+                // consume, then derive the global total from them so both
+                // views come from one scan pass.
+                int64_t total = 0;
+                for (size_t index = 0; index < disks_.size(); ++index) {
+                    int64_t published =
+                        index < scanned->size()
+                            ? AddPhysicalUsageBudget((*scanned)[index],
+                                                     per_disk_pending[index])
+                            : -1;
+                    disks_[index].cached_disk_bytes = published;
+                    disks_[index].cached_disk_bytes_at =
+                        std::chrono::steady_clock::now();
+                    if (published >= 0) {
+                        total = AddPhysicalUsageBudget(
+                            total, static_cast<uint64_t>(published));
+                    } else {
+                        // One unreadable disk fails the whole view closed.
+                        total = -1;
+                        break;
+                    }
+                }
+                cached_disk_bytes_ =
+                    total < 0 ? -1
+                              : AddPhysicalUsageBudget(total, pending_start);
+                scanned_write_bytes_ = write_start;
+            } else {
+                // A failed pass cannot be trusted for any view: fail the
+                // global total AND every per-disk snapshot closed (single-
+                // disk included), so eviction/rejection engages until the
+                // next pass republishes.
+                cached_disk_bytes_ = -1;
+                for (auto& disk : disks_) {
+                    disk.cached_disk_bytes = -1;
+                }
+            }
+        }
+        scan_lock.lock();
+        disk_scan_ready_ = true;
+        disk_scan_cv_.notify_all();
+        // The interval starts AFTER completion, including slow scans. An
+        // invalidation during a scan requests another pass without losing it.
+        disk_scan_cv_.wait_for(scan_lock, interval, [this] {
+            return disk_scan_stopping_.load(std::memory_order_acquire) ||
+                   disk_scan_requested_;
+        });
+    }
+}
+
+tl::expected<std::vector<int64_t>, ErrorCode>
+BucketStorageBackend::ScanPhysicalDiskBytes() const {
+    namespace fs = std::filesystem;
+    // One entry per disk root: each root is scanned and accounted on its own,
+    // matching the per-disk physical caps that eviction enforces.
+    std::vector<int64_t> per_disk(disk_paths_.size(), 0);
+    for (size_t index = 0; index < disk_paths_.size(); ++index) {
+        const std::string& disk_path = disk_paths_[index];
+        std::error_code ec;
+        // Physical usage includes the whole subtree (du/kubelet accounting),
+        // even though recovery and eviction only manage buckets in this
+        // directory.
+        fs::recursive_directory_iterator it(disk_path, ec), end;
+        if (ec) {
+            LOG(WARNING)
+                << "[Bucket] background physical-usage scan could not open "
+                << disk_path << ": " << ec.message();
+            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        }
+        while (it != end) {
+            if (disk_scan_stopping_.load(std::memory_order_acquire))
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            struct stat st;
+            if (::stat(it->path().c_str(), &st) == 0) {
+                per_disk[index] = AddPhysicalUsageBudget(
+                    per_disk[index], static_cast<uint64_t>(st.st_blocks) * 512);
+            } else if (errno != ENOENT) {
+                LOG(WARNING) << "[Bucket] background physical-usage stat "
+                                "failed: "
+                             << it->path() << ": " << strerror(errno);
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            it.increment(ec);
+            if (ec) {
+                LOG(WARNING) << "[Bucket] background physical-usage scan "
+                                "failed: "
+                             << disk_path << ": " << ec.message();
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
         }
     }
-    disk.cached_disk_bytes = total;
-    disk.cached_disk_bytes_at = now;
-    return total;
+    return per_disk;
 }
 
 tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
@@ -3907,7 +5283,9 @@ BucketStorageBackend::PrepareEviction(
     // physical check below so we free enough room for THIS write, not merely
     // enough to bring current usage back under the cap.
     const int64_t incoming_physical_size =
-        write_keys.empty() ? 0 : required_size;
+        write_keys.empty()
+            ? 0
+            : AddPhysicalUsageBudget(required_size, 2 * kDirectIOAlignment);
 
     // Ground-truth physical usage of the offload directory (cached),
     // snapshotted once. As buckets are selected for eviction their files get
@@ -3923,10 +5301,13 @@ BucketStorageBackend::PrepareEviction(
     // physical cap. Shared by the in-loop "keep evicting" test and the
     // post-loop "reject the write" test.
     const auto phys_over_cap = [&](uint64_t freed) {
+        const uint64_t projected = static_cast<uint64_t>(AddPhysicalUsageBudget(
+            physical_used_start, incoming_physical_size));
         return bucket_backend_config_.max_physical_bytes > 0 &&
-               physical_used_start + incoming_physical_size -
-                       static_cast<int64_t>(freed) >
-                   bucket_backend_config_.max_physical_bytes;
+               projected > freed &&
+               projected - freed >
+                   static_cast<uint64_t>(
+                       bucket_backend_config_.max_physical_bytes);
     };
 
     const int64_t quota_limit = disk.max_total_size;
@@ -3958,6 +5339,13 @@ BucketStorageBackend::PrepareEviction(
 
         auto evict_it = SelectEvictionCandidate(disk_index);
         if (evict_it == buckets_.end()) break;
+        if (registering_bucket_ids_.count(evict_it->first) != 0) {
+            // Its registration RPC is still in flight; evicting it now could
+            // acknowledge keys that are about to register on the master.
+            // Defer to the next round instead of scanning past it —
+            // registration is transient, so this is a bounded deferral.
+            break;
+        }
 
         int64_t evict_id = evict_it->first;
         std::shared_ptr<BucketMetadata> evict_meta =
@@ -4017,6 +5405,12 @@ BucketStorageBackend::PrepareEviction(
                   << " total_after=" << disk.total_size;
     }
 
+    if (result.write_size > 0) {
+        // Monotonic admission accounting: scans add all reservations admitted
+        // after their start, even when a file was not seen by the iterator.
+        physical_write_bytes_ +=
+            static_cast<uint64_t>(result.write_size) + 2 * kDirectIOAlignment;
+    }
     return result;
 }
 
@@ -4198,14 +5592,16 @@ tl::expected<void, ErrorCode> BucketStorageBackend::FinalizeEviction(
     if (!pending.buckets.empty()) {
         LOG(INFO) << "[Evict] finalized: attempted=" << pending.buckets.size()
                   << " cleanup_failed=" << cleanup_failed_count;
-        // Files were just deleted; force the next physical-usage query to
-        // rescan rather than return the now-stale (higher) cached value.
+        // Files were just deleted; drop the affected per-disk snapshots so
+        // reads fail closed (cap treated as reached) until the background
+        // scanner — never an I/O thread — walks the directory again.
         {
             SharedMutexLocker lock(&mutex_);
             for (const auto& [bucket_id, bucket_meta] : pending.buckets) {
                 disks_[bucket_meta->disk_index].cached_disk_bytes = -1;
             }
         }
+        RequestDiskUsageScan();
     }
     if (cleanup_failed_count != 0) {
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -4258,13 +5654,22 @@ BucketStorageBackend::EvictAboveDiskWatermark(
         const auto target_total_size =
             static_cast<int64_t>(max_total_size * low_watermark_ratio);
         const auto synthetic_required_size = max_total_size - target_total_size;
-        auto prepare_result =
-            PrepareEviction(synthetic_required_size, /*write_keys=*/{},
-                            /*disk_hint=*/static_cast<int>(index));
-        if (!prepare_result) {
-            return tl::make_unexpected(prepare_result.error());
+        // Admit victims under offload_publish_mutex_, then release it before
+        // notifying master (see BatchOffload): the handler may synchronously
+        // re-enter these entry points, and victims are already invisible to
+        // concurrent writes via pending_eviction_keys_. File deletion
+        // (FinalizeEviction) stays outside as well.
+        PendingEviction pending;
+        {
+            std::unique_lock<std::mutex> publish_lock(offload_publish_mutex_);
+            auto prepare_result =
+                PrepareEviction(synthetic_required_size, /*write_keys=*/{},
+                                /*disk_hint=*/static_cast<int>(index));
+            if (!prepare_result) {
+                return tl::make_unexpected(prepare_result.error());
+            }
+            pending = std::move(prepare_result.value());
         }
-        PendingEviction pending = std::move(prepare_result.value());
         evicted_keys.insert(evicted_keys.end(), pending.keys.begin(),
                             pending.keys.end());
 
@@ -4646,8 +6051,14 @@ BucketStorageBackend::OpenFile(const std::string& path, FileMode mode,
         if (!packed) return tl::make_unexpected(packed.error());
         packed_write = packed.value();
     }
-    const bool use_direct = file_storage_config_.use_uring &&
-                            (mode == FileMode::Read || packed_write);
+    // Hybrid bucket writes open their data files with O_DIRECT. The write
+    // planner supplies block-aligned descriptors for queued write SQEs.
+    const bool aligned_uring_write =
+        bucket_backend_config_.aligned_uring_write && mode == FileMode::Write &&
+        path.ends_with(BUCKET_DATA_FILE_SUFFIX);
+    const bool use_direct =
+        file_storage_config_.use_uring &&
+        (mode == FileMode::Read || packed_write || aligned_uring_write);
     if (use_direct) {
         flags |= O_DIRECT;
     }

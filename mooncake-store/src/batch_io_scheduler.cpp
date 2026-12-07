@@ -38,7 +38,7 @@ BatchIoScheduler::~BatchIoScheduler() = default;
 
 tl::expected<void, ErrorCode> BatchIoScheduler::PrepareTasks(
     PendingBatch& batch, size_t task_count, uint64_t affinity_key,
-    const Execute& execute, const Complete& complete) {
+    const Execute& execute, const Complete& complete, Dispatch dispatch) {
     if (batch.error_ != ErrorCode::OK) return tl::make_unexpected(batch.error_);
     if (!execute) {
         batch.error_ = ErrorCode::INVALID_PARAMS;
@@ -63,6 +63,7 @@ tl::expected<void, ErrorCode> BatchIoScheduler::PrepareTasks(
             state.jobs.push_back({affinity_key,
                                   [execute, index] { return execute(index); },
                                   group});
+            if (dispatch == Dispatch::RoundRobin) ++affinity_key;
         }
         return {};
     } catch (const std::bad_alloc&) {

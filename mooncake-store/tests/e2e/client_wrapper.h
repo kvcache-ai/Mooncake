@@ -71,6 +71,28 @@ class ClientTestWrapper {
     ErrorCode Delete(const std::string& key);
     ErrorCode BatchSmoke(const std::string& key_prefix);
 
+    // Load `count` values of `size` bytes under keys "prefix-i" via the
+    // normal Put path (the memory watermark offloads them to LOCAL_DISK).
+    // Returns the aggregate bytes written.
+    tl::expected<size_t, ErrorCode> PerfPutBig(const std::string& prefix,
+                                               size_t count, size_t size);
+
+    struct BatchGetStats {
+        size_t loads = 0;
+        size_t keys = 0;
+        size_t bytes = 0;
+        size_t errors = 0;
+        double seconds = 0;
+        double gb_s = 0;
+        double kv_s = 0;
+    };
+
+    // Concurrent BatchGet loops over random "prefix-i" keys for `secs`
+    // seconds; each load carries `batch` keys into pool-allocated slices.
+    ErrorCode PerfBatchGet(const std::string& prefix, size_t count,
+                           size_t value_size, size_t threads, size_t batch,
+                           size_t secs, BatchGetStats& stats);
+
     // Returns true if the key has a DISK replica
     // (master-assigned, written by PutToLocalFile).
     bool HasDiskReplica(const std::string& key);

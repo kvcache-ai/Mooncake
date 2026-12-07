@@ -1,6 +1,8 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
+#include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -13,6 +15,7 @@
 // Command line flags
 USE_engine_flags DEFINE_string(master_server_entry, "localhost:50051",
                                "Master server address");
+DEFINE_uint64(buffer_mb, 2048, "Client buffer pool size in MiB");
 
 namespace mooncake {
 namespace testing {
@@ -42,6 +45,10 @@ class ClientCtl {
                 HandleDelete(iss);
             } else if (cmd == "batch-smoke") {
                 HandleBatchSmoke(iss);
+            } else if (cmd == "put-big") {
+                HandlePutBig(iss);
+            } else if (cmd == "get-perf") {
+                HandleGetPerf(iss);
             } else if (cmd == "mount") {
                 HandleMount(iss);
             } else if (cmd == "unmount") {
@@ -78,7 +85,7 @@ class ClientCtl {
 
         auto client_opt = ClientTestWrapper::CreateClientWrapper(
             hostname, FLAGS_engine_meta_url, FLAGS_protocol, FLAGS_device_name,
-            FLAGS_master_server_entry);
+            FLAGS_master_server_entry, FLAGS_buffer_mb * 1024 * 1024);
 
         if (!client_opt.has_value()) {
             std::cout << "Failed to create client: " << name << std::endl;
@@ -185,6 +192,66 @@ class ClientCtl {
         }
         std::cout << "Successfully completed batch smoke: " << key_prefix
                   << std::endl;
+    }
+
+    void HandlePutBig(std::istringstream& iss) {
+        std::string name, key_prefix;
+        size_t count = 0, size = 0;
+        iss >> name >> key_prefix >> count >> size;
+
+        auto it = clients_.find(name);
+        if (it == clients_.end() || key_prefix.empty() || count == 0 ||
+            size == 0) {
+            std::cout << "Invalid put-big. Expected: put-big [client] "
+                         "[prefix] [count] [size]"
+                      << std::endl;
+            return;
+        }
+
+        const auto started = std::chrono::steady_clock::now();
+        auto result = it->second.client->PerfPutBig(key_prefix, count, size);
+        const double seconds = std::chrono::duration<double>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+        if (!result.has_value()) {
+            std::cout << "PUT_BIG_FAILED error=" << toString(result.error())
+                      << std::endl;
+            return;
+        }
+        std::cout << "PUT_PERF bytes=" << result.value()
+                  << " seconds=" << seconds
+                  << " gb_s=" << result.value() / 1e9 / seconds
+                  << " kv_s=" << count / seconds << std::endl;
+    }
+
+    void HandleGetPerf(std::istringstream& iss) {
+        std::string name, key_prefix;
+        size_t count = 0, size = 0, threads = 0, batch = 0, secs = 0;
+        iss >> name >> key_prefix >> count >> size >> threads >> batch >> secs;
+
+        auto it = clients_.find(name);
+        if (it == clients_.end() || key_prefix.empty() || count == 0 ||
+            size == 0 || threads == 0 || batch == 0 || secs == 0) {
+            std::cout << "Invalid get-perf. Expected: get-perf [client] "
+                         "[prefix] [count] [size] [threads] [batch] [secs]"
+                      << std::endl;
+            return;
+        }
+
+        ClientTestWrapper::BatchGetStats stats;
+        auto error_code = it->second.client->PerfBatchGet(
+            key_prefix, count, size, threads, batch, secs, stats);
+        if (error_code != ErrorCode::OK) {
+            std::cout << "GET_PERF_FAILED error=" << toString(error_code)
+                      << std::endl;
+            return;
+        }
+        std::cout << "GET_PERF loads=" << stats.loads << " keys=" << stats.keys
+                  << " bytes=" << stats.bytes << " errors=" << stats.errors
+                  << " seconds=" << std::fixed << std::setprecision(2)
+                  << stats.seconds << " gb_s=" << std::setprecision(2)
+                  << stats.gb_s << " kv_s=" << std::setprecision(0)
+                  << stats.kv_s << std::endl;
     }
 
     void HandleMount(std::istringstream& iss) {

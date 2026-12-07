@@ -39,6 +39,12 @@ class ScopedEnvVar {
 };
 
 struct BucketBackendEnvironment {
+    ScopedEnvVar read_workers{"MOONCAKE_OFFLOAD_READ_IO_WORKERS"};
+    ScopedEnvVar read_sub_batch{"MOONCAKE_OFFLOAD_READ_SUB_BATCH_MAX_IOVECS"};
+    ScopedEnvVar write_workers{"MOONCAKE_OFFLOAD_WRITE_IO_WORKERS"};
+    ScopedEnvVar write_sub_batch_bytes{
+        "MOONCAKE_OFFLOAD_WRITE_SUB_BATCH_BYTES"};
+    ScopedEnvVar write_backoff{"MOONCAKE_OFFLOAD_WRITE_IO_BACKOFF_MS"};
     ScopedEnvVar keys_limit{"MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT"};
     ScopedEnvVar size_limit{"MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES"};
     ScopedEnvVar max_total_size{"MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE"};
@@ -69,10 +75,20 @@ TEST_F(BucketBackendConfigTest, UsesExistingDefaultsWhenEnvironmentIsUnset) {
     EXPECT_EQ(config.max_total_size, 0);
     EXPECT_EQ(config.max_physical_bytes, 0);
     EXPECT_EQ(config.disk_scan_cache_ms, 500);
+    EXPECT_EQ(config.read_io_workers, 8);
+    EXPECT_EQ(config.read_sub_batch_max_iovecs, 32);
     EXPECT_EQ(config.eviction_policy, BucketEvictionPolicy::LRU);
     EXPECT_EQ(BucketBackendConfig{}.eviction_policy, config.eviction_policy);
     EXPECT_FALSE(config.flush_partial_buckets);
     EXPECT_FALSE(config.aligned_direct_write);
+    EXPECT_TRUE(config.aligned_uring_write);
+
+    env.read_workers.Set("0");
+    env.direct_write.Set("0");
+    const auto buffered = BucketBackendConfig::FromEnvironment().value();
+    EXPECT_EQ(buffered.read_io_workers, 0);
+    EXPECT_FALSE(buffered.aligned_direct_write);
+    EXPECT_FALSE(buffered.aligned_uring_write);
 }
 
 TEST_F(BucketBackendConfigTest, ReadsAlignedFromDirectWriteMode) {
@@ -259,6 +275,49 @@ TEST_F(BucketBackendConfigTest, ValidationPreservesExistingBounds) {
     config.max_physical_bytes = -1;
     config.disk_scan_cache_ms = -1;
     EXPECT_TRUE(config.Validate());
+
+    for (const int64_t invalid : {-1, 1, 4095, 4097, 8191}) {
+        config.write_back_buffer_bytes = invalid;
+        EXPECT_FALSE(config.Validate()) << invalid;
+    }
+    for (const int64_t valid : {0, 4096, 8192, 64 * 1024 * 1024}) {
+        config.write_back_buffer_bytes = valid;
+        EXPECT_TRUE(config.Validate()) << valid;
+    }
+}
+
+TEST_F(BucketBackendConfigTest, WriteWorkersCanBeDisabledAndConfigured) {
+    auto config = BucketBackendConfig::FromEnvironment().value();
+    EXPECT_EQ(config.write_io_workers, 32);
+    EXPECT_EQ(config.write_sub_batch_bytes, 4 << 20);
+    EXPECT_EQ(config.write_io_backoff_ms, 300);
+    env.write_workers.Set("0");
+    env.write_sub_batch_bytes.Set("0");
+    EXPECT_TRUE(BucketBackendConfig::FromEnvironment().value().Validate());
+    env.write_workers.Set("3");
+    EXPECT_FALSE(BucketBackendConfig::FromEnvironment().value().Validate());
+    env.write_sub_batch_bytes.Set("4194304");
+    env.write_backoff.Set("17");
+    config = BucketBackendConfig::FromEnvironment().value();
+    EXPECT_TRUE(config.Validate());
+    EXPECT_EQ(config.write_io_workers, 3);
+    EXPECT_EQ(config.write_sub_batch_bytes, 4194304);
+    EXPECT_EQ(config.write_io_backoff_ms, 17);
+    for (const auto* bad : {"-1", "", "invalid", "9223372036854775808"}) {
+        env.write_workers.Set(bad);
+        EXPECT_FALSE(BucketBackendConfig::FromEnvironment().value().Validate());
+    }
+    env.write_workers.Set("0");
+    for (const auto* bad : {"0", "-1", "invalid"}) {
+        env.write_backoff.Set(bad);
+        EXPECT_FALSE(BucketBackendConfig::FromEnvironment().value().Validate());
+    }
+    env.write_backoff.Unset();
+    env.write_workers.Set("2");
+    for (const auto* bad : {"0", "-1"}) {
+        env.write_sub_batch_bytes.Set(bad);
+        EXPECT_FALSE(BucketBackendConfig::FromEnvironment().value().Validate());
+    }
 }
 
 TEST_F(BucketBackendConfigTest, EachConstructionReadsCurrentEnvironment) {

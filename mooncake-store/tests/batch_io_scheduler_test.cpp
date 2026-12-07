@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -655,6 +656,35 @@ TEST(BatchIoSchedulerTest, ShutdownInterruptsReadinessBackoff) {
     shutdown.get();
     ExpectError(submitted->front().Wait(),
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST(BatchIoSchedulerTest, RoundRobinSpreadsOneGroupAcrossWorkers) {
+    auto scheduler = BatchIoScheduler::Create(2);
+    ASSERT_TRUE(scheduler);
+    BatchIoScheduler::PendingBatch batch;
+    std::array<std::promise<void>, 2> started;
+    auto first = started[0].get_future().share();
+    auto second = started[1].get_future().share();
+    auto finalized = 0;
+    ASSERT_TRUE(
+        (*scheduler)
+            ->PrepareTasks(
+                batch, 2, 0,
+                [&](size_t index) -> IoResult {
+                    started[index].set_value();
+                    const auto& other = index == 0 ? second : first;
+                    if (other.wait_for(2s) != std::future_status::ready) {
+                        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                    }
+                    return {};
+                },
+                [&](IoResult result) {
+                    ++finalized;
+                    return result;
+                },
+                BatchIoScheduler::Dispatch::RoundRobin));
+    ASSERT_TRUE((*scheduler)->SubmitAndWait(batch));
+    EXPECT_EQ(finalized, 1);
 }
 
 }  // namespace

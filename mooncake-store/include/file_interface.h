@@ -138,7 +138,7 @@ class StorageFile {
     }
 
     // errno of the first failed syscall; 0 for logical failures (e.g. EOF).
-    int sys_errno() const { return sys_errno_; }
+    int sys_errno() const { return sys_errno_.load(std::memory_order_relaxed); }
 
     /**
      * @brief file locking mechanism
@@ -161,14 +161,18 @@ class StorageFile {
 
    protected:
     void record_sys_errno(int err) {
-        if (sys_errno_ == 0) sys_errno_ = err;
+        int expected = 0;
+        sys_errno_.compare_exchange_strong(expected, err,
+                                           std::memory_order_relaxed);
     }
 
     bool delete_on_write_fail_ = true;
     std::string filename_;
     int fd_;
-    ErrorCode error_code_{ErrorCode::OK};
-    int sys_errno_ = 0;
+    // Atomic so parallel offload writers (PR #5020) can publish status read
+    // from other threads.
+    std::atomic<ErrorCode> error_code_{ErrorCode::OK};
+    std::atomic<int> sys_errno_{0};
     std::atomic<bool> is_locked_{false};
 };
 
@@ -236,6 +240,15 @@ class UringFile : public StorageFile {
         bool completed = false;
     };
     tl::expected<void, ErrorCode> batch_read(ReadDesc *descs, int cnt);
+
+    // Batched positioned writes: every descriptor is one O_DIRECT write at
+    // its own file offset, submitted with up to QUEUE_DEPTH others per
+    // io_uring_enter. Large descriptors are left whole — the block layer
+    // splits them — so one submission can queue a whole bucket's writes.
+    tl::expected<void, ErrorCode> batch_write(ReadDesc *descs, int cnt);
+
+    // The request owner keeps this file alive until its completion.
+    int fd_for_async_write() const { return fd_; }
 
     // Flush data to stable storage via IORING_FSYNC_DATASYNC.
     // Must be called after write_aligned and before writing dependent metadata.

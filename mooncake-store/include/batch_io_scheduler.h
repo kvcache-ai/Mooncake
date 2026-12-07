@@ -23,6 +23,7 @@ class BatchIoScheduler {
     using Execute = std::function<IoWorkerPool::Result(size_t task_index)>;
     using Complete = IoWorkerPool::Complete;
     using Ready = IoWorkerPool::Ready;
+    enum class Dispatch { SameWorker, RoundRobin };
 
     // The optional readiness gate defers queued I/O until it is ready.
     static tl::expected<std::unique_ptr<BatchIoScheduler>, ErrorCode> Create(
@@ -51,14 +52,15 @@ class BatchIoScheduler {
     };
 
     // Appends unpublished tasks, with indices local to this call. Equal keys
-    // map to one worker. Each nonempty call with a finalizer defines its own
+    // map to one worker. RoundRobin uses successive keys starting at
+    // affinity_key so independent tasks can use different workers. Each
+    // nonempty call with a finalizer defines its own
     // completion and cancellation group. Calls without a finalizer share a
     // single group in the batch. Zero tasks append nothing.
-    tl::expected<void, ErrorCode> PrepareTasks(PendingBatch& batch,
-                                               size_t task_count,
-                                               uint64_t affinity_key,
-                                               const Execute& execute,
-                                               const Complete& complete = {});
+    tl::expected<void, ErrorCode> PrepareTasks(
+        PendingBatch& batch, size_t task_count, uint64_t affinity_key,
+        const Execute& execute, const Complete& complete = {},
+        Dispatch dispatch = Dispatch::SameWorker);
 
     // Consumes and publishes the batch, or rejects the whole batch. Returns
     // handles in group preparation order without waiting. Captured references
