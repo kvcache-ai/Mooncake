@@ -445,7 +445,20 @@ def preflight(output: Path) -> None:
     import torch
 
     require(sys.version_info[:2] == (3, 12), "Runtime must use CPython 3.12")
-    require(torch.__version__.split("+")[0] == "2.13.0", "Unexpected PyTorch runtime")
+    image = os.environ["XPU_IMAGE"]
+    version_match = re.fullmatch(
+        r"intel/pytorch:xpu-([0-9]+\.[0-9]+\.[0-9]+)-[^@]+@sha256:[0-9a-f]{64}",
+        image,
+    )
+    if version_match is None:
+        raise RuntimeError(
+            f"Cannot determine expected PyTorch version from XPU_IMAGE: {image}"
+        )
+    expected_version = version_match.group(1)
+    require(
+        torch.__version__.split("+", 1)[0] == expected_version,
+        f"Unexpected PyTorch runtime: expected {expected_version}, got {torch.__version__}",
+    )
     require(
         os.environ["ONEAPI_DEVICE_SELECTOR"] == "level_zero:gpu",
         "Level Zero GPU backend required",
@@ -464,7 +477,7 @@ def preflight(output: Path) -> None:
         "torch": torch.__version__,
         "python": sys.version,
         "affinity": os.environ["ZE_AFFINITY_MASK"],
-        "image": os.environ["XPU_IMAGE"],
+        "image": image,
         "source_sha": os.environ["XPU_SOURCE_SHA"],
         "verified": False,
     }
@@ -473,7 +486,7 @@ def preflight(output: Path) -> None:
         available and count == 2, f"Exactly two XPU devices required; found {count}"
     )
     for index, props in enumerate(properties):
-        require("B60" in props.name, f"Expected B60, found {props.name}")
+        require("B50" in props.name, f"Expected B50, found {props.name}")
         tensor = torch.arange(64, device=f"xpu:{index}")
         require(int((tensor + 1).sum().cpu()) == 2080, "XPU execution failed")
         torch.xpu.synchronize(index)

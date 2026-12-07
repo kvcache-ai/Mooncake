@@ -32,8 +32,8 @@ jobs:
     runs-on: xpu
     timeout-minutes: 240
     env:
-      XPU_IMAGE: intel/pytorch:xpu-2.13.0-ubuntu24.04-20260907@sha256:7366f264bd7aaa7f0df7d1bfba43be7c84c126df21ba448ae5445a34c2def4f9
-      XPU_APP_IMAGE: vllm/vllm-openai-xpu:v0.29.0@sha256:1db27a8b75ae1d6b3cbf16ebbb88310c2b5548221c8df1335082b2a54dba209a
+      XPU_IMAGE: intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105@sha256:e1e946cf920cce9d85917e3bfce649558414cab4752b5831cdba84e092122108
+      XPU_APP_IMAGE: vllm/vllm-openai-xpu:v0.34.0@sha256:cb55d8cffeb1851c552c4b002a5e8be21daa99a51a678d53c57f271e7c16b3f0
     steps:
       - name: Check out trusted harness
         uses: actions/checkout@v4
@@ -77,7 +77,7 @@ jobs:
           path: xpu-tested-source
           persist-credentials: false
 
-      - name: Execute isolated two-B60 core
+      - name: Execute isolated two-B50 core
         timeout-minutes: 230
         shell: bash
         env:
