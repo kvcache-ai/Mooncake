@@ -376,12 +376,18 @@ struct MasterService::MemoryEviction {
        public:
         explicit OffloadQueue(MasterService& service) : service_(service) {}
 
-        bool Push(const TenantId& tenant_id, const std::string& key,
-                  Replica& source, std::vector<UUID>* mirror_clients) override {
-            return service_
-                .PushOffloadingQueue(ObjectIdentity{tenant_id, key}, source,
-                                     mirror_clients)
-                .has_value();
+        Pushed Push(const TenantId& tenant_id, const std::string& key,
+                    Replica& source,
+                    std::vector<UUID>* mirror_clients) override {
+            Pushed pushed;
+            const auto queued = service_.PushOffloadingQueue(
+                ObjectIdentity{tenant_id, key}, source, mirror_clients);
+            if (queued) {
+                pushed.result = Pushed::Result::kQueued;
+            } else if (queued.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
+                pushed.result = Pushed::Result::kOwnerFull;
+            }
+            return pushed;
         }
 
        private:
