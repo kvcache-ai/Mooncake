@@ -475,8 +475,9 @@ TEST_F(RealClientShutdownTest,
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
     EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
 
-    // Block both batch_get_offload_object_ranges and verify_disk_replica
-    // simultaneously on the 2-thread offload read pool, then begin tearDownAll.
+    // Block batch_get_offload_object_ranges on offload_read_pool_ and
+    // verify_disk_replica on offload_verify_pool_ simultaneously, then begin
+    // tearDownAll.
     std::promise<void> release;
     auto blocked_backend = std::make_shared<BlockedReadBackend>(
         client->file_storage_->config_, release.get_future().share());
@@ -705,45 +706,57 @@ TEST_F(RealClientShutdownTest, StopOffloadReadPoolDrainsQueuedTasks) {
             {{scoped, {{payloads[i].data(), payloads[i].size()}}}}, nullptr));
     }
 
-    const long base_use_count = client->file_storage_.use_count();
-    auto first_call = std::async(std::launch::async, [&] {
-        return async_simple::coro::syncAwait(
-            client->batch_get_offload_object(call_keys[0], call_sizes[0]));
+    bool released_first = false;
+    struct ReleaseFirstGuard {
+        std::promise<void>& p;
+        bool& released;
+        ~ReleaseFirstGuard() {
+            if (!released) {
+                released = true;
+                p.set_value();
+            }
+        }
+    } release_guard{release_first, released_first};
+
+    // Start all 4 batch_get_offload_object Lazy coroutines synchronously on
+    // this thread: each Lazy::start() runs synchronously through
+    // GetOrCreateOffloadReadPool() and coro_io::post(...,
+    // read_pool->executor()) before suspending, so call 0 blocks the single
+    // worker and calls 1..3 are deterministically already queued in io_ctx_
+    // before StopOffloadReadPool() runs (with zero concurrent access to
+    // read_pool).
+    using BatchGetRes = tl::expected<BatchGetOffloadObjectResponse, ErrorCode>;
+    std::array<std::promise<BatchGetRes>, 4> promises;
+    std::array<std::future<BatchGetRes>, 4> futures{
+        promises[0].get_future(), promises[1].get_future(),
+        promises[2].get_future(), promises[3].get_future()};
+    std::array<async_simple::coro::Lazy<BatchGetRes>, 4> lazies{
+        client->batch_get_offload_object(call_keys[0], call_sizes[0]),
+        client->batch_get_offload_object(call_keys[1], call_sizes[1]),
+        client->batch_get_offload_object(call_keys[2], call_sizes[2]),
+        client->batch_get_offload_object(call_keys[3], call_sizes[3])};
+
+    lazies[0].start([&promises](async_simple::Try<BatchGetRes> t) {
+        promises[0].set_value(std::move(t.value()));
     });
     ASSERT_EQ(backend->first_entered.get_future().wait_for(5s),
               std::future_status::ready);
 
-    // Launch 3 more batch_get_offload_object coroutines that capture
-    // file_storage_ in CallState and post queued tasks behind the single
-    // blocked worker, then invoke StopOffloadReadPool() directly: join()
-    // semantics must drain all queued tasks so none of the coroutines hang.
-    std::vector<
-        std::future<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>>
-        queued_calls;
-    for (int i = 1; i < 4; ++i) {
-        queued_calls.push_back(std::async(std::launch::async, [&, i] {
-            return async_simple::coro::syncAwait(
-                client->batch_get_offload_object(call_keys[i], call_sizes[i]));
-        }));
+    for (size_t i = 1; i < 4; ++i) {
+        lazies[i].start([&promises, i](async_simple::Try<BatchGetRes> t) {
+            promises[i].set_value(std::move(t.value()));
+        });
     }
-    const auto post_deadline = std::chrono::steady_clock::now() + 5s;
-    while (client->file_storage_.use_count() < base_use_count + 4 &&
-           std::chrono::steady_clock::now() < post_deadline) {
-        std::this_thread::yield();
-    }
-    ASSERT_GE(client->file_storage_.use_count(), base_use_count + 4);
 
     auto stopper = std::async(std::launch::async, [&] {
         RealClientShutdownTestPeer::StopOffloadReadPool(*client);
     });
+    released_first = true;
     release_first.set_value();
 
     ASSERT_EQ(stopper.wait_for(5s), std::future_status::ready);
     stopper.get();
-    auto r0 = first_call.get();
-    ASSERT_TRUE(r0.has_value()) << r0.error();
-    EXPECT_TRUE(client->release_offload_buffer(r0->batch_id));
-    for (auto& f : queued_calls) {
+    for (auto& f : futures) {
         ASSERT_EQ(f.wait_for(5s), std::future_status::ready);
         auto ri = f.get();
         ASSERT_TRUE(ri.has_value()) << ri.error();
@@ -766,10 +779,8 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     const auto reinit_ssd =
         path / ("reinit_" + std::to_string(getFreeTcpPort()));
     std::filesystem::create_directories(reinit_ssd);
-    const std::string failed_host =
-        "127.0.0.1:" + std::to_string(getFreeTcpPort());
     EXPECT_EQ(
-        client->setup_real(failed_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+        client->setup_real("127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024,
                            16 * 1024 * 1024, "tcp", "", master.master_address(),
                            nullptr, "",
                            /*enable_ssd_offload=*/true, reinit_ssd.string()),
@@ -777,6 +788,9 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     EXPECT_EQ(client->file_storage_, nullptr);
     EXPECT_EQ(client->offload_rpc_server_, nullptr);
     EXPECT_TRUE(client->local_rpc_addr.empty());
+    // Failed setup must keep offload_rpc_drain_ closed rather than reopening
+    // it.
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client)->ok());
     ASSERT_EQ(client->tearDownAll(), 0);
 
     // 2) Now start an offload-enabled master and verify reinitialization on
@@ -792,12 +806,12 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     } master_cleanup{client, offload_master};
     ASSERT_TRUE(offload_master.Start(
         InProcMasterConfigBuilder().set_enable_offload(true).build()));
-    const std::string host = "127.0.0.1:" + std::to_string(getFreeTcpPort());
-    ASSERT_EQ(client->setup_real(
-                  host, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
-                  "tcp", "", offload_master.master_address(), nullptr, "",
-                  /*enable_ssd_offload=*/true, reinit_ssd.string()),
-              0);
+    ASSERT_EQ(
+        client->setup_real("127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024,
+                           16 * 1024 * 1024, "tcp", "",
+                           offload_master.master_address(), nullptr, "",
+                           /*enable_ssd_offload=*/true, reinit_ssd.string()),
+        0);
     auto inflight = RealClientShutdownTestPeer::Enter(*client);
     EXPECT_TRUE(inflight->ok());
     inflight.reset();
@@ -824,22 +838,39 @@ TEST_F(RealClientShutdownTest, ReinitializationAcceptsRealOffloadCalls) {
     EXPECT_TRUE(client->release_offload_buffer(get_resp->batch_id));
     EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
     EXPECT_TRUE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
+    backend.reset();
     EXPECT_EQ(client->tearDownAll(), 0);
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*client));
     EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadVerifyPool(*client));
 
     // 3) Re-setup without SSD offload or KVCS preserves legacy host:50052
-    // local_rpc_addr compatibility.
-    const std::string non_offload_host =
-        "127.0.0.1:" + std::to_string(getFreeTcpPort());
-    ASSERT_EQ(client->setup_real(non_offload_host, "P2PHANDSHAKE",
-                                 16 * 1024 * 1024, 16 * 1024 * 1024, "tcp", "",
+    // local_rpc_addr compatibility, and warm-restart ScanMeta on reinit_ssd
+    // serves remote readers immediately once keys are published to Master.
+    ASSERT_EQ(client->setup_real("127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024,
+                                 16 * 1024 * 1024, "tcp", "",
                                  offload_master.master_address(), nullptr, "",
                                  /*enable_ssd_offload=*/false),
               0);
     EXPECT_EQ(client->local_rpc_addr, "127.0.0.1:50052");
     EXPECT_EQ(client->tearDownAll(), 0);
     EXPECT_TRUE(client->local_rpc_addr.empty());
+
+    // 4) Warm restart on the populated reinit_ssd directory runs ScanMeta()
+    // during FileStorage::Init() and opens admission so recovered keys are
+    // immediately readable.
+    ASSERT_EQ(
+        client->setup_real("127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024,
+                           16 * 1024 * 1024, "tcp", "",
+                           offload_master.master_address(), nullptr, "",
+                           /*enable_ssd_offload=*/true, reinit_ssd.string()),
+        0);
+    auto warm_resp =
+        async_simple::coro::syncAwait(client->batch_get_offload_object(
+            {tenant.MakeScopedKey("reinit-key")},
+            {static_cast<int64_t>(payload.size())}));
+    ASSERT_TRUE(warm_resp.has_value()) << warm_resp.error();
+    EXPECT_TRUE(client->release_offload_buffer(warm_resp->batch_id));
+    EXPECT_EQ(client->tearDownAll(), 0);
 }
 
 TEST_F(RealClientShutdownTest,
@@ -976,7 +1007,7 @@ TEST(RealClientOffloadSetupRollbackTest,
     // clean up offload_rpc_server_, restore admission, clear local_rpc_addr,
     // and allow subsequent valid setup on the same RealClient.
     client_a = RealClient::create();
-    const std::string host_a = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    const std::string host_a = "127.0.0.1";
     EXPECT_EQ(client_a->setup_real(
                   host_a, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
                   "tcp", "", offload_master.master_address(), nullptr, "",
@@ -1060,7 +1091,7 @@ TEST(RealClientOffloadSetupRollbackTest,
     ASSERT_TRUE(no_offload_master.Start(
         InProcMasterConfigBuilder().set_enable_offload(false).build()));
     client_b = RealClient::create();
-    const std::string host_b = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    const std::string host_b = "127.0.0.1";
     EXPECT_EQ(client_b->setup_real(
                   host_b, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
                   "tcp", "", no_offload_master.master_address(), nullptr, "",

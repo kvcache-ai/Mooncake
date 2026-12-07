@@ -252,7 +252,8 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     return {};
 }
 
-tl::expected<void, ErrorCode> FileStorage::Init() {
+tl::expected<void, ErrorCode> FileStorage::Init(
+    std::function<void()> on_ready_for_rpc) {
     auto register_memory_result = RegisterLocalMemory();
     if (!register_memory_result) {
         LOG(ERROR) << "Failed to register local memory: "
@@ -269,6 +270,9 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         client_buffer_gc_running_.store(true);
         client_buffer_gc_thread_ =
             std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+        if (on_ready_for_rpc) {
+            on_ready_for_rpc();
+        }
         return {};
     }
     auto enable_offloading_result = IsEnableOffloading();
@@ -305,6 +309,10 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
             LOG(WARNING) << "ReportSsdCapacity failed (old Master?): "
                          << cap_result.error();
         }
+    }
+
+    if (on_ready_for_rpc) {
+        on_ready_for_rpc();
     }
 
     auto scan_meta_result = storage_backend_->ScanMeta(

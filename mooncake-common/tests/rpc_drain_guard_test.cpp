@@ -92,5 +92,46 @@ TEST(RpcDrainGuardTest, ScopedCallSurvivesGuard) {
     call.reset();
 }
 
+TEST(RpcDrainGuardTest, SetAdmittingTogglesAdmissionAndPreventsStoreLoadMiss) {
+    RpcDrainGuard guard;
+    guard.set_admitting(false);
+    EXPECT_FALSE(RpcDrainGuard::ScopedCall(guard).ok());
+
+    guard.set_admitting(true);
+    EXPECT_TRUE(RpcDrainGuard::ScopedCall(guard).ok());
+
+    // Stress concurrent ScopedCall entry vs drain_for / set_admitting(true)
+    // cycles: drain_for returning true must never race with a call still
+    // inside its critical section.
+    std::atomic<bool> stop{false};
+    std::atomic<int> active_inside_critical_section{0};
+    std::atomic<bool> saw_overlap{false};
+
+    std::thread caller([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            RpcDrainGuard::ScopedCall call(guard);
+            if (!call.ok()) continue;
+            active_inside_critical_section.fetch_add(1,
+                                                     std::memory_order_seq_cst);
+            std::this_thread::yield();
+            active_inside_critical_section.fetch_sub(1,
+                                                     std::memory_order_seq_cst);
+        }
+    });
+
+    for (int i = 0; i < 400; ++i) {
+        ASSERT_TRUE(guard.drain_for(std::chrono::seconds(5)));
+        if (active_inside_critical_section.load(std::memory_order_seq_cst) !=
+            0) {
+            saw_overlap.store(true, std::memory_order_relaxed);
+        }
+        guard.set_admitting(true);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    caller.join();
+    EXPECT_FALSE(saw_overlap.load());
+}
+
 }  // namespace
 }  // namespace mooncake

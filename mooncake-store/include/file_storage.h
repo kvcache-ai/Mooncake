@@ -31,7 +31,8 @@ class FileStorage {
     // until Client/TransferEngine teardown has completed.
     tl::expected<void, ErrorCode> Shutdown();
 
-    tl::expected<void, ErrorCode> Init();
+    tl::expected<void, ErrorCode> Init(
+        std::function<void()> on_ready_for_rpc = nullptr);
 
     void RemoveAll();
 

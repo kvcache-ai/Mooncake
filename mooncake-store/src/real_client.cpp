@@ -1225,6 +1225,15 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                       "representable in milliseconds";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
+    const bool should_start_http_server =
+        enable_client_http_server || FLAGS_enable_http_server;
+    const int selected_http_port =
+        enable_client_http_server ? client_http_port : FLAGS_http_port;
+    if (should_start_http_server &&
+        (selected_http_port <= 0 || selected_http_port > 65535)) {
+        LOG(ERROR) << "Invalid client HTTP server port: " << selected_http_port;
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     enable_ssd_prefetch_ = enable_ssd_prefetch;
     ssd_prefetch_cooldown_sec_ = ssd_prefetch_cooldown_sec;
     ssd_prefetch_dedup_ttl_sec_ = ssd_prefetch_dedup_ttl_sec;
@@ -1257,16 +1266,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         }
     }
     // Reset the teardown latch so this instance can be torn down again, and
-    // keep offload RPC admission closed throughout setup so local_rpc_addr
-    // mutations, offload_rpc_server_ startup, FileStorage::Init(), and
-    // prefetcher_->Init() never race with incoming RPCs or expose a
-    // half-initialized FileStorage.
+    // close offload RPC admission until local state is ready to serve (leaving
+    // it closed if setup fails).
     closed_.store(false, std::memory_order_release);
     offload_rpc_drain_.set_admitting(false);
-    struct ScopedSetupAdmissionRestore {
-        RpcDrainGuard &guard;
-        ~ScopedSetupAdmissionRestore() { guard.set_admitting(true); }
-    } restore_admission_on_exit{offload_rpc_drain_};
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
@@ -1859,17 +1862,22 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this->offload_rpc_port_ = 0;
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
-        auto init_result = file_storage_->Init();
+        // Open RPC admission inside FileStorage::Init() right after staging
+        // memory registration, backend initialization, and local disk mounting
+        // succeed, immediately before ScanMeta() publishes local_rpc_addr to
+        // Master so warm-restart readers never hit a closed gate.
+        auto init_result = file_storage_->Init(
+            [this] { offload_rpc_drain_.set_admitting(true); });
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
             if (!offload_rpc_drain_.drain_for(std::chrono::seconds(5))) {
                 LOG(ERROR) << "Timed out waiting for in-flight offload RPCs "
                               "after failed FileStorage init";
+            }
+            if (offload_rpc_server_) {
+                offload_rpc_server_->stop();
+                offload_rpc_server_.reset();
             }
             StopOffloadReadPool();
             StopOffloadVerifyPool();
@@ -1882,6 +1890,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this->offload_rpc_port_ = 0;
             return init_result;
         }
+    } else {
+        offload_rpc_drain_.set_admitting(true);
     }
     if (enable_ssd_offload) {
         // The dangling-replica heal in Client::Put needs an existence check
@@ -1922,16 +1932,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                   << CONFIG_KEY_SSD_PREFETCH_DEDUP_TTL_SEC << "="
                   << ssd_prefetch_dedup_ttl_sec_ << "s";
     }
-    const bool should_start_http_server =
-        enable_client_http_server || FLAGS_enable_http_server;
-    const int selected_http_port =
-        enable_client_http_server ? client_http_port : FLAGS_http_port;
     if (should_start_http_server) {
-        if (selected_http_port <= 0 || selected_http_port > 65535) {
-            LOG(ERROR) << "Invalid client HTTP server port: "
-                       << selected_http_port;
-            return tl::unexpected(ErrorCode::INVALID_PARAMS);
-        }
         if (start_http_server(selected_http_port) != 0) {
             LOG(WARNING) << "Failed to start client HTTP server on port "
                          << selected_http_port
