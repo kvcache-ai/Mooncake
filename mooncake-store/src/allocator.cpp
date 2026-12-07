@@ -272,7 +272,7 @@ std::string AllocatedBuffer::getTransportEndpoint(
             << "allocator=expired_or_null in getTransportEndpoint";
     }
 
-    if (shared_metadata_->transfer_address_base != 0) {
+    if (isCxlOffset()) {
         endpoint = shared_metadata_->cxl_endpoint;
     }
     return endpoint;

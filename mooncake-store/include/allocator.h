@@ -233,6 +233,10 @@ class AllocatedBuffer {
         offset_allocator::OffsetAllocation::NO_SPACE,
         offset_allocator::OffsetAllocation::NO_SPACE};
 
+    [[nodiscard]] bool isCxlOffset() const noexcept {
+        return shared_metadata_->transfer_address_base != 0;
+    }
+
     void ReleaseOffset() noexcept;
 
     friend class Replica;
