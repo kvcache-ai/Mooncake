@@ -1,5 +1,6 @@
 #include <cassert>
 #include <iostream>
+#include <string>
 
 #include "cuda_alike.h"
 #include "transfer_engine.h"
@@ -40,10 +41,11 @@ extern "C" CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle*,
     return CUDA_ERROR_INVALID_VALUE;
 }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace mooncake;
+    const std::string metadata_server = argc > 1 ? argv[1] : P2PHANDSHAKE;
     TransferEngine transport(false);
-    assert(transport.init(P2PHANDSHAKE, "127.0.0.1:0") == 0);
+    assert(transport.init(metadata_server, "127.0.0.1:0") == 0);
     assert(transport.installTransport("nvlink_intra", nullptr));
     auto metadata = transport.getMetadata();
     void* address = reinterpret_cast<void*>(0x100000);
@@ -62,26 +64,94 @@ int main() {
     assert(range_calls >= 1 && ipc_calls == 1);
     assert(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.empty());
 
-    // Mixed local and remote registrations retain independent lifetimes.
+    // Use a separate engine and an actual metadata fetch, not the local map.
+    TransferEngine peer(false);
+    assert(peer.init(metadata_server, "localhost:0") == 0);
+    assert(peer.installTransport("nvlink_intra", nullptr));
+    // Publish the initial empty descriptor for storage-backed metadata.
+    assert(metadata->updateLocalSegmentDesc() == 0);
+    const auto source_name =
+        metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->name;
+    auto check_remote = [&](size_t expected) {
+        auto remote =
+            peer.getMetadata()->getSegmentDescByName(source_name, true);
+        assert(remote && remote->buffers.size() == expected);
+        assert(remote != metadata->getSegmentDescByID(LOCAL_SEGMENT_ID));
+        if (expected) {
+            assert(remote->buffers[0].addr ==
+                   reinterpret_cast<uint64_t>(address));
+            assert(remote->buffers[0].length == 8192);
+            assert(!remote->buffers[0].shm_name.empty());
+        }
+    };
+    check_remote(0);
     ipc_supported = true;
     void* remote_address = reinterpret_cast<void*>(0x101000);
-    assert(transport.registerLocalMemory(remote_address, 4096, "cuda:0", true,
-                                         false) == 0);
-    assert(transport.registerLocalMemory(address, 4096, "cuda:0", false,
-                                         false) == 0);
-    assert(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.size() == 1);
-    assert(transport.registerLocalMemory(address, 4096, "cuda:0", true,
-                                         false) != 0);
-    int previous_range_calls = range_calls;
-    assert(transport.unregisterLocalMemory(address, false) == 0);
-    assert(range_calls == previous_range_calls);
-    segment = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    assert(segment->buffers.size() == 1);
-    assert(segment->buffers[0].addr == reinterpret_cast<uint64_t>(address));
-    assert(!segment->buffers[0].shm_name.empty());
-    assert(transport.unregisterLocalMemory(remote_address, false) == 0);
-    assert(range_calls == previous_range_calls + 1);
-    assert(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)->buffers.empty());
+    for (bool update_metadata : {false, true}) {
+        for (bool local_first : {false, true}) {
+            for (bool retire_local_first : {false, true}) {
+                // Repeat on the same addresses to check cleanup and
+                // re-registration.
+                for (int repeat = 0; repeat < 2; ++repeat) {
+                    auto register_local = [&] {
+                        int previous_ranges = range_calls;
+                        int previous_ipc = ipc_calls;
+                        assert(transport.registerLocalMemory(
+                                   address, 4096, "cuda:0", false,
+                                   update_metadata) == 0);
+                        assert(range_calls == previous_ranges);
+                        assert(ipc_calls == previous_ipc);
+                    };
+                    auto register_remote = [&] {
+                        assert(transport.registerLocalMemory(
+                                   remote_address, 4096, "cuda:0", true,
+                                   update_metadata) == 0);
+                    };
+                    if (local_first) {
+                        register_local();
+                        check_remote(0);
+                        register_remote();
+                    } else {
+                        register_remote();
+                        register_local();
+                    }
+                    // Export registration publishes even when its flag is
+                    // false.
+                    check_remote(1);
+                    assert(transport.registerLocalMemory(
+                               address, 4096, "cuda:0", true, true) != 0);
+                    void* first = retire_local_first ? address : remote_address;
+                    void* last = retire_local_first ? remote_address : address;
+                    int previous_ranges = range_calls;
+                    assert(transport.unregisterLocalMemory(
+                               first, update_metadata) == 0);
+                    assert(range_calls ==
+                           previous_ranges + !retire_local_first);
+                    assert(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)
+                               ->buffers.size() ==
+                           (retire_local_first ? 1U : 0U));
+                    bool deferred =
+                        metadata_server != P2PHANDSHAKE && !update_metadata;
+                    check_remote(retire_local_first || deferred ? 1 : 0);
+                    // Retiring one range must not release the other
+                    // reservation.
+                    assert(transport.registerLocalMemory(last, 4096, "cuda:0",
+                                                         true, true) != 0);
+                    assert(transport.unregisterLocalMemory(
+                               last, update_metadata) == 0);
+                    assert(metadata->getSegmentDescByID(LOCAL_SEGMENT_ID)
+                               ->buffers.empty());
+                    check_remote(deferred ? 1 : 0);
+                    if (deferred) {
+                        // Batched metadata changes require explicit
+                        // publication.
+                        assert(metadata->updateLocalSegmentDesc() == 0);
+                        check_remote(0);
+                    }
+                }
+            }
+        }
+    }
 
     device_pointer = false;
     assert(transport.registerLocalMemory(address, 4096, "cpu:0", false,
