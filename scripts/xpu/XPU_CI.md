@@ -1,7 +1,7 @@
 # XPU CI
 
 The hosted build creates a CPython 3.12 wheel and matching native tests on CPU
-runners. The hardware job consumes that exact artifact on a fixed two-B50
+runners. The hardware job consumes that exact artifact on a fixed two-XPU
 allocation. It does not build while holding GPUs or publish wheels. Nightly
 can also enable the optional model smoke tests.
 
@@ -29,7 +29,9 @@ ZE_AFFINITY_MASK=0,1
 For example, the four masks can be `0,1`, `2,3`, `4,5`, and `6,7`, using the
 host's Level Zero whole-device ordinals. All render nodes are passed into the
 container to preserve device enumeration; the mask selects the assigned pair.
-Preflight requires exactly two visible B50 GPUs and real GPU arithmetic.
+Preflight requires exactly two visible XPUs and successful GPU arithmetic on
+each. It does not require a particular model or a matching pair; the assigned
+devices must support the required runtime and suites.
 **The mask is not a security boundary:** this setup trusts the fixed runner
 allocation and test code not to use other devices. It is not suitable for
 untrusted multi-tenant code. No privileged mode, host network/PID/IPC namespace,
@@ -150,7 +152,7 @@ python3 -m unittest scripts.ci.tests.test_xpu_ci -v
 ```
 
 XPU CI regressions share one test module and common workflow/module loaders;
-they validate packaging and orchestration contracts, not actual B50 behavior.
+they validate packaging and orchestration contracts, not actual GPU behavior.
 XPU XML report validation lives in `scripts/e2e/python/verify_xpu_ci.py`.
 Both the hosted XPU tests and hardware suites require GoogleTest's explicit
 `run`/`completed` status and reject skipped cases. Hardware suites additionally

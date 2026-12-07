@@ -77,7 +77,7 @@ jobs:
           path: xpu-tested-source
           persist-credentials: false
 
-      - name: Execute isolated two-B50 core
+      - name: Execute isolated two-XPU core
         timeout-minutes: 230
         shell: bash
         env:

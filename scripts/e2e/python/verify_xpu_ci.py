@@ -485,8 +485,7 @@ def preflight(output: Path) -> None:
     require(
         available and count == 2, f"Exactly two XPU devices required; found {count}"
     )
-    for index, props in enumerate(properties):
-        require("B50" in props.name, f"Expected B50, found {props.name}")
+    for index in range(count):
         tensor = torch.arange(64, device=f"xpu:{index}")
         require(int((tensor + 1).sum().cpu()) == 2080, "XPU execution failed")
         torch.xpu.synchronize(index)
