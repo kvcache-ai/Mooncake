@@ -336,6 +336,9 @@ struct FileStorageConfig {
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
 
+    // Fast offload-only polling after productive work. Promotion, reclaim, and
+    // disk watermark maintenance retain the regular heartbeat cadence.
+    uint32_t heartbeat_busy_poll_interval_ms = 100;
     // Interval between reclaim passes (bucket backend only); 0 disables them.
     uint32_t reclaim_interval_seconds = 10;
     // Time in which the passes check every stored key against the master.
