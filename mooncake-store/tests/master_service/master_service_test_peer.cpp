@@ -237,16 +237,7 @@ void MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(
         }
         job = it->second;
     }
-    auto expected = MasterService::DrainStopReason::NONE;
-    job->stop_reason.compare_exchange_strong(
-        expected, MasterService::DrainStopReason::TIMEOUT,
-        std::memory_order_relaxed);
-    if (job->stop_reason.load(std::memory_order_relaxed) !=
-        MasterService::DrainStopReason::TIMEOUT) {
-        return;
-    }
-    std::lock_guard<std::mutex> job_lock(job->mutex);
-    service.ProcessDrainJobStop(*job);
+    (void)service.ApplyDrainJobTimeout(*job);
 }
 
 void MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(

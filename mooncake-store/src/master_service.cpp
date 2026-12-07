@@ -11196,31 +11196,35 @@ void MasterService::ProcessDrainJobStop(DrainJob& job) {
     FinishDrainJobCancellation(job);
 }
 
-void MasterService::HandleDrainJobTimeout(
-    const std::weak_ptr<DrainJob>& weak_job) {
-    auto job = weak_job.lock();
-    if (!job || !job_dispatch_running_.load()) {
-        return;
-    }
+bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
     auto expected = DrainStopReason::NONE;
-    job->stop_reason.compare_exchange_strong(expected, DrainStopReason::TIMEOUT,
-                                             std::memory_order_relaxed);
-    if (job->stop_reason.load(std::memory_order_relaxed) !=
+    job.stop_reason.compare_exchange_strong(expected, DrainStopReason::TIMEOUT,
+                                            std::memory_order_relaxed);
+    if (job.stop_reason.load(std::memory_order_relaxed) !=
         DrainStopReason::TIMEOUT) {
-        return;
+        return false;
     }
 
     // Never block the deadline scheduler on a long planning walk. The stop
     // flag makes that walk exit; retry until the job can be processed.
     bool retry = true;
     if (AdmitsBusinessWorkers()) {
-        std::unique_lock<std::mutex> lock(job->mutex, std::try_to_lock);
+        std::unique_lock<std::mutex> lock(job.mutex, std::try_to_lock);
         if (lock) {
-            ProcessDrainJobStop(*job);
-            retry = !IsDrainJobTerminal(job->status);
+            ProcessDrainJobStop(job);
+            retry = !IsDrainJobTerminal(job.status);
         }
     }
-    if (retry && job_dispatch_running_.load()) {
+    return retry;
+}
+
+void MasterService::HandleDrainJobTimeout(
+    const std::weak_ptr<DrainJob>& weak_job) {
+    auto job = weak_job.lock();
+    if (!job || !job_dispatch_running_.load()) {
+        return;
+    }
+    if (ApplyDrainJobTimeout(*job) && job_dispatch_running_.load()) {
         drain_job_deadline_scheduler_.Schedule(
             weak_job, std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kJobDispatchThreadSleepMs));

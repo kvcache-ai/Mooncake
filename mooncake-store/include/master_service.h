@@ -2288,6 +2288,7 @@ class MasterService {
         bool retained_by_drain);
     void ProcessDrainJobs();
     void ProcessDrainJobStop(DrainJob& job);
+    bool ApplyDrainJobTimeout(DrainJob& job);
     void HandleDrainJobTimeout(const std::weak_ptr<DrainJob>& job);
     void RefreshDrainJobTasks(DrainJob& job);
     bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);
