@@ -201,6 +201,112 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(usage.capacity_bytes, 100u);
 }
 
+// The KVCS DFS watermark evictor walks the eviction index memory eviction
+// walks. A memory-only key has nothing for it to release; skipping it must
+// not hide the key from the memory eviction that comes next.
+TEST_F(MasterServiceTest,
+       KvcsWatermarkRunLeavesMemoryOnlyKeysToMemoryEviction) {
+    ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
+    ScopedEnvVar clear_dfs_enabled("MOONCAKE_DFS_ENABLED");
+    ScopedEnvVar clear_adapter("MOONCAKE_DFS_FS_ADAPTER");
+
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 1;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    MasterServiceTestPeer peer(service);
+    peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
+    if (peer.EvictionThread(service).joinable()) {
+        peer.EvictionThread(service).join();
+    }
+    auto driver_state = std::make_shared<KvcsWatermarkDriverState>();
+    peer.ConfigureKvcsCapacityForTesting(
+        std::make_unique<KvcsCapacityProvider>(
+            1, "target-mp",
+            std::make_unique<KvcsWatermarkDriver>(driver_state)),
+        true, 0.9, 0.7);
+
+    constexpr size_t kKeys = 16;
+    std::vector<std::string> keys;
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;  // memory only, no DFS replica
+    for (size_t i = 0; i < kKeys; ++i) {
+        keys.push_back("memory-only-" + std::to_string(i));
+        ASSERT_TRUE(service.PutStart(context.client_id, keys.back(),
+                                     TenantId::Default(), 1024, replicate));
+        ASSERT_TRUE(service.PutEnd(context.client_id, keys.back(),
+                                   TenantId::Default(), ReplicaType::MEMORY));
+    }
+    // Read without a lease.
+    const auto memory_replicas = [&] {
+        size_t count = 0;
+        for (const auto& listed :
+             service.BatchGetReplicaListForAdmin(keys, TenantId::Default())) {
+            if (listed) {
+                for (const auto& replica : listed->replicas) {
+                    count += replica.is_memory_replica();
+                }
+            }
+        }
+        return count;
+    };
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(memory_replicas(), kKeys);
+
+    // DFS usage 95% is over the 90% watermark: a KVCS run walks the keys and
+    // finds no DFS replica to delete.
+    peer.RefreshKvcsDfsUsageForTesting();
+    EXPECT_TRUE(driver_state->deleted_keys.empty());
+
+    // Memory eviction right after it still meets, and takes, every key.
+    peer.RunBatchEvictForTesting(1.0, 1.0);
+    EXPECT_EQ(memory_replicas(), 0u);
+}
+
+// When soft-pinned objects may not be evicted, a namespace's eviction index
+// files a soft-pinned key at its soft pin rather than its lease, so memory
+// eviction does not lock and skip it until the soft pin runs out; when they
+// may be (taken only to make up a round's minimum), by its lease.
+TEST_F(MasterServiceTest, ASoftPinnedKeyIsDueAtItsSoftPinOnlyIfSoftPinsStay) {
+    for (const bool allow : {false, true}) {
+        SCOPED_TRACE(allow);
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        config.allow_evict_soft_pinned_objects = allow;
+        MasterService service(config);
+        const auto context = PrepareSimpleSegment(service);
+        MasterServiceTestPeer peer(service);
+        peer.EvictionRunning(service).store(false, std::memory_order_relaxed);
+        if (peer.EvictionThread(service).joinable()) {
+            peer.EvictionThread(service).join();
+        }
+        for (const std::string key : {"pinned", "plain"}) {
+            ReplicateConfig replicate;
+            replicate.replica_num = 1;
+            if (key == "pinned") {
+                replicate.soft_pin_action = SoftPinAction::ENABLE;
+                replicate.soft_pin_ttl_ms = 60'000;
+            }
+            ASSERT_TRUE(service.PutStart(context.client_id, key,
+                                         TenantId::Default(), 1024, replicate));
+            ASSERT_TRUE(service.PutEnd(context.client_id, key,
+                                       TenantId::Default(),
+                                       ReplicaType::MEMORY));
+        }
+        const auto due = [&](std::chrono::system_clock::time_point at) {
+            auto keys = peer.DueEvictionKeysForTesting(TenantId::Default(), at);
+            std::sort(keys.begin(), keys.end());
+            return keys;
+        };
+        const auto now = std::chrono::system_clock::now();
+        EXPECT_EQ(due(now + std::chrono::seconds(1)),
+                  allow ? (std::vector<std::string>{"pinned", "plain"})
+                        : (std::vector<std::string>{"plain"}));
+        EXPECT_EQ(due(now + std::chrono::minutes(2)),
+                  (std::vector<std::string>{"pinned", "plain"}));
+    }
+}
+
 TEST_F(MasterServiceTest,
        FilesystemStorageModeRetainsAllocatorRecoveryRestriction) {
     ScopedEnvVar clear_enable_dfs("MOONCAKE_ENABLE_DFS");
@@ -3906,6 +4012,72 @@ TEST_F(MasterServiceTest, SoftPinExpiresAndGetDoesNotReactivate) {
     service_->RemoveAll();
 }
 
+TEST_F(MasterServiceTest,
+       SoftPinUsesNormalizedTenantWhenMultiTenancyIsDisabled) {
+    const uint64_t kv_lease_ttl = 200;
+    const uint64_t kv_soft_pin_ttl = 20;
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(kv_lease_ttl)
+                              .set_default_kv_soft_pin_ttl(kv_soft_pin_ttl)
+                              .build();
+    std::unique_ptr<MasterService> service(new MasterService(service_config));
+    const UUID client_id = generate_uuid();
+    const TenantId requested_tenant("tenant-a");
+
+    constexpr size_t buffer = 0x300000000;
+    constexpr size_t segment_size = 1024 * 1024 * 16;
+    constexpr size_t value_size = 1024;
+    [[maybe_unused]] const auto context =
+        PrepareSimpleSegment(*service, "test_segment", buffer, segment_size);
+
+    const int64_t baseline =
+        MasterMetricManager::instance().get_soft_pin_key_count();
+    ReplicateConfig config;
+    config.soft_pin_action = SoftPinAction::ENABLE;
+
+    ASSERT_TRUE(service
+                    ->PutStart(client_id, "pin_expire", requested_tenant,
+                               value_size, config)
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, "pin_expire", requested_tenant,
+                             ReplicaType::MEMORY)
+                    .has_value());
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline + 1);
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
+
+    // With multi-tenancy disabled, the object lives in the default namespace;
+    // soft-pin indexing must use the normalized tenant so expiry sweeps find
+    // it and clear both the metadata deadline and the index entry.
+    const auto deadline = GetSoftPinDeadline(*service, "pin_expire");
+    ASSERT_TRUE(deadline.has_value());
+    CleanupExpiredSoftPinsAt(*service, *deadline);
+    EXPECT_FALSE(GetSoftPinDeadline(*service, "pin_expire").has_value());
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline);
+
+    // Erasing a soft-pinned object must also remove its deadline registration
+    // under the normalized tenant.
+    ASSERT_TRUE(service
+                    ->PutStart(client_id, "pin_remove", requested_tenant,
+                               value_size, config)
+                    .has_value());
+    ASSERT_TRUE(service
+                    ->PutEnd(client_id, "pin_remove", requested_tenant,
+                             ReplicaType::MEMORY)
+                    .has_value());
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 1u);
+    ASSERT_TRUE(
+        service->Remove("pin_remove", requested_tenant, /*force=*/true));
+    EXPECT_EQ(SoftPinRegistrationCount(*service), 0u);
+    EXPECT_EQ(MasterMetricManager::instance().get_soft_pin_key_count(),
+              baseline);
+
+    service->RemoveAll();
+}
+
 TEST_F(MasterServiceTest, ExistKeyLeasesPinSegmentButProbeKeyDoesNot) {
     // Set a long lease TTL so leases granted by ExistKey will not expire
     // during the test.
@@ -4581,6 +4753,11 @@ TEST_F(MasterServiceTest, FailedMoveKeepsTheSourceAndSerializesUpsert) {
     ASSERT_TRUE(after);
     ASSERT_EQ(after->replicas.size(), 1u);
     EXPECT_EQ(after->replicas.front().id, source_id);
+    MasterMetricManager::instance().project_storage_usage(
+        service->GetStorageUsageSnapshot());
+    EXPECT_GT(MasterMetricManager::instance().get_segment_allocated_mem_size(
+                  "move_source"),
+              0);
     EXPECT_EQ(MasterMetricManager::instance().get_segment_allocated_mem_size(
                   "move_target"),
               0);

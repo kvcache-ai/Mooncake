@@ -3,6 +3,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <glog/logging.h>
 
@@ -13,6 +14,10 @@
 #include "types.h"
 
 namespace mooncake {
+
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND = 64;
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND = 1ULL
+                                                                         << 30;
 
 struct ClientLivenessConfigSource {
     std::optional<int64_t> active_ttl_sec;
@@ -107,6 +112,10 @@ struct MasterConfig {
     uint64_t default_kv_lease_ttl;
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
@@ -178,6 +187,10 @@ struct MasterConfig {
     // Snapshot object store type: "local" or "s3", required when
     // batch OpLog snapshot is enabled
     std::string snapshot_object_store_type;
+    // KIND=CONTROL list. Empty leaves every KV cache kind on NORMAL eviction.
+    // Kinds: UNSPECIFIED, FULL, SWA, DSA, INDEXER, MLA, MAMBA, LINEAR.
+    // Controls: NORMAL, DEFER, PROTECT.
+    std::string kv_cache_kind_evict;
 
     // Task manager configuration
     uint32_t max_total_finished_tasks;
@@ -261,6 +274,10 @@ class MasterServiceSupervisorConfig {
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     std::string rpc_address = "0.0.0.0";
     std::chrono::steady_clock::duration rpc_conn_timeout = std::chrono::seconds(
         0);  // Client connection timeout. 0 = no timeout (infinite)
@@ -310,6 +327,7 @@ class MasterServiceSupervisorConfig {
 
     uint64_t snapshot_interval_seconds = DEFAULT_SNAPSHOT_INTERVAL_SEC;
     std::string snapshot_object_store_type;
+    std::string kv_cache_kind_evict;
 
     std::string cxl_path = DEFAULT_CXL_PATH;
     size_t cxl_size = DEFAULT_CXL_SIZE;
@@ -359,6 +377,10 @@ class MasterServiceSupervisorConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
@@ -477,6 +499,7 @@ class MasterServiceSupervisorConfig {
 
         snapshot_interval_seconds = config.snapshot_interval_seconds;
         snapshot_object_store_type = config.snapshot_object_store_type;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
         max_total_finished_tasks = config.max_total_finished_tasks;
         max_total_pending_tasks = config.max_total_pending_tasks;
         max_total_processing_tasks = config.max_total_processing_tasks;
@@ -568,6 +591,10 @@ class WrappedMasterServiceConfig {
     // Optional parameters (with default values)
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     bool enable_metric_reporting = true;
@@ -646,6 +673,7 @@ class WrappedMasterServiceConfig {
 
     uint64_t snapshot_interval_seconds = DEFAULT_SNAPSHOT_INTERVAL_SEC;
     std::string snapshot_object_store_type;
+    std::string kv_cache_kind_evict;
     uint32_t max_total_finished_tasks = DEFAULT_MAX_TOTAL_FINISHED_TASKS;
     uint32_t max_total_pending_tasks = DEFAULT_MAX_TOTAL_PENDING_TASKS;
     uint32_t max_total_processing_tasks = DEFAULT_MAX_TOTAL_PROCESSING_TASKS;
@@ -669,6 +697,10 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = config.metrics.enabled;
@@ -779,6 +811,7 @@ class WrappedMasterServiceConfig {
 
         snapshot_interval_seconds = config.snapshot_interval_seconds;
         snapshot_object_store_type = config.snapshot_object_store_type;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
         max_total_finished_tasks = config.max_total_finished_tasks;
         max_total_pending_tasks = config.max_total_pending_tasks;
         max_total_processing_tasks = config.max_total_processing_tasks;
@@ -802,6 +835,10 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         enable_metric_reporting = metrics.enabled;
@@ -885,6 +922,7 @@ class WrappedMasterServiceConfig {
 
         snapshot_interval_seconds = config.snapshot_interval_seconds;
         snapshot_object_store_type = config.snapshot_object_store_type;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
         max_total_finished_tasks = config.max_total_finished_tasks;
         max_total_pending_tasks = config.max_total_pending_tasks;
         max_total_processing_tasks = config.max_total_processing_tasks;
@@ -907,6 +945,10 @@ class MasterServiceConfigBuilder {
     uint64_t default_kv_lease_ttl_ = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl_ = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl_ = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round_ =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round_ =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects_ =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio_ = DEFAULT_EVICTION_RATIO;
@@ -961,6 +1003,7 @@ class MasterServiceConfigBuilder {
     uint64_t put_start_release_timeout_sec_ = DEFAULT_PUT_START_RELEASE_TIMEOUT;
     uint64_t snapshot_interval_seconds_ = DEFAULT_SNAPSHOT_INTERVAL_SEC;
     std::string snapshot_object_store_type_;
+    std::string kv_cache_kind_evict_;
     uint32_t max_total_finished_tasks_ = DEFAULT_MAX_TOTAL_FINISHED_TASKS;
     uint32_t max_total_pending_tasks_ = DEFAULT_MAX_TOTAL_PENDING_TASKS;
     uint32_t max_total_processing_tasks_ = DEFAULT_MAX_TOTAL_PROCESSING_TASKS;
@@ -990,9 +1033,26 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_weight_migration_max_members_per_round(
+        uint64_t max_members) {
+        weight_migration_max_members_per_round_ = max_members;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_migration_max_bytes_per_round(
+        uint64_t max_bytes) {
+        weight_migration_max_bytes_per_round_ = max_bytes;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_allow_evict_soft_pinned_objects(
         bool allow) {
         allow_evict_soft_pinned_objects_ = allow;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kv_cache_kind_evict(std::string policy) {
+        kv_cache_kind_evict_ = std::move(policy);
         return *this;
     }
 
@@ -1299,6 +1359,10 @@ class MasterServiceConfig {
     uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
@@ -1374,6 +1438,7 @@ class MasterServiceConfig {
 
     uint64_t snapshot_interval_seconds = DEFAULT_SNAPSHOT_INTERVAL_SEC;
     std::string snapshot_object_store_type;
+    std::string kv_cache_kind_evict;
     TaskManagerConfig task_manager_config = {
         .max_total_finished_tasks = DEFAULT_MAX_TOTAL_FINISHED_TASKS,
         .max_total_pending_tasks = DEFAULT_MAX_TOTAL_PENDING_TASKS,
@@ -1395,6 +1460,10 @@ class MasterServiceConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
@@ -1474,6 +1543,7 @@ class MasterServiceConfig {
 
         snapshot_interval_seconds = config.snapshot_interval_seconds;
         snapshot_object_store_type = config.snapshot_object_store_type;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
 
         task_manager_config.max_total_finished_tasks =
             config.max_total_finished_tasks;
@@ -1510,6 +1580,10 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;
+    config.weight_migration_max_members_per_round =
+        weight_migration_max_members_per_round_;
+    config.weight_migration_max_bytes_per_round =
+        weight_migration_max_bytes_per_round_;
     config.allow_evict_soft_pinned_objects = allow_evict_soft_pinned_objects_;
     config.eviction_ratio = eviction_ratio_;
     config.eviction_high_watermark_ratio = eviction_high_watermark_ratio_;
@@ -1560,6 +1634,7 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.tenant_quota_connector_uri = tenant_quota_connector_uri_;
     config.snapshot_interval_seconds = snapshot_interval_seconds_;
     config.snapshot_object_store_type = snapshot_object_store_type_;
+    config.kv_cache_kind_evict = kv_cache_kind_evict_;
     config.task_manager_config.max_total_finished_tasks =
         max_total_finished_tasks_;
     config.task_manager_config.max_total_pending_tasks =

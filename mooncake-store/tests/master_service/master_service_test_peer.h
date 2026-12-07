@@ -1,6 +1,10 @@
 #pragma once
 
+#include <chrono>
+#include <shared_mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "client_session/client_session_registry_test_peer.h"
 #include "master_service.h"
@@ -65,6 +69,32 @@ class MasterServiceTestPeer {
 
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
+
+    // The expiry sweep of every namespace and of the replicas whose release
+    // was deferred, as of `now`, as an eviction round runs it.
+    void DiscardExpiredForTesting(std::chrono::system_clock::time_point now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        service_.VisitNamespaces([&](const TenantId&, metadata::Namespace& ns) {
+            service_.DiscardExpiredProcessingReplicas(ns, now);
+        });
+        service_.ReleaseExpiredDiscardedReplicas(now);
+    }
+    // The keys `tenant_id`'s eviction index has due at `now`, in the order a
+    // walk meets them.
+    std::vector<std::string> DueEvictionKeysForTesting(
+        const TenantId& tenant_id, std::chrono::system_clock::time_point now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        std::vector<std::string> keys;
+        const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
+        if (ns == nullptr) {
+            return keys;
+        }
+        const auto cursor = ns->eviction_index().Scan(now);
+        while (const auto entry = cursor->Next()) {
+            keys.insert(keys.end(), entry->keys.begin(), entry->keys.end());
+        }
+        return keys;
+    }
 
     void RunDfsEvictionForTesting();
 
@@ -489,11 +519,11 @@ class MasterServiceTestPeer {
     }
 
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr) {
         return service_.EraseReplicasWithCacheTotalAccounting(
-            metadata, pred_fn, erased_replica_ids);
+            accessor, pred_fn, erased_replica_ids);
     }
 
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
@@ -580,6 +610,13 @@ class MasterServiceTestPeer {
                                                bool record_candidate = true) {
         return service_.TryPushPromotionQueue(object_id, record_candidate);
     }
+
+    // Drives ReMountSegment's Phase 1 (shared prepare), Phase 2 (lock-free
+    // import), optional callback, and Phase 3 (exclusive commit) synchronously
+    // so tests can deterministically interleave work between import and commit.
+    tl::expected<void, ErrorCode> RunTwoPhaseRemountForTesting(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        const std::function<void()>& after_import_before_commit);
 
    private:
     MasterService& service_;

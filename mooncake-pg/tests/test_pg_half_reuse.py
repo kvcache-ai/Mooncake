@@ -83,7 +83,7 @@ CPU_FLAG_HOLD_S = 0.5
 
 def _chunk_bytes(group_size: int) -> int:
     # The chunk size of putTaskCuda for a group without extension slots.
-    return ((1 << 24) - 1) // group_size & ~7
+    return (1 << 24) // group_size & ~255
 
 
 def _start(ctx: MooncakePGWorkerContext, fault_library: str) -> TransferFault:
@@ -587,6 +587,27 @@ def _async_cpu_worker(
     ctx.record_result({"errors": errors, **counts})
 
 
+def _whole_halves_worker(ctx: MooncakePGWorkerContext, fault_library: str) -> None:
+    """Counts the chunks of all_reduce on pieces that fill buffer halves."""
+    fault = _start(ctx, fault_library)
+    # The pieces of all ranks fill a 16 MiB buffer half when the group size is
+    # a power of two, as it is in every class that runs this case.
+    half_numel = (1 << 24) // ctx.world_size // 4
+    chunks = []
+    # The first size also fits one chunk with the pieces of earlier builds, 8
+    # bytes short of a half, so it shows that a chunk sends one batch of flags
+    # on either. Three halves, since on earlier builds two would end in 16-byte
+    # pieces, whose data batch counts as a batch of flags.
+    for numel in (half_numel - 2, half_numel, 3 * half_numel):
+        tensor = torch.ones(numel, dtype=torch.int32, device=ctx.device)
+        fault.reset_transfer_counts()
+        dist.all_reduce(tensor)
+        if not bool((tensor == ctx.world_size).all()):
+            raise AssertionError(f"wrong sums of {numel} elements")
+        chunks.append(fault.flag_batches)
+    ctx.record_result({"chunks": chunks})
+
+
 class TestPGHalfReuseCUDA(MooncakePGCUDABackendTestCase):
     world_size = 2
     spawn_timeout_s = 150.0
@@ -705,6 +726,10 @@ class TestPGHalfReuseCUDA(MooncakePGCUDABackendTestCase):
                 self._assert_all_right(rows, [RUNS + 2])
                 self._assert_counts(rows, reuse=False)
 
+    def test_allreduce_of_whole_halves_has_no_tail_chunk(self) -> None:
+        for row in self._spawn(_whole_halves_worker):
+            self.assertEqual(row["chunks"], [1, 1, 3])
+
     def test_failed_read_of_read_counts_fails_the_link(self) -> None:
         spawn_ctx = mp.get_context("spawn")
         rows = {
@@ -778,6 +803,17 @@ class TestPGHalfReuseCPU(MooncakePGCPUBackendTestCase):
     def test_control_async_cpu_collectives_waited_in_turn(self) -> None:
         for rank, row in self._run(overlap=False).items():
             self.assertEqual(row["reads"], 0, f"rank {rank} read counts")
+
+    def test_allreduce_of_whole_halves_has_no_tail_chunk(self) -> None:
+        rows = self.spawn_backend_and_collect(
+            _whole_halves_worker,
+            self.fault_library,
+            world_size=self.world_size,
+            nprocs=self.world_size,
+        )
+        self.assert_all_ok(rows)
+        for row in rows:
+            self.assertEqual(row["chunks"], [1, 1, 3])
 
 
 if __name__ == "__main__":
