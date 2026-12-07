@@ -34,6 +34,7 @@ if(WITH_PG)
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/torch/src/work_handles.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/torch/include/mooncake_backend.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/torch/include/work_handles.h"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/torch/include/torch_gpu.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/torch/include/torch_utils.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/include/pg_utils.h"
       "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-pg/include/mooncake_pg.h"

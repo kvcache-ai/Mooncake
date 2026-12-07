@@ -1,4 +1,4 @@
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 #include <algorithm>
 #include <thread>
 #include <mooncake_worker.cuh>

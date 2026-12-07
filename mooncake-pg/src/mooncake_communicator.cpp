@@ -560,6 +560,12 @@ PGResult<void> MooncakeCommunicator::initialize(
     std::optional<GpuDeviceGuard> device_guard;
     std::string location = kWildcardLocation;
     if (!is_cpu_) {
+#ifdef USE_XPU
+        // Only TENT has an Intel XPU transport.
+        PG_VALIDATE_STATE(context_.engine->isUsingTent(),
+                          "Mooncake PG on Intel XPU moves device memory "
+                          "through TENT; set MC_USE_TENT=1");
+#endif
         if (device_index_ < 0) {
             PG_TRY_CUDA(cudaGetDevice(&device_index_));
         }

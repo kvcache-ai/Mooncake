@@ -109,7 +109,21 @@ def cuda_runtime_available(min_devices: int = 1) -> bool:
     return torch.cuda.device_count() >= min_devices
 
 
+def xpu_runtime_available(min_devices: int = 1) -> bool:
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        return False
+    return torch.xpu.device_count() >= min_devices
+
+
 def require_test_device(rank: int, device_type: str) -> torch.device:
+    if device_type == "xpu":
+        device_count = torch.xpu.device_count()
+        if rank >= device_count:
+            raise RuntimeError(
+                f"rank {rank} requires a dedicated XPU device but only {device_count} are visible"
+            )
+        torch.xpu.set_device(rank)
+        return torch.device("xpu", rank)
     if device_type == "musa":
         device_count = torch.musa.device_count()
         if device_count <= 0:
@@ -255,6 +269,8 @@ class MooncakePGWorkerContext:
     def synchronize(self) -> None:
         if self.device_type == "cuda" and self._device is not None:
             torch.cuda.synchronize(self._device)
+        if self.device_type == "xpu" and self._device is not None:
+            torch.xpu.synchronize(self._device)
 
 
 def destroy_process_groups(*groups) -> None:
@@ -616,6 +632,10 @@ class BackendMultiProcessTestCase(MultiProcessTestCase):
             raise unittest.SkipTest(
                 f"{cls.__name__} requires {cls.world_size} visible CUDA devices"
             )
+        if cls.device_type == "xpu" and not xpu_runtime_available(cls.world_size):
+            raise unittest.SkipTest(
+                f"{cls.__name__} requires {cls.world_size} visible XPU devices"
+            )
 
     def spawn_backend_and_collect(
         self,
@@ -694,3 +714,8 @@ class MooncakePGCUDABackendTestCase(BackendMultiProcessTestCase):
 class MooncakePGMUSABackendTestCase(BackendMultiProcessTestCase):
     backend_name = "mooncake"
     device_type = "musa"
+
+
+class MooncakePGXPUBackendTestCase(BackendMultiProcessTestCase):
+    backend_name = "mooncake"
+    device_type = "xpu"

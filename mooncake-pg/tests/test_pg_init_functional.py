@@ -9,6 +9,7 @@ from pg_test_utils import (
     MooncakePGCPUBackendTestCase,
     MooncakePGCUDABackendTestCase,
     MooncakePGWorkerContext,
+    MooncakePGXPUBackendTestCase,
     native_stderr,
 )
 
@@ -239,6 +240,12 @@ class TestMooncakePGInitFunctionalCUDA(
             cls.world_size = 4
             return
         cls.world_size = 2
+
+
+class TestMooncakePGInitFunctionalXPU(
+    _InitFunctionalMixin, MooncakePGXPUBackendTestCase
+):
+    world_size = 2
 
 
 if __name__ == "__main__":

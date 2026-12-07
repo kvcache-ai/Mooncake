@@ -176,6 +176,10 @@ cmake -S . -B build-xpu \
 cmake --build build-xpu --parallel "$(nproc)"
 ```
 
+Add `-DWITH_PG=ON` to also build Mooncake PG for XPU, which requires
+`-DUSE_TENT=ON`; see [Mooncake EP & Mooncake PG](../api-reference/python/ep-backend.md)
+for its runtime requirements.
+
 For Python bindings, install from the repository root with the same compiler
 and backend settings. This performs a separate native build:
 

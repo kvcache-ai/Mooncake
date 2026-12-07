@@ -1,13 +1,7 @@
 #include <work_handles.h>
+#include <torch_gpu.h>
 #include <torch_utils.h>
 #include <pg_utils.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#ifdef MOONCAKE_EP_USE_MUSA
-#include <ATen/musa/MUSAGraphsUtils.muh>
-#else
-#include <ATen/cuda/CUDAGraphsUtils.cuh>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -255,8 +249,8 @@ bool MooncakeWorkCuda::wait(std::chrono::milliseconds) {
     //    until the operation is completed. In the case of CUDA collectives,
     //    will block the currently active CUDA stream until the operation
     //    is completed (but will not block the CPU)."
-    auto current_stream = at::cuda::getCurrentCUDAStream();
-    event_->block(current_stream);
+    auto current_stream = currentGpuStream();
+    blockStreamOnEvent(*event_, current_stream);
     return true;
 }
 
@@ -265,18 +259,14 @@ at::Tensor MooncakeWorkCuda::getFailedRanksHint() const {
     // the failed-ranks bitmap before returning the tensor. Captured events
     // express Graph dependencies and cannot be synchronized here; the caller
     // must synchronize the replay stream before querying captured Work.
-    if (!is_captured_ && event_ &&
-        at::cuda::currentStreamCaptureStatus() ==
-            c10::cuda::CaptureStatus::None) {
+    if (!is_captured_ && event_ && !currentStreamCapturing()) {
         event_->synchronize();
     }
     return failed_ranks_hint_.tensor;
 }
 
 bool MooncakeWorkCuda::getLocalSuccess() const {
-    if (!is_captured_ && event_ &&
-        at::cuda::currentStreamCaptureStatus() ==
-            c10::cuda::CaptureStatus::None) {
+    if (!is_captured_ && event_ && !currentStreamCapturing()) {
         event_->synchronize();
     }
     return failed_ranks_hint_.isLocalSuccess();
@@ -285,12 +275,11 @@ bool MooncakeWorkCuda::getLocalSuccess() const {
 bool MooncakeBarrierWorkCuda::wait(std::chrono::milliseconds timeout) {
     // Skip host-side synchronization during CUDA graph capture.
     // cudaEventSynchronize is not permitted while a stream is capturing.
-    if (at::cuda::currentStreamCaptureStatus() !=
-        c10::cuda::CaptureStatus::None) {
+    if (currentStreamCapturing()) {
         // We still need stream-level synchronization so that subsequent
         // operations on the capture stream are ordered after the barrier
         // task on the enqueue stream.
-        auto current_stream = at::cuda::getCurrentCUDAStream();
+        auto current_stream = currentGpuStream();
         event_->block(current_stream);
         return true;
     }

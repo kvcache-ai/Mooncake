@@ -518,6 +518,9 @@ python -m unittest discover -s mooncake-pg/tests -k CPU -v
 # Run CUDA PG tests
 python -m unittest discover -s mooncake-pg/tests -k CUDA -v
 
+# Run Intel XPU PG tests (TENT build, MC_USE_TENT=1)
+MC_USE_TENT=1 python -m unittest discover -s mooncake-pg/tests -k XPU -v
+
 # Collective benchmark smoke test
 PYTHONPATH=mooncake-pg \
 python mooncake-pg/benchmark/pgbench.py \

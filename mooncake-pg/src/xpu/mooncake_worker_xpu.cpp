@@ -1,0 +1,304 @@
+// mooncake_worker_xpu.cpp — the PG worker kernels and their launch wrappers
+// for Intel XPU (SYCL), the counterpart of mooncake_worker.cu.
+//
+// The CUDA enqueue kernel publishes the task to the host worker, then holds
+// its stream by spinning until the worker has moved the chunk. On Intel GPUs
+// that does not work: work from every queue of a device shares the device's
+// compute engine, so a spinning kernel stalls every queue of the device,
+// including the copies that would move the chunk. On XPU the launch instead
+// waits for the work queued before the gate and publishes the task itself,
+// which costs the caller no more than on CUDA, where putTaskCuda waits for the
+// gate to publish. A SYCL host task then holds the stream: the SYCL runtime
+// keeps the work queued behind it until it returns, and the device stays free
+// meanwhile.
+//
+// The SYCL runtime runs host tasks on a pool of SYCL_QUEUE_THREAD_POOL_SIZE
+// threads (default 1). Publishing does not depend on it, so a collective on one
+// stream reaches the worker while another stream's collective is still held;
+// a hold waiting for a pool thread only delays its own stream's later work.
+
+#include <mooncake_worker_kernels.cuh>
+
+#include <sycl/sycl.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <thread>
+#include <type_traits>
+
+#include "pg_xpu_queue.h"
+
+namespace mooncake {
+namespace {
+
+// Set when this library is unloaded at process exit. A gate still held then,
+// by a collective that never completed, is released: the SYCL runtime waits
+// for running host tasks when it shuts down, after this library's static
+// objects are destroyed.
+std::atomic<bool> g_unloading{false};
+struct UnloadFlag {
+    ~UnloadFlag() { g_unloading.store(true, std::memory_order_relaxed); }
+} g_unload_flag;
+
+// The active-rank flags and the read counts are host memory that the host
+// worker or peers write. Writes over PCIe do not update this GPU's caches, so
+// the kernels read and write those words uncached (hint 0x7: uncached at
+// L1-L3) and order them with system-scope fences.
+template <typename T>
+inline T loadUncached(const T* ptr) {
+#ifdef __SYCL_DEVICE_ONLY__
+    return *reinterpret_cast<const volatile T*>(
+        __builtin_intel_sycl_ptr_annotation(const_cast<T*>(ptr),
+                                            "sycl-cache-read-hint", 0x7));
+#else
+    return *ptr;
+#endif
+}
+
+template <typename T>
+inline void storeUncached(T* ptr, T value) {
+#ifdef __SYCL_DEVICE_ONLY__
+    *reinterpret_cast<volatile T*>(__builtin_intel_sycl_ptr_annotation(
+        ptr, "sycl-cache-write-hint", 0x7)) = value;
+#else
+    *ptr = value;
+#endif
+}
+
+inline void fenceRelease() {
+    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+}
+
+inline void fenceAcquire() {
+    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+}
+
+class ActiveRanksMirrorKernel;
+class ReadDoneKernel;
+template <typename scalar_t>
+class ReduceKernel;
+
+constexpr size_t kReduceGroups = 64;
+constexpr size_t kReduceGroupSize = 256;
+
+// Publishes the task to the host worker.
+void publishTask(int opType, size_t dataSize, int64_t broadcastRoot,
+                 int bufferOffset, uint64_t submitSequence,
+                 int32_t* failedRanksHint, bool resetFailedRanksHint,
+                 void* meta, Task* task) {
+    task->opType = opType;
+    task->dataSize = dataSize;
+    task->broadcastRoot = broadcastRoot;
+    task->bufferOffset = bufferOffset;
+    task->submitSequence = submitSequence;
+    task->failedRanksHint = failedRanksHint;
+    task->resetFailedRanksHint = resetFailedRanksHint;
+    task->transferGroupMeta = meta;
+
+    // Publish task metadata before notifying the host worker thread.
+    std::atomic_ref<bool> active(const_cast<bool&>(task->active));
+    active.store(true, std::memory_order_release);
+}
+
+// Waits until the host worker releases the slot.
+void holdUntilReleased(Task* task) {
+    std::atomic_ref<bool> active(const_cast<bool&>(task->active));
+    // The worker takes microseconds to milliseconds: spin briefly, then
+    // yield the core.
+    for (int spins = 0; active.load(std::memory_order_acquire); ++spins) {
+        if (g_unloading.load(std::memory_order_relaxed)) return;
+        if (spins < 1024) {
+            __builtin_ia32_pause();
+        } else {
+            std::this_thread::yield();
+        }
+    }
+}
+
+// What the CUDA enqueue kernel does once released: copy the active-rank flags
+// to the device mirror when the host requested it, and publish that.
+void updateActiveRanksMirror(bool* activeRanks, int32_t* activeRanksMirror,
+                             size_t activeRanksCount, Task* task) {
+    const uint64_t mirrorUpdateGeneration =
+        loadUncached(&task->activeRanksMirrorRequestGeneration);
+    const uint64_t appliedMirrorUpdateGeneration =
+        loadUncached(&task->activeRanksMirrorAppliedGeneration);
+    if (mirrorUpdateGeneration == appliedMirrorUpdateGeneration) return;
+    for (size_t rank = 0; rank < activeRanksCount; ++rank) {
+        activeRanksMirror[rank] = loadUncached(&activeRanks[rank]) ? 1 : 0;
+    }
+    fenceRelease();
+    storeUncached(&task->activeRanksMirrorAppliedGeneration,
+                  mirrorUpdateGeneration);
+}
+
+// Counts a read of a buffer half. The count is host memory that peers read.
+void readDone(uint32_t* halfReads) {
+    storeUncached(halfReads, loadUncached(halfReads) + 1);
+    fenceRelease();
+}
+
+template <typename scalar_t>
+void launchReduce(scalar_t* dst, const scalar_t* src, size_t numElements,
+                  size_t numRanks, int op, bool* activeRanks,
+                  cudaStream_t stream) {
+    // BFloat16 accumulates in float, like the MUSA kernel; every other type
+    // keeps its own precision.
+    constexpr bool kIsBf16 =
+        std::is_same_v<scalar_t, sycl::ext::oneapi::bfloat16>;
+    using acc_t = std::conditional_t<kIsBf16, float, scalar_t>;
+
+    try {
+        pgXpuQueue(stream).submit([&](sycl::handler& cgh) {
+            // The host changes the flags between collectives; stage them once
+            // per work-group.
+            sycl::local_accessor<bool, 1> active(
+                sycl::range<1>(std::max<size_t>(numRanks, 1)), cgh);
+            cgh.parallel_for<ReduceKernel<scalar_t>>(
+                sycl::nd_range<1>(kReduceGroups * kReduceGroupSize,
+                                  kReduceGroupSize),
+                [=](sycl::nd_item<1> item) {
+                    for (size_t rank = item.get_local_id(0); rank < numRanks;
+                         rank += kReduceGroupSize) {
+                        active[rank] = loadUncached(&activeRanks[rank]);
+                    }
+                    sycl::group_barrier(item.get_group());
+                    // Peers wrote src over PCIe, which bypasses this GPU's
+                    // caches; read it fresh.
+                    fenceAcquire();
+
+                    for (size_t elem = item.get_global_id(0);
+                         elem < numElements; elem += item.get_global_range(0)) {
+                        bool valid = false;
+                        acc_t acc = 0;
+                        for (size_t rank = 0; rank < numRanks; ++rank) {
+                            if (!active[rank]) continue;
+                            const acc_t val = static_cast<acc_t>(
+                                src[rank * numElements + elem]);
+                            if (!valid) {
+                                acc = val;
+                                valid = true;
+                                continue;
+                            }
+                            switch (op) {
+                                case 0:  // SUM
+                                    acc += val;
+                                    break;
+                                case 2:  // PRODUCT
+                                    acc *= val;
+                                    break;
+                                case 3:  // MIN
+                                    acc = acc < val ? acc : val;
+                                    break;
+                                case 4:  // MAX
+                                    acc = val < acc ? acc : val;
+                                    break;
+                                default:
+                                    break;
+                            }
+                        }
+                        dst[elem] = static_cast<scalar_t>(acc);
+                    }
+                });
+        });
+    } catch (const std::exception& e) {
+        pgXpuLaunchFailed("reduceKernel", e);
+    }
+}
+
+}  // namespace
+
+void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
+                             int bufferOffset, uint64_t submitSequence,
+                             int32_t* failedRanksHint,
+                             bool resetFailedRanksHint, void* meta,
+                             bool* activeRanks, int32_t* activeRanksMirror,
+                             size_t activeRanksCount, Task* tasks,
+                             size_t taskId, cudaStream_t stream) {
+    Task* task = tasks + taskId;
+    try {
+        sycl::queue& queue = pgXpuQueue(stream);
+        // The worker reads the send buffer as soon as the task is published,
+        // and the slot's previous task is released by the host task queued
+        // after it, so the queue is drained before the task is published.
+        queue.wait();
+        publishTask(opType, dataSize, broadcastRoot, bufferOffset,
+                    submitSequence, failedRanksHint, resetFailedRanksHint, meta,
+                    task);
+        queue.submit([&](sycl::handler& cgh) {
+            cgh.host_task([task] { holdUntilReleased(task); });
+        });
+        if (activeRanksMirror) {
+            queue.single_task<ActiveRanksMirrorKernel>([=] {
+                updateActiveRanksMirror(activeRanks, activeRanksMirror,
+                                        activeRanksCount, task);
+            });
+        }
+    } catch (const std::exception& e) {
+        pgXpuLaunchFailed("the enqueue gate", e);
+    }
+}
+
+void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream) {
+    try {
+        pgXpuQueue(stream).single_task<ReadDoneKernel>(
+            [=] { readDone(halfReads); });
+    } catch (const std::exception& e) {
+        pgXpuLaunchFailed("readDoneKernel", e);
+    }
+}
+
+#define DEF_LAUNCH_REDUCE(scalar_t, suffix)                                \
+    void launchReduceKernel_##suffix(                                      \
+        scalar_t* dst, const scalar_t* src, size_t numElements,            \
+        size_t numRanks, int op, bool* activeRanks, cudaStream_t stream) { \
+        launchReduce(dst, src, numElements, numRanks, op, activeRanks,     \
+                     stream);                                              \
+    }
+
+DEF_LAUNCH_REDUCE(uint8_t, uint8)
+DEF_LAUNCH_REDUCE(int8_t, int8)
+DEF_LAUNCH_REDUCE(int16_t, int16)
+DEF_LAUNCH_REDUCE(int, int32)
+DEF_LAUNCH_REDUCE(int64_t, int64)
+DEF_LAUNCH_REDUCE(float, float)
+DEF_LAUNCH_REDUCE(double, double)
+DEF_LAUNCH_REDUCE(bool, bool)
+
+#undef DEF_LAUNCH_REDUCE
+
+void launchReduceKernel_bf16(void* dst, const void* src, size_t numElements,
+                             size_t numRanks, int op, bool* activeRanks,
+                             cudaStream_t stream) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    launchReduce(static_cast<bf16*>(dst), static_cast<const bf16*>(src),
+                 numElements, numRanks, op, activeRanks, stream);
+}
+
+void preloadReduceKernels() {
+    // Load the reduce and read-done kernels on the current device now, as the
+    // CUDA build does, so the first collective does not pay for it. Empty
+    // launches put the programs in the SYCL runtime's cache for this context
+    // and device.
+    void* scratch = nullptr;
+    if (cudaHostAlloc(&scratch, sizeof(uint32_t), cudaHostAllocMapped) !=
+        cudaSuccess) {
+        return;  // logged by the runtime; the kernels load at first launch
+    }
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    launchReadDoneKernel(static_cast<uint32_t*>(scratch), nullptr);
+    launchReduce<uint8_t>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<int8_t>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<int16_t>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<int>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<int64_t>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<float>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<double>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<bool>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    launchReduce<bf16>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    // cudaFreeHost waits for the launches.
+    cudaFreeHost(scratch);
+}
+
+}  // namespace mooncake

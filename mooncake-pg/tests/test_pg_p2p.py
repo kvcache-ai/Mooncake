@@ -9,6 +9,7 @@ from pg_test_utils import (
     MooncakePGCPUBackendTestCase,
     MooncakePGCUDABackendTestCase,
     MooncakePGWorkerContext,
+    MooncakePGXPUBackendTestCase,
     resolve_device_filters,
 )
 
@@ -381,6 +382,10 @@ class TestMooncakePGP2PCUDA(_P2PMixin, MooncakePGCUDABackendTestCase):
         if device_count < 2:
             return
         cls.world_size = min(device_count, 4)
+
+
+class TestMooncakePGP2PXPU(_P2PMixin, MooncakePGXPUBackendTestCase):
+    world_size = 2
 
 
 if __name__ == "__main__":

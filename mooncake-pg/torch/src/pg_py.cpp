@@ -113,7 +113,12 @@ __attribute__((constructor)) static void MooncakeBackendConstructor() {
     kwargsCpu["devices"] = py::make_tuple("cpu");
     register_backend("mooncake-cpu", py::cpp_function(createMooncakeCpuBackend),
                      /* extended_api */ true, **kwargsCpu);
-#ifndef MOONCAKE_EP_USE_MUSA
+#if defined(USE_XPU)
+    py::dict kwargsXpu;
+    kwargsXpu["devices"] = py::make_tuple("xpu");
+    register_backend("mooncake", py::cpp_function(createMooncakeBackend),
+                     /* extended_api */ true, **kwargsXpu);
+#elif !defined(MOONCAKE_EP_USE_MUSA)
     py::dict kwargsCuda;
     kwargsCuda["devices"] = py::make_tuple("cuda");
     register_backend("mooncake", py::cpp_function(createMooncakeBackend),
