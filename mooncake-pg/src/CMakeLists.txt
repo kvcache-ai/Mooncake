@@ -95,10 +95,34 @@ elseif(USE_MUSA OR USE_MACA)
   set_source_files_properties("${_pg_device_object}"
                               PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
   set(_pg_device_input "${_pg_device_object}")
+elseif(USE_XPU)
+  # SYCL versions of the legacy worker kernels, plus the CUDA-style runtime the
+  # host core calls on XPU. Both need the SYCL runtime; the host core does not.
+  set(MOONCAKE_PG_XPU_AOT_DEVICES
+      "bmg"
+      CACHE
+        STRING
+        "Intel GPUs to compile the XPU PG kernels ahead of time for (ocloc -device list, e.g. bmg,pvc); others JIT-compile on first use. Empty: JIT only"
+  )
+  if(MOONCAKE_PG_XPU_AOT_DEVICES)
+    # icpx generates ahead-of-time device code by calling ocloc, which ships
+    # with the GPU driver (intel-ocloc) rather than with oneAPI.
+    find_program(MOONCAKE_PG_OCLOC ocloc)
+    if(NOT MOONCAKE_PG_OCLOC)
+      message(
+        WARNING
+          "ocloc was not found: the XPU PG kernels will JIT-compile on first use instead of ahead of time for '${MOONCAKE_PG_XPU_AOT_DEVICES}'. Install intel-ocloc to compile them ahead of time."
+      )
+      set(MOONCAKE_PG_XPU_AOT_DEVICES "")
+    endif()
+  endif()
+  set(_pg_device_input "${CMAKE_CURRENT_SOURCE_DIR}/xpu/mooncake_worker_xpu.cpp"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/xpu/pg_xpu_runtime.cpp")
 else()
   message(
     FATAL_ERROR
-      "Mooncake PG currently requires one of USE_CUDA, USE_MUSA, or USE_MACA")
+      "Mooncake PG currently requires one of USE_CUDA, USE_MUSA, USE_MACA, or USE_XPU"
+  )
 endif()
 
 # Keep the GPU fatbin out of the host core so auditwheel can safely repair the
@@ -130,6 +154,23 @@ elseif(USE_MACA)
   endif()
   set_target_properties(mooncake_pg_device PROPERTIES LINKER_LANGUAGE CXX)
   target_link_libraries(mooncake_pg_device PRIVATE ${MACA_RUNTIME_LIBS})
+elseif(USE_XPU)
+  set(_pg_xpu_sycl_flags -fsycl)
+  if(MOONCAKE_PG_XPU_AOT_DEVICES)
+    list(
+      APPEND
+      _pg_xpu_sycl_flags
+      -fsycl-targets=spir64_gen,spir64
+      "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${MOONCAKE_PG_XPU_AOT_DEVICES}\""
+    )
+  endif()
+  # Ahead-of-time device code is generated at link time, so the link needs the
+  # same flags as the compile.
+  target_compile_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
+  target_link_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
+  target_compile_features(mooncake_pg_device PRIVATE cxx_std_20)
+  # The runtime logs its SYCL failures.
+  target_link_libraries(mooncake_pg_device PRIVATE glog::glog)
 endif()
 
 set_target_properties(

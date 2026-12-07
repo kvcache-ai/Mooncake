@@ -1,7 +1,7 @@
 #ifndef MOONCAKE_WORKER_KERNELS_CUH
 #define MOONCAKE_WORKER_KERNELS_CUH
 
-#include <cuda_alike.h>
+#include "pg_gpu_api.h"
 #include <cstddef>
 #include <cstdint>
 
