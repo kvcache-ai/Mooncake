@@ -426,10 +426,9 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Balance runner fan-out and wall-clock time across three legs instead of
-      # six: cuda-on checks CUDA compilation, cpu-core runs build-flags +
-      # cuda-off + memfabric-mock, and cpu-variants runs cuda-off-metrics-on +
-      # ub-mock.
+      # cuda-on checks CUDA compilation. cpu-core runs build-flags, cuda-off,
+      # and memfabric-mock. cpu-variants runs cuda-off-metrics-on, ub-mock,
+      # and nds-mock.
       matrix:
         include:
           - name: cuda-on
@@ -605,6 +604,13 @@ jobs:
         junit-report: build-tent-ub-mock/test-results/ctest.xml
         failed-tests-log: build-tent-ub-mock/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTestsFailed.log
         last-test-log: build-tent-ub-mock/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTest.log
+
+    - name: Build & test TENT (nds-mock ON/OFF)
+      if: matrix.name == 'cpu-variants'
+      run: |
+        python3 scripts/ci/run_tent_nds_cpu.py --mode on --build-root "$RUNNER_TEMP/nds-on" --jobs 2
+        python3 scripts/ci/run_tent_nds_cpu.py --mode off --build-root "$RUNNER_TEMP/nds-off" --jobs 2
+      shell: bash
 
     - name: Run sccache stat for check
       if: ${{ env.SCCACHE_PATH != '' }}
