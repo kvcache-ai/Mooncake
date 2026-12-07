@@ -651,6 +651,20 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Hardware-free regression tests for #6079 (reclaiming deleted UB endpoints
+  # and their jetties, periodic monitorWorker reclaim, and idempotent teardown).
+  add_executable(ub_endpoint_reclaim_test
+                 ${WORKSPACE}/ub_endpoint_reclaim_test.cpp)
+  target_link_libraries(
+    ub_endpoint_reclaim_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                    pthread)
+  target_include_directories(ub_endpoint_reclaim_test
+                             PRIVATE ${urma_INCLUDE_DIR})
+  if(NOT URMA_LIBRARY)
+    target_compile_definitions(ub_endpoint_reclaim_test PRIVATE USE_MOCK_URMA)
+  endif()
+  add_test(NAME ub_endpoint_reclaim_test COMMAND ub_endpoint_reclaim_test)
 endif()
 
 if(USE_SUNRISE)
