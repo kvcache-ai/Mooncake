@@ -1273,12 +1273,14 @@ TEST_F(MasterServiceHATest,
                               .build());
     const auto mounted =
         PrepareSimpleSegment(service, "insufficient_segment_count");
+    PutObjectOnSegment(service, mounted.client_id, "fill",
+                       "insufficient_segment_count", kDefaultSegmentSize);
     ReplicateConfig config;
     config.replica_num = 2;
 
     auto result =
         service.PutStart(mounted.client_id, "insufficient_segment_count",
-                         kDefaultTenant, 2 * kDefaultSegmentSize, config);
+                         kDefaultTenant, 1024, config);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
@@ -1295,12 +1297,15 @@ TEST_F(MasterServiceHATest,
     const auto first = PrepareSimpleSegment(service, "full_segment_1");
     PrepareSimpleSegment(service, "full_segment_2",
                          kDefaultSegmentBase + kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_1", "full_segment_1",
+                       kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_2", "full_segment_2",
+                       kDefaultSegmentSize);
     ReplicateConfig config;
     config.replica_num = 2;
 
-    auto result =
-        service.PutStart(first.client_id, "enough_full_segments",
-                         kDefaultTenant, 2 * kDefaultSegmentSize, config);
+    auto result = service.PutStart(first.client_id, "enough_full_segments",
+                                   kDefaultTenant, 1024, config);
 
     ASSERT_FALSE(result.has_value());
     EXPECT_EQ(result.error(), ErrorCode::NO_AVAILABLE_HANDLE);
@@ -1318,12 +1323,15 @@ TEST_F(MasterServiceHATest,
     const auto second =
         PrepareSimpleSegment(service, "preserve_flag_segment_2",
                              kDefaultSegmentBase + kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_1",
+                       "preserve_flag_segment_1", kDefaultSegmentSize);
+    PutObjectOnSegment(service, first.client_id, "fill_2",
+                       "preserve_flag_segment_2", kDefaultSegmentSize);
     ReplicateConfig config;
     config.replica_num = 2;
 
-    auto first_result =
-        service.PutStart(first.client_id, "arm_eviction", kDefaultTenant,
-                         2 * kDefaultSegmentSize, config);
+    auto first_result = service.PutStart(first.client_id, "arm_eviction",
+                                         kDefaultTenant, 1024, config);
     ASSERT_FALSE(first_result.has_value());
     ASSERT_TRUE(NeedMemoryEvictionForTesting(service));
     ASSERT_TRUE(service.UnmountSegment(second.segment_id, second.client_id)
@@ -1331,7 +1339,7 @@ TEST_F(MasterServiceHATest,
 
     auto second_result =
         service.PutStart(first.client_id, "preserve_armed_eviction",
-                         kDefaultTenant, 2 * kDefaultSegmentSize, config);
+                         kDefaultTenant, 1024, config);
 
     ASSERT_FALSE(second_result.has_value());
     EXPECT_EQ(second_result.error(), ErrorCode::NO_AVAILABLE_HANDLE);

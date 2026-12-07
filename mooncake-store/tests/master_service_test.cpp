@@ -3269,6 +3269,66 @@ TEST_F(MasterServiceTest, PutStartPartialMemoryAllocationDoesNotArmEviction) {
     EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
 }
 
+TEST_F(MasterServiceTest, PutStartLargerThanAnySegmentDoesNotArmEviction) {
+    MasterServiceConfig service_config;
+    service_config.memory_allocator = BufferAllocatorType::OFFSET;
+    service_config.eviction_ratio = 0;
+    service_config.eviction_high_watermark_ratio = 1;
+    MasterService service(service_config);
+    const auto segment = PrepareSimpleSegment(service, "segment");
+    ReplicateConfig config;
+    config.replica_num = 1;
+
+    // Eviction cannot make room for a value larger than the segment.
+    auto oversized =
+        service.PutStart(segment.client_id, "oversized", TenantId::Default(),
+                         kDefaultSegmentSize + 1, config);
+    ASSERT_FALSE(oversized);
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, oversized.error());
+    EXPECT_FALSE(MasterServiceTestPeer::NeedMemEviction(service));
+
+    // A value that fits the segment still arms eviction when it is full.
+    ASSERT_TRUE(service.PutStart(segment.client_id, "fill", TenantId::Default(),
+                                 kDefaultSegmentSize, config));
+    ASSERT_TRUE(service.PutEnd(segment.client_id, "fill", TenantId::Default(),
+                               ReplicaType::MEMORY));
+    auto blocked = service.PutStart(segment.client_id, "blocked",
+                                    TenantId::Default(), 1024, config);
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, blocked.error());
+    EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
+}
+
+TEST_F(MasterServiceTest, PutStartThatFitsOneFullSegmentArmsEviction) {
+    MasterServiceConfig service_config;
+    service_config.memory_allocator = BufferAllocatorType::OFFSET;
+    service_config.eviction_ratio = 0;
+    service_config.eviction_high_watermark_ratio = 1;
+    MasterService service(service_config);
+    const auto large = PrepareSimpleSegment(service, "large");
+    PrepareSimpleSegment(service, "small",
+                         kDefaultSegmentBase + kDefaultSegmentSize,
+                         kDefaultSegmentSize / 2);
+    ReplicateConfig fill;
+    fill.replica_num = 1;
+    fill.preferred_segment = "large";
+    ASSERT_TRUE(service.PutStart(large.client_id, "fill", TenantId::Default(),
+                                 kDefaultSegmentSize, fill));
+    ASSERT_TRUE(service.PutEnd(large.client_id, "fill", TenantId::Default(),
+                               ReplicaType::MEMORY));
+
+    // Only the large segment can hold the value, and it is full. Evicting
+    // from it lets the put through with one replica.
+    ReplicateConfig config;
+    config.replica_num = 2;
+    auto result =
+        service.PutStart(large.client_id, "blocked", TenantId::Default(),
+                         kDefaultSegmentSize * 3 / 4, config);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(ErrorCode::NO_AVAILABLE_HANDLE, result.error());
+    EXPECT_TRUE(MasterServiceTestPeer::NeedMemEviction(service));
+}
+
 TEST_F(MasterServiceTest, PutStartPartialAllocationIsObservable) {
     std::unique_ptr<MasterService> service_(new MasterService());
 
