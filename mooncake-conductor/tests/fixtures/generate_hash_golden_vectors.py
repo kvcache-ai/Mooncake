@@ -316,7 +316,10 @@ def update_cbor_fixture() -> None:
         )
         legacy = [cbor_entry(block) for block in chain(*args, tagged=False)]
         expected = [
-            {key: entry[key] for key in ("digest", "projected_hex", "projected_decimal")}
+            {
+                key: entry[key]
+                for key in ("digest", "projected_hex", "projected_decimal")
+            }
             for entry in case["expected"]
         ]
         assert legacy == expected, f"legacy CBOR vectors changed: {case['name']}"
