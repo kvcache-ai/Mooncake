@@ -88,7 +88,8 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
             i < metadatas.size() ? metadatas[i].data_size : int64_t{0};
         tasks.push_back(OffloadTaskItem{.tenant_id = tenant_id.value(),
                                         .key = std::move(key),
-                                        .size = size});
+                                        .size = size,
+                                        .token = {}});
     }
     return tasks;
 }

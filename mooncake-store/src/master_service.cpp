@@ -2695,10 +2695,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         }
 
         if (!job.local_ssd_unregistered) {
-            auto capacity = local_ssd_manager_.UnregisterClient(job.client_id);
-            if (capacity && *capacity > 0) {
+            auto unregistered =
+                local_ssd_manager_.UnregisterClient(job.client_id);
+            if (unregistered && unregistered->reported_capacity > 0) {
                 MasterMetricManager::instance().dec_total_file_capacity(
-                    *capacity);
+                    unregistered->reported_capacity);
                 quota_recompute_needed = true;
             }
             job.local_ssd_unregistered = true;
@@ -8408,19 +8409,19 @@ auto MasterService::UnmountLocalDiskSegment(const UUID& client_id)
     // (the check refuses it). Without the exclusive lock a registration
     // admitted against the old one could land on a key the sweep had
     // already passed and survive as a stale owner.
-    std::optional<int64_t> reported_capacity;
+    std::optional<LocalSsdManager::UnregisteredClient> unregistered;
     {
         std::unique_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
-        reported_capacity = local_ssd_manager_.UnregisterClient(client_id);
+        unregistered = local_ssd_manager_.UnregisterClient(client_id);
     }
-    if (!reported_capacity) {
+    if (!unregistered) {
         // Idempotent, the same way MountLocalDiskSegment treats an
         // already-mounted segment as success.
         return {};
     }
-    if (*reported_capacity > 0) {
+    if (unregistered->reported_capacity > 0) {
         MasterMetricManager::instance().dec_total_file_capacity(
-            *reported_capacity);
+            unregistered->reported_capacity);
     }
 
     // Explicit unmount removes this owner's disk replicas even while its
@@ -8746,12 +8747,14 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
         }
         const int64_t size =
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
-        err = local_ssd_manager_.EnqueueOffload(
-            *client_id,
+        const auto queued = local_ssd_manager_.EnqueueOffload(
+            std::span<const UUID>(&*client_id, 1),
             OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
                             .key = object_id.user_key,
-                            .size = size},
-            offload_config_.offloading_queue_limit);
+                            .size = size,
+                            .token = {}},
+            {.pending_limit = offload_config_.offloading_queue_limit});
+        err = queued ? ErrorCode::OK : queued.error();
     }
     if (err == ErrorCode::SEGMENT_NOT_FOUND) {
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
