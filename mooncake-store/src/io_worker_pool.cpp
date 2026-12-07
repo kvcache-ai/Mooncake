@@ -78,7 +78,10 @@ class IoWorkerPool::Impl {
    public:
     ~Impl() { Shutdown(); }
 
-    void Start(size_t workers, std::string_view name_prefix) {
+    void Start(size_t workers, std::string_view name_prefix, Ready ready,
+               std::chrono::milliseconds backoff) {
+        ready_ = std::move(ready);
+        backoff_ = backoff;
         queues_.reserve(workers);
         workers_.reserve(workers);
         for (size_t i = 0; i < workers; ++i) {
@@ -154,18 +157,34 @@ class IoWorkerPool::Impl {
     }
 
    private:
-    static Result Run(const Node& node, bool stopped) {
-        if (stopped) {
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-        if (auto error = node.group->Error())
-            return tl::make_unexpected(*error);
+    Result Run(const Node& node, Queue& queue, bool stopped) {
         try {
-            return node.run();
+            while (!stopped) {
+                if (auto error = node.group->Error()) {
+                    return tl::make_unexpected(*error);
+                }
+                if (!ready_) return node.run();
+
+                const bool ready = ready_();
+                std::unique_lock lock(mutex_);
+                if (stopping_) break;
+                if (ready) {
+                    lock.unlock();
+                    if (auto error = node.group->Error()) {
+                        return tl::make_unexpected(*error);
+                    }
+                    return node.run();
+                }
+                // The gate covers the whole pool, so no later job is eligible
+                // to bypass this one while it is closed. Shutdown interrupts
+                // the wait and lets this job and its queued siblings settle.
+                stopped = queue.ready.wait_for(lock, backoff_,
+                                               [&] { return stopping_; });
+            }
         } catch (...) {
             return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
         }
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
     void Work(size_t index, const std::string& name) {
@@ -197,7 +216,7 @@ class IoWorkerPool::Impl {
             queue.jobs.pop_front();
             lock.unlock();
 
-            auto result = Run(node, stopped);
+            auto result = Run(node, queue, stopped);
             node.run = {};
             node.group->Finish(result);
         }
@@ -208,6 +227,8 @@ class IoWorkerPool::Impl {
     std::mutex shutdown_mutex_;
     std::vector<std::unique_ptr<Queue>> queues_;
     std::vector<std::thread> workers_;
+    Ready ready_;
+    std::chrono::milliseconds backoff_{0};
     bool stopping_ = false;
 };
 
@@ -223,11 +244,14 @@ IoWorkerPool::Result IoWorkerPool::TaskGroup::Wait() const {
 }
 
 tl::expected<std::unique_ptr<IoWorkerPool>, ErrorCode> IoWorkerPool::Create(
-    size_t workers, std::string_view worker_name_prefix) {
-    if (workers == 0) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    size_t workers, std::string_view worker_name_prefix, Ready ready,
+    std::chrono::milliseconds backoff) {
+    if (workers == 0 || backoff.count() <= 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     try {
         auto impl = std::make_unique<Impl>();
-        impl->Start(workers, worker_name_prefix);
+        impl->Start(workers, worker_name_prefix, std::move(ready), backoff);
         return std::make_unique<IoWorkerPool>(PrivateTag{}, std::move(impl));
     } catch (...) {
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);

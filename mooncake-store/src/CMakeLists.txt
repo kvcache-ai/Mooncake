@@ -9,6 +9,7 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     common/network.cpp
     thread_pool.cpp
     io_worker_pool.cpp
+    batch_io_scheduler.cpp
     etcd_helper.cpp
     uds_transport.cpp
     config/distributed_storage_config.cpp

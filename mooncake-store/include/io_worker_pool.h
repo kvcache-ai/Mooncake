@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -25,6 +26,7 @@ class IoWorkerPool {
     using Result = tl::expected<void, ErrorCode>;
     using Task = std::function<Result()>;
     using Complete = std::function<Result(Result)>;
+    using Ready = std::function<bool()>;
 
     struct Job {
         uint64_t affinity_key;
@@ -46,8 +48,11 @@ class IoWorkerPool {
         std::shared_ptr<State> state_;
     };
 
+    // The optional readiness gate applies to every job in this pool. A false
+    // result defers execution for the backoff interval, preserving FIFO.
     static tl::expected<std::unique_ptr<IoWorkerPool>, ErrorCode> Create(
-        size_t workers, std::string_view worker_name_prefix);
+        size_t workers, std::string_view worker_name_prefix, Ready ready = {},
+        std::chrono::milliseconds backoff = std::chrono::milliseconds(300));
 
     IoWorkerPool(PrivateTag, std::unique_ptr<Impl> impl) noexcept;
     ~IoWorkerPool();
