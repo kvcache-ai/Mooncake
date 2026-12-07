@@ -188,7 +188,8 @@ void __Allocator::reset() {
     insertNodeIntoBin(m_size, 0);
 }
 
-OffsetAllocation __Allocator::allocate(uint32 size) {
+OffsetAllocation __Allocator::allocate(uint32 size,
+                                       [[maybe_unused]] bool round_up) {
     // Out of allocations?
     if (m_freeOffset == m_max_capacity) {
         return OffsetAllocation(OffsetAllocation::NO_SPACE,
@@ -241,11 +242,11 @@ OffsetAllocation __Allocator::allocate(uint32 size) {
     // Modified in Mooncake project: Round up to bin size. Otherwise when this
     // node is freed, if it cannot be merged with neighbors, it will be inserted
     // to a smaller bin.
-#ifdef OFFSET_ALLOCATOR_NOT_ROUND_UP
     uint32 roundupSize = size;
-#else
-    // In default, round up to bin size.
-    uint32 roundupSize = SmallFloat::floatToUint(minBinIndex);
+#ifndef OFFSET_ALLOCATOR_NOT_ROUND_UP
+    if (round_up) {
+        roundupSize = SmallFloat::floatToUint(minBinIndex);
+    }
 #endif
     node.dataSize = roundupSize;
     node.used = true;
@@ -567,6 +568,16 @@ OffsetAllocator::OffsetAllocator(uint64_t base, size_t size,
 }
 
 std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
+    return allocateImpl(size, true);
+}
+
+std::optional<OffsetAllocationHandle> OffsetAllocator::allocateExact(
+    size_t size) {
+    return allocateImpl(size, false);
+}
+
+std::optional<OffsetAllocationHandle> OffsetAllocator::allocateImpl(
+    size_t size, bool round_up) {
     if (size == 0) {
         return std::nullopt;
     }
@@ -594,7 +605,7 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
         return std::nullopt;
     }
 
-    OffsetAllocation allocation = m_allocator->allocate(fake_size);
+    OffsetAllocation allocation = m_allocator->allocate(fake_size, round_up);
     if (allocation.isNoSpace()) {
         // A request can pass the conservative hint but still fail because
         // the allocator state changed concurrently. Tighten the hint after

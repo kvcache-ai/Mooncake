@@ -1137,6 +1137,32 @@ TEST_F(OffsetAllocatorTest, ExactCapacityAllocation) {
     EXPECT_FALSE(handle2.has_value());
 }
 
+TEST_F(OffsetAllocatorTest, ExactAllocationsKeepTheirUnroundedSize) {
+    constexpr uint32 capacity = 64 * 1024 * 1024;
+    constexpr uint32 batch_bytes = 5988352;
+    constexpr uint32 small_bytes = 256 * 1024;
+    auto allocator = OffsetAllocator::create(0, capacity);
+    ASSERT_GT(allocator->normalizedAllocationSize(batch_bytes), batch_bytes);
+
+    std::vector<OffsetAllocationHandle> batches;
+    for (size_t i = 0; i < 11; ++i) {
+        auto handle = allocator->allocateExact(batch_bytes);
+        ASSERT_TRUE(handle);
+        EXPECT_EQ(handle->address(), i * batch_bytes);
+        EXPECT_EQ(handle->size(), batch_bytes);
+        batches.push_back(std::move(*handle));
+    }
+    EXPECT_FALSE(allocator->allocateExact(batch_bytes));
+    EXPECT_EQ(allocator->storageReport().totalFreeSpace,
+              capacity - 11 * batch_bytes);
+    auto small = allocator->allocateExact(small_bytes);
+    ASSERT_TRUE(small);
+    EXPECT_EQ(small->address(), 11 * batch_bytes);
+    small.reset();
+    batches.clear();
+    EXPECT_EQ(allocator->storageReport().totalFreeSpace, capacity);
+}
+
 // Test allocation slightly larger than capacity
 TEST_F(OffsetAllocatorTest, OversizeAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB

@@ -159,6 +159,11 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     [[nodiscard]]
     std::optional<OffsetAllocationHandle> allocate(size_t size);
 
+    // Consume only the requested allocation quanta when the size-bin search
+    // finds a contiguous region.
+    [[nodiscard]] std::optional<OffsetAllocationHandle> allocateExact(
+        size_t size);
+
     // ===== Recovery helpers =====
 
     template <typename Func>
@@ -200,6 +205,8 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
 
    private:
     friend class OffsetAllocationHandle;
+    std::optional<OffsetAllocationHandle> allocateImpl(size_t size,
+                                                       bool round_up);
 
     // Internal method for Handle to free allocation (thread-safe)
     void freeAllocation(const OffsetAllocation& allocation, uint64_t size);
@@ -247,7 +254,7 @@ class __Allocator {
     ~__Allocator() = default;
     void reset();
 
-    OffsetAllocation allocate(uint32 size);
+    OffsetAllocation allocate(uint32 size, bool round_up = true);
     // Returns the size of the newly merged free region, or zero if allocator
     // metadata capacity still prevents another allocation.
     uint32 free(OffsetAllocation allocation);

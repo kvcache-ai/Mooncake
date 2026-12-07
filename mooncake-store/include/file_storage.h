@@ -326,7 +326,13 @@ class FileStorage {
         const std::vector<std::string>& evicted_keys);
 
     tl::expected<void, ErrorCode> BatchLoad(
-        std::unordered_map<std::string, Slice>& batch_object);
+        std::unordered_map<std::string, Slice>& batch_object,
+        BucketStorageBackend* bucket = nullptr,
+        const BucketStorageBackend::ReserveReadStaging& reserve = {});
+
+    tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadCoalescedBatch(
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        BucketStorageBackend& bucket);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans);
@@ -415,6 +421,7 @@ class FileStorage {
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
+    std::mutex bucket_uring_staging_mutex_;
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
     // which the destructor must unregister before the buffer is freed.
     bool uring_buffer_registered_ = false;
