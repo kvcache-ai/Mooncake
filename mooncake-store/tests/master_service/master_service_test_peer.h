@@ -1,7 +1,12 @@
 #pragma once
 
+#include <chrono>
+#include <shared_mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "client_session/client_session_registry_test_peer.h"
 #include "master_service.h"
 
 namespace mooncake::test {
@@ -65,7 +70,39 @@ class MasterServiceTestPeer {
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
 
+    // The expiry sweep of every namespace and of the replicas whose release
+    // was deferred, as of `now`, as an eviction round runs it.
+    void DiscardExpiredForTesting(std::chrono::system_clock::time_point now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        service_.VisitNamespaces([&](const TenantId&, metadata::Namespace& ns) {
+            service_.DiscardExpiredProcessingReplicas(ns, now);
+        });
+        service_.ReleaseExpiredDiscardedReplicas(now);
+    }
+    // The keys `tenant_id`'s eviction index has due at `now`, in the order a
+    // walk meets them.
+    std::vector<std::string> DueEvictionKeysForTesting(
+        const TenantId& tenant_id, std::chrono::system_clock::time_point now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        std::vector<std::string> keys;
+        const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
+        if (ns == nullptr) {
+            return keys;
+        }
+        const auto cursor = ns->eviction_index().Scan(now);
+        while (const auto entry = cursor->Next()) {
+            keys.insert(keys.end(), entry->keys.begin(), entry->keys.end());
+        }
+        return keys;
+    }
+
     void RunDfsEvictionForTesting();
+
+    void ConfigureKvcsCapacityForTesting(
+        std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
+        double high_watermark, double low_watermark);
+
+    void RefreshKvcsDfsUsageForTesting();
 
     // Queue one segment through the private HTTP metadata cleanup path, as the
     // client monitor does when a client times out.
@@ -130,18 +167,19 @@ class MasterServiceTestPeer {
         return service.batch_oplog_storage_;
     }
 
-    static auto& ClientLivenessRecords(MasterService& service) {
-        return service.client_liveness_records_;
+    static auto& ClientSessions(MasterService& service) {
+        return service.client_sessions_;
     }
-    static const auto& ClientLivenessRecords(const MasterService& service) {
-        return service.client_liveness_records_;
+    static const auto& ClientSessions(const MasterService& service) {
+        return service.client_sessions_;
     }
-
-    static auto& ClientMutex(MasterService& service) {
-        return service.client_mutex_;
+    // Registry membership by client, not a frozen copy of session state.
+    static auto ClientSessionRecords(const MasterService& service) {
+        return ClientSessionRegistryTestPeer::SnapshotRecords(
+            service.client_sessions_);
     }
-    static const auto& ClientMutex(const MasterService& service) {
-        return service.client_mutex_;
+    static auto& ClientOffboarding(MasterService& service) {
+        return service.client_offboarding_worker_;
     }
 
     static auto& DynamicReplicationWindows(MasterService& service) {
@@ -172,6 +210,17 @@ class MasterServiceTestPeer {
     }
     static const auto& EnableDfs(const MasterService& service) {
         return service.enable_dfs_;
+    }
+
+    static auto& DfsAllocator(MasterService& service) {
+        return service.dfs_allocator_;
+    }
+    static const auto& DfsAllocator(const MasterService& service) {
+        return service.dfs_allocator_;
+    }
+
+    static bool UsesKvcs(const MasterService& service) {
+        return service.use_kvcs_;
     }
 
     static auto& EnableOplog(MasterService& service) {
@@ -332,6 +381,29 @@ class MasterServiceTestPeer {
         return service.task_manager_;
     }
 
+    static void StopDrainDispatchForTesting(MasterService& service) {
+        service.job_dispatch_running_ = false;
+        service.job_dispatch_thread_.join();
+    }
+
+    static void RunDrainRoundForTesting(MasterService& service) {
+        service.ProcessDrainJobs();
+    }
+
+    static std::unique_lock<std::mutex> LockDrainJobForTesting(
+        MasterService& service, const UUID& job_id) {
+        std::shared_ptr<MasterService::DrainJob> job;
+        {
+            std::lock_guard<std::mutex> lock(service.job_mutex_);
+            auto it = service.drain_jobs_.find(job_id);
+            if (it == service.drain_jobs_.end()) {
+                return {};
+            }
+            job = it->second;
+        }
+        return std::unique_lock<std::mutex>(job->mutex);
+    }
+
     static auto& TenantQuotaPolicyMutex(MasterService& service) {
         return service.tenant_quota_policy_->manager_.policy_mutex_;
     }
@@ -416,11 +488,6 @@ class MasterServiceTestPeer {
 
     void ClearInvalidHandles() { service_.ClearInvalidHandles(); }
 
-    void ClearInvalidHandles(
-        const std::unordered_set<UUID, boost::hash<UUID>>& retaining_clients) {
-        service_.ClearInvalidHandles(retaining_clients);
-    }
-
     void DiscardExpiredProcessingReplicas(
         const TenantId& tenant_id,
         const std::chrono::system_clock::time_point& now) {
@@ -452,11 +519,11 @@ class MasterServiceTestPeer {
     }
 
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr) {
         return service_.EraseReplicasWithCacheTotalAccounting(
-            metadata, pred_fn, erased_replica_ids);
+            accessor, pred_fn, erased_replica_ids);
     }
 
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
@@ -486,7 +553,8 @@ class MasterServiceTestPeer {
 
     std::shared_ptr<ClientLivenessRecord> FindClientRecord(
         const UUID& client_id) const {
-        return service_.FindClientRecord(client_id);
+        return ClientSessionRegistryTestPeer::Find(service_.client_sessions_,
+                                                   client_id);
     }
 
     // Resolves the namespace, creating it through the table's factory on first
@@ -504,16 +572,6 @@ class MasterServiceTestPeer {
 
     bool IsReplicaReadable(const Replica& replica) const {
         return service_.IsReplicaReadable(replica);
-    }
-
-    static std::vector<std::string> KvMediaForMetadata(
-        const ObjectMetadata& metadata) {
-        return MasterService::KvMediaForMetadata(metadata);
-    }
-
-    static std::vector<std::string> KvMediaForRemoval(
-        const ObjectMetadata& metadata) {
-        return MasterService::KvMediaForRemoval(metadata);
     }
 
     void LoadTenantQuotaPoliciesFromStoreOrThrow() {
@@ -552,6 +610,13 @@ class MasterServiceTestPeer {
                                                bool record_candidate = true) {
         return service_.TryPushPromotionQueue(object_id, record_candidate);
     }
+
+    // Drives ReMountSegment's Phase 1 (shared prepare), Phase 2 (lock-free
+    // import), optional callback, and Phase 3 (exclusive commit) synchronously
+    // so tests can deterministically interleave work between import and commit.
+    tl::expected<void, ErrorCode> RunTwoPhaseRemountForTesting(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        const std::function<void()>& after_import_before_commit);
 
    private:
     MasterService& service_;

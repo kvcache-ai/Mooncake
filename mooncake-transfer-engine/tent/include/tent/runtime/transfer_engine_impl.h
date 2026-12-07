@@ -99,6 +99,14 @@ struct TaskInfo {
     std::chrono::steady_clock::time_point attempt_post_time{};
     TransportType attempt_type{UNSPEC};
     bool attempt_active{false};
+#if TENT_METRICS_ENABLED
+    // Pairing tokens for lossless accounting. A token is set only when the
+    // corresponding start was recorded, and is consumed before the terminal
+    // observation so runtime enable/disable transitions cannot create an
+    // unmatched start or finish.
+    bool logical_observability_active{false};
+    bool attempt_observability_active{false};
+#endif
     // Failure attribution for tent_task_failures_total (first failure wins):
     // -1 = none, 0 = submit-stage, 1 = poll-stage. Set where the failure
     // originates and never overwritten, so a poll-observed failure stays
@@ -134,7 +142,12 @@ struct TaskInfo {
           attempt_post_time(other.attempt_post_time),
           attempt_type(other.attempt_type),
           attempt_active(other.attempt_active),
-          failure_stage(other.failure_stage) {}
+#if TENT_METRICS_ENABLED
+          logical_observability_active(other.logical_observability_active),
+          attempt_observability_active(other.attempt_observability_active),
+#endif
+          failure_stage(other.failure_stage) {
+    }
 
     TaskInfo(TaskInfo&& other) noexcept
         : type(other.type),
@@ -160,7 +173,12 @@ struct TaskInfo {
           attempt_post_time(other.attempt_post_time),
           attempt_type(other.attempt_type),
           attempt_active(other.attempt_active),
-          failure_stage(other.failure_stage) {}
+#if TENT_METRICS_ENABLED
+          logical_observability_active(other.logical_observability_active),
+          attempt_observability_active(other.attempt_observability_active),
+#endif
+          failure_stage(other.failure_stage) {
+    }
 
     TaskInfo& operator=(const TaskInfo& other) {
         if (this != &other) {
@@ -189,6 +207,10 @@ struct TaskInfo {
             attempt_post_time = other.attempt_post_time;
             attempt_type = other.attempt_type;
             attempt_active = other.attempt_active;
+#if TENT_METRICS_ENABLED
+            logical_observability_active = other.logical_observability_active;
+            attempt_observability_active = other.attempt_observability_active;
+#endif
             failure_stage = other.failure_stage;
         }
         return *this;
@@ -221,6 +243,10 @@ struct TaskInfo {
             attempt_post_time = other.attempt_post_time;
             attempt_type = other.attempt_type;
             attempt_active = other.attempt_active;
+#if TENT_METRICS_ENABLED
+            logical_observability_active = other.logical_observability_active;
+            attempt_observability_active = other.attempt_observability_active;
+#endif
             failure_stage = other.failure_stage;
         }
         return *this;
@@ -276,6 +302,11 @@ class TransferEngineImpl {
                                bool internal);
 
     Status freeLocalMemory(void* addr);
+
+    Status mapRemoteMemory(SegmentID peer, void* gva, size_t size,
+                           TransportType type);
+
+    Status unmapRemoteMemory(SegmentID peer, void* gva, TransportType type);
 
     Status registerLocalMemory(void* addr, size_t size,
                                Permission permission = kGlobalReadWrite);
@@ -342,7 +373,11 @@ class TransferEngineImpl {
 
     Status waitTransferCompletion(BatchID batch_id);
 
-    Status transferSync(const std::vector<Request>& request_list);
+    Status waitTransfer(BatchID batch_id,
+                        std::vector<TransferStatus>* status_list = nullptr,
+                        uint64_t timeout_ms = 0);
+
+    Status submitAndWaitTransfer(const std::vector<Request>& request_list);
 
     uint64_t lockStageBuffer(const std::string& location);
 
@@ -366,6 +401,10 @@ class TransferEngineImpl {
             return Status::InvalidArgument(
                 "Runtime config snapshot must not be null" LOC_MARK);
         }
+        // No gpu_wait guard is needed here: enable_runtime_queue is
+        // bootstrap-only (see classifyConfigPath), so a runtime generation can
+        // never carry it and deferred dispatch cannot be turned on after
+        // construct() validated the sync mode against it.
         std::atomic_store_explicit(&runtime_config_snapshot_,
                                    std::move(snapshot),
                                    std::memory_order_release);
@@ -398,6 +437,8 @@ class TransferEngineImpl {
     void notifyBatchMaybeReady(BatchID batch_id,
                                bool poll_until_terminal = false);
 
+    bool supportsParallelBatchSubmit(SegmentID peer) const;
+
    private:
     friend class ProgressWorker;
 
@@ -412,18 +453,18 @@ class TransferEngineImpl {
     SelectionResult getTransportType(const Request& request,
                                      int transport_index = 0);
 
-    // One selection pass behind getTransportType(). `allow_xpu_direct` lets a
-    // dma-buf-registered XPU buffer route directly over RDMA (see
-    // xpuDirectRdmaReady); when false every XPU side is host-staged for the
-    // network transports. `allow_xpu_ipc` additionally offers XpuTransport,
-    // unstaged, for a same-host peer's XPU buffer that may be IPC-mapped (see
-    // xpuIpcCandidate); the mapping is made only if XPU is selected, and the
-    // pass is redone without IPC if that fails. `xpu_direct`, if given,
+    // One selection pass behind getTransportType(). `allow_device_direct` lets
+    // dma-buf-registered XPU or MLU buffers route directly over RDMA (see
+    // deviceDirectRdmaReady); when false device buffers are host-staged for the
+    // network transports. `allow_local_ipc` additionally offers XPU or MLU,
+    // unstaged, for a same-host peer buffer that may be IPC-mapped. The
+    // mapping is made only if that transport is selected, and the
+    // pass is redone without IPC if that fails. `device_direct`, if given,
     // reports whether this pass planned the network transports unstaged, so
     // the caller can retry staged when it yields no transport.
     SelectionResult planTransport(const Request& request, int transport_index,
-                                  bool allow_xpu_direct, bool allow_xpu_ipc,
-                                  bool* xpu_direct);
+                                  bool allow_device_direct,
+                                  bool allow_local_ipc, bool* device_direct);
 
     std::vector<TransportType> getSupportedTransports(
         TransportType request_type);
@@ -478,9 +519,11 @@ class TransferEngineImpl {
 
     Status prepareSubmit(Batch* batch, const std::vector<Request>& request_list,
                          PreparedSubmit& prepared,
+                         const std::unordered_set<SegmentID>& unreachable,
                          bool require_post_submit_cancellation = false);
 
-    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared);
+    Status commitPreparedSubmit(Batch* batch, const PreparedSubmit& prepared,
+                                QueueOwnerKind owner_kind);
 
     void attachProgressNotifier(Batch* batch, Transport::SubBatchRef sub_batch);
 
@@ -516,6 +559,30 @@ class TransferEngineImpl {
 
     Status cancelQueuedOwner(QueueOwnerId owner_id);
 
+    // Cancels the batch's owners that are still waiting in the admission queue
+    // and does not refill the dispatch window per owner: a refill in the middle
+    // of this loop could start another owner of the same batch. Owners that are
+    // already in the dispatch window are left for the caller to cancel in
+    // flight.
+    Status cancelQueuedOwners(BatchID batch_id);
+
+    // One node per bounded waitTransfer, living on that call's stack. Refill
+    // walks bounded_waits_ instead of every queued owner. The node stays
+    // linked until its own wait returns.
+    struct BoundedWait {
+        BoundedWait* next = nullptr;
+        BatchID batch_id = 0;
+        std::chrono::steady_clock::time_point deadline{};
+        bool linked = false;
+
+        BoundedWait() = default;
+        BoundedWait(const BoundedWait&) = delete;
+        BoundedWait& operator=(const BoundedWait&) = delete;
+    };
+
+    void linkBoundedWait(BoundedWait& wait);
+    void unlinkBoundedWait(BoundedWait& wait);
+
     Status retireQueueForBatch(Batch* batch);
 
     Status pollTaskStatus(Batch* batch, size_t task_id,
@@ -534,6 +601,11 @@ class TransferEngineImpl {
     // Verify that req.transport_hint is usable for this request
     Status validateTransportHint(const Request& req, size_t request_index);
 
+    // False when req carries a producer_event that the route (a concrete
+    // transport, or a staged route) would not order the copy after.
+    bool producerEventHonored(const Request& req, TransportType type,
+                              bool staging) const;
+
     Status loadTransports();
 
     // Control-plane delivery used by sendNotification() once every loaded
@@ -542,16 +614,17 @@ class TransferEngineImpl {
     Status sendNotificationViaRpc(SegmentID target_id,
                                   const Notification& notifi);
 
-    void findStagingPolicy(const Request& req,
-                           std::vector<std::string>& policy);
+    void findStagingPolicy(const Request& req, std::vector<std::string>& policy,
+                           bool allow_device_direct = true);
 
-    // True when a request touching Intel XPU memory can go over RDMA without
+    // True when a request touching XPU or MLU memory can go over RDMA without
     // host staging: the RDMA transport advertises the device capability the
     // memory-type pair needs, and every buffer involved was registered on RDMA
-    // (an XPU buffer only carries RDMA when its dma-buf registration
+    // (a device buffer only carries RDMA when its dma-buf registration
     // succeeded). `remote_entry` is the remote buffer the request targets.
-    bool xpuDirectRdmaReady(const Request& req, const BufferDesc* remote_entry,
-                            MemoryType local_mtype, MemoryType remote_mtype);
+    bool deviceDirectRdmaReady(const Request& req,
+                               const BufferDesc* remote_entry,
+                               MemoryType local_mtype, MemoryType remote_mtype);
 
     // True when the XPU buffer `remote_entry` of segment `desc` is on this
     // host and publishes a Level Zero IPC handle XpuTransport may map, so
@@ -567,6 +640,11 @@ class TransferEngineImpl {
     bool xpuIpcReady(const Request& req, const SegmentDesc* desc,
                      const BufferDesc* remote_entry);
 
+    bool mluIpcCandidate(const Request& req, const SegmentDesc* desc,
+                         const BufferDesc* remote_entry);
+    bool mluIpcReady(const Request& req, const SegmentDesc* desc,
+                     const BufferDesc* remote_entry);
+
     Status maybeFireSubmitHooks(Batch* batch, bool check = true);
 
     void addSubmitHook(Batch* batch, size_t start_task_id,
@@ -576,6 +654,8 @@ class TransferEngineImpl {
     void recordTaskCompletionMetrics(TaskInfo& task,
                                      TransferStatusEnum prev_status,
                                      TransferStatusEnum new_status);
+
+    void startLogicalRequestObservability(TaskInfo& task);
 
     void startTransportAttempt(TaskInfo& task, TransportType type,
                                std::chrono::steady_clock::time_point post_time);
@@ -620,11 +700,13 @@ class TransferEngineImpl {
         std::vector<size_t> public_task_ids;
         size_t byte_charge{0};
         bool in_dispatch_window{false};
+        bool unreachable{false};
     };
 
    private:
     std::shared_ptr<Config> conf_;
     HpTcpTransportConfig hp_tcp_transport_config_;
+    MnnvlConfig mnnvl_config_;
     std::shared_ptr<ControlService> metadata_;
     std::shared_ptr<Topology> topology_;
     std::unique_ptr<TransportSelector> transport_selector_;
@@ -663,6 +745,10 @@ class TransferEngineImpl {
     // freelist, and ProgressWorker. Recursive because freeBatch ->
     // lazyFreeBatch -> getTransferStatus can re-enter. See issue #2116.
     std::recursive_mutex progress_mutex_;
+    // Stack nodes of in-flight bounded waits. Guarded by progress_mutex_.
+    // Null unless some waitTransfer has a finite deadline, so refill skips
+    // the expiry check on the poll hot path.
+    BoundedWait* bounded_waits_ = nullptr;
     // Guarded by progress_mutex_. Emptied (abandoned on purpose) at the end of
     // deconstruct(), after the transports have been destroyed.
     DeferredStageTeardown deferred_stage_teardown_;
@@ -673,8 +759,8 @@ class TransferEngineImpl {
     // independent batches do not serialize.
     //
     // Exception: enable_runtime_queue=true keeps those paths on
-    // progress_mutex_ because queued_owners_ / dispatch window are
-    // engine-global. The runtime queue is off by default.
+    // progress_mutex_ because queued_owners_ / dispatch window /
+    // bounded_waits_ are engine-global. The runtime queue is off by default.
     //
     // The batch registry (alive / active membership) lives INSIDE the same
     // shard: membership changes and lookups are O(1) set ops taken while
@@ -693,8 +779,16 @@ class TransferEngineImpl {
         std::unordered_set<BatchID> alive_batches;
     };
     BatchShard& batchShard(BatchID batch_id) {
-        return batch_shards_[reinterpret_cast<uintptr_t>(batch_id) %
-                             kBatchLockShards];
+        // Batches come from a slab in sizeof(Batch) steps, so the low address
+        // bits take only a few values. Mix all bits (MurmurHash3 fmix64) so
+        // batches spread over every shard.
+        uint64_t key = batch_id;
+        key ^= key >> 33;
+        key *= 0xff51afd7ed558ccdULL;
+        key ^= key >> 33;
+        key *= 0xc4ceb9fe1a85ec53ULL;
+        key ^= key >> 33;
+        return batch_shards_[key % kBatchLockShards];
     }
     std::recursive_mutex& batchShardMutex(BatchID batch_id) {
         return batchShard(batch_id).mtx;

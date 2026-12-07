@@ -620,6 +620,44 @@ In the example above:
 - Source overflow is checked against the source object's size.
 - Full-object `get_into()` and ranged `get_into_ranges()` are different APIs; use `get_into()` when you want the whole object into one buffer.
 
+Gather endpoints are discovered through a separate, expiring Store RPC directory.
+Owners refresh their entries on existing heartbeats; readers cache discoveries.
+This does not change segment/object descriptors, allocator metadata, or snapshots.
+Missing entries or unsupported directory RPCs fall back to scatter.
+
+**Automatic gather/scatter selection:** for remote CPU memory replicas on
+classic RDMA Store owners, the Store can pack many small source fragments
+into registered chunks and pipeline ordinary Transfer Engine WRITEs into a
+contiguous destination. The API and per-fragment results remain unchanged.
+
+Selection is per owner and destination buffer, including ranges from multiple
+keys ordered by destination offset. The initial policy requires at least 256
+source runs, fragments of at most 1 KiB, at least 64 KiB total payload, and a
+contiguous, non-overlapping destination. Requests are bounded to 131,072 ranges
+and 512 MiB per gather operation. Small requests, large fragments, destination
+gaps, local-copy/shared-memory proxy paths, TCP, TENT, mixed-protocol destinations,
+and owners without the capability use existing paths. TCP gathering is disabled
+because a failed sender cannot fence writes still pending at the receiver. Set `MC_STORE_GATHER_READ=0` on the reader to disable gather selection.
+This switch does not change buffer registration, allowing direct comparisons.
+
+Store output buffers registered on supported classic RDMA transports are published
+for remote access because gather uses owner-initiated WRITEs. Callers must keep
+buffers and registrations alive until the synchronous read returns, and must
+establish GPU visibility before consuming RDMA-written GPU data. Ordinary reads
+retain lease renewal during discovery, connection/session setup, and transfer
+completion across all owners; snapshot reads do not renew or change the selected
+snapshot. An owner rejection before any write can fall back to scatter. If a
+later chunk fails, fully completed fragments retain their successful results;
+fragments overlapping failed or unproven chunks return errors after all writes
+drain. Submitted data failures do not fall back or replay writes.
+Idle sessions may be retired when the owner's session table is full; retired
+sessions fall back safely, and readers replace retired connections. Fencing
+identifies the service instance so session retirement cannot hide an owner restart.
+After a control-connection failure, the reader fences the original operation
+before returning; it does not replay writes. If the original owner/session
+cannot be reached, the read remains pending rather than allowing unsafe buffer
+reuse. Automatic recovery from a lost owner process is not provided.
+
 **Current limitation:** true ranged items currently require the selected source replica to be memory-backed. Whole-object reads still follow the normal full-read path, but partial reads through `get_into_ranges()` do not support non-memory replicas.
 
 ---
@@ -710,7 +748,7 @@ therefore become ordinary cache after recovery or Standby promotion.
 #### with_hard_pin
 **Type:** `bool`
 **Default:** `False`
-**Description:** Enables hard pinning for the stored object. Hard pinned objects will not be evicted. This grants user to manually control the life time of stored objects.
+**Description:** Enables hard pinning for the stored object. Hard pinned objects will not be evicted. This grants user to manually control the life time of stored objects. An explicit drain job can move its replicas to other segments while preserving the hard pin.
 
 ```python
 config = ReplicateConfig()
@@ -778,6 +816,35 @@ Old RPC readers can ignore the compatible extension, but do not persist or
 publish session tags. Upgrade the Store client and Master to enable attribution.
 A storage node's disk scan alone cannot reconstruct metadata tags after all
 Master metadata is lost; preserve the metadata recovery artifacts as well.
+
+#### residency_affinity_ids
+**Type:** `Optional[List[str]]`
+**Default:** `None`
+
+Optional opaque per-key residency affinity metadata. Supply one entry per input
+key, including one entry for a single-key write. An empty string records no
+affinity; an empty list is invalid for a nonempty write. Batch splitting and
+retry subsets preserve the IDs in key order.
+
+```python
+config = ReplicateConfig()
+config.residency_affinity_ids = ["tensor-a", "tensor-a", ""]
+store.put_batch(["key-a", "key-b", "key-c"], [b"a", b"b", b"c"], config)
+config.residency_affinity_ids = None
+```
+
+Upsert preserves an existing object's affinity when the field is omitted,
+including when storage is reallocated. An explicitly different ID is rejected;
+remove and recreate the object to change its affinity. Duplicate Put leaves
+the existing metadata unchanged.
+
+Affinity survives metadata OpLog replay, snapshots, and standby promotion.
+Persisted object metadata appends affinity after the existing session and
+checksum extensions. Old records default to empty affinity, and old readers
+can ignore the new field.
+Upgrade clients and Masters together to retain affinity throughout recovery.
+This field only records metadata: it does not enable migration, change placement
+or eviction policy, or alter the weight metadata snapshot schema.
 
 #### group_ids
 **Type:** `List[str] | None`
@@ -1739,6 +1806,57 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 
 ---
 
+#### create_key_prober()
+Prepare existence checks for keys built from block hashes, such as the
+per-block keys of a prefix-cache lookup. The keys are built in C++ with the
+GIL released, so a lookup of tens of thousands of keys does not create one
+Python string per key or hold the caller's GIL while doing so.
+
+```python
+def create_key_prober(self, groups: List[List[str]], hash_len: int) -> KeyProber
+```
+
+**Parameters:**
+- `groups` (List[List[str]]): Key templates per group. Each template contains
+  `{hash}` exactly once; it is replaced by the lowercase hex of a hash.
+- `hash_len` (int): Length in bytes of each hash.
+
+The prober reads the Store's client on each call: after `close()` its calls
+return -1 for every key.
+
+#### KeyProber.is_exist() / KeyProber.probe()
+
+```python
+def is_exist(self, hashes, indices=None, options=ExistOptions()) -> List[bytes]
+def probe(self, hashes, indices=None, policy="none", candidate_size=1) -> List[bytes]
+```
+
+**Parameters:**
+- `hashes` (buffer): `hash_len`-byte hashes back to back (e.g. `bytes`).
+- `indices` (optional): one 1-D int64 array or sequence of ints per group,
+  the hashes the group probes. `None` probes every hash in every group.
+- `options`: as for `batch_is_exist()`.
+- `policy`, `candidate_size`: as for `batch_probe_key()`, applied to all keys
+  in result order.
+
+**Returns:** one `bytes` object per group, one signed byte per key ordered by
+hash index, then template: 1=exists, 0=missing, -1=error. `is_exist()` has
+the semantics of `batch_is_exist()` and `probe()` those of `batch_probe_key()`.
+
+**Example:**
+```python
+prober = store.create_key_prober(
+    groups=[["model@g0@tp0@{hash}", "model@g0@tp1@{hash}"],
+            ["{hash}_0_k", "{hash}_0_v"]],
+    hash_len=32,
+)
+hashes = b"".join(block_hashes)
+g0, g1 = prober.is_exist(hashes, indices=[np.arange(8), np.array([6, 7])])
+g0 = np.frombuffer(g0, dtype=np.int8).reshape(-1, 2)  # one row per hash
+```
+
+---
+
 #### get_size()
 Get the size of a stored object in bytes.
 
@@ -1869,8 +1987,8 @@ def init_all(self, protocol: str, device_name: str, mount_segment_size: int = 16
 ---
 
 #### mount_segment()
-Mount a local file or shared-memory region as one or more Mooncake store
-segments.
+Mount a local file or shared-memory region, or a buffer the caller allocated,
+as one or more Mooncake store segments.
 
 ```python
 def mount_segment(
@@ -1881,13 +1999,26 @@ def mount_segment(
     protocol: str = "tcp",
     location: str = "",
 ) -> dict
+
+def mount_segment(
+    self,
+    buffer_ptr: int,
+    size: int,
+    protocol: str,
+    location: str = "",
+) -> dict
 ```
 
 **Parameters:**
 - `path` (str): File or shared-memory path to map and mount.
+- `buffer_ptr` (int): Address of a buffer the caller allocated and keeps
+  owning, such as device memory an inference engine lends to the pool. Keep it
+  allocated until `unmount_segment()` returns for every returned segment id.
 - `size` (int): Number of bytes to mount.
 - `offset` (int, optional): File offset in bytes. Defaults to `0`.
-- `protocol` (str, optional): Transfer protocol. Defaults to `"tcp"`.
+- `protocol` (str): Transfer protocol. Defaults to `"tcp"` for a path.
+  Protocols with a registration limit (`efa`, `cxi`) split the region into
+  several segments.
 - `location` (str, optional): Device or locality hint. Defaults to an empty
   string.
 
@@ -1935,7 +2066,9 @@ def unmount_segment(
 - `grace_period_seconds` (int, optional): Grace period before the segment is
   fully unmounted. Defaults to `0`, which keeps the existing immediate unmount
   behavior. During a positive grace period, the segment remains readable but no
-  longer accepts new allocations.
+  longer accepts new allocations. Segments mounted from a caller-owned buffer
+  reject a positive grace period, because the caller would free the buffer
+  while it can still be read.
 
 **Returns:**
 - `int`: Status code (0 = success, non-zero = error code)
@@ -2075,14 +2208,14 @@ for desc in descriptors:
 Get descriptors of replicas for a tuple of keys.
 
 ```python
-def batch_get_replica_desc(self, keys: List[str]) -> Dict[str, List[Replica::Descriptor]]
+def batch_get_replica_desc(self, keys: List[str]) -> Dict[str | bytes, List[Replica::Descriptor]]
 ```
 
 **Parameters:**
 - `keys` (List[str]): List of mooncake store keys
 
 **Returns:**
-- `Dict[str, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors
+- `Dict[str | bytes, List[Replica::Descriptor]]`: Dictionary mapping keys to their list of replica descriptors. A key that is valid UTF-8 is `str`; any other key is `bytes`.
 
 **Example:**
 ```python
@@ -2255,6 +2388,34 @@ while tasks:
 print("All tasks completed")
 store.close()
 ```
+
+---
+
+(python-timed-drain-job)=
+#### create_drain_job()
+
+Start draining mounted memory segments using an initialized
+`MooncakeDistributedStore` with the C++ backend. A positive `timeout_ms`
+sets a deadline in milliseconds from job creation. The default of `0`
+creates a job with no deadline.
+
+The following example creates a job with a 30-second deadline.
+
+```python
+job_id, error_code = store.create_drain_job(
+    segments=["segment_0"],
+    target_segments=["segment_1"],
+    timeout_ms=30_000,
+)
+if error_code != 0:
+    raise RuntimeError(f"Failed to create drain job ({error_code})")
+```
+
+Poll `store.query_drain_job(job_id)` for `(job, error_code)`. When
+`error_code` is `0`, read `job.status`. A job that reaches its deadline
+enters `JobStatus.CANCELING` and reaches `JobStatus.TIMED_OUT` after in-flight
+tasks and their cleanup finish. Unfinished source segments stay `DRAINING`
+so a new job can resume draining them.
 
 ---
 
@@ -3152,10 +3313,11 @@ are read into request-scoped host staging and then scattered to host or device
 destinations; for device destinations, staging first uses the fixed-capacity
 pinned restore arena configured by `MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES`
 and falls back to the regular client buffer allocator if it is unavailable or
-exhausted. LOCAL_DISK replicas are restored on the owner via the offload RPC
-and then scatter object-byte ranges into already `register_buffer`'d
-destinations (the reader does not need a setup local buffer). DISK replicas
-`BatchGet` into a temporary host buffer and scatter by `src_offset`. If a key
+exhausted. LOCAL_DISK replicas restore only the requested byte window on the
+owner via the offload RPC and then scatter that window into already
+`register_buffer`'d destinations (the reader does not need a setup local
+buffer). DISK and DFS replicas read that same window into a temporary host
+buffer and scatter it. If a key
 has no complete MEMORY, DFS, LOCAL_DISK, or DISK replica — for example because
 it has only NOF replicas — `batch_get_session_start` returns
 `INVALID_REPLICA` for that key and does not open a session. Put sessions
@@ -3165,7 +3327,9 @@ reserve object space via Master `BatchPutStart` and finalize with
 Put sessions write MEMORY replicas only. `nof_replica_num > 0` is accepted only for
 flexible dual-replica configs (`replica_num == 1` and `nof_replica_num == 1`), where
 `batch_put_session_end` finalizes MEMORY and revokes the unused NoF reservation.
-Reliable multi-replica NoF configs are rejected at session start. `end` / `revoke`
+Reliable multi-replica NoF configs are rejected at session start. DFS configs
+(`dfs_replica_num > 0`, including DFS-only) are also rejected at session start with
+`INVALID_PARAMS`; use `put` / `batch_put_from` for DFS placement. `end` / `revoke`
 seal the session (no further range writes) and wait for in-flight range transfers
 before talking to Master.
 

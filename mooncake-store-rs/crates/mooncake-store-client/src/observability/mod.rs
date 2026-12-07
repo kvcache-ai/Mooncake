@@ -72,18 +72,26 @@ pub struct OperationTracker {
 
 impl OperationTracker {
     pub fn new(operation: &'static str) -> Self {
+        Self::with_profiling_span(operation, ProfilingSpan::start(operation))
+    }
+
+    pub(crate) fn new_detached(
+        operation: &'static str,
+        parent: Option<&profiling::ProfilingFrame>,
+    ) -> Self {
+        Self::with_profiling_span(operation, ProfilingSpan::start_detached(operation, parent))
+    }
+
+    fn with_profiling_span(operation: &'static str, mut profiling_span: ProfilingSpan) -> Self {
         let scope = default_scope(operation);
+        profiling_span.set_str("mooncake.scope", scope);
         Self {
             operation,
             scope,
             start: Instant::now(),
             bytes_in: 0,
             registry: registry::global_metrics_registry().clone(),
-            profiling_span: {
-                let mut span = ProfilingSpan::start(operation);
-                span.set_str("mooncake.scope", scope);
-                span
-            },
+            profiling_span,
             _inflight: InflightGuard::enter(operation, scope),
         }
     }
@@ -1209,7 +1217,7 @@ mod tests {
     use super::*;
     use mooncake_store_core::{
         ClientEndpointSet, ClientEpoch, ClientLease, ClientLifecycleState, ClientRuntimeId,
-        CompatibilityDescriptor, MetadataBackend, StoreError,
+        CompatibilityDescriptor, MetadataBackend, ObjectKey, StoreError,
     };
     use mooncake_store_rs_metadata::InMemoryMetadataBackend;
     use std::io::{Read, Write};
@@ -1340,8 +1348,15 @@ mod tests {
             .get_client_lease(&lease.runtime)
             .expect("lease lookup should succeed");
 
+        let routes = metadata
+            .get_object_routes(&[ObjectKey::new("first"), ObjectKey::new("second")])
+            .expect("batch lookup should succeed");
+        assert_eq!(routes, vec![None, None]);
         assert!(fetched.is_some());
         let metrics = render_prometheus_metrics_with_registry(&registry);
+        assert!(metrics.contains(
+            "mooncake_store_metadata_operation_total{tenant=\"default\",backend=\"in_memory\",operation=\"get_object_routes\",result=\"ok\"} 1"
+        ));
         assert!(metrics.contains(
             "mooncake_store_metadata_operation_total{tenant=\"default\",backend=\"in_memory\",operation=\"upsert_client_lease\",result=\"ok\"} 1"
         ));
@@ -1388,6 +1403,26 @@ mod tests {
         ));
         assert!(metrics.contains(
             "mooncake_store_reclaim_release_total{tenant=\"default\",action=\"flush_due_reclaims\",result=\"skipped_unavailable_runtime\"} 1"
+        ));
+    }
+
+    #[test]
+    fn eviction_guard_metrics_are_exported_before_any_candidate_is_seen() {
+        let _guard = metrics_test_lock().lock();
+        registry::reset_metrics();
+
+        let metrics = render_prometheus_metrics();
+        assert!(metrics.contains(
+            "# HELP mooncake_store_eviction_guard_event_total Eviction guard lifecycle events by source and outcome."
+        ));
+        assert!(metrics.contains(
+            "# HELP mooncake_store_eviction_guard_pending_total Pending eviction guard tokens by phase."
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_eviction_guard_event_total{tenant=\"default\",source=\"route_cas\",outcome=\"outcome_unknown\"} 0"
+        ));
+        assert!(metrics.contains(
+            "mooncake_store_eviction_guard_pending_total{tenant=\"default\",phase=\"pending_confirmation\"} 0"
         ));
     }
 

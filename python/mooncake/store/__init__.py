@@ -9,10 +9,13 @@ from types import ModuleType
 _CPP_EXPORTS = frozenset(
     {
         "RangedReadSnapshot",
+        "KeyProber",
         "ObjectDataType",
+        "KVCacheKind",
         "SoftPinAction",
         "ReplicateConfig",
         "ExistOptions",
+        "PhysicalPlacement",
         "ReplicaStatus",
         "MemoryDescriptor",
         "DiskDescriptor",
@@ -21,6 +24,11 @@ _CPP_EXPORTS = frozenset(
         "TaskType",
         "TaskStatus",
         "QueryTaskResponse",
+        "JobType",
+        "JobStatus",
+        "QueryJobResponse",
+        "ListTasksResponse",
+        "ListDrainJobsResponse",
         "BufferHandle",
         "BufferLeaseView",
         "BufferLease",
@@ -31,7 +39,6 @@ _CPP_EXPORTS = frozenset(
         "MooncakeHostMemAllocator",
         "MooncakeDistributedNoFRegister",
         "MooncakeDistributedStore",
-        "EngramStoreConfig",
         "EngramStore",
         "bind_to_numa_node",
         "get_alloc_func_addr",
@@ -56,6 +63,7 @@ _CPP_EXPORTS = frozenset(
         "REPLICA_MOVE",
         "PENDING",
         "SUCCESS",
+        "CANCELED",
     }
 )
 
@@ -64,7 +72,6 @@ _CPP_INTERNAL_EXPORTS = frozenset(
         "_serialize_tensor",
         "_tensor_metadata_size",
         "_deserialize_tensor",
-        "_get_pyclient_from_wrapper",
     }
 )
 
@@ -125,6 +132,10 @@ __all__ = sorted(_EXPORTS)
 
 
 def __getattr__(name: str):
+    if name == "EngramStore" and _BACKEND == "cpp":
+        from mooncake.engram import EngramStore
+
+        return EngramStore
     if name in _EXPORTS:
         return getattr(_IMPLEMENTATION, name)
     if _BACKEND == "cpp" and name in _CPP_INTERNAL_EXPORTS:

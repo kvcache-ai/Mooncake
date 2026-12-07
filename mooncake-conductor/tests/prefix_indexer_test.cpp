@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <barrier>
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -260,6 +263,254 @@ BlockPresenceSnapshot Presence(const PrefixCacheTable& table,
     const PrefixCacheTableSnapshot table_snapshot =
         PrefixCacheTableTestPeer::Snapshot(table);
     return table_snapshot.contexts.at(TestContext()).blocks.at(prefix);
+}
+
+// Independent oracle: scan each tier from the start over a frozen owner view.
+// It intentionally does not share the production cursor or candidate masks.
+std::map<std::string, CacheHitResult> ReferenceQuery(
+    const PrefixCacheTable& table, const ContextKey& context,
+    const std::vector<int32_t>& tokens,
+    std::optional<std::string> filter = std::nullopt) {
+    const auto snapshot = PrefixCacheTableTestPeer::Snapshot(table);
+    const auto& state = snapshot.contexts.at(context);
+    std::string error;
+    auto strategy = mooncake::conductor::prefixindex::CreateHashStrategy(
+        state.profile, &error);
+    EXPECT_TRUE(error.empty());
+    std::vector<HashBlock> blocks;
+    EXPECT_TRUE(
+        strategy->Compute(context, tokens, std::nullopt, &blocks).empty());
+    const size_t logical_tokens = state.profile.strategy == "sglang_bigram"
+                                      ? tokens.size() - 1
+                                      : tokens.size();
+    std::map<std::string, CacheHitResult> result;
+    for (const auto& [instance, ranks] : state.instance_ranks) {
+        if (filter && instance != *filter) continue;
+        for (int64_t rank : ranks) {
+            auto engine_matches = [&](const auto& owners) {
+                return std::any_of(owners.begin(), owners.end(),
+                                   [&](const EngineOwner& owner) {
+                                       return owner.instance_id == instance &&
+                                              owner.dp_rank == rank;
+                                   });
+            };
+            std::array<int64_t, 4> lengths{};
+            for (size_t tier = 0; tier < lengths.size(); ++tier) {
+                size_t depth = 0;
+                for (const auto& hash : blocks) {
+                    const auto found = state.blocks.find(hash.projected);
+                    if (found == state.blocks.end()) break;
+                    const auto& owners = found->second;
+                    bool present = engine_matches(owners.device_owners);
+                    if (tier >= 1) {
+                        present |= engine_matches(owners.cpu_local_owners);
+                    }
+                    if (tier >= 2) present |= !owners.cpu_share_owners.empty();
+                    if (tier == 3) {
+                        for (const auto& owner : owners.disk_owners) {
+                            const auto* engine =
+                                std::get_if<EngineOwner>(&owner);
+                            present |=
+                                !engine || (engine->instance_id == instance &&
+                                            engine->dp_rank == rank);
+                        }
+                    }
+                    if (!present) break;
+                    ++depth;
+                }
+                lengths[tier] =
+                    std::min(depth * static_cast<size_t>(context.block_size),
+                             logical_tokens);
+            }
+            auto& hit = result[instance];
+            const auto match =
+                RankMatch(lengths[0], lengths[1], lengths[2], lengths[3]);
+            hit.dp.emplace(rank, match.device);
+            hit.rank_matches.emplace(rank, match);
+            hit.device = std::max(hit.device, match.device);
+            hit.cpu_local = std::max(hit.cpu_local, match.cpu_local);
+            hit.cpu_share = std::max(hit.cpu_share, match.cpu_share);
+            hit.disk = std::max(hit.disk, match.disk);
+            hit.longest_match_tokens = hit.disk;
+        }
+    }
+    return result;
+}
+
+TEST(Query, BatchedCandidatesMatchIndependentTierOracleAcrossSourceChanges) {
+    std::mt19937 random(20261009);
+    for (const auto& profile :
+         {TestProfile(), SglangProfile(), SglangBigramProfile()}) {
+        for (int iteration = 0; iteration < 24; ++iteration) {
+            SCOPED_TRACE(profile.strategy + ":" + std::to_string(iteration));
+            PrefixCacheTable table;
+            const auto context = TestContext();
+            const auto tokens = Tokens(97);
+            std::string error;
+            auto strategy =
+                mooncake::conductor::prefixindex::CreateHashStrategy(profile,
+                                                                     &error);
+            ASSERT_TRUE(strategy) << error;
+            std::vector<HashBlock> blocks;
+            ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks),
+                      "");
+            for (int instance = 0; instance < 8; ++instance) {
+                const std::string id = "instance-" + std::to_string(instance);
+                for (int rank = 0; rank < 2; ++rank) {
+                    auto registration = Registration(id, rank);
+                    registration.profile = profile;
+                    RegisterOrFail(table, registration);
+                    for (int stream = 0; stream < 3; ++stream) {
+                        for (const auto& block : blocks) {
+                            auto mutation =
+                                Device({block.projected},
+                                       DeviceOwner(
+                                           id, rank,
+                                           "stream-" + std::to_string(stream)));
+                            for (auto tier :
+                                 {StorageTier::kDevice, StorageTier::kCpuLocal,
+                                  StorageTier::kDisk}) {
+                                if (random() % 3 == 0) continue;
+                                mutation.tier = tier;
+                                ASSERT_EQ(table.StoreEngine(mutation), "");
+                            }
+                        }
+                    }
+                }
+            }
+            for (const auto& block : blocks) {
+                for (auto tier : {StorageTier::kCpuShare, StorageTier::kDisk}) {
+                    if (random() % 2 != 0) {
+                        ASSERT_EQ(
+                            table.StoreShared(Shared({block.projected}, tier)),
+                            "");
+                    }
+                }
+            }
+            auto check = [&] {
+                const auto before = PrefixCacheTableTestPeer::Snapshot(table);
+                EXPECT_EQ(table.Query(context, tokens),
+                          ReferenceQuery(table, context, tokens));
+                for (const auto& filter :
+                     {"instance-0", "instance-4", "instance-7", "absent"}) {
+                    EXPECT_EQ(
+                        table.Query(context, tokens, std::nullopt, filter),
+                        ReferenceQuery(table, context, tokens, filter));
+                }
+                EXPECT_EQ(PrefixCacheTableTestPeer::Snapshot(table), before);
+            };
+            check();
+            auto clear = ClearFor(DeviceOwner("instance-0", 0, "stream-0"));
+            clear.tier = std::nullopt;
+            ASSERT_EQ(table.ClearEngine(clear), "");
+            check();
+            ASSERT_EQ(table.Unregister(context, "instance-7", 1), "");
+            check();
+        }
+    }
+}
+
+TEST(Query, BatchedGlobalMissRetainsEveryRegisteredRank) {
+    PrefixCacheTable table;
+    for (int instance = 0; instance < 8; ++instance) {
+        for (int rank = 0; rank < 2; ++rank) {
+            RegisterOrFail(
+                table,
+                Registration("instance-" + std::to_string(instance), rank));
+        }
+    }
+    for (const auto& tokens : {Tokens(97), std::vector<int32_t>{}}) {
+        EXPECT_EQ(table.Query(TestContext(), tokens),
+                  ReferenceQuery(table, TestContext(), tokens));
+    }
+}
+
+TEST(Query, SmallSelectionAndSingleInstanceMultiRankMatchOracle) {
+    std::mt19937 random(20261125);
+    PrefixCacheTable table;
+    const auto context = TestContext();
+    const auto profile = SglangProfile();
+    const auto tokens = Tokens(97);
+    std::string error;
+    auto strategy =
+        mooncake::conductor::prefixindex::CreateHashStrategy(profile, &error);
+    ASSERT_TRUE(strategy) << error;
+    std::vector<HashBlock> blocks;
+    ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks), "");
+
+    // Register 4 instances x 1 rank first to exercise the small multi-instance
+    // direct path, then expand to 10 instances x 4 ranks to exercise filtered
+    // multi-rank queries across beginning/middle/end of the owner set.
+    for (int instance = 0; instance < 4; ++instance) {
+        const std::string id = "replica-" + std::to_string(instance);
+        auto registration = Registration(id, 0);
+        registration.profile = profile;
+        RegisterOrFail(table, registration);
+    }
+    for (const auto& block : blocks) {
+        ASSERT_EQ(table.StoreEngine(Device({block.projected},
+                                           DeviceOwner("replica-0", 0, "s0"))),
+                  "");
+        ASSERT_EQ(table.StoreShared(
+                      Shared({block.projected}, StorageTier::kCpuShare)),
+                  "");
+    }
+    EXPECT_EQ(table.Query(context, tokens),
+              ReferenceQuery(table, context, tokens));
+
+    for (int instance = 0; instance < 10; ++instance) {
+        const std::string id = "replica-" + std::to_string(instance);
+        for (int rank = 0; rank < 4; ++rank) {
+            if (instance < 4 && rank == 0) continue;
+            auto registration = Registration(id, rank);
+            registration.profile = profile;
+            RegisterOrFail(table, registration);
+        }
+        for (int rank = 0; rank < 4; ++rank) {
+            for (const auto& block : blocks) {
+                if (random() % 4 == 0) continue;
+                ASSERT_EQ(
+                    table.StoreEngine(Device({block.projected},
+                                             DeviceOwner(id, rank, "s-" + id))),
+                    "");
+            }
+        }
+    }
+    EXPECT_EQ(table.Query(context, tokens),
+              ReferenceQuery(table, context, tokens));
+    for (const auto& filter : {"replica-0", "replica-5", "replica-9"}) {
+        EXPECT_EQ(table.Query(context, tokens, std::nullopt, filter),
+                  ReferenceQuery(table, context, tokens, filter));
+    }
+}
+
+TEST(Query, SparseEngineOwnersWithManySharedCandidatesMatchOracle) {
+    PrefixCacheTable table;
+    const auto context = TestContext();
+    const auto profile = SglangProfile();
+    const auto tokens = Tokens(context.block_size);
+    std::string error;
+    auto strategy =
+        mooncake::conductor::prefixindex::CreateHashStrategy(profile, &error);
+    ASSERT_TRUE(strategy) << error;
+    std::vector<HashBlock> blocks;
+    ASSERT_EQ(strategy->Compute(context, tokens, std::nullopt, &blocks), "");
+    ASSERT_EQ(blocks.size(), 1u);
+
+    for (int instance = 0; instance < 64; ++instance) {
+        auto registration =
+            Registration("replica-" + std::to_string(instance), 0);
+        registration.profile = profile;
+        RegisterOrFail(table, registration);
+    }
+    ASSERT_EQ(table.StoreEngine(Device({blocks[0].projected},
+                                       DeviceOwner("replica-0", 0, "s0"))),
+              "");
+    ASSERT_EQ(table.StoreShared(
+                  Shared({blocks[0].projected}, StorageTier::kCpuShare)),
+              "");
+    EXPECT_EQ(table.Query(context, tokens),
+              ReferenceQuery(table, context, tokens));
 }
 
 TEST(Registration, InvalidInputsDoNotCreateContextState) {
@@ -1200,6 +1451,119 @@ TEST(Mutations, ConcurrentVllmLocalAndSharedStoresKeepSharedOnly) {
         EXPECT_EQ(presence.cpu_share_owners,
                   (std::set<SharedObjectOwner>{shared.owner}));
     }
+}
+
+// In chunk mode, vLLM's OffloadingConnector announces an offloaded chunk with
+// all of its block hashes. Chunks that overlap a shared prefix which is not
+// chunk-aligned re-announce the shared hashes, and evicting a chunk removes
+// all of its hashes, so consumers must reference-count the announcements
+// (vllm/distributed/kv_transfer/kv_connector/v1/offloading/events.py).
+// One chunk is 4 blocks of 16 tokens here.
+TEST(Mutations, VllmCpuLocalOverlappingChunksSurviveOneChunkEviction) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration());
+
+    // Request A has 8 blocks. Request B shares A's first 6 blocks and then
+    // diverges, so B's second chunk is a different chunk that re-announces
+    // A's blocks 4 and 5.
+    const std::vector<int32_t> tokens_a = Tokens(128);
+    std::vector<int32_t> tokens_b = tokens_a;
+    for (size_t i = 96; i < tokens_b.size(); ++i) {
+        tokens_b[i] = 100000 + static_cast<int32_t>(i);
+    }
+    const auto ha = Hashes(tokens_a);
+    const auto hb = Hashes(tokens_b);
+    ASSERT_EQ(ha.size(), 8u);
+    ASSERT_EQ(hb.size(), 8u);
+    ASSERT_EQ(ha[5], hb[5]);
+    ASSERT_NE(ha[6], hb[6]);
+
+    auto chunk = [](const std::vector<ProjectedPrefix>& hashes, size_t first) {
+        auto mutation = Device(std::vector<ProjectedPrefix>(
+            hashes.begin() + first, hashes.begin() + first + 4));
+        mutation.tier = StorageTier::kCpuLocal;
+        return mutation;
+    };
+    const auto a_chunk0 = chunk(ha, 0);
+    const auto a_chunk1 = chunk(ha, 4);
+    const auto b_chunk1 = chunk(hb, 4);  // re-announces ha[4] and ha[5]
+    auto b_hit = [&] {
+        return table.Query(TestContext(), tokens_b)
+            .at("instance-a")
+            .rank_matches.at(0);
+    };
+    auto local_owners = [&](ProjectedPrefix prefix) {
+        const auto presence =
+            PrefixCacheTableTestPeer::Presence(table, TestContext(), prefix);
+        return presence ? presence->cpu_local_owners : std::set<EngineOwner>{};
+    };
+    ASSERT_EQ(table.StoreEngine(a_chunk0), "");
+    ASSERT_EQ(table.StoreEngine(a_chunk1), "");
+    ASSERT_EQ(table.StoreEngine(b_chunk1), "");
+    EXPECT_EQ(b_hit(), RankMatch(0, 128, 128, 128));
+
+    // vLLM evicts A's second chunk: BlockRemoved for ha[4..7]. Both of B's
+    // chunks are still in vLLM's CPU tier, so all of B's prompt can still be
+    // loaded from it.
+    ASSERT_EQ(table.RemoveEngine(a_chunk1), "");
+    EXPECT_EQ(b_hit(), RankMatch(0, 128, 128, 128));
+    EXPECT_EQ(local_owners(ha[4]), (std::set<EngineOwner>{a_chunk1.owner}));
+    EXPECT_EQ(local_owners(ha[5]), (std::set<EngineOwner>{a_chunk1.owner}));
+    EXPECT_TRUE(local_owners(ha[6]).empty());
+    EXPECT_TRUE(local_owners(ha[7]).empty());
+    // A's prompt is not checked here: vLLM looks up one key per chunk (the
+    // chunk's last block hash), so it can load only A's first chunk (64
+    // tokens), while this block-level index also sees ha[4] and ha[5]
+    // through B's chunk.
+
+    // Evicting B's second chunk removes the last announcement of ha[4] and
+    // ha[5]; only A's first chunk is left.
+    ASSERT_EQ(table.RemoveEngine(b_chunk1), "");
+    EXPECT_TRUE(local_owners(ha[4]).empty());
+    EXPECT_TRUE(local_owners(ha[5]).empty());
+    EXPECT_EQ(b_hit(), RankMatch(0, 64, 64, 64));
+}
+
+// A vLLM owner's announcement count must not outlive its ownership: after a
+// clear, an unregister, or a Mooncake shared CPU store drops the owner, one
+// new store and one removal leave no local owner.
+TEST(Mutations, VllmCpuLocalCountsResetWhenOwnershipIsDropped) {
+    PrefixCacheTable table;
+    RegisterOrFail(table, Registration());
+    const auto hashes = Hashes(Tokens(16));
+    ASSERT_EQ(hashes.size(), 1u);
+    auto local = Device(hashes);
+    local.tier = StorageTier::kCpuLocal;
+    // A disk copy keeps the block in the index through every step below.
+    ASSERT_EQ(table.StoreShared(Shared(hashes, StorageTier::kDisk)), "");
+    auto announce_twice = [&] {
+        ASSERT_EQ(table.StoreEngine(local), "");
+        ASSERT_EQ(table.StoreEngine(local), "");
+    };
+    auto store_and_remove_leave_no_owner = [&](const char* after) {
+        SCOPED_TRACE(after);
+        ASSERT_EQ(table.StoreEngine(local), "");
+        ASSERT_EQ(table.RemoveEngine(local), "");
+        EXPECT_TRUE(Presence(table, hashes[0]).cpu_local_owners.empty());
+    };
+
+    // A clear of every local tier, as vLLM's AllBlocksCleared is applied.
+    auto clear = ClearFor(local.owner);
+    clear.tier = std::nullopt;
+    announce_twice();
+    ASSERT_EQ(table.ClearEngine(clear), "");
+    store_and_remove_leave_no_owner("ClearEngine");
+
+    announce_twice();
+    ASSERT_EQ(table.Unregister(TestContext(), "instance-a", 0), "");
+    RegisterOrFail(table, Registration());
+    store_and_remove_leave_no_owner("Unregister");
+
+    const auto shared = Shared(hashes, StorageTier::kCpuShare);
+    announce_twice();
+    ASSERT_EQ(table.StoreShared(shared), "");
+    ASSERT_EQ(table.RemoveShared(shared), "");
+    store_and_remove_leave_no_owner("StoreShared");
 }
 
 TEST(Mutations, FourTierMutationsRejectWrongOwnerFamily) {
