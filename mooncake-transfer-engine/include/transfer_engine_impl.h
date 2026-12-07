@@ -531,7 +531,9 @@ class TransferEngineImpl {
     bool lookupLocalRegionLength(void* addr, uint64_t* length);
 
     // Returns ERR_BATCH_BUSY when transfers still reference this registered
-    // region. Unknown addresses return 0 and leave the transport's own
+    // region; ERR_INVALID_ARGUMENT if waitMemoryIdle fails for any other
+    // reason (refuses deregister — never treats transport error as idle).
+    // Unknown addresses return 0 and leave the transport's own
     // not-registered result in place. timeout_ms is the remaining budget
     // for this address (batch unregister shares one deadline).
     // Marks the region releasing first, waits until no live batch references,

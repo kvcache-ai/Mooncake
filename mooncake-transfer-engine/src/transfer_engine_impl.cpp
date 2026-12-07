@@ -1455,6 +1455,9 @@ int TransferEngineImpl::quiesceBeforeDeregister(void* addr,
         }
         LOG(WARNING) << "unregisterLocalMemory waitMemoryIdle: "
                      << st.ToString();
+        // Refuse deregister: a non-BatchBusy failure must not look like idle.
+        // Map to ERR_* (Status::Code is not the TE int errno space).
+        return ERR_INVALID_ARGUMENT;
     }
     return 0;
 }
