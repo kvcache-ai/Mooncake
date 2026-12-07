@@ -222,6 +222,7 @@ impl PyMooncakeDistributedStore {
                 expires_at_ms,
                 use_hugepage,
                 hugepage_size_bytes: hugepage_size,
+                madv_hugepage: None,
                 timeouts: None,
                 cold_tier_targets: None,
             },

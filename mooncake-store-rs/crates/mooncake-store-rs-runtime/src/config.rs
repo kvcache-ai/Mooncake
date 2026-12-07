@@ -175,6 +175,7 @@ pub struct CompatBuildPlan {
     pub lease_ttl_ms: u64,
     pub use_hugepage: Option<bool>,
     pub hugepage_size_bytes: Option<usize>,
+    pub madv_hugepage: Option<bool>,
     pub cold_tier_targets: Vec<ColdTierTargetConfig>,
 }
 
@@ -215,6 +216,7 @@ pub struct CompatSetupArgs {
     pub expires_at_ms: Option<u64>,
     pub use_hugepage: Option<bool>,
     pub hugepage_size_bytes: Option<usize>,
+    pub madv_hugepage: Option<bool>,
     pub timeouts: Option<CompatTimeoutConfig>,
     pub cold_tier_targets: Option<Vec<ColdTierTargetSpec>>,
 }
@@ -247,6 +249,7 @@ impl CompatSetupArgs {
             expires_at_ms,
             use_hugepage,
             hugepage_size_bytes,
+            madv_hugepage,
             timeouts,
             cold_tier_targets,
         } = self;
@@ -355,6 +358,7 @@ impl CompatSetupArgs {
             lease_ttl_ms,
             use_hugepage,
             hugepage_size_bytes,
+            madv_hugepage,
             cold_tier_targets,
         })
     }
@@ -811,6 +815,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         }
@@ -1001,6 +1006,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         }
@@ -1139,6 +1145,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1179,6 +1186,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         });
@@ -1217,6 +1225,7 @@ mod tests {
             expires_at_ms: Some(1),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         });
@@ -1255,6 +1264,7 @@ mod tests {
             expires_at_ms: None,
             use_hugepage: Some(true),
             hugepage_size_bytes: Some(2 * 1024 * 1024),
+            madv_hugepage: Some(true),
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1270,6 +1280,7 @@ mod tests {
         assert_eq!(plan.scratch_bytes, 1024);
         assert_eq!(plan.use_hugepage, Some(true));
         assert_eq!(plan.hugepage_size_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(plan.madv_hugepage, Some(true));
         assert_eq!(plan.labels.get("pool").map(String::as_str), Some("pool-a"));
         assert_eq!(plan.labels.get("storage").map(String::as_str), Some("true"));
         assert!(plan.expires_at_ms > 0);
@@ -1314,6 +1325,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1361,6 +1373,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1402,6 +1415,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         })
@@ -1471,6 +1485,7 @@ mod tests {
             expires_at_ms: Some(10_000),
             use_hugepage: None,
             hugepage_size_bytes: None,
+            madv_hugepage: None,
             timeouts: None,
             cold_tier_targets: None,
         });

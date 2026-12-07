@@ -64,7 +64,7 @@ Typical settings:
 - `label("storage", "true")`
 - non-zero `LocalMemoryConfig`
 - `register_local_memory()` after `build(...)`
-- optional THP-advised local memory through `LocalMemoryConfig`
+- optional HugeTLB-backed or THP-advised local memory through `LocalMemoryConfig`
 
 Operational behavior:
 
@@ -336,7 +336,8 @@ The runtime also manages some labels internally, such as route capability and co
 - mount local memory before serving data traffic
 - keep `heartbeat_interval_ms` comfortably below the default `lease_ttl_ms=30000`
 - use a dedicated metadata keyspace per environment or test run
-- if THP mode is enabled, configure the host's 2 MiB THP policy for `madvise` regions before starting clients; no `vm.nr_hugepages` pool is required
+- for `--use-hugepage`, reserve enough HugeTLB pages of the requested size before starting clients
+- for `MC_STORE_MADV_HUGEPAGE=1`, check the host THP policy for anonymous memory and the shmem policy for dummy buffers. Promotion depends on Linux policy and available memory
 
 ## Next Reading
 

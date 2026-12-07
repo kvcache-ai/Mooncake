@@ -21,7 +21,7 @@ pub use compat::{
     ROUTE_OWNER_LIST_PAGINATION_CAPABILITY, ROUTE_OWNER_LIST_SNAPSHOT_CAPABILITY,
 };
 pub use error::{Result, StoreError};
-pub use hugepage::{parse_hugepage_size, TransparentHugePageConfig};
+pub use hugepage::{parse_hugepage_size, HugePageConfig, PageMode};
 pub use identity::{
     ClientEndpointSet, ClientEpoch, ClientRuntimeId, ClientStableId, LogicalObjectId,
     NamespaceScope, ReuseIdentity, COLD_TIER_MIGRATION_SOURCE_SEGMENT, CONTROL_ADDR_LABEL,

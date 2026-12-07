@@ -209,8 +209,8 @@ impl DummySession {
             self.client_id,
             registration.region_id,
             registration.registered_len,
-            registration.transparent_hugepage,
-        );
+        )
+        .with_transparent_hugepage(registration.transparent_hugepage);
         send_shm_register_request(&self.socket_path, &request, &registration.fd)?;
 
         let mut regions = self.registered_regions.lock();
