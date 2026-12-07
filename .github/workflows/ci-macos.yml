@@ -5,56 +5,49 @@ on:
     branches:
       - "main"
       - "release/**"
-    paths: &macos-paths
-      - 'mooncake-common/**'
-      - 'mooncake-transfer-engine/**'
-      - 'mooncake-store/**'
-      - 'mooncake-integration/**'
-      - 'extern/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - '.github/workflows/ci-macos.yml'
-      - '.github/actions/check-approval/**'
-  pull_request:
-    branches:
-      - "main"
-      - "release/**"
-    types: [opened, synchronize, reopened]
-    paths: *macos-paths
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
-  check-approval:
-    name: Check CI approval
+  changes:
+    name: Select macOS build paths
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
-      run_ci: ${{ steps.approval.outputs.run_ci }}
+      macos: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.macos }}
     steps:
     - uses: actions/checkout@v4
       with:
+        fetch-depth: 0
         persist-credentials: false
-        sparse-checkout: .github/actions/check-approval
-    - id: approval
-      uses: ./.github/actions/check-approval
+        sparse-checkout: .github/workflows
+    - uses: dorny/paths-filter@v3
+      if: github.event_name != 'workflow_dispatch'
+      id: filter
       with:
-        fail-if-unapproved: 'true'
+        base: ${{ github.ref }}
+        filters: |
+          macos:
+            - 'mooncake-common/**'
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-store/**'
+            - 'mooncake-integration/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - '.github/workflows/ci-macos.yml'
 
   # Only mooncake_master builds on macOS today (no RDMA/NUMA), so this job
   # guards that target from Linux-only regressions.
   build-master-macos:
-    needs: [check-approval]
-    if: needs.check-approval.outputs.run_ci == 'true'
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:

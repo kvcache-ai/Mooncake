@@ -125,6 +125,11 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    [[nodiscard]] KVCacheEvictControl EvictControlForKind(
+        KVCacheKind kind) const {
+        return kv_cache_kind_policy_.ControlFor(kind);
+    }
+
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
     // Whether requests name their tenant, which multi-tenancy turns on.
     bool IsTenantQuotaEnabled() const {
@@ -1269,13 +1274,21 @@ class MasterService {
     KvRouteObserver kv_route_observer_{*this};
 
     // One namespace per tenant id written to, each owning that tenant's object
-    // route; a namespace stays put once created (see NamespaceTable).
+    // route; a namespace stays put once created (see NamespaceTable). When
+    // soft-pinned objects may not be evicted, its eviction index files a
+    // soft-pinned key no earlier than its soft pin runs out. A namespace is
+    // created only as a key is, after every member is set, so the setting
+    // (declared below) is in by then.
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
         return std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
                                : policy_->OnNamespaceCreated(tenant_id),
-            nullptr, &kv_route_observer_);
+            std::make_unique<metadata::LeaseEvictionIndex>(
+                metadata::LeaseEvictionIndex::Options{
+                    .defer_until_soft_pin_expiry =
+                        !allow_evict_soft_pinned_objects_}),
+            &kv_route_observer_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -1449,6 +1462,11 @@ class MasterService {
         std::chrono::system_clock::time_point now,
         const std::function<bool(const std::string& key)>& matches_key);
     static void ApplySoftPinMetricDelta(int metric_delta);
+    KVCacheEvictControl KindEvictControl(const ObjectMetadata& metadata) const {
+        return metadata.data_type == ObjectDataType::KVCACHE
+                   ? kv_cache_kind_policy_.ControlFor(metadata.kv_cache_kind)
+                   : KVCacheEvictControl::NORMAL;
+    }
     void ApplySoftPinEvaluation(
         const metadata::ObjectView& object,
         const ObjectMetadata::SoftPinEvaluation& result) const;
@@ -1639,8 +1657,8 @@ class MasterService {
     // cluster-wide in-flight counter. Safe no-op if no task exists.
     void ErasePromotionTaskIfPresent(route::ObjectState& state)
         NO_THREAD_SAFETY_ANALYSIS {
-        if (state.promotion_task) {
-            state.promotion_task.reset();
+        if (state.promotion_task()) {
+            state.ClearPromotionTask();
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             MasterMetricManager::instance().dec_promotion_in_flight();
             MasterMetricManager::instance().inc_promotion_cancelled();
@@ -1656,6 +1674,7 @@ class MasterService {
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
     const uint64_t max_kv_soft_pin_ttl_;      // in milliseconds
     const bool allow_evict_soft_pinned_objects_;
+    const KVCacheKindPolicy kv_cache_kind_policy_;
 
     // Eviction related members
     std::atomic<bool> need_mem_eviction_{
@@ -1773,7 +1792,7 @@ class MasterService {
         }
 
         bool HasReplicationTask() const {
-            return IsPublished() && guard_->state().replication_task;
+            return IsPublished() && guard_->state().replication_task();
         }
 
         // The held key and its tenant; only while a key is held.
@@ -1811,7 +1830,7 @@ class MasterService {
         route::ObjectState& GetState() { return guard_->state(); }
 
         ReplicationTask& GetReplicationTask() {
-            return *guard_->state().replication_task;
+            return *guard_->state().replication_task();
         }
 
         // Publishes an object under the held key, which must hold none:
@@ -1839,7 +1858,7 @@ class MasterService {
 
         void EraseReplicationTask() {
             if (IsPublished()) {
-                guard_->state().replication_task.reset();
+                guard_->state().ClearReplicationTask();
             }
         }
 
@@ -2119,6 +2138,7 @@ class MasterService {
     // capacity made available by the first recovery instead of each evicting
     // a different frozen bucket.
     std::mutex dfs_bucket_recovery_mutex_;
+    std::atomic<size_t> dfs_bucket_recovery_waiters_{0};
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
@@ -2276,6 +2296,7 @@ class MasterService {
         bool retained_by_drain);
     void ProcessDrainJobs();
     void ProcessDrainJobStop(DrainJob& job);
+    bool ApplyDrainJobTimeout(DrainJob& job);
     void HandleDrainJobTimeout(const std::weak_ptr<DrainJob>& job);
     void RefreshDrainJobTasks(DrainJob& job);
     bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);
