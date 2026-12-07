@@ -1390,6 +1390,67 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    void RunColdJournalRestartScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        auto config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/cold-journal-restart";
+        config.local_buffer_size = 1024 * 1024;
+        config.reclaim_interval_seconds = 0;
+        fs::create_directories(config.storage_filepath);
+        ColdWriteRequest pending;
+        pending.writer = client->getClientId();
+        pending.owner = client->getClientId();
+        pending.key = "unpublished";
+        pending.size = 128;
+        auto committed = pending;
+        committed.key = "published";
+        const auto committed_key =
+            TenantId(committed.tenant).MakeScopedKey(committed.key);
+        {
+            FileStorage storage(config, client, endpoint);
+            ASSERT_TRUE(storage.Init());
+            ASSERT_TRUE(storage.PrepareColdWrite(pending));
+            ASSERT_TRUE(storage.PrepareColdWrite(committed));
+            ASSERT_TRUE(storage.OffloadStream(
+                committed_key, committed.size,
+                [](int fd, uint64_t offset,
+                   uint64_t size) -> tl::expected<void, ErrorCode> {
+                    std::string data(size, 'c');
+                    if (::pwrite(fd, data.data(), data.size(), offset) !=
+                        static_cast<ssize_t>(size))
+                        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                    return {};
+                },
+                nullptr));
+            ASSERT_TRUE(storage.Shutdown());
+        }
+        for (int restart = 0; restart < 2; ++restart) {
+            FileStorage restarted(config, client, endpoint);
+            ASSERT_TRUE(restarted.Init());
+            auto entries = restarted.cold_write_journal_->List();
+            ASSERT_TRUE(entries);
+            EXPECT_EQ(entries->size(), 1);
+            EXPECT_TRUE(entries->contains(committed_key));
+            // A later metadata rescan must not remove an active, unpublished
+            // session.
+            ASSERT_TRUE(restarted.PrepareColdWrite(pending));
+            ASSERT_TRUE(restarted.ReRegisterOffloadedObjects());
+            entries = restarted.cold_write_journal_->List();
+            ASSERT_TRUE(entries);
+            EXPECT_EQ(entries->size(), 2);
+            ASSERT_TRUE(restarted.Shutdown());
+        }
+    }
+
     void SetUp() override {
         google::InitGoogleLogging("FileStorageTest");
         FLAGS_logtostderr = true;
@@ -2330,6 +2391,10 @@ TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
 // comes back with its landing; the landing frees the memory at once.
 TEST_F(FileStorageTest, AnAsyncCopyCarriesItsTokenAndLandsFreed) {
     RunAsyncSourceScenario();
+}
+
+TEST_F(FileStorageTest, RestartRemovesOnlyUnpublishedColdWriteTokens) {
+    RunColdJournalRestartScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {

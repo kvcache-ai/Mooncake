@@ -392,6 +392,14 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         std::make_unique<ColdWriteJournal>(config_.storage_filepath);
     auto journal_initialized = cold_write_journal_->Init();
     if (!journal_initialized) return journal_initialized;
+    // Backend Init has restored the object index, and no new writes are active.
+    // Keep published recovery tokens; discard tokens with no committed file.
+    auto entries = cold_write_journal_->List();
+    if (!entries) return tl::make_unexpected(entries.error());
+    for (const auto& [key, request] : *entries) {
+        auto canceled = CancelUnpublishedColdWrite(request);
+        if (!canceled) return canceled;
+    }
 
     auto scan_meta_result = storage_backend_->ScanMeta(
         [this](const std::vector<std::string>& keys,
@@ -1630,8 +1638,9 @@ tl::expected<void, ErrorCode> FileStorage::CancelUnpublishedColdWrite(
     const ColdWriteRequest& request) {
     if (!cold_write_journal_)
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOAD);
-    // The caller holds the ranged-session lock after draining its last chunk.
-    // Published data retains its recovery token even when cancel is retried.
+    // Called before serving writes, or with the ranged session locked and
+    // drained. Published data retains its recovery token even when cancel is
+    // retried.
     const auto key = TenantId(request.tenant).MakeScopedKey(request.key);
     auto exists = Exists(key);
     if (!exists) return tl::make_unexpected(exists.error());
