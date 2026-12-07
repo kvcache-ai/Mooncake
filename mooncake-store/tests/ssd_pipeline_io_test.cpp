@@ -29,8 +29,23 @@ struct Gate {
 };
 
 TEST(SsdExecutor, RejectsInvalidLimits) {
-    EXPECT_THROW(BoundedExecutor(0, 1), std::invalid_argument);
-    EXPECT_THROW(BoundedExecutor(1, 0), std::invalid_argument);
+    BoundedExecutor zero_workers(0, 1);
+    EXPECT_FALSE(zero_workers.valid());
+    EXPECT_FALSE(zero_workers.WaitSubmit([] {}));
+
+    BoundedExecutor zero_limit(1, 0);
+    EXPECT_FALSE(zero_limit.valid());
+    EXPECT_FALSE(zero_limit.WaitSubmit([] {}));
+
+    BoundedExecutor valid_exec(1, 1);
+    EXPECT_TRUE(valid_exec.valid());
+    ThreadedPipelineDriver invalid_driver({}, {}, nullptr, valid_exec, 0);
+    std::array<std::byte, 16> buf{};
+    ReadChunk dummy_chunk{0, 16, 0, 16, {}};
+    EXPECT_FALSE(
+        invalid_driver.SubmitRead({0, 0, 1}, dummy_chunk, {buf.data(), 16}));
+    EXPECT_FALSE(
+        invalid_driver.SubmitWrite({0, 0, 1}, dummy_chunk, {buf.data(), 16}));
 }
 
 TEST(SsdExecutor, WaitSubmitAppliesBackpressureAndDrainsShutdown) {

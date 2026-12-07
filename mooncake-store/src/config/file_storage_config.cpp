@@ -172,26 +172,55 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.use_uring = ParseStrictBoolOr(use_uring, false);
 
     auto& stream = config.streaming_read;
-    stream.enabled = Environ::ReadOr(
-        Variables::MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ, stream.enabled);
+    const auto& proc_env = Environ::Process();
+    if (proc_env.Get(Variables::MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ.name)
+            .has_value()) {
+        auto parsed_enabled =
+            proc_env.GetTyped(Variables::MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ);
+        if (parsed_enabled.has_value()) {
+            stream.enabled = *parsed_enabled;
+        } else {
+            LOG(ERROR) << "Invalid MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ; "
+                          "disabling local streaming read";
+            stream.enabled = false;
+        }
+    }
+    bool invalid_stream_env = false;
+    auto read_stream_var = [&]<typename T>(const EnvironmentVariable<T>& var,
+                                           T default_value) -> T {
+        if (!proc_env.Get(var.name).has_value()) {
+            return default_value;
+        }
+        auto parsed = proc_env.GetTyped(var);
+        if (!parsed.has_value()) {
+            invalid_stream_env = true;
+            return default_value;
+        }
+        return *parsed;
+    };
     const uint64_t slot_bytes =
-        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES,
+        read_stream_var(Variables::MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES,
                         uint64_t(stream.slot_bytes));
-    stream.slot_bytes = slot_bytes > std::numeric_limits<size_t>::max()
-                            ? std::numeric_limits<size_t>::max()
-                            : size_t(slot_bytes);
-    stream.slots = Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_SLOTS,
+    if (slot_bytes > std::numeric_limits<size_t>::max()) {
+        invalid_stream_env = true;
+        stream.slot_bytes = std::numeric_limits<size_t>::max();
+    } else {
+        stream.slot_bytes = size_t(slot_bytes);
+    }
+    stream.slots = read_stream_var(Variables::MOONCAKE_OFFLOAD_STREAM_SLOTS,
                                    uint32_t(stream.slots));
     stream.read_workers =
-        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_READ_THREADS,
+        read_stream_var(Variables::MOONCAKE_OFFLOAD_STREAM_READ_THREADS,
                         uint32_t(stream.read_workers));
     stream.max_outstanding =
-        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING,
+        read_stream_var(Variables::MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING,
                         uint32_t(stream.max_outstanding));
     if (stream.enabled &&
-        config.storage_backend_type == StorageBackendType::kBucket &&
-        (config.local_buffer_size <= 0 ||
-         !stream.Validate(static_cast<uint64_t>(config.local_buffer_size)))) {
+        (invalid_stream_env ||
+         (config.storage_backend_type == StorageBackendType::kBucket &&
+          (config.local_buffer_size <= 0 ||
+           !stream.Validate(
+               static_cast<uint64_t>(config.local_buffer_size)))))) {
         LOG(ERROR) << "Invalid local streaming read environment configuration; "
                       "disabling MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ";
         stream.enabled = false;

@@ -748,14 +748,13 @@ ssd_offload::BoundedExecutor* FileStorage::GetOrCreateStreamingReadsLocked() {
     std::lock_guard init_lock(streaming_init_mutex_);
     if (!streaming_reads_) {
         const auto& stream = config_.streaming_read;
-        try {
-            streaming_reads_ = std::make_unique<ssd_offload::BoundedExecutor>(
-                stream.read_workers, stream.max_outstanding);
-        } catch (const std::exception& e) {
-            LOG(ERROR) << "Failed to initialize local streaming read pool: "
-                       << e.what();
+        auto executor = std::make_unique<ssd_offload::BoundedExecutor>(
+            stream.read_workers, stream.max_outstanding);
+        if (!executor->valid()) {
+            LOG(ERROR) << "Failed to initialize local streaming read pool";
             return nullptr;
         }
+        streaming_reads_ = std::move(executor);
     }
     return streaming_reads_.get();
 }
@@ -1020,6 +1019,24 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
             continue;  // A wait timeout never releases an accepted slot.
         if (completion.result != Error::kOk && !logged_completion_error) {
             logged_completion_error = true;
+            std::string errno_suffix;
+            if (completion.sys_errno != 0) {
+                char err_buf[128]{};
+                errno_suffix =
+                    ", errno=" + std::to_string(completion.sys_errno);
+#if (_POSIX_C_SOURCE >= 200112L) && !_GNU_SOURCE
+                if (strerror_r(completion.sys_errno, err_buf,
+                               sizeof(err_buf)) == 0) {
+                    errno_suffix += std::string(" (") + err_buf + ")";
+                }
+#else
+                const char* msg =
+                    strerror_r(completion.sys_errno, err_buf, sizeof(err_buf));
+                if (msg != nullptr && *msg != '\0') {
+                    errno_suffix += std::string(" (") + msg + ")";
+                }
+#endif
+            }
             LOG(ERROR) << "Local streaming read completion failed: stage="
                        << (completion.stage == SlotStage::kReading ? "read"
                                                                    : "write")
@@ -1027,8 +1044,7 @@ tl::expected<void, ErrorCode> FileStorage::ReadLocalStreaming(
                        << ", chunk=" << completion.token.chunk_index
                        << ", bytes=" << completion.bytes
                        << ", error=" << static_cast<int>(completion.result)
-                       << ", errno=" << completion.sys_errno << " ("
-                       << strerror(completion.sys_errno) << ")";
+                       << errno_suffix;
         }
         Error drain_err = Error::kOk;
         if (completion.stage == SlotStage::kReading) {

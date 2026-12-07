@@ -15,14 +15,17 @@ namespace mooncake::ssd_offload {
 
 struct BoundedExecutor::Impl {
     explicit Impl(size_t count, size_t limit) : limit(limit) {
-        if (!count || !limit)
-            throw std::invalid_argument("SSD executor limits must be positive");
+        if (!count || !limit) {
+            invalid = true;
+            stopping = true;
+            return;
+        }
         try {
             for (size_t i = 0; i < count; ++i)
                 workers.emplace_back([this] { Work(); });
         } catch (...) {
+            invalid = true;
             Shutdown();
-            throw;
         }
     }
     void Work() {
@@ -74,6 +77,7 @@ struct BoundedExecutor::Impl {
             if (worker.joinable()) worker.join();
     }
     size_t limit, pending{0};
+    bool invalid{false};
     bool stopping{false};
     mutable std::mutex mutex;
     std::mutex shutdown_mutex;
@@ -85,6 +89,9 @@ struct BoundedExecutor::Impl {
 BoundedExecutor::BoundedExecutor(size_t workers, size_t max_outstanding)
     : impl_(std::make_unique<Impl>(workers, max_outstanding)) {}
 BoundedExecutor::~BoundedExecutor() { Shutdown(); }
+bool BoundedExecutor::valid() const noexcept {
+    return impl_ && !impl_->invalid;
+}
 bool BoundedExecutor::WaitSubmit(std::function<void()> task) noexcept {
     return impl_->WaitSubmit(std::move(task));
 }
@@ -112,10 +119,10 @@ struct ThreadedPipelineDriver::Impl {
                         [&](size_t source) {
                             return source >= this->sources.size();
                         }) ||
-            !this->target || !count)
-            throw std::invalid_argument(
-                "SSD I/O driver requires valid sources, mapping, target and "
-                "slots");
+            !this->target || !count) {
+            invalid = true;
+            stopping = true;
+        }
     }
     ~Impl() {
         std::unique_lock lock(mutex);
@@ -124,9 +131,9 @@ struct ThreadedPipelineDriver::Impl {
     }
     bool Submit(const SlotToken& token, const ReadChunk& chunk,
                 SlotBuffer buffer, SlotStage stage) noexcept {
-        if (!token.generation || token.slot_index >= records.size() ||
-            !buffer.data || !chunk.read_bytes ||
-            chunk.read_bytes > buffer.capacity ||
+        if (invalid || !token.generation ||
+            token.slot_index >= records.size() || !buffer.data ||
+            !chunk.read_bytes || chunk.read_bytes > buffer.capacity ||
             token.chunk_index >= chunk_sources.size())
             return false;
         if (stage == SlotStage::kWriting) {
@@ -223,6 +230,7 @@ struct ThreadedPipelineDriver::Impl {
     std::mutex mutex;
     std::condition_variable changed;
     size_t running{0};
+    bool invalid{false};
     bool stopping{false};
 };
 

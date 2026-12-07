@@ -4692,4 +4692,68 @@ TEST_F(FileStorageTest,
     EXPECT_EQ(meta_files, 1u);
 }
 
+TEST_F(FileStorageTest, LocalStreamingSupportsAlignedDirectBuckets) {
+    const std::string aligned_dir = data_path + "/aligned-direct-stream";
+    ASSERT_TRUE(fs::create_directories(aligned_dir));
+    FileStorageConfig config;
+    config.storage_filepath = aligned_dir;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    config.streaming_read.enabled = true;
+    config.streaming_read.slot_bytes = 64 * 1024;
+    config.streaming_read.slots = 2;
+    FileStorage storage(config, nullptr, "local");
+
+    BucketBackendConfig bucket_cfg;
+    bucket_cfg.aligned_direct_write = true;
+    bucket_cfg.bucket_keys_limit = 64;
+    bucket_cfg.bucket_size_limit = 4 * 1024 * 1024;
+    auto backend = std::make_shared<BucketStorageBackend>(config, bucket_cfg);
+    ASSERT_TRUE(backend->Init());
+    SetStorageBackendForTest(storage, backend);
+
+    std::unordered_map<std::string, std::string> payloads;
+    std::unordered_map<std::string, std::vector<Slice>> batch;
+    for (int i = 0; i < 6; ++i) {
+        std::string key = "aligned-key-" + std::to_string(i);
+        // Unaligned payload sizes exercise 4 KiB key/value block padding in
+        // BuildAlignedDirectBucket alongside CoalesceReadPlan.
+        std::string val(5000 + i * 777, '\0');
+        for (size_t j = 0; j < val.size(); ++j) {
+            val[j] = static_cast<char>((i * 41 + j * 13 + 3) % 251);
+        }
+        auto& stored = payloads[key] = std::move(val);
+        batch.emplace(key, std::vector<Slice>{{stored.data(), stored.size()}});
+    }
+    ASSERT_TRUE(backend->BatchOffload(batch, nullptr));
+
+    // Coalesced multi-object read in scrambled key order + ranged read.
+    std::vector<std::string> out_bufs(6);
+    std::vector<FileStorage::LocalReadRequest> reqs;
+    const std::array<int, 6> order{4, 1, 5, 0, 3, 2};
+    for (size_t idx = 0; idx < order.size(); ++idx) {
+        const std::string key = "aligned-key-" + std::to_string(order[idx]);
+        const auto& expected = payloads.at(key);
+        out_bufs[idx].assign(expected.size(), '\0');
+        reqs.push_back({key,
+                        expected.size(),
+                        0,
+                        {{out_bufs[idx].data(), expected.size()}}});
+    }
+    auto res = storage.ReadLocalStreaming(reqs);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    for (size_t idx = 0; idx < order.size(); ++idx) {
+        const std::string key = "aligned-key-" + std::to_string(order[idx]);
+        EXPECT_EQ(out_bufs[idx], payloads.at(key)) << key;
+    }
+
+    std::string range_out(1500, '\0');
+    auto range_res =
+        storage.ReadLocalStreaming({{"aligned-key-3",
+                                     payloads.at("aligned-key-3").size(),
+                                     1234,
+                                     {{range_out.data(), range_out.size()}}}});
+    ASSERT_TRUE(range_res.has_value()) << range_res.error();
+    EXPECT_EQ(range_out, payloads.at("aligned-key-3").substr(1234, 1500));
+}
+
 }  // namespace mooncake

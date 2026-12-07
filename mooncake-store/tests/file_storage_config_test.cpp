@@ -479,13 +479,19 @@ TEST_F(FileStorageConfigTest, StreamingReadEnvAndValidation) {
     config.local_buffer_size = 4 * 1179648;
     EXPECT_TRUE(config.Validate());
 
-    // Invalid streaming environment limits disable streaming_read gracefully
-    // instead of failing whole-client setup validation.
-    env.stream_slots.Set("32");  // 32 * 1 MiB > 16 MiB local_buffer_size
-    auto fallback_cfg = FileStorageConfig::FromEnvironment();
-    EXPECT_FALSE(fallback_cfg.streaming_read.enabled);
-    EXPECT_TRUE(fallback_cfg.Validate());
+    // Invalid streaming environment limits (including non-numeric, negative,
+    // and >UINT32_MAX values) disable streaming_read gracefully instead of
+    // keeping streaming enabled with defaults or failing whole-client setup.
+    for (const char* bad_slots : {"32", "-1", "abc", "", "5000000000"}) {
+        env.stream_slots.Set(bad_slots);
+        auto fallback_cfg = FileStorageConfig::FromEnvironment();
+        EXPECT_FALSE(fallback_cfg.streaming_read.enabled) << bad_slots;
+        EXPECT_TRUE(fallback_cfg.Validate()) << bad_slots;
+    }
     env.stream_slots.Set("4");
+    env.local_streaming_read.Set("not_a_bool");
+    EXPECT_FALSE(FileStorageConfig::FromEnvironment().streaming_read.enabled);
+    env.local_streaming_read.Set("true");
 
     for (uint64_t arena : {4ULL * 1024 * 1024, 8ULL * 1024 * 1024 * 1024}) {
         auto allocator =

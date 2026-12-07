@@ -440,8 +440,12 @@ class FileStorage {
 
     mutable std::shared_mutex streaming_mutex_;
     mutable std::mutex streaming_init_mutex_;
+    // Immutable after FileStorage construction.
     bool streaming_bucket_ready_{false};
+    // Guarded by streaming_mutex_ (shared by readers, exclusive on Shutdown).
     bool streaming_stopped_{false};
+    // Lifetime guarded by streaming_mutex_; lazy initialization under shared
+    // streaming_mutex_ is serialized by streaming_init_mutex_.
     std::unique_ptr<ssd_offload::BoundedExecutor> streaming_reads_;
     std::atomic<size_t> active_streaming_sources_{0};
     // Whether client_buffer_allocator_'s buffer is the io_uring fixed buffer,
