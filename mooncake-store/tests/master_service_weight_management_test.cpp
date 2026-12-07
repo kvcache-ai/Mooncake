@@ -70,6 +70,62 @@ class MasterServiceWeightManagementTest : public MasterServiceTest {
         PutCompletedObject(service, client_id, key, config, size);
     }
 
+    void ExpectExpiredColdReservationReturnsCapacity() {
+        MasterServiceConfig service_config;
+        service_config.offload_config.enable_offload = true;
+        service_config.default_kv_lease_ttl = 0;
+        MasterService service(service_config);
+        PauseReplicaCleanup(service);
+        const auto owner = generate_uuid();
+        ASSERT_TRUE(service.MountLocalDiskSegment(owner, true, "cold-owner")
+                        .has_value());
+        ASSERT_TRUE(service.ReportSsdCapacity(owner, 400).has_value());
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {"expired", 400, "expired"}, {"replacement", 400, "replacement"}};
+        auto importing = service.BeginWeightImport({
+            .identity = Identity(),
+            .expected_payload_count = layout.size(),
+            .expected_logical_bytes = 800,
+            .policy = WeightStoragePolicy{.preferred_residency =
+                                              WeightResidencyState::COLD},
+            .affinity_summary = {.affinity_count = layout.size(),
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+            .payload_layout = layout,
+        });
+        ASSERT_TRUE(importing.has_value());
+        ReplicateConfig config;
+        config.data_type = ObjectDataType::WEIGHT;
+        config.group_ids =
+            std::vector<std::string>{importing->manifest.payload_group_id};
+        config.residency_affinity_ids = std::vector<std::string>{"expired"};
+        auto reservation = service.PutStart(owner, "expired",
+                                            TenantId::Default(), 400, config);
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(reservation->front().is_local_disk_replica());
+        auto usage = [&] {
+            return MasterServiceTestPeer::LocalSsdManager(service)
+                .GetUsage(owner)
+                ->used_bytes;
+        };
+        ASSERT_EQ(usage(), 400);
+        auto expire = [&] {
+            MasterServiceTestPeer(service).DiscardExpiredProcessingReplicas(
+                TenantId::Default(),
+                std::chrono::system_clock::time_point::max());
+        };
+        expire();
+        EXPECT_EQ(usage(), 0);
+        expire();
+        EXPECT_EQ(usage(), 0);
+        config.residency_affinity_ids = std::vector<std::string>{"replacement"};
+        auto replacement = service.PutStart(owner, "replacement",
+                                            TenantId::Default(), 400, config);
+        EXPECT_TRUE(replacement.has_value());
+        EXPECT_EQ(usage(), 400);
+    }
+
     static CommitWeightImportRequest CommitRequest(
         const WeightRevisionMetadata& importing,
         const std::vector<std::string>& payload_keys, uint64_t logical_bytes) {
@@ -516,6 +572,11 @@ TEST_F(MasterServiceWeightManagementTest,
     auto result = operation.get();
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(WeightOperationKind::MIGRATING, result->kind);
+}
+
+TEST_F(MasterServiceWeightManagementTest,
+       ExpiredColdReservationReturnsSsdCapacity) {
+    ExpectExpiredColdReservationReturnsCapacity();
 }
 
 TEST_F(MasterServiceWeightManagementTest,
