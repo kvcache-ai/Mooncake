@@ -279,6 +279,11 @@ class MasterServiceTestPeer {
                              : ns->objects.Write(object_id.user_key);
     }
 
+    void EraseMetadata(metadata::Namespace& ns,
+                       const route::WriteGuard& guard) {
+        service_.EraseMetadata(ns, guard);
+    }
+
     static auto& NeedMemEviction(MasterService& service) {
         return service.need_mem_eviction_;
     }
