@@ -565,6 +565,17 @@ PGResult<void> MooncakeCommunicator::initialize(
         PG_VALIDATE_STATE(context_.engine->isUsingTent(),
                           "Mooncake PG on Intel XPU moves device memory "
                           "through TENT; set MC_USE_TENT=1");
+        // Each held task of the XPU worker keeps a SYCL host-task thread busy.
+        const char* host_task_threads = std::getenv(kPgXpuHostTaskPoolEnv);
+        PG_VALIDATE_STATE(
+            host_task_threads &&
+                std::atoi(host_task_threads) >= kPgXpuMinHostTaskThreads,
+            std::string("Mooncake PG on Intel XPU needs ") +
+                kPgXpuHostTaskPoolEnv +
+                " >= " + std::to_string(kPgXpuMinHostTaskThreads) +
+                ", set before the process runs its first SYCL host task; it "
+                "is " +
+                (host_task_threads ? host_task_threads : "unset"));
 #endif
         if (device_index_ < 0) {
             PG_TRY_CUDA(cudaGetDevice(&device_index_));

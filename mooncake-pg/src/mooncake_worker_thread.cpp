@@ -1,5 +1,6 @@
 #include "pg_gpu_api.h"
 #include <algorithm>
+#include <atomic>
 #include <thread>
 #include <mooncake_worker.cuh>
 #include <mooncake_communicator.h>
@@ -19,6 +20,21 @@ enum WorkerTaskStatus {
 };
 
 static constexpr size_t kInvalidTaskId = static_cast<size_t>(-1);
+
+// A GPU task's publisher writes the task's fields, sets active and then holds
+// its stream until the worker clears active: the enqueue kernel on CUDA, and
+// on XPU a host thread whose host task does the holding. The flag stays
+// volatile for the kernels; the worker accesses it atomically so that reading
+// the fields and releasing the task are ordered with it.
+static bool taskActive(const Task& task) {
+    return std::atomic_ref<bool>(const_cast<bool&>(task.active))
+        .load(std::memory_order_acquire);
+}
+
+static void releaseTask(Task& task) {
+    std::atomic_ref<bool>(const_cast<bool&>(task.active))
+        .store(false, std::memory_order_release);
+}
 
 // How often a task that waits for readers asks a target again for its read
 // counts: at once for the first kReadPollGraceUs of the wait, then at an
@@ -111,7 +127,8 @@ bool MooncakeWorker::drainTasks(const TransferGroupMeta* meta) const {
     return waiter.wait_for(
         std::chrono::milliseconds(kDrainTasksTimeoutMs), [this, meta] {
             for (size_t i = 0; i < kNumTasks_; ++i) {
-                if (tasks_[i].active && tasks_[i].transferGroupMeta == meta)
+                if (taskActive(tasks_[i]) &&
+                    tasks_[i].transferGroupMeta == meta)
                     return false;
             }
             return true;
@@ -196,7 +213,7 @@ void MooncakeWorker::startWorker() {
             PAUSE();
             for (size_t i = 0; i < kNumTasks_; ++i) {
                 auto& task = tasks_[i];
-                if (!task.active) {
+                if (!taskActive(task)) {
                     continue;
                 }
 
@@ -832,7 +849,7 @@ void MooncakeWorker::startWorker() {
                         // looks at the slot again, and that task starts from
                         // IDLE.
                         task_status[i].store(IDLE, std::memory_order_release);
-                        task.active = false;
+                        releaseTask(task);
                         if (hasCallback_[i]) {
                             // Move the callback to release the captured values
                             // immediately after execution.

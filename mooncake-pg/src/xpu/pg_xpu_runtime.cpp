@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -29,10 +30,12 @@ struct XpuRuntime {
 
     std::mutex mu;  // guards seen_queues
     // Every queue a call has used, per device, so cudaDeviceSynchronize and
-    // cudaFree can wait for work this runtime submitted to them. PyTorch's
-    // XPU stream pool keeps its queues for the life of the process; queues
-    // this runtime creates leave the set in cudaStreamDestroy.
-    std::vector<std::unordered_set<sycl::queue*>> seen_queues;
+    // cudaFree can wait for work this runtime submitted to them. The set
+    // holds copies, which share the queue, so a queue stays valid here after
+    // its owner destroys it, as an external stream's owner may. PyTorch's XPU
+    // stream pool keeps its queues for the life of the process; queues this
+    // runtime creates leave the set in cudaStreamDestroy.
+    std::vector<std::unordered_set<sycl::queue>> seen_queues;
 
     XpuRuntime(std::vector<sycl::device> devs, sycl::context ctx)
         : devices(std::move(devs)),
@@ -142,19 +145,29 @@ void fillOnStream(sycl::queue& queue, void* ptr, int value, size_t bytes) {
     }
 }
 
-// PyTorch XPU numbers the GPUs of the Level Zero platforms in this order and
-// allocates in the first one's platform default context.
+// The GPUs PyTorch XPU numbers, in its order (c10/xpu/XPUFunctions.cpp): the
+// discrete GPUs of the first Level Zero platform that has any, or else the
+// integrated GPUs of the first that has any. PyTorch allocates in that
+// platform's default context.
 std::vector<sycl::device> enumerateDevices() {
-    std::vector<sycl::device> devices;
-    for (const auto& platform : sycl::platform::get_platforms()) {
-        if (platform.get_backend() != sycl::backend::ext_oneapi_level_zero) {
-            continue;
-        }
-        for (const auto& device : platform.get_devices()) {
-            if (device.is_gpu()) devices.push_back(device);
+    for (const bool integrated : {false, true}) {
+        for (const auto& platform : sycl::platform::get_platforms()) {
+            if (platform.get_backend() !=
+                sycl::backend::ext_oneapi_level_zero) {
+                continue;
+            }
+            std::vector<sycl::device> devices;
+            for (const auto& device : platform.get_devices()) {
+                if (device.is_gpu() &&
+                    device.has(sycl::aspect::ext_oneapi_is_integrated_gpu) ==
+                        integrated) {
+                    devices.push_back(device);
+                }
+            }
+            if (!devices.empty()) return devices;
         }
     }
-    return devices;
+    return {};
 }
 
 XpuRuntime* runtimeOrNull() {
@@ -207,7 +220,7 @@ void rememberQueue(XpuRuntime& rt, sycl::queue* queue) {
     bool inserted = false;
     {
         std::lock_guard<std::mutex> lock(rt.mu);
-        inserted = rt.seen_queues[device].insert(queue).second;
+        inserted = rt.seen_queues[device].insert(*queue).second;
     }
     // PG's buffers live in the platform default context; a kernel on a queue
     // of another context cannot use them.
@@ -222,19 +235,19 @@ void forgetQueue(XpuRuntime& rt, sycl::queue* queue) {
     const int device = deviceIndexOf(rt, queue->get_device());
     if (device < 0) return;
     std::lock_guard<std::mutex> lock(rt.mu);
-    rt.seen_queues[device].erase(queue);
+    rt.seen_queues[device].erase(*queue);
 }
 
 // Waits for the device's default queue and every queue seen on it.
 void waitDevice(XpuRuntime& rt, int device) {
-    std::vector<sycl::queue*> queues;
+    std::vector<sycl::queue> queues;
     {
         std::lock_guard<std::mutex> lock(rt.mu);
         queues.assign(rt.seen_queues[device].begin(),
                       rt.seen_queues[device].end());
     }
     rt.default_queues[device]->wait_and_throw();
-    for (auto* queue : queues) queue->wait_and_throw();
+    for (auto& queue : queues) queue.wait_and_throw();
 }
 
 }  // namespace
@@ -251,9 +264,9 @@ sycl::queue& pgXpuQueue(cudaStream_t stream) {
 }
 
 void pgXpuLaunchFailed(const char* kernel, const std::exception& e) {
-    LOG(ERROR) << "Mooncake PG (XPU): launching " << kernel
-               << " failed: " << e.what();
-    fail(cudaErrorUnknown);
+    LOG(FATAL) << "Mooncake PG (XPU): launching " << kernel
+               << " failed, so the operation cannot complete: " << e.what();
+    std::abort();
 }
 
 }  // namespace mooncake

@@ -11,6 +11,7 @@ from pg_test_utils import (
     MooncakePGWorkerContext,
     MooncakePGXPUBackendTestCase,
     resolve_device_filters,
+    xpu_runtime_available,
 )
 
 
@@ -386,6 +387,12 @@ class TestMooncakePGP2PCUDA(_P2PMixin, MooncakePGCUDABackendTestCase):
 
 class TestMooncakePGP2PXPU(_P2PMixin, MooncakePGXPUBackendTestCase):
     world_size = 2
+
+    def test_p2p_fault_detection(self) -> None:
+        # The test spawns three ranks whatever the class's world size is.
+        if not xpu_runtime_available(3):
+            self.skipTest("P2P fault detection requires 3 visible XPU devices")
+        super().test_p2p_fault_detection()
 
 
 if __name__ == "__main__":

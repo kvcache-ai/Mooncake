@@ -13,12 +13,24 @@
 // - Device and host memory are USM in the platform's default context, which is
 //   the context PyTorch XPU allocates in, so PG buffers and tensors mix freely.
 // - The current device is per thread, as in CUDA. Devices are numbered as
-//   PyTorch numbers them: the GPUs of the Level Zero platforms.
+//   PyTorch numbers them: the discrete GPUs of the first Level Zero platform
+//   that has any, or else its integrated GPUs.
 
 #include <cstddef>
 #include <string>
 
 const static std::string GPU_PREFIX = "xpu:";
+
+// The XPU worker holds each task's stream with a SYCL host task, which keeps a
+// thread of the SYCL host-task pool busy until the worker releases the task.
+// Both task slots of a device can be held at once, so the pool needs at least
+// two threads per device. The device library sets the pool size to
+// kPgXpuDefaultHostTaskThreads when it loads, unless it is set already, and
+// GPU communicators reject a smaller value than kPgXpuMinHostTaskThreads.
+inline constexpr const char* kPgXpuHostTaskPoolEnv =
+    "SYCL_QUEUE_THREAD_POOL_SIZE";
+inline constexpr const char* kPgXpuDefaultHostTaskThreads = "4";
+inline constexpr int kPgXpuMinHostTaskThreads = 2;
 
 struct MooncakePgXpuQueue;  // a sycl::queue
 struct MooncakePgXpuEvent;

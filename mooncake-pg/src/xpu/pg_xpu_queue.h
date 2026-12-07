@@ -16,9 +16,12 @@ namespace mooncake {
 // cudaDeviceSynchronize and cudaFree can wait for it.
 sycl::queue& pgXpuQueue(cudaStream_t stream);
 
-// Logs a failed kernel submission and makes cudaGetLastError report it, as a
-// failed CUDA launch does.
-void pgXpuLaunchFailed(const char* kernel, const std::exception& e);
+// Stops the process when a submission in the worker path fails. putTaskCuda
+// has no error path, so a reduction that never ran would otherwise complete
+// with wrong data, and a gate that never published its task would leave the
+// caller waiting for the worker forever.
+[[noreturn]] void pgXpuLaunchFailed(const char* kernel,
+                                    const std::exception& e);
 
 }  // namespace mooncake
 

@@ -110,13 +110,14 @@ jobs:
             -DPython3_EXECUTABLE="$(command -v python)" \
             -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF -DENABLE_SCCACHE="$ENABLE_SCCACHE" \
             -DUSE_XPU=ON -DUSE_TENT=ON -DUSE_CUDA=OFF -DUSE_XPU_GDS=OFF \
-            -DWITH_EP=ON -DMOONCAKE_EP_XPU_AOT_DEVICES=bmg \
+            -DWITH_EP=ON -DMOONCAKE_EP_XPU_AOT_DEVICES=bmg -DWITH_PG=ON \
             -DWITH_STORE=ON -DWITH_STORE_RUST=OFF -DWITH_STORE_RS=OFF \
             -DWITH_CONDUCTOR=ON \
             -DWITH_P2P_STORE=OFF -DUSE_HTTP=ON -DBUILD_UNIT_TESTS=ON
           # Ninja's memory-aware pools still cap compilation and linking at three jobs each.
           cmake --build "$BUILD_DIR" --parallel 4 --target \
-            engine store _ep mooncake_master mooncake_client transfer_engine_bench \
+            engine store _ep mooncake_pg mooncake_pg_device \
+            mooncake_master mooncake_client transfer_engine_bench \
             _conductor mooncake_conductor \
             tent_xpu_platform_test tent_xpu_transport_test tent_xpu_engine_test \
             tent_xpu_ipc_process_test pybind_client_test \
