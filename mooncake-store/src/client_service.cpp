@@ -4717,8 +4717,8 @@ void Client::SetDfsStorageBackend(
     std::shared_ptr<DistributedStorageBackend> backend) {
     dfs_storage_backend_ = std::move(backend);
     using Variables = KvcsEnvironmentVariables;
-    kvcs_sync_write_ = Environ::ReadOr(
-        Variables::MOONCAKE_KVCS_SYNC_WRITE, kvcs_sync_write_);
+    kvcs_sync_write_ =
+        Environ::ReadOr(Variables::MOONCAKE_KVCS_SYNC_WRITE, kvcs_sync_write_);
     EnsureStorageControlPlaneStarted();
 }
 
