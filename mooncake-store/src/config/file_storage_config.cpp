@@ -140,6 +140,9 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.reclaim_interval_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_RECLAIM_INTERVAL_SECONDS,
                         config.reclaim_interval_seconds);
+
+    config.dfs_async_offload = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_ASYNC_OFFLOAD, config.dfs_async_offload);
     config.reclaim_cycle_seconds =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_RECLAIM_CYCLE_SECONDS,
                         config.reclaim_cycle_seconds);

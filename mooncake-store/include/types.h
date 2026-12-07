@@ -281,17 +281,60 @@ static constexpr int DEFAULT_CLIENT_HTTP_PORT = 9300;
 static constexpr size_t DEFAULT_SSD_PREFETCH_COOLDOWN_SEC = 5;
 static constexpr size_t DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC = 30;
 
+// kLocalDisk adds a client-owned disk replica. kDfs finalizes the PROCESSING
+// DFS replica PutStart already allocated.
+enum class OffloadTargetKind : uint8_t {
+    kLocalDisk = 0,
+    kDfs = 1,
+};
+
+// Same fields as DistributedFSDescriptor. Duplicated because replica.h
+// includes this header.
+struct DfsOffloadTarget {
+    std::string file_path;
+    uint64_t offset = 0;
+    uint64_t object_size = 0;
+    uint64_t aligned_size = 0;
+    int32_t shard_idx = 0;
+
+    bool operator==(const DfsOffloadTarget&) const = default;
+};
+YLT_REFL(DfsOffloadTarget, file_path, offset, object_size, aligned_size,
+         shard_idx);
+
 struct OffloadTaskItem {
     std::string tenant_id;
     std::string key;
     int64_t size;
+    // compatible<> keeps a previous-release peer able to decode a local-disk
+    // task. Only a deferred DFS task sets these.
+    struct_pack::compatible<uint8_t, 1> target{};
+    struct_pack::compatible<uint64_t, 1> replica_id{};
+    struct_pack::compatible<DfsOffloadTarget, 1> dfs{};
+
+    [[nodiscard]] bool IsDfsTask() const {
+        return static_cast<bool>(target) &&
+               *target == static_cast<uint8_t>(OffloadTargetKind::kDfs) &&
+               static_cast<bool>(replica_id) && static_cast<bool>(dfs);
+    }
+
+    [[nodiscard]] uint64_t DfsReplicaId() const {
+        return replica_id ? *replica_id : 0;
+    }
+
+    [[nodiscard]] const DfsOffloadTarget& DfsTarget() const { return *dfs; }
 
     bool operator==(const OffloadTaskItem& other) const {
+        auto same = [](const auto& lhs, const auto& rhs) {
+            return static_cast<bool>(lhs) == static_cast<bool>(rhs) &&
+                   (!lhs || *lhs == *rhs);
+        };
         return tenant_id == other.tenant_id && key == other.key &&
-               size == other.size;
+               size == other.size && same(target, other.target) &&
+               same(replica_id, other.replica_id) && same(dfs, other.dfs);
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, target, replica_id, dfs);
 
 struct PromotionTaskItem {
     std::string tenant_id;

@@ -562,10 +562,19 @@ handles from rolled-back expansions), while bucket mode opens and closes bucket
 handles per operation or batch.
 
 For a DFS write, the client first completes any requested memory, NoF, and
-`SHARED_NVME_KV` transfers, then writes the DFS replica. On a new write or replacement,
-`Put`, `BatchPut`, `Upsert`, and `BatchUpsert` finalize only after the requested
-DFS write operations return successfully (request-synchronous finalization, not
-an `fsync` durability guarantee); an idempotent `Put` or `BatchPut` on an
+`SHARED_NVME_KV` transfers. With `MOONCAKE_DFS_ASYNC_OFFLOAD` enabled (the
+default), the client then ends the hot replicas and leaves the DFS replica
+`PROCESSING`: the master queues one deferred write on the client that owns a
+completed memory replica, and that client's offload worker materializes the
+DFS replica before flipping it to `COMPLETE`. The DFS replica only becomes
+readable at that point, and a deferred write that fails is dropped with
+`offload_failed` accounting instead of being reported as durable. With the
+flag disabled, with a placement that has no memory replica, or against a
+master that does not advertise the capability, the client writes the DFS
+replica inline: `Put`, `BatchPut`, `Upsert`, and `BatchUpsert` then finalize
+only after the requested DFS write operations return successfully
+(request-synchronous finalization, not an `fsync` durability guarantee).
+An idempotent `Put` or `BatchPut` on an
 already-existing key (`OBJECT_ALREADY_EXISTS`) returns success without writing
 or adding a DFS replica. If either an existing object or an incoming same-size
 `Upsert` has a DFS replica, the requested memory, NoF, and DFS replica counts

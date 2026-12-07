@@ -248,6 +248,10 @@ class WrappedMasterService {
 
     tl::expected<void, ErrorCode> MountLocalDiskSegment(const UUID& client_id,
                                                         bool enable_offloading);
+    // Capability probe for deferred DFS offload. A master that predates the
+    // feature does not expose this RPC at all, so clients treat a failure as
+    // "unsupported" and keep writing DFS inline.
+    tl::expected<void, ErrorCode> SupportsDfsAsyncOffload();
 
     tl::expected<void, ErrorCode> UnmountLocalDiskSegment(
         const UUID& client_id);

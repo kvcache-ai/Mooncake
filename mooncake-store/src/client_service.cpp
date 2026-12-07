@@ -301,6 +301,28 @@ bool NonDfsTransfersSucceeded(const ReplicaTransferSummary& summary) {
            summary.failed_shared_transfers == 0;
 }
 
+// Counts the deferred DFS replica as already transferred. False leaves the
+// caller on the inline write path.
+bool ConsumeDeferredDfs(const Client& client, ReplicaTransferSummary& summary) {
+    if (!client.ShouldDeferDfsOffload(summary.allocated_dfs_replicas,
+                                      summary.allocated_memory_replicas) ||
+        !NonDfsTransfersSucceeded(summary)) {
+        return false;
+    }
+    for (size_t i = 0; i < summary.allocated_dfs_replicas; ++i) {
+        summary.RecordSuccess(ReplicaType::DFS);
+    }
+    return true;
+}
+
+void ApplyDeferredEnd(const Client& client,
+                      std::optional<ReplicaType>& end_type,
+                      bool dfs_deferred) {
+    if (end_type.has_value()) {
+        end_type = client.FinalEndType(*end_type, dfs_deferred);
+    }
+}
+
 bool AllAllocatedTransfersSucceeded(const ReplicaTransferSummary& summary) {
     return NonDfsTransfersSucceeded(summary) &&
            summary.successful_dfs_transfers == summary.allocated_dfs_replicas &&
@@ -2304,7 +2326,8 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         }
     }
 
-    if (transfer_summary.allocated_dfs_replicas > 0 &&
+    const bool dfs_deferred = ConsumeDeferredDfs(*this, transfer_summary);
+    if (!dfs_deferred && transfer_summary.allocated_dfs_replicas > 0 &&
         NonDfsTransfersSucceeded(transfer_summary)) {
         std::vector<std::string> dfs_keys;
         std::vector<const std::vector<Slice>*> dfs_slices;
@@ -2344,8 +2367,9 @@ tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
         metrics_->transfer_metric.put_latency_us.observe(us_put);
     }
 
-    const auto finalize_decision =
+    auto finalize_decision =
         DetermineFinalizeDecision(client_cfg, transfer_summary);
+    ApplyDeferredEnd(*this, finalize_decision.end_type, dfs_deferred);
 
     if (finalize_decision.end_type.has_value()) {
         auto end_result = master_client_.PutEnd(
@@ -2510,7 +2534,8 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         transfer_summary.RecordSuccess(replica_type);
     }
 
-    if (transfer_summary.allocated_dfs_replicas > 0 &&
+    const bool dfs_deferred = ConsumeDeferredDfs(*this, transfer_summary);
+    if (!dfs_deferred && transfer_summary.allocated_dfs_replicas > 0 &&
         NonDfsTransfersSucceeded(transfer_summary)) {
         std::vector<std::string> dfs_keys;
         std::vector<const std::vector<Slice>*> dfs_slices;
@@ -2549,8 +2574,9 @@ tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
         metrics_->transfer_metric.put_latency_us.observe(us);
     }
 
-    const auto finalize_decision =
+    auto finalize_decision =
         DetermineFinalizeDecision(client_cfg, transfer_summary);
+    ApplyDeferredEnd(*this, finalize_decision.end_type, dfs_deferred);
     if (finalize_decision.end_type.has_value()) {
         auto end_result = master_client_.UpsertEnd(
             ObjectMeta{key, object_checksum}, *finalize_decision.end_type);
@@ -3359,7 +3385,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::WriteSharedKvReplicas(
     return shared_kv_backend_->BatchWrite(requests);
 }
 
-void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
+void Client::SubmitDfsWrites(std::vector<PutOperation>& ops, bool allow_defer) {
     std::vector<std::string> keys;
     std::vector<const std::vector<Slice>*> slice_lists;
     std::vector<DistributedFSDescriptor> descriptors;
@@ -3380,6 +3406,10 @@ void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
             ++skipped_writes;
             VLOG(1) << "Skipping DFS write, action=skip, key=" << op.key
                     << ", reason=non_dfs_transfer_failed";
+            continue;
+        }
+
+        if (allow_defer && ConsumeDeferredDfs(*this, op.transfer_summary)) {
             continue;
         }
 
@@ -3483,6 +3513,7 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     };
 
     BatchFinalizeGroup end_all_group;
+    BatchFinalizeGroup end_hot_group;
     BatchFinalizeGroup end_memory_group;
     BatchFinalizeGroup end_nof_group;
     BatchFinalizeGroup end_shared_group;
@@ -3511,6 +3542,15 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
             switch (*replica_type) {
                 case ReplicaType::ALL:
                     add_group_entry(is_end ? end_all_group : revoke_all_group,
+                                    key, index);
+                    ++pending_finalize_actions[index];
+                    break;
+                case ReplicaType::HOT:
+                    // A deferred DFS replica ends the hot replicas in the
+                    // foreground and leaves DFS PROCESSING for the offload
+                    // queue. Revoking a HOT write still revokes every
+                    // replica, so it shares the ALL group.
+                    add_group_entry(is_end ? end_hot_group : revoke_all_group,
                                     key, index);
                     ++pending_finalize_actions[index];
                     break;
@@ -3563,8 +3603,12 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
             continue;
         }
 
-        const auto finalize_decision = DetermineFinalizeDecision(
+        auto finalize_decision = DetermineFinalizeDecision(
             op.ToReplicateConfig(), op.transfer_summary);
+        ApplyDeferredEnd(*this, finalize_decision.end_type,
+                         ShouldDeferDfsOffload(
+                             op.transfer_summary.allocated_dfs_replicas,
+                             op.transfer_summary.allocated_memory_replicas));
         should_succeed[i] = finalize_decision.success;
         terminal_errors[i] = finalize_decision.error;
         add_finalize_action(finalize_decision.end_type, true, op.key, i);
@@ -3633,6 +3677,7 @@ void Client::FinalizeBatchPut(std::vector<PutOperation>& ops) {
     };
 
     process_end_group(end_all_group, ReplicaType::ALL);
+    process_end_group(end_hot_group, ReplicaType::HOT);
     process_end_group(end_memory_group, ReplicaType::MEMORY);
     process_end_group(end_nof_group, ReplicaType::NOF_SSD);
     process_end_group(end_shared_group, ReplicaType::SHARED_NVME_KV);
@@ -3913,7 +3958,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
     SubmitSharedKvWrites(ops);
-    SubmitDfsWrites(ops);
+    SubmitDfsWrites(ops, true);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -3968,7 +4013,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
-    SubmitDfsWrites(ops);
+    // BatchUpsertEnd has no replica-type argument, so upsert keeps the
+    // synchronous DFS write contract for now.
+    SubmitDfsWrites(ops, false);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -4607,6 +4654,10 @@ WeightRpcResult<WeightResidencyOperation> Client::QueryWeightOperation(
 WeightRpcResult<WeightRevisionMetadata> Client::DeleteWeightRevision(
     const DeleteWeightRevisionRequest& request) {
     return master_client_.DeleteWeightRevision(request);
+}
+
+tl::expected<void, ErrorCode> Client::SupportsDfsAsyncOffload() {
+    return master_client_.SupportsDfsAsyncOffload();
 }
 
 void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }

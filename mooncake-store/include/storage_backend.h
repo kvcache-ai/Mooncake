@@ -342,6 +342,11 @@ struct FileStorageConfig {
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
 
+    // Materialize a Put's DFS replica through the offload queue instead of
+    // writing it inline. On by default: the foreground returns once the hot
+    // replicas are committed and the shared DFS copy lands in the background.
+    bool dfs_async_offload = true;
+
     // Interval between reclaim passes (bucket backend only); 0 disables them.
     uint32_t reclaim_interval_seconds = 10;
     // Time in which the passes check every stored key against the master.

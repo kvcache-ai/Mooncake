@@ -43,6 +43,7 @@ inline std::ostream& operator<<(std::ostream& os,
                              {ReplicaType::LOCAL_DISK, "LOCAL_DISK"},
                              {ReplicaType::NOF_SSD, "NOF_SSD"},
                              {ReplicaType::ALL, "ALL"},
+                             {ReplicaType::HOT, "HOT"},
                              {ReplicaType::DFS, "DFS"},
                              {ReplicaType::SHARED_NVME_KV, "SHARED_NVME_KV"}};
 

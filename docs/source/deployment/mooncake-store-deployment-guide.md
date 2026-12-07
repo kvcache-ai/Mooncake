@@ -1067,9 +1067,15 @@ publishes a descriptor containing the shard, offset, and object size. Clients
 use that descriptor to access the same files through either regular POSIX I/O
 or the HF3FS USRBIO adapter.
 
-DFS replicas are separate from `LOCAL_DISK` SSD-offload replicas. They do not
-use the legacy `--root_fs_dir` persistence path or the master's asynchronous
-offload task queue.
+DFS replicas are separate from `LOCAL_DISK` SSD-offload replicas: they do not
+use the legacy `--root_fs_dir` persistence path and they never create a
+`LOCAL_DISK` copy. They do share the master's asynchronous offload task queue.
+By default a DFS write is deferred to that queue: the caller's `Put` returns
+once the memory, NoF, and `SHARED_NVME_KV` replicas are committed, the master
+asks the client holding a completed memory replica to write the shared object,
+and the DFS replica turns readable when that write reports back. Set
+`MOONCAKE_DFS_ASYNC_OFFLOAD=false` on the client to keep the DFS write on the
+request path instead.
 
 ```{note}
 DFS allocator state is not yet restored after a master restart or HA leader
@@ -1161,6 +1167,7 @@ is required.
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | Master | `0.7` | Usage ratio targeted by an eviction cycle. |
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
+| `MOONCAKE_DFS_ASYNC_OFFLOAD` | Clients | `true` | Defer the DFS write of `Put`/`BatchPut`/`Upsert` to the offload queue and return once the hot replicas are committed. Requires a master that advertises the capability; clients fall back to an inline DFS write otherwise. |
 
 #### Growing DFS capacity online
 
