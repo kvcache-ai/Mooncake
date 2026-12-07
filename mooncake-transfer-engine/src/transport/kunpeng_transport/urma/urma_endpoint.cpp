@@ -745,6 +745,11 @@ int UrmaEndpoint::construct(GlobalConfig& config) {
 }
 
 int UrmaEndpoint::deconstruct() {
+    RWSpinlock::WriteGuard guard(lock_);
+    ++generation_;
+    active_ = false;
+    status_.store(UNCONNECTED);
+
     int ret = 0;
     for (size_t i = 0; i < jetty_list_.size(); ++i) {
         auto imported_it = imported_jetty_map_.find(jetty_list_[i]);
@@ -784,6 +789,7 @@ int UrmaEndpoint::deconstruct() {
     }
     jetty_list_.clear();
     delete[] wr_depth_list_;
+    wr_depth_list_ = nullptr;
     imported_jetty_map_.clear();
     return 0;
 }
@@ -794,6 +800,7 @@ void UrmaEndpoint::setPeerNicPath(const std::string& peer_nic_path) {
         LOG(WARNING) << "Previous connection will be discarded";
         disconnectUnlocked();
     }
+    ++generation_;
     peer_nic_path_ = peer_nic_path;
 }
 
@@ -807,36 +814,37 @@ const std::string UrmaEndpoint::toString() const {
 }
 
 int UrmaEndpoint::setupConnectionsByActive() {
-    RWSpinlock::WriteGuard guard(lock_);
-    if (connected()) {
-        LOG(INFO) << "Connection has been established";
-        return 0;
+    HandShakeDesc local_desc, peer_desc;
+    uint64_t generation;
+    {
+        RWSpinlock::WriteGuard guard(lock_);
+        if (!active_) return ERR_ENDPOINT;
+        if (connected()) return 0;
+        generation = generation_;
+        local_desc.local_nic_path = context_->nicPath();
+        local_desc.peer_nic_path = peer_nic_path_;
+        local_desc.jetty_num = JettyNum();
     }
 
-    if (context_->nicPath() == peer_nic_path_) {
-        auto segment_desc =
+    if (local_desc.local_nic_path == local_desc.peer_nic_path) {
+        auto desc =
             context_->engine().meta()->getSegmentDescByID(LOCAL_SEGMENT_ID);
-        if (segment_desc) {
-            for (auto& nic : segment_desc->devices) {
-                if (nic.name == context_->deviceName()) {
-                    return doSetupConnection(nic.eid, JettyNum());
-                }
-            }
+        RWSpinlock::WriteGuard guard(lock_);
+        if (!active_ || generation_ != generation) return ERR_ENDPOINT;
+        if (connected()) return 0;
+        if (desc) {
+            for (auto& nic : desc->devices)
+                if (nic.name == context_->deviceName())
+                    return doSetupConnection(nic.eid, local_desc.jetty_num);
         }
-        LOG(ERROR) << "Peer NIC " << context_->deviceName()
-                   << " not found in localhost";
         return ERR_DEVICE_NOT_FOUND;
     }
 
-    HandShakeDesc local_desc, peer_desc;
-    local_desc.local_nic_path = context_->nicPath();
-    local_desc.peer_nic_path = peer_nic_path_;
-    local_desc.jetty_num = JettyNum();
-
-    auto peer_server_name = getServerNameFromNicPath(peer_nic_path_);
-    auto peer_nic_name = getNicNameFromNicPath(peer_nic_path_);
+    auto peer_server_name = getServerNameFromNicPath(local_desc.peer_nic_path);
+    auto peer_nic_name = getNicNameFromNicPath(local_desc.peer_nic_path);
     if (peer_server_name.empty() || peer_nic_name.empty()) {
-        LOG(ERROR) << "Parse peer nic path failed: " << peer_nic_path_;
+        LOG(ERROR) << "Parse peer nic path failed: "
+                   << local_desc.peer_nic_path;
         return ERR_INVALID_ARGUMENT;
     }
 
@@ -849,7 +857,7 @@ int UrmaEndpoint::setupConnectionsByActive() {
         return ERR_REJECT_HANDSHAKE;
     }
 
-    if (peer_desc.local_nic_path != peer_nic_path_ ||
+    if (peer_desc.local_nic_path != local_desc.peer_nic_path ||
         peer_desc.peer_nic_path != local_desc.local_nic_path) {
         LOG(ERROR) << "Invalid argument: received packet mismatch"
                    << ", local.local_nic_path: " << local_desc.local_nic_path
@@ -861,6 +869,9 @@ int UrmaEndpoint::setupConnectionsByActive() {
 
     auto segment_desc =
         context_->engine().meta()->getSegmentDescByName(peer_server_name);
+    RWSpinlock::WriteGuard guard(lock_);
+    if (!active_ || generation_ != generation) return ERR_ENDPOINT;
+    if (connected()) return 0;  // Passive handshake completed during the RPC.
     if (segment_desc) {
         for (auto& nic : segment_desc->devices) {
             if (nic.name == peer_nic_name) {
@@ -874,6 +885,7 @@ int UrmaEndpoint::setupConnectionsByActive() {
 }
 
 void UrmaEndpoint::disconnectUnlocked() {
+    ++generation_;
     urma_jetty_attr_t attr;
     memset(&attr, 0, sizeof(attr));
     attr.state = URMA_JETTY_STATE_RESET;
@@ -917,37 +929,43 @@ void UrmaEndpoint::disconnectUnlocked() {
 
 int UrmaEndpoint::setupConnectionsByPassive(const HandShakeDesc& peer_desc,
                                             HandShakeDesc& local_desc) {
+    uint64_t generation;
+    {
+        RWSpinlock::ReadGuard guard(lock_);
+        if (!active_) return ERR_ENDPOINT;
+        generation = generation_;
+        if (peer_desc.peer_nic_path != context_->nicPath() ||
+            peer_desc.local_nic_path != peer_nic_path_) {
+            local_desc.reply_msg =
+                "Invalid argument: peer nic path inconsistency, expect " +
+                context_->nicPath() + " + " + peer_nic_path_ + ", while got " +
+                peer_desc.peer_nic_path + " + " + peer_desc.local_nic_path;
+
+            LOG(ERROR) << local_desc.reply_msg;
+            return ERR_REJECT_HANDSHAKE;
+        }
+    }
+    auto peer_server_name = getServerNameFromNicPath(peer_desc.local_nic_path);
+    auto peer_nic_name = getNicNameFromNicPath(peer_desc.local_nic_path);
+    if (peer_server_name.empty() || peer_nic_name.empty()) {
+        local_desc.reply_msg =
+            "Parse peer nic path failed: " + peer_desc.local_nic_path;
+        LOG(ERROR) << local_desc.reply_msg;
+        return ERR_INVALID_ARGUMENT;
+    }
+
+    auto segment_desc =
+        context_->engine().meta()->getSegmentDescByName(peer_server_name);
     RWSpinlock::WriteGuard guard(lock_);
+    if (!active_ || generation_ != generation) return ERR_ENDPOINT;
     if (connected()) {
         LOG(WARNING) << "Re-establish connection: " << toString();
         disconnectUnlocked();
     }
 
-    if (peer_desc.peer_nic_path != context_->nicPath() ||
-        peer_desc.local_nic_path != peer_nic_path_) {
-        local_desc.reply_msg =
-            "Invalid argument: peer nic path inconsistency, expect " +
-            context_->nicPath() + " + " + peer_nic_path_ + ", while got " +
-            peer_desc.peer_nic_path + " + " + peer_desc.local_nic_path;
-
-        LOG(ERROR) << local_desc.reply_msg;
-        return ERR_REJECT_HANDSHAKE;
-    }
-
-    auto peer_server_name = getServerNameFromNicPath(peer_nic_path_);
-    auto peer_nic_name = getNicNameFromNicPath(peer_nic_path_);
-    if (peer_server_name.empty() || peer_nic_name.empty()) {
-        local_desc.reply_msg = "Parse peer nic path failed: " + peer_nic_path_;
-        LOG(ERROR) << local_desc.reply_msg;
-        return ERR_INVALID_ARGUMENT;
-    }
-
     local_desc.local_nic_path = context_->nicPath();
     local_desc.peer_nic_path = peer_nic_path_;
     local_desc.jetty_num = JettyNum();
-
-    auto segment_desc =
-        context_->engine().meta()->getSegmentDescByName(peer_server_name);
     if (segment_desc) {
         for (auto& nic : segment_desc->devices)
             if (nic.name == peer_nic_name)
@@ -971,7 +989,7 @@ int UrmaEndpoint::submitPostSend(
     std::vector<Transport::Slice*>& slice_list,
     std::vector<Transport::Slice*>& failed_slice_list) {
     RWSpinlock::WriteGuard guard(lock_);
-    if (!active_) return 0;
+    if (!active_ || !connected()) return 0;
     int jetty_index = SimpleRandom::Get().next(jetty_list_.size());
     int wr_count = std::min(max_wr_depth_ - wr_depth_list_[jetty_index],
                             (int)slice_list.size());

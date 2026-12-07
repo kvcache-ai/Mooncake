@@ -15,7 +15,9 @@
 #ifndef UB_CONTEXT_H
 #define UB_CONTEXT_H
 
+#include <asio/thread_pool.hpp>
 #include <atomic>
+#include <future>
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
@@ -51,6 +53,8 @@ class UbWorkerPool {
 
     void redispatch(std::vector<Transport::Slice*>& slice_list, int thread_id);
 
+    void finishRedispatch(int thread_id);
+
     void transferWorker(int thread_id);
 
     void monitorWorker();
@@ -67,6 +71,14 @@ class UbWorkerPool {
     std::mutex cond_mutex_;
     std::condition_variable cond_var_;
     using SliceList = std::vector<Transport::Slice*>;
+    struct PendingRefresh {
+        std::future<std::shared_ptr<Transport::SegmentDesc>> result;
+        SliceList slices;
+    };
+    // Only the owner posting worker reads or modifies its pending slices.
+    std::vector<std::unordered_map<Transport::SegmentID, PendingRefresh>>
+        pending_refresh_;
+    asio::thread_pool peer_rpc_pool_{4};
     const static int kShardCount = 8;
     std::unordered_map<std::string, SliceList> slice_queue_[kShardCount];
     std::atomic<uint64_t> slice_queue_count_[kShardCount];
@@ -75,7 +87,7 @@ class UbWorkerPool {
         collective_slice_queue_;
     std::atomic<uint64_t> submitted_slice_count_;
     std::atomic<uint64_t> processed_slice_count_;
-    uint64_t success_nr_polls = 0, failed_nr_polls = 0;
+    std::atomic<uint64_t> success_nr_polls{0}, failed_nr_polls{0};
 };
 
 class UbEndpointStore {
@@ -377,7 +389,7 @@ class UbContext {
 
     std::shared_ptr<UbWorkerPool> worker_pool_;
 
-    volatile bool active_;
+    std::atomic<bool> active_;
 
     bool show_work_request_flushed_error_;
 };
