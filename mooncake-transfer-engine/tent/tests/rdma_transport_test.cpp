@@ -897,6 +897,58 @@ TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoSkipsBuffersWithRegions) {
     RdmaTransportTestPeer::releaseSliceQuota(*workers_, &second, 0, 0);
 }
 
+// A slice whose buffers the memo cannot serve drops the memo, so a later
+// slice of the earlier buffers is resolved again instead of reusing hints
+// from before that lookup.
+TEST_F(RdmaSliceMetadataLifetimeTest, RouteMemoIsDroppedByAnUncachedLookup) {
+    std::vector<char> other(4096);
+    const uint64_t other_half = other.size() / 2;
+    ASSERT_TRUE(
+        metadata_->segmentManager()
+            .updateLocal([&](SegmentDesc& segment) {
+                auto& memory = std::get<MemorySegmentDesc>(segment.detail);
+                BufferDesc buffer = memory.buffers[0];
+                buffer.addr = reinterpret_cast<uint64_t>(other.data());
+                buffer.length = other.size();
+                buffer.lkey = {121, 122};
+                buffer.regions = {{other_half, gpuLocation()},
+                                  {other.size() - other_half, gpuLocation()}};
+                memory.buffers.push_back(buffer);
+                return Status::OK();
+            })
+            .ok());
+    RdmaTask task;
+    task.request = request_;
+    const uint64_t half = request_.length / 2;
+    RdmaSlice first;
+    setRouteTestSlice(first, task, request_, 0, half);
+    RdmaSlice uncached;
+    uncached.task = &task;
+    uncached.source_addr = other.data();
+    uncached.target_addr = request_.target_offset;
+    uncached.length = other_half;
+    RdmaSlice again;
+    setRouteTestSlice(again, task, request_, half, half);
+
+    RdmaTransportTestPeer::beginRouteRound(*workers_);
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &first).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &uncached).ok());
+    EXPECT_FALSE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    ASSERT_TRUE(
+        RdmaTransportTestPeer::generatePostPath(*workers_, &again).ok());
+    EXPECT_TRUE(RdmaTransportTestPeer::routeMemoValid(*workers_));
+    RdmaTransportTestPeer::endRouteRound(*workers_);
+
+    EXPECT_EQ(first.source_lkey, 101u + first.source_dev_id);
+    EXPECT_EQ(uncached.source_lkey, 121u + uncached.source_dev_id);
+    EXPECT_EQ(again.source_lkey, 101u + again.source_dev_id);
+    for (auto* slice : {&first, &uncached, &again})
+        RdmaTransportTestPeer::releaseSliceQuota(*workers_, slice, 0, 0);
+}
+
 TEST_F(RdmaSliceMetadataLifetimeTest, AffinityRetryRechargesPinnedNic) {
     RdmaTransportTestPeer::setDestDeviceAffinity(*workers_, true);
     workers_->getDeviceSelector()->setSmartSelection(true);

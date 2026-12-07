@@ -2087,6 +2087,10 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
         target_ptr = &memo.target;
         from_memo = true;
     } else {
+        // A fresh lookup replaces what the memo held: its buffers become the
+        // memo below, or the memo stays empty. A later slice of this round is
+        // never served hints older than the last lookup.
+        if (memo.valid) memo.clear();
         CHECK_STATUS(
             getRouteHint(fresh_source, LOCAL_SEGMENT_ID, source_addr, length));
         CHECK_STATUS(
