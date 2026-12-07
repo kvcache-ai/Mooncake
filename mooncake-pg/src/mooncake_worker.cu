@@ -16,14 +16,20 @@
 
 namespace mooncake {
 
-__global__ void enqueueTaskKernel(int opType, size_t dataSize,
-                                  int64_t broadcastRoot, int bufferOffset,
-                                  uint64_t submitSequence,
-                                  int32_t* failedRanksHint,
-                                  bool resetFailedRanksHint, void* meta,
-                                  bool* activeRanks, int32_t* activeRanksMirror,
-                                  size_t activeRanksCount, Task* tasks,
-                                  size_t taskId) {
+// Waits until the host worker releases the slot, then applies an active-ranks
+// mirror update requested for it.
+static __device__ void waitForRelease(bool* activeRanks,
+                                      int32_t* activeRanksMirror,
+                                      size_t activeRanksCount, Task* tasks,
+                                      size_t taskId);
+
+__global__ void enqueueTaskKernel(
+    int opType, size_t dataSize, int64_t broadcastRoot, int bufferOffset,
+    uint64_t submitSequence, int32_t* failedRanksHint,
+    bool resetFailedRanksHint, uint64_t peerCopyMask, uint64_t peerTableVersion,
+    bool holdsPeerCopies, void* meta, bool* activeRanks,
+    int32_t* activeRanksMirror, size_t activeRanksCount, Task* tasks,
+    size_t taskId) {
     // Copy task into slot
     tasks[taskId].opType = opType;
     tasks[taskId].dataSize = dataSize;
@@ -32,12 +38,33 @@ __global__ void enqueueTaskKernel(int opType, size_t dataSize,
     tasks[taskId].submitSequence = submitSequence;
     tasks[taskId].failedRanksHint = failedRanksHint;
     tasks[taskId].resetFailedRanksHint = resetFailedRanksHint;
+    tasks[taskId].peerCopyMask = peerCopyMask;
+    tasks[taskId].peerTableVersion = peerTableVersion;
+    tasks[taskId].peerCopyAllowed = 0;
+    tasks[taskId].peerCopyPhase = kPeerCopyPending;
     tasks[taskId].transferGroupMeta = meta;
 
     // Publish task metadata before notifying the host worker thread.
     __threadfence_system();
     tasks[taskId].active = true;
 
+    // The peer copies after this kernel may store only once the host worker
+    // has cleared them; peerCopyStoredKernel then waits for the release.
+    if (holdsPeerCopies) {
+        while (device::mc_ld_acquire_u64(&tasks[taskId].peerCopyPhase) ==
+               kPeerCopyPending) {
+        }
+        return;
+    }
+
+    waitForRelease(activeRanks, activeRanksMirror, activeRanksCount, tasks,
+                   taskId);
+}
+
+static __device__ void waitForRelease(bool* activeRanks,
+                                      int32_t* activeRanksMirror,
+                                      size_t activeRanksCount, Task* tasks,
+                                      size_t taskId) {
     // Spin-wait until the host worker thread releases the slot
     while (tasks[taskId].active) {
         __threadfence_system();
@@ -144,6 +171,82 @@ __global__ void reduceKernel(scalar_t* dst, const scalar_t* src,
     }
 }
 
+#if defined(USE_CUDA)
+namespace {
+
+template <typename T>
+__device__ __forceinline__ void copyStrided(char* dst, const char* src,
+                                            uint64_t bytes, uint64_t first,
+                                            uint64_t stride) {
+    auto* out = reinterpret_cast<T*>(dst);
+    const auto* in = reinterpret_cast<const T*>(src);
+    const uint64_t count = bytes / sizeof(T);
+    for (uint64_t i = first; i < count; i += stride) {
+        out[i] = in[i];
+    }
+}
+
+}  // namespace
+
+// Stores one staged chunk to every target: blockIdx.y selects the target and
+// the blocks along x split its bytes.
+__global__ void peerCopyKernel(PeerCopyParams params) {
+    const uint32_t target = blockIdx.y;
+    const bool remote = (params.remoteTargets >> target) & 1;
+    if (remote) {
+        __shared__ bool storesTarget;
+        if (threadIdx.x == 0) {
+            const uint32_t peer = params.peer[target];
+            storesTarget =
+                (!params.allowed ||
+                 ((device::mc_ld_acquire_u64(params.allowed) >> peer) & 1)) &&
+                device::mc_ld_acquire_u64(&params.replacedAt[peer]) <=
+                    params.tableVersion;
+        }
+        __syncthreads();
+        if (!storesTarget) return;
+    }
+
+    char* dst = params.dst[target];
+    const char* src = params.src + params.srcOffset[target];
+    const uint64_t first = uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t{gridDim.x} * blockDim.x;
+    // Use the widest access that both pointers and the length allow. Pieces
+    // start at multiples of the chunk size, so a chunk size that is not a
+    // multiple of 16 narrows the accesses of every target.
+    const uint64_t alignment = reinterpret_cast<uintptr_t>(dst) |
+                               reinterpret_cast<uintptr_t>(src) | params.bytes;
+    if (alignment % 16 == 0) {
+        copyStrided<int4>(dst, src, params.bytes, first, stride);
+    } else if (alignment % 8 == 0) {
+        copyStrided<uint2>(dst, src, params.bytes, first, stride);
+    } else if (alignment % 4 == 0) {
+        copyStrided<uint32_t>(dst, src, params.bytes, first, stride);
+    } else if (alignment % 2 == 0) {
+        copyStrided<uint16_t>(dst, src, params.bytes, first, stride);
+    } else {
+        copyStrided<uint8_t>(dst, src, params.bytes, first, stride);
+    }
+
+    if (remote) {
+        // Complete the stores to the peer before the stream-ordered
+        // peerCopyStoredKernel lets the host worker signal that peer.
+        __threadfence_system();
+    }
+}
+
+__global__ void peerCopyStoredKernel(bool launched, bool* activeRanks,
+                                     int32_t* activeRanksMirror,
+                                     size_t activeRanksCount, Task* tasks,
+                                     size_t taskId) {
+    device::mc_st_release_u64(
+        &tasks[taskId].peerCopyPhase,
+        launched ? kPeerCopyStored : kPeerCopyNotLaunched);
+    waitForRelease(activeRanks, activeRanksMirror, activeRanksCount, tasks,
+                   taskId);
+}
+#endif
+
 }  // namespace mooncake
 
 // ── Kernel launch wrappers ────────────────────────────────────────
@@ -160,19 +263,55 @@ namespace mooncake {
 void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
                              int bufferOffset, uint64_t submitSequence,
                              int32_t* failedRanksHint,
-                             bool resetFailedRanksHint, void* meta,
-                             bool* activeRanks, int32_t* activeRanksMirror,
+                             bool resetFailedRanksHint, uint64_t peerCopyMask,
+                             uint64_t peerTableVersion, bool holdsPeerCopies,
+                             void* meta, bool* activeRanks,
+                             int32_t* activeRanksMirror,
                              size_t activeRanksCount, Task* tasks,
                              size_t taskId, cudaStream_t stream) {
     enqueueTaskKernel<<<1, 1, 0, stream>>>(
         opType, dataSize, broadcastRoot, bufferOffset, submitSequence,
-        failedRanksHint, resetFailedRanksHint, meta, activeRanks,
-        activeRanksMirror, activeRanksCount, tasks, taskId);
+        failedRanksHint, resetFailedRanksHint, peerCopyMask, peerTableVersion,
+        holdsPeerCopies, meta, activeRanks, activeRanksMirror, activeRanksCount,
+        tasks, taskId);
 }
 
 void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream) {
     readDoneKernel<<<1, 1, 0, stream>>>(halfReads);
 }
+
+#if defined(USE_CUDA)
+cudaError_t launchPeerCopyKernel(const PeerCopyParams& params,
+                                 cudaStream_t stream) {
+    if (params.numTargets == 0) return cudaSuccess;
+    // A few blocks per target keep a large chunk bandwidth-bound while
+    // bounding the SMs one launch can occupy; small chunks use one block.
+    constexpr unsigned kThreads = 256;
+    constexpr uint64_t kBytesPerBlock = 64 * 1024;
+    constexpr unsigned kMaxBlocks = 16;
+    const unsigned max_blocks_per_target =
+        std::max(1u, kMaxBlocks / params.numTargets);
+    const uint64_t wanted_blocks =
+        (params.bytes + kBytesPerBlock - 1) / kBytesPerBlock;
+    const auto blocks_per_target = static_cast<unsigned>(
+        std::clamp<uint64_t>(wanted_blocks, 1, max_blocks_per_target));
+    // Unlike cudaGetLastError() after <<<>>>, this does not pick up a
+    // non-sticky error left by an earlier, unrelated call.
+    void* args[] = {const_cast<PeerCopyParams*>(&params)};
+    return cudaLaunchKernel(reinterpret_cast<const void*>(&peerCopyKernel),
+                            dim3(blocks_per_target, params.numTargets),
+                            dim3(kThreads), args, 0, stream);
+}
+
+void launchPeerCopyStoredKernel(bool launched, bool* activeRanks,
+                                int32_t* activeRanksMirror,
+                                size_t activeRanksCount, Task* tasks,
+                                size_t taskId, cudaStream_t stream) {
+    peerCopyStoredKernel<<<1, 1, 0, stream>>>(launched, activeRanks,
+                                              activeRanksMirror,
+                                              activeRanksCount, tasks, taskId);
+}
+#endif
 
 #define DEF_LAUNCH_REDUCE(scalar_t, suffix)                                   \
     void launchReduceKernel_##suffix(                                         \
@@ -240,6 +379,15 @@ void preloadReduceKernels() {
     // Its first launch follows a spinning enqueue kernel. A lazy load there
     // can wait for that kernel, and so for every peer to issue the collective.
     preload("readDoneKernel", reinterpret_cast<const void*>(readDoneKernel));
+    // The same goes for the peer-copy kernels, and for the enqueue kernel of a
+    // collective issued on an independent stream while another one spins.
+    preload("enqueueTaskKernel",
+            reinterpret_cast<const void*>(enqueueTaskKernel));
+#if defined(USE_CUDA)
+    preload("peerCopyKernel", reinterpret_cast<const void*>(peerCopyKernel));
+    preload("peerCopyStoredKernel",
+            reinterpret_cast<const void*>(peerCopyStoredKernel));
+#endif
 #endif
 }
 
