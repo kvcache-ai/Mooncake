@@ -244,6 +244,27 @@ class MasterServiceTestPeer {
         return service.eviction_thread_;
     }
 
+    static void StopEvictionForTesting(MasterService& service) {
+        service.eviction_running_.store(false, std::memory_order_relaxed);
+        if (service.eviction_thread_.joinable()) {
+            service.eviction_thread_.join();
+        }
+    }
+
+    static void StartEvictionForTesting(MasterService& service) {
+        if (service.eviction_thread_.joinable()) {
+            return;
+        }
+        service.eviction_running_.store(true, std::memory_order_relaxed);
+        service.eviction_thread_ =
+            std::thread(&MasterService::EvictionThreadFunc, &service);
+    }
+
+    static size_t DfsBucketRecoveryWaiters(const MasterService& service) {
+        return service.dfs_bucket_recovery_waiters_.load(
+            std::memory_order_relaxed);
+    }
+
     static auto& LocalSsdManager(MasterService& service) {
         return service.local_ssd_manager_;
     }
@@ -395,6 +416,13 @@ class MasterServiceTestPeer {
         service.ProcessDrainJobs();
     }
 
+    static void TriggerDrainJobTimeoutForTesting(MasterService& service,
+                                                 const UUID& job_id);
+
+    static void RescheduleDrainJobDeadlineForTesting(
+        MasterService& service, const UUID& job_id,
+        std::chrono::steady_clock::time_point deadline);
+
     static std::unique_lock<std::mutex> LockDrainJobForTesting(
         MasterService& service, const UUID& job_id) {
         std::shared_ptr<MasterService::DrainJob> job;
@@ -501,6 +529,16 @@ class MasterServiceTestPeer {
             service_.DiscardExpiredProcessingReplicas(*ns, now);
         }
     }
+
+    uint64_t ReleaseExpiredDiscardedReplicas(
+        const std::chrono::system_clock::time_point& now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        return service_.ReleaseExpiredDiscardedReplicas(now);
+    }
+
+    bool SetPutStartTimeForTesting(
+        const TenantId& tenant_id, const std::string& key,
+        std::chrono::system_clock::time_point put_start_time);
 
     uint32_t DynamicReplicationAdmissionMinHits() const {
         return service_.dynamic_replication_.AdmissionMinHits();

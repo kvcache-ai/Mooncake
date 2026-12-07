@@ -2138,6 +2138,7 @@ class MasterService {
     // capacity made available by the first recovery instead of each evicting
     // a different frozen bucket.
     std::mutex dfs_bucket_recovery_mutex_;
+    std::atomic<size_t> dfs_bucket_recovery_waiters_{0};
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
@@ -2295,6 +2296,7 @@ class MasterService {
         bool retained_by_drain);
     void ProcessDrainJobs();
     void ProcessDrainJobStop(DrainJob& job);
+    bool ApplyDrainJobTimeout(DrainJob& job);
     void HandleDrainJobTimeout(const std::weak_ptr<DrainJob>& job);
     void RefreshDrainJobTasks(DrainJob& job);
     bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);

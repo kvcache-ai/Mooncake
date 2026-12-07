@@ -5435,6 +5435,15 @@ auto MasterService::AdmitWithDfsRecovery(const ReplicateConfig& config,
     // request still needs to evict one bucket.
     if (!result && dfs_allocation_failed && config.dfs_replica_num > 0 &&
         bucket_allocator_ != nullptr) {
+        struct ScopedRecoveryWaiter {
+            std::atomic<size_t>& waiters;
+            explicit ScopedRecoveryWaiter(std::atomic<size_t>& w) : waiters(w) {
+                waiters.fetch_add(1, std::memory_order_relaxed);
+            }
+            ~ScopedRecoveryWaiter() {
+                waiters.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } waiter(dfs_bucket_recovery_waiters_);
         std::lock_guard recovery_lock(dfs_bucket_recovery_mutex_);
         dfs_allocation_failed = false;
         result = admit(&dfs_allocation_failed);
@@ -11159,31 +11168,35 @@ void MasterService::ProcessDrainJobStop(DrainJob& job) {
     FinishDrainJobCancellation(job);
 }
 
-void MasterService::HandleDrainJobTimeout(
-    const std::weak_ptr<DrainJob>& weak_job) {
-    auto job = weak_job.lock();
-    if (!job || !job_dispatch_running_.load()) {
-        return;
-    }
+bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
     auto expected = DrainStopReason::NONE;
-    job->stop_reason.compare_exchange_strong(expected, DrainStopReason::TIMEOUT,
-                                             std::memory_order_relaxed);
-    if (job->stop_reason.load(std::memory_order_relaxed) !=
+    job.stop_reason.compare_exchange_strong(expected, DrainStopReason::TIMEOUT,
+                                            std::memory_order_relaxed);
+    if (job.stop_reason.load(std::memory_order_relaxed) !=
         DrainStopReason::TIMEOUT) {
-        return;
+        return false;
     }
 
     // Never block the deadline scheduler on a long planning walk. The stop
     // flag makes that walk exit; retry until the job can be processed.
     bool retry = true;
     if (AdmitsBusinessWorkers()) {
-        std::unique_lock<std::mutex> lock(job->mutex, std::try_to_lock);
+        std::unique_lock<std::mutex> lock(job.mutex, std::try_to_lock);
         if (lock) {
-            ProcessDrainJobStop(*job);
-            retry = !IsDrainJobTerminal(job->status);
+            ProcessDrainJobStop(job);
+            retry = !IsDrainJobTerminal(job.status);
         }
     }
-    if (retry && job_dispatch_running_.load()) {
+    return retry;
+}
+
+void MasterService::HandleDrainJobTimeout(
+    const std::weak_ptr<DrainJob>& weak_job) {
+    auto job = weak_job.lock();
+    if (!job || !job_dispatch_running_.load()) {
+        return;
+    }
+    if (ApplyDrainJobTimeout(*job) && job_dispatch_running_.load()) {
         drain_job_deadline_scheduler_.Schedule(
             weak_job, std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kJobDispatchThreadSleepMs));

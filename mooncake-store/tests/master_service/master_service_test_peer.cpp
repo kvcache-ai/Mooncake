@@ -226,4 +226,49 @@ MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
     return {};
 }
 
+void MasterServiceTestPeer::TriggerDrainJobTimeoutForTesting(
+    MasterService& service, const UUID& job_id) {
+    std::shared_ptr<MasterService::DrainJob> job;
+    {
+        std::lock_guard<std::mutex> lock(service.job_mutex_);
+        auto it = service.drain_jobs_.find(job_id);
+        if (it == service.drain_jobs_.end()) {
+            return;
+        }
+        job = it->second;
+    }
+    (void)service.ApplyDrainJobTimeout(*job);
+}
+
+void MasterServiceTestPeer::RescheduleDrainJobDeadlineForTesting(
+    MasterService& service, const UUID& job_id,
+    std::chrono::steady_clock::time_point deadline) {
+    std::shared_ptr<MasterService::DrainJob> job;
+    {
+        std::lock_guard<std::mutex> lock(service.job_mutex_);
+        auto it = service.drain_jobs_.find(job_id);
+        if (it == service.drain_jobs_.end()) {
+            return;
+        }
+        job = it->second;
+    }
+    service.drain_job_deadline_scheduler_.RemoveIf(
+        [&](const std::weak_ptr<MasterService::DrainJob>& weak_job) {
+            return weak_job.lock() == job;
+        });
+    service.drain_job_deadline_scheduler_.Schedule(job, deadline);
+}
+
+bool MasterServiceTestPeer::SetPutStartTimeForTesting(
+    const TenantId& tenant_id, const std::string& key,
+    std::chrono::system_clock::time_point put_start_time) {
+    auto guard = WriteObject(
+        service_, ObjectIdentity{.tenant_id = tenant_id, .user_key = key});
+    if (!guard.has_value() || !guard->has_object()) {
+        return false;
+    }
+    guard->metadata().put_start_time = put_start_time;
+    return true;
+}
+
 }  // namespace mooncake::test
