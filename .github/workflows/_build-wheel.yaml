@@ -201,6 +201,38 @@ jobs:
             tar xz -C "$dest" --strip-components=1 "libfabric-${LIBFABRIC_HEADERS_VERSION}/include/rdma"
           test -f "$dest/include/rdma/fabric.h"
 
+      - name: Build OpenSSL for the wheel
+        # The manylinux builder images ship AlmaLinux 8's FIPS-patched OpenSSL
+        # 1.1.1k. When auditwheel bundles that libcrypto, importing the wheel
+        # aborts with "FATAL FIPS SELFTEST FAILURE" on FIPS hosts or whenever
+        # OPENSSL_FORCE_FIPS_MODE is set (#5984). Build a plain OpenSSL LTS
+        # instead and point CMake at it, so that is the libcrypto auditwheel
+        # bundles. --openssldir keeps it off the host's RHEL crypto-policies
+        # config, which only the distro's own OpenSSL understands.
+        env:
+          OPENSSL_VERSION: "3.5.9"
+          OPENSSL_SHA256: "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"
+        run: |
+          prefix="$RUNNER_TEMP/openssl"
+          src="$RUNNER_TEMP/openssl-src"
+          SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          # OpenSSL 3's Configure needs Perl's IPC::Cmd, which EL8 splits out.
+          if command -v dnf >/dev/null 2>&1; then
+            $SUDO dnf install -y perl-IPC-Cmd
+          fi
+          mkdir -p "$src"
+          curl --retry 3 --retry-delay 2 -fsSL -o "$RUNNER_TEMP/openssl.tar.gz" \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          echo "${OPENSSL_SHA256}  $RUNNER_TEMP/openssl.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/openssl.tar.gz" -C "$src" --strip-components=1
+          cd "$src"
+          ./Configure --prefix="$prefix" --libdir=lib --openssldir=/usr/local/ssl \
+            shared no-tests no-docs
+          make -j"$(nproc)"
+          make install_sw
+          echo "OPENSSL_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "CMAKE_ARGS=$CMAKE_ARGS -DOPENSSL_ROOT_DIR=$prefix" >> "$GITHUB_ENV"
+
       - name: Configure project
         run: |
           SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
@@ -252,7 +284,8 @@ jobs:
       - name: Build Python wheel
         run: |
           [ -d /usr/local/cuda ] && export CUDA_HOME=/usr/local/cuda
-          export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}:/usr/local/lib"
+          # The OpenSSL built above comes first, so auditwheel bundles it.
+          export LD_LIBRARY_PATH="$OPENSSL_PREFIX/lib:${LD_LIBRARY_PATH:-}:/usr/local/lib"
           variant=()
           [ -n "$VARIANT_FLAG" ] && variant=("$VARIANT_FLAG=1")
           wheel_builder=./scripts/build_wheel.sh
@@ -358,6 +391,17 @@ jobs:
           fi
           "$smoke_venv/bin/python" -c \
             'from mooncake import engine; assert engine.SUPPORT_EFA, "EFA support missing"'
+
+          # The bundled libcrypto must not be the builder's FIPS-patched build:
+          # it aborts at load time on FIPS hosts and whenever
+          # OPENSSL_FORCE_FIPS_MODE is set, even to 0 (#5984).
+          if find "$site_packages"/*.libs -name 'libcrypto*' 2>/dev/null | grep -F '1.1.1k'; then
+            echo "::error::The wheel bundles the builder's FIPS-patched libcrypto 1.1.1k"
+            exit 1
+          fi
+          for fips_mode in 0 1; do
+            OPENSSL_FORCE_FIPS_MODE=$fips_mode "$smoke_venv/bin/python" -c 'import mooncake.store'
+          done
 
           bash scripts/ci/check_wheel_typing.sh "$smoke_venv/bin/python"
 
