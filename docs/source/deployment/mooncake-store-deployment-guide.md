@@ -1163,6 +1163,7 @@ is required.
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | Master | `0.7` | Usage ratio targeted by an eviction cycle. |
 | `MOONCAKE_DFS_DEFERRED_FREE_SECONDS` | Master | `30` | Delay before a freed shard range may be reused. |
 | `MOONCAKE_DFS_EVICTION_CHECK_INTERVAL` | Master | `5` | Eviction check interval in seconds. |
+| `MOONCAKE_DFS_CUFILE_IO_THREADS` | Clients using `cufile` | `16` | Read threads that the `cufile` adapter shares across batches, `0`–`1024`; `0` reads each batch in order on the calling thread. See [GPUDirect Storage reads](#dfs-cufile-reads). |
 
 (dfs-cufile-reads)=
 #### GPUDirect Storage reads (`cufile` adapter)
@@ -1193,6 +1194,14 @@ links `libcufile`. Each process opens every shard it reads a second time with
 `O_DIRECT` and registers it with cuFile, so the DFS root must be on a
 filesystem that accepts `O_DIRECT`. Run `gdscheck -p` from the GDS tools to
 check what the platform supports.
+
+A cuFile read is synchronous and `O_DIRECT` reads get no readahead, so the
+adapter reads the objects of one batch concurrently on a pool of threads that
+all batches of the process share; the calling thread also reads.
+`MOONCAKE_DFS_CUFILE_IO_THREADS` sets the pool size (default `16`, range
+`0`–`1024`; `0` reads each batch in order on the calling thread). With this
+adapter, I/O on a shard is not serialized per shard, and a failed read or
+write on a shard is not retried through a reopened descriptor.
 
 #### Growing DFS capacity online
 

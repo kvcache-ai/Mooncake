@@ -7201,7 +7201,8 @@ CreateStorageBackend(const FileStorageConfig& config) {
                 fs_adapter = std::make_unique<PosixFsAdapter>();
             } else if (distributed_config.fs_adapter_type == "cufile") {
 #ifdef USE_DFS_CUFILE
-                fs_adapter = std::make_unique<CufileFsAdapter>();
+                fs_adapter = std::make_unique<CufileFsAdapter>(
+                    distributed_config.cufile_io_threads);
 #else
                 LOG(ERROR) << "The cufile DFS adapter requires Mooncake to be "
                               "built with -DUSE_DFS_CUFILE=ON";

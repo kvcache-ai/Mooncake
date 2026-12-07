@@ -97,6 +97,9 @@ bool HasCudaDevice() {
 
 class CufileFsAdapterTest : public ::testing::Test {
    protected:
+    CufileFsAdapterTest() = default;
+    explicit CufileFsAdapterTest(int io_threads) : adapter_(io_threads) {}
+
     void SetUp() override {
         if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";
         tmp_ = std::make_unique<TempDir>();
@@ -216,6 +219,81 @@ TEST_F(CufileFsAdapterTest, ReusedFdNumberDoesNotReuseDeviceHandle) {
     EXPECT_EQ(*read, 4096U);
     EXPECT_EQ(device.Read(0, 4096), other.substr(0, 4096));
 }
+
+// A batch larger than the pool, over two files, with device, host and mixed
+// destinations and one failing request: every result lands at its own index.
+class CufileBatchReadTest : public CufileFsAdapterTest,
+                            public ::testing::WithParamInterface<int> {
+   protected:
+    CufileBatchReadTest() : CufileFsAdapterTest(GetParam()) {}
+};
+
+TEST_P(CufileBatchReadTest, ReturnsEachResultInRequestOrder) {
+    const auto other = Pattern(kFileSize, 13);
+    const int other_fd = CreateFile("other", other);
+    ASSERT_GE(other_fd, 0);
+    EXPECT_TRUE(adapter_.SupportsBatchIo());
+
+    constexpr size_t kRequests = 40;
+    constexpr size_t kSize = 20000;
+    DeviceBuffer device(kRequests * kSize);
+    ASSERT_NE(device.data(), nullptr);
+    std::vector<char> host(kRequests * kSize);
+    std::vector<std::vector<iovec>> iovs(kRequests);
+    std::vector<FdIoRequest> requests;
+    for (size_t i = 0; i < kRequests; ++i) {
+        char* dev = device.data() + i * kSize;
+        char* cpu = host.data() + i * kSize;
+        switch (i % 3) {
+            case 0:
+                iovs[i] = {{dev, kSize}};
+                break;
+            case 1:
+                iovs[i] = {{cpu, kSize}};
+                break;
+            default:
+                iovs[i] = {{cpu, 777}, {dev + 777, kSize - 777}};
+        }
+        const int fd = i % 2 ? other_fd : fd_;
+        requests.push_back({fd, iovs[i].data(),
+                            static_cast<int>(iovs[i].size()),
+                            static_cast<int64_t>(i * 4099)});
+    }
+    requests[17].fd = -1;
+
+    auto results = adapter_.BatchReadAt(requests);
+    ASSERT_EQ(results.size(), kRequests);
+    for (size_t i = 0; i < kRequests; ++i) {
+        SCOPED_TRACE(i);
+        if (i == 17) {
+            EXPECT_FALSE(results[i]);
+            continue;
+        }
+        ASSERT_TRUE(results[i]);
+        EXPECT_EQ(*results[i], kSize);
+        const auto& source = i % 2 ? other : content_;
+        const auto expected = source.substr(i * 4099, kSize);
+        std::string got;
+        switch (i % 3) {
+            case 0:
+                got = device.Read(i * kSize, kSize);
+                break;
+            case 1:
+                got.assign(host.data() + i * kSize, kSize);
+                break;
+            default:
+                got.assign(host.data() + i * kSize, 777);
+                got += device.Read(i * kSize + 777, kSize - 777);
+        }
+        EXPECT_EQ(got, expected);
+    }
+    EXPECT_TRUE(adapter_.CloseFile(other_fd));
+}
+
+INSTANTIATE_TEST_SUITE_P(IoThreads, CufileBatchReadTest,
+                         ::testing::Values(0, 4), [](const auto& info) {
+                             return "Threads" + std::to_string(info.param);
+                         });
 
 TEST(CufileDfsBackendTest, ReadsDuplicateDeviceDestinationsSeparately) {
     if (!HasCudaDevice()) GTEST_SKIP() << "No CUDA device";

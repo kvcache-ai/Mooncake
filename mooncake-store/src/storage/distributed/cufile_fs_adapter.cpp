@@ -7,10 +7,15 @@
 #include <glog/logging.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#include "thread_pool.h"
 
 namespace mooncake {
 
@@ -106,7 +111,8 @@ class CufileFsAdapter::DeviceFile {
     bool registered_ = false;
 };
 
-CufileFsAdapter::CufileFsAdapter() = default;
+CufileFsAdapter::CufileFsAdapter(int io_threads)
+    : io_threads_(std::max(io_threads, 0)) {}
 
 CufileFsAdapter::~CufileFsAdapter() = default;
 
@@ -122,6 +128,11 @@ tl::expected<void, ErrorCode> CufileFsAdapter::Init(
         LOG(ERROR) << "Failed to open the cuFile driver for DFS: "
                    << CUFILE_ERRSTR(status.err);
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    if (io_threads_ > 0) {
+        auto pool = std::make_shared<ThreadPool>(io_threads_);
+        std::lock_guard lock(mutex_);
+        io_pool_ = std::move(pool);
     }
 
     CUfileDrvProps_t props{};
@@ -141,7 +152,8 @@ tl::expected<void, ErrorCode> CufileFsAdapter::Init(
               << props.nvfs.minor_version << ", gds_backend_flags=0x"
               << std::hex << props.nvfs.dstatusflags << std::dec
               << ", compat_mode=" << (compat_allowed ? "allowed" : "disallowed")
-              << (compat_forced ? " (forced)" : "");
+              << (compat_forced ? " (forced)" : "")
+              << ", io_threads=" << io_threads_;
     // Compatibility mode reads into host memory and copies to the device:
     // correct, but not GPUDirect. Make that visible instead of silent.
     if (compat_forced) {
@@ -159,10 +171,15 @@ tl::expected<void, ErrorCode> CufileFsAdapter::Init(
 
 tl::expected<void, ErrorCode> CufileFsAdapter::Shutdown() {
     std::unordered_map<int, std::shared_ptr<DeviceFile>> device_files;
+    std::shared_ptr<ThreadPool> pool;
     {
         std::lock_guard lock(mutex_);
         device_files.swap(device_files_);
+        pool.swap(io_pool_);
     }
+    // Joins the pool threads unless a batch still holds the pool; that batch
+    // then releases it when it returns.
+    pool.reset();
     device_files.clear();
     return PosixFsAdapter::Shutdown();
 }
@@ -273,6 +290,52 @@ tl::expected<size_t, ErrorCode> CufileFsAdapter::ReadAt(int fd, iovec* iov,
         host_begin = i + 1;
     }
     return total;
+}
+
+std::vector<tl::expected<size_t, ErrorCode>> CufileFsAdapter::BatchReadAt(
+    std::span<const FdIoRequest> requests) {
+    std::shared_ptr<ThreadPool> pool;
+    {
+        std::lock_guard lock(mutex_);
+        pool = io_pool_;
+    }
+    if (!pool || requests.size() < 2) {
+        return FileSystemAdapter::BatchReadAt(requests);
+    }
+
+    // The pool threads and the caller claim requests until none is left, so a
+    // batch completes even while other batches keep every pool thread busy.
+    // Helpers touch `requests` and `results` only before they report done,
+    // and the caller waits for that, so both outlive every access.
+    struct Progress {
+        std::atomic<size_t> next{0};
+        std::mutex mutex;
+        std::condition_variable done;
+        size_t running = 0;  // Helpers still draining; protected by mutex.
+    };
+    auto progress = std::make_shared<Progress>();
+    std::vector<tl::expected<size_t, ErrorCode>> results(
+        requests.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
+    auto drain = [this, requests, &results, &progress = *progress] {
+        for (size_t i; (i = progress.next.fetch_add(1)) < requests.size();) {
+            const auto& request = requests[i];
+            results[i] =
+                ReadAt(request.fd, request.iov, request.iovcnt, request.offset);
+        }
+    };
+    const size_t helpers = std::min(requests.size() - 1, pool->size());
+    progress->running = helpers;
+    for (size_t h = 0; h < helpers; ++h) {
+        pool->enqueue([drain, progress] {
+            drain();
+            std::lock_guard lock(progress->mutex);
+            if (--progress->running == 0) progress->done.notify_one();
+        });
+    }
+    drain();
+    std::unique_lock lock(progress->mutex);
+    progress->done.wait(lock, [&] { return progress->running == 0; });
+    return results;
 }
 
 }  // namespace mooncake
