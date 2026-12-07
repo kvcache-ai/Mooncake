@@ -249,6 +249,8 @@ class TransferMetadata {
         std::shared_ptr<MetadataStoragePlugin> storage_plugin);
 
    public:
+    bool usesP2pHandshake() const { return p2p_handshake_mode_; }
+
     std::shared_ptr<SegmentDesc> getSegmentDescByName(
         const std::string &segment_name, bool force_update = false);
 
