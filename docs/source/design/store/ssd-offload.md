@@ -154,6 +154,107 @@ When a local SSD fails at runtime, `FileStorage` can fence the client's `LOCAL_D
 
 ---
 
+## Bounded local streaming restore
+
+`MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` enables a CPU restore path for
+objects owned by the same Store client. The bucket backend pins each source
+file while a bounded set of staging slots reads and copies chunks into the
+caller's destinations, bypassing loopback offload RPCs and TransferEngine
+copies. Whole objects and ranges can exceed the staging arena. The default is
+disabled.
+
+`MOONCAKE_OFFLOAD_READ_IO_THREADS` configures the per-client offload RPC
+worker pool size (default 8, valid range 1–128), initialized lazily on first
+offload read/verify RPC (`batch_get_offload_object`,
+`batch_get_offload_object_ranges`, `verify_disk_replica`). It replaces the
+detached, process-wide `coro_io` global block pool with a work-stealing,
+per-client `asio::thread_pool` that is drained and joined before
+`FileStorage::Shutdown()`, keeping teardown lifecycle isolated and avoiding
+thread explosion in multi-client processes.
+
+Streaming read tuning knobs (validated when
+`MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ=true` on `BucketStorageBackend`):
+
+- `MOONCAKE_OFFLOAD_STREAM_SLOT_BYTES`: per-slot staging size (default `1 MiB`,
+  valid range `1 B–64 MiB`).
+- `MOONCAKE_OFFLOAD_STREAM_SLOTS`: reusable slot count (default `4`, valid
+  range `1–64`; `slots * normalized_slot_bytes` must fit in the staging arena).
+- `MOONCAKE_OFFLOAD_STREAM_READ_THREADS`: lazily created `pread` worker threads
+  (default `4`, valid range `1–64`, must be `<= max_outstanding`). Local CPU
+  restores copy chunks inline on the calling thread without spawning a separate
+  write thread pool.
+- `MOONCAKE_OFFLOAD_STREAM_WRITE_THREADS`: lazily created async write workers
+  for owner-push streaming writes (default `2`, valid range `1–64`).
+- `MOONCAKE_OFFLOAD_STREAM_MAX_OUTSTANDING`: upper bound on accepted read tasks
+  and unique open bucket leases (default `64`, valid range `slots–65536`; keys
+  in the same bucket share one open file descriptor and `BucketReadGuard`, and
+  eviction skips read-pinned buckets). Full executors apply backpressure.
+- Plan limits: each batch is bounded to at most `65536` chunks and `65536`
+  destination fragments. Shutdown waits for accepted local reads before
+  releasing their staging memory.
+
+Destination pointers, staging-arena aliasing, non-empty slice limits, and
+destination overlaps are checked before opening any bucket files. Deduplicated
+bucket sources are then opened and read-pinned within `max_outstanding` before
+range planning enforces the remaining `65536` chunk and fragment budgets prior
+to writing any destination bytes. Overlapping destinations and preflight
+capacity/budget limits (`NOT_SUPPORTED` / `NO_AVAILABLE_HANDLE`) fall back to
+the existing sequential restore path; invalid ranges, arena-aliasing
+destinations, exhausted staging arenas (`BUFFER_OVERFLOW`), shut-down
+`FileStorage` (`UNAVAILABLE_IN_CURRENT_STATUS`) or draining `RealClient`
+(`INTERNAL_ERROR`), and post-preflight I/O errors (`FILE_READ_FAIL`) fail
+directly. An I/O failure after copying starts reports failure after accepted
+work has drained. Publish the destination data only after the read succeeds.
+
+### Optional streaming io_uring
+
+Set `MOONCAKE_OFFLOAD_STREAM_USE_URING=true` together with local streaming
+to use persistent ordinary-READ `io_uring` workers (lazily created on first
+streaming read; idle workers block in `poll()` without periodic wakeups). Each
+worker owns one ring and retains every source and staging slot until its CQE is
+consumed. Partial reads continue from the completed offset, and transient
+`-EINTR`/`-EAGAIN` completions have a finite retry budget. Submission
+backpressure keeps accepted work within the configured limit.
+
+If `io_uring` is unavailable at build or runtime, or if a previous batch left
+the persistent `io_uring` read executor in a failed state, a warning is logged
+and subsequent local streaming batches fall back to the portable `pread` driver
+(queued or unsubmitted operations on a failed worker complete with
+`FILE_READ_FAIL`, and a broken ring tears down cleanly so shutdown never hangs).
+Both drivers drain accepted work before releasing source leases or staging
+slots.
+
+## Owner-push streaming reads
+
+`MOONCAKE_OFFLOAD_SSD_PUSH=true` enables the owner-push streaming read path
+for RFC #5768. In this path, a requester registers destination regions in
+`DestinationRegistry` and sends a `kReadInto` request with inline resolved
+views over the authenticated control RPC; the owner runs `SsdDirectReadOwner`
+backed by `FileStorage::ReadOwnerStreaming` (with `PrepareSsdTcpWriteTarget`
+over acknowledged TCP v2) and returns a drained `SsdReadResultV1`.
+
+The owner-read controller provides request validation, bounded admission,
+terminal-result caching, and destination-registration lifetime tracking.
+`SsdDirectRuntime` wires the TCP control listener, bidirectional HMAC-SHA256
+peer authentication (`SsdPeerDirectory`), epoch retirement, and `RealClient` /
+Python `_store` APIs.
+
+`SsdFixedL2Requester::ReadWithRecovery` makes bounded recovery attempts (and
+stops promptly if the requester closes). A result without a terminal snapshot
+retains the registered allocation owner and records the attempt as pending; if
+a concurrent `Recover` drains the attempt, `ReadWithRecovery` surfaces the
+observed terminal snapshot. Only managed allocations may use this API. A raw
+borrowed application pointer requires an independent receiver fence before the
+application can reuse it after a failed call.
+
+Retired owner request IDs are stored as per-session bounded, coalesced ranges.
+Recovering one ID retires that ID alone, allowing earlier requests to arrive
+out of order. The terminal cache evicts by completion time. Running attempts
+retain their resource credits, while an admitted operation abandoned before
+start returns its credits with a rejected result.
+
+See [SSD Owner-Push Restore (TCP)](ssd-push.md) for the full control protocol,
+configuration variables, peer-directory wiring, and Python API details.
 ## Storage Backends
 
 ### BucketStorageBackend (default)
