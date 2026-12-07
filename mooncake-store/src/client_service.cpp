@@ -316,8 +316,7 @@ bool ConsumeDeferredDfs(const Client& client, ReplicaTransferSummary& summary) {
 }
 
 void ApplyDeferredEnd(const Client& client,
-                      std::optional<ReplicaType>& end_type,
-                      bool dfs_deferred) {
+                      std::optional<ReplicaType>& end_type, bool dfs_deferred) {
     if (end_type.has_value()) {
         end_type = client.FinalEndType(*end_type, dfs_deferred);
     }

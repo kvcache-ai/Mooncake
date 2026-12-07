@@ -806,8 +806,7 @@ class Client {
 
     [[nodiscard]] bool ShouldDeferDfsOffload(size_t allocated_dfs,
                                              size_t allocated_memory) const {
-        return dfs_async_offload_ && allocated_dfs > 0 &&
-               allocated_memory > 0;
+        return dfs_async_offload_ && allocated_dfs > 0 && allocated_memory > 0;
     }
 
     [[nodiscard]] ReplicaType FinalEndType(ReplicaType requested,

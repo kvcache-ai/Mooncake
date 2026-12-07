@@ -5715,9 +5715,9 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             }
         } else if (offload_config_.ShouldOffloadOnPutEnd() &&
                    !accessor.GetState().offloading_task()) {
-            (void)QueueOffloadFromMemory(
-                accessor, object_id, metadata, OffloadTargetKind::kLocalDisk,
-                0, nullptr, false, false);
+            (void)QueueOffloadFromMemory(accessor, object_id, metadata,
+                                         OffloadTargetKind::kLocalDisk, 0,
+                                         nullptr, false, false);
         }
     }
 
@@ -8841,9 +8841,9 @@ tl::expected<void, ErrorCode> MasterService::QueueOffloadFromMemory(
             if (single_writer && enqueued) {
                 return;
             }
-            auto result = PushOffloadingQueue(
-                object_id, replica, &mirror_clients, target, dfs_replica_id,
-                dfs_descriptor);
+            auto result =
+                PushOffloadingQueue(object_id, replica, &mirror_clients, target,
+                                    dfs_replica_id, dfs_descriptor);
             if (!result) {
                 return;
             }
@@ -8857,9 +8857,9 @@ tl::expected<void, ErrorCode> MasterService::QueueOffloadFromMemory(
     }
     if (source_pin.Active() && state.offloading_task() == nullptr) {
         const ReplicaID source_id = source_pin.replica_id();
-        state.EmplaceOffloadingTask(OffloadingTask{
-            source_id, std::chrono::system_clock::now(),
-            std::move(mirror_clients), std::move(source_pin)});
+        state.EmplaceOffloadingTask(
+            OffloadingTask{source_id, std::chrono::system_clock::now(),
+                           std::move(mirror_clients), std::move(source_pin)});
     }
     return {};
 }
@@ -8917,7 +8917,8 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
                 dfs_descriptor->object_size, dfs_descriptor->aligned_size,
                 dfs_descriptor->shard_idx};
         }
-        err = local_ssd_manager_.EnqueueOffload(*client_id, std::move(task),
+        err = local_ssd_manager_.EnqueueOffload(
+            *client_id, std::move(task),
             offload_config_.offloading_queue_limit);
     }
     if (err == ErrorCode::SEGMENT_NOT_FOUND) {
