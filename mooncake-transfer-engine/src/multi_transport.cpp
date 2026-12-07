@@ -1735,6 +1735,7 @@ bool MultiTransport::memoryBusy(void* addr, size_t length) {
 
 Status MultiTransport::waitMemoryIdle(void* addr, size_t length,
                                       int64_t timeout_ms) {
+    if (wait_idle_inject_) return wait_idle_inject_(addr, length, timeout_ms);
     if (!addr) return Status::InvalidArgument("addr is null");
     const auto deadline =
         std::chrono::steady_clock::now() +

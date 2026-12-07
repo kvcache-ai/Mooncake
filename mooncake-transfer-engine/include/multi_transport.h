@@ -198,6 +198,11 @@ class MultiTransport {
     // Private; TransferEngineImpl::quiesceBeforeDeregister is the only
     // caller. Callers must pass the registered length (never 0). Returns
     // BatchBusy if timeout_ms elapses while still busy.
+    // wait_idle_inject_ is null in production. Tests set it so a non-OK
+    // Status other than BatchBusy can reach quiesceBeforeDeregister.
+    using WaitIdleInjectFn = Status (*)(void *addr, size_t length,
+                                        int64_t timeout_ms);
+    WaitIdleInjectFn wait_idle_inject_ = nullptr;
     Status waitMemoryIdle(void *addr, size_t length, int64_t timeout_ms);
 
     // Stop a future or already-published event record from being delivered.

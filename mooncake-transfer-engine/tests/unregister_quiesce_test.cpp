@@ -9,6 +9,8 @@
 // - settled / completed tasks prune and stop blocking unregister
 // - waitMemoryIdle returns OK when idle, BatchBusy on timeout, and
 //   succeeds once in-flight work settles
+// - a non-BatchBusy waitMemoryIdle failure refuses unregister, does not
+//   call the transport deregister, and clears releasing
 // - concurrent scanners must not report idle while a live span is on wire
 // - aligned BatchDesc addresses spread across the 64 live-batch shards
 // - submitTransfer + TransferEngineImpl::unregisterLocalMemory e2e via
@@ -82,6 +84,11 @@ class UnregisterQuiesceTestPeer {
     static Status waitIdle(MultiTransport& mt, void* addr, size_t length,
                            int64_t timeout_ms) {
         return mt.waitMemoryIdle(addr, length, timeout_ms);
+    }
+
+    static void setWaitInject(MultiTransport& mt,
+                              Status (*fn)(void*, size_t, int64_t)) {
+        mt.wait_idle_inject_ = fn;
     }
 
     static bool onWire(const Transport::TransferTask& task) {
@@ -273,13 +280,17 @@ class QuiesceHoldTransport : public Transport {
     }
 
     const char* getName() const override { return "quiesce-hold-probe"; }
+    std::atomic<int> unregister_calls{0};
 
    private:
     int registerLocalMemory(void*, size_t, const std::string&, bool,
                             bool) override {
         return 0;
     }
-    int unregisterLocalMemory(void*, bool) override { return 0; }
+    int unregisterLocalMemory(void*, bool) override {
+        unregister_calls.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
     int registerLocalMemoryBatch(const std::vector<BufferEntry>&,
                                  const std::string&) override {
         return 0;
@@ -862,6 +873,33 @@ TEST_F(QuiesceE2E, DrainingRegionRefusesConcurrentSubmit) {
     EXPECT_EQ(drain_rc.load(), 0);
     EXPECT_EQ(TransferEngineImplTestPeer::unregisterMemory(te, region), 0);
     EXPECT_TRUE(multi->freeBatchID(batch_id).ok());
+}
+
+TEST_F(QuiesceE2E, NonBatchBusyWaitRefusesUnregisterAndClearsReleasing) {
+    // Old bug: any non-BatchBusy Status fell through to return 0, so
+    // unregisterLocalMemory treated a transport error as idle and deregistered.
+    UnregisterQuiesceTestPeer::setWaitInject(
+        *multi, [](void*, size_t, int64_t) {
+            return Status::InvalidArgument("injected waitMemoryIdle failure");
+        });
+    auto& te = TransferEngineImplTestPeer::impl(engine);
+    EXPECT_EQ(TransferEngineImplTestPeer::unregisterMemory(te, region),
+              ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(transport->unregister_calls.load(), 0);
+    EXPECT_FALSE(TransferEngineImplTestPeer::releasing(te, region));
+
+    // releasing must not stick, so a later submit is still admitted.
+    BatchID batch_id = multi->allocateBatchID(1);
+    ASSERT_NE(batch_id, static_cast<BatchID>(ERR_MEMORY));
+    Status submit_st =
+        multi->submitTransfer(batch_id, oneWrite(region + 32, 16));
+    EXPECT_TRUE(submit_st.ok()) << submit_st.ToString();
+    transport->release();
+    EXPECT_TRUE(multi->freeBatchID(batch_id).ok());
+
+    UnregisterQuiesceTestPeer::setWaitInject(*multi, nullptr);
+    EXPECT_EQ(TransferEngineImplTestPeer::unregisterMemory(te, region), 0);
+    EXPECT_EQ(transport->unregister_calls.load(), 1);
 }
 
 }  // namespace
