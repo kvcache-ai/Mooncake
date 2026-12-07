@@ -133,6 +133,10 @@ class MultiTransport {
 
     void *getBaseAddr();
 
+    // Conservative peer routes, without constructing/routing a descriptor
+    // batch.
+    bool supportsParallelBatchSubmit(Transport::SegmentID peer);
+
    private:
     Status freeBatchID(BatchID batch_id,
                        const std::function<void()> &before_delete);
@@ -218,7 +222,6 @@ class MultiTransport {
     // Single consumer. false when the consumer has observed an empty queue.
     // Drops the queue's ref on the previous tail.
     bool popCompletion(BatchCompletion &out);
-    void releaseCompletionRecord(CompletionRecord *record);
 };
 }  // namespace mooncake
 

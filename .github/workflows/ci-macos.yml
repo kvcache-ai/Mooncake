@@ -5,32 +5,51 @@ on:
     branches:
       - "main"
       - "release/**"
-    paths: &macos-paths
-      - 'mooncake-*/**'
-      - 'extern/**'
-      - 'cmake/**'
-      - 'CMakeLists.txt'
-      - '.github/workflows/ci-macos.yml'
-  pull_request:
-    branches:
-      - "main"
-      - "release/**"
-    types: [opened, synchronize, reopened]
-    paths: *macos-paths
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
+  changes:
+    name: Select macOS build paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      macos: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.macos }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+        sparse-checkout: .github/workflows
+    - uses: dorny/paths-filter@v3
+      if: github.event_name != 'workflow_dispatch'
+      id: filter
+      with:
+        base: ${{ github.ref }}
+        filters: |
+          macos:
+            - 'mooncake-common/**'
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-store/**'
+            - 'mooncake-integration/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - '.github/workflows/ci-macos.yml'
+
   # Only mooncake_master builds on macOS today (no RDMA/NUMA), so this job
   # guards that target from Linux-only regressions.
   build-master-macos:
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
+    timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -67,7 +86,8 @@ jobs:
         cmake -S . -B build -G Ninja \
           -DCMAKE_BUILD_TYPE=Release \
           -DBUILD_UNIT_TESTS=OFF \
-          -DBUILD_EXAMPLES=OFF
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_BENCHMARK=OFF
       shell: bash
 
     - name: Build mooncake_master

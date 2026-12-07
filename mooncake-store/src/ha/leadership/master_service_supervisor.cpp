@@ -81,6 +81,11 @@ tl::expected<HABackendSpec, ErrorCode> BuildHABackendSpec(
     if (connstring.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (backend_type.value() == HABackendType::REDIS &&
+        !IsValidRedisReplicaCount(
+            config.ha_redis_expected_replicas_per_shard)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
 
     return HABackendSpec{
         .type = backend_type.value(),
@@ -1123,7 +1128,9 @@ int MasterServiceSupervisor::Start() {
 
     std::unique_ptr<StandbyController> standby_controller;
     try {
-        standby_controller = CreateStandbyController(*spec, config_);
+        standby_controller = CreateStandbyController(
+            *spec, config_, {},
+            [this] { return ShutdownObserved(shutdown_requested_); });
     } catch (const std::exception& error) {
         LOG(ERROR) << "Standby dependency initialization failed: "
                    << error.what();
