@@ -318,6 +318,10 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
     ErrorCode read_error = ErrorCode::OK;
     const auto latest_batch_id = ReadLatestBatchId(read_error);
     if (!latest_batch_id) {
+        // Surface etcd read failures: silent retries here left the snapshot
+        // loop invisible to metrics and kept it retrying without backoff
+        // while etcd was degraded (observed as a full snapshot stall).
+        HAMetricManager::instance().record_snapshot_skip(Skip::EtcdError);
         FinishAttempt(read_error, false);
         return read_error;
     }
@@ -359,8 +363,14 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
     const ErrorCode lease_error =
         lease->IsHeld() ? ErrorCode::OK : lease->Acquire();
     if (lease_error != ErrorCode::OK) {
-        if (lease_error == ErrorCode::ETCD_TRANSACTION_FAIL)
+        if (lease_error == ErrorCode::ETCD_TRANSACTION_FAIL) {
             HAMetricManager::instance().record_snapshot_skip(Skip::LeaseBusy);
+        } else {
+            // Acquire failures other than a fenced-out busy lease (e.g. etcd
+            // timeouts) previously exited silently and retried without any
+            // metric, freezing the whole loop invisibly.
+            HAMetricManager::instance().record_snapshot_skip(Skip::EtcdError);
+        }
         // A busy maintenance lease is an ordinary skipped cycle.
         const ErrorCode result = lease_error == ErrorCode::ETCD_TRANSACTION_FAIL
                                      ? ErrorCode::OK
@@ -405,8 +415,11 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
     const auto reread_local = standby_.GetLastAppliedBatchOpLogSnapshotPrefix();
     if (!reread_latest || !reread_local ||
         reread_local->batch_id <= *reread_latest) {
-        if (read_error == ErrorCode::OK)
+        if (read_error == ErrorCode::OK) {
             HAMetricManager::instance().record_snapshot_skip(Skip::NoNewBatch);
+        } else {
+            HAMetricManager::instance().record_snapshot_skip(Skip::EtcdError);
+        }
         const ErrorCode result =
             read_error == ErrorCode::OK ? ErrorCode::OK : read_error;
         lease_observer.reset();
