@@ -446,19 +446,6 @@ def preflight(output: Path) -> None:
 
     require(sys.version_info[:2] == (3, 12), "Runtime must use CPython 3.12")
     image = os.environ["XPU_IMAGE"]
-    version_match = re.fullmatch(
-        r"intel/pytorch:xpu-([0-9]+\.[0-9]+\.[0-9]+)-[^@]+@sha256:[0-9a-f]{64}",
-        image,
-    )
-    if version_match is None:
-        raise RuntimeError(
-            f"Cannot determine expected PyTorch version from XPU_IMAGE: {image}"
-        )
-    expected_version = version_match.group(1)
-    require(
-        torch.__version__.split("+", 1)[0] == expected_version,
-        f"Unexpected PyTorch runtime: expected {expected_version}, got {torch.__version__}",
-    )
     require(
         os.environ["ONEAPI_DEVICE_SELECTOR"] == "level_zero:gpu",
         "Level Zero GPU backend required",

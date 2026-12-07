@@ -60,10 +60,13 @@ EP's oneCCL KVS also excludes loopback during automatic discovery, so CI sets
 additional runner-service settings. XCCL and the native Level Zero IPC fast
 path remain enabled; no network access or fallback-only coverage is introduced.
 
-The runtime uses the same digest-pinned Intel PyTorch XPU 2.15.0 image
-(`intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105`) as the hosted build.
-The XPU development Dockerfile defaults to the same tag. Optional Nightly model
-smoke tests use a separate digest-pinned `vllm/vllm-openai-xpu:v0.34.0` image.
+The hosted build and hardware CI use the same Intel PyTorch XPU image, tagged
+`intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105`. The XPU development Dockerfile
+defaults to this tag. Optional Nightly model smoke tests use the separate image
+tagged `vllm/vllm-openai-xpu:v0.34.0`. These examples show tags only; the CI
+workflows use full `tag@sha256:<digest>` references, and the hardware runner
+enforces digest pinning. The in-container preflight records the actual PyTorch
+version in `devices.json` without comparing it to the runtime image tag.
 Provision compatible Intel GPU drivers and matching SYCL/Level Zero runtimes;
 dependency loading, wheel RECORD/native capabilities, and real GPU arithmetic
 are checked before the suites. The hosted builder also downloads the wheel's
