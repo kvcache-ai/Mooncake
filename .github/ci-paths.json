@@ -34,13 +34,13 @@
     "scripts/e2e/python/verify_xpu_wheel.py",
     ".github/actions/**",
     ".github/workflows/ci.yml",
+    ".github/workflows/_ci-heavy.yml",
     ".github/workflows/_build-wheel.yaml",
     ".github/workflows/ci_rocm.yml",
     ".github/workflows/ci_xpu.yml",
     ".github/workflows/ci-comment.yml",
     ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py",
-    ".github/workflows/ci-main.yml"
+    "scripts/ci/comment_ci.py"
   ],
   "tent": [
     "mooncake-transfer-engine/**",
@@ -58,10 +58,10 @@
     "scripts/ci/services.sh",
     ".github/actions/**",
     ".github/workflows/ci.yml",
+    ".github/workflows/_ci-heavy.yml",
     ".github/workflows/ci-comment.yml",
     ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py",
-    ".github/workflows/ci-main.yml"
+    "scripts/ci/comment_ci.py"
   ],
   "store_rs": [
     "mooncake-store-rs/**",
@@ -77,31 +77,14 @@
     "CMakeLists.txt",
     "dependencies.sh",
     ".github/workflows/ci.yml",
+    ".github/workflows/_ci-heavy.yml",
     ".github/workflows/ci-comment.yml",
     ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py",
-    ".github/workflows/ci-main.yml"
+    "scripts/ci/comment_ci.py"
   ],
   "docs": [
     "docs/**",
     ".github/workflows/ci.yml",
-    ".github/workflows/ci-comment.yml",
-    ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py",
-    ".github/workflows/ci-main.yml"
-  ],
-  "macos": [
-    "mooncake-common/**",
-    "mooncake-transfer-engine/**",
-    "mooncake-store/**",
-    "mooncake-integration/**",
-    "extern/**",
-    "cmake/**",
-    "CMakeLists.txt",
-    ".github/workflows/ci.yml",
-    ".github/workflows/ci-comment.yml",
-    ".github/ci-paths.json",
-    "scripts/ci/comment_ci.py",
-    ".github/workflows/ci-main.yml"
+    ".github/ci-paths.json"
   ]
 }

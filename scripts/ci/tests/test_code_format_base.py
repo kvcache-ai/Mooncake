@@ -11,7 +11,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 class CodeFormatBaseTests(unittest.TestCase):
-    def run_format_step(self, base_sha, *, repo_root=REPO_ROOT):
+    def run_format_step(self, event, *, base_ref="", before="", merge_base=""):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         steps = workflow["jobs"]["fast-checks"]["steps"]
         resolve_step = next(
@@ -20,7 +20,13 @@ class CodeFormatBaseTests(unittest.TestCase):
         format_step = next(
             step for step in steps if step.get("name") == "Check code format"
         )
-        context = {"inputs.base_sha": base_sha}
+        context = {
+            "github.event_name": event,
+            "github.base_ref": base_ref,
+            "github.event.before": before,
+            "github.event.merge_group.base_sha": merge_base,
+            "github.event.repository.default_branch": "main",
+        }
 
         def render(text):
             for expression, value in context.items():
@@ -35,10 +41,6 @@ class CodeFormatBaseTests(unittest.TestCase):
             resolve_env = {
                 **os.environ,
                 "GITHUB_ENV": str(github_env),
-                "GIT_DIR": subprocess.check_output(
-                    ["git", "rev-parse", "--absolute-git-dir"], cwd=repo_root, text=True
-                ).strip(),
-                "GIT_NO_LAZY_FETCH": "1",
                 **{
                     key: render(str(value))
                     for key, value in resolve_step.get("env", {}).items()
@@ -81,16 +83,21 @@ class CodeFormatBaseTests(unittest.TestCase):
         self.assertEqual(lines[:3], ["--check", "--changed-lines", "--base"])
         return lines[3]
 
-    def test_comment_run_compares_against_pinned_base_commit(self):
-        base_sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
-        ).strip()
-        self.assertEqual(self.run_format_step(base_sha), base_sha)
+    def test_manual_run_compares_against_default_branch(self):
+        self.assertEqual(self.run_format_step("workflow_dispatch"), "origin/main")
 
-    def test_invalid_or_missing_base_revision_fails(self):
-        for base_sha in ("main", "a" * 40, "main; echo injected"):
-            with self.subTest(base_sha=base_sha), self.assertRaises(AssertionError):
-                self.run_format_step(base_sha)
+    def test_pr_compares_against_target_branch(self):
+        self.assertEqual(
+            self.run_format_step("pull_request", base_ref="release/v1"),
+            "origin/release/v1",
+        )
+
+    def test_new_branch_push_compares_against_default_branch(self):
+        self.assertEqual(self.run_format_step("push", before="0" * 40), "origin/main")
+
+    def test_existing_branch_push_compares_against_previous_commit(self):
+        previous = "a" * 40
+        self.assertEqual(self.run_format_step("push", before=previous), previous)
 
     def test_merge_group_checks_changes_from_every_queued_commit(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -118,7 +125,7 @@ class CodeFormatBaseTests(unittest.TestCase):
                 git("add", name)
                 git("commit", "--quiet", "-m", name)
 
-            selected_base = self.run_format_step(base, repo_root=root)
+            selected_base = self.run_format_step("merge_group", merge_base=base)
             self.assertEqual(
                 git("diff", "--name-only", f"{selected_base}...HEAD").splitlines(),
                 ["first.py", "second.py"],

@@ -11,8 +11,9 @@ jobs:
   request:
     if: >-
       github.event.issue.pull_request &&
-      (github.event.comment.body == '/ci' ||
-       github.event.comment.body == '/ci all')
+      github.event.comment.user.type == 'User' &&
+      !endsWith(github.event.comment.user.login, '[bot]') &&
+      startsWith(github.event.comment.body, '/ci')
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:
@@ -24,12 +25,9 @@ jobs:
       accepted: ${{ steps.request.outputs.accepted }}
       number: ${{ steps.request.outputs.number }}
       sha: ${{ steps.request.outputs.sha }}
-      base_sha: ${{ steps.request.outputs.base_sha }}
       src: ${{ steps.request.outputs.src }}
       tent: ${{ steps.request.outputs.tent }}
       store_rs: ${{ steps.request.outputs.store_rs }}
-      macos: ${{ steps.request.outputs.macos }}
-      docs: ${{ steps.request.outputs.docs }}
     steps:
       # Never load the command handler or path rules from the PR checkout.
       - uses: actions/checkout@v4
@@ -40,7 +38,7 @@ jobs:
             scripts/ci/comment_ci.py
             .github/ci-paths.json
           sparse-checkout-cone-mode: false
-      - name: Authorize command and pin source revisions
+      - name: Authorize command and pin source revision
         id: request
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,20 +49,17 @@ jobs:
     if: needs.request.outputs.accepted == 'true'
     permissions:
       contents: read
-    # Let an authorized run finish even when another command requests more work.
+    # Cancel superseded heavy runs for the same PR. Unauthorized comments never
+    # reach this job because request authorizes first.
     concurrency:
-      group: comment-ci-${{ needs.request.outputs.number }}-${{ needs.request.outputs.sha }}
-      cancel-in-progress: false
-    uses: ./.github/workflows/ci.yml
+      group: comment-ci-${{ needs.request.outputs.number }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/_ci-heavy.yml
     with:
       checkout_ref: ${{ needs.request.outputs.sha }}
-      base_sha: ${{ needs.request.outputs.base_sha }}
-      run_heavy: true
       src: ${{ needs.request.outputs.src == 'true' }}
       tent: ${{ needs.request.outputs.tent == 'true' }}
       store_rs: ${{ needs.request.outputs.store_rs == 'true' }}
-      macos: ${{ needs.request.outputs.macos == 'true' }}
-      docs: ${{ needs.request.outputs.docs == 'true' }}
 
   report:
     needs: [request, ci]
@@ -73,6 +68,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
       issues: write
       statuses: write
     steps:
@@ -83,11 +79,10 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts/ci/comment_ci.py
           sparse-checkout-cone-mode: false
-      - name: Report results on the tested commit
+      - name: Report result on the tested commit
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.request.outputs.sha }}
           PR_NUMBER: ${{ needs.request.outputs.number }}
-          ORDINARY_RESULT: ${{ needs.ci.outputs.ordinary_result }}
-          HEAVY_RESULT: ${{ needs.ci.outputs.heavy_result }}
+          HEAVY_RESULT: ${{ needs.ci.result }}
         run: python3 scripts/ci/comment_ci.py report

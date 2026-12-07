@@ -294,15 +294,17 @@ class WorkflowTest(unittest.TestCase):
         )
 
     def test_xpu_selection_and_strict_gate_are_wired(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/_ci-heavy.yml").read_text()
+        )
         jobs = workflow["jobs"]
         self.assertEqual(jobs["build-wheel-xpu"]["if"], jobs["build-wheel"]["if"])
-        self.assertIn("inputs.run_heavy && inputs.src", jobs["build-wheel-xpu"]["if"])
+        self.assertIn("inputs.src", jobs["build-wheel-xpu"]["if"])
         gate = jobs["ci-gate"]
         self.assertIn("build-wheel-xpu", gate["needs"])
         step = next(s for s in gate["steps"] if s["name"] == "Check source jobs")
         self.assertIn("needs.build-wheel-xpu.result", step["env"]["RESULTS"])
-        self.assertIn("inputs.run_heavy && inputs.src", step["env"]["EXPECTED"])
+        self.assertIn("inputs.src", step["env"]["EXPECTED"])
         for selected, result, passes in (
             (True, "success", True),
             (False, "skipped", True),
@@ -438,6 +440,7 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
             set(jobs["e2e-gate"]["needs"]),
             {
                 "ascend-test",
+                "build-wheel-cu13",
                 "build-wheel-rocm",
                 "integration-test",
                 "rocm-integration-test",

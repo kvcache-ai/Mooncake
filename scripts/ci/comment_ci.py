@@ -1,8 +1,8 @@
-"""Trusted PR-comment authorization and commit-status reporting.
+"""Trusted PR-comment authorization and Heavy CI status reporting.
 
 Run only from the workflow revision on the default branch, in jobs that never
-check out or execute PR code. The build jobs receive only immutable revisions
-and booleans, and cannot use this job's write token.
+check out or execute PR code. Heavy build jobs receive only an immutable head
+SHA and boolean group selectors, and cannot use this job's write token.
 """
 
 import argparse
@@ -11,15 +11,14 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
 COMMANDS = {"/ci", "/ci all"}
-ORDINARY = "Ordinary CI"
 HEAVY = "Heavy CI"
-GROUPS = ("src", "tent", "store_rs", "macos", "docs")
+HEAVY_GROUPS = ("src", "tent", "store_rs")
 SHA = re.compile(r"[0-9a-f]{40}")
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -59,7 +58,7 @@ def classify(files, changed_files, filters):
     # The pull-files API returns at most 3,000 files. Never silently miss a
     # build group on a large PR. Include both sides of renames as well.
     if len(files) >= 3000 or len(files) != changed_files:
-        return dict.fromkeys(GROUPS, True)
+        return dict.fromkeys(HEAVY_GROUPS, True)
     paths = [
         name
         for file in files
@@ -72,13 +71,14 @@ def classify(files, changed_files, filters):
             for path in paths
             for pattern in filters[group]
         )
-        for group in GROUPS
+        for group in HEAVY_GROUPS
     }
 
 
 def can_run_heavy(api, username):
     try:
-        permission = api.request("GET", f"collaborators/{username}/permission")
+        encoded = urllib.parse.quote(username, safe="")
+        permission = api.request("GET", f"collaborators/{encoded}/permission")
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return False
@@ -87,31 +87,6 @@ def can_run_heavy(api, username):
     return permission.get("user", {}).get("permissions", {}).get("push") is True or (
         permission.get("permission") in {"write", "maintain", "admin"}
     )
-
-
-def prepare_push(event, filters):
-    """Select the full recorded range for branch pushes and merge groups."""
-    if "merge_group" in event:
-        sha, before = event["merge_group"]["head_sha"], event["merge_group"]["base_sha"]
-        if before == "0" * 40:
-            raise ValueError("Expected an existing merge group base commit")
-    else:
-        sha, before = event["after"], event["before"]
-    if not SHA.fullmatch(sha) or sha == "0" * 40 or not SHA.fullmatch(before):
-        raise ValueError("Expected immutable push revisions")
-    if before == "0" * 40:
-        base_sha = sha
-        selected = dict.fromkeys(GROUPS, True)
-    else:
-        base_sha = before
-        # Disabling rename detection includes both paths of a rename, just
-        # like the PR file-list selector. No branch names enter the shell.
-        changed = subprocess.check_output(
-            ["git", "diff", "--name-only", "--no-renames", "-z", before, sha]
-        ).decode()
-        files = [{"filename": name} for name in changed.split("\0") if name]
-        selected = classify(files, len(files), filters)
-    return {"sha": sha, "base_sha": base_sha, **selected}
 
 
 def run_url():
@@ -156,11 +131,17 @@ def owns_status(item):
 
 def prepare(api, event, filters):
     issue = event.get("issue", {})
+    user = event.get("comment", {}).get("user", {})
     command = event.get("comment", {}).get("body", "").strip()
-    if not issue.get("pull_request") or command not in COMMANDS:
+    if (
+        not issue.get("pull_request")
+        or user.get("type") != "User"
+        or user.get("login", "").endswith("[bot]")
+        or command not in COMMANDS
+    ):
         return {}
     number = issue["number"]
-    if not can_run_heavy(api, event["comment"]["user"]["login"]):
+    if not can_run_heavy(api, user["login"]):
         comment(
             api,
             number,
@@ -177,18 +158,18 @@ def prepare(api, event, filters):
             "Comment CI only supports open PRs targeting main or release/**.",
         )
         return {}
-    sha, base_sha = pr["head"]["sha"], pr["base"]["sha"]
-    if not SHA.fullmatch(sha) or not SHA.fullmatch(base_sha):
-        raise ValueError("Expected immutable head and base commit SHAs")
-    files = list(api.pages(f"pulls/{number}/files"))
-    selected = classify(files, pr["changed_files"], filters)
+    sha = pr["head"]["sha"]
+    if not SHA.fullmatch(sha):
+        raise ValueError("Expected an immutable head commit SHA")
     if command == "/ci all":
-        selected = dict.fromkeys(GROUPS, True)
+        selected = dict.fromkeys(HEAVY_GROUPS, True)
+    else:
+        files = list(api.pages(f"pulls/{number}/files"))
+        selected = classify(files, pr["changed_files"], filters)
     current = api.request("GET", f"pulls/{number}")
     if (
         current["state"] != "open"
         or current["head"]["sha"] != sha
-        or current["base"]["sha"] != base_sha
         or current["base"]["ref"] != base
     ):
         comment(
@@ -197,63 +178,82 @@ def prepare(api, event, filters):
             "The PR changed while preparing CI. Please send the command again.",
         )
         return {}
-    status(api, sha, ORDINARY, "pending", "Ordinary CI requested")
+    if not any(selected.values()):
+        status(api, sha, HEAVY, "success", "No heavy paths changed")
+        comment(
+            api,
+            number,
+            f"Accepted `{command}` for `{sha}`: no heavy paths changed, "
+            f"marked `{HEAVY}` as **success**. [CI run]({run_url()}).",
+        )
+        return {}
     status(api, sha, HEAVY, "pending", "Heavy CI requested by a repository writer")
     comment(
         api,
         number,
         f"Accepted `{command}` for `{sha}`. [CI run]({run_url()}). "
-        "Ordinary checks also run automatically on PR updates. "
         "Heavy CI on a new commit requires a new writer command.",
     )
     return {
         "accepted": True,
         "number": number,
         "sha": sha,
-        "base_sha": base_sha,
         **selected,
     }
 
 
-def report(api, *, sha, number, ordinary_result, heavy_result):
+def report(api, *, sha, number, heavy_result):
     if not SHA.fullmatch(sha):
         raise ValueError("Expected the authorized commit SHA")
     # Concurrent requests for the same SHA can finish out of order. An older
     # run must not replace a status claimed by a newer run (or run attempt).
-    latest = {}
-    for item in api.pages(f"commits/{sha}/statuses"):
-        latest.setdefault(item["context"], item)
-        if ORDINARY in latest and HEAVY in latest:
-            break
-    results = {ORDINARY: ordinary_result, HEAVY: heavy_result}
-    reported = []
-    for context, result in results.items():
-        if not owns_status(latest.get(context, {})):
-            continue
-        # Missing outputs, skipped jobs and cancellation are never a pass.
-        state = "success" if result == "success" else "failure"
-        status(api, sha, context, state, f"{context}: {result or 'incomplete'}")
-        reported.append(f"{context}: **{state}**")
-    if reported:
+    latest = next(
+        (
+            item
+            for item in api.pages(f"commits/{sha}/statuses")
+            if item["context"] == HEAVY
+        ),
+        {},
+    )
+    if not owns_status(latest):
+        return
+    # Missing outputs, skipped jobs and cancellation are never a pass.
+    if heavy_result == "success":
+        status(api, sha, HEAVY, "success", f"{HEAVY}: success")
         comment(
             api,
             number,
-            f"CI for `{sha}`: {', '.join(reported)}. [CI run]({run_url()}).",
+            f"{HEAVY} for `{sha}`: **success**. [CI run]({run_url()}).",
         )
+        return
+    if heavy_result == "cancelled":
+        pr = api.request("GET", f"pulls/{number}")
+        superseded = pr["head"]["sha"] != sha
+        description = f"{HEAVY}: superseded" if superseded else f"{HEAVY}: cancelled"
+        status(api, sha, HEAVY, "failure", description)
+        if not superseded and pr["state"] == "open":
+            comment(
+                api,
+                number,
+                f"{HEAVY} for `{sha}`: **cancelled**. [CI run]({run_url()}).",
+            )
+        return
+    status(api, sha, HEAVY, "failure", f"{HEAVY}: {heavy_result or 'incomplete'}")
+    comment(
+        api,
+        number,
+        f"{HEAVY} for `{sha}`: **failure**. [CI run]({run_url()}).",
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("request", "report", "push"))
+    parser.add_argument("phase", choices=("request", "report"))
     args = parser.parse_args()
-    if args.phase in {"request", "push"}:
+    if args.phase == "request":
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
         filters = json.loads((ROOT / ".github/ci-paths.json").read_text())
-        outputs = (
-            prepare(GitHub(), event, filters)
-            if args.phase == "request"
-            else prepare_push(event, filters)
-        )
+        outputs = prepare(GitHub(), event, filters)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for key, value in outputs.items():
                 if isinstance(value, bool):
@@ -264,7 +264,6 @@ def main():
             GitHub(),
             sha=os.environ["HEAD_SHA"],
             number=int(os.environ["PR_NUMBER"]),
-            ordinary_result=os.environ.get("ORDINARY_RESULT", ""),
             heavy_result=os.environ.get("HEAVY_RESULT", ""),
         )
 
