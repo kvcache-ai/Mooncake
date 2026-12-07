@@ -9,11 +9,13 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "master_service.h"
+#include "engram_coordinator.h"
 #include "types.h"
 #include "rpc_types.h"
 #include "master_config.h"
 #include "kv_event/kv_event_publisher.h"
 #include "segment.h"
+#include "gather_read_directory.h"
 
 namespace mooncake {
 
@@ -21,9 +23,26 @@ namespace mooncake {
 class HttpMetadataServer;
 class WrappedMasterService {
    public:
+    EngramControlResponse EngramControl(const EngramControlRequest& request);
+    store::GatherReadDirectory gather_directory;
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
+    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
+                                           uint64_t max_batches_per_second);
+    void RequestStopBatchOpLogPruningWorker();
+    void StopBatchOpLogPruningWorker();
     void StopBatchOpLogWriter();
+    void StopHttpMetadataCleanup();
+    // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
+    // to normal operation, restore refused from here on", not "already
+    // reachable": the non-HA path and EmbeddedMaster both run
+    // MarkReadyForServing + ActivateServing before registering the RPC
+    // service, while the HA supervisor's ActivateServingState takes the
+    // Ready -> Serving edge after readiness is published, on a per-term
+    // instance that is destroyed rather than reused if publication fails.
+    void MarkReadyForServing();
+    void ActivateServing();
+    MasterService::RestoreLifecycleState GetRestoreLifecycleState() const;
     // Constructor with optional metadata-cleanup-on-timeout configuration.
     // - http_metadata_server: in-process pointer used when the HTTP metadata
     //   server is co-located in the master process (nullptr = not co-located).
@@ -54,7 +73,7 @@ class WrappedMasterService {
         const std::string& tenant_id = "default");
 
     std::vector<tl::expected<bool, ErrorCode>> BatchProbeKey(
-        const std::vector<std::string>& keys,
+        const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
     tl::expected<
@@ -161,6 +180,10 @@ class WrappedMasterService {
     long RemoveAll(bool force = false,
                    const std::string& tenant_id = "default");
 
+    std::vector<tl::expected<void, ErrorCode>> BatchUpdateSoftPin(
+        const std::vector<std::string>& keys, uint64_t ttl_ms,
+        const std::string& tenant_id = "default");
+
     std::vector<tl::expected<void, ErrorCode>> BatchRemove(
         const std::vector<std::string>& keys, bool force = false,
         const std::string& tenant_id = "default");
@@ -245,6 +268,15 @@ class WrappedMasterService {
     tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
     PromotionObjectHeartbeat(const UUID& client_id);
 
+    // SSD prefetch RPC. Registers a promotion task without the
+    // promotion-on-hit admission gates and without the holder's heartbeat
+    // mailbox; the caller drives the execution chain itself. Best-effort:
+    // PROMOTION_ALREADY_EXISTS is a normal "skip" outcome. Additive RPC —
+    // older masters reject it and prefetch degrades to a no-op.
+    tl::expected<void, ErrorCode> RegisterPrefetchTask(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id);
+
     tl::expected<PromotionAllocStartResponse, ErrorCode> PromotionAllocStart(
         const UUID& client_id, const std::string& key,
         const std::string& tenant_id, uint64_t size,
@@ -266,8 +298,13 @@ class WrappedMasterService {
     tl::expected<UUID, ErrorCode> CreateDrainJob(
         const CreateDrainJobRequest& request);
 
+    tl::expected<UUID, ErrorCode> CreateTimedDrainJob(
+        const CreateDrainJobRequest& request, uint64_t timeout_ms);
+
     tl::expected<QueryJobResponse, ErrorCode> QueryDrainJob(const UUID& job_id);
 
+    tl::expected<ListDrainJobsResponse, ErrorCode> ListDrainJobs(
+        const DrainJobListRequest& request);
     tl::expected<void, ErrorCode> CancelDrainJob(const UUID& job_id);
 
     tl::expected<SegmentStatus, ErrorCode> QuerySegmentStatus(
@@ -277,6 +314,44 @@ class WrappedMasterService {
     tl::expected<void, ErrorCode> SetSegmentStatus(
         const std::string& segment_name, SegmentStatus status);
 
+    WeightMetadataStore::Result<WeightRevisionMetadata> BeginWeightImport(
+        const BeginWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> CommitWeightImport(
+        const CommitWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> AbortWeightImport(
+        const AbortWeightImportRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionView> GetWeightRevision(
+        const GetWeightRevisionRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<ListWeightRevisionsResponse>
+    ListWeightRevisions(const ListWeightRevisionsRequest& request,
+                        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
+        const AcquireWeightRevisionLeaseRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionLease> RenewWeightRevisionLease(
+        const RenewWeightRevisionLeaseRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<void> ReleaseWeightRevisionLease(
+        const ReleaseWeightRevisionLeaseRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightResidencyOperation>
+    StartWeightResidencyOperation(
+        const StartWeightResidencyOperationRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightResidencyOperation> QueryWeightOperation(
+        const QueryWeightOperationRequest& request,
+        const std::string& tenant_id = "default");
+    WeightMetadataStore::Result<WeightRevisionMetadata> DeleteWeightRevision(
+        const DeleteWeightRevisionRequest& request,
+        const std::string& tenant_id = "default");
+
     // Internal method called by supervisor during promotion; NOT an RPC
     // endpoint.
     tl::expected<void, ErrorCode> RestoreFromStandby(
@@ -284,8 +359,15 @@ class WrappedMasterService {
         uint64_t initial_oplog_sequence_id,
         const std::vector<StandbySegmentInfo>& segments,
         const WeightMetadataSnapshot& weight_metadata = {});
+    // Copies objects out of the handoff; the caller keeps ownership.
     tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
-        BatchOpLogPromotionHandoff handoff,
+        const BatchOpLogPromotionHandoff& handoff,
+        size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
+    tl::expected<void, ErrorCode> RestoreFromBatchOpLogPromotion(
+        const StandbyMetadataStore& metadata_store,
+        DurablePrefix applied_cursor,
+        const std::vector<StandbySegmentInfo>& segments,
+        ReplicaID max_replica_id,
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
     tl::expected<UUID, ErrorCode> CreateCopyTask(
@@ -297,7 +379,14 @@ class WrappedMasterService {
                                                  const std::string& source,
                                                  const std::string& target);
 
+    tl::expected<void, ErrorCode> CancelTask(const UUID& task_id,
+                                             const std::string& tenant_id);
+    tl::expected<bool, ErrorCode> IsTaskCancellationRequested(
+        const UUID& client_id, const UUID& task_id);
     tl::expected<QueryTaskResponse, ErrorCode> QueryTask(const UUID& task_id);
+
+    tl::expected<ListTasksResponse, ErrorCode> ListTasks(
+        const TaskListRequest& request);
 
     tl::expected<std::vector<TaskAssignment>, ErrorCode> FetchTasks(
         const UUID& client_id, size_t batch_size);
@@ -346,10 +435,26 @@ class WrappedMasterService {
                                              const std::string& key,
                                              const std::string& tenant_id);
 
+    std::vector<tl::expected<void, ErrorCode>> BatchRevokeSharedKv(
+        const UUID& client_id, const std::vector<SharedKvObjectRef>& objects,
+        ReplicaType replica_type, const std::string& tenant_id);
+
+    tl::expected<void, ErrorCode> InvalidateSharedKv(
+        const std::string& key, const std::string& tenant_id,
+        uint64_t expected_allocation_id);
+
     tl::expected<void, ErrorCode> EvictDiskReplica(const UUID& client_id,
                                                    const std::string& key,
                                                    const std::string& tenant_id,
                                                    ReplicaType replica_type);
+
+    // Conditional variant: evicts only when the current record still carries
+    // the replica id the caller failed on. Returns false when the replica was
+    // replaced in the meantime; the replacement is left untouched.
+    tl::expected<bool, ErrorCode> EvictDiskReplicaIfCurrent(
+        const UUID& client_id, const std::string& key,
+        const std::string& tenant_id, ReplicaType replica_type,
+        ReplicaID expected_replica_id);
 
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
@@ -360,9 +465,16 @@ class WrappedMasterService {
 
    private:
     MasterService master_service_;
+    EngramCoordinator engram_coordinator_;
 };
 
+class RpcWorkerPool;
+
+// With a worker pool, every handler except Ping and ServiceReady runs on its
+// worker threads; those two stay on the io threads, which the pool keeps
+// free. Without one, every handler runs inline on the io threads.
 void RegisterRpcService(coro_rpc::coro_rpc_server& server,
-                        mooncake::WrappedMasterService& wrapped_master_service);
+                        mooncake::WrappedMasterService& wrapped_master_service,
+                        RpcWorkerPool* worker_pool = nullptr);
 
 }  // namespace mooncake

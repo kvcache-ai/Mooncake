@@ -2,6 +2,7 @@
 
 #include <glog/logging.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include "ascii_string.h"
 #include "conductor/kvevent/object_key_parser.h"
+#include "conductor/prefixindex/layout_parser.h"
 #include "integer_parser.h"
 
 namespace mooncake::conductor::kvevent {
@@ -50,8 +52,21 @@ std::optional<prefixindex::StorageTier> SharedTier(
     return std::nullopt;
 }
 
-bool IsSglangGpuMedium(const std::optional<std::string>& medium) {
+std::optional<prefixindex::StorageTier> VllmTier(
+    const std::optional<std::string>& medium) {
+    const std::string normalized = AsciiToLower(medium.value_or(""));
+    if (normalized == "gpu") {
+        return prefixindex::StorageTier::kDevice;
+    }
+    if (normalized == "cpu") {
+        return prefixindex::StorageTier::kCpuLocal;
+    }
+    return std::nullopt;
+}
+
+bool IsSglangDeviceMedium(const std::optional<std::string>& medium) {
     // SGLang's base radix caches omit medium for their engine-local cache.
+    // The upstream wire name remains GPU on both GPU and NPU platforms.
     // Explicit CPU_PINNED and DISK values identify HiCache tiers instead.
     return !medium.has_value() || AsciiToLower(*medium) == "gpu";
 }
@@ -70,13 +85,6 @@ std::optional<prefixindex::StorageTier> SglangLocalTier(
 
 std::string OriginalMedium(const std::optional<std::string>& medium) {
     return medium.value_or("");
-}
-
-std::string ValidateVllmGroup(std::optional<int64_t> group) {
-    if (group.has_value() && *group != 0) {
-        return "only cache group zero is supported";
-    }
-    return "";
 }
 
 std::string ValidateMooncakeGroup(
@@ -114,6 +122,8 @@ std::string NormalizeExternalHash(const zmq::ExternalHash& external_hash,
     return "";
 }
 
+}  // namespace
+
 std::string NormalizeExternalHashes(
     const std::vector<zmq::ExternalHash>& external_hashes,
     std::vector<prefixindex::ProjectedPrefix>* output) {
@@ -131,6 +141,8 @@ std::string NormalizeExternalHashes(
     *output = std::move(normalized);
     return "";
 }
+
+namespace {
 
 int HexNibble(char character) {
     if (character >= '0' && character <= '9') {
@@ -191,46 +203,6 @@ std::string ValidateSeqHashes(const std::vector<uint64_t>& seq_hashes,
     return "";
 }
 
-std::string ValidateVllmStoredAssertions(const zmq::VllmStoredEvent& event,
-                                         const common::ServiceConfig& service) {
-    if (event.block_size != service.block_size) {
-        return "block_size mismatch: expected " +
-               std::to_string(service.block_size) + ", got " +
-               std::to_string(event.block_size);
-    }
-    if (event.lora_id.has_value()) {
-        // Modern vLLM hashes the adapter name, but still publishes the legacy
-        // numeric ID. It need not match an ID on another engine. ID-only
-        // events cannot establish the name used by our query hash strategy.
-        if (*event.lora_id <= 0) {
-            return "lora_id must be positive when provided";
-        }
-        if (event.lora_name.value_or("").empty()) {
-            return "lora_name is required when lora_id is provided";
-        }
-    }
-    if (event.lora_name.value_or("") != service.lora_name) {
-        return "lora_name conflicts with trusted registration";
-    }
-    if (std::string error = ValidateVllmGroup(event.group_idx);
-        !error.empty()) {
-        return error;
-    }
-    // MLA shares the full-attention prefix lifecycle. Static sink blocks are
-    // separate from request blocks and do not participate in their events.
-    if (event.kv_cache_spec_kind.has_value() &&
-        *event.kv_cache_spec_kind != "full_attention" &&
-        *event.kv_cache_spec_kind != "mla_attention" &&
-        *event.kv_cache_spec_kind != "sink_full_attention") {
-        return "unsupported kv_cache_spec_kind assertion: " +
-               *event.kv_cache_spec_kind;
-    }
-    if (event.kv_cache_spec_sliding_window.has_value()) {
-        return "sliding-window cache specs are not supported";
-    }
-    return "";
-}
-
 prefixindex::ContextKey MooncakeContext(
     const zmq::MooncakeEventFields& fields) {
     return {.tenant_id = fields.tenant_id,
@@ -259,10 +231,189 @@ size_t HashCount(const Event& event) {
     return event.block_hashes.size();
 }
 
+constexpr size_t kMaxPendingBatches = 256;
+constexpr size_t kMaxPendingEvents = 4096;
+constexpr size_t kMaxPendingBytes = 64 * 1024 * 1024;
+
+struct PendingBatchUsage {
+    size_t event_count;
+    size_t bytes;
+};
+
+size_t HashPayloadBytes(const std::vector<uint64_t>& hashes) {
+    return hashes.size() * sizeof(uint64_t);
+}
+
+size_t HashPayloadBytes(const std::vector<zmq::ExternalHash>& hashes) {
+    size_t bytes = hashes.size() * sizeof(zmq::ExternalHash);
+    for (const auto& hash : hashes) {
+        if (const auto* binary = std::get_if<std::vector<uint8_t>>(&hash))
+            bytes += binary->size();
+    }
+    return bytes;
+}
+
+// Approximate retained payload size for the startup queue's memory budget.
+template <typename Event>
+size_t EstimatePendingEventBytes(const Event& event) {
+    size_t bytes = sizeof(event);
+    if constexpr (requires { event.block_hashes; })
+        bytes += HashPayloadBytes(event.block_hashes);
+    if constexpr (requires { event.token_ids; })
+        if (event.token_ids) bytes += event.token_ids->size() * sizeof(int32_t);
+    if constexpr (requires { event.kv_cache_layout; })
+        if (event.kv_cache_layout) bytes += event.kv_cache_layout->size();
+    if constexpr (requires { event.fields; }) {
+        bytes += event.fields.backend_id.size() + event.fields.tenant_id.size();
+        for (const auto* text :
+             {&event.fields.model_name, &event.fields.lora_name,
+              &event.fields.additional_salt, &event.fields.medium})
+            if (*text) bytes += text->value().size();
+    }
+    if constexpr (requires { event.object; }) {
+        for (const auto* text :
+             {&event.object.object_key, &event.object.group_id,
+              &event.object.connector_block_hash, &event.object.cache_prefix})
+            if (*text) bytes += text->value().size();
+        bytes += event.object.seq_hashes.size() * sizeof(uint64_t);
+        if (event.object.legacy_block_hashes)
+            bytes +=
+                event.object.legacy_block_hashes->size() * sizeof(uint64_t);
+    }
+    return bytes;
+}
+
+template <typename Batch>
+PendingBatchUsage EstimatePendingBatchUsage(const Batch& batch) {
+    PendingBatchUsage usage{batch.events.size(), sizeof(batch)};
+    for (const auto& decoded : batch.events) {
+        usage.bytes += sizeof(decoded) + decoded.error.size();
+        if (decoded.ok()) {
+            usage.bytes += std::visit(
+                [](const auto& event) {
+                    return EstimatePendingEventBytes(event);
+                },
+                *decoded.event);
+        }
+    }
+    return usage;
+}
+
+PendingBatchUsage EstimatePendingUsage(const zmq::DecodedBatch& batch,
+                                       const zmq::MessageMetadata& metadata) {
+    auto usage = std::visit(
+        [](const auto& item) { return EstimatePendingBatchUsage(item); },
+        batch);
+    usage.bytes += metadata.endpoint.size() + metadata.topic.size();
+    return usage;
+}
+
 }  // namespace
 
-KVEventHandler::KVEventHandler(EventManager* manager, common::ServiceConfig svc)
-    : manager_(manager), service_(std::move(svc)) {}
+KVEventHandler::KVEventHandler(EventManager* manager, common::ServiceConfig svc,
+                               prefixindex::SourceLayout layout)
+    : manager_(manager), service_(std::move(svc)), layout_(std::move(layout)) {}
+
+bool KVEventHandler::AttachDeployment(
+    const prefixindex::SourceLayout& binding) {
+    // Even if this handler already has the layout, the index must record the
+    // readable storage domains for this instance and rank.
+    if (!binding.layout) {
+        LOG(WARNING) << "Skip attaching deployment without layout instance="
+                     << service_.instance_id;
+        return false;
+    }
+    if (!binding.layout->unavailable_reason.empty()) {
+        LOG(WARNING) << "Skip attaching unavailable deployment instance="
+                     << service_.instance_id
+                     << " reason=" << binding.layout->unavailable_reason;
+        return false;
+    }
+    if (auto error = manager_->GetIndexer()->ActivateDeployment(
+            ContextFromService(service_), service_.hash_profile, binding,
+            service_.instance_id, service_.dp_rank);
+        !error.empty()) {
+        LOG(WARNING) << "Failed to attach propagated deployment instance="
+                     << service_.instance_id << " error=" << error;
+        return false;
+    }
+    layout_ = binding;
+    LOG(INFO) << "Attached propagated deployment instance="
+              << service_.instance_id
+              << " groups=" << layout_.layout->groups.size()
+              << " readable_domains=" << layout_.readable_domains.size();
+    return true;
+}
+
+bool KVEventHandler::EnsureDeployment() {
+    if (layout_.layout) return true;
+    // Another engine in this context may already have declared the layout.
+    prefixindex::SourceLayout binding;
+    if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
+                                               &binding)) {
+        return false;
+    }
+    if (!binding.layout || !binding.layout->unavailable_reason.empty())
+        return false;
+    if (auto error = manager_->GetIndexer()->ActivateDeployment(
+            ContextFromService(service_), service_.hash_profile, binding,
+            service_.instance_id, service_.dp_rank);
+        !error.empty()) {
+        LOG(WARNING) << "Failed to attach shared deployment instance="
+                     << service_.instance_id << " error=" << error;
+        return false;
+    }
+    layout_ = std::move(binding);
+    LOG(INFO) << "Attached shared cache deployment instance="
+              << service_.instance_id
+              << " groups=" << layout_.layout->groups.size();
+    return true;
+}
+
+std::string KVEventHandler::QueuePending(const zmq::DecodedBatch& batch,
+                                         const zmq::MessageMetadata& metadata) {
+    const auto usage = EstimatePendingUsage(batch, metadata);
+    // Bounded startup buffering, never silent loss: overflow quarantines the
+    // source until it is explicitly resynchronized/re-registered.
+    if (usage.event_count > kMaxPendingEvents - pending_event_count_ ||
+        pending_.size() >= kMaxPendingBatches ||
+        usage.bytes > kMaxPendingBytes - pending_bytes_) {
+        pending_.clear();
+        pending_event_count_ = 0;
+        pending_bytes_ = 0;
+        MarkUnavailable();
+        return "deployment startup buffer exceeded; source must resynchronize";
+    }
+    pending_.emplace_back(batch, metadata);
+    pending_event_count_ += usage.event_count;
+    pending_bytes_ += usage.bytes;
+    return "";
+}
+
+void KVEventHandler::DrainPending() {
+    auto pending = std::move(pending_);
+    pending_.clear();
+    pending_event_count_ = 0;
+    pending_bytes_ = 0;
+    for (const auto& [batch, metadata] : pending) {
+        if (const auto* vllm = std::get_if<zmq::VllmEventBatch>(&batch))
+            HandleVllmBatch(*vllm, metadata);
+        else if (const auto* store =
+                     std::get_if<zmq::MooncakeEventBatch>(&batch))
+            HandleMooncakeBatch(*store, metadata);
+    }
+}
+
+void KVEventHandler::RefreshDeployment() {
+    if (!grouped_context() || !BeginDispatch()) return;
+    DispatchLease lease(this);
+    std::lock_guard lock(grouped_dispatch_mu_);
+    if (manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
+                                              &layout_)) {
+        layout_.source = prefixindex::LayoutSource::kMooncake;
+        DrainPending();
+    }
+}
 
 bool KVEventHandler::BeginDispatch() {
     std::lock_guard lock(lifecycle_mu_);
@@ -306,6 +457,9 @@ std::string KVEventHandler::HandleBatch(const zmq::DecodedBatch& batch,
     if (metadata.endpoint != service_.endpoint) {
         return "message endpoint conflicts with trusted registration";
     }
+    std::unique_lock<std::mutex> grouped_lock;
+    if (grouped_context())
+        grouped_lock = std::unique_lock(grouped_dispatch_mu_);
     if (service_.publisher_kind == common::PublisherKind::kVllm) {
         const auto* vllm_batch = std::get_if<zmq::VllmEventBatch>(&batch);
         if (vllm_batch == nullptr) {
@@ -362,6 +516,42 @@ std::string KVEventHandler::HandleVllmBatch(
                      << " seq=" << metadata.sequence;
         return "batch data_parallel_rank conflicts with trusted registration";
     }
+    // A layout declaration can arrive before or after data events. Scan for
+    // it even when grouped_context() is false.
+    {
+        for (const auto& decoded : batch.events) {
+            if (!decoded.ok()) continue;
+            const auto* stored =
+                std::get_if<zmq::VllmStoredEvent>(&*decoded.event);
+            if (!stored || !stored->kv_cache_layout ||
+                *stored->kv_cache_layout == deployment_declaration_)
+                continue;
+            prefixindex::SourceLayout binding;
+            if (auto error = prefixindex::ResolveVllmDeployment(
+                    service_, *stored->kv_cache_layout, &binding);
+                !error.empty())
+                return error;
+            if (auto error = manager_->GetIndexer()->ActivateDeployment(
+                    ContextFromService(service_), service_.hash_profile,
+                    binding, service_.instance_id, service_.dp_rank);
+                !error.empty())
+                return error;
+            layout_ = std::move(binding);
+            deployment_declaration_ = *stored->kv_cache_layout;
+            LOG(INFO) << "Activated complete cache deployment model="
+                      << service_.model_name
+                      << " instance=" << service_.instance_id
+                      << " groups=" << layout_.layout->groups.size();
+            manager_->RefreshMooncakeDeployments(ContextFromService(service_));
+            // Let other subscribed engines in this context report shared
+            // cache hits without sending their own layout declarations.
+            manager_->PropagateDeployment(ContextFromService(service_),
+                                          layout_);
+        }
+    }
+    if (layout_.layout && !layout_.layout->unavailable_reason.empty())
+        return QueuePending(batch, metadata);
+    if (!pending_.empty()) DrainPending();
 
     for (size_t index = 0; index < batch.events.size(); ++index) {
         const auto& decoded = batch.events[index];
@@ -410,6 +600,8 @@ std::string KVEventHandler::HandleSglangBatch(
         *batch.data_parallel_rank != service_.dp_rank) {
         return "batch data_parallel_rank conflicts with trusted registration";
     }
+    if (layout_.layout && !layout_.layout->unavailable_reason.empty())
+        return "";
     for (size_t index = 0; index < batch.events.size(); ++index) {
         const auto& decoded = batch.events[index];
         if (!decoded.ok()) {
@@ -442,6 +634,7 @@ std::string KVEventHandler::HandleSglangBatch(
 
 std::string KVEventHandler::HandleSglangStored(
     const zmq::SglangStoredEvent& event, const zmq::MessageMetadata& metadata) {
+    if (layout_.layout) return HandleGroupedSglangStored(event);
     if (event.block_size <= 0 || event.block_size > service_.block_size) {
         return "block_size must be in the range [1, " +
                std::to_string(service_.block_size) + "], got " +
@@ -459,7 +652,7 @@ std::string KVEventHandler::HandleSglangStored(
         return "SGLang stored event has no block hashes";
     }
 
-    if (IsSglangGpuMedium(event.medium)) {
+    if (IsSglangDeviceMedium(event.medium)) {
         return manager_->GetIndexer()->StoreEngine({
             .context = ContextFromService(service_),
             .prefixes = std::move(prefixes),
@@ -487,6 +680,7 @@ std::string KVEventHandler::HandleSglangStored(
 std::string KVEventHandler::HandleSglangRemoved(
     const zmq::SglangRemovedEvent& event,
     const zmq::MessageMetadata& metadata) {
+    if (layout_.layout) return HandleGroupedSglangRemoved(event);
     std::vector<prefixindex::ProjectedPrefix> prefixes;
     prefixes.reserve(event.block_hashes.size());
     for (uint64_t hash : event.block_hashes) {
@@ -495,7 +689,7 @@ std::string KVEventHandler::HandleSglangRemoved(
     if (prefixes.empty()) {
         return "";
     }
-    if (IsSglangGpuMedium(event.medium)) {
+    if (IsSglangDeviceMedium(event.medium)) {
         return manager_->GetIndexer()->RemoveEngine({
             .context = ContextFromService(service_),
             .prefixes = std::move(prefixes),
@@ -709,6 +903,13 @@ std::string KVEventHandler::HandleSglangMooncakeRemoved(
 std::string KVEventHandler::HandleMooncakeBatch(
     const zmq::MooncakeEventBatch& batch,
     const zmq::MessageMetadata& metadata) {
+    if (layout_.layout && !layout_.layout->unavailable_reason.empty()) {
+        if (!manager_->GetIndexer()->GetDeployment(ContextFromService(service_),
+                                                   &layout_))
+            return QueuePending(batch, metadata);
+        layout_.source = prefixindex::LayoutSource::kMooncake;
+    }
+    if (!pending_.empty()) DrainPending();
     for (size_t index = 0; index < batch.events.size(); ++index) {
         const auto& decoded = batch.events[index];
         if (!decoded.ok()) {
@@ -759,15 +960,16 @@ std::string KVEventHandler::HandleMooncakeBatch(
 
 std::string KVEventHandler::HandleVllmStored(
     const zmq::VllmStoredEvent& event, const zmq::MessageMetadata& metadata) {
-    if (std::string error = ValidateVllmStoredAssertions(event, service_);
+    if (EnsureDeployment()) return HandleGroupedVllmStored(event);
+    if (std::string error =
+            prefixindex::ValidateVllmStoredAssertions(event, service_);
         !error.empty()) {
         return error;
     }
-    const std::string medium = AsciiToLower(event.medium.value_or(""));
-    if (medium != "gpu") {
-        // This adapter indexes GPU ownership; other tiers are expected no-ops.
-        VLOG(1) << "Ignoring vLLM non-GPU event endpoint=" << service_.endpoint
-                << " publisher_kind="
+    const auto tier = VllmTier(event.medium);
+    if (!tier.has_value()) {
+        VLOG(1) << "Ignoring vLLM unsupported-medium event endpoint="
+                << service_.endpoint << " publisher_kind="
                 << common::PublisherKindName(metadata.publisher_kind)
                 << " instance=" << service_.instance_id
                 << " dp_rank=" << service_.dp_rank
@@ -789,19 +991,21 @@ std::string KVEventHandler::HandleVllmStored(
         .owner = EngineOwnerFromService(service_),
         .effective_block_size = service_.block_size,
         .cache_group = service_.cache_group,
+        .tier = *tier,
     });
 }
 
 std::string KVEventHandler::HandleVllmRemoved(
     const zmq::VllmRemovedEvent& event, const zmq::MessageMetadata& metadata) {
-    if (std::string error = ValidateVllmGroup(event.group_idx);
+    if (EnsureDeployment()) return HandleGroupedVllmRemoved(event);
+    if (std::string error = prefixindex::ValidateVllmGroup(event.group_idx);
         !error.empty()) {
         return error;
     }
-    const std::string medium = AsciiToLower(event.medium.value_or(""));
-    if (medium != "gpu") {
-        VLOG(1) << "Ignoring vLLM non-GPU event endpoint=" << service_.endpoint
-                << " publisher_kind="
+    const auto tier = VllmTier(event.medium);
+    if (!tier.has_value()) {
+        VLOG(1) << "Ignoring vLLM unsupported-medium event endpoint="
+                << service_.endpoint << " publisher_kind="
                 << common::PublisherKindName(metadata.publisher_kind)
                 << " instance=" << service_.instance_id
                 << " dp_rank=" << service_.dp_rank
@@ -823,6 +1027,7 @@ std::string KVEventHandler::HandleVllmRemoved(
         .owner = EngineOwnerFromService(service_),
         .effective_block_size = service_.block_size,
         .cache_group = service_.cache_group,
+        .tier = *tier,
     });
 }
 
@@ -839,12 +1044,16 @@ std::string KVEventHandler::HandleVllmCleared(
         .owner = EngineOwnerFromService(service_),
         .effective_block_size = service_.block_size,
         .cache_group = service_.cache_group,
+        .tier = std::nullopt,
     });
 }
 
 std::string KVEventHandler::HandleMooncakeStored(
     const zmq::MooncakeStoredEvent& event,
     const zmq::MessageMetadata& metadata) {
+    if (EnsureDeployment()) {
+        return HandleGroupedMooncakeStored(event);
+    }
     if (service_.hash_profile.strategy == "sglang" ||
         service_.hash_profile.strategy == "sglang_bigram") {
         return HandleSglangMooncakeStored(event, metadata);
@@ -967,6 +1176,7 @@ std::string KVEventHandler::HandleMooncakeStored(
 std::string KVEventHandler::HandleMooncakeRemoved(
     const zmq::MooncakeRemovedEvent& event,
     const zmq::MessageMetadata& metadata) {
+    if (EnsureDeployment()) return HandleGroupedMooncakeRemoved(event);
     if (service_.hash_profile.strategy == "sglang" ||
         service_.hash_profile.strategy == "sglang_bigram") {
         return HandleSglangMooncakeRemoved(event, metadata);
@@ -1085,6 +1295,12 @@ std::string KVEventHandler::HandleMooncakeCleared(
 std::string KVEventHandler::ClearMooncakeBindings(
     const std::optional<std::string>& backend_id,
     const std::optional<std::string>& tenant_id) {
+    if (layout_.layout) {
+        if (tenant_id && *tenant_id != service_.tenant_id)
+            return "clear tenant conflicts with registration";
+        return manager_->GetIndexer()->ClearGroupedSource(
+            ContextFromService(service_), service_.endpoint, backend_id);
+    }
     std::lock_guard lock(bindings_mu_);
     for (auto binding = pool_bindings_.begin();
          binding != pool_bindings_.end();) {
@@ -1114,6 +1330,11 @@ std::string KVEventHandler::ClearMooncakeBindings(
 
 std::string KVEventHandler::InvalidateEndpoint() {
     MarkUnavailable();
+    std::unique_lock<std::mutex> grouped_lock;
+    if (grouped_context())
+        grouped_lock = std::unique_lock(grouped_dispatch_mu_);
+    pending_.clear();
+    pending_event_count_ = pending_bytes_ = 0;
     if (service_.publisher_kind == common::PublisherKind::kVllm ||
         service_.publisher_kind == common::PublisherKind::kSglang) {
         return manager_->GetIndexer()->ClearEngine({

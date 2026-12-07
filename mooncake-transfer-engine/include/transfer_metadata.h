@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "buffer_range_index.h"
 #include "common.h"
@@ -186,12 +187,12 @@ class TransferMetadata {
 
     struct RpcMetaDesc {
         std::string ip_or_host_name;
-        uint16_t rpc_port;
+        uint16_t rpc_port{0};
         uint64_t metadata_version{0};
 #ifdef USE_BAREX
         uint16_t barex_port;
 #endif
-        int sockfd;  // local cache
+        int sockfd{-1};  // Local reservation; transferred by addRpcMetaEntry().
     };
 
     struct HandShakeDesc {
@@ -211,6 +212,8 @@ class TransferMetadata {
         // Capability marker. Encoded only by transports that opt into
         // ready_ack; decoded from field presence to detect peer support.
         bool ready_ack_supported = false;
+        // Optional classic-RDMA advisory. Older peers omit this field.
+        std::string auto_gid_reprobe_from;
         // Per-peer RDMA CtrlChannel (notify QP). 0 = not supported / unused.
         // When ctrl_channel is true, this handshake only sets up the control
         // path (qp_num may be empty).
@@ -252,6 +255,15 @@ class TransferMetadata {
     std::shared_ptr<SegmentDesc> getSegmentDescByID(SegmentID segment_id,
                                                     bool force_update = false);
 
+    // Transfer workers must never perform metadata RPCs, even with metacache
+    // off.
+    std::shared_ptr<SegmentDesc> getCachedSegmentDescByID(
+        SegmentID segment_id) {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto it = segment_id_to_desc_map_.find(segment_id);
+        return it == segment_id_to_desc_map_.end() ? nullptr : it->second;
+    }
+
     int updateLocalSegmentDesc(SegmentID segment_id = LOCAL_SEGMENT_ID);
 
     int updateSegmentDesc(const std::string &segment_name,
@@ -265,9 +277,23 @@ class TransferMetadata {
 
     SegmentID getSegmentID(const std::string &segment_name);
 
+    // Unlike getSegmentID, a cache miss must not fetch remote metadata.
+    SegmentID getCachedSegmentID(const std::string &segment_name) {
+        RWSpinlock::ReadGuard guard(segment_lock_);
+        auto it = segment_name_to_id_map_.find(segment_name);
+        return it == segment_name_to_id_map_.end() ? static_cast<SegmentID>(-1)
+                                                   : it->second;
+    }
+
     int syncSegmentCache(const std::string &segment_name);
 
+    // Strict refresh of one cached remote segment; unchanged metadata succeeds.
+    int refreshCachedSegment(const std::string &segment_name);
+
     int removeSegmentDesc(const std::string &segment_name);
+    // Drop only the local remote-descriptor cache; preserve authoritative data
+    // and reject LOCAL_SEGMENT_ID. Caller must quiesce users of cached handles.
+    int invalidateRemoteSegmentCache(const std::string &segment_name);
 
     int addLocalMemoryBuffer(const BufferDesc &buffer_desc,
                              bool update_metadata);
@@ -278,6 +304,13 @@ class TransferMetadata {
     // ERR_ADDRESS_NOT_REGISTERED means no matching local entry was present.
     int removeLocalMemoryBuffer(void *addr, bool update_metadata);
 
+    // Removes the buffer at addr only when pred accepts the entry, so
+    // transports sharing an address in the local buffer list remove only
+    // their own entries.
+    int removeLocalMemoryBuffer(
+        void *addr, const std::function<bool(const BufferDesc &)> &pred,
+        bool update_metadata);
+
     // Rebuilds interned NIC paths on `desc` before insert. The caller must
     // exclusively own `desc`; do not pass a live descriptor from the metadata
     // map (copy first, as refreshLocalDeviceDesc does).
@@ -286,8 +319,11 @@ class TransferMetadata {
 
     int removeLocalSegment(const std::string &segment_name);
 
+    // Takes ownership of desc.sockfd on success, clearing the caller's fd.
+    // P2P hands the fd to the daemon even if daemon startup fails.
     int addRpcMetaEntry(const std::string &server_name, RpcMetaDesc &desc);
 
+    // Only removes this object's acknowledged local publication.
     int removeRpcMetaEntry(const std::string &server_name);
 
     // Re-publish the local RPC meta entry to the HTTP metadata server.
@@ -313,12 +349,20 @@ class TransferMetadata {
                    const NotifyDesc &local_desc, NotifyDesc &peer_desc);
     int sendProbe(const std::string &peer_server_name);
 
-    void dumpMetadataContent(const std::string &segment_name = "",
-                             uint64_t offset = 0, uint64_t length = 0);
+    // Record a failed peer buffer/device selection.  Runs on the transfer
+    // worker (CQ polling) thread, so the record is fixed-size and capped
+    // process-wide: one line per throttle window plus a suppressed-event
+    // count.  Uses the descriptor the caller already holds — the exact
+    // version the failed selection matched against — instead of
+    // re-looking-up the cache, and takes no metadata locks.
+    void dumpMetadataContent(const std::shared_ptr<const SegmentDesc> &desc,
+                             uint64_t offset, uint64_t length);
 
     void dumpMetadataContentUnlocked();
 
    private:
+    int syncSegmentCacheImpl(const std::string &segment_name, bool strict);
+
     std::shared_ptr<SegmentDesc> getSegmentDescInternal(
         const std::string &segment_name, bool force_rpc_update,
         GetResult *status = nullptr);
@@ -357,7 +401,13 @@ class TransferMetadata {
     std::vector<NotifyDesc> notifys;
     RWSpinlock rpc_meta_lock_;
     std::unordered_map<std::string, RpcMetaDesc> rpc_meta_map_;
+    // Owns sockfd until startHandshakeDaemon() transfers it to the plugin.
     RpcMetaDesc local_rpc_meta_;
+    // Nonempty only for an acknowledged publication not yet removed.
+    // This is local cleanup eligibility, not a fence against another writer.
+    std::string published_rpc_meta_key_;
+    // Keep cleanup eligibility for earlier acknowledged keys as well.
+    std::unordered_set<std::string> published_rpc_meta_keys_;
 
     std::atomic<SegmentID> next_segment_id_;
 

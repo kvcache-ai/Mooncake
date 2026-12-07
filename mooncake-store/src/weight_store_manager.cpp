@@ -1,14 +1,28 @@
 #include "weight_store_manager.h"
+#include "weight_residency_planner.h"
+
+#include "master_metric_manager.h"
 
 #include <chrono>
+#include <algorithm>
 #include <condition_variable>
 #include <limits>
+#include <map>
 #include <memory>
+#include <stdexcept>
+#include <unordered_set>
 
 #include <glog/logging.h>
 
 namespace mooncake {
 namespace {
+
+uint64_t WeightNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
 
 template <typename T, typename Publish>
 WeightMetadataStore::Result<T> PersistAndPublish(
@@ -23,7 +37,7 @@ WeightMetadataStore::Result<T> PersistAndPublish(
     auto completion = std::make_shared<Completion>();
     auto persisted = backend.AppendOpLogWithDurableFinalize(
         type, tenant_id, key, payload,
-        [completion,
+        [completion, error_context,
          publish](const WeightStoreBackend::DurableResult& durable_entry) {
             // Arbitrate terminal callbacks and publish under the same lock.
             std::lock_guard lock(completion->mutex);
@@ -31,6 +45,9 @@ WeightMetadataStore::Result<T> PersistAndPublish(
                 return;
             }
             if (!durable_entry) {
+                LOG(ERROR) << "Failed to durably persist " << error_context
+                           << ", error="
+                           << static_cast<int>(durable_entry.error());
                 completion->result = tl::make_unexpected(
                     WeightManagementError::DURABILITY_FAILED);
             } else {
@@ -39,8 +56,10 @@ WeightMetadataStore::Result<T> PersistAndPublish(
             completion->cv.notify_all();
         });
     if (!persisted) {
-        LOG(ERROR) << "Failed to persist " << error_context
-                   << ", error=" << static_cast<int>(persisted.error());
+        if (!error_context.empty()) {
+            LOG(ERROR) << "Failed to persist " << error_context
+                       << ", error=" << static_cast<int>(persisted.error());
+        }
         return tl::make_unexpected(WeightManagementError::DURABILITY_FAILED);
     }
 
@@ -50,6 +69,103 @@ WeightMetadataStore::Result<T> PersistAndPublish(
 }
 
 }  // namespace
+
+WeightStoreManager::ImportWriteGuard::~ImportWriteGuard() {
+    if (activity_) {
+        std::lock_guard lock(activity_->mutex);
+        --activity_->in_flight;
+        if (accepted_) {
+            activity_->last_write_ms =
+                std::max(activity_->last_write_ms, WeightNowMs());
+        }
+    }
+}
+
+std::shared_ptr<WeightStoreManager::ImportActivity>
+WeightStoreManager::FindImportActivity(const TenantId& tenant,
+                                       const std::string& group) {
+    if (group.empty()) {
+        return {};
+    }
+    std::lock_guard lock(import_activity_mutex_);
+    const auto entry = import_activity_.find(tenant.MakeScopedKey(group));
+    return entry == import_activity_.end() ? nullptr : entry->second;
+}
+
+tl::expected<WeightStoreManager::ImportWriteGuard, ErrorCode>
+WeightStoreManager::TrackImportWrite(const TenantId& tenant,
+                                     const std::string& group) {
+    auto activity = FindImportActivity(tenant, group);
+    if (!activity) {
+        return ImportWriteGuard{};
+    }
+    std::lock_guard lock(activity->mutex);
+    if (activity->closing) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    ++activity->in_flight;
+    return ImportWriteGuard(std::move(activity));
+}
+
+void WeightStoreManager::RecordImportWrite(const TenantId& tenant,
+                                           const std::string& group) {
+    auto write = TrackImportWrite(tenant, group);
+    if (write) {
+        write->Accept();
+    }
+}
+
+void WeightStoreManager::RegisterImportActivity(
+    const WeightRevisionMetadata& metadata) {
+    auto activity = std::make_shared<ImportActivity>();
+    activity->last_write_ms = WeightNowMs();
+    activity->closing =
+        metadata.availability == WeightAvailabilityState::DELETING;
+    std::lock_guard lock(import_activity_mutex_);
+    import_activity_[TenantId(metadata.identity.tenant_id)
+                         .MakeScopedKey(metadata.manifest.payload_group_id)] =
+        std::move(activity);
+}
+
+WeightMetadataStore::Result<void> WeightStoreManager::RestoreSnapshot(
+    const WeightMetadataSnapshot& snapshot) {
+    auto restored = weight_metadata_.RestoreSnapshot(snapshot);
+    if (!restored) {
+        return restored;
+    }
+    {
+        std::lock_guard lock(import_activity_mutex_);
+        import_activity_.clear();
+    }
+    // Restore runs behind the master-state barrier. Give the new leader a full
+    // observation window; local write activity is intentionally not durable.
+    for (const auto& metadata : snapshot.metadata) {
+        if (metadata.availability == WeightAvailabilityState::IMPORTING ||
+            metadata.availability == WeightAvailabilityState::DELETING) {
+            RegisterImportActivity(metadata);
+        }
+    }
+    return {};
+}
+
+void WeightStoreManager::Clear() {
+    weight_metadata_.Clear();
+    std::lock_guard lock(import_activity_mutex_);
+    import_activity_.clear();
+}
+
+WeightStoreManager::WeightStoreManager(WeightStoreBackend& backend,
+                                       uint64_t migration_max_members_per_round,
+                                       uint64_t migration_max_bytes_per_round)
+    : backend_(backend),
+      weight_migration_max_members_per_round_(migration_max_members_per_round),
+      weight_migration_max_bytes_per_round_(migration_max_bytes_per_round) {
+    if (weight_migration_max_members_per_round_ == 0 ||
+        weight_migration_max_bytes_per_round_ == 0) {
+        throw std::invalid_argument(
+            "Weight migration batch limits must be positive");
+    }
+}
 
 std::unique_lock<std::mutex> WeightStoreManager::LockGroup(
     const WeightRevisionIdentity& identity) {
@@ -79,7 +195,11 @@ WeightStoreManager::BeginWeightImport(const BeginWeightImportRequest& request) {
     if (!mutation) {
         return tl::make_unexpected(mutation.error());
     }
-    return PersistAndPublishWeightMutation(*mutation);
+    auto importing = PersistAndPublishWeightMutation(*mutation);
+    if (importing && !mutation->no_op) {
+        RegisterImportActivity(*importing);
+    }
+    return importing;
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -96,19 +216,33 @@ WeightStoreManager::CommitWeightImport(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
 
-    auto mutation = weight_metadata_.PrepareCommitImport(request, now_ms);
-    if (!mutation) {
-        return tl::make_unexpected(mutation.error());
-    }
-    if (mutation->no_op) {
+    auto current = weight_metadata_.Get(request.identity, now_ms);
+    if (!current) return tl::make_unexpected(current.error());
+    if (current->metadata.availability != WeightAvailabilityState::IMPORTING) {
+        auto mutation = weight_metadata_.PrepareCommitImport(request, now_ms);
+        if (!mutation) return tl::make_unexpected(mutation.error());
         return PersistAndPublishWeightMutation(*mutation);
     }
-    auto validation = ValidateWeightGroupForCommit(request);
+    if (current->metadata.metadata_generation !=
+        request.expected_metadata_generation) {
+        return tl::make_unexpected(WeightManagementError::STALE_GENERATION);
+    }
+    auto validation = ValidateWeightGroupForCommit(request, current->metadata);
     if (!validation) {
         return tl::make_unexpected(validation.error());
     }
 
-    return PersistAndPublishWeightMutation(*mutation);
+    auto mutation =
+        weight_metadata_.PrepareCommitImport(request, now_ms, *validation);
+    if (!mutation) return tl::make_unexpected(mutation.error());
+    auto committed = PersistAndPublishWeightMutation(*mutation);
+    if (committed) {
+        std::lock_guard lock(import_activity_mutex_);
+        import_activity_.erase(
+            TenantId(request.identity.tenant_id)
+                .MakeScopedKey(committed->manifest.payload_group_id));
+    }
+    return committed;
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -122,7 +256,16 @@ WeightStoreManager::AbortWeightImport(const AbortWeightImportRequest& request) {
     if (!mutation) {
         return tl::make_unexpected(mutation.error());
     }
-    return PersistAndPublishWeightMutation(*mutation);
+    auto aborted = PersistAndPublishWeightMutation(*mutation);
+    if (aborted) {
+        auto activity = FindImportActivity(TenantId(request.identity.tenant_id),
+                                           aborted->manifest.payload_group_id);
+        if (activity) {
+            std::lock_guard lock(activity->mutex);
+            activity->closing = true;
+        }
+    }
+    return aborted;
 }
 
 WeightMetadataStore::Result<WeightRevisionView>
@@ -145,9 +288,10 @@ WeightStoreManager::ListWeightRevisions(
     return weight_metadata_.List(request, now_ms);
 }
 
-WeightMetadataStore::Result<void>
+WeightMetadataStore::Result<WeightResidencyObservation>
 WeightStoreManager::ValidateWeightGroupForCommit(
-    const CommitWeightImportRequest& request) const {
+    const CommitWeightImportRequest& request,
+    const WeightRevisionMetadata& importing) const {
     const auto expected_manifest_key = MakeWeightManifestKey(request.identity);
     if (request.manifest.manifest_key != expected_manifest_key) {
         return tl::make_unexpected(WeightManagementError::CONFLICT);
@@ -162,10 +306,13 @@ WeightStoreManager::ValidateWeightGroupForCommit(
         return tl::make_unexpected(WeightManagementError::CONFLICT);
     }
 
+    uint64_t hot_bytes = 0;
     bool found_manifest = false;
     uint64_t logical_bytes = 0;
+    std::unordered_set<std::string> affinity_ids;
     std::vector<std::string> payload_keys;
     payload_keys.reserve(request.manifest.payload_count);
+    std::vector<WeightAffinityMappingEntry> affinity_mapping;
     for (const auto& member : *members) {
         if (!member.readable) {
             return tl::make_unexpected(WeightManagementError::NOT_READY);
@@ -175,27 +322,49 @@ WeightStoreManager::ValidateWeightGroupForCommit(
                 member.data_type != ObjectDataType::METADATA) {
                 return tl::make_unexpected(WeightManagementError::CONFLICT);
             }
+            if (!member.has_memory) {
+                return tl::make_unexpected(WeightManagementError::NOT_READY);
+            }
             found_manifest = true;
             continue;
         }
         if (member.data_type != ObjectDataType::WEIGHT ||
+            member.residency_affinity_id.empty() ||
             member.size >
                 std::numeric_limits<uint64_t>::max() - logical_bytes) {
             return tl::make_unexpected(WeightManagementError::CONFLICT);
         }
         logical_bytes += member.size;
+        if (member.has_memory) hot_bytes += member.size;
+        affinity_ids.insert(member.residency_affinity_id);
         payload_keys.push_back(member.key);
+        affinity_mapping.push_back(
+            {member.key, member.size, member.residency_affinity_id});
     }
     if (!found_manifest) {
         return tl::make_unexpected(WeightManagementError::NOT_FOUND);
     }
     if (logical_bytes != request.manifest.logical_bytes ||
+        affinity_ids.size() != importing.affinity_count ||
+        ComputeWeightAffinityMappingSha256(affinity_mapping) !=
+            importing.affinity_digest ||
         payload_keys.size() != request.manifest.payload_count ||
         ComputeWeightPayloadKeysSha256(payload_keys) !=
             request.manifest.payload_keys_sha256) {
         return tl::make_unexpected(WeightManagementError::CONFLICT);
     }
-    return {};
+    const double ratio =
+        static_cast<double>(hot_bytes) / static_cast<double>(logical_bytes);
+    const bool preferred_placement_satisfied =
+        importing.policy.preferred_residency == WeightResidencyState::HOT &&
+        ratio == 1.0;
+    return WeightResidencyObservation{
+        .residency = ratio == 1.0   ? WeightResidencyState::HOT
+                     : ratio == 0.0 ? WeightResidencyState::COLD
+                                    : WeightResidencyState::MIXED,
+        .hot_ratio = ratio,
+        .preferred_placement_satisfied = preferred_placement_satisfied,
+    };
 }
 
 WeightMetadataStore::Result<WeightRevisionMetadata>
@@ -214,7 +383,10 @@ WeightStoreManager::PersistAndPublishWeightMutation(
     if (mutation.kind == WeightMetadataMutationKind::UPSERT &&
         mutation.next.has_value()) {
         type = OpType::WEIGHT_METADATA_UPSERT;
-        const auto encoded = struct_pack::serialize(*mutation.next);
+        const auto encoded = struct_pack::serialize(WeightMetadataUpsertOp{
+            .metadata = *mutation.next,
+            .operation = mutation.operation,
+        });
         payload.assign(encoded.begin(), encoded.end());
     } else if (mutation.previous.has_value()) {
         type = OpType::WEIGHT_METADATA_DELETE;
@@ -370,6 +542,804 @@ WeightStoreManager::PersistAndPublishWeightLeaseMutation(
             }
             return result;
         });
+}
+
+WeightMetadataStore::Result<WeightResidencyOperation>
+WeightStoreManager::StartWeightResidencyOperation(
+    const StartWeightResidencyOperationRequest& request) {
+    const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
+    if (canonical_group.empty()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
+    const auto now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    auto mutation = weight_metadata_.PrepareStartOperation(request, now_ms);
+    if (!mutation) {
+        return tl::make_unexpected(mutation.error());
+    }
+    if (!mutation->no_op) {
+        auto members = backend_.SnapshotWeightGroup(
+            request.identity,
+            mutation->metadata.next->manifest.payload_group_id);
+        if (!members ||
+            members->size() !=
+                mutation->metadata.next->manifest.payload_count + 1) {
+            return tl::make_unexpected(WeightManagementError::NOT_READY);
+        }
+        if (request.target_residency == WeightResidencyState::MIXED) {
+            std::map<std::string, uint64_t> affinity_bytes;
+            for (const auto& member : *members) {
+                if (member.data_type == ObjectDataType::WEIGHT) {
+                    affinity_bytes[member.residency_affinity_id] += member.size;
+                }
+            }
+            std::vector<WeightAffinityUnit> units;
+            units.reserve(affinity_bytes.size());
+            for (const auto& [affinity_id, logical_bytes] : affinity_bytes) {
+                units.push_back(WeightAffinityUnit{
+                    .affinity_id = affinity_id,
+                    .logical_bytes = logical_bytes,
+                });
+            }
+            auto plan =
+                PlanMixedWeightResidency(units, *request.mixed_hot_ratio);
+            if (!plan) {
+                return tl::make_unexpected(plan.error());
+            }
+        }
+    }
+    return PersistAndPublishWeightOperationMutation(*mutation);
+}
+
+WeightMetadataStore::Result<WeightResidencyOperation>
+WeightStoreManager::QueryWeightOperation(
+    const QueryWeightOperationRequest& request) const {
+    if (request.tenant_id.empty() || !TenantId(request.tenant_id).IsValid()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    auto operation = weight_metadata_.QueryOperation(request.operation_id);
+    if (!operation || operation->identity.tenant_id == request.tenant_id) {
+        return operation;
+    }
+    return tl::make_unexpected(WeightManagementError::NOT_FOUND);
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WeightStoreManager::ReconcileWeightRevision(
+    const ReconcileWeightRevisionRequest& request) {
+    return ReconcileWeightRevisionBounded(request, nullptr);
+}
+
+void WeightStoreManager::ForgetReconciliationCursor(
+    const WeightRevisionIdentity& identity) {
+    std::lock_guard lock(member_cursor_mutex_);
+    member_cursors_.erase(MakeWeightRevisionMetadataKey(identity));
+}
+
+WeightMetadataStore::Result<void> WeightStoreManager::RemoveWeightMembers(
+    const WeightRevisionMetadata& revision, size_t* member_budget) {
+    const TenantId tenant_id(revision.identity.tenant_id);
+    auto keys = backend_.GetGroupMemberKeys(tenant_id,
+                                            revision.manifest.payload_group_id);
+    const auto manifest_key = revision.manifest.manifest_key.empty()
+                                  ? MakeWeightManifestKey(revision.identity)
+                                  : revision.manifest.manifest_key;
+    std::sort(keys.begin(), keys.end(), [&](const auto& lhs, const auto& rhs) {
+        if ((lhs == manifest_key) != (rhs == manifest_key)) {
+            return rhs == manifest_key;
+        }
+        return lhs < rhs;
+    });
+    for (const auto& key : keys) {
+        if (member_budget) {
+            if (*member_budget == 0) {
+                break;
+            }
+            --*member_budget;
+        }
+        auto removed = backend_.RemoveObject(key, tenant_id, true, true);
+        if (!removed && removed.error() != ErrorCode::OBJECT_NOT_FOUND) {
+            // Keep the manifest until every payload removal has succeeded.
+            return tl::make_unexpected(WeightManagementError::BUSY);
+        }
+    }
+    return {};
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WeightStoreManager::ReconcileWeightRevisionBounded(
+    const ReconcileWeightRevisionRequest& request, size_t* member_budget) {
+    const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
+    if (canonical_group.empty()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    [[maybe_unused]] auto group_operation_lock = LockGroup(request.identity);
+    const auto now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    auto view = weight_metadata_.Get(request.identity, now_ms);
+    if (!view) {
+        return tl::make_unexpected(view.error());
+    }
+    const auto current = view->metadata;
+    if (current.availability == WeightAvailabilityState::DELETED) {
+        ForgetReconciliationCursor(current.identity);
+        return current;
+    }
+    if (current.availability == WeightAvailabilityState::DELETING) {
+        auto removed = RemoveWeightMembers(current, member_budget);
+        if (!removed) {
+            return tl::make_unexpected(removed.error());
+        }
+    }
+    std::optional<WeightResidencyOperation> active_operation;
+    if (current.operation_id.has_value()) {
+        auto operation = weight_metadata_.QueryOperation(*current.operation_id);
+        if (!operation) {
+            return tl::make_unexpected(operation.error());
+        }
+        active_operation = *operation;
+    }
+
+    auto members = backend_.SnapshotWeightGroup(
+        request.identity, current.manifest.payload_group_id);
+    bool absent =
+        !members && members.error() == WeightManagementError::NOT_FOUND;
+    if (!members && !absent) {
+        return tl::make_unexpected(members.error());
+    }
+
+    if (current.availability == WeightAvailabilityState::DELETING) {
+        if (!absent) {
+            return current;
+        }
+        auto mutation = weight_metadata_.PrepareFinishDelete(
+            current.identity, current.metadata_generation, now_ms);
+        if (!mutation) {
+            return tl::make_unexpected(mutation.error());
+        }
+        auto deleted = PersistAndPublishWeightMutation(*mutation);
+        if (deleted) {
+            ForgetReconciliationCursor(current.identity);
+            std::lock_guard lock(import_activity_mutex_);
+            import_activity_.erase(
+                TenantId(current.identity.tenant_id)
+                    .MakeScopedKey(current.manifest.payload_group_id));
+        }
+        return deleted;
+    }
+
+    struct AffinityObservation {
+        uint64_t logical_bytes{0};
+        bool all_memory{true};
+        bool all_cold{true};
+        bool all_have_cold{true};
+    };
+    auto aggregate_affinities = [](const auto& member_snapshots) {
+        std::map<std::string, AffinityObservation> affinities;
+        for (const auto& member : member_snapshots) {
+            if (member.data_type != ObjectDataType::WEIGHT) {
+                continue;
+            }
+            auto& affinity = affinities[member.residency_affinity_id];
+            affinity.logical_bytes += member.size;
+            affinity.all_memory = affinity.all_memory && member.has_memory;
+            affinity.all_cold =
+                affinity.all_cold && member.has_cold && !member.has_memory;
+            affinity.all_have_cold = affinity.all_have_cold && member.has_cold;
+        }
+        return affinities;
+    };
+
+    bool complete = false;
+    bool payload_layout_complete = false;
+    bool any_payload_readable = false;
+    double observed_hot_ratio = 0.0;
+    std::map<std::string, AffinityObservation> affinities;
+    // Observe before planning, then refresh after migration changes replicas.
+    // Missing members must not turn a partial layout into a new mixed plan.
+    auto observe_members = [&] {
+        complete =
+            !absent && members->size() == current.manifest.payload_count + 1;
+        bool layout_valid = complete;
+        bool manifest_present = false;
+        bool manifest_found = false;
+        any_payload_readable = false;
+        uint64_t logical_bytes = 0;
+        uint64_t hot_bytes = 0;
+        std::vector<std::string> payload_keys;
+        if (!absent) {
+            for (const auto& member : *members) {
+                complete = complete && member.readable;
+                if (member.key == current.manifest.manifest_key &&
+                    member.data_type == ObjectDataType::METADATA) {
+                    manifest_present = true;
+                    manifest_found = member.readable && member.has_memory;
+                } else if (member.data_type == ObjectDataType::WEIGHT &&
+                           member.size <= std::numeric_limits<uint64_t>::max() -
+                                              logical_bytes) {
+                    logical_bytes += member.size;
+                    payload_keys.push_back(member.key);
+                    any_payload_readable =
+                        any_payload_readable || member.readable;
+                    if (member.readable && member.has_memory) {
+                        hot_bytes += member.size;
+                    }
+                } else {
+                    complete = false;
+                    layout_valid = false;
+                }
+            }
+        }
+        payload_layout_complete =
+            layout_valid && manifest_present &&
+            payload_keys.size() == current.manifest.payload_count &&
+            logical_bytes == current.manifest.logical_bytes &&
+            ComputeWeightPayloadKeysSha256(payload_keys) ==
+                current.manifest.payload_keys_sha256;
+        affinities = absent ? std::map<std::string, AffinityObservation>{}
+                            : aggregate_affinities(*members);
+        payload_layout_complete = payload_layout_complete &&
+                                  !affinities.contains("") &&
+                                  affinities.size() == current.affinity_count;
+        complete = complete && manifest_found && payload_layout_complete;
+        observed_hot_ratio =
+            current.manifest.logical_bytes == 0
+                ? 0.0
+                : static_cast<double>(hot_bytes) /
+                      static_cast<double>(current.manifest.logical_bytes);
+    };
+    observe_members();
+
+    std::set<std::string> hot_affinities;
+    bool offload_failed = false;
+    bool promotion_failed = false;
+    auto observe_promotion = [&](PromotionQueueResult result) {
+        promotion_failed =
+            (result != PromotionQueueResult::kQueued &&
+             result != PromotionQueueResult::kAlreadyInFlight &&
+             result != PromotionQueueResult::kMemoryReplicaPresent) ||
+            promotion_failed;
+    };
+    if (active_operation.has_value() && !absent &&
+        (active_operation->target_residency != WeightResidencyState::MIXED ||
+         payload_layout_complete) &&
+        active_operation->kind == WeightOperationKind::MIGRATING) {
+        if (active_operation->target_residency == WeightResidencyState::HOT) {
+            for (const auto& [affinity_id, affinity] : affinities) {
+                static_cast<void>(affinity);
+                hot_affinities.insert(affinity_id);
+            }
+        } else if (active_operation->target_residency ==
+                   WeightResidencyState::MIXED) {
+            std::vector<WeightAffinityUnit> units;
+            units.reserve(affinities.size());
+            for (const auto& [affinity_id, affinity] : affinities) {
+                units.push_back(WeightAffinityUnit{
+                    .affinity_id = affinity_id,
+                    .logical_bytes = affinity.logical_bytes,
+                });
+            }
+            auto plan = PlanMixedWeightResidency(
+                units, *active_operation->target_hot_ratio);
+            if (!plan) {
+                return tl::make_unexpected(plan.error());
+            }
+            hot_affinities.insert(plan->hot_affinity_ids.begin(),
+                                  plan->hot_affinity_ids.end());
+        }
+
+        const TenantId tenant_id(current.identity.tenant_id);
+        const auto manifest = std::find_if(
+            members->begin(), members->end(), [&](const auto& member) {
+                return member.key == current.manifest.manifest_key &&
+                       member.data_type == ObjectDataType::METADATA;
+            });
+        if (manifest != members->end() && !manifest->has_memory &&
+            (!member_budget || *member_budget > 0)) {
+            if (member_budget) --*member_budget;
+            const auto result =
+                backend_.PromoteWeightObject(tenant_id, manifest->key);
+            observe_promotion(result);
+            VLOG(1) << "weight_manifest_promotion key=" << manifest->key
+                    << " result=" << static_cast<int>(result);
+        }
+
+        uint64_t scheduled_members = 0;
+        uint64_t scheduled_bytes = 0;
+        auto reserve_member = [&](uint64_t bytes) {
+            if ((member_budget && *member_budget == 0) ||
+                scheduled_members >= weight_migration_max_members_per_round_) {
+                return false;
+            }
+            if (scheduled_members != 0 &&
+                (scheduled_bytes >= weight_migration_max_bytes_per_round_ ||
+                 bytes >
+                     weight_migration_max_bytes_per_round_ - scheduled_bytes)) {
+                return false;
+            }
+            ++scheduled_members;
+            scheduled_bytes +=
+                std::min(bytes, weight_migration_max_bytes_per_round_);
+            if (member_budget) --*member_budget;
+            return true;
+        };
+
+        std::vector<std::string> cold_eviction_candidates;
+        std::vector<size_t> member_keys;
+        for (size_t index = 0; index < members->size(); ++index) {
+            if ((*members)[index].data_type == ObjectDataType::WEIGHT) {
+                member_keys.push_back(index);
+            }
+        }
+        std::sort(member_keys.begin(), member_keys.end(),
+                  [&](size_t a, size_t b) {
+                      return (*members)[a].key < (*members)[b].key;
+                  });
+        size_t start = 0;
+        const auto cursor_key = MakeWeightRevisionMetadataKey(current.identity);
+        if (!member_keys.empty()) {
+            std::lock_guard lock(member_cursor_mutex_);
+            start = member_cursors_[cursor_key] % member_keys.size();
+        }
+        for (size_t examined = 0; examined < member_keys.size(); ++examined) {
+            const size_t index = (start + examined) % member_keys.size();
+            const auto& member = (*members)[member_keys[index]];
+            const auto& key = member.key;
+            const auto& affinity_id = member.residency_affinity_id;
+            const auto& affinity = affinities.at(affinity_id);
+            const bool should_be_hot = hot_affinities.contains(affinity_id);
+            if (should_be_hot ? member.has_memory
+                              : (member.has_cold && !member.has_memory)) {
+                continue;
+            }
+            if (!should_be_hot && member.has_cold &&
+                (!affinity.all_have_cold || view->active_lease_count != 0)) {
+                continue;
+            }
+            if (!reserve_member(member.size)) {
+                break;
+            }
+            {
+                std::lock_guard lock(member_cursor_mutex_);
+                member_cursors_[cursor_key] = (index + 1) % member_keys.size();
+            }
+            if (should_be_hot) {
+                const auto result =
+                    backend_.PromoteWeightObject(tenant_id, key);
+                observe_promotion(result);
+                VLOG(1) << "weight_rehydrate_promotion key=" << key
+                        << " result=" << static_cast<int>(result);
+            } else if (!member.has_cold) {
+                offload_failed =
+                    !backend_.QueueManagedWeightMemberOffload(current, key) ||
+                    offload_failed;
+            } else if (affinity.all_have_cold &&
+                       view->active_lease_count == 0) {
+                // Every member must be durable before any memory is evicted.
+                cold_eviction_candidates.push_back(key);
+            }
+        }
+        if (!cold_eviction_candidates.empty()) {
+            backend_.EvictManagedWeightMembersToCold(current,
+                                                     cold_eviction_candidates);
+        }
+
+        members = backend_.SnapshotWeightGroup(
+            request.identity, current.manifest.payload_group_id);
+        absent =
+            !members && members.error() == WeightManagementError::NOT_FOUND;
+        if (!members && !absent) {
+            return tl::make_unexpected(members.error());
+        }
+        observe_members();
+    }
+
+    const auto observed_residency =
+        absent || !any_payload_readable
+            ? WeightResidencyState::ABSENT
+            : (observed_hot_ratio == 1.0
+                   ? WeightResidencyState::HOT
+                   : (observed_hot_ratio == 0.0 ? WeightResidencyState::COLD
+                                                : WeightResidencyState::MIXED));
+
+    if (active_operation.has_value()) {
+        const auto& operation = *active_operation;
+        uint64_t processed_units = 0;
+        uint64_t processed_bytes = 0;
+        std::string cursor;
+        for (const auto& [affinity_id, affinity] : affinities) {
+            if (operation.target_residency == WeightResidencyState::MIXED &&
+                !payload_layout_complete) {
+                break;
+            }
+            const bool should_be_hot =
+                operation.target_residency == WeightResidencyState::HOT ||
+                (operation.target_residency == WeightResidencyState::MIXED &&
+                 hot_affinities.contains(affinity_id));
+            const bool satisfied =
+                should_be_hot ? affinity.all_memory : affinity.all_cold;
+            if (satisfied) {
+                ++processed_units;
+                processed_bytes += affinity.logical_bytes;
+                cursor = affinity_id;
+            }
+        }
+        const bool operation_complete =
+            complete && processed_units == operation.total_units &&
+            processed_bytes == operation.total_bytes &&
+            observed_residency == operation.target_residency;
+        if (operation_complete) {
+            auto mutation = weight_metadata_.PrepareFinishOperation(
+                operation.operation_id, observed_residency, observed_hot_ratio,
+                now_ms);
+            if (!mutation) {
+                return tl::make_unexpected(mutation.error());
+            }
+            auto finished = PersistAndPublishWeightOperationMutation(*mutation);
+            if (!finished) {
+                return tl::make_unexpected(finished.error());
+            }
+            ForgetReconciliationCursor(current.identity);
+            auto reconciled = weight_metadata_.Get(request.identity, now_ms);
+            if (!reconciled) {
+                return tl::make_unexpected(reconciled.error());
+            }
+            return reconciled->metadata;
+        }
+        // Progress is a high-water mark; current readability is reported
+        // independently so lost replicas do not block availability updates.
+        processed_units =
+            std::max(operation.processed_units,
+                     std::min(processed_units, operation.total_units));
+        processed_bytes =
+            std::max(operation.processed_bytes,
+                     std::min(processed_bytes, operation.total_bytes));
+        if (processed_units == operation.processed_units &&
+            processed_bytes == operation.processed_bytes) {
+            cursor = operation.cursor;
+        }
+        std::string message = offload_failed ? "cold replica write failed" : "";
+        if (promotion_failed) {
+            if (!message.empty()) message += "; ";
+            message += "hot replica promotion failed";
+        }
+        auto progress = weight_metadata_.PrepareUpdateOperationProgress(
+            operation.operation_id, processed_units, operation.total_units,
+            processed_bytes, operation.total_bytes, std::move(cursor),
+            std::move(message),
+            complete ? WeightAvailabilityState::READY
+                     : WeightAvailabilityState::DEGRADED,
+            observed_residency, observed_hot_ratio, now_ms);
+        if (!progress) {
+            return tl::make_unexpected(progress.error());
+        }
+        auto published = PersistAndPublishWeightOperationMutation(*progress);
+        if (!published) {
+            return tl::make_unexpected(published.error());
+        }
+        auto reconciled = weight_metadata_.Get(request.identity, now_ms);
+        if (!reconciled) {
+            return tl::make_unexpected(reconciled.error());
+        }
+        return reconciled->metadata;
+    }
+
+    const auto availability = complete ? WeightAvailabilityState::READY
+                                       : WeightAvailabilityState::DEGRADED;
+    auto mutation = weight_metadata_.PrepareReconcile(
+        current.identity, current.metadata_generation, availability,
+        observed_residency, observed_hot_ratio, now_ms);
+    if (!mutation) {
+        return tl::make_unexpected(mutation.error());
+    }
+    return PersistAndPublishWeightMutation(*mutation);
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WeightStoreManager::DeleteWeightRevision(
+    const DeleteWeightRevisionRequest& request) {
+    const auto canonical_group = MakeWeightPayloadGroupId(request.identity);
+    if (canonical_group.empty()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    auto group_operation_lock = LockGroup(request.identity);
+    const auto now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    auto mutation = weight_metadata_.PrepareDelete(request, now_ms);
+    std::optional<WeightOperationMutation> cancellation;
+    if (!mutation && mutation.error() == WeightManagementError::BUSY) {
+        auto cancelled =
+            weight_metadata_.PrepareCancelOperationForDelete(request, now_ms);
+        if (!cancelled) {
+            return tl::make_unexpected(cancelled.error());
+        }
+        cancellation = std::move(*cancelled);
+        mutation = cancellation->metadata;
+    } else if (!mutation) {
+        return tl::make_unexpected(mutation.error());
+    }
+    // Retire leases durably before publishing a state that cannot own leases.
+    for (const auto& expired :
+         weight_metadata_.PrepareExpireLeases(now_ms, request.identity)) {
+        auto retired = PersistAndPublishWeightLeaseMutation(expired);
+        if (!retired) {
+            return tl::make_unexpected(retired.error());
+        }
+    }
+    WeightMetadataStore::Result<WeightRevisionMetadata> deleting =
+        tl::make_unexpected(WeightManagementError::DURABILITY_FAILED);
+    if (cancellation) {
+        auto cancelled =
+            PersistAndPublishWeightOperationMutation(*cancellation);
+        if (!cancelled) {
+            return tl::make_unexpected(cancelled.error());
+        }
+        deleting = *cancellation->metadata.next;
+    } else {
+        deleting = PersistAndPublishWeightMutation(*mutation);
+    }
+    if (!deleting) {
+        return tl::make_unexpected(deleting.error());
+    }
+
+    size_t remaining_budget = weight_migration_max_members_per_round_;
+    auto removed = RemoveWeightMembers(*deleting, &remaining_budget);
+    if (!removed) {
+        return tl::make_unexpected(removed.error());
+    }
+    group_operation_lock.unlock();
+    return ReconcileWeightRevisionBounded(
+        ReconcileWeightRevisionRequest{.identity = request.identity},
+        &remaining_budget);
+}
+
+WeightMetadataStore::Result<WeightResidencyOperation>
+WeightStoreManager::PersistAndPublishWeightOperationMutation(
+    const WeightOperationMutation& mutation) {
+    std::shared_lock mutation_lock(mutation_mutex_);
+    if (!mutation.no_op && !backend_.CanPublishWeightMutations()) {
+        return tl::make_unexpected(WeightManagementError::DURABILITY_FAILED);
+    }
+    if (mutation.no_op || !backend_.IsOpLogEnabled()) {
+        return weight_metadata_.Publish(mutation);
+    }
+    if (!mutation.metadata.next.has_value() || !mutation.next.has_value()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+
+    const auto encoded = struct_pack::serialize(WeightMetadataUpsertOp{
+        .metadata = *mutation.metadata.next,
+        .operation = *mutation.next,
+    });
+    const std::string payload(encoded.begin(), encoded.end());
+
+    return PersistAndPublish<WeightResidencyOperation>(
+        backend_, OpType::WEIGHT_METADATA_UPSERT,
+        mutation.metadata.identity.tenant_id,
+        MakeWeightRevisionMetadataKey(mutation.metadata.identity), payload,
+        "weight operation mutation, operation_id=" +
+            std::to_string(mutation.next->operation_id) + ", key=" +
+            MakeWeightRevisionMetadataKey(mutation.metadata.identity),
+        [this, mutation](const OpLogEntry& durable_entry) {
+            auto result = weight_metadata_.Publish(mutation);
+            if (!result) {
+                LOG(ERROR) << "Failed to publish durable weight operation, "
+                              "sequence_id="
+                           << durable_entry.sequence_id
+                           << ", operation_id=" << mutation.next->operation_id
+                           << ", error=" << static_cast<int>(result.error());
+            }
+            return result;
+        });
+}
+
+size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
+                                                            size_t limit) {
+    if (limit == 0) {
+        return 0;
+    }
+    std::lock_guard reconciliation_lock(reconciliation_mutex_);
+    size_t actions = 0;
+
+    const auto expired_leases = weight_metadata_.PrepareExpireLeases(now_ms);
+    // Reserve revision work even under a continuous stream of expired leases.
+    size_t lease_budget = limit - 1;
+    if (limit == 1 && !expired_leases.empty()) {
+        lease_budget = expire_leases_on_unit_budget_ ? 1 : 0;
+        expire_leases_on_unit_budget_ = !expire_leases_on_unit_budget_;
+    }
+    for (const auto& mutation : expired_leases) {
+        if (actions == lease_budget) {
+            break;
+        }
+        auto group_lock = LockGroup(mutation.previous->identity);
+        auto current = weight_metadata_.PrepareReleaseLease(
+            ReleaseWeightRevisionLeaseRequest{
+                .tenant_id = mutation.previous->identity.tenant_id,
+                .lease_id = mutation.lease_id,
+            });
+        if (!current || current->no_op || !current->previous.has_value() ||
+            current->previous->identity != mutation.previous->identity ||
+            current->previous->expires_at_ms > now_ms) {
+            continue;
+        }
+        ++actions;
+        if (!PersistAndPublishWeightLeaseMutation(*current)) {
+            MasterMetricManager::instance()
+                .inc_weight_reconciliation_failures();
+        }
+    }
+
+    size_t member_budget = limit - actions;
+    const auto snapshot = weight_metadata_.ExportSnapshot();
+    bool has_affinity_cursors;
+    {
+        std::lock_guard cursor_lock(member_cursor_mutex_);
+        has_affinity_cursors = !member_cursors_.empty();
+    }
+    if (has_affinity_cursors) {
+        // Build the lookup outside the cursor lock; retry hints need no
+        // persistence when the owning metadata disappears or is deleted.
+        std::unordered_set<std::string> live_revisions;
+        live_revisions.reserve(snapshot.metadata.size());
+        for (const auto& metadata : snapshot.metadata) {
+            if (metadata.availability != WeightAvailabilityState::DELETED) {
+                live_revisions.insert(
+                    MakeWeightRevisionMetadataKey(metadata.identity));
+            }
+        }
+        std::lock_guard cursor_lock(member_cursor_mutex_);
+        std::erase_if(member_cursors_, [&](const auto& cursor) {
+            return !live_revisions.contains(cursor.first);
+        });
+    }
+    const size_t revision_count = snapshot.metadata.size();
+    const size_t start = revision_count == 0
+                             ? 0
+                             : weight_reconciliation_offset_ % revision_count;
+    size_t examined = 0;
+    for (; examined < revision_count && actions < limit && member_budget > 0;
+         ++examined) {
+        const auto& metadata =
+            snapshot.metadata[(start + examined) % revision_count];
+        if (metadata.availability == WeightAvailabilityState::DELETED) {
+            continue;
+        }
+
+        if (metadata.availability == WeightAvailabilityState::IMPORTING) {
+            auto group_lock = LockGroup(metadata.identity);
+            auto current = weight_metadata_.Get(metadata.identity, now_ms);
+            if (!current || current->metadata.availability !=
+                                WeightAvailabilityState::IMPORTING) {
+                continue;
+            }
+            auto activity =
+                FindImportActivity(TenantId(metadata.identity.tenant_id),
+                                   metadata.manifest.payload_group_id);
+            if (!activity) {
+                continue;
+            }
+            {
+                std::lock_guard activity_lock(activity->mutex);
+                if (activity->closing || activity->in_flight != 0 ||
+                    now_ms < activity->last_write_ms ||
+                    now_ms - activity->last_write_ms <
+                        import_idle_timeout_ms_) {
+                    continue;
+                }
+                // Claim abandonment before releasing the activity lock. An End
+                // either holds a write guard or observes this closed admission.
+                activity->closing = true;
+            }
+            auto mutation = weight_metadata_.PrepareAbortImport(
+                AbortWeightImportRequest{
+                    .identity = metadata.identity,
+                    .expected_metadata_generation =
+                        current->metadata.metadata_generation,
+                },
+                now_ms);
+            ++actions;
+            if (!mutation || !PersistAndPublishWeightMutation(*mutation)) {
+                std::lock_guard activity_lock(activity->mutex);
+                activity->closing = false;
+                MasterMetricManager::instance()
+                    .inc_weight_reconciliation_failures();
+                continue;
+            }
+            continue;
+        }
+
+        auto reconciled = ReconcileWeightRevisionBounded(
+            ReconcileWeightRevisionRequest{.identity = metadata.identity},
+            &member_budget);
+        ++actions;
+        if (!reconciled &&
+            reconciled.error() != WeightManagementError::STALE_GENERATION) {
+            MasterMetricManager::instance()
+                .inc_weight_reconciliation_failures();
+        }
+    }
+
+    if (examined != 0) {
+        weight_reconciliation_offset_ = (start + examined) % revision_count;
+    }
+    MasterMetricManager::instance().project_weight_metadata(
+        weight_metadata_.ExportSnapshot(), now_ms);
+    return actions;
+}
+
+WeightMetadataStore::Result<WeightRevisionMetadata>
+WeightStoreManager::UpdateWeightPolicy(
+    const UpdateWeightPolicyRequest& request) {
+    if (MakeWeightPayloadGroupId(request.identity).empty()) {
+        return tl::make_unexpected(WeightManagementError::INVALID_ARGUMENT);
+    }
+    auto group_operation_lock = LockGroup(request.identity);
+    const auto now_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    auto mutation = weight_metadata_.PrepareUpdatePolicy(request, now_ms);
+    if (!mutation) {
+        return tl::make_unexpected(mutation.error());
+    }
+    return PersistAndPublishWeightMutation(*mutation);
+}
+
+bool WeightStoreManager::RecordOffloadFailures(
+    std::vector<uint64_t> failed_weight_operation_ids) {
+    std::sort(failed_weight_operation_ids.begin(),
+              failed_weight_operation_ids.end());
+    failed_weight_operation_ids.erase(
+        std::unique(failed_weight_operation_ids.begin(),
+                    failed_weight_operation_ids.end()),
+        failed_weight_operation_ids.end());
+    bool operation_error_persist_failed = false;
+    for (const uint64_t operation_id : failed_weight_operation_ids) {
+        auto operation = weight_metadata_.QueryOperation(operation_id);
+        if (!operation) {
+            if (operation.error() != WeightManagementError::NOT_FOUND) {
+                operation_error_persist_failed = true;
+            }
+            continue;
+        }
+        const auto canonical_group =
+            MakeWeightPayloadGroupId(operation->identity);
+        if (canonical_group.empty()) {
+            operation_error_persist_failed = true;
+            continue;
+        }
+        [[maybe_unused]] auto group_operation_lock =
+            LockGroup(operation->identity);
+        const auto now_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        auto mutation = weight_metadata_.PrepareRecordOperationError(
+            operation_id, "cold replica write failed", now_ms);
+        if (!mutation) {
+            if (mutation.error() != WeightManagementError::NOT_FOUND &&
+                mutation.error() != WeightManagementError::CONFLICT) {
+                operation_error_persist_failed = true;
+            }
+            continue;
+        }
+        auto published = PersistAndPublishWeightOperationMutation(*mutation);
+        if (!published) {
+            operation_error_persist_failed = true;
+            LOG(ERROR) << "Failed to persist weight offload error"
+                       << ", operation_id=" << operation_id
+                       << ", error=" << static_cast<int>(published.error());
+        }
+    }
+    return !operation_error_persist_failed;
 }
 
 }  // namespace mooncake

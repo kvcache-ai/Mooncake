@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "master_service/dsl/scenario.h"
+#include "master_service_test_fixture.h"
 
 namespace mooncake::test {
 namespace {
@@ -99,7 +100,8 @@ void RunDfsEvictionCase(
     MasterScenario scenario("DFS eviction case " + case_name);
     scenario.Given(MemoryNode("memory"));
     for (size_t index = 0; index < 4; ++index) {
-        scenario.When(PutStart(DfsEvictionKey(index), 100).DfsReplicas(1));
+        // Four 8 KiB objects fill the 32 KiB shard past the high watermark.
+        scenario.When(PutStart(DfsEvictionKey(index), 8 * 1024).DfsReplicas(1));
         scenario.When(PutEnd(DfsEvictionKey(index)).OfType(ReplicaType::ALL));
     }
     for (const size_t index : leased_indexes) {
@@ -180,6 +182,224 @@ TEST(MasterServiceDfsScenarioTest, EvictionReclaimsLastReplicas) {
     RunDfsEvictionCase("last_replica", {},
                        {std::nullopt, std::nullopt, size_t{1}, size_t{1}},
                        /*evict_memory_first=*/true);
+}
+
+class KVCacheKindDfsEvictionTest
+    : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(KVCacheKindDfsEvictionTest, ReclaimsOrdinaryThenDeferredLastReplicas) {
+    const ScopedDfsEnvironment dfs("kv_kind_dfs", "16384");
+    const ScopedEnvVar allocator("MOONCAKE_DFS_ALLOCATOR", GetParam());
+    const ScopedEnvVar bucket_size("MOONCAKE_DFS_BUCKET_CAPACITY", "8192");
+    const ScopedEnvVar bucket_count("MOONCAKE_DFS_MAX_BUCKET_COUNT", "4");
+    const ScopedEnvVar low("MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0.8");
+    const ScopedEnvVar enabled("MOONCAKE_DFS_EVICTION_ENABLED", "1");
+    const ScopedEnvVar interval("MOONCAKE_DFS_EVICTION_CHECK_INTERVAL", "60");
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(0)
+            .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
+            .build());
+    MasterServiceTestPeer::EvictionRunning(service) = false;
+    MasterServiceTestPeer::EvictionThread(service).join();
+    const auto tenant = TenantId::Default();
+    const UUID client = generate_uuid();
+    auto put_key = [&](const std::string& key, KVCacheKind kind) {
+        ReplicateConfig config;
+        config.replica_num = 0;
+        config.dfs_replica_num = 1;
+        config.data_type = ObjectDataType::KVCACHE;
+        config.kv_cache_kinds = std::vector<KVCacheKind>{kind};
+        ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, config)) << key;
+        ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::DFS))
+            << key;
+    };
+    const bool bucket = std::string(GetParam()) == "bucket";
+    auto put = [&](const std::string& key, KVCacheKind kind) {
+        put_key(key, kind);
+        if (bucket) put_key(key + "-peer", KVCacheKind::FULL);
+    };
+    auto exists = [&](const std::string& key, bool expected) {
+        auto result = service.ProbeKey(key, tenant);
+        ASSERT_TRUE(result) << key;
+        EXPECT_EQ(*result, expected) << key;
+    };
+    // Give the protected and deferred objects the oldest storage extents.
+    put("protected", KVCacheKind::MAMBA);
+    put("deferred", KVCacheKind::SWA);
+    put("ordinary", KVCacheKind::FULL);
+    put("active", KVCacheKind::MAMBA);
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    exists("ordinary", false);
+    exists("deferred", true);
+    exists("protected", true);
+    put("refill", KVCacheKind::MAMBA);
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    exists("deferred", false);
+    exists("protected", true);
+    exists("active", true);
+    exists("refill", true);
+    if (bucket) {
+        exists("protected-peer", true);
+        exists("deferred-peer", false);
+        exists("ordinary-peer", false);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(DfsAllocators, KVCacheKindDfsEvictionTest,
+                         ::testing::Values("shard", "bucket"));
+
+TEST(KVCacheKindBucketEviction, KindHoldContinuesAndDefers) {
+    // Low watermark 0 keeps the scan alive after the first ordinary bucket.
+    // A protected or deferred member must not stop that scan, and the
+    // deferred bucket must stay until a later pass has no ordinary bucket.
+    const ScopedDfsEnvironment dfs("kv_kind_bucket_hold", "16384");
+    const ScopedEnvVar allocator("MOONCAKE_DFS_ALLOCATOR", "bucket");
+    const ScopedEnvVar bucket_size("MOONCAKE_DFS_BUCKET_CAPACITY", "8192");
+    const ScopedEnvVar bucket_count("MOONCAKE_DFS_MAX_BUCKET_COUNT", "4");
+    const ScopedEnvVar high("MOONCAKE_DFS_EVICTION_HIGH_WATERMARK", "0.5");
+    const ScopedEnvVar low("MOONCAKE_DFS_EVICTION_LOW_WATERMARK", "0");
+    const ScopedEnvVar enabled("MOONCAKE_DFS_EVICTION_ENABLED", "1");
+    const ScopedEnvVar interval("MOONCAKE_DFS_EVICTION_CHECK_INTERVAL", "60");
+    MasterService service(
+        MasterServiceConfig::builder()
+            .set_default_kv_lease_ttl(0)
+            .set_kv_cache_kind_evict("MAMBA=PROTECT,SWA=DEFER")
+            .build());
+    MasterServiceTestPeer::EvictionRunning(service) = false;
+    MasterServiceTestPeer::EvictionThread(service).join();
+    const auto tenant = TenantId::Default();
+    const UUID client = generate_uuid();
+    auto put = [&](const std::string& key, KVCacheKind kind,
+                   bool hard_pin = false) {
+        ReplicateConfig config;
+        config.replica_num = 0;
+        config.dfs_replica_num = 1;
+        config.with_hard_pin = hard_pin;
+        config.data_type = ObjectDataType::KVCACHE;
+        config.kv_cache_kinds = std::vector<KVCacheKind>{kind};
+        ASSERT_TRUE(service.PutStart(client, key, tenant, 4096, config)) << key;
+        ASSERT_TRUE(service.PutEnd(client, key, tenant, ReplicaType::DFS))
+            << key;
+    };
+    auto exists = [&](const std::string& key, bool expected) {
+        auto result = service.ProbeKey(key, tenant);
+        ASSERT_TRUE(result) << key;
+        EXPECT_EQ(*result, expected) << key;
+    };
+    // Each pair fills one bucket. The last pair stays in the open bucket.
+    put("protected", KVCacheKind::MAMBA);
+    put("protected-peer", KVCacheKind::FULL);
+    put("deferred", KVCacheKind::SWA);
+    put("deferred-peer", KVCacheKind::FULL);
+    put("ordinary", KVCacheKind::FULL);
+    put("ordinary-peer", KVCacheKind::FULL);
+    put("open", KVCacheKind::FULL, true);
+    put("open-peer", KVCacheKind::FULL);
+
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    exists("ordinary", false);
+    exists("ordinary-peer", false);
+    exists("deferred", true);
+    exists("deferred-peer", true);
+    exists("protected", true);
+    exists("protected-peer", true);
+
+    // Seal the hard-pinned ordinary bucket. It cannot relieve pressure and
+    // must not prevent the next pass from reclaiming the deferred bucket.
+    put("next-open", KVCacheKind::FULL);
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    exists("deferred", false);
+    exists("deferred-peer", false);
+    exists("protected", true);
+    exists("protected-peer", true);
+    exists("open", true);
+    exists("open-peer", true);
+    exists("next-open", true);
+}
+
+class ManagedWeightDfsEvictionTest : public MasterServiceTest {};
+
+TEST_F(ManagedWeightDfsEvictionTest,
+       GenericDfsEvictionPreservesEveryManagedWeightMember) {
+    const ScopedDfsEnvironment dfs("managed_weight_dfs_eviction", "16384");
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(0).build();
+    MasterService service(config);
+    [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
+    const UUID client_id = generate_uuid();
+    const WeightRevisionIdentity identity{
+        .tenant_id = "default",
+        .name_space = "production",
+        .resource_id = "llama-70b",
+        .revision = "step-100",
+        .weight_generation = 7,
+    };
+    auto importing = service.BeginWeightImport(BeginWeightImportRequest{
+        .identity = identity,
+        .payload_group_id = {},
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 4096,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = ComputeWeightAffinityMappingSha256(
+                    {{"managed-weight-dfs-payload", 4096,
+                      "managed-weight-dfs-payload"}}),
+            },
+    });
+    ASSERT_TRUE(importing.has_value());
+
+    const std::string payload_key = "managed-weight-dfs-payload";
+    const std::string manifest_key =
+        "weights/production/llama-70b/step-100/7/manifest";
+    ReplicateConfig payload_config;
+    payload_config.replica_num = 1;
+    payload_config.dfs_replica_num = 1;
+    payload_config.data_type = ObjectDataType::WEIGHT;
+    payload_config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    payload_config.residency_affinity_ids =
+        std::vector<std::string>{payload_key};
+    ASSERT_TRUE(service.PutStart(client_id, payload_key, TenantId::Default(),
+                                 4096, payload_config));
+    ASSERT_TRUE(service.PutEnd(client_id, payload_key, TenantId::Default(),
+                               ReplicaType::ALL));
+
+    auto manifest_config = payload_config;
+    manifest_config.data_type = ObjectDataType::METADATA;
+    manifest_config.residency_affinity_ids.reset();
+    ASSERT_TRUE(service.PutStart(client_id, manifest_key, TenantId::Default(),
+                                 4096, manifest_config));
+    ASSERT_TRUE(service.PutEnd(client_id, manifest_key, TenantId::Default(),
+                               ReplicaType::ALL));
+    ASSERT_TRUE(service.CommitWeightImport(CommitWeightImportRequest{
+        .identity = identity,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest =
+            WeightManifestReference{
+                .manifest_key = manifest_key,
+                .manifest_sha256 = std::string(64, 'a'),
+                .payload_group_id = importing->manifest.payload_group_id,
+                .payload_keys_sha256 =
+                    ComputeWeightPayloadKeysSha256({payload_key}),
+                .payload_count = 1,
+                .logical_bytes = 4096,
+            },
+    }));
+
+    MasterServiceTestPeer(service).RunDfsEvictionForTesting();
+    auto payload = service.GetReplicaList(payload_key, TenantId::Default());
+    auto manifest = service.GetReplicaList(manifest_key, TenantId::Default());
+    ASSERT_TRUE(payload.has_value());
+    ASSERT_TRUE(manifest.has_value());
+    EXPECT_EQ(2u, payload->replicas.size());
+    EXPECT_EQ(2u, manifest->replicas.size());
 }
 
 }  // namespace mooncake::test

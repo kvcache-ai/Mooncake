@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -185,6 +186,39 @@ TEST(ImmutableBucketAllocatorTest, PendingEntriesProtectSealedBucket) {
     allocator.AbortEviction(std::move(eviction));
 }
 
+TEST(ImmutableBucketAllocatorTest, SkipsRejectedBucketAfterLruReordering) {
+    TempDir dir;
+    auto config = BucketConfig(dir);
+    config.bucket_capacity = 4096;
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+    auto rejected = allocator.Allocate("rejected", 100);
+    auto ordinary = allocator.Allocate("ordinary", 100);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(ordinary);
+    ASSERT_TRUE(allocator.Allocate("active", 100));
+    ASSERT_TRUE(allocator.MarkCommitted("rejected", *rejected));
+    ASSERT_TRUE(allocator.MarkCommitted("ordinary", *ordinary));
+
+    auto first = allocator.PrepareEviction();
+    ASSERT_FALSE(first.Empty());
+    ASSERT_EQ(first.bucket_id(), rejected->shard_idx);
+    const std::unordered_set<int64_t> excluded{first.bucket_id()};
+    allocator.AbortEviction(std::move(first));
+    // The ordinary bucket moves to MRU, making the rejected one oldest again.
+    allocator.UpdateAccess("ordinary", *ordinary);
+    for (const bool forced : {false, true}) {
+        auto next = allocator.PrepareEviction(forced, excluded);
+        ASSERT_FALSE(next.Empty());
+        EXPECT_EQ(next.bucket_id(), ordinary->shard_idx);
+        allocator.AbortEviction(std::move(next));
+    }
+    const std::unordered_set<int64_t> both{rejected->shard_idx,
+                                           ordinary->shard_idx};
+    EXPECT_TRUE(allocator.PrepareEviction(false, both).Empty());
+    EXPECT_TRUE(allocator.PrepareEviction(true, both).Empty());
+}
+
 TEST(ImmutableBucketAllocatorTest, RetiresWholeBucketAfterDelete) {
     TempDir dir;
     auto config = BucketConfig(dir);
@@ -213,6 +247,40 @@ TEST(ImmutableBucketAllocatorTest, RetiresWholeBucketAfterDelete) {
     // GetFileCount tracks the bucket count after eviction deletes a bucket.
     EXPECT_EQ(allocator.GetFileCount(), 1u);
     EXPECT_FALSE(allocator.GetBucketIdForKey("cold"));
+}
+
+TEST(ImmutableBucketAllocatorTest, DeferredDeletionWaitsForItsTime) {
+    TempDir dir;
+    auto config = BucketConfig(dir);
+    config.bucket_capacity = 4096;
+    ImmutableBucketAllocator allocator;
+    ASSERT_TRUE(allocator.Init(config));
+
+    auto cold = allocator.Allocate("cold", 100);
+    auto active = allocator.Allocate("active", 100);
+    ASSERT_TRUE(cold);
+    ASSERT_TRUE(active);
+    ASSERT_TRUE(allocator.MarkCommitted("cold", *cold));
+    ASSERT_TRUE(allocator.MarkCommitted("active", *active));
+    auto eviction = allocator.PrepareEvictionForAllocationFailure();
+    ASSERT_FALSE(eviction.Empty());
+    const auto path = eviction.Candidates().front().descriptor.file_path;
+    auto logical = allocator.CommitEvictionLogical(std::move(eviction));
+    ASSERT_TRUE(logical);
+
+    const auto not_before =
+        std::chrono::system_clock::now() + std::chrono::milliseconds(200);
+    allocator.DeferDeletion(std::move(*logical), not_before);
+    // Until its time the file and its capacity stay.
+    EXPECT_EQ(allocator.RetryFailedEvictions(), 0u);
+    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_EQ(allocator.GetBucketCount(), 2u);
+    EXPECT_EQ(allocator.GetUsedBytes(), 2 * config.bucket_capacity);
+
+    std::this_thread::sleep_until(not_before);
+    EXPECT_EQ(allocator.RetryFailedEvictions(), 1u);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(allocator.GetBucketCount(), 1u);
 }
 
 TEST(ImmutableBucketAllocatorTest,

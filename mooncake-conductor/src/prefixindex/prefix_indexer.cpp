@@ -3,15 +3,28 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <utility>
 
 #include "conductor/prefixindex/hash_strategy.h"
+#include "conductor/prefixindex/hybrid_index.h"
 
 namespace mooncake::conductor::prefixindex {
 
 namespace {
+
+bool MatchesLayout(const std::shared_ptr<HybridIndex>& index,
+                   const std::shared_ptr<const CacheLayout>& requested) {
+    if (!index || !requested) return !index && !requested;
+    const auto& current = index->Layout();
+    return current == *requested ||
+           (!requested->unavailable_reason.empty() &&
+            requested->id == current.id &&
+            requested->hash_unit_tokens == current.hash_unit_tokens);
+}
 
 std::string ValidateContext(const ContextKey& context) {
     if (context.tenant_id.empty()) {
@@ -77,10 +90,10 @@ std::string ValidateEngineMutation(const EngineMutation& mutation) {
         !error.empty()) {
         return error;
     }
-    if (mutation.tier != StorageTier::kNpu &&
+    if (mutation.tier != StorageTier::kDevice &&
         mutation.tier != StorageTier::kCpuLocal &&
         mutation.tier != StorageTier::kDisk) {
-        return "engine mutation tier must be NPU, CPU_LOCAL, or DISK";
+        return "engine mutation tier must be DEVICE, CPU_LOCAL, or DISK";
     }
     return ValidateEngineOwner(mutation.owner);
 }
@@ -91,10 +104,10 @@ std::string ValidateEngineClear(const EngineClear& clear) {
         !error.empty()) {
         return error;
     }
-    if (clear.tier.has_value() && *clear.tier != StorageTier::kNpu &&
+    if (clear.tier.has_value() && *clear.tier != StorageTier::kDevice &&
         *clear.tier != StorageTier::kCpuLocal &&
         *clear.tier != StorageTier::kDisk) {
-        return "engine clear tier must be NPU, CPU_LOCAL, DISK, or omitted";
+        return "engine clear tier must be DEVICE, CPU_LOCAL, DISK, or omitted";
     }
     return ValidateEngineOwner(clear.owner);
 }
@@ -212,6 +225,206 @@ int64_t MatchedTokens(size_t block_count, int64_t block_size,
     return std::min(TokensForBlocks(block_count, block_size), queried);
 }
 
+// Project stream-scoped ownership into query candidates once per block.
+// Persistent owner sets remain unchanged: clearing one stream must not remove
+// another stream's copy for the same instance and rank.
+std::map<std::string, CacheHitResult> MatchMultipleCandidates(
+    const ContextState& state,
+    const std::map<std::string, std::set<int64_t>>& selected_instances,
+    size_t candidate_count, HashChain& chain, size_t block_count,
+    int64_t block_size, size_t queried_tokens, std::string* chain_error) {
+    std::map<std::string, CacheHitResult> results;
+    // No tier can extend a prefix whose first block is absent. Preserve
+    // registered zero-hit ranks without allocating the owner projection.
+    const HashBlock* first =
+        block_count == 0 ? nullptr : chain.At(0, chain_error);
+    if (first == nullptr || !state.blocks.contains(first->projected)) {
+        if (!chain_error->empty()) {
+            return {};
+        }
+        for (const auto& [instance_id, ranks] : selected_instances) {
+            auto& result = results[instance_id];
+            for (int64_t rank : ranks) {
+                result.dp.emplace(rank, 0);
+                result.rank_matches.emplace(rank, RankCacheHitResult{});
+            }
+        }
+        return results;
+    }
+
+    struct Candidate {
+        const std::string* instance_id;
+        int64_t rank;
+        uint8_t active = 0xf;
+        std::array<size_t, 4> depths{};
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(candidate_count);
+    for (const auto& [instance_id, ranks] : selected_instances) {
+        for (int64_t rank : ranks) {
+            candidates.push_back({&instance_id, rank});
+        }
+    }
+
+    // Skip the hash-map projection index when a single instance or a small
+    // candidate set is selected, or when the first block holds too few engine
+    // owners to amortize building the map: direct checks avoid map allocation
+    // and hashing overhead while still scanning each block's owners at most
+    // once and stopping as soon as every active candidate hits device.
+    constexpr size_t kDirectCandidateThreshold = 4;
+    const bool single_instance = selected_instances.size() == 1;
+    const auto& first_owners = state.blocks.at(first->projected);
+    const size_t first_engine_owners = first_owners.device_owners.size() +
+                                       first_owners.cpu_local_owners.size() +
+                                       first_owners.disk_owners.size();
+    const bool use_hash_index = !single_instance &&
+                                candidate_count > kDirectCandidateThreshold &&
+                                first_engine_owners > kDirectCandidateThreshold;
+    std::unordered_map<std::string_view, std::unordered_map<int64_t, size_t>>
+        candidate_index;
+    if (use_hash_index) {
+        candidate_index.reserve(selected_instances.size());
+        size_t idx = 0;
+        for (const auto& [instance_id, ranks] : selected_instances) {
+            auto& rank_index = candidate_index[instance_id];
+            rank_index.reserve(ranks.size());
+            for (int64_t rank : ranks) {
+                rank_index.emplace(rank, idx++);
+            }
+        }
+    }
+
+    std::vector<uint8_t> presence(candidate_count);
+    std::vector<size_t> active_candidates;
+    active_candidates.reserve(candidate_count);
+    for (size_t i = 0; i < candidate_count; ++i) active_candidates.push_back(i);
+
+    for (size_t depth = 0; depth < block_count && !active_candidates.empty();
+         ++depth) {
+        const HashBlock* hashed = chain.At(depth, chain_error);
+        if (hashed == nullptr) break;
+        auto block = state.blocks.find(hashed->projected);
+        if (block == state.blocks.end()) break;
+        for (size_t i : active_candidates) presence[i] = 0;
+        const auto& owners = block->second;
+        size_t remaining_device = active_candidates.size();
+        auto mark_candidate = [&](size_t idx, uint8_t tiers) {
+            if ((candidates[idx].active & tiers) == 0) return;
+            const uint8_t prev = presence[idx];
+            presence[idx] = prev | tiers;
+            if (tiers == 0xf && (prev & 0x1) == 0) {
+                --remaining_device;
+            }
+        };
+        auto scan_owners = [&](auto&& lookup) {
+            for (const auto& owner : owners.device_owners) {
+                const size_t idx = lookup(owner);
+                if (idx != candidate_count) {
+                    mark_candidate(idx, 0xf);
+                    if (remaining_device == 0) return;
+                }
+            }
+            for (const auto& owner : owners.cpu_local_owners) {
+                const size_t idx = lookup(owner);
+                if (idx != candidate_count) {
+                    mark_candidate(idx, 0xe);
+                }
+            }
+            uint8_t shared_tiers = owners.cpu_share_owners.empty() ? 0 : 0xc;
+            for (const auto& owner : owners.disk_owners) {
+                if (const auto* engine = std::get_if<EngineOwner>(&owner)) {
+                    const size_t idx = lookup(*engine);
+                    if (idx != candidate_count) {
+                        mark_candidate(idx, 0x8);
+                    }
+                } else {
+                    shared_tiers |= 0x8;
+                }
+            }
+            if (shared_tiers != 0) {
+                for (size_t i : active_candidates) {
+                    presence[i] |= shared_tiers;
+                }
+            }
+        };
+        if (single_instance) {
+            const std::string& target_instance =
+                selected_instances.begin()->first;
+            scan_owners([&](const EngineOwner& owner) -> size_t {
+                if (owner.instance_id != target_instance) {
+                    return candidate_count;
+                }
+                for (size_t i : active_candidates) {
+                    if (candidates[i].rank == owner.dp_rank) return i;
+                }
+                return candidate_count;
+            });
+        } else if (!use_hash_index ||
+                   active_candidates.size() <= kDirectCandidateThreshold) {
+            scan_owners([&](const EngineOwner& owner) -> size_t {
+                for (size_t i : active_candidates) {
+                    if (candidates[i].rank == owner.dp_rank &&
+                        *candidates[i].instance_id == owner.instance_id) {
+                        return i;
+                    }
+                }
+                return candidate_count;
+            });
+        } else {
+            scan_owners([&](const EngineOwner& owner) -> size_t {
+                auto instance = candidate_index.find(owner.instance_id);
+                if (instance == candidate_index.end()) {
+                    return candidate_count;
+                }
+                auto rank = instance->second.find(owner.dp_rank);
+                return rank == instance->second.end() ? candidate_count
+                                                      : rank->second;
+            });
+        }
+        for (size_t offset = 0; offset < active_candidates.size();) {
+            const size_t i = active_candidates[offset];
+            auto& candidate = candidates[i];
+            // A tier cannot resume matching after a gap. Each bit denotes
+            // the cumulative prefix available at that tier or above.
+            candidate.active &= presence[i];
+            if (candidate.active == 0) {
+                active_candidates[offset] = active_candidates.back();
+                active_candidates.pop_back();
+                continue;
+            }
+            for (size_t tier = 0; tier < candidate.depths.size(); ++tier) {
+                if (candidate.active & (1 << tier)) {
+                    candidate.depths[tier] = depth + 1;
+                }
+            }
+            ++offset;
+        }
+    }
+    for (const auto& candidate : candidates) {
+        auto& result = results[*candidate.instance_id];
+        RankCacheHitResult match{
+            .device =
+                MatchedTokens(candidate.depths[0], block_size, queried_tokens),
+            .cpu_local =
+                MatchedTokens(candidate.depths[1], block_size, queried_tokens),
+            .cpu_share =
+                MatchedTokens(candidate.depths[2], block_size, queried_tokens),
+            .disk =
+                MatchedTokens(candidate.depths[3], block_size, queried_tokens)};
+        result.dp.emplace(candidate.rank, match.device);
+        result.rank_matches.emplace(candidate.rank, match);
+        result.device = std::max(result.device, match.device);
+        result.cpu_local = std::max(result.cpu_local, match.cpu_local);
+        result.cpu_share = std::max(result.cpu_share, match.cpu_share);
+        result.disk = std::max(result.disk, match.disk);
+        result.longest_match_tokens = result.disk;
+    }
+    if (!chain_error->empty()) {
+        return {};
+    }
+    return results;
+}
+
 }  // namespace
 
 RegistrationResult PrefixCacheTable::ValidateRegistration(
@@ -228,9 +441,23 @@ RegistrationResult PrefixCacheTable::ValidateRegistration(
     if (registration.dp_rank < 0) {
         return {.error = "dp_rank must be non-negative"};
     }
+    if (registration.publisher_kind != common::PublisherKind::kVllm &&
+        registration.publisher_kind != common::PublisherKind::kSglang) {
+        return {.error = "engine publisher must be vLLM or SGLang"};
+    }
     if (auto error = ValidateHashProfile(registration.profile);
         !error.empty()) {
         return {.error = std::move(error)};
+    }
+    if (registration.layout) {
+        if (auto error = ValidateCacheLayout(*registration.layout);
+            !error.empty()) {
+            return {.error = std::move(error)};
+        }
+        if (auto error = ValidateLayoutProfile(*registration.layout,
+                                               registration.profile);
+            !error.empty())
+            return {.error = std::move(error)};
     }
     return {};
 }
@@ -244,8 +471,16 @@ RegistrationResult PrefixCacheTable::Register(
 
     auto candidate =
         std::make_shared<ContextState>(registration.profile, block_limit_);
+    if (registration.layout) {
+        candidate->hybrid = std::make_shared<HybridIndex>(registration.layout);
+        candidate->hybrid->Register(registration.instance_id,
+                                    registration.dp_rank,
+                                    registration.readable_domains);
+    }
     candidate->instance_ranks[registration.instance_id].insert(
         registration.dp_rank);
+    candidate->instance_publishers[registration.instance_id].emplace(
+        registration.dp_rank, registration.publisher_kind);
 
     std::shared_ptr<ContextState> state;
     {
@@ -263,10 +498,96 @@ RegistrationResult PrefixCacheTable::Register(
         return {.error =
                     "registration conflicts with the ContextKey hash profile"};
     }
+    if (!MatchesLayout(state->hybrid, registration.layout)) {
+        return {.error =
+                    "registration conflicts with the ContextKey cache layout"};
+    }
+    auto publisher = state->instance_publishers.find(registration.instance_id);
+    if (publisher != state->instance_publishers.end()) {
+        auto rank = publisher->second.find(registration.dp_rank);
+        if (rank != publisher->second.end() &&
+            rank->second != registration.publisher_kind) {
+            return {
+                .error =
+                    "registration conflicts with the engine publisher kind"};
+        }
+    }
+    if (state->hybrid) {
+        if (auto error = state->hybrid->Register(registration.instance_id,
+                                                 registration.dp_rank,
+                                                 registration.readable_domains);
+            !error.empty()) {
+            return {.error = std::move(error)};
+        }
+    }
     const bool inserted = state->instance_ranks[registration.instance_id]
                               .insert(registration.dp_rank)
                               .second;
+    state->instance_publishers[registration.instance_id].emplace(
+        registration.dp_rank, registration.publisher_kind);
     return {.inserted = inserted, .error = ""};
+}
+
+std::string PrefixCacheTable::BindLayout(
+    const ContextKey& context, const HashProfile& profile,
+    std::shared_ptr<const CacheLayout> layout) {
+    if (auto error = ValidateContext(context); !error.empty()) return error;
+    if (auto error = ValidateHashProfile(profile); !error.empty()) return error;
+    if (layout) {
+        if (auto error = ValidateCacheLayout(*layout); !error.empty())
+            return error;
+        if (auto error = ValidateLayoutProfile(*layout, profile);
+            !error.empty())
+            return error;
+    }
+    auto candidate = std::make_shared<ContextState>(profile, block_limit_);
+    if (layout) candidate->hybrid = std::make_shared<HybridIndex>(layout);
+    std::shared_ptr<ContextState> state;
+    {
+        std::unique_lock lock(context_map_mutex_);
+        auto [it, inserted] =
+            contexts_.try_emplace(context, std::move(candidate));
+        if (inserted) return "";
+        state = it->second;
+    }
+    std::shared_lock lock(state->mutex);
+    if (state->profile != profile)
+        return "hash profile conflicts with registered context";
+    if (!MatchesLayout(state->hybrid, layout))
+        return "cache layout conflicts with registered context";
+    return "";
+}
+
+std::string PrefixCacheTable::ActivateDeployment(const ContextKey& context,
+                                                 const HashProfile& profile,
+                                                 const SourceLayout& binding,
+                                                 const std::string& instance,
+                                                 int64_t rank) {
+    if (!binding.layout || !binding.layout->unavailable_reason.empty())
+        return "a complete deployment layout is required";
+    if (auto error = ValidateCacheLayout(*binding.layout); !error.empty())
+        return error;
+    if (auto error = ValidateLayoutProfile(*binding.layout, profile);
+        !error.empty())
+        return error;
+    const auto state = LoadContextState(context);
+    if (!state) return "deployment context is not registered";
+    std::unique_lock lock(state->mutex);
+    if (state->profile != profile || !state->hybrid)
+        return "deployment conflicts with context profile/layout";
+    return state->hybrid->ActivateDeployment(binding, instance, rank);
+}
+
+bool PrefixCacheTable::GetDeployment(const ContextKey& context,
+                                     SourceLayout* binding) const {
+    const auto state = LoadContextState(context);
+    if (!state) return false;
+    std::shared_lock lock(state->mutex);
+    if (!state->hybrid) return false;
+    const auto deployment = state->hybrid->Deployment();
+    if (!deployment) return false;
+    *binding = *deployment;
+    return true;
 }
 
 std::shared_ptr<ContextState> PrefixCacheTable::LoadContextState(
@@ -277,7 +598,8 @@ std::shared_ptr<ContextState> PrefixCacheTable::LoadContextState(
 }
 
 std::string PrefixCacheTable::ValidateProfileBinding(
-    const ContextKey& context, const HashProfile& profile) const {
+    const ContextKey& context, const HashProfile& profile,
+    std::shared_ptr<const CacheLayout> layout) const {
     if (auto error = ValidateContext(context); !error.empty()) {
         return error;
     }
@@ -293,6 +615,8 @@ std::string PrefixCacheTable::ValidateProfileBinding(
     if (state->profile != profile) {
         return "hash profile conflicts with the registered ContextKey profile";
     }
+    if (!MatchesLayout(state->hybrid, layout))
+        return "cache layout conflicts with registered context";
     return "";
 }
 
@@ -322,10 +646,22 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
             state->instance_ranks.erase(instance);
         }
     }
+    auto publisher = state->instance_publishers.find(instance_id);
+    if (publisher != state->instance_publishers.end()) {
+        publisher->second.erase(dp_rank);
+        if (publisher->second.empty()) {
+            state->instance_publishers.erase(publisher);
+        }
+    }
+
+    if (state->hybrid) {
+        state->hybrid->Unregister(instance_id, dp_rank);
+        return "";
+    }
 
     for (auto& [unused_prefix, presence] : state->blocks) {
         (void)unused_prefix;
-        std::erase_if(presence.npu_owners, [&](const EngineOwner& owner) {
+        std::erase_if(presence.device_owners, [&](const EngineOwner& owner) {
             return owner.instance_id == instance_id && owner.dp_rank == dp_rank;
         });
         auto matches_engine = [&](const TierOwner& owner) {
@@ -335,6 +671,10 @@ std::string PrefixCacheTable::Unregister(const ContextKey& context,
         };
         std::erase_if(presence.cpu_local_owners, [&](const EngineOwner& owner) {
             return owner.instance_id == instance_id && owner.dp_rank == dp_rank;
+        });
+        std::erase_if(presence.cpu_local_refs, [&](const auto& ref) {
+            return ref.first.instance_id == instance_id &&
+                   ref.first.dp_rank == dp_rank;
         });
         std::erase_if(presence.disk_owners, matches_engine);
     }
@@ -352,17 +692,32 @@ std::string PrefixCacheTable::StoreEngine(const EngineMutation& mutation) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->hybrid) return "special-KV context requires a grouped mutation";
     auto instance = state->instance_ranks.find(mutation.owner.instance_id);
     if (instance == state->instance_ranks.end() ||
         !instance->second.contains(mutation.owner.dp_rank)) {
         return "engine owner instance/rank is not registered";
     }
+    const bool vllm_local =
+        mutation.tier == StorageTier::kCpuLocal &&
+        state->instance_publishers.at(mutation.owner.instance_id)
+                .at(mutation.owner.dp_rank) == common::PublisherKind::kVllm;
     for (ProjectedPrefix prefix : mutation.prefixes) {
+        if (vllm_local) {
+            auto existing = state->blocks.find(prefix);
+            if (existing != state->blocks.end() &&
+                !existing->second.cpu_share_owners.empty()) {
+                continue;
+            }
+        }
         auto& presence = state->blocks[prefix];
-        if (mutation.tier == StorageTier::kNpu) {
-            presence.npu_owners.insert(mutation.owner);
+        if (mutation.tier == StorageTier::kDevice) {
+            presence.device_owners.insert(mutation.owner);
         } else if (mutation.tier == StorageTier::kCpuLocal) {
             presence.cpu_local_owners.insert(mutation.owner);
+            if (vllm_local) {
+                ++presence.cpu_local_refs[mutation.owner];
+            }
         } else {
             presence.disk_owners.insert(mutation.owner);
         }
@@ -382,13 +737,21 @@ std::string PrefixCacheTable::RemoveEngine(const EngineMutation& mutation) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->hybrid) return "special-KV context requires a grouped mutation";
     // Only prefixes in the mutation can become empty, so avoid a full scan.
     for (ProjectedPrefix prefix : mutation.prefixes) {
         auto block = state->blocks.find(prefix);
         if (block != state->blocks.end()) {
-            if (mutation.tier == StorageTier::kNpu) {
-                block->second.npu_owners.erase(mutation.owner);
+            if (mutation.tier == StorageTier::kDevice) {
+                block->second.device_owners.erase(mutation.owner);
             } else if (mutation.tier == StorageTier::kCpuLocal) {
+                auto& refs = block->second.cpu_local_refs;
+                if (auto ref = refs.find(mutation.owner); ref != refs.end()) {
+                    if (--ref->second > 0) {
+                        continue;  // another resident chunk still holds it
+                    }
+                    refs.erase(ref);
+                }
                 block->second.cpu_local_owners.erase(mutation.owner);
             } else {
                 block->second.disk_owners.erase(mutation.owner);
@@ -412,13 +775,19 @@ std::string PrefixCacheTable::ClearEngine(const EngineClear& clear) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->hybrid) {
+        state->hybrid->Clear(clear.owner.source_stream, std::nullopt,
+                             clear.tier);
+        return "";
+    }
     for (auto& [unused_prefix, presence] : state->blocks) {
         (void)unused_prefix;
-        if (!clear.tier || *clear.tier == StorageTier::kNpu) {
-            presence.npu_owners.erase(clear.owner);
+        if (!clear.tier || *clear.tier == StorageTier::kDevice) {
+            presence.device_owners.erase(clear.owner);
         }
         if (!clear.tier || *clear.tier == StorageTier::kCpuLocal) {
             presence.cpu_local_owners.erase(clear.owner);
+            presence.cpu_local_refs.erase(clear.owner);
         }
         if (!clear.tier || *clear.tier == StorageTier::kDisk) {
             presence.disk_owners.erase(clear.owner);
@@ -438,10 +807,25 @@ std::string PrefixCacheTable::StoreShared(const SharedMutation& mutation) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->hybrid) return "special-KV context requires a grouped mutation";
     for (ProjectedPrefix prefix : mutation.prefixes) {
         auto& presence = state->blocks[prefix];
         if (mutation.tier == StorageTier::kCpuShare) {
             presence.cpu_share_owners.insert(mutation.owner);
+            std::erase_if(
+                presence.cpu_local_owners, [&](const EngineOwner& owner) {
+                    auto instance =
+                        state->instance_publishers.find(owner.instance_id);
+                    if (instance == state->instance_publishers.end()) {
+                        return false;
+                    }
+                    auto rank = instance->second.find(owner.dp_rank);
+                    return rank != instance->second.end() &&
+                           rank->second == common::PublisherKind::kVllm;
+                });
+            std::erase_if(presence.cpu_local_refs, [&](const auto& ref) {
+                return !presence.cpu_local_owners.contains(ref.first);
+            });
         } else {
             presence.disk_owners.insert(mutation.owner);
         }
@@ -461,6 +845,7 @@ std::string PrefixCacheTable::RemoveShared(const SharedMutation& mutation) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->hybrid) return "special-KV context requires a grouped mutation";
     // Only prefixes in the mutation can become empty, so avoid a full scan.
     for (ProjectedPrefix prefix : mutation.prefixes) {
         auto block = state->blocks.find(prefix);
@@ -489,6 +874,11 @@ std::string PrefixCacheTable::ClearShared(const SharedClear& clear) {
     }
 
     std::unique_lock state_lock(state->mutex);
+    if (state->hybrid) {
+        state->hybrid->Clear(clear.owner.source_stream, clear.owner.backend_id,
+                             clear.tier);
+        return "";
+    }
     for (auto& [unused_prefix, presence] : state->blocks) {
         (void)unused_prefix;
         if (!clear.tier.has_value() || *clear.tier == StorageTier::kCpuShare) {
@@ -502,6 +892,44 @@ std::string PrefixCacheTable::ClearShared(const SharedClear& clear) {
     return "";
 }
 
+std::string PrefixCacheTable::StoreGrouped(const GroupMutation& mutation) {
+    if (auto error = ValidateContext(mutation.context); !error.empty())
+        return error;
+    auto state = LoadContextState(mutation.context);
+    if (!state || !state->hybrid) return "special-KV context is not registered";
+    std::unique_lock lock(state->mutex);
+    if (auto error = state->hybrid->Validate(mutation); !error.empty())
+        return error;
+    state->hybrid->Store(mutation);
+    return "";
+}
+
+std::string PrefixCacheTable::RemoveGrouped(const GroupMutation& mutation) {
+    if (auto error = ValidateContext(mutation.context); !error.empty())
+        return error;
+    auto state = LoadContextState(mutation.context);
+    if (!state) return "";
+    if (!state->hybrid) return "special-KV context is not registered";
+    std::unique_lock lock(state->mutex);
+    if (auto error = state->hybrid->Validate(mutation); !error.empty())
+        return error;
+    state->hybrid->Remove(mutation);
+    return "";
+}
+
+std::string PrefixCacheTable::ClearGroupedSource(
+    const ContextKey& context, const std::string& source,
+    const std::optional<std::string>& backend) {
+    if (auto error = ValidateContext(context); !error.empty()) return error;
+    if (source.empty()) return "source must not be empty";
+    auto state = LoadContextState(context);
+    if (!state) return "";
+    if (!state->hybrid) return "special-KV context is not registered";
+    std::unique_lock lock(state->mutex);
+    state->hybrid->Clear(source, backend);
+    return "";
+}
+
 std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
     const ContextKey& context, std::span<const int32_t> token_ids,
     std::optional<std::string> cache_salt,
@@ -510,6 +938,11 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
     auto state = LoadContextState(context);
     if (!state) {
         return results;
+    }
+
+    if (state->hybrid) {
+        return state->hybrid->Query(*state, context, token_ids, cache_salt,
+                                    instance_filter);
     }
 
     // The profile is immutable, and the shared_ptr keeps state alive while the
@@ -590,6 +1023,21 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
 
     std::shared_lock state_lock(state->mutex);
 
+    size_t candidate_count = 0;
+    for (const auto& [instance_id, ranks] : selected_instances) {
+        candidate_count += ranks.size();
+    }
+    if (candidate_count > 1) {
+        results = MatchMultipleCandidates(
+            *state, selected_instances, candidate_count, *chain, block_count,
+            context.block_size, queried_tokens, &chain_error);
+        if (!chain_error.empty()) {
+            LOG(ERROR) << "Query hash computation failed: " << chain_error;
+            return {};
+        }
+        return results;
+    }
+
     // Hashes needed by the probe are memoized, so the final read-locked walk
     // performs only vector access and indexed lookups.
     auto advance_cursor = [&](size_t& cursor, const auto& present) {
@@ -619,15 +1067,15 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
                                               owner.dp_rank == rank;
                                    });
             };
-            auto npu_present = [&](const BlockPresence& block) {
-                return engine_present(block.npu_owners);
+            auto device_present = [&](const BlockPresence& block) {
+                return engine_present(block.device_owners);
             };
 
             size_t cursor = 0;
-            advance_cursor(cursor, npu_present);
+            advance_cursor(cursor, device_present);
 
             RankCacheHitResult rank_match;
-            rank_match.npu =
+            rank_match.device =
                 MatchedTokens(cursor, context.block_size, queried_tokens);
 
             auto accessible = [&](const std::set<TierOwner>& owners) {
@@ -639,7 +1087,7 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
                     });
             };
             auto local_present = [&](const BlockPresence& block) {
-                return npu_present(block) ||
+                return device_present(block) ||
                        engine_present(block.cpu_local_owners);
             };
             // The allowed sets are nested; keep one cursor for all four tiers.
@@ -661,9 +1109,9 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
             rank_match.disk =
                 MatchedTokens(cursor, context.block_size, queried_tokens);
 
-            result.dp.emplace(rank, rank_match.npu);
+            result.dp.emplace(rank, rank_match.device);
             result.rank_matches.emplace(rank, rank_match);
-            result.npu = std::max(result.npu, rank_match.npu);
+            result.device = std::max(result.device, rank_match.device);
             result.cpu_local = std::max(result.cpu_local, rank_match.cpu_local);
             result.cpu_share = std::max(result.cpu_share, rank_match.cpu_share);
             result.disk = std::max(result.disk, rank_match.disk);
@@ -697,7 +1145,8 @@ GlobalView PrefixCacheTable::GetGlobalView() const {
         context_view.context = context;
         context_view.profile = state->profile;
         context_view.instance_ranks = state->instance_ranks;
-        context_view.prefix_count = state->blocks.size();
+        context_view.prefix_count =
+            state->hybrid ? state->hybrid->PrefixCount() : state->blocks.size();
         view.contexts.push_back(std::move(context_view));
     }
     return view;
