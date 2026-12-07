@@ -159,8 +159,8 @@ class OffsetAllocator : public std::enable_shared_from_this<OffsetAllocator> {
     [[nodiscard]]
     std::optional<OffsetAllocationHandle> allocate(size_t size);
 
-    // Consume only the requested allocation quanta when the size-bin search
-    // finds a contiguous region.
+    // Consume only the requested allocation quanta. If the rounded-up
+    // search fails, check actual node sizes in the boundary bin.
     [[nodiscard]] std::optional<OffsetAllocationHandle> allocateExact(
         size_t size);
 

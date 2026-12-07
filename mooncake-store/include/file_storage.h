@@ -332,7 +332,7 @@ class FileStorage {
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadCoalescedBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
-        BucketStorageBackend& bucket);
+        BucketStorageBackend& bucket, bool& gc_triggered);
 
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans);
@@ -351,12 +351,13 @@ class FileStorage {
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> AllocateBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
-        ClientBufferAllocator& allocator);
+        ClientBufferAllocator& allocator, bool gc_triggered = false);
 
     tl::expected<std::shared_ptr<AllocatedBatch>, ErrorCode> LoadBatch(
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned);
 
+    void ReclaimExpiredClientBuffers();
     void ClientBufferGCThreadFunc();
 
     /**

@@ -2241,7 +2241,76 @@ TEST_F(FileStorageTest, BucketUringCoalescesOverlappingReadWindows) {
     ASSERT_TRUE(batch);
     ASSERT_EQ(batch->handles.size(), 1u);
     EXPECT_EQ(batch->handles.front().size(), 3u * 4096u);
-    EXPECT_TRUE(storage.ReleaseBuffer(read->batch_id));
+    batch.reset();
+
+    auto blocked = storage.BatchGet({"first", "second"}, {4096, 4096});
+    ASSERT_FALSE(blocked);
+    EXPECT_EQ(blocked.error(), ErrorCode::BUFFER_OVERFLOW);
+
+    // Only the on-demand reclaim can free this lease, since this test
+    // initialized the backend without starting FileStorage's background GC.
+    ASSERT_TRUE(ExpireClientBufferBatch(storage, read->batch_id));
+    auto reread = storage.BatchGet({"first", "second"}, {4096, 4096});
+    ASSERT_TRUE(reread) << reread.error();
+    EXPECT_EQ(ClientBufferBatch(storage, read->batch_id), nullptr);
+    ASSERT_EQ(reread->pointers.size(), 2u);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(reread->pointers[0]), 4096),
+        first);
+    EXPECT_EQ(
+        std::string(reinterpret_cast<const char*>(reread->pointers[1]), 4096),
+        second);
+    EXPECT_TRUE(storage.ReleaseBuffer(reread->batch_id));
+}
+
+TEST_F(FileStorageTest, BucketUringReusesExactSizeHole) {
+    constexpr int64_t kKiB = 1024;
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "bucket_storage_backend");
+    SetEnv("MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE", "0");
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 128 * kKiB;
+    config.use_uring = true;
+    FileStorage storage(config, nullptr, "localhost:9003");
+    auto& backend = FileStorageBackend(storage);
+    ASSERT_TRUE(backend.Init());
+
+    std::string large(64 * kKiB, 'a'), small(4 * kKiB, 'b');
+    auto written = backend.BatchOffload(
+        {{"a", {{large.data(), large.size()}}},
+         {"b", {{small.data(), small.size()}}}},
+        [](const auto&, const auto&) { return ErrorCode::OK; });
+    ASSERT_TRUE(written);
+
+    auto first = storage.BatchGet({"a"}, {64 * kKiB});
+    ASSERT_TRUE(first);
+    auto second = storage.BatchGet({"b"}, {4 * kKiB});
+    ASSERT_TRUE(second);
+    {
+        const auto large_batch = ClientBufferBatch(storage, first->batch_id);
+        const auto small_batch = ClientBufferBatch(storage, second->batch_id);
+        ASSERT_TRUE(large_batch);
+        ASSERT_TRUE(small_batch);
+        ASSERT_EQ(large_batch->handles.size(), 1u);
+        ASSERT_EQ(small_batch->handles.size(), 1u);
+        ASSERT_EQ(large_batch->handles.front().size(), 68u * kKiB);
+        ASSERT_EQ(small_batch->handles.front().size(), 8u * kKiB);
+    }
+
+    // Keep B live so releasing A leaves separate 68 KiB and 52 KiB holes.
+    ASSERT_TRUE(storage.ReleaseBuffer(first->batch_id));
+    auto reread = storage.BatchGet({"a"}, {64 * kKiB});
+    ASSERT_TRUE(reread) << reread.error();
+    EXPECT_EQ(reread->pointers, first->pointers);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(reread->pointers.at(0)),
+                          large.size()),
+              large);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(second->pointers.at(0)),
+                          small.size()),
+              small);
+    EXPECT_TRUE(storage.ReleaseBuffer(reread->batch_id));
+    EXPECT_TRUE(storage.ReleaseBuffer(second->batch_id));
 }
 #endif
 

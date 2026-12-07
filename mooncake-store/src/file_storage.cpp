@@ -376,18 +376,20 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
     auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
                                  : *client_buffer_allocator_;
+    bool gc_triggered = false;
 #ifdef USE_URING
     if (config_.use_uring && !use_pinned && !keys.empty()) {
         if (auto* bucket =
                 dynamic_cast<BucketStorageBackend*>(storage_backend_.get())) {
-            auto coalesced = LoadCoalescedBatch(keys, sizes, *bucket);
+            auto coalesced =
+                LoadCoalescedBatch(keys, sizes, *bucket, gc_triggered);
             if (coalesced || coalesced.error() != ErrorCode::BUFFER_OVERFLOW) {
                 return coalesced;
             }
         }
     }
 #endif
-    auto allocate_res = AllocateBatch(keys, sizes, allocator);
+    auto allocate_res = AllocateBatch(keys, sizes, allocator, gc_triggered);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
@@ -421,7 +423,8 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadCoalescedBatch(const std::vector<std::string>& keys,
                                 const std::vector<int64_t>& sizes,
-                                BucketStorageBackend& bucket) {
+                                BucketStorageBackend& bucket,
+                                bool& gc_triggered) {
     if (keys.size() != sizes.size()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -444,6 +447,12 @@ FileStorage::LoadCoalescedBatch(const std::vector<std::string>& keys,
     const auto reserve = [&](size_t bytes) -> void* {
         constexpr size_t kDirectIOAlignment = 4096;
         auto handle = client_buffer_allocator_->allocateExact(bytes);
+        if (!handle && bytes <= client_buffer_allocator_->size() &&
+            !gc_triggered) {
+            gc_triggered = true;
+            ReclaimExpiredClientBuffers();
+            handle = client_buffer_allocator_->allocateExact(bytes);
+        }
         if (!handle ||
             reinterpret_cast<uintptr_t>(handle->ptr()) % kDirectIOAlignment !=
                 0) {
@@ -2071,7 +2080,8 @@ tl::expected<void, ErrorCode> FileStorage::RegisterLocalMemory() {
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                            const std::vector<int64_t>& sizes,
-                           ClientBufferAllocator& allocator) {
+                           ClientBufferAllocator& allocator,
+                           bool gc_triggered) {
     if (keys.size() != sizes.size()) {
         LOG(ERROR) << "Mismatched keys and sizes count: keys=" << keys.size()
                    << ", sizes=" << sizes.size();
@@ -2085,20 +2095,9 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
                                               std::defer_lock);
     auto result = std::make_shared<AllocatedBatch>();
     result->batch_id = next_batch_id_.fetch_add(1, std::memory_order_relaxed);
-    bool gc_triggered = false;
     const auto reclaim_expired = [&] {
         gc_triggered = true;
-        const auto now = std::chrono::steady_clock::now();
-        for (auto& shard : client_buffer_shards_) {
-            MutexLocker locker(&shard.mutex);
-            for (auto it = shard.batches.begin(); it != shard.batches.end();) {
-                if (now >= it->second.lease_timeout) {
-                    it = shard.batches.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
+        ReclaimExpiredClientBuffers();
     };
     const auto page_padded = [](size_t size) {
         // A page-aligned destination only needs the file-offset padding.
@@ -2143,9 +2142,11 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
             return result;
         }
         if (allocator.totalFreeSpace() < staging_bytes) {
-            reclaim_expired();
-            if (pack_staging()) {
-                return result;
+            if (!gc_triggered) {
+                reclaim_expired();
+                if (pack_staging()) {
+                    return result;
+                }
             }
             if (allocator.totalFreeSpace() < staging_bytes) {
                 return tl::make_unexpected(ErrorCode::BUFFER_OVERFLOW);
@@ -2215,25 +2216,26 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     return result;
 }
 
+void FileStorage::ReclaimExpiredClientBuffers() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& shard : client_buffer_shards_) {
+        MutexLocker locker(&shard.mutex);
+        for (auto it = shard.batches.begin(); it != shard.batches.end();) {
+            if (now >= it->second.lease_timeout) {
+                VLOG(1) << "GC releasing batch_id: " << it->first
+                        << " (lease expired)";
+                it = shard.batches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 void FileStorage::ClientBufferGCThreadFunc() {
     LOG(INFO) << "action=client_buffer_gc_thread_started";
     while (client_buffer_gc_running_) {
-        {
-            auto now = std::chrono::steady_clock::now();
-            for (auto& shard : client_buffer_shards_) {
-                MutexLocker locker(&shard.mutex);
-                for (auto it = shard.batches.begin();
-                     it != shard.batches.end();) {
-                    if (now >= it->second.lease_timeout) {
-                        VLOG(1) << "GC releasing batch_id: " << it->first
-                                << " (lease expired)";
-                        it = shard.batches.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-        }
+        ReclaimExpiredClientBuffers();
         std::this_thread::sleep_for(
             std::chrono::seconds(config_.client_buffer_gc_interval_seconds));
     }

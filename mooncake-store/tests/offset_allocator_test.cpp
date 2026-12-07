@@ -1163,6 +1163,38 @@ TEST_F(OffsetAllocatorTest, ExactAllocationsKeepTheirUnroundedSize) {
     EXPECT_EQ(allocator->storageReport().totalFreeSpace, capacity);
 }
 
+TEST_F(OffsetAllocatorTest, ExactAllocationFindsFitInsideBoundaryBin) {
+    constexpr size_t kKiB = 1024;
+    auto allocator = OffsetAllocator::create(0, 160 * kKiB);
+    auto large = allocator->allocateExact(68 * kKiB);
+    auto separator = allocator->allocateExact(4 * kKiB);
+    auto small = allocator->allocateExact(64 * kKiB);
+    auto guard = allocator->allocateExact(4 * kKiB);
+    ASSERT_TRUE(large && separator && small && guard);
+    ASSERT_EQ(large->address(), 0u);
+    ASSERT_EQ(small->address(), 72u * kKiB);
+    large.reset();
+    small.reset();
+
+    // Both holes are in the 64 KiB bin. The smaller hole is at its head.
+    // A rounded allocation still requires 72 KiB and tightens the cached hint.
+    EXPECT_FALSE(allocator->allocate(68 * kKiB));
+    EXPECT_EQ(allocator->getLargestFreeRegion(), 64u * kKiB);
+    auto exact = allocator->allocateExact(68 * kKiB);
+    ASSERT_TRUE(exact);
+    EXPECT_EQ(exact->address(), 0u);
+    EXPECT_EQ(exact->size(), 68u * kKiB);
+
+    auto remaining = allocator->allocate(64 * kKiB);
+    ASSERT_TRUE(remaining);
+    EXPECT_EQ(remaining->address(), 72u * kKiB);
+    exact.reset();
+    remaining.reset();
+    separator.reset();
+    guard.reset();
+    EXPECT_EQ(allocator->storageReport().totalFreeSpace, 160u * kKiB);
+}
+
 // Test allocation slightly larger than capacity
 TEST_F(OffsetAllocatorTest, OversizeAllocation) {
     constexpr uint32 ALLOCATOR_SIZE = 1024 * 1024;  // 1MB

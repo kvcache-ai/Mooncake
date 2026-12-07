@@ -2293,9 +2293,19 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
 
         if (staging) {
             const auto& reads = packed_reads.at(bucket_id);
-            const auto valid = [](const PackedRead& read, size_t bytes) {
-                return bytes >= read.payload_end - read.file_start;
+            const auto required_bytes = [](const PackedRead& read) {
+                return read.payload_end - read.file_start;
             };
+            const auto log_incomplete_read =
+                [&](const PackedRead& read, size_t bytes, bool completed) {
+                    LOG(ERROR)
+                        << "Coalesced Bucket read incomplete, bucket_id="
+                        << bucket_id << ", file_offset=" << read.file_start
+                        << ", aligned_bytes=" << read.file_end - read.file_start
+                        << ", required_bytes=" << required_bytes(read)
+                        << ", bytes_read=" << bytes
+                        << ", completed=" << completed;
+                };
 #ifdef USE_URING
             if (auto* uring_file = dynamic_cast<UringFile*>(file.get())) {
                 std::vector<UringFile::ReadDesc> descs;
@@ -2308,12 +2318,26 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 auto result = uring_file->batch_read(
                     descs.data(), static_cast<int>(descs.size()));
                 if (!result) {
-                    NotifyDiskError(uring_file->sys_errno(), "read");
+                    const int err = uring_file->sys_errno();
+                    NotifyDiskError(err, "read");
+                    LOG(ERROR)
+                        << "Coalesced Bucket batch_read failed, bucket_id="
+                        << bucket_id << ", error=" << result.error()
+                        << ErrnoSuffix(err);
+                    for (size_t i = 0; i < descs.size(); ++i) {
+                        if (descs[i].error != ErrorCode::OK) {
+                            log_incomplete_read(reads[i], descs[i].bytes_read,
+                                                descs[i].completed);
+                            break;
+                        }
+                    }
                     return tl::make_unexpected(result.error());
                 }
                 for (size_t i = 0; i < descs.size(); ++i) {
                     if (!descs[i].completed ||
-                        !valid(reads[i], descs[i].bytes_read)) {
+                        descs[i].bytes_read < required_bytes(reads[i])) {
+                        log_incomplete_read(reads[i], descs[i].bytes_read,
+                                            descs[i].completed);
                         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
                     }
                 }
@@ -2325,10 +2349,17 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                               read.file_end - read.file_start};
                     auto result = file->vector_read(&iov, 1, read.file_start);
                     if (!result) {
-                        NotifyDiskError(file->sys_errno(), "preadv");
+                        const int err = file->sys_errno();
+                        NotifyDiskError(err, "preadv");
+                        LOG(ERROR)
+                            << "Coalesced Bucket preadv failed, bucket_id="
+                            << bucket_id << ", file_offset=" << read.file_start
+                            << ", aligned_bytes=" << iov.iov_len
+                            << ", error=" << result.error() << ErrnoSuffix(err);
                         return tl::make_unexpected(result.error());
                     }
-                    if (!valid(read, *result)) {
+                    if (*result < required_bytes(read)) {
+                        log_incomplete_read(read, *result, true);
                         return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
                     }
                 }

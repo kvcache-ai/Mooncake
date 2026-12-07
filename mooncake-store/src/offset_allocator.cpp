@@ -188,8 +188,7 @@ void __Allocator::reset() {
     insertNodeIntoBin(m_size, 0);
 }
 
-OffsetAllocation __Allocator::allocate(uint32 size,
-                                       [[maybe_unused]] bool round_up) {
+OffsetAllocation __Allocator::allocate(uint32 size, bool round_up) {
     // Out of allocations?
     if (m_freeOffset == m_max_capacity) {
         return OffsetAllocation(OffsetAllocation::NO_SPACE,
@@ -221,22 +220,38 @@ OffsetAllocation __Allocator::allocate(uint32 size,
     if (leafBinIndex == OffsetAllocation::NO_SPACE) {
         topBinIndex = findLowestSetBitAfter(m_usedBinsTop, minTopBinIndex + 1);
 
-        // Out of space?
-        if (topBinIndex == OffsetAllocation::NO_SPACE) {
+        // Every leaf in a higher top bin can satisfy the request.
+        if (topBinIndex != OffsetAllocation::NO_SPACE) {
+            leafBinIndex = tzcnt_nonzero(m_usedBins[topBinIndex]);
+        }
+    }
+
+    uint32 binIndex;
+    uint32 nodeIndex;
+    if (topBinIndex != OffsetAllocation::NO_SPACE) {
+        binIndex = (topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex;
+        nodeIndex = m_binIndices[binIndex];
+    } else {
+        if (round_up) {
             return OffsetAllocation(OffsetAllocation::NO_SPACE,
                                     OffsetAllocation::NO_SPACE);
         }
 
-        // All leaf bins here fit the alloc, since the top bin was rounded up.
-        // Start leaf search from bit 0. NOTE: This search can't fail since at
-        // least one leaf bit was set because the top bit was set.
-        leafBinIndex = tzcnt_nonzero(m_usedBins[topBinIndex]);
+        // Free nodes are rounded down into bins. An exact request can
+        // fit a node in the bin just below the rounded-up search start.
+        binIndex = SmallFloat::uintToFloatRoundDown(size);
+        nodeIndex = m_binIndices[binIndex];
+        while (nodeIndex != Node::unused &&
+               m_nodes[nodeIndex].dataSize < size) {
+            nodeIndex = m_nodes[nodeIndex].binListNext;
+        }
+        if (nodeIndex == Node::unused) {
+            return OffsetAllocation(OffsetAllocation::NO_SPACE,
+                                    OffsetAllocation::NO_SPACE);
+        }
+        topBinIndex = binIndex >> TOP_BINS_INDEX_SHIFT;
+        leafBinIndex = binIndex & LEAF_BINS_INDEX_MASK;
     }
-
-    uint32 binIndex = (topBinIndex << TOP_BINS_INDEX_SHIFT) | leafBinIndex;
-
-    // Pop the top node of the bin. Bin top = node.next.
-    uint32 nodeIndex = m_binIndices[binIndex];
     Node& node = m_nodes[nodeIndex];
     uint32 nodeTotalSize = node.dataSize;
     // Modified in Mooncake project: Round up to bin size. Otherwise when this
@@ -250,9 +265,14 @@ OffsetAllocation __Allocator::allocate(uint32 size,
 #endif
     node.dataSize = roundupSize;
     node.used = true;
-    m_binIndices[binIndex] = node.binListNext;
-    if (node.binListNext != Node::unused)
-        m_nodes[node.binListNext].binListPrev = Node::unused;
+    if (node.binListPrev != Node::unused) {
+        m_nodes[node.binListPrev].binListNext = node.binListNext;
+    } else {
+        m_binIndices[binIndex] = node.binListNext;
+    }
+    if (node.binListNext != Node::unused) {
+        m_nodes[node.binListNext].binListPrev = node.binListPrev;
+    }
     m_freeStorage -= nodeTotalSize;
 #ifdef DEBUG_VERBOSE
     printf("Free storage: %u (-%u) (allocate)\n", m_freeStorage, nodeTotalSize);
@@ -582,11 +602,8 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocateImpl(
         return std::nullopt;
     }
 
-    // Free regions are grouped into size bins. A request larger than the
-    // highest free-bin boundary rounds up to a higher bin and cannot fit. The
-    // cached value is only a fast-fail hint: a stale larger value merely falls
-    // through to the mutex-protected allocator.
-    if (size > getLargestFreeRegion()) {
+    const uint64_t largest_free_region = getLargestFreeRegion();
+    if (size > (round_up ? largest_free_region : m_capacity)) {
         return std::nullopt;
     }
 
@@ -598,6 +615,15 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocateImpl(
 
     if (fake_size > SmallFloat::MAX_BIN_SIZE) {
         return std::nullopt;
+    }
+    if (!round_up && size > largest_free_region) {
+        // The cached hint can report the start of the highest free bin.
+        // Exact requests may still fit a larger node inside that bin.
+        const uint32 boundary = SmallFloat::floatToUint(
+            SmallFloat::uintToFloatRoundDown(static_cast<uint32>(fake_size)));
+        if (boundary > (largest_free_region >> m_multiplier_bits)) {
+            return std::nullopt;
+        }
     }
 
     MutexLocker guard(&m_mutex);
