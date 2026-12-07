@@ -52,7 +52,7 @@ void PromotionCandidateTracker::RecordLocked(const TenantId& tenant_id,
         return;
     }
     if (candidates_.size() >= kLimit) {
-                VLOG(1) << "promotion_candidate_dropped key=" << key
+        VLOG(1) << "promotion_candidate_dropped key=" << key
                 << " reason=global_limit";
         MasterMetricManager::instance().inc_promotion_candidate_dropped_limit();
         return;
