@@ -95,6 +95,7 @@ struct XferBenchConfig {
     static std::string result_output_jsonl;
     static std::string split_output_jsonl;
     static uint64_t request_interval_us;
+    static std::string pacing_mode;
     static uint64_t deadline_us;
     static int deadline_tight_threads;
     static bool deadline_bw_arbitration;
