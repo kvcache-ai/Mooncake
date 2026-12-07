@@ -26,6 +26,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -294,6 +295,21 @@ class RdmaContext {
 
     std::mutex mr_set_mutex_;
     std::unordered_set<ibv_mr *> mr_set_;
+    struct HostMemoryRange {
+        uintptr_t begin;
+        uintptr_t end;
+        bool widened = false;
+    };
+    static std::optional<HostMemoryRange> enclosingHugeTlbRange(
+        HostMemoryRange requested);
+    ibv_mr *registerHostMemReg(void *addr, size_t length, int access);
+    bool overlapsHostMemReg(HostMemoryRange range, bool widened_only) const;
+
+    // Guarded by mr_set_mutex_. Pending ranges count as live while the
+    // lock is released around verbs registration.
+    std::list<HostMemoryRange> pending_host_mrs_;
+    std::unordered_map<ibv_mr *, HostMemoryRange> host_mrs_;
+    size_t widened_host_mr_count_ = 0;
     // MRs created via ibv_reg_dmabuf_mr. They map no host VMA, so
     // unregisterMemReg must not madvise() their range. Guarded by
     // mr_set_mutex_.

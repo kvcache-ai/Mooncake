@@ -24,9 +24,14 @@
 #include <infiniband/shca_17b_types.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <cinttypes>
+#include <cstdio>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <cstdlib>
@@ -474,6 +479,8 @@ void RdmaContext::cleanupResources() {
             if (ret) PLOG(ERROR) << "ibv_dereg_mr";
         }
         mr_set_.clear();
+        host_mrs_.clear();
+        widened_host_mr_count_ = 0;
         dmabuf_mr_set_.clear();
     }
     for (auto& entry : cq_list_) {
@@ -657,17 +664,115 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     const auto memory_type = Platform::getLoader().getMemoryType(addr);
     if (memory_type == MTYPE_MLU || memory_type == MTYPE_CUDA) return nullptr;
 
-    // Standard CPU memory registration
-    ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
-    if (!entry) {
-        const void* end = static_cast<const char*>(addr) + length;
-        PLOG(ERROR) << "Failed to register memory from " << addr << " to "
-                    << end << " in RDMA device " << device_name_;
+    return registerHostMemReg(addr, length, access);
+}
+
+std::optional<RdmaContext::HostMemoryRange> RdmaContext::enclosingHugeTlbRange(
+    HostMemoryRange requested) {
+    if (requested.begin == requested.end) return std::nullopt;
+    std::ifstream smaps("/proc/self/smaps");
+    std::string line;
+    bool in_mapping = false;
+    size_t page_kb = 0;
+    while (std::getline(smaps, line)) {
+        uintptr_t begin, end;
+        if (std::sscanf(line.c_str(), "%" SCNxPTR "-%" SCNxPTR, &begin, &end) ==
+            2) {
+            if (in_mapping) break;
+            in_mapping = begin <= requested.begin && requested.end <= end;
+            continue;
+        }
+        if (!in_mapping) continue;
+        if (std::sscanf(line.c_str(), "KernelPageSize: %zu kB", &page_kb) == 1)
+            continue;
+        if (line.rfind("VmFlags:", 0) != 0) continue;
+        // 'ht' identifies explicit HugeTLB VMAs, excluding transparent huge
+        // pages. A HugeTLB VMA starts and ends on its huge page boundaries.
+        if (page_kb == 0 || (line + " ").find(" ht ") == std::string::npos)
+            break;
+        const size_t page_size = page_kb * 1024;
+        const uintptr_t begin_aligned =
+            requested.begin - requested.begin % page_size;
+        const uintptr_t end_aligned =
+            requested.end + (page_size - requested.end % page_size) % page_size;
+        if (begin_aligned != requested.begin || end_aligned != requested.end)
+            return HostMemoryRange{begin_aligned, end_aligned, true};
+        break;
+    }
+    return std::nullopt;
+}
+
+bool RdmaContext::overlapsHostMemReg(HostMemoryRange range,
+                                     bool widened_only) const {
+    auto overlaps = [&](const HostMemoryRange& other) {
+        return (!widened_only || other.widened) && range.begin < other.end &&
+               other.begin < range.end;
+    };
+    return std::any_of(pending_host_mrs_.begin(), pending_host_mrs_.end(),
+                       overlaps) ||
+           std::any_of(host_mrs_.begin(), host_mrs_.end(),
+                       [&](const auto& mr) { return overlaps(mr.second); });
+}
+
+ibv_mr* RdmaContext::registerHostMemReg(void* addr, size_t length, int access) {
+    const auto begin = reinterpret_cast<uintptr_t>(addr);
+    if (length > std::numeric_limits<uintptr_t>::max() - begin) {
+        LOG(ERROR) << "Invalid host MR range at " << addr << " (" << length
+                   << " bytes)";
         return nullptr;
     }
-    mr_set_mutex_.lock();
-    mr_set_.insert(entry);
-    mr_set_mutex_.unlock();
+    const HostMemoryRange requested{begin, begin + length};
+    std::unique_lock lock(mr_set_mutex_);
+    if (widened_host_mr_count_ && overlapsHostMemReg(requested, true)) {
+        LOG(ERROR) << "Host MR overlaps a live widened HugeTLB registration at "
+                   << addr;
+        return nullptr;
+    }
+    auto pending = pending_host_mrs_.insert(pending_host_mrs_.end(), requested);
+    lock.unlock();
+
+    errno = 0;
+    ibv_mr* entry = verbs_.ibv_reg_mr_default(native_pd_, addr, length, access);
+    int error = errno;
+    if (!entry && error == EINVAL) {
+        if (auto widened = enclosingHugeTlbRange(requested)) {
+            // Ignore our failed narrow attempt during the overlap check.
+            lock.lock();
+            pending_host_mrs_.erase(pending);
+            if (overlapsHostMemReg(*widened, false)) {
+                LOG(ERROR)
+                    << "Widened HugeTLB MR overlaps a live registration at "
+                    << addr;
+                return nullptr;
+            }
+            pending =
+                pending_host_mrs_.insert(pending_host_mrs_.end(), *widened);
+            ++widened_host_mr_count_;
+            lock.unlock();
+
+            errno = 0;
+            entry = verbs_.ibv_reg_mr_default(
+                native_pd_, reinterpret_cast<void*>(widened->begin),
+                widened->end - widened->begin, access);
+            error = errno;
+        }
+    }
+
+    lock.lock();
+    if (entry) {
+        mr_set_.insert(entry);
+        host_mrs_.emplace(entry, *pending);
+    } else if (pending->widened) {
+        --widened_host_mr_count_;
+    }
+    pending_host_mrs_.erase(pending);
+    lock.unlock();
+
+    if (!entry) {
+        errno = error;
+        PLOG(ERROR) << "Failed to register host memory at " << addr << " ("
+                    << length << " bytes) on RDMA device " << device_name_;
+    }
     return entry;
 }
 
@@ -705,20 +810,39 @@ int RdmaContext::unregisterMemReg(MemReg id) {
     // reading entry->addr/entry->length afterwards is a use-after-free.
     void* region_addr = entry->addr;
     size_t region_length = entry->length;
-    mr_set_mutex_.lock();
+    std::unique_lock lock(mr_set_mutex_);
     mr_set_.erase(entry);
     const bool is_dmabuf = dmabuf_mr_set_.erase(entry) != 0;
-    mr_set_mutex_.unlock();
+    auto pending = pending_host_mrs_.end();
+    auto host_mr = host_mrs_.find(entry);
+    if (host_mr != host_mrs_.end()) {
+        pending = pending_host_mrs_.insert(pending, host_mr->second);
+        host_mrs_.erase(host_mr);
+    }
+    lock.unlock();
 
-    if (verbs_.ibv_dereg_mr(entry)) {
+    const int rc = verbs_.ibv_dereg_mr(entry);
+    lock.lock();
+    if (rc) {
+        mr_set_.insert(entry);
+        if (is_dmabuf) dmabuf_mr_set_.insert(entry);
+    }
+    if (pending != pending_host_mrs_.end()) {
+        if (rc) {
+            host_mrs_.emplace(entry, *pending);
+        } else if (pending->widened) {
+            --widened_host_mr_count_;
+        }
+        pending_host_mrs_.erase(pending);
+    }
+    lock.unlock();
+
+    if (rc) {
         const void* end = static_cast<const char*>(region_addr) + region_length;
         LOG(ERROR) << "Failed to unregister memory from " << region_addr
                    << " to " << end << " in RDMA device " << device_name_;
         return -1;
     }
-    // dma-buf MRs pin no host pages: rdma-core stores the dma-buf offset in
-    // `addr`, not a host VMA, so there is no fork state to restore.
-    if (is_dmabuf) return 0;
     // No MADV_DOFORK here (reverted #3660): ibv_dereg_mr() already restores the
     // fork state of a plain host MR through ibv_dofork_range(), and the extra
     // call only failed with EINVAL/ENOMEM on dma-buf and device ranges.

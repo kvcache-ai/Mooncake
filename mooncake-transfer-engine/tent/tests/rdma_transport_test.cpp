@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <infiniband/verbs.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -2729,6 +2730,8 @@ struct FakeMrVerbs {
     int reg_dmabuf_calls = 0;
     int dereg_calls = 0;
     bool fail_dmabuf_reg = false;
+    size_t host_page_alignment = 0;
+    bool fail_dereg = false;
     uint64_t last_offset = 0;
     size_t last_length = 0;
     uint64_t last_iova = 0;
@@ -2739,6 +2742,12 @@ FakeMrVerbs fake_mr;
 
 ibv_mr* fakeRegMr(ibv_pd*, void* addr, size_t length, int) {
     ++fake_mr.reg_mr_calls;
+    if (fake_mr.host_page_alignment &&
+        (reinterpret_cast<uintptr_t>(addr) % fake_mr.host_page_alignment ||
+         length % fake_mr.host_page_alignment)) {
+        errno = EINVAL;
+        return nullptr;
+    }
     fake_mr.host_mr.addr = addr;
     fake_mr.host_mr.length = length;
     return &fake_mr.host_mr;
@@ -2764,7 +2773,7 @@ ibv_mr* fakeRegDmabufMr(ibv_pd*, uint64_t offset, size_t length, uint64_t iova,
 
 int fakeDeregMr(ibv_mr*) {
     ++fake_mr.dereg_calls;
-    return 0;
+    return fake_mr.fail_dereg ? EIO : 0;
 }
 
 // A context enabled on a placeholder device with the fake MR verbs and an
@@ -2806,6 +2815,48 @@ class RdmaContextDmabufTest : public ::testing::Test {
     std::shared_ptr<RdmaParams> params_;
     std::vector<char> host_buffer_ = std::vector<char>(4096);
 };
+
+TEST_F(RdmaContextDmabufTest, RetriesHugeTlbSubviewAndProtectsLiveRange) {
+    constexpr size_t kHugePageSize = 2 * 1024 * 1024;
+    // Mock verbs never touch the mapping, so no HugeTLB pages are reserved.
+    constexpr int kHuge2Mb = 21 << MAP_HUGE_SHIFT;
+    void* mapping = mmap(
+        nullptr, kHugePageSize, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_NORESERVE | kHuge2Mb,
+        -1, 0);
+    if (mapping == MAP_FAILED) GTEST_SKIP() << "2 MiB HugeTLB VMAs unavailable";
+    auto unmap = [](void* p) { munmap(p, kHugePageSize); };
+    std::unique_ptr<void, decltype(unmap)> owner(mapping, unmap);
+    auto* base = static_cast<char*>(mapping);
+    fake_mr.host_page_alignment = kHugePageSize;
+
+    auto mr =
+        context_->registerMemReg(base + 4096, 4096, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(nullptr, mr);
+    EXPECT_EQ(2, fake_mr.reg_mr_calls);
+    EXPECT_EQ(mapping, fake_mr.host_mr.addr);
+    EXPECT_EQ(kHugePageSize, fake_mr.host_mr.length);
+
+    fake_mr.fail_dereg = true;
+    EXPECT_NE(0, context_->unregisterMemReg(mr));
+    EXPECT_EQ(nullptr, context_->registerMemReg(base + 8192, 4096,
+                                                IBV_ACCESS_LOCAL_WRITE));
+    EXPECT_EQ(2, fake_mr.reg_mr_calls);
+
+    fake_mr.fail_dereg = false;
+    ASSERT_EQ(0, context_->unregisterMemReg(mr));
+    mr = context_->registerMemReg(base + 8192, 4096, IBV_ACCESS_LOCAL_WRITE);
+    ASSERT_NE(nullptr, mr);
+    EXPECT_EQ(4, fake_mr.reg_mr_calls);
+    EXPECT_EQ(0, context_->unregisterMemReg(mr));
+}
+
+TEST_F(RdmaContextDmabufTest, DoesNotWidenOrdinaryHostMemory) {
+    fake_mr.host_page_alignment = 2 * 1024 * 1024;
+    EXPECT_EQ(nullptr, context_->registerMemReg(host_buffer_.data(), 1,
+                                                IBV_ACCESS_LOCAL_WRITE));
+    EXPECT_EQ(1, fake_mr.reg_mr_calls);
+}
 
 TEST_F(RdmaContextDmabufTest, ExportableMemoryUsesDmabufRegistration) {
     int fd = openFd();
