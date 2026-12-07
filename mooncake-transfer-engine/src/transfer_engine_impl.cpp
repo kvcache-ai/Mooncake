@@ -679,6 +679,17 @@ device::P2pTransport* TransferEngineImpl::getOrCreateP2pTransport(
 device::RdmaTransport* TransferEngineImpl::getOrCreateRdmaTransport(
     const std::vector<std::string>& device_filter) {
 #if defined(USE_HYGON)
+    // Device-initiated IBGDA (InfiniBand GPUDirect Async) RDMA transport is not
+    // yet supported on Hygon DCU / DTK:
+    // 1. IBGDA requires GPUDirect RDMA / DMA-BUF device memory export
+    //    (cuMemGetHandleForAddressRange + mlx5dv_devx_umem_reg_ex) to register
+    //    device-resident QP control regions (WQ/CQ/DBR) and GDR buffers with
+    //    mlx5 DevX UMEM, as well as device-side NIC UAR/doorbell MMIO mapping.
+    //    These hardware/driver capabilities are not currently available on DTK.
+    // 2. Host-driven TransferEngine RDMA remains supported for cross-node
+    //    transfers; returning nullptr here lets device-transport callers (e.g.,
+    //    Mooncake EP) cleanly disable IBGDA and fall back to intra-node P2P
+    //    device transport via getOrCreateP2pTransport().
     return nullptr;
 #else
     if (!rdma_transport_) {
