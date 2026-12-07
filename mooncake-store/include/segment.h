@@ -138,8 +138,11 @@ class ScopedSegmentAccess {
     /**
      * @brief Prepare a segment for graceful unmount: remove allocator but keep
      *        segment metadata. Status becomes GRACEFULLY_UNMOUNTING.
+     * @param newly_prepared Set to true only when this call transitions the
+     *        segment into GRACEFULLY_UNMOUNTING (false on idempotent replays).
      */
-    ErrorCode PrepareGracefulUnmountSegment(const UUID& segment_id);
+    ErrorCode PrepareGracefulUnmountSegment(const UUID& segment_id,
+                                            bool* newly_prepared = nullptr);
 
     /**
      * @brief Deleting the segment to complete the unmounting operation
@@ -157,6 +160,15 @@ class ScopedSegmentAccess {
      */
     ErrorCode GetClientSegments(const UUID& client_id,
                                 std::vector<Segment>& segments) const;
+
+    /**
+     * @brief Verify that `client_id` owns `segment_id` without copying Segment
+     *        metadata. Returns SEGMENT_NOT_FOUND when `client_id` owns no
+     *        segments, INVALID_PARAMS when `segment_id` is not owned by
+     *        `client_id`, and OK otherwise.
+     */
+    ErrorCode VerifyClientSegmentOwnership(const UUID& client_id,
+                                           const UUID& segment_id) const;
 
     /**
      * @brief Bind all segments of the owner's client ID to `owner_session`.

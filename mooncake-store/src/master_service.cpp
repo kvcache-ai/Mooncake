@@ -2904,37 +2904,47 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            const UUID& client_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
-    std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    bool should_schedule = false;
+    {
+        ScopedSegmentAccess segment_access =
+            segment_manager_.getSegmentAccess();
 
-    // Verify ownership: the segment must belong to the calling client
-    std::vector<Segment> client_segments;
-    auto err = segment_access.GetClientSegments(client_id, client_segments);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-    bool owned = false;
-    for (auto& seg : client_segments) {
-        if (seg.id == segment_id) {
-            owned = true;
-            break;
+        SegmentStatus current_status = SegmentStatus::UNDEFINED;
+        if (segment_access.GetSegmentStatusById(segment_id, current_status) ==
+            ErrorCode::SEGMENT_NOT_FOUND) {
+            // Graceful unmount is idempotent once the segment has already
+            // finished unmounting (e.g. a client retries after an RPC timeout
+            // past the grace period).
+            return {};
+        }
+
+        // Verify ownership: a still-mounted segment must belong to the calling
+        // client.
+        auto err =
+            segment_access.VerifyClientSegmentOwnership(client_id, segment_id);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+
+        if (current_status == SegmentStatus::UNMOUNTING) {
+            // The grace timer already fired and UnmountSegment is in flight.
+            return {};
+        }
+
+        err = segment_access.PrepareGracefulUnmountSegment(segment_id,
+                                                           &should_schedule);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
         }
     }
-    if (!owned) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
 
-    err = segment_access.PrepareGracefulUnmountSegment(segment_id);
-    if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-        return {};
+    if (should_schedule) {
+        auto expire_time = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(grace_period_ms);
+        graceful_unmount_scheduler_.Schedule({segment_id, client_id},
+                                             expire_time);
     }
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-
-    auto expire_time = std::chrono::steady_clock::now() +
-                       std::chrono::milliseconds(grace_period_ms);
-    graceful_unmount_scheduler_.Schedule({segment_id, client_id}, expire_time);
     return {};
 }
 

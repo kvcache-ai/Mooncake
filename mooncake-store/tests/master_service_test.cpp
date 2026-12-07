@@ -39,6 +39,7 @@
 
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 
 #include "tenant/quota_policy_store.h"
 #include "random.h"
@@ -6846,6 +6847,72 @@ TEST_F(MasterServiceTest,
     EXPECT_EQ(all_popped.size(), static_cast<size_t>(kNumTasks));
     std::set<UUID> unique_popped(all_popped.begin(), all_popped.end());
     EXPECT_EQ(unique_popped, expected_ids);
+}
+
+TEST_F(MasterServiceTest, GracefulUnmountDoesNotBlockOnSharedMasterStateLock) {
+    MasterService service;
+    const auto mounted = PrepareSimpleSegment(service, "graceful_shared_lock");
+
+    // Hold master_state_mutex_ in shared mode to simulate concurrent online
+    // batch read RPCs and async ClearInvalidHandles sweeps.
+    std::shared_lock<std::shared_mutex> shared_hold(
+        MasterServiceTestPeer::MasterStateMutex(service));
+
+    tl::expected<void, ErrorCode> unmount_result;
+    std::atomic<bool> finished{false};
+    std::thread worker([&] {
+        unmount_result = service.GracefulUnmountSegment(
+            mounted.segment_id, mounted.client_id, /*grace_period_ms=*/5000);
+        finished.store(true, std::memory_order_release);
+    });
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!finished.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool completed_under_shared_lock =
+        finished.load(std::memory_order_acquire);
+
+    shared_hold.unlock();
+    worker.join();
+
+    ASSERT_TRUE(completed_under_shared_lock)
+        << "GracefulUnmountSegment blocked on a shared master_state_mutex_ "
+           "holder";
+    ASSERT_TRUE(unmount_result.has_value()) << "GracefulUnmountSegment failed: "
+                                            << toString(unmount_result.error());
+    auto status = service.QuerySegmentStatusById(mounted.segment_id);
+    ASSERT_TRUE(status.has_value());
+    EXPECT_EQ(status.value(), SegmentStatus::GRACEFULLY_UNMOUNTING);
+
+    // Converse invariant (RFC #4700): an exclusive master_state_mutex_ holder
+    // (e.g. HA snapshot restore) must still block GracefulUnmountSegment.
+    const auto mounted2 = PrepareSimpleSegment(
+        service, "graceful_exclusive_lock", kDefaultSegmentBase * 2);
+    std::unique_lock<std::shared_mutex> exclusive_hold(
+        MasterServiceTestPeer::MasterStateMutex(service));
+
+    tl::expected<void, ErrorCode> blocked_result;
+    std::atomic<bool> exclusive_finished{false};
+    std::thread blocked_worker([&] {
+        blocked_result = service.GracefulUnmountSegment(
+            mounted2.segment_id, mounted2.client_id, /*grace_period_ms=*/5000);
+        exclusive_finished.store(true, std::memory_order_release);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool stayed_blocked =
+        !exclusive_finished.load(std::memory_order_acquire);
+
+    exclusive_hold.unlock();
+    blocked_worker.join();
+
+    EXPECT_TRUE(stayed_blocked)
+        << "GracefulUnmountSegment bypassed an exclusive master_state_mutex_ "
+           "holder";
+    ASSERT_TRUE(blocked_result.has_value());
 }
 
 }  // namespace mooncake::test

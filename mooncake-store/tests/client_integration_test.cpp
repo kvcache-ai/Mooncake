@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -2775,6 +2776,93 @@ TEST_F(ClientIntegrationTest, MountSegmentAndGetIdAndUnmountSegmentById) {
     auto unmount2 = test_client_->UnmountSegment(test_buffer, test_size);
     EXPECT_TRUE(unmount2.has_value())
         << "UnmountSegment failed: " << toString(unmount2.error());
+
+    // Test Graceful UnmountSegmentById idempotent retry and immediate upgrade
+    auto mount3 = test_client_->MountSegmentAndGetId(test_buffer, test_size,
+                                                     FLAGS_protocol);
+    ASSERT_TRUE(mount3.has_value())
+        << "MountSegmentAndGetId failed: " << toString(mount3.error());
+    UUID graceful_seg_id = mount3.value();
+
+    std::vector<int> callback_order;
+    std::mutex callback_mutex;
+    auto record_callback = [&](int tag) {
+        return [&, tag, graceful_seg_id](const UUID& id) {
+            EXPECT_EQ(id, graceful_seg_id);
+            std::lock_guard<std::mutex> lk(callback_mutex);
+            callback_order.push_back(tag);
+        };
+    };
+
+    auto graceful1 = test_client_->UnmountSegmentById(
+        graceful_seg_id, /*grace_period_ms=*/10000, record_callback(1));
+    ASSERT_TRUE(graceful1.has_value()) << "Graceful UnmountSegmentById failed: "
+                                       << toString(graceful1.error());
+
+    // Repeating graceful unmount while draining is idempotent and preserves
+    // both registered callbacks
+    auto graceful2 = test_client_->UnmountSegmentById(
+        graceful_seg_id, /*grace_period_ms=*/10000, record_callback(2));
+    EXPECT_TRUE(graceful2.has_value())
+        << "Idempotent graceful UnmountSegmentById failed: "
+        << toString(graceful2.error());
+    EXPECT_TRUE(callback_order.empty());
+
+    // Upgrading to immediate unmount (grace_period_ms=0) releases local state
+    // synchronously and invokes both saved callbacks and any upgrade callback
+    // in registration order without dropping the original owner callback
+    auto immediate_upgrade = test_client_->UnmountSegmentById(
+        graceful_seg_id, /*grace_period_ms=*/0, record_callback(3));
+    EXPECT_TRUE(immediate_upgrade.has_value())
+        << "Immediate upgrade UnmountSegmentById failed: "
+        << toString(immediate_upgrade.error());
+    EXPECT_EQ(callback_order, (std::vector<int>{1, 2, 3}));
+
+    // Simulate a client retry after a graceful unmount RPC timed out on the
+    // client while the master already finished unmounting in the background.
+    if (test_client_id_.first != 0 || test_client_id_.second != 0) {
+        auto mount4 = test_client_->MountSegmentAndGetId(test_buffer, test_size,
+                                                         FLAGS_protocol);
+        ASSERT_TRUE(mount4.has_value())
+            << "MountSegmentAndGetId failed: " << toString(mount4.error());
+        UUID timed_out_seg_id = mount4.value();
+
+        MasterClient direct_master(test_client_id_);
+        ASSERT_EQ(direct_master.Connect(master_address_), ErrorCode::OK);
+        auto bg_unmount = direct_master.GracefulUnmountSegment(
+            timed_out_seg_id, /*grace_period_ms=*/20);
+        ASSERT_TRUE(bg_unmount.has_value());
+
+        const auto expiry_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        bool master_removed = false;
+        while (std::chrono::steady_clock::now() < expiry_deadline) {
+            auto st = direct_master.QuerySegmentStatusById(timed_out_seg_id);
+            if (!st && st.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+                master_removed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        ASSERT_TRUE(master_removed);
+
+        std::atomic<int> retry_cb_count{0};
+        auto client_retry = test_client_->UnmountSegmentById(
+            timed_out_seg_id, /*grace_period_ms=*/10000, [&](const UUID& id) {
+                EXPECT_EQ(id, timed_out_seg_id);
+                retry_cb_count.fetch_add(1, std::memory_order_relaxed);
+            });
+        ASSERT_TRUE(client_retry.has_value())
+            << "Post-expiry graceful retry failed: "
+            << toString(client_retry.error());
+
+        auto client_finish = test_client_->UnmountSegmentById(
+            timed_out_seg_id, /*grace_period_ms=*/0);
+        EXPECT_TRUE(client_finish.has_value())
+            << "Post-expiry immediate upgrade failed: "
+            << toString(client_finish.error());
+        EXPECT_EQ(retry_cb_count.load(std::memory_order_relaxed), 1);
+    }
 
     free(test_buffer);
 }

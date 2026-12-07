@@ -21,10 +21,15 @@ TEST(MasterServiceSegmentScenarioTest, GracefulUnmountSetsCorrectStatus) {
 TEST(MasterServiceSegmentScenarioTest, GracefulUnmountRejectsWrongClient) {
     MasterScenario("only the owner may gracefully unmount a node")
         .Given(MemoryNode("owned-node"))
+        .Given(MemoryNode("other-client-node"))
         .When(GracefullyUnmountMemoryNode("owned-node")
                   .By("stranger")
                   .After(milliseconds(10000))
                   .ExpectError(ErrorCode::SEGMENT_NOT_FOUND))
+        .When(GracefullyUnmountMemoryNode("owned-node")
+                  .By("other-client-node")
+                  .After(milliseconds(10000))
+                  .ExpectError(ErrorCode::INVALID_PARAMS))
         .Then(MemoryNodeStatus("owned-node").Is(SegmentStatus::OK))
         .When(GracefullyUnmountMemoryNode("owned-node")
                   .After(milliseconds(10000)))
@@ -41,6 +46,38 @@ TEST(MasterServiceSegmentScenarioTest, GracefulUnmountIsIdempotent) {
                   .After(milliseconds(10000)))
         .Then(MemoryNodeStatus("idempotent-node")
                   .Is(SegmentStatus::GRACEFULLY_UNMOUNTING));
+}
+
+TEST(MasterServiceSegmentScenarioTest,
+     GracefulUnmountRetryAfterExpiryIsIdempotentWithoutRemainingSegments) {
+    MasterScenario(
+        "retrying graceful unmount after timer expiry succeeds when the client "
+        "has no remaining segments")
+        .Given(MemoryNode("ephemeral-node"))
+        .When(GracefullyUnmountMemoryNode("ephemeral-node")
+                  .After(milliseconds(50)))
+        .Then(MemoryNodeStatus("ephemeral-node").DoesNotExist().Eventually())
+        .When(GracefullyUnmountMemoryNode("ephemeral-node")
+                  .After(milliseconds(50)))
+        .Then(MemoryNodeStatus("ephemeral-node").DoesNotExist());
+}
+
+TEST(MasterServiceSegmentScenarioTest,
+     GracefulUnmountRetryAfterExpiryIsIdempotentWithRemainingBaseSegment) {
+    MasterScenario(
+        "retrying graceful unmount after timer expiry succeeds when the client "
+        "still holds a base segment")
+        .Given(MemoryNode("base-seg").OwnedBy("client-a"))
+        .Given(MemoryNode("dynamic-seg").OwnedBy("client-a"))
+        .When(GracefullyUnmountMemoryNode("dynamic-seg")
+                  .By("client-a")
+                  .After(milliseconds(50)))
+        .Then(
+            MemoryNodeStatus("dynamic-seg").ById().DoesNotExist().Eventually())
+        .When(GracefullyUnmountMemoryNode("dynamic-seg")
+                  .By("client-a")
+                  .After(milliseconds(50)))
+        .Then(MemoryNodeStatus("base-seg").ById().Is(SegmentStatus::OK));
 }
 
 TEST(MasterServiceSegmentScenarioTest, GracefulUnmountTimerExpiresAndUnmounts) {
