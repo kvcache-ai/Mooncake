@@ -272,7 +272,8 @@ class FileStorage {
     /**
      * @brief Offload object data and metadata.
      * @param productive On successful return, set to true when this cycle
-     *        stored at least one object or retained deferred work.
+     *        stored at least one object. Deferred-only work keeps the current
+     *        polling cadence.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> OffloadObjects(
@@ -309,8 +310,8 @@ class FileStorage {
      * 5. On regular ticks, runs proactive local-disk watermark eviction.
      * @param run_maintenance Whether promotion and watermark maintenance are
      *        due on this tick. Defaults to the legacy full heartbeat behavior.
-     * @param productive Set to true only when offload work was stored or
-     *        deferred, allowing the caller to schedule a fast re-poll.
+     * @param productive Set to true only when offload work was stored,
+     *        allowing the caller to schedule a fast re-poll.
      * @return tl::expected<void, ErrorCode> indicating operation status.
      */
     tl::expected<void, ErrorCode> Heartbeat(bool run_maintenance = true,

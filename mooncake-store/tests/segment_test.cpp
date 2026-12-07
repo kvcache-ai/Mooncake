@@ -446,6 +446,10 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
     ASSERT_FALSE(first->Allocate(1));
     EXPECT_TRUE(manager.hasEnoughServingNames(1));
     EXPECT_FALSE(manager.hasEnoughServingNames(2));
+    // Capacity, not free space: both registrations are kSize large and one
+    // of them is full.
+    EXPECT_TRUE(manager.hasServingCapacityFor(kSize));
+    EXPECT_FALSE(manager.hasServingCapacityFor(kSize + 1));
 
     const auto now = ClientLivenessRecord::Clock::now();
     const auto suspect = [&](const auto& session) {
@@ -457,6 +461,7 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
     EXPECT_TRUE(manager.hasEnoughServingNames(1));
     suspect(second_session);
     EXPECT_FALSE(manager.hasEnoughServingNames(1));
+    EXPECT_FALSE(manager.hasServingCapacityFor(1));
     ASSERT_EQ(first_session->Observe(now),
               ClientLivenessObservation::RECOVERED_ACTIVE);
     // A full registration still serves when its same-name peer is suspected.

@@ -1,5 +1,5 @@
 name: PR Comment CI
-run-name: CI request for PR #${{ github.event.issue.number }} by @${{ github.event.comment.user.login }}
+run-name: "CI request for PR #${{ github.event.issue.number }} by @${{ github.event.comment.user.login }}"
 
 on:
   issue_comment:
@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: write
       statuses: write
     outputs:
@@ -68,7 +68,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: write
       statuses: write
     steps:
