@@ -13,6 +13,14 @@ on:
         description: 'Run MI350X hardware tests (requires the configured self-hosted runner)'
         type: boolean
         default: false
+      run_xpu_integration:
+        description: 'Run Intel XPU hardware tests (requires the configured self-hosted runner)'
+        type: boolean
+        default: true
+      run_xpu_model_tests:
+        description: 'Run the XPU vLLM Store and PD model smoke tests'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,9 +38,10 @@ concurrency:
 # 4. publish-testpypi uploads standard and ROCm nightly artifacts to TestPyPI.
 # 5. MI350X hardware tests require NIGHTLY_ROCM_INTEGRATION=true or a manual opt-in.
 #    ROCm wheel builds and their smoke tests always run.
-# 6. T-One SGLang integration runs classic and TENT in parallel from the nightly
+# 6. XPU core/Store device verification runs nightly by default; model tests are opt-in.
+# 7. T-One SGLang integration runs classic and TENT in parallel from the nightly
 #    cuda13 x86 wheel (use-tent). Runtime stays classic unless MC_USE_TENT=1.
-# 7. nightly-gate aggregates required results; notify-failure files an issue.
+# 8. nightly-gate aggregates required results; notify-failure files an issue.
 # ──────────────────────────────────────────────────────────────────────────────
 
 env:
@@ -46,20 +55,38 @@ jobs:
     outputs:
       nightly_version: ${{ steps.version.outputs.nightly_version }}
       run_rocm_integration: ${{ steps.hardware.outputs.run_rocm_integration }}
+      run_xpu_integration: ${{ steps.hardware.outputs.run_xpu_integration }}
+      run_xpu_model_tests: ${{ steps.hardware.outputs.run_xpu_model_tests }}
     steps:
       - uses: actions/checkout@v4
       - name: Select hardware tests
         id: hardware
         env:
           RUN_ROCM_INTEGRATION: ${{ vars.NIGHTLY_ROCM_INTEGRATION == 'true' || (github.event_name == 'workflow_dispatch' && inputs.run_rocm_integration) }}
+          RUN_XPU_INTEGRATION: ${{ github.event_name == 'schedule' || inputs.run_xpu_integration }}
+          RUN_XPU_MODEL_TESTS: ${{ (vars.NIGHTLY_XPU_MODEL_TESTS == 'true' || (github.event_name == 'workflow_dispatch' && inputs.run_xpu_model_tests)) && (github.event_name == 'schedule' || inputs.run_xpu_integration) }}
         run: |
           echo "run_rocm_integration=$RUN_ROCM_INTEGRATION" >> "$GITHUB_OUTPUT"
+          echo "run_xpu_integration=$RUN_XPU_INTEGRATION" >> "$GITHUB_OUTPUT"
+          echo "run_xpu_model_tests=$RUN_XPU_MODEL_TESTS" >> "$GITHUB_OUTPUT"
           if [ "$RUN_ROCM_INTEGRATION" = "true" ]; then
             echo "ROCm MI350X hardware integration: enabled and required." >> "$GITHUB_STEP_SUMMARY"
           else
             message="ROCm MI350X hardware integration was not requested and will not run. Set the repository variable NIGHTLY_ROCM_INTEGRATION=true after provisioning its runner, or select run_rocm_integration for a manual run. ROCm wheel builds and smoke tests remain required."
             echo "::warning::$message"
             echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$RUN_XPU_INTEGRATION" = "true" ]; then
+            echo "Intel XPU core/Store device verification: enabled and required." >> "$GITHUB_STEP_SUMMARY"
+          else
+            message="Intel XPU core/Store device verification was not requested and will not run. Enable run_xpu_integration for a manual run."
+            echo "::notice::$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$RUN_XPU_MODEL_TESTS" = "true" ]; then
+            echo "Intel XPU vLLM Store and PD model smoke tests: enabled and required." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Intel XPU model smoke tests are disabled; core/Store verification remains enabled when XPU integration is selected." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Compute nightly version
@@ -168,6 +195,21 @@ jobs:
     with:
       checkout_ref: ${{ github.sha }}
     secrets: inherit
+
+  xpu-integration-test:
+    needs: [version-stamp, build-wheel-xpu]
+    if: ${{ needs.version-stamp.outputs.run_xpu_integration == 'true' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/integration-test-xpu.yml
+    with:
+      checkout_sha: ${{ github.sha }}
+      source_sha: ${{ needs.build-wheel-xpu.outputs.source_sha }}
+      artifact_id: ${{ needs.build-wheel-xpu.outputs.artifact_id }}
+      artifact_digest: ${{ needs.build-wheel-xpu.outputs.artifact_digest }}
+      artifact_attempt: ${{ needs.build-wheel-xpu.outputs.artifact_attempt }}
+      run_model_tests: ${{ needs.version-stamp.outputs.run_xpu_model_tests == 'true' }}
 
   build-musa:
     runs-on: ubuntu-22.04
@@ -717,6 +759,7 @@ jobs:
       - build-wheel-rocm
       - build-wheel-xpu
       - rocm-integration-test
+      - xpu-integration-test
       - build-musa
       - build-docker
       - ascend-test
@@ -736,10 +779,14 @@ jobs:
           if [ "$ALLOW_ROCM_SKIP" = "true" ]; then
             echo "ROCm MI350X hardware integration was not requested; its coverage is absent from this run." >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [ "$ALLOW_XPU_SKIP" = "true" ]; then
+            echo "Intel XPU hardware integration was not requested; its coverage is absent from this run." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           failing=$(echo "$NEEDS_JSON" | jq -r \
             --arg allow_publish_skip "$ALLOW_PUBLISH_SKIP" \
-            --arg allow_rocm_skip "$ALLOW_ROCM_SKIP" '
+            --arg allow_rocm_skip "$ALLOW_ROCM_SKIP" \
+            --arg allow_xpu_skip "$ALLOW_XPU_SKIP" '
               to_entries[] |
               select(
                 .value.result != "success" and
@@ -748,7 +795,10 @@ jobs:
                  $allow_publish_skip != "true") and
                 (.key != "rocm-integration-test" or
                  .value.result != "skipped" or
-                 $allow_rocm_skip != "true")
+                 $allow_rocm_skip != "true") and
+                (.key != "xpu-integration-test" or
+                 .value.result != "skipped" or
+                 $allow_xpu_skip != "true")
               ) |
               "\(.key): \(.value.result)"')
           if [ -n "$failing" ]; then
@@ -761,6 +811,7 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           ALLOW_PUBLISH_SKIP: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.skip_publish == 'true' }}
           ALLOW_ROCM_SKIP: ${{ needs.version-stamp.outputs.run_rocm_integration == 'false' }}
+          ALLOW_XPU_SKIP: ${{ needs.version-stamp.outputs.run_xpu_integration == 'false' }}
 
   notify-failure:
     if: ${{ always() && needs.nightly-gate.result == 'failure' }}
