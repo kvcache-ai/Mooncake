@@ -784,6 +784,113 @@ class FileStorageTest : public ::testing::Test {
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
 
+    // An async offload-on-evict master queues the object's copy with a
+    // token, which the store reports the copy with; the store reads the
+    // source without a lease, as it reads every source, so the landing finds
+    // the lease run out and frees the memory.
+    void RunAsyncSourceScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_offload_on_evict(true)
+                                     .set_offload_on_evict_async(true)
+                                     .set_eviction_high_watermark_ratio(0.0)
+                                     .set_default_kv_lease_ttl(60'000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        SourceLeaseFixture fixture(master);
+        ASSERT_TRUE(fixture.Put("async-source"));
+        // The master's eviction thread queues it (watermark 0).
+        std::vector<OffloadTaskItem> tasks;
+        for (int i = 0; i < 300 && tasks.empty(); ++i) {
+            ASSERT_TRUE(fixture.client->OffloadObjectHeartbeat(true, tasks));
+            if (tasks.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        ASSERT_EQ(1, tasks.size());
+        EXPECT_TRUE(tasks[0].token.has_value());
+
+        FileStorage storage(fixture.StorageConfig(data_path, "async"),
+                            fixture.client, fixture.endpoint);
+        ASSERT_TRUE(storage.storage_backend_->Init());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        // Freed as the copy landed.
+        EXPECT_EQ(fixture.Media("async-source"),
+                  (std::pair<size_t, size_t>{0, 1}));
+    }
+
+    // A client with a 16 MiB segment and a local disk on `master`.
+    struct SourceLeaseFixture {
+        static constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+
+        explicit SourceLeaseFixture(testing::InProcMaster& master)
+            : segment(allocate_buffer_allocator_memory(kSegmentSize),
+                      &std::free),
+              allocator(kSegmentSize),
+              endpoint("127.0.0.1:" + std::to_string(getFreeTcpPort())) {
+            auto created =
+                Client::Create(endpoint, master.metadata_url(), "tcp",
+                               std::nullopt, master.master_address());
+            EXPECT_TRUE(created);
+            client = *created;
+            EXPECT_TRUE(
+                client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+            EXPECT_TRUE(client->RegisterLocalMemory(
+                allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+            EXPECT_TRUE(client->MountLocalDiskSegment(true));
+        }
+
+        ~SourceLeaseFixture() {
+            EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+            EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+        }
+
+        bool Put(const std::string& key) {
+            auto* buffer = allocator.allocate(128);
+            if (buffer == nullptr) {
+                return false;
+            }
+            std::memset(buffer, 's', 128);
+            ReplicateConfig replicate;
+            replicate.replica_num = 1;
+            std::vector<Slice> slices{{buffer, 128}};
+            const bool put = client->Put(key, slices, replicate).has_value();
+            allocator.deallocate(buffer, 128);
+            return put;
+        }
+
+        FileStorageConfig StorageConfig(const std::string& root,
+                                        const std::string& name) const {
+            FileStorageConfig config = FileStorageConfig::FromEnvironment();
+            config.storage_filepath = root + "/source_lease_" + name;
+            config.local_buffer_size = 1024 * 1024;
+            config.storage_backend_type = StorageBackendType::kFilePerKey;
+            fs::create_directories(config.storage_filepath);
+            return config;
+        }
+
+        // (memory, local disk) replicas of `key`, read without a lease.
+        std::pair<size_t, size_t> Media(const std::string& key) {
+            auto queried = client->BatchQueryReadOnly({key});
+            EXPECT_EQ(1, queried.size());
+            if (queried.empty() || !queried[0]) {
+                return {0, 0};
+            }
+            std::pair<size_t, size_t> media{0, 0};
+            for (const auto& replica : queried[0]->replicas) {
+                media.first += replica.is_memory_replica();
+                media.second += replica.is_local_disk_replica();
+            }
+            return media;
+        }
+
+        std::unique_ptr<void, decltype(&std::free)> segment;
+        SimpleAllocator allocator;
+        std::string endpoint;
+        std::shared_ptr<Client> client;
+    };
+
     void RunManagedRemoveAllScenario(bool file_per_key = false,
                                      bool protected_prefix = false) {
         testing::InProcMaster master;
@@ -2191,6 +2298,12 @@ TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
 
 TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
     RunOffloadLeaseScenario();
+}
+
+// A copy an async offload-on-evict master queued carries a token, which
+// comes back with its landing; the landing frees the memory at once.
+TEST_F(FileStorageTest, AnAsyncCopyCarriesItsTokenAndLandsFreed) {
+    RunAsyncSourceScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {
