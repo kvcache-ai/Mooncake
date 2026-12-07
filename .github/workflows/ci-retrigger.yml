@@ -1,10 +1,9 @@
 name: Retrigger CI on approval
 
-# Reruns gated PR workflows (`ci.yml`, `ci-macos.yml`) when a maintainer
-# approves a PR:
+# Reruns Linux CI when a maintainer approves a PR:
 # 1. On `CI Approval Signal` completion: reruns any already-finished unapproved
 #    gate failure for that PR SHA.
-# 2. On `Build & Test (Linux)` / `Build (macOS)` completion: reconciles any
+# 2. On `Build & Test (Linux)` completion: reconciles any
 #    fast-only run that was still in progress when the maintainer approved,
 #    without polling or holding a runner slot.
 #
@@ -17,7 +16,6 @@ on:
     workflows:
       - "CI Approval Signal"
       - "Build & Test (Linux)"
-      - "Build (macOS)"
     types: [completed]
 
 permissions:
@@ -39,8 +37,7 @@ concurrency:
         github.event.workflow_run.event == 'pull_request_review' &&
         github.event.workflow_run.conclusion == 'success' &&
         startsWith(github.event.workflow_run.display_title, 'ci-approval:')) ||
-       ((github.event.workflow_run.path == '.github/workflows/ci.yml' ||
-         github.event.workflow_run.path == '.github/workflows/ci-macos.yml') &&
+       (github.event.workflow_run.path == '.github/workflows/ci.yml' &&
         github.event.workflow_run.event == 'pull_request' &&
         github.event.workflow_run.conclusion == 'failure')) &&
       format('ci-retrigger-{0}', github.event.workflow_run.head_sha) ||
@@ -55,8 +52,7 @@ jobs:
        github.event.workflow_run.event == 'pull_request_review' &&
        github.event.workflow_run.conclusion == 'success' &&
        startsWith(github.event.workflow_run.display_title, 'ci-approval:')) ||
-      ((github.event.workflow_run.path == '.github/workflows/ci.yml' ||
-        github.event.workflow_run.path == '.github/workflows/ci-macos.yml') &&
+      (github.event.workflow_run.path == '.github/workflows/ci.yml' &&
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
@@ -181,39 +177,29 @@ jobs:
           echo "Verified approval by @${approver} for PR #${pr_number} (${base_ref} <- ${head_sha})."
 
           is_unapproved_gate_failure() {
-            local wf="$1" run_id="$2" jobs_json
+            local run_id="$1" jobs_json
             jobs_json=$(
               gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?filter=latest&per_page=100"
             ) || return 2
 
-            if [ "$wf" = "ci.yml" ]; then
-              printf '%s\n' "$jobs_json" | jq -s -e '
-                [.[].jobs[]] as $jobs
-                | ($jobs | map(select(.name == "Fast lint, format, contract, and path checks")) | first) as $fast
-                | ($jobs | map(select(.name == "CI Gate")) | first) as $gate
-                | ($jobs | map(select(.name == "Check Sphinx docs build")) | first) as $docs
-                | ($jobs | map(select(
-                    ((.name // "") | IN(
-                      "Fast lint, format, contract, and path checks",
-                      "Check Sphinx docs build",
-                      "CI Gate"
-                    ) | not)
-                  ))) as $heavy
-                | ($fast != null and ($fast.conclusion // "") == "success")
-                  and ($gate != null and ($gate.conclusion // "") == "failure")
-                  and ($docs == null or (($docs.conclusion // "") | IN("success", "skipped")))
-                  and (($heavy | length) > 0)
-                  and ($heavy | all((.conclusion // "") == "skipped"))
-              ' >/dev/null
-            else
-              printf '%s\n' "$jobs_json" | jq -s -e '
-                [.[].jobs[]] as $jobs
-                | ($jobs | map(select(.name == "Check CI approval")) | first) as $ap
-                | ($jobs | map(select(.name != "Check CI approval"))) as $heavy
-                | ($ap != null and ($ap.conclusion // "") == "failure")
-                  and ($heavy | all((.conclusion // "") == "skipped"))
-              ' >/dev/null
-            fi
+            printf '%s\n' "$jobs_json" | jq -s -e '
+              [.[].jobs[]] as $jobs
+              | ($jobs | map(select(.name == "Fast lint, format, contract, and path checks")) | first) as $fast
+              | ($jobs | map(select(.name == "CI Gate")) | first) as $gate
+              | ($jobs | map(select(.name == "Check Sphinx docs build")) | first) as $docs
+              | ($jobs | map(select(
+                  ((.name // "") | IN(
+                    "Fast lint, format, contract, and path checks",
+                    "Check Sphinx docs build",
+                    "CI Gate"
+                  ) | not)
+                ))) as $heavy
+              | ($fast != null and ($fast.conclusion // "") == "success")
+                and ($gate != null and ($gate.conclusion // "") == "failure")
+                and ($docs == null or (($docs.conclusion // "") | IN("success", "skipped")))
+                and (($heavy | length) > 0)
+                and ($heavy | all((.conclusion // "") == "skipped"))
+            ' >/dev/null
           }
 
           reconcile_workflow() {
@@ -259,7 +245,7 @@ jobs:
                 return 0
               fi
               local gate_rc=0
-              is_unapproved_gate_failure "$wf" "$run_id" || gate_rc=$?
+              is_unapproved_gate_failure "$run_id" || gate_rc=$?
               if [ "$gate_rc" -eq 2 ]; then
                 return 1
               elif [ "$gate_rc" -ne 0 ]; then
@@ -284,7 +270,4 @@ jobs:
             gh run rerun "$run_id" --repo "$REPO"
           }
 
-          failed=0
-          reconcile_workflow "ci.yml" || failed=1
-          reconcile_workflow "ci-macos.yml" || failed=1
-          exit "$failed"
+          reconcile_workflow "ci.yml"
