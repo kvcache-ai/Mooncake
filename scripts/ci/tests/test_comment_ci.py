@@ -181,6 +181,21 @@ class CommentCITest(unittest.TestCase):
         self.assertEqual(self.api.statuses, [])
         self.assertIn("changed while preparing", self.api.comments[0])
 
+        # Failing to post the acceptance comment must not leave an orphan pending status.
+        self.api = FakeGitHub()
+        forbidden = urllib.error.HTTPError("url", 403, "Forbidden", {}, None)
+        orig_request = self.api.request
+
+        def fail_comment(method, path, data=None):
+            if path == "issues/7/comments":
+                raise forbidden
+            return orig_request(method, path, data)
+
+        self.api.request = fail_comment
+        with self.assertRaises(urllib.error.HTTPError):
+            CI.prepare(self.api, make_event(), FILTERS)
+        self.assertEqual(self.api.statuses, [])
+
     def test_report_fencing_rerun_and_cancellation(self):
         # Claimed by a different run -> must not overwrite status or comment.
         self.api.statuses = [

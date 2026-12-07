@@ -187,13 +187,13 @@ def prepare(api, event, filters):
             f"marked `{HEAVY}` as **success**. [CI run]({run_url()}).",
         )
         return {}
-    status(api, sha, HEAVY, "pending", "Heavy CI requested by a repository writer")
     comment(
         api,
         number,
         f"Accepted `{command}` for `{sha}`. [CI run]({run_url()}). "
         "Heavy CI on a new commit requires a new writer command.",
     )
+    status(api, sha, HEAVY, "pending", "Heavy CI requested by a repository writer")
     return {
         "accepted": True,
         "number": number,
