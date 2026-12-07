@@ -10520,6 +10520,7 @@ void MasterService::NofHeartbeatThreadFunc() {
                         spread_ms = static_cast<int64_t>(
                             (interval_ms.count() * i) / ok_segments.size());
                     }
+                    state.te_endpoint = snapshot.segment.te_endpoint;
                     state.last_success_at = now;
                     state.next_probe_at = now + nof_heartbeat_interval_sec_ +
                                           std::chrono::milliseconds(spread_ms);

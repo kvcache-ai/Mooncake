@@ -2006,6 +2006,9 @@ class MasterService {
     const uint32_t nof_heartbeat_failures_threshold_;
 
     struct NoFHeartbeatState {
+        // Endpoint the segment is probed through, kept so the probe
+        // resources can be released once the segment is no longer tracked.
+        std::string te_endpoint;
         std::chrono::steady_clock::time_point next_probe_at{};
         std::chrono::steady_clock::time_point last_success_at{};
         uint32_t consecutive_failures{0};
