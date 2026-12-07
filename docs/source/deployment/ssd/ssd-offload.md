@@ -164,7 +164,7 @@ Applies when `MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
 | `MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES` | `268435456` (256 MB) | Max size per bucket |
 | `MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT` | `500` | Max keys per bucket |
 | `MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS` | `false` | Flush trailing partial buckets in the same offload cycle instead of retaining them across heartbeats |
-| `MOONCAKE_OFFLOAD_WRITE_WORKERS` | `1` | Number of concurrent bucket offload workers (1–16). Values above 1 require local bucket storage with DFS disabled. |
+| `MOONCAKE_OFFLOAD_WRITE_WORKERS` | `1` | Number of concurrent bucket offload workers (1–16). Values above 1 require local bucket storage with DFS disabled. For GPU-sourced buckets, estimate in-flight pinned host memory as one bucket payload per active worker (about 4 GiB when 16 workers each stage a full bucket at the default size). |
 | `MOONCAKE_OFFLOAD_BUCKET_DIRECT_WRITE` | `0` | Write mode: `0`/`false` keeps buffered writes; `packed` enables packed O_DIRECT/io_uring writes (`true`/`1` are aliases). Packed writes require a build with io_uring support and `MOONCAKE_OFFLOAD_USE_URING=true`; otherwise writes remain buffered. `aligned` enables aligned O_DIRECT writes, which do not need io_uring (see below). Unknown values fail backend initialization. `.meta` writes stay buffered with their exact protobuf length. |
 | `MOONCAKE_OFFLOAD_BUCKET_COPY_THREADS` | `1` | Threads used only by `packed` direct writes, clamped to 1–8; invalid values use 1. Buckets smaller than 16 MiB always use one thread. |
 | `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE` | `0` | Eviction threshold in bytes, applied **per disk** when `MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE_LIST` is empty. When set to `0` and an eviction policy (`lru` or `fifo`) is active, each disk defaults to **90% of its physical disk capacity**; with `MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY=none`, no 90% default quota is synthesized. |
@@ -205,8 +205,8 @@ Packed writes also support multiple workers when io_uring is enabled.
 
 Capacity checks include all in-flight write reservations on the selected disk,
 even with one worker. With eviction disabled (`none`), node-wide limits and
-per-disk quotas both apply. Capacity-blocked buckets are retried once after the
-in-flight writes finish.
+per-disk quotas both apply. Capacity-blocked buckets may be retried once after
+the in-flight writes finish.
 
 For `packed` direct bucket writes, each writing thread retains a 4096-byte-aligned buffer
 that grows to fit its largest bucket and is released when the thread exits.

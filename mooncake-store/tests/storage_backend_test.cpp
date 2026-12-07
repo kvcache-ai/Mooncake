@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -7754,6 +7755,165 @@ TEST_F(StorageBackendTest, OffloadWritePhysicalCapCountsPendingWriters) {
     EXPECT_TRUE(backend.IsExist("old").value());
     // Failed notification must release the reservation, allowing a small write.
     EXPECT_TRUE(OffloadOneKey(backend, "second", 8 * 1024));
+}
+
+TEST_F(StorageBackendTest, PhysicalCapDoesNotCountVisibleReservationTwice) {
+    constexpr size_t kMiB = 1024 * 1024;
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.bucket_keys_limit = 1;
+    bucket_config.max_total_size = 64 * kMiB;
+    bucket_config.max_physical_bytes = 13 * kMiB;
+    bucket_config.disk_scan_cache_ms = 0;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "resident", 4 * kMiB));
+
+    std::promise<void> written, release;
+    auto visible = written.get_future();
+    auto resume = release.get_future();
+    const std::string payload(4 * kMiB, 'x');
+    auto writer = std::async(std::launch::async, [&] {
+        return backend.OffloadStream(
+            "inflight", payload.size(),
+            [&](int fd, uint64_t offset,
+                uint64_t size) -> tl::expected<void, ErrorCode> {
+                const size_t first = 3 * kMiB;
+                if (pwrite(fd, payload.data(), first, offset) !=
+                        static_cast<ssize_t>(first) ||
+                    fdatasync(fd) != 0) {
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                written.set_value();
+                if (resume.wait_for(std::chrono::seconds(10)) !=
+                        std::future_status::ready ||
+                    pwrite(fd, payload.data() + first, size - first,
+                           offset + first) !=
+                        static_cast<ssize_t>(size - first)) {
+                    return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+                }
+                return {};
+            },
+            AcceptAll);
+    });
+    const bool ready =
+        visible.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    size_t evicted = 0;
+    bool succeeded = false;
+    if (ready) {
+        succeeded = OffloadOneKey(
+                        backend, "new", 4 * kMiB, 'y',
+                        [&](const auto& keys) -> tl::expected<void, ErrorCode> {
+                            evicted += keys.size();
+                            return {};
+                        })
+                        .has_value();
+    }
+    release.set_value();
+    ASSERT_TRUE(writer.get());
+    ASSERT_TRUE(ready);
+    EXPECT_TRUE(succeeded);
+    EXPECT_EQ(evicted, 0u);
+    EXPECT_TRUE(backend.IsExist("resident").value());
+    EXPECT_TRUE(backend.IsExist("inflight").value());
+    EXPECT_TRUE(backend.IsExist("new").value());
+}
+
+TEST_F(StorageBackendTest, PhysicalCapAccountsForCommitsInCachedScan) {
+    constexpr size_t kMiB = 1024 * 1024;
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.max_total_size = 64 * kMiB;
+    bucket_config.max_physical_bytes = 6 * kMiB;
+    bucket_config.disk_scan_cache_ms = 60000;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "before_remove_all", 4 * kMiB));
+    backend.RemoveAll();
+    ASSERT_TRUE(OffloadOneKey(backend, "old", 4 * kMiB));
+    ASSERT_TRUE(OffloadOneKey(backend, "new", 4 * kMiB));
+    EXPECT_FALSE(backend.IsExist("old").value());
+    EXPECT_TRUE(backend.IsExist("new").value());
+}
+
+TEST_F(StorageBackendTest, PhysicalCapReservesDataAndMetadataBlocks) {
+    struct statvfs space{};
+    ASSERT_EQ(statvfs(data_path.c_str(), &space), 0);
+    const size_t block = space.f_frsize != 0 ? space.f_frsize : space.f_bsize;
+    ASSERT_GT(block, 64u);
+    // A block-sized payload plus its key uses two blocks, and metadata uses
+    // one.
+    const auto bucket_bytes = 3 * block;
+    for (bool fits : {true, false}) {
+        SCOPED_TRACE(fits);
+        FileStorageConfig config;
+        config.storage_filepath = data_path + (fits ? "/fit" : "/tight");
+        BucketBackendConfig bucket_config;
+        bucket_config.max_total_size = 64 * 1024 * 1024;
+        bucket_config.max_physical_bytes =
+            2 * bucket_bytes - (fits ? 0 : block);
+        bucket_config.disk_scan_cache_ms = 0;
+        bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+        BucketStorageBackend backend(config, bucket_config);
+        ASSERT_TRUE(backend.Init());
+        ASSERT_TRUE(OffloadOneKey(backend, "old", block));
+
+        size_t evicted = 0;
+        ASSERT_TRUE(OffloadOneKey(
+            backend, "new", block, 'b',
+            [&](const auto& keys) -> tl::expected<void, ErrorCode> {
+                evicted += keys.size();
+                return {};
+            }));
+        EXPECT_EQ(evicted, fits ? 0u : 1u);
+        EXPECT_EQ(backend.IsExist("old").value(), fits);
+        EXPECT_TRUE(backend.IsExist("new").value());
+        int64_t used = 0;
+        for (const auto& entry :
+             fs::directory_iterator(config.storage_filepath)) {
+            struct stat file{};
+            ASSERT_EQ(stat(entry.path().c_str(), &file), 0);
+            used += static_cast<int64_t>(file.st_blocks) * 512;
+        }
+        EXPECT_LE(used, bucket_config.max_physical_bytes);
+    }
+}
+
+TEST_F(StorageBackendTest, PhysicalCapReusesSpaceAfterOffloadRollback) {
+    constexpr size_t kMiB = 1024 * 1024;
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    BucketBackendConfig bucket_config;
+    bucket_config.max_total_size = 64 * kMiB;
+    bucket_config.max_physical_bytes = 10 * kMiB;
+    bucket_config.disk_scan_cache_ms = 60000;
+    bucket_config.eviction_policy = BucketEvictionPolicy::FIFO;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+    ASSERT_TRUE(OffloadOneKey(backend, "resident", 4 * kMiB));
+
+    std::string payload(4 * kMiB, 'x');
+    const auto rejected = backend.BatchOffload(
+        {{"rejected", {{payload.data(), payload.size()}}}},
+        [](const auto&, auto&) { return ErrorCode::INVALID_PARAMS; }, nullptr);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_FALSE(backend.IsExist("rejected").value());
+
+    size_t evicted = 0;
+    ASSERT_TRUE(
+        OffloadOneKey(backend, "next", 4 * kMiB, 'b',
+                      [&](const auto& keys) -> tl::expected<void, ErrorCode> {
+                          evicted += keys.size();
+                          return {};
+                      }));
+    EXPECT_EQ(evicted, 0u);
+    EXPECT_TRUE(backend.IsExist("resident").value());
+    EXPECT_TRUE(backend.IsExist("next").value());
 }
 
 TEST_F(StorageBackendTest, BucketIndexGrowthPreservesRollbackAndRecovery) {

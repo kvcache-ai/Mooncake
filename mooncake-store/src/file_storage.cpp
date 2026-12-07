@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -828,6 +829,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     }
     auto process_bucket = [&](size_t index) -> bool {
         auto& outcome = outcomes[index];
+        const bool retrying = outcome.capacity_blocked;
         outcome.capacity_blocked = false;
         const auto& keys = buckets_keys[index];
         if (disk_fenced_.load()) {
@@ -870,6 +872,19 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                 }
             }
             if (batch_object.empty()) return true;
+
+            if (retrying && bucket_backend) {
+                // A copy failure can leave a smaller batch eligible to write.
+                // Use a lower bound on the smallest object.
+                size_t min_payload = std::numeric_limits<size_t>::max();
+                for (const auto& [_, slices] : batch_object) {
+                    min_payload = std::min(
+                        min_payload, slices.empty() ? 0 : slices.front().size);
+                }
+                if (bucket_backend->IsOffloadRetryBlocked(min_payload)) {
+                    return true;
+                }
+            }
 
             // D2H staging: replace device slices with host memory slices
             // so that storage_backend (ConcatSlicesToString / BuildBucket /

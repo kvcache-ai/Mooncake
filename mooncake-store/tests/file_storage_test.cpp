@@ -936,7 +936,7 @@ class FileStorageTest : public ::testing::Test {
         StorageBackendType backend_type = StorageBackendType::kBucket,
         uint32_t workers = 1, bool fence_before_offload = false,
         bool use_uring = false, const char* direct_write = "0",
-        size_t capacity_rejections = 0) {
+        size_t capacity_rejections = 0, int64_t disk_quota = 0) {
         testing::InProcMaster master;
         ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
                                      .set_enable_offload(true)
@@ -999,6 +999,10 @@ class FileStorageTest : public ::testing::Test {
         FileStorage file_storage(config, client, endpoint);
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = workers > 1 ? 1 : keys.size();
+        if (disk_quota > 0) {
+            bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
+            bucket_config.max_total_size_per_disk = {disk_quota};
+        }
         std::shared_ptr<ConcurrentOffloadBackend> bucket_backend;
         std::unordered_set<std::string> duplicates;
         for (size_t i = 0; i < duplicate_count; ++i) {
@@ -1036,7 +1040,12 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(result.has_value());
         }
         EXPECT_TRUE(file_storage.deferred_task_by_storage_key_.empty());
-        const bool capacity_full = capacity_rejections > keys.size();
+        const bool capacity_full =
+            capacity_rejections > keys.size() || disk_quota > 0;
+        if (disk_quota > 0) {
+            EXPECT_EQ(bucket_backend->attempts.load(),
+                      workers > 1 ? keys.size() : 1u);
+        }
         if (capacity_rejections && !fail_write)
             EXPECT_EQ(bucket_backend->attempts.load(),
                       capacity_full ? keys.size() * 2 : keys.size() + 1);
@@ -4017,6 +4026,14 @@ TEST_F(FileStorageTest, UringReadsWithParallelOffloadModes) {
 
 TEST_F(FileStorageTest, OffloadWriteParallelCapacityFailureReleasesTasks) {
     RunDeferredOffloadFailureScenario(true, 4);
+}
+
+TEST_F(FileStorageTest, OffloadCapacityRetrySkipsBucketBeyondDiskQuota) {
+    for (uint32_t workers : {1u, 4u}) {
+        ASSERT_NO_FATAL_FAILURE(
+            RunSkippedOffloadScenario(0, false, StorageBackendType::kBucket,
+                                      workers, false, false, "0", 0, 64));
+    }
 }
 
 TEST_F(FileStorageTest, OffloadWriteParallelWriteFailurePreservesOnlyTail) {

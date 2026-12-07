@@ -5,6 +5,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <errno.h>
 #include <climits>
@@ -80,6 +81,8 @@ std::string ErrnoSuffix(int err) {
 namespace mooncake {
 
 namespace {
+
+tl::expected<bool, ErrorCode> ReadPackedBucketDirectWrite();
 
 // True when `other` is `base` itself or lives underneath it. Compares path
 // components so that "/data/d1" is not treated as nested inside "/data/d".
@@ -1977,7 +1980,27 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
         }
     }
     const int64_t required_size = file_bytes + bucket->meta_size;
-    auto prepare_result = PrepareEviction(required_size, bucket->keys);
+    std::string serialized_metadata;
+    std::optional<PendingBucketFiles> files;
+    if (bucket_backend_config_.max_physical_bytes > 0 &&
+        bucket_backend_config_.eviction_policy != BucketEvictionPolicy::NONE) {
+        struct_pb::to_pb(*bucket, serialized_metadata);
+        auto physical_data_bytes = static_cast<uint64_t>(file_bytes);
+#ifdef USE_URING
+        if (!writer && file_storage_config_.use_uring) {
+            auto packed = ReadPackedBucketDirectWrite();
+            if (!packed) return tl::make_unexpected(packed.error());
+            if (*packed) {
+                physical_data_bytes =
+                    align_up(physical_data_bytes, kDirectIOAlignment);
+            }
+        }
+#endif
+        files = PendingBucketFiles{bucket_id, physical_data_bytes,
+                                   serialized_metadata.size()};
+    }
+    auto prepare_result = PrepareEviction(required_size, bucket->keys,
+                                          /*disk_hint=*/-1, files);
     if (!prepare_result) {
         return tl::make_unexpected(prepare_result.error());
     }
@@ -2005,14 +2028,18 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             << finalize_result.error();
     }
 
-    auto write_bucket_result =
-        WriteBucket(bucket_id, bucket, iovs, disk_index, writer);
+    auto write_bucket_result = WriteBucket(bucket_id, bucket, iovs, disk_index,
+                                           writer, serialized_metadata);
     if (!write_bucket_result) {
         LOG(ERROR) << "Failed to write bucket with id: " << bucket_id;
         ReleasePreparedWrite(pending);
         return tl::make_unexpected(write_bucket_result.error());
     }
     VLOG(1) << "Written bucket with id: " << bucket_id;
+    const int64_t written_bytes =
+        pending.write_bucket_id >= 0
+            ? ReadBucketPhysicalBytes(bucket_id, disk_index)
+            : -1;
     // Save a copy of bucket->keys before std::move(bucket) into buckets_
     // consumes the shared_ptr. Needed for complete_handler and rollback.
     const auto bucket_keys = bucket->keys;
@@ -2029,7 +2056,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     {
         SharedMutexLocker lock(&mutex_);
 
-        ReleasePreparedWriteLocked(pending);
+        ReleasePreparedWriteLocked(pending, written_bytes);
 
         // Duplicate safety net under mutex_: skip keys that PrepareEviction
         // flagged as already persisted or in flight, plus anything that got
@@ -2060,6 +2087,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
             // notify, the written bucket file is redundant.
             lock.unlock();
             CleanupOrphanedBucket(bucket_id, disk_index);
+            InvalidatePhysicalUsage(disk_index);
             return bucket_id;
         }
 
@@ -2117,6 +2145,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
                 return tl::make_unexpected(error_code);
             }
             RollbackCommittedBucket(bucket_id, committed_keys, disk_index);
+            InvalidatePhysicalUsage(disk_index);
             return tl::make_unexpected(error_code);
         }
     }
@@ -2462,6 +2491,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
             disk.total_size = 0;
             disk.pending_write_size = 0;
             disk.pending_eviction_size = 0;
+            disk.pending_physical_writes.clear();
             disk.fifo_index.clear();
             disk.lru_index.clear();
             disk.cached_disk_bytes = -1;
@@ -2538,6 +2568,22 @@ tl::expected<void, ErrorCode> BucketStorageBackend::Init() {
              ++disk_index) {
             auto& disk = disks_[disk_index];
             const std::string& disk_path = disk_paths_[disk_index];
+            if (bucket_backend_config_.max_physical_bytes > 0 &&
+                bucket_backend_config_.eviction_policy !=
+                    BucketEvictionPolicy::NONE) {
+                struct statvfs space{};
+                if (::statvfs(disk_path.c_str(), &space) != 0) {
+                    LOG(ERROR) << "Cannot read allocation size for "
+                               << disk_path << ErrnoSuffix(errno);
+                    return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+                }
+                disk.physical_block_size =
+                    space.f_frsize != 0 ? space.f_frsize : space.f_bsize;
+                if (disk.physical_block_size == 0) {
+                    LOG(ERROR) << "Zero allocation size for " << disk_path;
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+            }
             // Bucket paths are relative to this directory, whose lock we
             // hold. Subdirectories may belong to other clients; do not
             // recover them.
@@ -2899,6 +2945,27 @@ tl::expected<bool, ErrorCode> BucketStorageBackend::IsEnableOffloading() {
         store_metadata.total_size + bucket_backend_config_.bucket_size_limit <=
             file_storage_config_.total_size_limit;
     return enable_offloading;
+}
+
+bool BucketStorageBackend::IsOffloadRetryBlocked(size_t min_payload_size) {
+    if (bucket_backend_config_.eviction_policy != BucketEvictionPolicy::NONE) {
+        return false;
+    }
+    {
+        SharedMutexLocker lock(&mutex_, shared_lock);
+        for (const auto& disk : disks_) {
+            if (disk.max_total_size <= 0) return false;
+            // Reservations can drain independently of this retry.
+            const auto remaining = disk.max_total_size - disk.total_size;
+            if (remaining >= 0 &&
+                static_cast<uint64_t>(remaining) >= min_payload_size) {
+                return false;
+            }
+        }
+    }
+    // Let the regular write path handle node-wide admission errors.
+    auto enabled = IsEnableOffloading();
+    return enabled && *enabled;
 }
 
 tl::expected<void, ErrorCode> BucketStorageBackend::ScanMeta(
@@ -3335,7 +3402,8 @@ BucketStorageBackend::BuildAlignedDirectBucket(
 
 tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
-    std::vector<iovec>& iovs, int disk_index, const StreamWriter* writer) {
+    std::vector<iovec>& iovs, int disk_index, const StreamWriter* writer,
+    std::string& serialized_metadata) {
     namespace fs = std::filesystem;
     auto bucket_data_path_res = GetBucketDataPath(bucket_id, disk_index);
     if (!bucket_data_path_res) {
@@ -3530,8 +3598,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         file_cache_.erase(bucket_data_path);
     }
 
-    auto store_bucket_metadata_result =
-        StoreBucketMetadata(bucket_id, bucket_metadata, disk_index);
+    auto store_bucket_metadata_result = StoreBucketMetadata(
+        bucket_id, bucket_metadata, disk_index, serialized_metadata);
     if (!store_bucket_metadata_result) {
         LOG(ERROR) << "Failed to store bucket metadata, error: "
                    << store_bucket_metadata_result.error();
@@ -3825,6 +3893,10 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
                 bucket_backend_config_.disk_scan_cache_ms)) {
         return disk.cached_disk_bytes;
     }
+    disk.cached_disk_bytes = -1;
+    for (auto& [_, write] : disk.pending_physical_writes) {
+        write.scanned_bytes = 0;
+    }
     int64_t total = 0;
     std::error_code ec;
     // Physical usage includes the whole subtree (du/kubelet accounting), even
@@ -3856,7 +3928,25 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
         // file concurrently deleted during eviction) is skipped best-effort:
         // that only under-counts by ~one file and avoids spurious fail-closed.
         if (::stat(it->path().c_str(), &st) == 0) {
-            total += static_cast<int64_t>(st.st_blocks) * 512;
+            const auto bytes = static_cast<int64_t>(st.st_blocks) * 512;
+            total += bytes;
+            if (disk.pending_physical_writes.empty() || it.depth() != 0 ||
+                !S_ISREG(st.st_mode)) {
+                continue;
+            }
+            const auto extension = it->path().extension();
+            if (extension != BUCKET_DATA_FILE_SUFFIX &&
+                extension != BUCKET_METADATA_FILE_SUFFIX) {
+                continue;
+            }
+            auto pending =
+                disk.pending_physical_writes.find(it->path().stem().string());
+            if (pending != disk.pending_physical_writes.end()) {
+                std::error_code symlink_error;
+                if (!it->is_symlink(symlink_error) && !symlink_error) {
+                    pending->second.scanned_bytes += bytes;
+                }
+            }
         }
     }
     disk.cached_disk_bytes = total;
@@ -3867,7 +3957,7 @@ int64_t BucketStorageBackend::ActualDiskBytesUsedLocked(int disk_index) const {
 tl::expected<BucketStorageBackend::PendingEviction, ErrorCode>
 BucketStorageBackend::PrepareEviction(
     int64_t required_size, const std::vector<std::string>& write_keys,
-    int disk_hint) {
+    int disk_hint, std::optional<PendingBucketFiles> files) {
     PendingEviction result;
     SharedMutexLocker lock(&mutex_);
 
@@ -3932,6 +4022,24 @@ BucketStorageBackend::PrepareEviction(
                     return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
                 }
             }
+            if (files) {
+                const auto block = disk.physical_block_size;
+                // The data and protobuf metadata occupy separate files.
+                const auto allocated = [block](uint64_t length) {
+                    return length + (block - length % block) % block;
+                };
+                const auto reserved = allocated(files->data_bytes) +
+                                      allocated(files->metadata_bytes);
+                if (reserved > static_cast<uint64_t>(
+                                   bucket_backend_config_.max_physical_bytes)) {
+                    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_DISK);
+                }
+                result.write_bucket_id = files->id;
+                disk.pending_physical_writes.emplace(
+                    std::to_string(files->id),
+                    DiskState::PendingPhysicalWrite{
+                        static_cast<int64_t>(reserved)});
+            }
             result.write_size = required_size;
             disk.pending_write_size += required_size;
             pending_write_keys_.insert(result.write_keys.begin(),
@@ -3986,27 +4094,23 @@ BucketStorageBackend::PrepareEviction(
     uint64_t accumulated_freed_space = 0;
     const int64_t synthetic_required_size =
         write_keys.empty() ? required_size : 0;
-    // Include every reserved write on this disk, not only this caller.
-    const int64_t incoming_physical_size = disk.pending_write_size;
-
-    // Ground-truth physical usage of the offload directory (cached),
-    // snapshotted once. As buckets are selected for eviction their files get
-    // deleted in the later FinalizeEviction, so (physical_used_start -
-    // accumulated_freed_space) projects the physical bytes that will remain
-    // after this round.
-    const int64_t physical_used_start =
-        bucket_backend_config_.max_physical_bytes > 0
-            ? ActualDiskBytesUsedLocked(disk_index)
-            : 0;
+    const auto physical_cap = bucket_backend_config_.max_physical_bytes;
+    const auto physical_used_start =
+        physical_cap > 0 ? ActualDiskBytesUsedLocked(disk_index) : 0;
+    auto projected = static_cast<uint64_t>(physical_used_start);
+    for (const auto& [_, write] : disk.pending_physical_writes) {
+        projected += static_cast<uint64_t>(write.reserved_bytes);
+        if (disk.cached_disk_bytes >= 0) {
+            projected -= std::min(write.reserved_bytes, write.scanned_bytes);
+        }
+    }
     // True when the projected physical usage after this round — real disk usage
     // minus what we free here, plus the incoming write — would still exceed the
     // physical cap. Shared by the in-loop "keep evicting" test and the
     // post-loop "reject the write" test.
     const auto phys_over_cap = [&](uint64_t freed) {
-        return bucket_backend_config_.max_physical_bytes > 0 &&
-               physical_used_start + incoming_physical_size -
-                       static_cast<int64_t>(freed) >
-                   bucket_backend_config_.max_physical_bytes;
+        return physical_cap > 0 && projected > freed &&
+               projected - freed > static_cast<uint64_t>(physical_cap);
     };
 
     const int64_t quota_limit = disk.max_total_size;
@@ -4173,17 +4277,50 @@ void BucketStorageBackend::ReleasePreparedWrite(
     }
 
     SharedMutexLocker lock(&mutex_);
-    ReleasePreparedWriteLocked(pending);
+    ReleasePreparedWriteLocked(pending, -1);
+}
+
+int64_t BucketStorageBackend::ReadBucketPhysicalBytes(int64_t bucket_id,
+                                                      int disk_index) const {
+    auto data_path = GetBucketDataPath(bucket_id, disk_index);
+    auto meta_path = GetBucketMetadataPath(bucket_id, disk_index);
+    struct stat data;
+    struct stat meta;
+    if (!data_path || !meta_path || ::stat(data_path->c_str(), &data) != 0 ||
+        ::stat(meta_path->c_str(), &meta) != 0) {
+        return -1;
+    }
+    return static_cast<int64_t>(data.st_blocks + meta.st_blocks) * 512;
+}
+
+void BucketStorageBackend::InvalidatePhysicalUsage(int disk_index) {
+    if (bucket_backend_config_.max_physical_bytes <= 0) return;
+    SharedMutexLocker lock(&mutex_);
+    disks_[disk_index].cached_disk_bytes = -1;
 }
 
 void BucketStorageBackend::ReleasePreparedWriteLocked(
-    const PendingEviction& pending) {
+    const PendingEviction& pending, std::optional<int64_t> written_bytes) {
     if (pending.write_size == 0) {
         return;
     }
     auto& disk = disks_[pending.disk_index];
     CHECK_GE(disk.pending_write_size, pending.write_size);
     disk.pending_write_size -= pending.write_size;
+    if (pending.write_bucket_id >= 0) {
+        auto write = disk.pending_physical_writes.extract(
+            std::to_string(pending.write_bucket_id));
+        if (written_bytes && disk.cached_disk_bytes >= 0) {
+            // Credit completed bytes the scan did not see. A failed write
+            // may have deleted files the scan already counted.
+            disk.cached_disk_bytes =
+                *written_bytes < 0 || write.empty()
+                    ? -1
+                    : disk.cached_disk_bytes +
+                          std::max<int64_t>(
+                              0, *written_bytes - write.mapped().scanned_bytes);
+        }
+    }
     for (const auto& key : pending.write_keys) {
         pending_write_keys_.erase(key);
     }
@@ -4462,6 +4599,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::DeleteBucket(
         }
     }
 
+    InvalidatePhysicalUsage(delete_disk);
     LOG(INFO) << "DeleteBucket: successfully deleted bucket_id=" << bucket_id
               << ", keys_removed=" << keys_to_remove.size();
     return {};
@@ -4540,10 +4678,6 @@ size_t BucketStorageBackend::RemoveDeadBuckets(
     }
     if (deleted != 0) {
         LOG(INFO) << "RemoveDeadBuckets: deleted_buckets=" << deleted;
-        SharedMutexLocker lock(&mutex_);
-        for (auto& disk : disks_) {
-            disk.cached_disk_bytes = -1;
-        }
     }
     return deleted;
 }
@@ -4593,7 +4727,8 @@ void BucketStorageBackend::RemoveAll() {
 }
 
 tl::expected<void, ErrorCode> BucketStorageBackend::StoreBucketMetadata(
-    int64_t id, std::shared_ptr<BucketMetadata> metadata, int disk_index) {
+    int64_t id, std::shared_ptr<BucketMetadata> metadata, int disk_index,
+    std::string& serialized_metadata) {
     auto meta_path_res = GetBucketMetadataPath(id, disk_index);
     if (!meta_path_res) {
         LOG(ERROR) << "Failed to get bucket metadata path, bucket_id=" << id;
@@ -4606,22 +4741,24 @@ tl::expected<void, ErrorCode> BucketStorageBackend::StoreBucketMetadata(
         return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
     }
     auto file = std::move(open_file_result.value());
-    std::string str;
-    struct_pb::to_pb(*metadata, str);
-    auto write_result = file->write(str, str.size());
+    if (serialized_metadata.empty()) {
+        struct_pb::to_pb(*metadata, serialized_metadata);
+    }
+    auto write_result =
+        file->write(serialized_metadata, serialized_metadata.size());
     if (!write_result) {
         NotifyDiskError(file->sys_errno(), "write");
         LOG(ERROR) << "Write failed for: " << meta_path
                    << ", error: " << write_result.error();
         return tl::make_unexpected(write_result.error());
     }
-    if (write_result.value() != str.size()) {
+    if (write_result.value() != serialized_metadata.size()) {
         LOG(ERROR) << "Write size mismatch for: " << meta_path
-                   << ", expected: " << str.size()
+                   << ", expected: " << serialized_metadata.size()
                    << ", got: " << write_result.value();
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
-    metadata->meta_size = str.size();
+    metadata->meta_size = serialized_metadata.size();
     return {};
 }
 
