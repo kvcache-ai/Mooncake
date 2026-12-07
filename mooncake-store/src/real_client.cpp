@@ -227,6 +227,62 @@ void RealClient::StopOffloadVerifyPool() {
     }
 }
 
+tl::expected<void, ErrorCode>
+RealClient::InitFileStorageAndOpenOffloadAdmission(
+    std::chrono::milliseconds drain_log_interval) {
+    auto rollback_failed_init = [this, drain_log_interval]() {
+        offload_rpc_drain_.set_admitting(false);
+        // Drain all in-flight offload RPCs to 0 before stopping and destroying
+        // offload_rpc_server_: worker continuations resume via
+        // RescheduleOnExecutor{rpc_exec}, and StopOffload*Pool() below joins
+        // those same worker threads anyway.
+        while (!offload_rpc_drain_.drain_for(drain_log_interval)) {
+            LOG(WARNING) << "Waiting for in-flight offload RPCs to drain "
+                            "after failed FileStorage init";
+        }
+        if (offload_rpc_server_) {
+            offload_rpc_server_->stop();
+            offload_rpc_server_.reset();
+        }
+        StopOffloadReadPool();
+        StopOffloadVerifyPool();
+        if (file_storage_) {
+            auto shutdown_result = file_storage_->Shutdown();
+            if (!shutdown_result) {
+                storage_shutdown_error_ = shutdown_result.error();
+            }
+            file_storage_.reset();
+        }
+        this->local_rpc_addr.clear();
+        this->offload_rpc_port_ = 0;
+    };
+
+    // Open RPC admission inside FileStorage::Init() right after staging memory
+    // registration, backend initialization, and local disk mounting succeed,
+    // immediately before ScanMeta() publishes local_rpc_addr to Master so
+    // warm-restart readers never hit a closed gate.
+    tl::expected<void, ErrorCode> init_result;
+    try {
+        init_result = file_storage_->Init(
+            [this] { offload_rpc_drain_.set_admitting(true); });
+    } catch (const std::exception &e) {
+        LOG(ERROR) << "FileStorage::Init threw exception: " << e.what();
+        rollback_failed_init();
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    } catch (...) {
+        LOG(ERROR) << "FileStorage::Init threw unknown exception";
+        rollback_failed_init();
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    if (!init_result) {
+        LOG(ERROR) << "file storage init failed with error: "
+                   << init_result.error();
+        rollback_failed_init();
+        return init_result;
+    }
+    return {};
+}
+
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
 
@@ -1803,8 +1859,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     }
     if (enable_ssd_offload && start_offload_rpc_server) {
         // Start RPC server for offload operations (batch_get / release_buffer).
-        // Admission remains closed via ScopedSetupAdmissionRestore until
-        // FileStorage::Init() and prefetcher initialization complete.
+        // Admission was closed at setup_internal() entry and reopens inside
+        // FileStorage::Init() right before ScanMeta() publishes local_rpc_addr.
         // Use port 0 to let the OS auto-allocate an available port.
         offload_rpc_server_ =
             std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "0.0.0.0");
@@ -1862,32 +1918,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             this->offload_rpc_port_ = 0;
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }
-        // Open RPC admission inside FileStorage::Init() right after staging
-        // memory registration, backend initialization, and local disk mounting
-        // succeed, immediately before ScanMeta() publishes local_rpc_addr to
-        // Master so warm-restart readers never hit a closed gate.
-        auto init_result = file_storage_->Init(
-            [this] { offload_rpc_drain_.set_admitting(true); });
+        auto init_result = InitFileStorageAndOpenOffloadAdmission();
         if (!init_result) {
-            LOG(ERROR) << "file storage init failed with error: "
-                       << init_result.error();
-            if (!offload_rpc_drain_.drain_for(std::chrono::seconds(5))) {
-                LOG(ERROR) << "Timed out waiting for in-flight offload RPCs "
-                              "after failed FileStorage init";
-            }
-            if (offload_rpc_server_) {
-                offload_rpc_server_->stop();
-                offload_rpc_server_.reset();
-            }
-            StopOffloadReadPool();
-            StopOffloadVerifyPool();
-            auto shutdown_result = file_storage_->Shutdown();
-            if (!shutdown_result) {
-                storage_shutdown_error_ = shutdown_result.error();
-            }
-            file_storage_.reset();
-            this->local_rpc_addr.clear();
-            this->offload_rpc_port_ = 0;
             return init_result;
         }
     } else {

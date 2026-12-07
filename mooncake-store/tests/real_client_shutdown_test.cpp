@@ -78,6 +78,13 @@ class RealClientShutdownTestPeer {
         return c.offload_verify_pool_ != nullptr;
     }
     static void StopOffloadReadPool(RealClient& c) { c.StopOffloadReadPool(); }
+    static void SetAdmitting(RealClient& c, bool admitting) {
+        c.offload_rpc_drain_.set_admitting(admitting);
+    }
+    static tl::expected<void, ErrorCode> InitFileStorageForTest(
+        RealClient& c, std::chrono::milliseconds drain_log_interval) {
+        return c.InitFileStorageAndOpenOffloadAdmission(drain_log_interval);
+    }
     static coro_rpc::coro_rpc_server* OffloadServerPtr(RealClient& c) {
         return c.offload_rpc_server_.get();
     }
@@ -726,25 +733,26 @@ TEST_F(RealClientShutdownTest, StopOffloadReadPoolDrainsQueuedTasks) {
     // before StopOffloadReadPool() runs (with zero concurrent access to
     // read_pool).
     using BatchGetRes = tl::expected<BatchGetOffloadObjectResponse, ErrorCode>;
-    std::array<std::promise<BatchGetRes>, 4> promises;
+    auto promises =
+        std::make_shared<std::array<std::promise<BatchGetRes>, 4>>();
     std::array<std::future<BatchGetRes>, 4> futures{
-        promises[0].get_future(), promises[1].get_future(),
-        promises[2].get_future(), promises[3].get_future()};
+        (*promises)[0].get_future(), (*promises)[1].get_future(),
+        (*promises)[2].get_future(), (*promises)[3].get_future()};
     std::array<async_simple::coro::Lazy<BatchGetRes>, 4> lazies{
         client->batch_get_offload_object(call_keys[0], call_sizes[0]),
         client->batch_get_offload_object(call_keys[1], call_sizes[1]),
         client->batch_get_offload_object(call_keys[2], call_sizes[2]),
         client->batch_get_offload_object(call_keys[3], call_sizes[3])};
 
-    lazies[0].start([&promises](async_simple::Try<BatchGetRes> t) {
-        promises[0].set_value(std::move(t.value()));
+    lazies[0].start([promises](async_simple::Try<BatchGetRes> t) {
+        (*promises)[0].set_value(std::move(t.value()));
     });
     ASSERT_EQ(backend->first_entered.get_future().wait_for(5s),
               std::future_status::ready);
 
     for (size_t i = 1; i < 4; ++i) {
-        lazies[i].start([&promises, i](async_simple::Try<BatchGetRes> t) {
-            promises[i].set_value(std::move(t.value()));
+        lazies[i].start([promises, i](async_simple::Try<BatchGetRes> t) {
+            (*promises)[i].set_value(std::move(t.value()));
         });
     }
 
@@ -1004,8 +1012,8 @@ TEST(RealClientOffloadSetupRollbackTest,
     // 1) Pre-server Validate() failure (non-directory ssd_offload_path) AND
     // post-server FileStorage ctor failures (BucketBackendConfig::Validate()
     // std::invalid_argument + CreateStorageBackend std::runtime_error) all
-    // clean up offload_rpc_server_, restore admission, clear local_rpc_addr,
-    // and allow subsequent valid setup on the same RealClient.
+    // clean up offload_rpc_server_, keep admission closed, clear
+    // local_rpc_addr, and allow subsequent valid setup on the same RealClient.
     client_a = RealClient::create();
     const std::string host_a = "127.0.0.1";
     EXPECT_EQ(client_a->setup_real(
@@ -1083,11 +1091,44 @@ TEST(RealClientOffloadSetupRollbackTest,
     auto inflight = RealClientShutdownTestPeer::Enter(*client_a);
     EXPECT_TRUE(inflight->ok());
     inflight.reset();
+    {
+        // Populate a single bucket with 2 keys so a subsequent warm-restart
+        // setup_real with MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT=1
+        // fails inside ScanMeta() *after* on_ready_for_rpc() opened admission.
+        auto seeded_backend = FileStorageShutdownTestPeer::Backend(
+            *RealClientShutdownTestPeer::FileStoragePtr(*client_a));
+        const TenantId tenant("default");
+        std::string p0 = "seed-0";
+        std::string p1 = "seed-1";
+        ASSERT_TRUE(seeded_backend->BatchOffload(
+            {{tenant.MakeScopedKey("scan-fail-k0"), {{p0.data(), p0.size()}}},
+             {tenant.MakeScopedKey("scan-fail-k1"), {{p1.data(), p1.size()}}}},
+            nullptr));
+    }
     EXPECT_EQ(client_a->tearDownAll(), 0);
+
+    {
+        ScopedTestEnvVar small_scan_limit(
+            "MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT", "1");
+        EXPECT_EQ(
+            client_a->setup_real(
+                host_a, "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                "tcp", "", offload_master.master_address(), nullptr, "",
+                /*enable_ssd_offload=*/true, valid_ssd_dir.string()),
+            toInt(ErrorCode::KEYS_EXCEED_BUCKET_LIMIT));
+        EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*client_a),
+                  nullptr);
+        EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*client_a),
+                  nullptr);
+        EXPECT_TRUE(
+            RealClientShutdownTestPeer::LocalRpcAddr(*client_a).empty());
+        EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client_a)->ok());
+        EXPECT_EQ(client_a->tearDownAll(), 0);
+    }
 
     // 2) Failed FileStorage::Init() (UNABLE_OFFLOAD against a master with
     // offload disabled) drains/stops offload_rpc_server_, shuts down
-    // FileStorage, and clears local_rpc_addr cleanly.
+    // FileStorage, keeps admission closed, and clears local_rpc_addr cleanly.
     ASSERT_TRUE(no_offload_master.Start(
         InProcMasterConfigBuilder().set_enable_offload(false).build()));
     client_b = RealClient::create();
@@ -1100,7 +1141,317 @@ TEST(RealClientOffloadSetupRollbackTest,
     EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*client_b), nullptr);
     EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*client_b), nullptr);
     EXPECT_TRUE(RealClientShutdownTestPeer::LocalRpcAddr(*client_b).empty());
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client_b)->ok());
     EXPECT_EQ(client_b->tearDownAll(), 0);
+}
+
+class BlockingScanMetaBackend final : public BucketStorageBackend {
+   public:
+    BlockingScanMetaBackend(const FileStorageConfig& config,
+                            std::string live_key, std::string live_payload,
+                            std::string slow_key, std::string slow_payload,
+                            std::shared_future<void> release_scan,
+                            std::shared_future<void> release_slow_read)
+        : BucketStorageBackend(config, BucketBackendConfig{}),
+          live_key_(std::move(live_key)),
+          live_payload_(std::move(live_payload)),
+          slow_key_(std::move(slow_key)),
+          slow_payload_(std::move(slow_payload)),
+          release_scan_(std::move(release_scan)),
+          release_slow_read_(std::move(release_slow_read)) {}
+
+    tl::expected<void, ErrorCode> Init() override {
+        auto res = BucketStorageBackend::Init();
+        if (!res) return res;
+        if (!live_key_.empty()) {
+            auto offload_res = BucketStorageBackend::BatchOffload(
+                {{live_key_, {{live_payload_.data(), live_payload_.size()}}},
+                 {slow_key_, {{slow_payload_.data(), slow_payload_.size()}}}},
+                nullptr);
+            if (!offload_res) return tl::unexpected(offload_res.error());
+        }
+        return {};
+    }
+
+    tl::expected<void, ErrorCode> ScanMeta(
+        const std::function<ErrorCode(
+            const std::vector<std::string>& keys,
+            std::vector<StorageObjectMetadata>& metadatas)>&) override {
+        if (on_scan_hook) on_scan_hook();
+        std::call_once(scan_once_, [&] { scan_entered.set_value(); });
+        release_scan_.wait();
+        if (throw_on_scan.load(std::memory_order_acquire)) {
+            throw std::runtime_error("simulated ScanMeta exception");
+        }
+        return scan_result;
+    }
+
+    tl::expected<void, ErrorCode> BatchLoad(
+        std::unordered_map<std::string, Slice>& batched_slices) override {
+        if (batched_slices.find(slow_key_) != batched_slices.end()) {
+            std::call_once(slow_once_, [&] { slow_read_entered.set_value(); });
+            release_slow_read_.wait();
+        }
+        return BucketStorageBackend::BatchLoad(batched_slices);
+    }
+
+    std::promise<void> scan_entered;
+    std::promise<void> slow_read_entered;
+    std::function<void()> on_scan_hook;
+    std::atomic<bool> throw_on_scan{false};
+    tl::expected<void, ErrorCode> scan_result{
+        tl::unexpected(ErrorCode::RPC_FAIL)};
+
+   private:
+    std::string live_key_;
+    std::string live_payload_;
+    std::string slow_key_;
+    std::string slow_payload_;
+    std::shared_future<void> release_scan_;
+    std::shared_future<void> release_slow_read_;
+    std::once_flag scan_once_;
+    std::once_flag slow_once_;
+};
+
+TEST(
+    RealClientOffloadSetupRollbackTest,
+    LiveScanMetaAdmitsRpcAndPostAdmissionFailureDrainsPastTickAndCatchesThrow) {
+    ScopedTestEnvVar local_buf("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                               "2097152");
+    ScopedTestEnvVar read_threads("MOONCAKE_OFFLOAD_READ_IO_THREADS", "2");
+
+    const auto base_dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_live_scanmeta_" + std::to_string(::getpid()) + "_" +
+         std::to_string(getFreeTcpPort()));
+    const auto dir_case1 = base_dir / "case1";
+    const auto dir_case2 = base_dir / "case2";
+    std::filesystem::create_directories(dir_case1);
+    std::filesystem::create_directories(dir_case2);
+
+    testing::InProcMaster offload_master;
+    std::shared_ptr<RealClient> c;
+    std::promise<void> release_scan_p1;
+    std::promise<void> release_slow_p1;
+    bool scan_p1_released = false;
+    bool slow_p1_released = false;
+    std::future<tl::expected<void, ErrorCode>> init_future;
+    std::future<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>
+        slow_rpc_future;
+
+    struct ScopedCleanup {
+        std::promise<void>& scan_p;
+        bool& scan_released;
+        std::promise<void>& slow_p;
+        bool& slow_released;
+        std::future<tl::expected<void, ErrorCode>>& init_f;
+        std::future<tl::expected<BatchGetOffloadObjectResponse, ErrorCode>>&
+            slow_f;
+        std::shared_ptr<RealClient>& client;
+        testing::InProcMaster& master;
+        const std::filesystem::path& dir;
+        ~ScopedCleanup() {
+            if (!scan_released) {
+                scan_released = true;
+                scan_p.set_value();
+            }
+            if (!slow_released) {
+                slow_released = true;
+                slow_p.set_value();
+            }
+            if (slow_f.valid()) slow_f.wait();
+            if (init_f.valid()) init_f.wait();
+            if (client) (void)client->tearDownAll();
+            master.Stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{release_scan_p1,
+              scan_p1_released,
+              release_slow_p1,
+              slow_p1_released,
+              init_future,
+              slow_rpc_future,
+              c,
+              offload_master,
+              base_dir};
+
+    ASSERT_TRUE(offload_master.Start(
+        InProcMasterConfigBuilder().set_enable_offload(true).build()));
+    c = RealClient::create();
+    ASSERT_EQ(c->setup_real("127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024,
+                            16 * 1024 * 1024, "tcp", "",
+                            offload_master.master_address(), nullptr, "",
+                            /*enable_ssd_offload=*/false),
+              0);
+
+    // Case 1: Live ScanMeta window admits TCP offload RPCs, and post-admission
+    // ScanMeta failure drains in-flight RPCs across multiple drain_for ticks
+    // before stopping offload_rpc_server_ (preventing rpc_exec UAF).
+    RealClientShutdownTestPeer::SetAdmitting(*c, false);
+    c->offload_rpc_server_ =
+        std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "127.0.0.1");
+    c->offload_rpc_server_
+        ->register_handler<&RealClient::batch_get_offload_object>(c.get());
+    c->offload_rpc_server_
+        ->register_handler<&RealClient::release_offload_buffer>(c.get());
+    c->offload_rpc_server_->async_start();
+    ASSERT_FALSE(c->offload_rpc_server_->get_errc());
+    const auto port1 = c->offload_rpc_server_->port();
+    RealClientShutdownTestPeer::SetLocalRpcAddr(
+        *c, "127.0.0.1:" + std::to_string(port1));
+
+    FileStorageConfig cfg1 = FileStorageConfig::FromEnvironment();
+    cfg1.storage_filepath = dir_case1.string();
+    cfg1.local_buffer_size = 2 * 1024 * 1024;
+    c->file_storage_ =
+        std::make_shared<FileStorage>(cfg1, c->client_, c->local_rpc_addr);
+
+    const TenantId tenant(c->client_->tenant_id());
+    const std::string live_key = tenant.MakeScopedKey("live-scan-key");
+    const std::string live_payload = "readable-during-active-scanmeta";
+    const std::string slow_key = tenant.MakeScopedKey("slow-scan-key");
+    const std::string slow_payload = "drains-across-multiple-ticks";
+    auto backend1 = std::make_shared<BlockingScanMetaBackend>(
+        cfg1, live_key, live_payload, slow_key, slow_payload,
+        release_scan_p1.get_future().share(),
+        release_slow_p1.get_future().share());
+    FileStorageShutdownTestPeer::SetBackend(*c->file_storage_, backend1);
+
+    // Before FileStorage::Init() opens admission, TCP RPCs must be rejected.
+    {
+        coro_rpc::coro_rpc_client pre_client;
+        ASSERT_FALSE(async_simple::coro::syncAwait(
+            pre_client.connect("127.0.0.1", std::to_string(port1))));
+        auto pre_rpc = async_simple::coro::syncAwait(
+            pre_client.call<&RealClient::batch_get_offload_object>(
+                std::vector<std::string>{live_key},
+                std::vector<int64_t>{
+                    static_cast<int64_t>(live_payload.size())}));
+        ASSERT_TRUE(pre_rpc.has_value());
+        EXPECT_FALSE(pre_rpc->has_value());
+    }
+
+    init_future = std::async(std::launch::async, [&] {
+        return RealClientShutdownTestPeer::InitFileStorageForTest(*c, 40ms);
+    });
+    ASSERT_EQ(backend1->scan_entered.get_future().wait_for(5s),
+              std::future_status::ready);
+
+    // While ScanMeta() is actively blocked, a real TCP offload read must be
+    // admitted and return the expected payload bytes.
+    {
+        coro_rpc::coro_rpc_client live_client;
+        ASSERT_FALSE(async_simple::coro::syncAwait(
+            live_client.connect("127.0.0.1", std::to_string(port1))));
+        auto live_rpc = async_simple::coro::syncAwait(
+            live_client.call<&RealClient::batch_get_offload_object>(
+                std::vector<std::string>{live_key},
+                std::vector<int64_t>{
+                    static_cast<int64_t>(live_payload.size())}));
+        ASSERT_TRUE(live_rpc.has_value());
+        ASSERT_TRUE(live_rpc->has_value()) << live_rpc->error();
+        ASSERT_EQ((*live_rpc)->pointers.size(), 1u);
+        EXPECT_EQ(
+            std::memcmp(reinterpret_cast<const void*>((*live_rpc)->pointers[0]),
+                        live_payload.data(), live_payload.size()),
+            0);
+        auto rel = async_simple::coro::syncAwait(
+            live_client.call<&RealClient::release_offload_buffer>(
+                (*live_rpc)->batch_id));
+        ASSERT_TRUE(rel.has_value());
+        EXPECT_TRUE(rel.value());
+    }
+    EXPECT_EQ(init_future.wait_for(0ms), std::future_status::timeout);
+
+    // Start an in-flight TCP read that blocks inside offload_read_pool_, then
+    // fail ScanMeta() and verify rollback waits across multiple 40ms drain_for
+    // ticks without destroying offload_rpc_server_ / rpc_exec prematurely.
+    slow_rpc_future = std::async(
+        std::launch::async,
+        [&]() -> tl::expected<BatchGetOffloadObjectResponse, ErrorCode> {
+            coro_rpc::coro_rpc_client slow_client;
+            auto conn = async_simple::coro::syncAwait(
+                slow_client.connect("127.0.0.1", std::to_string(port1)));
+            if (conn) return tl::unexpected(ErrorCode::RPC_FAIL);
+            auto rpc = async_simple::coro::syncAwait(
+                slow_client.call<&RealClient::batch_get_offload_object>(
+                    std::vector<std::string>{slow_key},
+                    std::vector<int64_t>{
+                        static_cast<int64_t>(slow_payload.size())}));
+            if (!rpc.has_value()) return tl::unexpected(ErrorCode::RPC_FAIL);
+            return *rpc;
+        });
+    ASSERT_EQ(backend1->slow_read_entered.get_future().wait_for(5s),
+              std::future_status::ready);
+
+    scan_p1_released = true;
+    release_scan_p1.set_value();
+
+    // Rollback must still be waiting after >3 drain_log_interval (40ms) ticks.
+    EXPECT_EQ(init_future.wait_for(150ms), std::future_status::timeout);
+
+    slow_p1_released = true;
+    release_slow_p1.set_value();
+
+    ASSERT_EQ(slow_rpc_future.wait_for(5s), std::future_status::ready);
+    auto slow_res = slow_rpc_future.get();
+    ASSERT_TRUE(slow_res.has_value()) << slow_res.error();
+    ASSERT_EQ(slow_res->pointers.size(), 1u);
+
+    ASSERT_EQ(init_future.wait_for(5s), std::future_status::ready);
+    auto init_res1 = init_future.get();
+    ASSERT_FALSE(init_res1.has_value());
+    EXPECT_EQ(init_res1.error(), ErrorCode::RPC_FAIL);
+    EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*c), nullptr);
+    EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*c), nullptr);
+    EXPECT_TRUE(RealClientShutdownTestPeer::LocalRpcAddr(*c).empty());
+    EXPECT_FALSE(RealClientShutdownTestPeer::HasOffloadReadPool(*c));
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*c)->ok());
+    backend1.reset();
+
+    // Case 2: An exception thrown inside FileStorage::Init() after
+    // on_ready_for_rpc() opened admission is caught, converted to
+    // INTERNAL_ERROR, closes admission, and tears down offload_rpc_server_ and
+    // FileStorage cleanly.
+    std::promise<void> release_scan_p2;
+    release_scan_p2.set_value();
+    std::promise<void> release_slow_p2;
+    release_slow_p2.set_value();
+
+    c->offload_rpc_server_ =
+        std::make_unique<coro_rpc::coro_rpc_server>(1, 0, "127.0.0.1");
+    c->offload_rpc_server_
+        ->register_handler<&RealClient::batch_get_offload_object>(c.get());
+    c->offload_rpc_server_->async_start();
+    ASSERT_FALSE(c->offload_rpc_server_->get_errc());
+    RealClientShutdownTestPeer::SetLocalRpcAddr(
+        *c, "127.0.0.1:" + std::to_string(c->offload_rpc_server_->port()));
+
+    FileStorageConfig cfg2 = FileStorageConfig::FromEnvironment();
+    cfg2.storage_filepath = dir_case2.string();
+    cfg2.local_buffer_size = 2 * 1024 * 1024;
+    c->file_storage_ =
+        std::make_shared<FileStorage>(cfg2, c->client_, c->local_rpc_addr);
+    auto backend2 = std::make_shared<BlockingScanMetaBackend>(
+        cfg2, "", "", "", "", release_scan_p2.get_future().share(),
+        release_slow_p2.get_future().share());
+    bool admission_open_in_scan = false;
+    backend2->on_scan_hook = [&] {
+        admission_open_in_scan = RealClientShutdownTestPeer::Enter(*c)->ok();
+    };
+    backend2->throw_on_scan.store(true, std::memory_order_release);
+    FileStorageShutdownTestPeer::SetBackend(*c->file_storage_, backend2);
+
+    auto init_res2 =
+        RealClientShutdownTestPeer::InitFileStorageForTest(*c, 40ms);
+    EXPECT_TRUE(admission_open_in_scan);
+    ASSERT_FALSE(init_res2.has_value());
+    EXPECT_EQ(init_res2.error(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(RealClientShutdownTestPeer::OffloadServerPtr(*c), nullptr);
+    EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*c), nullptr);
+    EXPECT_TRUE(RealClientShutdownTestPeer::LocalRpcAddr(*c).empty());
+    EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*c)->ok());
 }
 
 TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {

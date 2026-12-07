@@ -118,6 +118,16 @@ TEST(RpcDrainGuardTest, SetAdmittingTogglesAdmissionAndPreventsStoreLoadMiss) {
                                                      std::memory_order_seq_cst);
         }
     });
+    struct CallerJoinGuard {
+        std::atomic<bool>& stop_flag;
+        std::thread& thread;
+        ~CallerJoinGuard() {
+            stop_flag.store(true, std::memory_order_relaxed);
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } caller_guard{stop, caller};
 
     for (int i = 0; i < 400; ++i) {
         ASSERT_TRUE(guard.drain_for(std::chrono::seconds(5)));

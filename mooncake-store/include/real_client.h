@@ -1455,6 +1455,8 @@ class RealClient : public PyClient {
     OffloadReadThreadPool *GetOrCreateOffloadVerifyPool();
     void StopOffloadReadPool();
     void StopOffloadVerifyPool();
+    tl::expected<void, ErrorCode> InitFileStorageAndOpenOffloadAdmission(
+        std::chrono::milliseconds drain_log_interval = std::chrono::seconds(5));
 
     std::mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
