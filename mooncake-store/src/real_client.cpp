@@ -232,12 +232,27 @@ RealClient::InitFileStorageAndOpenOffloadAdmission(
     std::chrono::milliseconds drain_log_interval) {
     auto rollback_failed_init = [this, drain_log_interval]() {
         offload_rpc_drain_.set_admitting(false);
-        // Drain all in-flight offload RPCs to 0 before stopping and destroying
-        // offload_rpc_server_: worker continuations resume via
-        // RescheduleOnExecutor{rpc_exec}, and StopOffload*Pool() below joins
-        // those same worker threads anyway.
+        if (file_storage_) {
+            // Unregister LOCAL_DISK and sweep any partially published
+            // ScanMeta() replicas on Master before closing offload_rpc_server_
+            // so Master never routes readers to a closed port.
+            file_storage_->UnmountLocalDiskForRollback();
+        }
+        // Drain all in-flight offload read/verify/prefetch RPCs to 0 so no new
+        // staging leases can be handed out and worker continuations finish on a
+        // live rpc_exec.
         while (!offload_rpc_drain_.drain_for(drain_log_interval)) {
             LOG(WARNING) << "Waiting for in-flight offload RPCs to drain "
+                            "after failed FileStorage init";
+        }
+        // Keep offload_rpc_server_ and release_offload_buffer open until any
+        // staging buffer leases already granted during ScanMeta() are released
+        // by remote readers or expire, before Shutdown() unregisters staging.
+        if (file_storage_) {
+            file_storage_->WaitForActiveBufferLeases();
+        }
+        while (!offload_release_drain_.drain_for(drain_log_interval)) {
+            LOG(WARNING) << "Waiting for in-flight offload buffer releases "
                             "after failed FileStorage init";
         }
         if (offload_rpc_server_) {
@@ -263,8 +278,10 @@ RealClient::InitFileStorageAndOpenOffloadAdmission(
     // warm-restart readers never hit a closed gate.
     tl::expected<void, ErrorCode> init_result;
     try {
-        init_result = file_storage_->Init(
-            [this] { offload_rpc_drain_.set_admitting(true); });
+        init_result = file_storage_->Init([this] {
+            offload_release_drain_.set_admitting(true);
+            offload_rpc_drain_.set_admitting(true);
+        });
     } catch (const std::exception &e) {
         LOG(ERROR) << "FileStorage::Init threw exception: " << e.what();
         rollback_failed_init();
@@ -1326,6 +1343,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     // it closed if setup fails).
     closed_.store(false, std::memory_order_release);
     offload_rpc_drain_.set_admitting(false);
+    offload_release_drain_.set_admitting(false);
     storage_shutdown_error_ = ErrorCode::OK;
 
     this->protocol = protocol;
@@ -1923,6 +1941,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             return init_result;
         }
     } else {
+        offload_release_drain_.set_admitting(true);
         offload_rpc_drain_.set_admitting(true);
     }
     if (enable_ssd_offload) {
@@ -2214,6 +2233,10 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     // Stop new offload work before draining any pool it can submit to.
     while (!offload_rpc_drain_.drain_for(std::chrono::seconds(30))) {
         LOG(WARNING) << "Waiting for in-flight offload RPCs during teardown";
+    }
+    while (!offload_release_drain_.drain_for(std::chrono::seconds(30))) {
+        LOG(WARNING)
+            << "Waiting for in-flight offload buffer releases during teardown";
     }
 
     // Drain the prefetch pool before any resource release below. Pool jobs
@@ -10207,7 +10230,7 @@ RealClient::batch_get_offload_object_ranges(
 }
 
 bool RealClient::release_offload_buffer(uint64_t batch_id) {
-    RpcDrainGuard::ScopedCall inflight(offload_rpc_drain_);
+    RpcDrainGuard::ScopedCall inflight(offload_release_drain_);
     if (!inflight.ok()) {
         return false;
     }
@@ -10463,7 +10486,6 @@ RealClient::restore_offload_objects(
                                      target_rpc_service_addr, objects);
     if (!local_batch) {
         local_storage.reset();
-        local_inflight.reset();
         if (!requester) {
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
         }

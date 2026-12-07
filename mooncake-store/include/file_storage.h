@@ -182,6 +182,15 @@ class FileStorage {
      */
     bool ReleaseBuffer(uint64_t batch_id);
 
+    // Unmounts the local disk segment on Master (clearing any partially
+    // published ScanMeta() replicas) if MountLocalDiskSegment() already
+    // succeeded during a setup attempt that subsequently failed.
+    void UnmountLocalDiskForRollback();
+
+    // Waits until all currently granted remote staging buffer leases are
+    // explicitly released via ReleaseBuffer() or reach their lease_timeout.
+    void WaitForActiveBufferLeases();
+
    private:
     friend class FileStorageTest;
     friend class FileStorageShutdownTestPeer;
@@ -535,7 +544,10 @@ class FileStorage {
     // again under offloading_mutex_ before the heartbeat RPC, because a tick
     // parked on that lock passed the entry check before the drain latched.
     std::atomic<bool> draining_{false};
+    bool GUARDED_BY(offloading_mutex_) local_disk_mounted_{false};
     bool GUARDED_BY(offloading_mutex_) local_disk_unmounted_{false};
+    std::mutex lease_drain_mutex_;
+    std::condition_variable lease_drain_cv_;
 
     // Set on the first disk failure retry cannot fix; cleared only by a
     // store restart. Reads and offload stop as soon as it is set.

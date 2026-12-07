@@ -1461,6 +1461,10 @@ class RealClient : public PyClient {
     std::mutex teardown_mutex_;
     ErrorCode storage_shutdown_error_ = ErrorCode::OK;
     RpcDrainGuard offload_rpc_drain_;
+    // Separate drain guard for release_offload_buffer so failed-Init() rollback
+    // can stop new read/verify requests while still letting remote readers
+    // release already-granted staging buffer leases before Shutdown().
+    RpcDrainGuard offload_release_drain_;
     // Protects lazy creation and teardown of offload_read_pool_ and
     // offload_verify_pool_; fast-path atomic pointers are valid while callers
     // hold a live offload_rpc_drain_ ScopedCall.

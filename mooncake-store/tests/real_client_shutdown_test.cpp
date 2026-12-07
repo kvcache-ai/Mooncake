@@ -62,6 +62,13 @@ class FileStorageShutdownTestPeer {
     static void SetRescan(FileStorage& storage, std::future<void> future) {
         storage.rescan_future_ = std::move(future);
     }
+    static void StopHeartbeat(FileStorage& storage) {
+        storage.heartbeat_running_ = false;
+        storage.WakeHeartbeat();
+        if (storage.heartbeat_thread_.joinable()) {
+            storage.heartbeat_thread_.join();
+        }
+    }
 };
 class RealClientShutdownTestPeer {
    public:
@@ -80,6 +87,7 @@ class RealClientShutdownTestPeer {
     static void StopOffloadReadPool(RealClient& c) { c.StopOffloadReadPool(); }
     static void SetAdmitting(RealClient& c, bool admitting) {
         c.offload_rpc_drain_.set_admitting(admitting);
+        c.offload_release_drain_.set_admitting(admitting);
     }
     static tl::expected<void, ErrorCode> InitFileStorageForTest(
         RealClient& c, std::chrono::milliseconds drain_log_interval) {
@@ -1092,14 +1100,21 @@ TEST(RealClientOffloadSetupRollbackTest,
     EXPECT_TRUE(inflight->ok());
     inflight.reset();
     {
-        // Populate a single bucket with 2 keys so a subsequent warm-restart
-        // setup_real with MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT=1
-        // fails inside ScanMeta() *after* on_ready_for_rpc() opened admission.
+        // Populate two buckets: Bucket 1 has 1 key (so ScanMeta() batch 1
+        // succeeds and publishes its replica to Master under
+        // MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT=1), and Bucket 2 has 2
+        // keys (so ScanMeta() batch 2 fails with KEYS_EXCEED_BUCKET_LIMIT
+        // *after* on_ready_for_rpc() opened admission and batch 1 published).
         auto seeded_backend = FileStorageShutdownTestPeer::Backend(
             *RealClientShutdownTestPeer::FileStoragePtr(*client_a));
         const TenantId tenant("default");
+        std::string p_b1 = "batch1-published-payload";
         std::string p0 = "seed-0";
         std::string p1 = "seed-1";
+        ASSERT_TRUE(seeded_backend->BatchOffload(
+            {{tenant.MakeScopedKey("scan-batch1-published"),
+              {{p_b1.data(), p_b1.size()}}}},
+            nullptr));
         ASSERT_TRUE(seeded_backend->BatchOffload(
             {{tenant.MakeScopedKey("scan-fail-k0"), {{p0.data(), p0.size()}}},
              {tenant.MakeScopedKey("scan-fail-k1"), {{p1.data(), p1.size()}}}},
@@ -1123,6 +1138,40 @@ TEST(RealClientOffloadSetupRollbackTest,
         EXPECT_TRUE(
             RealClientShutdownTestPeer::LocalRpcAddr(*client_a).empty());
         EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*client_a)->ok());
+
+        // Even BEFORE client_a->tearDownAll() (while client_a->client_ is still
+        // alive and heartbeating), rollback must have unmounted LOCAL_DISK on
+        // Master so batch 1's published replica no longer routes readers to
+        // client_a's closed offload_rpc_server_ port.
+        auto probe_reader = RealClient::create();
+        std::vector<char> probe_buf(4096, '\0');
+        bool probe_reg = false;
+        struct ProbeCleanup {
+            std::shared_ptr<RealClient>& r;
+            bool& reg;
+            std::vector<char>& buf;
+            ~ProbeCleanup() {
+                if (r) {
+                    if (reg) (void)r->unregister_buffer(buf.data());
+                    (void)r->tearDownAll();
+                }
+            }
+        } probe_cleanup{probe_reader, probe_reg, probe_buf};
+        ASSERT_EQ(
+            probe_reader->setup_real(
+                "127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                "tcp", "", offload_master.master_address(), nullptr, "",
+                /*enable_ssd_offload=*/false),
+            0);
+        ASSERT_EQ(
+            probe_reader->register_buffer(probe_buf.data(), probe_buf.size()),
+            0);
+        probe_reg = true;
+        EXPECT_EQ(probe_reader->isExist("scan-batch1-published"), 0);
+        EXPECT_EQ(probe_reader->get_into("scan-batch1-published",
+                                         probe_buf.data(), 24),
+                  toInt(ErrorCode::OBJECT_NOT_FOUND));
+
         EXPECT_EQ(client_a->tearDownAll(), 0);
     }
 
@@ -1304,6 +1353,7 @@ TEST(
     FileStorageConfig cfg1 = FileStorageConfig::FromEnvironment();
     cfg1.storage_filepath = dir_case1.string();
     cfg1.local_buffer_size = 2 * 1024 * 1024;
+    cfg1.client_buffer_gc_ttl_ms = 2000;
     c->file_storage_ =
         std::make_shared<FileStorage>(cfg1, c->client_, c->local_rpc_addr);
 
@@ -1399,6 +1449,66 @@ TEST(
     ASSERT_TRUE(slow_res.has_value()) << slow_res.error();
     ASSERT_EQ(slow_res->pointers.size(), 1u);
 
+    // Even after the batch_get_offload_object handler has exited, rollback
+    // must keep staging registered with TransferEngine until the remote reader
+    // actually transfers the payload and releases slow_res->batch_id (while
+    // rejecting any new read RPCs).
+    EXPECT_EQ(init_future.wait_for(80ms), std::future_status::timeout);
+    {
+        auto remote_reader = RealClient::create();
+        std::vector<char> te_dst(4096, '\0');
+        bool te_reg = false;
+        struct TeReaderCleanup {
+            std::shared_ptr<RealClient>& r;
+            bool& reg;
+            std::vector<char>& buf;
+            ~TeReaderCleanup() {
+                if (r) {
+                    if (reg) (void)r->unregister_buffer(buf.data());
+                    (void)r->tearDownAll();
+                }
+            }
+        } te_cleanup{remote_reader, te_reg, te_dst};
+
+        ASSERT_EQ(
+            remote_reader->setup_real(
+                "127.0.0.1", "P2PHANDSHAKE", 16 * 1024 * 1024, 16 * 1024 * 1024,
+                "tcp", "", offload_master.master_address(), nullptr, "",
+                /*enable_ssd_offload=*/false),
+            0);
+        ASSERT_EQ(remote_reader->register_buffer(te_dst.data(), te_dst.size()),
+                  0);
+        te_reg = true;
+
+        std::unordered_map<std::string, std::vector<Slice>> dst_objects{
+            {"slow-scan-key", {{te_dst.data(), slow_payload.size()}}}};
+        auto te_read = remote_reader->client_->BatchGetOffloadObject(
+            slow_res->transfer_engine_addr, {"slow-scan-key"},
+            slow_res->pointers, dst_objects,
+            OffloadBufferAccess::kTransferEngine);
+        ASSERT_TRUE(te_read.has_value()) << te_read.error();
+        EXPECT_EQ(std::memcmp(te_dst.data(), slow_payload.data(),
+                              slow_payload.size()),
+                  0);
+
+        coro_rpc::coro_rpc_client release_client;
+        ASSERT_FALSE(async_simple::coro::syncAwait(
+            release_client.connect("127.0.0.1", std::to_string(port1))));
+        auto rejected_new_read = async_simple::coro::syncAwait(
+            release_client.call<&RealClient::batch_get_offload_object>(
+                std::vector<std::string>{live_key},
+                std::vector<int64_t>{
+                    static_cast<int64_t>(live_payload.size())}));
+        ASSERT_TRUE(rejected_new_read.has_value());
+        EXPECT_FALSE(rejected_new_read->has_value());
+
+        auto rel_slow = async_simple::coro::syncAwait(
+            release_client.call<&RealClient::release_offload_buffer>(
+                slow_res->batch_id));
+        ASSERT_TRUE(rel_slow.has_value());
+        EXPECT_TRUE(rel_slow.value());
+    }
+
     ASSERT_EQ(init_future.wait_for(5s), std::future_status::ready);
     auto init_res1 = init_future.get();
     ASSERT_FALSE(init_res1.has_value());
@@ -1452,6 +1562,144 @@ TEST(
     EXPECT_EQ(RealClientShutdownTestPeer::FileStoragePtr(*c), nullptr);
     EXPECT_TRUE(RealClientShutdownTestPeer::LocalRpcAddr(*c).empty());
     EXPECT_FALSE(RealClientShutdownTestPeer::Enter(*c)->ok());
+}
+
+TEST(RealClientOffloadSetupRollbackTest,
+     RemoteOffloadRestoreHoldsDrainAcrossRpcTransferAndClientLifetime) {
+    ScopedTestEnvVar local_buf("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                               "2097152");
+    const auto ssd_dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_remote_drain_" + std::to_string(::getpid()) + "_" +
+         std::to_string(getFreeTcpPort()));
+    std::filesystem::create_directories(ssd_dir);
+
+    testing::InProcMaster offload_master;
+    std::shared_ptr<RealClient> owner;
+    std::shared_ptr<RealClient> reader;
+    std::vector<char> dst_buf(8192, '\0');
+    bool reader_reg = false;
+    std::promise<void> release_owner_read;
+    bool released = false;
+    std::future<int64_t> remote_get;
+    std::future<int> reader_teardown;
+
+    struct Cleanup {
+        std::promise<void>& rel_p;
+        bool& rel_done;
+        std::future<int64_t>& get_f;
+        std::future<int>& td_f;
+        std::shared_ptr<RealClient>& r;
+        bool& reg;
+        std::vector<char>& buf;
+        std::shared_ptr<RealClient>& o;
+        testing::InProcMaster& m;
+        const std::filesystem::path& dir;
+        ~Cleanup() {
+            if (!rel_done) {
+                rel_done = true;
+                rel_p.set_value();
+            }
+            if (get_f.valid()) get_f.wait();
+            if (td_f.valid()) td_f.wait();
+            if (r) {
+                if (reg) (void)r->unregister_buffer(buf.data());
+                (void)r->tearDownAll();
+            }
+            if (o) (void)o->tearDownAll();
+            m.Stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{
+        release_owner_read, released, remote_get, reader_teardown, reader,
+        reader_reg,         dst_buf,  owner,      offload_master,  ssd_dir};
+
+    const std::string key = "remote-drain-key";
+    std::string payload(4096, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>((i * 37 + 11) % 251);
+    }
+    {
+        FileStorageConfig seed_cfg = FileStorageConfig::FromEnvironment();
+        seed_cfg.storage_filepath = ssd_dir.string();
+        auto seed_backend = std::make_shared<BucketStorageBackend>(
+            seed_cfg, BucketBackendConfig{});
+        ASSERT_TRUE(seed_backend->Init());
+        ASSERT_TRUE(
+            seed_backend->BatchOffload({{TenantId::Default().MakeScopedKey(key),
+                                         {{payload.data(), payload.size()}}}},
+                                       nullptr));
+    }
+
+    ASSERT_TRUE(offload_master.Start(
+        InProcMasterConfigBuilder().set_enable_offload(true).build()));
+    owner = RealClient::create();
+    const std::string owner_host =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(owner->setup_real(owner_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                                16 * 1024 * 1024, "tcp", "",
+                                offload_master.master_address(), nullptr, "",
+                                /*enable_ssd_offload=*/true, ssd_dir.string()),
+              0);
+
+    reader = RealClient::create();
+    const std::string reader_host =
+        "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(reader->setup_real(reader_host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                                 16 * 1024 * 1024, "tcp", "",
+                                 offload_master.master_address(), nullptr, "",
+                                 /*enable_ssd_offload=*/false),
+              0);
+    ASSERT_EQ(reader->register_buffer(dst_buf.data(), dst_buf.size()), 0);
+    reader_reg = true;
+    ASSERT_EQ(reader->isExist(key), 1);
+
+    auto owner_storage = RealClientShutdownTestPeer::FileStoragePtr(*owner);
+    ASSERT_NE(owner_storage, nullptr);
+
+    // Stop owner's background heartbeat before swapping storage_backend_ with
+    // GateFirstReadBackend so no background thread races SetBackend.
+    FileStorageShutdownTestPeer::StopHeartbeat(*owner_storage);
+    {
+        auto old_backend = FileStorageShutdownTestPeer::Backend(*owner_storage);
+        FileStorageShutdownTestPeer::SetBackend(*owner_storage, nullptr);
+        old_backend.reset();
+    }
+    auto gated_backend = std::make_shared<GateFirstReadBackend>(
+        owner_storage->config_, release_owner_read.get_future().share());
+    ASSERT_TRUE(gated_backend->Init());
+    FileStorageShutdownTestPeer::SetBackend(*owner_storage, gated_backend);
+
+    std::memset(dst_buf.data(), 0, dst_buf.size());
+    std::weak_ptr<Client> reader_core = reader->client_;
+    ASSERT_FALSE(reader_core.expired());
+
+    remote_get = std::async(std::launch::async, [&] {
+        return reader->get_into(key, dst_buf.data(), payload.size());
+    });
+    ASSERT_EQ(gated_backend->first_entered.get_future().wait_for(5s),
+              std::future_status::ready);
+
+    // While reader is blocked inside restore_offload_objects (!local_batch),
+    // tearDownAll() MUST remain blocked on offload_rpc_drain_ so segment memory
+    // cannot be unmounted/freed while OffloadRestoreLease still holds Client.
+    reader_teardown =
+        std::async(std::launch::async, [&] { return reader->tearDownAll(); });
+    EXPECT_EQ(reader_teardown.wait_for(120ms), std::future_status::timeout);
+    EXPECT_FALSE(reader_core.expired());
+
+    released = true;
+    release_owner_read.set_value();
+
+    ASSERT_EQ(remote_get.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(remote_get.get(), static_cast<int64_t>(payload.size()));
+    EXPECT_EQ(std::memcmp(dst_buf.data(), payload.data(), payload.size()), 0);
+    reader_reg = false;
+
+    ASSERT_EQ(reader_teardown.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(reader_teardown.get(), 0);
+    EXPECT_TRUE(reader_core.expired());
 }
 
 TEST(FileStorageShutdownTest, UnregistersStagingWithAnExternalTransferEngine) {
