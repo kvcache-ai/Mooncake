@@ -63,6 +63,26 @@ RailMonitor& getOrCreateRail(
     return *ins->second;
 }
 
+// True when [addr, addr + length) lies inside [begin, end).
+bool rangeWithin(uint64_t addr, uint64_t length, uint64_t begin, uint64_t end) {
+    return addr >= begin && addr <= end && length <= end - addr;
+}
+
+// True when no other buffer of `segment` overlaps `buffer`. Every range
+// inside `buffer` then resolves to it in SegmentDesc::findBuffer(), which
+// returns the first buffer that contains the range.
+bool soleBuffer(const SegmentDesc* segment, const BufferDesc* buffer) {
+    const auto& buffers = std::get<MemorySegmentDesc>(segment->detail).buffers;
+    const uint64_t begin = buffer->addr;
+    const uint64_t end = buffer->addr + buffer->length;
+    for (const auto& entry : buffers) {
+        if (&entry == buffer) continue;
+        if (entry.addr + entry.length < entry.addr) continue;
+        if (entry.addr < end && begin < entry.addr + entry.length) return false;
+    }
+    return true;
+}
+
 void cancelSliceProbe(RdmaSlice* slice) {
     if (!slice) return;
     const auto token =
@@ -757,6 +777,10 @@ void Workers::asyncPostSend() {
         if (!result.empty()) break;
     }
 
+    // A round of one slice has nothing to share its route with.
+    size_t round_slices = 0;
+    for (const auto& slice_list : result) round_slices += slice_list.num_slices;
+    worker.route_memo.active = round_slices > 1;
     for (auto& slice_list : result) {
         if (slice_list.num_slices == 0) continue;
         auto slice = slice_list.first;
@@ -799,6 +823,11 @@ void Workers::asyncPostSend() {
             }
             slice = slice->next;
         }
+    }
+    // Release the round's snapshot pins; the next round resolves afresh.
+    if (worker.route_memo.active) {
+        worker.route_memo.active = false;
+        if (worker.route_memo.valid) worker.route_memo.clear();
     }
 
     for (auto& entry : worker.requests) {
@@ -2036,13 +2065,56 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // ownership token across route resolution or fallback selection.
     slice->rail_monitor.reset();
     slice->rail_probe_token = 0;
-    RouteHint source, target;
-    CHECK_STATUS(getRouteHint(source, LOCAL_SEGMENT_ID,
-                              (uint64_t)slice->source_addr, slice->length));
-
+    // Within one posting round, consecutive slices usually come from the same
+    // local buffer and go to the same remote buffer, so their route hints are
+    // identical. Resolve them once per round: the memo keeps the pinned
+    // snapshots and is used only while both buffers have a single location
+    // and no other buffer overlaps them, which is exactly when getRouteHint()
+    // would return the same hints.
+    auto& memo = worker_context_[tl_wid].route_memo;
+    const uint64_t source_addr = (uint64_t)slice->source_addr;
+    const uint64_t target_addr = (uint64_t)slice->target_addr;
+    const uint64_t length = slice->length;
     auto target_id = slice->task->request.target_id;
-    CHECK_STATUS(getRouteHint(target, target_id, (uint64_t)slice->target_addr,
-                              slice->length));
+    RouteHint fresh_source, fresh_target;
+    RouteHint* source_ptr = &fresh_source;
+    RouteHint* target_ptr = &fresh_target;
+    bool from_memo = false;
+    if (memo.active && memo.valid && memo.target_id == target_id &&
+        rangeWithin(source_addr, length, memo.source_begin, memo.source_end) &&
+        rangeWithin(target_addr, length, memo.target_begin, memo.target_end)) {
+        source_ptr = &memo.source;
+        target_ptr = &memo.target;
+        from_memo = true;
+    } else {
+        CHECK_STATUS(
+            getRouteHint(fresh_source, LOCAL_SEGMENT_ID, source_addr, length));
+        CHECK_STATUS(
+            getRouteHint(fresh_target, target_id, target_addr, length));
+        if (memo.active && fresh_source.buffer->regions.empty() &&
+            fresh_target.buffer->regions.empty() &&
+            soleBuffer(fresh_source.segment, fresh_source.buffer) &&
+            soleBuffer(fresh_target.segment, fresh_target.buffer)) {
+            memo.target_id = target_id;
+            memo.source_begin = fresh_source.buffer->addr;
+            memo.source_end =
+                fresh_source.buffer->addr + fresh_source.buffer->length;
+            memo.target_begin = fresh_target.buffer->addr;
+            memo.target_end =
+                fresh_target.buffer->addr + fresh_target.buffer->length;
+            LocationParser s(fresh_source.location), d(fresh_target.location);
+            memo.source_gpu_ordinal = gdrOrdinal(s);
+            memo.target_gpu_ordinal = gdrOrdinal(d);
+            memo.source = std::move(fresh_source);
+            memo.target = std::move(fresh_target);
+            memo.valid = true;
+            source_ptr = &memo.source;
+            target_ptr = &memo.target;
+            from_memo = true;
+        }
+    }
+    RouteHint& source = *source_ptr;
+    RouteHint& target = *target_ptr;
 
     // Stay on the optimal path for a retry only when this local NIC is
     // actually pinned to a same-name peer. The affinity switch alone must
@@ -2071,8 +2143,10 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // must be able to cancel only this slice's token. Assigning this after the
     // check left rail_monitor null on the OOB path, stranding a Half-Open
     // trial.
-    slice->rail_monitor = getOrCreateRail(worker_context_[tl_wid].rails,
-                                          target.segment->machine_id);
+    // select* has usually set it already; look it up only if not.
+    if (!slice->rail_monitor)
+        slice->rail_monitor = getOrCreateRail(worker_context_[tl_wid].rails,
+                                              target.segment->machine_id);
     // Keys are NicID-indexed. A peer running an older build publishes a
     // compacted rkey vector, so a NicID from its device_list can point past the
     // end; fail the slice instead of reading out of bounds.
@@ -2090,9 +2164,14 @@ Status Workers::generatePostPath(RdmaSlice* slice) {
     // RouteHint pins the metadata snapshot only through this call; completion
     // handling may happen after the segment publishes a replacement snapshot.
     {
-        LocationParser s(source.location), d(target.location);
-        slice->source_gpu_ordinal = gdrOrdinal(s);
-        slice->target_gpu_ordinal = gdrOrdinal(d);
+        if (from_memo) {
+            slice->source_gpu_ordinal = memo.source_gpu_ordinal;
+            slice->target_gpu_ordinal = memo.target_gpu_ordinal;
+        } else {
+            LocationParser s(source.location), d(target.location);
+            slice->source_gpu_ordinal = gdrOrdinal(s);
+            slice->target_gpu_ordinal = gdrOrdinal(d);
+        }
         const auto* lnic = source.topo->getNicEntry(slice->source_dev_id);
         const auto* rnic = target.topo->getNicEntry(slice->target_dev_id);
         slice->source_nic_name = lnic ? lnic->name : "";
