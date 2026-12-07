@@ -5,7 +5,6 @@
 
 #include <atomic>
 #include <barrier>
-#include <mutex>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
