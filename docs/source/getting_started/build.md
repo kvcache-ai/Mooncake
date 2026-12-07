@@ -474,6 +474,23 @@ Use Docker build arguments to override the Python or Torch version for both
 builder and runtime, or to change `MOONCAKE_WORK_DIR`, `MOONCAKE_DEPS_DIR` and
 `MOONCAKE_GO_INSTALL_PREFIX`.
 
+To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build installs `libkvcs-dev` from the signed KVCacheStore apt repository, and the runtime image installs the matching `libkvcs`. The build fails if the built wheel does not link `libkvcs`. The SDK packages are vendor binaries distributed under their own terms, not the Mooncake license.
+
+```bash
+sudo docker build -f docker/mooncake.Dockerfile --build-arg WITH_KVCS=1 \
+    --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" -t mooncake:kvcs .
+```
+
+`KVCS_VERSION` selects the exact apt package version installed in both stages. It defaults to `0.6.0`; the value must match a version published in the repository:
+
+```bash
+sudo docker build -f docker/mooncake.Dockerfile \
+  --build-arg WITH_KVCS=1 \
+  --build-arg KVCS_VERSION=<version> \
+  --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" \
+  -t mooncake:kvcs .
+```
+
 For SGLang HiCache deployments inside Docker, reserve HugeTLB pages on the host before starting the container and pass the allocator settings through the container environment:
 
 ```bash

@@ -23,10 +23,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 ARG PYTHON_VERSION
 ARG PYPA_INDEX_URL
+ARG WITH_KVCS=0
+ARG KVCS_VERSION=0.6.0
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 # Install base build utilities and the requested Python version via deadsnakes PPA
-RUN apt-get update && \
+RUN kvcs_build_packages=""; \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        kvcs_build_packages="libkvcs-dev=${KVCS_VERSION}"; \
+    fi; \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -34,12 +40,20 @@ RUN apt-get update && \
         ninja-build \
         software-properties-common \
         pkg-config && \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        install -d -m 0755 /etc/apt/keyrings; \
+        curl -fsSL https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/gpg/kvcachestore-release.asc \
+            -o /etc/apt/keyrings/kvcachestore-release.asc; \
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/kvcachestore-release.asc] https://kvcachestore.oss-cn-hangzhou.aliyuncs.com stable main" \
+            > /etc/apt/sources.list.d/kvcachestore.list; \
+    fi && \
     add-apt-repository -y ppa:deadsnakes/ppa && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         python${PYTHON_VERSION} \
         python${PYTHON_VERSION}-dev \
-        python${PYTHON_VERSION}-venv && \
+        python${PYTHON_VERSION}-venv \
+        ${kvcs_build_packages} && \
     curl -sS ${PYPA_INDEX_URL}/get-pip.py | python${PYTHON_VERSION} && \
     update-alternatives --install /usr/bin/python  python  /usr/bin/python${PYTHON_VERSION} 1 && \
     update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1 && \
@@ -225,6 +239,13 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     ln -sf "$CUDA_STUB_DIR/libcuda.so" "$CUDA_STUB_DIR/libcuda.so.1" && \
     python${PYTHON_VERSION} -m mooncake.pg --prebuild
 
+# Verify that the installed wheel really links the KVCS library. auditwheel
+# renames bundled libraries, so match the generic libkvcs prefix.
+RUN if [ "${WITH_KVCS}" = "1" ]; then \
+        store_ext=$(python${PYTHON_VERSION} -c "import glob, os, mooncake; print(glob.glob(os.path.join(os.path.dirname(mooncake.__file__), '_store*.so'))[0])"); \
+        ldd "${store_ext}" | grep -Fq "libkvcs"; \
+    fi
+
 ###############################################################################
 # Stage 3: install runtime dependencies, the wheel, and the prebuilt PG adapter
 ###############################################################################
@@ -237,10 +258,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # Use the same Python and pip bootstrap defaults as the builder.
 ARG PYTHON_VERSION
 ARG PYPA_INDEX_URL
+ARG WITH_KVCS=0
+ARG KVCS_VERSION=0.6.0
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 # Install runtime dependencies and the requested Python version
-RUN apt-get update && \
+RUN kvcs_runtime_packages=""; \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        kvcs_runtime_packages="libkvcs=${KVCS_VERSION}"; \
+    fi; \
+    apt-get update && \
     apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -253,10 +280,18 @@ RUN apt-get update && \
         liburing2 \
         libyaml-0-2 \
         libcurl4 && \
+    if [ "${WITH_KVCS}" = "1" ]; then \
+        install -d -m 0755 /etc/apt/keyrings; \
+        curl -fsSL https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/gpg/kvcachestore-release.asc \
+            -o /etc/apt/keyrings/kvcachestore-release.asc; \
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/kvcachestore-release.asc] https://kvcachestore.oss-cn-hangzhou.aliyuncs.com stable main" \
+            > /etc/apt/sources.list.d/kvcachestore.list; \
+    fi && \
     add-apt-repository -y ppa:deadsnakes/ppa && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
-        python${PYTHON_VERSION} && \
+        python${PYTHON_VERSION} \
+        ${kvcs_runtime_packages} && \
     curl -sS ${PYPA_INDEX_URL}/get-pip.py | python${PYTHON_VERSION} && \
     update-alternatives --install /usr/bin/python  python  /usr/bin/python${PYTHON_VERSION} 1 && \
     update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1 && \
@@ -281,6 +316,7 @@ ARG MOONCAKE_WORK_DIR
 COPY --from=builder ${MOONCAKE_WORK_DIR}/mooncake-wheel/dist /tmp/mooncake-wheel
 COPY --from=builder /root/.cache/mooncake/pg_jit /root/.cache/mooncake/pg_jit
 COPY --chmod=755 scripts/check_hicache_hugepage_requirements.py /usr/local/bin/mooncake-hicache-sizing
+
 RUN python${PYTHON_VERSION} -m pip install --no-index --no-deps /tmp/mooncake-wheel/*.whl && rm -rf /tmp/mooncake-wheel /root/.cache/pip
 
 CMD ["/bin/bash"]
