@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <unordered_set>
 #include <variant>
 #include <string>
@@ -32,6 +33,18 @@
 #include "utils/common.h"
 
 namespace mooncake {
+
+int64_t SerializedCounterValue(const std::string& name) {
+    std::istringstream metrics(
+        MasterMetricManager::instance().serialize_metrics());
+    std::string line;
+    while (std::getline(metrics, line)) {
+        if (line.starts_with(name + " ")) {
+            return std::stoll(line.substr(name.size() + 1));
+        }
+    }
+    return 0;
+}
 
 void SetEnv(const std::string& key, const std::string& value) {
     setenv(key.c_str(), value.c_str(), 1);
@@ -383,6 +396,68 @@ class FileStorageTest : public ::testing::Test {
                 EXPECT_EQ(baseline, StoredFileBytes(config.storage_filepath));
                 break;
         }
+        EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
+        EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
+    }
+
+    // Offloading an object must not lease it: a leased object cannot be
+    // evicted, so with SSD offload on, DRAM fills with leased objects and
+    // puts fail.
+    void RunOffloadLeaseScenario() {
+        testing::InProcMaster master;
+        ASSERT_TRUE(master.Start(InProcMasterConfigBuilder()
+                                     .set_enable_offload(true)
+                                     .set_default_kv_lease_ttl(60 * 1000)
+                                     .set_root_fs_dir("")
+                                     .build()));
+        constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+        constexpr size_t kSize = 128;
+        std::unique_ptr<void, decltype(&std::free)> segment(
+            allocate_buffer_allocator_memory(kSegmentSize), &std::free);
+        ASSERT_NE(segment, nullptr);
+        SimpleAllocator allocator(kSegmentSize);
+        const auto endpoint = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+        auto created = Client::Create(endpoint, master.metadata_url(), "tcp",
+                                      std::nullopt, master.master_address());
+        ASSERT_TRUE(created);
+        auto client = *created;
+        ASSERT_TRUE(client->MountSegment(segment.get(), kSegmentSize, "tcp"));
+        ASSERT_TRUE(client->RegisterLocalMemory(
+            allocator.getBase(), kSegmentSize, "cpu:0", false, false));
+        ASSERT_TRUE(client->MountLocalDiskSegment(true));
+
+        const std::string key = "offload-lease-key";
+        auto* buffer = allocator.allocate(kSize);
+        ASSERT_NE(buffer, nullptr);
+        std::memset(buffer, 'o', kSize);
+        ReplicateConfig replicate;
+        replicate.replica_num = 1;
+        std::vector<Slice> slices{{buffer, kSize}};
+        ASSERT_TRUE(client->Put(key, slices, replicate));
+        allocator.deallocate(buffer, kSize);
+
+        FileStorageConfig config = FileStorageConfig::FromEnvironment();
+        config.storage_filepath = data_path + "/offload_lease";
+        config.local_buffer_size = 1024 * 1024;
+        fs::create_directories(config.storage_filepath);
+        FileStorage storage(config, client, endpoint);
+        BucketBackendConfig bucket_config;
+        bucket_config.bucket_keys_limit = 1;
+        auto backend =
+            std::make_shared<BucketStorageBackend>(config, bucket_config);
+        storage.storage_backend_ = backend;
+        ASSERT_TRUE(backend->Init());
+
+        std::vector<OffloadTaskItem> tasks;
+        ASSERT_TRUE(client->OffloadObjectHeartbeat(true, tasks));
+        ASSERT_EQ(1, tasks.size());
+        ASSERT_TRUE(storage.OffloadObjects(tasks));
+        ASSERT_TRUE(
+            backend->GetObjectDataSize(TenantId::Default().MakeScopedKey(key)));
+
+        // A non-forced remove is refused while the object holds a lease.
+        EXPECT_TRUE(client->Remove(key));
+
         EXPECT_TRUE(client->UnmountSegment(segment.get(), kSegmentSize));
         EXPECT_TRUE(client->unregisterLocalMemory(allocator.getBase()));
     }
@@ -753,6 +828,7 @@ class FileStorageTest : public ::testing::Test {
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = 2;
         bucket_config.flush_partial_buckets = false;
+        bucket_config.eviction_policy = BucketEvictionPolicy::NONE;
         std::shared_ptr<BucketStorageBackend> backend;
         if (capacity_limit) {
             backend =
@@ -1038,6 +1114,19 @@ class FileStorageTest : public ::testing::Test {
             std::make_shared<DelayedReadBackend>(config, bucket_config);
         storage.storage_backend_ = backend;
         return backend;
+    }
+
+    // Keeps the first reader inside the flight until the other readers of the
+    // same batch have joined. A start barrier is not enough: a small object
+    // can finish before those threads are scheduled into BatchGet.
+    static void RequireColdReadWaiters(FileStorage& storage, int waiters) {
+        storage.cold_read_waiters_required_for_test_.store(
+            waiters, std::memory_order_release);
+    }
+
+    static void ClearColdReadWaiters(FileStorage& storage) {
+        storage.cold_read_waiters_required_for_test_.store(
+            0, std::memory_order_release);
     }
 
     tl::expected<void, ErrorCode> FileStorageBatchLoad(
@@ -1611,6 +1700,14 @@ class FileStorageTest : public ::testing::Test {
 
         // Put the same key again: the dangling replica must be evicted and the
         // Put must really store new data.
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         void* buf = allocator.allocate(512);
         ASSERT_NE(buf, nullptr);
         std::string updated(512, 'y');
@@ -1622,6 +1719,14 @@ class FileStorageTest : public ::testing::Test {
         ASSERT_TRUE(put.has_value())
             << "Put over a dangling replica failed: " << toString(put.error());
         allocator.deallocate(buf, 512);
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // The new data is readable through the normal Get path.
         void* read_buf = allocator.allocate(512);
@@ -1638,8 +1743,7 @@ class FileStorageTest : public ::testing::Test {
         std::free(seg_ptr);
     }
     void RunBatchPutHealWipeScenario(const std::string& data_path,
-                                     bool with_key_metadata = false,
-                                     bool with_affinity_only = false) {
+                                     const ReplicateConfig& cfg = {}) {
         std::filesystem::path master_root =
             std::filesystem::path(data_path) / "heal_master_batch";
         std::filesystem::create_directories(master_root);
@@ -1733,21 +1837,14 @@ class FileStorageTest : public ::testing::Test {
             buffers.push_back(buf);
             batched_slices.push_back({Slice{buf, 512}});
         }
-        ReplicateConfig cfg;
-        cfg.replica_num = 1;
-        if (with_affinity_only) {
-            cfg.residency_affinity_ids =
-                std::vector<std::string>{"fresh-unit", "unit-a", "unit-b"};
-        }
-        if (with_key_metadata) {
-            cfg.session_ids =
-                std::vector<std::string>{"fresh", "wiped-a", "wiped-b"};
-            cfg.group_ids =
-                std::vector<std::string>{"fresh-group", "a-group", "b-group"};
-            cfg.per_key_preferred_hca_names =
-                std::vector<std::vector<std::string>>{
-                    {"mlx5_0"}, {}, {"mlx5_1"}};
-        }
+        const auto valid_get_before_put =
+            SerializedCounterValue("valid_get_nums_");
+        const auto total_get_before_put =
+            SerializedCounterValue("total_get_nums_");
+        const auto mem_hit_before_put =
+            SerializedCounterValue("mem_cache_hit_nums_");
+        const auto file_hit_before_put =
+            SerializedCounterValue("file_cache_hit_nums_");
         auto results = client.value()->BatchPut(keys, batched_slices, cfg);
         ASSERT_EQ(results.size(), keys.size());
         for (size_t i = 0; i < results.size(); ++i) {
@@ -1755,6 +1852,14 @@ class FileStorageTest : public ::testing::Test {
                 << "BatchPut over a dangling replica failed for " << keys[i]
                 << ": " << toString(results[i].error());
         }
+        EXPECT_EQ(SerializedCounterValue("valid_get_nums_"),
+                  valid_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("total_get_nums_"),
+                  total_get_before_put);
+        EXPECT_EQ(SerializedCounterValue("mem_cache_hit_nums_"),
+                  mem_hit_before_put);
+        EXPECT_EQ(SerializedCounterValue("file_cache_hit_nums_"),
+                  file_hit_before_put);
 
         // Every key, healed or fresh, reads the new data back.
         for (const auto& key : keys) {
@@ -1800,6 +1905,10 @@ TEST_F(FileStorageTest, SkippedOffloadAllFileWritesFailReleasesSourceTasks) {
 
 TEST_F(FileStorageTest, SkippedOffloadWriteFailureReleasesAllSourceTasks) {
     RunSkippedOffloadScenario(1, true);
+}
+
+TEST_F(FileStorageTest, OffloadDoesNotLeaseTheObject) {
+    RunOffloadLeaseScenario();
 }
 
 TEST_F(FileStorageTest, IsEnableOffloading) {
@@ -2841,12 +2950,31 @@ TEST_F(FileStorageTest,
 
 TEST_F(FileStorageTest,
        SessionAndHcaBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
-    RunBatchPutHealWipeScenario(data_path, true);
+    ReplicateConfig config;
+    config.session_ids =
+        std::vector<std::string>{"fresh", "wiped-a", "wiped-b"};
+    config.group_ids =
+        std::vector<std::string>{"fresh-group", "a-group", "b-group"};
+    config.per_key_preferred_hca_names =
+        std::vector<std::vector<std::string>>{{"mlx5_0"}, {}, {"mlx5_1"}};
+    RunBatchPutHealWipeScenario(data_path, config);
 }
 
 TEST_F(FileStorageTest,
        AffinityOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
-    RunBatchPutHealWipeScenario(data_path, false, true);
+    ReplicateConfig config;
+    config.residency_affinity_ids =
+        std::vector<std::string>{"fresh-unit", "unit-a", "unit-b"};
+    RunBatchPutHealWipeScenario(data_path, config);
+}
+
+TEST_F(FileStorageTest,
+       KindOnlyBatchPutAfterPhysicalWipeHealsDanglingLocalDiskReplica) {
+    ReplicateConfig config;
+    config.data_type = ObjectDataType::KVCACHE;
+    config.kv_cache_kinds = std::vector<KVCacheKind>{
+        KVCacheKind::FULL, KVCacheKind::SWA, KVCacheKind::MAMBA};
+    RunBatchPutHealWipeScenario(data_path, config);
 }
 
 TEST_F(FileStorageTest, ClassifyDiskErrno) {
@@ -3204,6 +3332,7 @@ TEST_F(FileStorageTest, BatchGetLocalSharesOwnerAndPreservesPointerOrder) {
     sizes.resize(3);
 
     constexpr size_t kReaders = 8;
+    RequireColdReadWaiters(storage, static_cast<int>(kReaders - 1));
     std::barrier start(static_cast<std::ptrdiff_t>(kReaders));
     std::vector<std::optional<FileStorage::LocalBatchResult>> results(kReaders);
     std::vector<std::thread> readers;
@@ -3223,6 +3352,9 @@ TEST_F(FileStorageTest, BatchGetLocalSharesOwnerAndPreservesPointerOrder) {
     }
     for (auto& reader : readers) reader.join();
 
+    // The follow-up read is a single reader. Clear the rendezvous first so
+    // its leader does not wait for waiters that will never arrive.
+    ClearColdReadWaiters(storage);
     EXPECT_EQ(backend->loads.load(), 1u);
     ASSERT_TRUE(results[0]);
     for (size_t reader = 0; reader < kReaders; ++reader) {
@@ -3314,6 +3446,7 @@ TEST_F(FileStorageTest, BatchGetSingleflight_SameMultiKeyBatchShared) {
     keys.resize(3);
     sizes.resize(3);
     constexpr int kConcurrency = 16;
+    RequireColdReadWaiters(fileStorage, kConcurrency - 1);
     std::atomic<int> started{0};
     std::atomic<int> success_count{0};
     std::vector<uint64_t> first_key_pointers(kConcurrency, 0);
@@ -3387,6 +3520,7 @@ TEST_F(FileStorageTest, BatchGetSingleflight_StagingSharingVerification) {
     const int64_t target_size = sizes.front();
     const std::string& expected_data = batch_data.at(target_key);
     constexpr int kConcurrency = 16;
+    RequireColdReadWaiters(fileStorage, kConcurrency - 1);
 
     std::atomic<int> success_count{0};
     std::atomic<int> started{0};

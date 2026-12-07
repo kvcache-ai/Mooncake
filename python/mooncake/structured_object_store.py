@@ -5514,24 +5514,49 @@ class _MooncakePayloadTransport:
         destination: bytearray | np.ndarray,
         ranges: Sequence[tuple[int, int, int]],
     ) -> None:
-        for source_offset, destination_offset, byte_length in ranges:
-            for (
-                key,
-                chunk_size,
-                fragment_destination_offset,
-                fragment_source_offset,
-                size,
-            ) in _payload_range_fragments(
-                chunks, source_offset, byte_length, destination_offset
-            ):
-                data = self._store.get(key)
-                if len(data) != chunk_size:
-                    raise RuntimeError(
-                        f"get failed for {key}: expected {chunk_size} bytes, got {len(data)}"
-                    )
-                destination[
-                    fragment_destination_offset : fragment_destination_offset + size
-                ] = data[fragment_source_offset : fragment_source_offset + size]
+        with (
+            memoryview(destination) as destination_raw,
+            destination_raw.cast("B") as destination_bytes,
+        ):
+            cached_key: str | None = None
+            cached_view: memoryview | None = None
+            try:
+                for source_offset, destination_offset, byte_length in ranges:
+                    for (
+                        key,
+                        chunk_size,
+                        fragment_destination_offset,
+                        fragment_source_offset,
+                        size,
+                    ) in _payload_range_fragments(
+                        chunks, source_offset, byte_length, destination_offset
+                    ):
+                        if cached_view is None or key != cached_key:
+                            data = self._store.get(key)
+                            # cast("B") holds its own export of data's buffer, so
+                            # releasing raw_view keeps data_view valid without
+                            # retaining an extra export on data.
+                            with memoryview(data) as raw_view:
+                                data_view = raw_view.cast("B")
+                            actual_size = len(data_view)
+                            if actual_size != chunk_size:
+                                data_view.release()
+                                raise RuntimeError(
+                                    f"get failed for {key}: expected {chunk_size} bytes, got {actual_size}"
+                                )
+                            if cached_view is not None:
+                                cached_view.release()
+                            cached_key = key
+                            cached_view = data_view
+                        destination_bytes[
+                            fragment_destination_offset : fragment_destination_offset
+                            + size
+                        ] = cached_view[
+                            fragment_source_offset : fragment_source_offset + size
+                        ]
+            finally:
+                if cached_view is not None:
+                    cached_view.release()
 
     def _copy_payload_range_into_bytearray(
         self,
@@ -6884,9 +6909,15 @@ def _call_write_with_optional_config(fn: Any, *args: Any, config: Any = None) ->
 
 _WRITE_CONFIG_COPY_FIELDS = (
     "data_type",
+    "kv_cache_kinds",
     "dfs_replica_num",
+    "shared_nvme_kv_replica_num",
     "group_ids",
     "session_ids",
+    "residency_affinity_ids",
+    "requester_self_id",
+    "fabric_domain",
+    "requester_placement",
     "preferred_hca_names",
     "per_key_preferred_hca_names",
     "nof_replica_num",
@@ -6905,18 +6936,26 @@ def _config_for_grouped_keys(config: Any, key_count: int) -> Any:
     """Expand logical per-key write metadata across physical Mooncake keys."""
     if config is None or key_count <= 0:
         return config
-    session_ids = getattr(config, "session_ids", None)
-    if session_ids is not None:
-        session_ids = (
-            [session_ids] if isinstance(session_ids, str) else list(session_ids)
-        )
-        if len(session_ids) != 1:
+    kinds = getattr(config, "kv_cache_kinds", None)
+    if kinds is not None:
+        if len(kinds) != 1:
             raise ValueError(
-                "config.session_ids must contain exactly one logical session id"
+                "config.kv_cache_kinds must contain exactly one logical kind"
             )
-        if key_count != 1 or isinstance(config.session_ids, str):
+        if key_count != 1:
             config = _copy_write_config(config)
-            config.session_ids = session_ids * key_count
+            config.kv_cache_kinds = [kinds[0]] * key_count
+    for field_name in ("session_ids", "residency_affinity_ids"):
+        ids = getattr(config, field_name, None)
+        if ids is None:
+            continue
+        single_string = isinstance(ids, str)
+        ids = [ids] if single_string else list(ids)
+        if len(ids) != 1:
+            raise ValueError(f"config.{field_name} must contain exactly one logical id")
+        if key_count != 1 or single_string:
+            config = _copy_write_config(config)
+            setattr(config, field_name, ids * key_count)
     hca_hints = getattr(config, "per_key_preferred_hca_names", None)
     if hca_hints is not None:
         if len(hca_hints) != 1:

@@ -5,12 +5,16 @@ on:
     branches:
       - "main"
       - "release/**"
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   pull_request:
     branches:
       - "main"
       - "release/**"
-    # Labels must not restart or cancel in-progress runs. For a same-SHA
-    # retrigger, rerun the existing GitHub Actions run.
+    # Labels must not restart or cancel in-progress runs. Heavy jobs wait for
+    # maintainer PR approval (auto-retriggered by ci-retrigger.yml) or a manual
+    # `run-ci` label followed by re-running the existing Actions run.
     types: [opened, synchronize, reopened]
   workflow_dispatch: {}
 
@@ -38,6 +42,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      run_ci: ${{ steps.approval.outputs.run_ci }}
       src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
       tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
       store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
@@ -52,9 +57,10 @@ jobs:
       if: github.event_name != 'workflow_dispatch'
       id: filter
       with:
-        # PRs use their base branch; pushes compare against the previous push
-        # on this ref, including release branches.
-        base: ${{ github.event_name == 'push' && github.ref || '' }}
+        # Queue builds compare the entire group between its recorded base and head.
+        # Branch pushes compare against the previous push on the same ref.
+        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
+        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
         filters: |
           src:
             - 'mooncake-common/**'
@@ -128,6 +134,10 @@ jobs:
             - 'docs/**'
             - '.github/workflows/ci.yml'
 
+    - name: Check CI approval
+      id: approval
+      uses: ./.github/actions/check-approval
+
     - name: Set up Python 3.10 and 3.12
       uses: actions/setup-python@v5
       with:
@@ -139,9 +149,9 @@ jobs:
       run: |
         python -m pip install --disable-pip-version-check \
           ruff==0.6.9 pyright==1.1.411 packaging pytest==8.3.5 pyyaml \
-          clang-format==20.1.8 numpy msgpack hypothesis==6.141.0
+          clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0
         python3.10 -m pip install --disable-pip-version-check \
-          numpy pytest msgpack hypothesis==6.141.0
+          numpy pytest msgpack requests hypothesis==6.141.0
       shell: bash
 
     - name: Resolve base ref
@@ -149,11 +159,15 @@ jobs:
         EVENT_NAME: ${{ github.event_name }}
         PR_BASE_REF: ${{ github.base_ref }}
         EVENT_BEFORE: ${{ github.event.before }}
+        MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
         if [ "${EVENT_NAME}" = "pull_request" ]; then
           # For PRs: compare against the target branch.
           base_ref="origin/${PR_BASE_REF}"
+        elif [ "${EVENT_NAME}" = "merge_group" ]; then
+          # Include changes from every PR in the group, not just HEAD^.
+          base_ref="${MERGE_GROUP_BASE_SHA:?Missing merge group base SHA}"
         elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
           # Manual runs have no previous push SHA.
           base_ref="origin/${DEFAULT_BRANCH}"
@@ -254,6 +268,23 @@ jobs:
         exit "$status"
       shell: bash
 
+    - name: Run Reshard SDK CPU contracts without a native build
+      id: reshard_sdk_tests
+      continue-on-error: true
+      env:
+        # The reshard SDK is a split package: its source tree supplies
+        # mooncake.reshard without building or installing the wheel. The
+        # real-TE suites skip unless MC_R2R_NATIVE=1, so this stays CPU-only.
+        PYTHONPATH: ${{ github.workspace }}/mooncake-reshard/python
+      run: |
+        status=0
+        for py in python3.10 python3.12; do
+          echo "=== Running Reshard SDK contracts with ${py} ==="
+          "${py}" -m pytest -q mooncake-reshard/tests || status=1
+        done
+        exit "$status"
+      shell: bash
+
     - name: Verify fast-checks results
       env:
         TYPOS_OUTCOME: ${{ steps.typos.outcome }}
@@ -264,6 +295,7 @@ jobs:
         CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
         SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
         ENGRAM_CONTRACTS_OUTCOME: ${{ steps.engram_contracts.outcome }}
+        RESHARD_SDK_TESTS_OUTCOME: ${{ steps.reshard_sdk_tests.outcome }}
       run: |
         failed=()
         check_outcome() {
@@ -283,6 +315,7 @@ jobs:
         check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
         check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
         check_outcome "Run CPU table, facade and range-plan contracts" "${ENGRAM_CONTRACTS_OUTCOME}"
+        check_outcome "Run Reshard SDK CPU contracts" "${RESHARD_SDK_TESTS_OUTCOME}"
 
         if [ "${#failed[@]}" -gt 0 ]; then
           echo "Failed fast-checks (${#failed[@]}): ${failed[*]}"
@@ -294,7 +327,7 @@ jobs:
   # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
   build-wheel:
     needs: [fast-checks]
-    if: &run-ci-for-source-changes needs.fast-checks.outputs.src == 'true'
+    if: &run-ci-for-source-changes needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true'
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       python-versions: '["3.10", "3.12"]'
@@ -403,6 +436,10 @@ jobs:
         source test_env/bin/activate
         bash scripts/run_standalone_store_e2e.sh
         deactivate
+      shell: bash
+
+    - name: Test installed Engram control plane without GPU or RDMA
+      run: test_env/bin/python -m pytest -q scripts/test_engram_control.py
       shell: bash
 
     - name: Run tensor snapshot regressions
@@ -573,6 +610,7 @@ jobs:
           -DWITH_P2P_STORE=ON \
           -DWITH_CONDUCTOR=ON \
           -DSTORE_USE_ETCD=ON \
+          -DSTORE_USE_REDIS=ON \
           -DCMAKE_BUILD_TYPE=Release \
           -DBUILD_UNIT_TESTS=ON \
           -DBUILD_EXAMPLES=OFF \
@@ -703,7 +741,7 @@ jobs:
 
   tent-ci:
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.tent == 'true'
+    if: needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -894,7 +932,7 @@ jobs:
   store-rs-ci:
     name: Store-RS Classic TE smoke
     needs: [fast-checks]
-    if: needs.fast-checks.outputs.store_rs == 'true'
+    if: needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     env:
@@ -1046,9 +1084,33 @@ jobs:
           echo "$NEEDS_JSON"
           test "$PASSED" = true
 
+      - name: Check documentation job
+        env:
+          EXPECTED: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
+          RESULT: ${{ needs.docs-check.result }}
+        run: test "$RESULT" = "$EXPECTED"
+
+      - name: Require approval for heavy CI
+        env:
+          RUN_CI: ${{ needs.fast-checks.outputs.run_ci }}
+          NEEDS_HEAVY_CI: >-
+            ${{ needs.fast-checks.outputs.src == 'true' ||
+                needs.fast-checks.outputs.tent == 'true' ||
+                needs.fast-checks.outputs.store_rs == 'true' }}
+        run: |
+          if [ "$NEEDS_HEAVY_CI" = "true" ] && [ "$RUN_CI" != "true" ]; then
+            echo "::notice::Fast checks passed. Full CI will run automatically after a maintainer approves this PR (or after adding the 'run-ci' label and re-running jobs)."
+            {
+              echo "### Waiting for Maintainer Approval"
+              echo ""
+              echo "All fast checks passed. Heavy build and test jobs will run automatically after a maintainer approves this PR. To run them before approval, add the \`run-ci\` label and select **Re-run jobs** on this workflow run (or push a new commit)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
       - name: Check source jobs
         env:
-          EXPECTED: ${{ needs.fast-checks.outputs.src == 'true' && 'success' || 'skipped' }}
+          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.src == 'true') && 'success' || 'skipped' }}
           RESULTS: >-
             ${{ needs.build-wheel.result }}
             ${{ needs.unit-tests.result }}
@@ -1064,18 +1126,12 @@ jobs:
 
       - name: Check TENT jobs
         env:
-          EXPECTED: ${{ needs.fast-checks.outputs.tent == 'true' && 'success' || 'skipped' }}
+          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.tent == 'true') && 'success' || 'skipped' }}
           RESULT: ${{ needs.tent-ci.result }}
         run: test "$RESULT" = "$EXPECTED"
 
       - name: Check Store-RS job
         env:
-          EXPECTED: ${{ needs.fast-checks.outputs.store_rs == 'true' && 'success' || 'skipped' }}
+          EXPECTED: ${{ (needs.fast-checks.outputs.run_ci == 'true' && needs.fast-checks.outputs.store_rs == 'true') && 'success' || 'skipped' }}
           RESULT: ${{ needs.store-rs-ci.result }}
-        run: test "$RESULT" = "$EXPECTED"
-
-      - name: Check documentation job
-        env:
-          EXPECTED: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
-          RESULT: ${{ needs.docs-check.result }}
         run: test "$RESULT" = "$EXPECTED"
