@@ -2322,6 +2322,7 @@ MergeResult mergeRequests(const std::vector<Request>& requests,
         // A merged request carries one producer dependency; mixing events
         // would drop the ordering of the other half.
         if (last.req.producer_event != curr.req.producer_event) return false;
+        if (last.req.source_ready != curr.req.source_ready) return false;
         if (!last.boundary.source_key || !curr.boundary.source_key ||
             !last.boundary.target_key || !curr.boundary.target_key) {
             return false;

@@ -658,10 +658,11 @@ int TransferEnginePy::transferSyncRead(const char* target_hostname,
 int TransferEnginePy::batchTransferSyncWrite(
     const char* target_hostname, std::vector<uintptr_t> buffers,
     std::vector<uintptr_t> peer_buffer_addresses, std::vector<size_t> lengths,
-    const std::string& transport_hint, const std::string& nic_hint) {
+    const std::string& transport_hint, const std::string& nic_hint,
+    bool source_ready) {
     return batchTransferSync(target_hostname, buffers, peer_buffer_addresses,
                              lengths, TransferOpcode::WRITE, nullptr,
-                             transport_hint, nic_hint);
+                             transport_hint, nic_hint, source_ready);
 }
 
 int TransferEnginePy::batchTransferSyncRead(
@@ -1100,8 +1101,13 @@ int TransferEnginePy::batchTransferSync(
     const char* target_hostname, std::vector<uintptr_t> buffers,
     std::vector<uintptr_t> peer_buffer_addresses, std::vector<size_t> lengths,
     TransferOpcode opcode, TransferNotify* notify,
-    const std::string& transport_hint, const std::string& nic_hint) {
+    const std::string& transport_hint, const std::string& nic_hint,
+    bool source_ready) {
     py::gil_scoped_release release;
+    if (source_ready && opcode != TransferOpcode::WRITE) {
+        LOG(ERROR) << "source_ready is only supported for WRITE transfers";
+        return -1;
+    }
     Transport::SegmentHandle handle;
     {
         std::lock_guard<std::mutex> guard(mutex_);
@@ -1179,7 +1185,7 @@ int TransferEnginePy::batchTransferSync(
                 handle, batch_size, build_requests,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(deadline -
                                                                      now),
-                &failure);
+                &failure, source_ready);
             if (result) {
                 if (result->ok()) return 0;
                 LOG(ERROR) << "Parallel batch transfer failed: "
@@ -1205,8 +1211,9 @@ int TransferEnginePy::batchTransferSync(
             notify
                 ? engine_->submitTransferWithNotify(
                       batch_id, entries,
-                      TransferMetadata::NotifyDesc{notify->name, notify->msg})
-                : engine_->submitTransfer(batch_id, entries);
+                      TransferMetadata::NotifyDesc{notify->name, notify->msg},
+                      source_ready)
+                : engine_->submitTransfer(batch_id, entries, source_ready);
         if (!s.ok()) {
             LOG(ERROR) << "batchTransferSync: submitTransfer failed for "
                        << target_hostname << " (batch of " << batch_size
@@ -2103,7 +2110,8 @@ NB_MODULE(engine, m) {
                  &TransferEnginePy::batchTransferSyncWrite,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("source_ready") = false)
             .def("batch_transfer_sync_read",
                  &TransferEnginePy::batchTransferSyncRead,
                  py::arg("target_hostname"), py::arg("buffers"),
@@ -2188,7 +2196,8 @@ NB_MODULE(engine, m) {
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),
                  py::arg("opcode"), py::arg("notify").none() = py::none(),
-                 py::arg("transport_hint") = "", py::arg("nic_hint") = "")
+                 py::arg("transport_hint") = "", py::arg("nic_hint") = "",
+                 py::arg("source_ready") = false)
             .def("batch_transfer_async", &TransferEnginePy::batchTransferAsync,
                  py::arg("target_hostname"), py::arg("buffers"),
                  py::arg("peer_buffer_addresses"), py::arg("lengths"),

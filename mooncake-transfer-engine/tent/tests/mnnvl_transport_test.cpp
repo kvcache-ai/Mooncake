@@ -1679,6 +1679,22 @@ TEST_F(MnnvlCompletionTest, CpuBlockAndReadKeepExistingOrdering) {
     expectPattern(source_, 0x69);
 }
 
+TEST_F(MnnvlCompletionTest, ReadySourceDoesNotWaitForUnrelatedCallerWork) {
+    MnnvlTransportTestPeer::configureLocalCopies(transport_, metadata_, false);
+    ASSERT_EQ(cudaMemset(source_, 0x5a, kBufferLength), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    // The source is already complete. This later caller work is unrelated.
+    delayProducer();
+    auto req = request();
+    req.source_ready = true;
+    ASSERT_TRUE(transport_.submitTransferTasks(batch_, {req}).ok());
+    EXPECT_EQ(finish(0).s, COMPLETED);
+    EXPECT_FALSE(release_.load())
+        << "ready source waited for later caller work";
+    release_.store(true);
+    expectPattern(target_, 0x5a);
+}
+
 TEST_F(MnnvlCompletionTest, CopyWaitsForRequestProducerEvent) {
     CUDAStreamPool pool;
     CUDAStreamHandle producer_stream;
