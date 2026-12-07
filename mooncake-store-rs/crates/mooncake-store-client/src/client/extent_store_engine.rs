@@ -76,6 +76,10 @@ const EXTENT_STORE_DELETE_JOURNAL_VERSION: u16 = 1;
 const EXTENT_STORE_DELETE_JOURNAL_RECORD_LEN: usize = 64;
 const EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS: usize = 256;
 const EXTENT_STORE_DELETE_JOURNAL_MAX_PENDING_RECORDS: usize = 4096;
+/// Collection window for one delete-journal group commit. Concurrent deletes
+/// that arrive in this window share one write and sync. A delete that finds no
+/// other record still waits out the window, so a shorter delay favors serial
+/// latency and a longer delay favors sharing the sync.
 const EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_DELAY: std::time::Duration =
     std::time::Duration::from_millis(5);
 const DEFAULT_EXTENT_STORE_SEGMENT_SIZE: u64 = 1024 * 1024 * 1024;
@@ -1127,6 +1131,8 @@ struct ExtentStoreDeleteJournalState {
     fail_next_persists: u32,
     #[cfg(test)]
     committed_batch_sizes: Vec<usize>,
+    #[cfg(test)]
+    leader_elections: u64,
 }
 
 struct ExtentStoreWrite<'a> {

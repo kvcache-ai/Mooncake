@@ -701,6 +701,8 @@ fn open_delete_journal(root: &ExtentStorePath) -> Result<Arc<ExtentStoreDeleteJo
             fail_next_persists: 0,
             #[cfg(test)]
             committed_batch_sizes: Vec::new(),
+            #[cfg(test)]
+            leader_elections: 0,
         }),
         commit_cv: Condvar::new(),
     }))
@@ -737,24 +739,27 @@ impl ExtentStoreDeleteJournal {
             StoreError::InvalidState("extent store delete journal sequence overflow".to_string())
         })?;
         state.pending.push((sequence, record));
-
         if state.flushing {
-            while state.durable_sequence < sequence
-                && state.failed_through_sequence < sequence
-            {
-                self.commit_cv.wait(&mut state);
-            }
-            return delete_journal_commit_result(&state, sequence)
-                .expect("delete journal waiter must observe a completed batch");
+            self.commit_cv.notify_all();
         }
 
-        state.flushing = true;
+        loop {
+            if let Some(result) = delete_journal_commit_result(&state, sequence) {
+                return result;
+            }
+            if !state.flushing {
+                state.flushing = true;
+                #[cfg(test)]
+                {
+                    state.leader_elections = state.leader_elections.saturating_add(1);
+                }
+                break;
+            }
+            self.commit_cv.wait(&mut state);
+        }
+
         let commit_delay = state.commit_delay;
-        drop(state);
-        // Give concurrent deletes a bounded window to join this commit. The
-        // engine lock is not held here, so the journal can collect a batch.
-        std::thread::sleep(commit_delay);
-        state = self.state.lock();
+        collect_delete_journal_group(self, &mut state, commit_delay);
 
         loop {
             if state.pending.is_empty() {
@@ -769,7 +774,7 @@ impl ExtentStoreDeleteJournal {
             let batch = state.pending.drain(..batch_len).collect::<Vec<_>>();
             let batch_last_sequence = batch
                 .last()
-                .map(|(sequence, _)| *sequence)
+                .map(|(batch_sequence, _)| *batch_sequence)
                 .expect("delete journal group commit must have a pending batch");
             #[cfg(test)]
             if state.fail_next_persists > 0 {
@@ -817,11 +822,37 @@ impl ExtentStoreDeleteJournal {
             state.durable_sequence = state.durable_sequence.max(batch_last_sequence);
             #[cfg(test)]
             state.committed_batch_sizes.push(batch.len());
-            self.commit_cv.notify_all();
-            if state.pending.is_empty() {
+            // This caller is done once its own record is durable. Later deletes
+            // stay queued for the next leader instead of extending this call.
+            let leader_done = sequence <= batch_last_sequence || state.pending.is_empty();
+            if leader_done {
                 state.flushing = false;
-                return Ok(());
             }
+            self.commit_cv.notify_all();
+            if leader_done {
+                return delete_journal_leader_result(&state, sequence, None);
+            }
+        }
+    }
+}
+
+fn collect_delete_journal_group(
+    journal: &ExtentStoreDeleteJournal,
+    state: &mut parking_lot::MutexGuard<'_, ExtentStoreDeleteJournalState>,
+    commit_delay: std::time::Duration,
+) {
+    let deadline = std::time::Instant::now() + commit_delay;
+    while state.pending.len() < EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if journal
+            .commit_cv
+            .wait_for(&mut *state, remaining)
+            .timed_out()
+        {
+            break;
         }
     }
 }

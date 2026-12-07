@@ -385,6 +385,64 @@
     }
 
     #[test]
+    fn extent_store_delete_journal_leader_hands_off_after_its_batch() {
+        let root = test_extent_store_root("delete-journal-leader-bound");
+        let payload = vec![0x11u8; 32];
+        let delete_count = EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS + 1;
+        let engine = Arc::new(
+            ExtentStoreEngine::new_with_segment_size(
+                root.path(),
+                EXTENT_STORE_ALIGNMENT * (delete_count as u64 + 2),
+            )
+            .expect("extent store should start"),
+        );
+        let locators = (0..delete_count)
+            .map(|index| {
+                engine
+                    .put(&format!("logical/leader-bound/{index}"), &payload)
+                    .expect("extent store write should succeed")
+            })
+            .collect::<Vec<_>>();
+        let journal = engine.inner.lock().delete_journal.clone();
+        journal.state.lock().commit_delay = std::time::Duration::from_millis(5000);
+        let barrier = Arc::new(std::sync::Barrier::new(delete_count));
+        let handles = locators
+            .into_iter()
+            .map(|locator| {
+                let engine = Arc::clone(&engine);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    engine.delete(&locator)
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            assert!(handle
+                .join()
+                .expect("delete thread should finish")
+                .expect("delete should succeed"));
+        }
+        let state = journal.state.lock();
+        assert!(
+            state.leader_elections >= 2,
+            "the leader that commits the first batch must hand off the remainder: {:?}",
+            state.committed_batch_sizes
+        );
+        assert_eq!(
+            state.committed_batch_sizes.iter().sum::<usize>(),
+            delete_count
+        );
+        assert!(
+            state
+                .committed_batch_sizes
+                .contains(&EXTENT_STORE_DELETE_JOURNAL_GROUP_COMMIT_MAX_RECORDS),
+            "one commit must fill the batch cap: {:?}",
+            state.committed_batch_sizes
+        );
+    }
+
+    #[test]
     fn extent_store_delete_journal_failure_is_not_acknowledged_later() {
         let root = test_extent_store_root("delete-journal-terminal-failure");
         let payload = b"keep-after-journal-failure".to_vec();

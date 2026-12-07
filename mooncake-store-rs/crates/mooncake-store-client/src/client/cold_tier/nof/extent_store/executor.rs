@@ -436,13 +436,25 @@ impl ExtentStoreExecutor {
 
 fn release_overlaps_other(state: &AllocatorState, offset: u64, record_len: u64) -> bool {
     let end = offset.saturating_add(record_len);
-    state.releasing.iter().any(|(other_offset, release)| {
-        if *other_offset == offset {
-            return false;
+    // In-flight claims do not overlap, and the map is ordered by offset, so
+    // only the neighboring claims can intersect this extent.
+    let overlaps = |other_offset: u64, other_len: u64| {
+        let other_end = other_offset.saturating_add(other_len);
+        offset < other_end && other_offset < end
+    };
+    if let Some((other_offset, release)) = state.releasing.range(..offset).next_back() {
+        if overlaps(*other_offset, release.record_len) {
+            return true;
         }
-        let other_end = other_offset.saturating_add(release.record_len);
-        offset < other_end && *other_offset < end
-    })
+    }
+    state
+        .releasing
+        .range((
+            std::ops::Bound::Excluded(offset),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|(other_offset, release)| overlaps(*other_offset, release.record_len))
 }
 
 fn insert_released_extent(state: &mut AllocatorState, locator: &ExtentStoreLocator) -> Result<()> {
