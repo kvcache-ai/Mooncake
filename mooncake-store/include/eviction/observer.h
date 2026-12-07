@@ -5,11 +5,9 @@
 // and a run without any observer is complete. The per-object calls run under
 // the object's write lock, so they must not block or take another key's lock.
 
-#include <string>
-
 #include "eviction/policy.h"
 #include "eviction/report.h"
-#include "object_metadata.h"
+#include "metadata/object_view.h"
 #include "tenant_id.h"
 
 namespace mooncake {
@@ -31,14 +29,14 @@ class Scope {
 };
 
 // An object as an observer sees it.
-struct ObjectView {
-    const TenantId& tenant_id;
-    const std::string& key;
-    const ObjectMetadata& metadata;
-};
+using ObjectView = metadata::ObjectView;
 
 class EvictionObserver {
    public:
+    // Whether per-object callbacks may run concurrently for different keys.
+    // Opt in only when OnApplied and OnSkipped are thread-safe across keys.
+    virtual bool SupportsParallel() const { return false; }
+
     // An object was reclaimed; `view` shows it as reclaiming left it.
     virtual void OnApplied(const ObjectView& /*view*/,
                            const Effect& /*effect*/) {}

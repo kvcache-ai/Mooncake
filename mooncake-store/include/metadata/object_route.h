@@ -45,10 +45,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -87,6 +89,44 @@ struct ObjectRef {
     Generation generation{0};
 };
 
+// Per-slot filing record owned by the namespace's EvictionIndex. Stored inline
+// on KeySlot so filing a key allocates no node of its own.
+struct SlotEvictionState {
+    bool filed{false};
+    uint16_t shard{0};
+    int64_t rank{0};
+    uint64_t identity{0};
+    uint64_t born_seq{0};
+    uint64_t refile_seq{0};
+    void* group{nullptr};
+
+    bool operator==(const SlotEvictionState&) const noexcept = default;
+
+    void FileStandalone(uint16_t chosen_shard, int64_t at_rank,
+                        uint64_t entry_identity, uint64_t born) noexcept {
+        *this = SlotEvictionState{
+            .filed = true,
+            .shard = chosen_shard,
+            .rank = at_rank,
+            .identity = entry_identity,
+            .born_seq = born,
+        };
+    }
+
+    void FileGroup(uint16_t group_shard, int64_t at_rank,
+                   uint64_t entry_identity, void* group_ptr) noexcept {
+        *this = SlotEvictionState{
+            .filed = true,
+            .shard = group_shard,
+            .rank = at_rank,
+            .identity = entry_identity,
+            .group = group_ptr,
+        };
+    }
+
+    void Clear() noexcept { *this = SlotEvictionState{}; }
+};
+
 // What the route's owner keeps on every slot, guarded by the slot lock. The
 // route stores it and never reads it; it survives the objects published in the
 // slot, so the owner returns it to its initial value once the key holds none,
@@ -94,11 +134,8 @@ struct ObjectRef {
 struct SlotOwnerState {
     // Whether the owner's in-flight list holds the slot.
     bool in_flight_listed{false};
-    // Whether the owner's eviction index files the slot, at what rank, and
-    // under which of the index's own entries for a group, if any.
-    bool eviction_filed{false};
-    int64_t eviction_rank{0};
-    void* eviction_group{nullptr};
+    // Where the owner's eviction index has filed the slot, if at all.
+    SlotEvictionState eviction{};
     // Two words for the owner's namespace policy.
     std::array<uint64_t, 2> policy_words{};
 };
@@ -125,6 +162,7 @@ class KeySlot {
     KeySlot& operator=(const KeySlot&) = delete;
 
     const std::string& key() const noexcept { return *key_; }
+    const SlotOwnerState& owner_state() const noexcept { return owner_; }
 
    private:
     friend class ObjectRoute;
@@ -147,9 +185,11 @@ class KeySlot {
     // neither copied nor moved.
     struct Record {
         template <typename... Args>
-        explicit Record(Generation generation, Args&&... metadata_args)
+        explicit Record(Generation generation, std::string_view key,
+                        Args&&... metadata_args)
             : generation(generation),
-              metadata(std::forward<Args>(metadata_args)...) {}
+              metadata(ObjectMetadata::KeyView{key},
+                       std::forward<Args>(metadata_args)...) {}
 
         Generation generation;
         ObjectMetadata metadata;
@@ -165,8 +205,9 @@ class KeySlot {
     mutable std::shared_mutex mutex_;
     std::optional<Record> record_;
     SlotOwnerState owner_;
-    // Hooks into the owner's in-flight list and its eviction index.
+    // Hook into the owner's in-flight list.
     ListHook in_flight_hook_;
+    // Hook into the owner's eviction index.
     ListHook eviction_hook_;
 
    public:
@@ -187,7 +228,8 @@ using SlotMap = std::unordered_map<std::string, KeySlot, TransparentStringHash,
                                    std::equal_to<>>;
 
 // One of a route's stripes: a share of its slots under one lock.
-struct Stripe {
+// Cacheline-aligned so adjacent stripes do not false-share their shared_mutex.
+struct alignas(64) Stripe {
     mutable std::shared_mutex lock;
     SlotMap slots;
 };
@@ -268,6 +310,8 @@ inline void SlotHandle::reset() noexcept {
 // route built to report them, since every read pays for the call.
 class RouteObserver {
    public:
+    // Runs inside Guard::TearDown while the object's record is still alive.
+    virtual void OnBeforeTearDown(const WriteGuard& /*guard*/) {}
     virtual void OnWriteRelease(const WriteGuard& guard) = 0;
     virtual void OnReadRelease(const ReadGuard& /*guard*/) {}
 
@@ -305,6 +349,9 @@ class Guard {
     ~Guard();
 
     const std::string& key() const { return slot_->key(); }
+    [[nodiscard]] bool BelongsTo(const ObjectRoute& route) const noexcept {
+        return route_ == &route;
+    }
 
     // Whether the key holds an object.
     bool has_object() const { return slot_->record_.has_value(); }
@@ -320,9 +367,9 @@ class Guard {
     // arguments, and wires its group membership and the group's shared lease;
     // the state starts empty. Returns the new publication's generation.
     //
-    // Two caller bugs abort in every build rather than corrupt the route: a
-    // key that already holds an object, whose group membership and count the
-    // new one would strand, and metadata whose user_key is not this key.
+    // A caller bug aborts in every build rather than corrupt the route: a key
+    // that already holds an object, whose group membership and count the new
+    // one would strand.
     //
     // Nobody else can reach the object until the guard is released, so the
     // caller finishes setting it up through metadata() and state().
@@ -354,6 +401,12 @@ class Guard {
         : route_(route),
           slot_(std::move(slot)),
           lock_(slot_->mutex_) {}
+
+    Guard(Route* route, SlotHandle slot,
+          std::try_to_lock_t) NO_THREAD_SAFETY_ANALYSIS
+        : route_(route),
+          slot_(std::move(slot)),
+          lock_(slot_->mutex_, std::try_to_lock) {}
 
     // Marks the guard as handed to a caller, so its release is reported to
     // the observer; one the route takes and drops itself, finding the key
@@ -406,9 +459,28 @@ class ObjectRoute {
         return Acquire<LockMode::kRead>(*this, ref.key, ref.generation);
     }
 
+    // Visits each present key in `keys` under its shared key lock, grouping
+    // larger batches by stripe so each stripe lock is taken once instead of
+    // once per key. `on_hit(size_t index, const ObjectMetadata&)` runs under
+    // the key's shared lock (and possibly its stripe's shared lock), so it
+    // must not reach any route or block on locks ordered before a stripe/slot
+    // lock. Missing keys are skipped.
+    template <typename OnHit>
+    void BatchRead(std::span<const std::string> keys, OnHit&& on_hit) const;
+
     // The object under `key`, held exclusively; nullopt when it holds none.
     [[nodiscard]] std::optional<WriteGuard> Write(std::string_view key) {
         return Acquire<LockMode::kWrite>(*this, key, std::nullopt);
+    }
+    // Nonblocking key-lock admission for background range eviction. Finding
+    // the slot still takes its stripe lock; no key lock is waited on.
+    [[nodiscard]] std::optional<WriteGuard> TryWrite(std::string_view key) {
+        SlotHandle slot = FindSlot(key);
+        if (!slot) return std::nullopt;
+        WriteGuard guard(this, std::move(slot), std::try_to_lock);
+        if (!guard.lock_.owns_lock() || !guard.has_object())
+            return std::nullopt;
+        return std::optional<WriteGuard>(std::move(guard).HandOut());
     }
     // The same, only while `ref` is still the key's current publication.
     [[nodiscard]] std::optional<WriteGuard> Write(const ObjectRef& ref) {
@@ -475,12 +547,49 @@ class ObjectRoute {
     friend class Guard;
     friend struct test::ObjectRouteTestPeer;
 
+    static_assert((kStripeCount & (kStripeCount - 1)) == 0,
+                  "kStripeCount must be a power of two");
+
+    [[nodiscard]] static constexpr size_t StripeIndexFromHash(
+        size_t hash) noexcept {
+        return hash & (kStripeCount - 1);
+    }
     [[nodiscard]] static size_t StripeIndex(std::string_view key) {
-        return TransparentStringHash{}(key) % kStripeCount;
+        return StripeIndexFromHash(TransparentStringHash{}(key));
     }
     [[nodiscard]] Stripe& StripeOf(std::string_view key) const {
         return stripes_[StripeIndex(key)];
     }
+
+    struct DeferredRead {
+        size_t index;
+        SlotHandle slot;
+    };
+    struct HashedKeyIndex {
+        uint32_t index;
+        size_t hash;
+    };
+
+    // Probes one key while `stripe.lock` is held shared. Uncontended hits skip
+    // SlotHandle refcount atomics; contended slots are appended to `deferred`
+    // and resolved after releasing the stripe lock to preserve lock order.
+    template <typename OnHit>
+    static void ReadKeyInLockedStripe(Stripe& stripe, size_t index,
+                                      PrehashedStringView key,
+                                      std::vector<DeferredRead>& deferred,
+                                      OnHit& on_hit);
+
+    template <typename OnHit>
+    static void ResolveDeferredReads(std::vector<DeferredRead>& deferred,
+                                     OnHit& on_hit);
+
+    template <typename OnHit>
+    void BatchReadDirect(std::span<const std::string> keys,
+                         OnHit& on_hit) const;
+
+    template <typename OnHit>
+    void BatchReadGrouped(std::span<const std::string> keys,
+                          OnHit& on_hit) const;
 
     // The key locked in `kMode` on `route`, handed out only while it holds an
     // object and, given a `generation`, only while that is the current
@@ -559,6 +668,9 @@ void Guard<kMode>::TearDown() const
     if (!has_object()) {
         LOG(FATAL) << "TearDown on key " << key() << ", which holds no object";
     }
+    if (handed_out_ && route_->observer_ != nullptr) {
+        route_->observer_->OnBeforeTearDown(*this);
+    }
     route_->TearDownLocked(*slot_);
 }
 
@@ -584,6 +696,9 @@ class ObjectRoute::Cursor {
         using State = typename Guard<kMode>::State;
 
         const std::string& key() const { return slot_.key(); }
+        [[nodiscard]] bool BelongsTo(const ObjectRoute& route) const noexcept {
+            return route_ == &route;
+        }
         Generation generation() const { return slot_.record_->generation; }
         ObjectRef ref() const { return {key(), generation()}; }
         Metadata& metadata() const { return slot_.record_->metadata; }
@@ -597,7 +712,9 @@ class ObjectRoute::Cursor {
 
        private:
         friend class Cursor;
-        explicit Object(KeySlot& slot) : slot_(slot) {}
+        Object(const ObjectRoute* route, KeySlot& slot)
+            : route_(route), slot_(slot) {}
+        const ObjectRoute* route_;
         KeySlot& slot_;
     };
 
@@ -605,7 +722,9 @@ class ObjectRoute::Cursor {
 
     class Iterator {
        public:
-        Object operator*() const { return Object(*cursor_->current_); }
+        Object operator*() const {
+            return Object(&cursor_->route_, *cursor_->current_);
+        }
         Iterator& operator++() {
             cursor_->Advance();
             return *this;
@@ -760,9 +879,10 @@ inline ObjectRoute::~ObjectRoute() {
 
 inline SlotHandle ObjectRoute::FindSlot(std::string_view key) const {
     AssertNotInCursor();
-    Stripe& stripe = StripeOf(key);
+    const size_t hash = TransparentStringHash{}(key);
+    Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
     std::shared_lock<std::shared_mutex> lock(stripe.lock);
-    const auto it = stripe.slots.find(key);
+    const auto it = stripe.slots.find(PrehashedStringView{key, hash});
     return it == stripe.slots.end() ? SlotHandle()
                                     : SlotHandle(stripe, it->second);
 }
@@ -800,18 +920,175 @@ inline WriteGuard ObjectRoute::WriteKey(std::string_view key) {
     return WriteGuard(this, FindOrCreateSlot(key)).HandOut();
 }
 
+template <typename OnHit>
+void ObjectRoute::ReadKeyInLockedStripe(Stripe& stripe, size_t index,
+                                        PrehashedStringView key,
+                                        std::vector<DeferredRead>& deferred,
+                                        OnHit& on_hit) {
+    const auto it = stripe.slots.find(key);
+    if (it == stripe.slots.end()) {
+        return;
+    }
+    KeySlot& slot = it->second;
+    std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_,
+                                                  std::try_to_lock);
+    if (!slot_lock.owns_lock()) [[unlikely]] {
+        deferred.push_back({index, SlotHandle(stripe, slot)});
+        return;
+    }
+    if (slot.record_.has_value()) {
+        on_hit(index, slot.record_->metadata);
+    }
+}
+
+template <typename OnHit>
+void ObjectRoute::ResolveDeferredReads(std::vector<DeferredRead>& deferred,
+                                       OnHit& on_hit) {
+    for (DeferredRead& item : deferred) {
+        KeySlot& slot = *item.slot;
+        std::shared_lock<std::shared_mutex> slot_lock(slot.mutex_);
+        if (slot.record_.has_value()) {
+            on_hit(item.index, slot.record_->metadata);
+        }
+    }
+    deferred.clear();
+}
+
+template <typename OnHit>
+void ObjectRoute::BatchReadDirect(std::span<const std::string> keys,
+                                  OnHit& on_hit) const {
+    std::vector<DeferredRead> deferred;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const size_t hash = TransparentStringHash{}(keys[i]);
+        Stripe& stripe = stripes_[StripeIndexFromHash(hash)];
+        std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
+        ReadKeyInLockedStripe(stripe, i, PrehashedStringView{keys[i], hash},
+                              deferred, on_hit);
+    }
+    if (!deferred.empty()) [[unlikely]] {
+        ResolveDeferredReads(deferred, on_hit);
+    }
+}
+
+template <typename OnHit>
+void ObjectRoute::BatchReadGrouped(std::span<const std::string> keys,
+                                   OnHit& on_hit) const {
+    struct Scratch {
+        std::vector<size_t> hashes;
+        std::vector<HashedKeyIndex> grouped;
+    };
+    thread_local Scratch scratch;
+
+    const size_t n = keys.size();
+    scratch.hashes.resize(n);
+    scratch.grouped.resize(n);
+
+    // 1. Hash each key once and count how many fall into each stripe.
+    std::array<uint32_t, kStripeCount> counts{};
+    for (size_t i = 0; i < n; ++i) {
+        const size_t hash = TransparentStringHash{}(keys[i]);
+        scratch.hashes[i] = hash;
+        ++counts[StripeIndexFromHash(hash)];
+    }
+
+    // 2. Prefix-sum stripe ranges and scatter (index, hash) into stripe order.
+    std::array<uint32_t, kStripeCount> offsets;
+    std::array<uint32_t, kStripeCount> write_pos;
+    uint32_t running = 0;
+    for (size_t s = 0; s < kStripeCount; ++s) {
+        offsets[s] = running;
+        write_pos[s] = running;
+        running += counts[s];
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const size_t hash = scratch.hashes[i];
+        scratch.grouped[write_pos[StripeIndexFromHash(hash)]++] = {
+            static_cast<uint32_t>(i), hash};
+    }
+
+    // 3. Sweep stripes from a rotating start so concurrent readers do not
+    //    lockstep onto the same stripe mutex cache lines.
+    static std::atomic<size_t> next_start_stripe{0};
+    const size_t start_stripe = StripeIndexFromHash(
+        next_start_stripe.fetch_add(137, std::memory_order_relaxed));
+
+    std::vector<DeferredRead> deferred;
+    for (size_t step = 0; step < kStripeCount; ++step) {
+        const size_t s = StripeIndexFromHash(start_stripe + step);
+        if (counts[s] == 0) {
+            continue;
+        }
+        Stripe& stripe = stripes_[s];
+        std::shared_lock<std::shared_mutex> stripe_lock(stripe.lock);
+        if (stripe.slots.empty()) {
+            continue;
+        }
+
+        const uint32_t begin = offsets[s];
+        const uint32_t end = begin + counts[s];
+        for (uint32_t pos = begin; pos < end; ++pos) {
+            if (pos + 2 < end) {
+                __builtin_prefetch(&keys[scratch.grouped[pos + 2].index], 0, 1);
+            }
+            const HashedKeyIndex& entry = scratch.grouped[pos];
+            ReadKeyInLockedStripe(
+                stripe, entry.index,
+                PrehashedStringView{keys[entry.index], entry.hash}, deferred,
+                on_hit);
+        }
+    }
+
+    if (!deferred.empty()) [[unlikely]] {
+        ResolveDeferredReads(deferred, on_hit);
+    }
+
+    // Release scratch after unusually large batches so worker threads do not
+    // retain excessive memory indefinitely.
+    constexpr size_t kMaxRetainedScratch = 262144;
+    if (scratch.grouped.capacity() > kMaxRetainedScratch) {
+        std::vector<size_t>().swap(scratch.hashes);
+        std::vector<HashedKeyIndex>().swap(scratch.grouped);
+    }
+}
+
+template <typename OnHit>
+void ObjectRoute::BatchRead(std::span<const std::string> keys,
+                            OnHit&& on_hit) const {
+    AssertNotInCursor();
+    if (keys.empty()) {
+        return;
+    }
+    if (report_reads_) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (auto guard = Read(keys[i])) {
+                on_hit(i, guard->metadata());
+            }
+        }
+        return;
+    }
+    if (object_count_.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+
+    constexpr size_t kStripeGroupThreshold = 256;
+    if (keys.size() < kStripeGroupThreshold ||
+        keys.size() > std::numeric_limits<uint32_t>::max()) {
+        BatchReadDirect(keys, on_hit);
+    } else {
+        BatchReadGrouped(keys, on_hit);
+    }
+}
+
 template <typename... Args>
 Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
     const Generation generation =
         next_generation_.fetch_add(1, std::memory_order_relaxed);
     ObjectMetadata& metadata =
-        slot.record_.emplace(generation, std::forward<Args>(metadata_args)...)
+        slot.record_
+            .emplace(generation, slot.key(),
+                     std::forward<Args>(metadata_args)...)
             .metadata;
     slot.state_.fetch_or(KeySlot::kOccupied, std::memory_order_relaxed);
-    if (metadata.user_key != slot.key()) {
-        LOG(FATAL) << "Publish under key " << slot.key()
-                   << " of an object keyed " << metadata.user_key;
-    }
     if (!metadata.group_id.empty()) {
         // AddMember returns null only for an empty group_id.
         auto lease = groups_.AddMember(metadata.group_id, slot.key());

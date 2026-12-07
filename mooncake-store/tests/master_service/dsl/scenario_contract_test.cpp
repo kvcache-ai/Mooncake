@@ -123,7 +123,7 @@ static_assert(SupportsThen<ReadableObjects>);
 
 MasterServiceConfig ContractOffloadConfig() {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
     return config;
 }
@@ -412,6 +412,15 @@ TEST(MasterScenarioContractTest, ReportsUnexpectedBatchProbeResult) {
             .Given(Objects({"present"}).Size(1_KB).CompleteOn("memory"))
             .Then(BatchProbe({"present", "missing"}).Returns({true, true})),
         "BatchProbe returned an unexpected result for key missing");
+}
+
+TEST(MasterScenarioContractTest, ReportsBatchProbePolicyRejection) {
+    EXPECT_NONFATAL_FAILURE(
+        MasterScenario("batch probe policy rejection")
+            .Given(MemoryNode("memory"))
+            .Given(Objects({"key"}).Size(1_KB).CompleteOn("memory"))
+            .Then(BatchProbe({"key"}).LastHitOnly(0).Returns({true})),
+        "BatchProbe failed for key key: INVALID_PARAMS");
 }
 
 TEST(MasterScenarioContractTest, ReportsUnexpectedMountLocalDiskError) {

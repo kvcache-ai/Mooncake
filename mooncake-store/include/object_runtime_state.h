@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,8 @@ struct ReplicationTask {
     UUID dynamic_replication_lease_id{};
     uint64_t dynamic_replication_version_epoch{0};
     bool durable_cleanup_pending{false};
+    std::optional<ReplicaID> existing_move_target{};
+    ReplicaPin source_pin{};
 };
 
 struct OffloadingTask {
@@ -47,6 +50,9 @@ struct OffloadingTask {
     // offload is pushed once per completed MEMORY replica and those
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
+    // RAII pin on the source MEMORY replica; auto-unpins when erased.
+    ReplicaPin source_pin{};
+    std::optional<uint64_t> weight_operation_id;
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source
@@ -88,12 +94,6 @@ struct PromotionCandidate {
     // consumption; reset only when a genuinely new chain starts (fresh
     // insert with 0, e.g. after a give-up or a success).
     uint32_t execution_failures{0};
-    // True when the task was registered by a prefetch caller
-    // (RegisterPrefetchTask) rather than promotion-on-hit admission. Same
-    // execution chain, but failure handling differs: a prefetch failure is
-    // retried by the client-side throttle, not re-recorded as an on-hit
-    // candidate.
-    bool from_prefetch{false};
 };
 
 // NotifyPromotionSuccess should commit, so a concurrent Put on the
@@ -129,6 +129,8 @@ struct PromotionTask {
     // SSD prefetch admission. NotifyPromotionSuccess grants a read lease
     // so the promoted replica survives until the follow-up get.
     bool from_prefetch{false};
+    // RAII pin on the source LOCAL_DISK replica; auto-unpins when erased.
+    ReplicaPin source_pin{};
 };
 
 }  // namespace mooncake

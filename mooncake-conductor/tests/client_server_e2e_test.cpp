@@ -13,7 +13,9 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -886,10 +888,18 @@ class RouterEventPublisher {
     std::string Endpoint() { return socket_.Endpoint(); }
 
     bool WaitForSubscriber() {
-        zmq::detail::Message message;
-        const auto size = socket_.recv(message);
-        return size && *size > 0 &&
-               static_cast<const unsigned char*>(message.data())[0] == 1;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            zmq::detail::Message message;
+            const auto size = socket_.recv(message);
+            if (!size) return false;
+            if (*size > 0 &&
+                static_cast<const unsigned char*>(message.data())[0] == 1)
+                return true;
+            // A preceding registration may have left an unsubscribe frame.
+        }
+        return false;
     }
 
     void Publish(const std::string& payload) {
@@ -937,6 +947,90 @@ class RouterEventPublisher {
     zmq::detail::Socket socket_;
     uint64_t sequence_ = 0;
 };
+
+void PublishVllmCpu(RouterEventPublisher& publisher, uint64_t hash,
+                    bool removed = false) {
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> packer(&buffer);
+    packer.pack_array(3);
+    packer.pack(1.25);
+    packer.pack_array(1);
+    packer.pack_map(removed ? 3 : 8);
+    packer.pack("type");
+    packer.pack(removed ? "BlockRemoved" : "BlockStored");
+    packer.pack("block_hashes");
+    packer.pack(std::vector<uint64_t>{hash});
+    packer.pack("medium");
+    packer.pack("CPU");
+    if (!removed) {
+        packer.pack("parent_block_hash");
+        packer.pack_nil();
+        packer.pack("token_ids");
+        packer.pack_nil();
+        packer.pack("block_size");
+        packer.pack(16);
+        packer.pack("lora_id");
+        packer.pack_nil();
+        packer.pack("lora_name");
+        packer.pack_nil();
+    }
+    packer.pack(0);
+    publisher.Publish(std::string(buffer.data(), buffer.size()));
+}
+
+void PublishMooncakeCpu(RouterEventPublisher& publisher, uint64_t hash,
+                        bool removed = false) {
+    constexpr int64_t timestamp = 1700000000123;
+    msgpack::sbuffer buffer;
+    msgpack::packer<msgpack::sbuffer> packer(&buffer);
+    packer.pack_array(3);
+    packer.pack(timestamp);
+    packer.pack_array(1);
+    packer.pack_map(removed ? 16 : 18);
+    packer.pack("event_type");
+    packer.pack(removed ? "removed" : "stored");
+    packer.pack("event_id");
+    packer.pack(1);
+    packer.pack("timestamp");
+    packer.pack(timestamp);
+    packer.pack("model_name");
+    packer.pack(E2EContext().model_name);
+    packer.pack("block_size");
+    packer.pack(E2EContext().block_size);
+    packer.pack("additional_salt");
+    packer.pack_nil();
+    packer.pack("lora_name");
+    packer.pack_nil();
+    packer.pack("tenant_id");
+    packer.pack(E2EContext().tenant_id);
+    packer.pack("backend_id");
+    packer.pack("e2e-backend");
+    packer.pack("medium");
+    packer.pack("CPU");
+    packer.pack("dp_rank");
+    packer.pack(0);
+    packer.pack("group_id");
+    packer.pack_nil();
+    packer.pack("seq_hashes");
+    packer.pack(std::vector<uint64_t>{hash});
+    packer.pack("base_block_idx");
+    packer.pack_nil();
+    packer.pack("object_key");
+    packer.pack("e2e-object");
+    char low64[17];
+    std::snprintf(low64, sizeof(low64), "%016llx",
+                  static_cast<unsigned long long>(hash));
+    packer.pack("connector_block_hash");
+    packer.pack(std::string(48, '0') + low64);
+    if (!removed) {
+        packer.pack("parent_hash");
+        packer.pack_nil();
+        packer.pack("token_ids");
+        packer.pack_nil();
+    }
+    packer.pack(0);
+    publisher.Publish(std::string(buffer.data(), buffer.size()));
+}
 
 enum class QueryProtocol { kHttp, kRpc };
 
@@ -1178,6 +1272,191 @@ TEST_P(RouterQueryTest, FallsBackOnMissAndQueryFailure) {
     manager_.Stop();
     EXPECT_FALSE(Query(request_).has_value());
     ASSERT_NO_FATAL_FAILURE(ExpectRoute(0, RouteReason::kQueryFailed));
+}
+
+TEST(ClientServerE2ETest, VllmCpuLocalYieldsToMooncakeAcrossPublicQueries) {
+    RouterEventPublisher a;
+    RouterEventPublisher b;
+    RouterEventPublisher pool;
+    EventManager manager({}, 0, kRpcPort);
+    ASSERT_TRUE(manager.StartHTTPServer());
+    ASSERT_TRUE(manager.StartRPCServer());
+    manager.Start();
+    const uint16_t http_port = EventManagerTestPeer::HttpPort(manager);
+    ConductorClient client;
+    ASSERT_NO_FATAL_FAILURE(
+        SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort)));
+    auto engine_a = E2EService("engine-a", a.Endpoint());
+    auto engine_b = E2EService("engine-b", b.Endpoint());
+    auto shared_pool = E2EService("shared-pool", pool.Endpoint());
+    shared_pool.publisher_kind = common::PublisherKind::kMooncake;
+    ASSERT_TRUE(client.Register(engine_a).has_value());
+    ASSERT_TRUE(a.WaitForSubscriber());
+    ASSERT_TRUE(client.Register(engine_b).has_value());
+    ASSERT_TRUE(b.WaitForSubscriber());
+    ASSERT_TRUE(client.Register(shared_pool).has_value());
+    ASSERT_TRUE(pool.WaitForSubscriber());
+
+    QueryRequest request{.context = E2EContext(), .token_ids = Sequence(1, 16)};
+    const auto hashes =
+        ProjectedFor(request.context, E2EProfile(), request.token_ids);
+    ASSERT_EQ(hashes.size(), 1u);
+    coro_http::coro_http_client http;
+    auto query =
+        [&](const QueryRequest& requested) -> std::optional<Json::Value> {
+        const auto rpc = client.Query(requested);
+        if (!rpc) return std::nullopt;
+        return QueryResultToJson(*rpc)["instances"];
+    };
+    auto wait_for = [&](int64_t local_b, int64_t shared_a,
+                        int64_t shared_b) -> ::testing::AssertionResult {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        Json::Value last_rpc;
+        Json::Value last_http;
+        do {
+            const auto result = query(request);
+            if (result) last_rpc = *result;
+            const auto response =
+                HttpPost(http, http_port, "/query", QueryMsgpackBody(request));
+            if (response.status == 200) {
+                last_http = DecodeMsgpackBody(response.body)["instances"];
+            }
+            if (result && last_rpc == last_http &&
+                last_rpc["engine-b"]["cpu_local"].asInt64() == local_b &&
+                last_rpc["engine-a"]["cpu_share"].asInt64() == shared_a &&
+                last_rpc["engine-b"]["cpu_share"].asInt64() == shared_b) {
+                return ::testing::AssertionSuccess();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return ::testing::AssertionFailure()
+               << "query state did not converge: rpc=" << last_rpc
+               << " http=" << last_http;
+    };
+    std::array<MockBackend, 2> backends{
+        {{"engine-a", 0, {}}, {"engine-b", 0, {}}}};
+    MockRouter router(query, backends);
+
+    PublishVllmCpu(b, hashes[0].value);
+    ASSERT_TRUE(wait_for(16, 0, 16));
+    EXPECT_EQ(router.Route(request).backend, 1u);
+    PublishMooncakeCpu(pool, hashes[0].value);
+    ASSERT_TRUE(wait_for(0, 16, 16));
+    EXPECT_EQ(router.Route(request).backend, 0u);
+    PublishMooncakeCpu(pool, hashes[0].value, true);
+    ASSERT_TRUE(wait_for(0, 0, 0));
+    EXPECT_EQ(router.Route(request).reason, RouteReason::kMiss);
+    PublishVllmCpu(b, hashes[0].value);
+    ASSERT_TRUE(wait_for(16, 0, 16));
+    EXPECT_EQ(router.Route(request).backend, 1u);
+
+    client.Close();
+    manager.Stop();
+}
+
+TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
+    RouterEventPublisher publisher;
+    EventManager manager({}, 0, kRpcPort);
+    ASSERT_TRUE(manager.StartHTTPServer());
+    ASSERT_TRUE(manager.StartRPCServer());
+    ConductorClient client;
+    SetupWithRetry(client, "127.0.0.1:" + std::to_string(kRpcPort));
+    common::ServiceConfig service;
+    service.endpoint = publisher.Endpoint();
+    service.publisher_kind = common::PublisherKind::kVllm;
+    service.model_name = "moonshotai/Kimi-K3";
+    service.tenant_id = "default";
+    service.instance_id = "hybrid-engine";
+    service.block_size = 16;
+    service.hash_profile = E2EProfile();
+    ASSERT_TRUE(client.Register(service));
+    ASSERT_TRUE(publisher.WaitForSubscriber());
+    QueryRequest request{E2EContext(), Sequence(1, 48)};
+    request.context.model_name = service.model_name;
+    const auto hashes =
+        ProjectedFor(request.context, service.hash_profile, request.token_ids);
+    auto publish = [&](bool removed, int group,
+                       const std::vector<ProjectedPrefix>& values) {
+        msgpack::sbuffer buffer;
+        msgpack::packer<msgpack::sbuffer> packer(&buffer);
+        packer.pack_array(3);
+        // msgpack-c 6 packs an integral double as an integer, which the vLLM
+        // decoder rejects as a timestamp, so write the float64 encoding.
+        RouterEventPublisher::PackFloat64(buffer, 1.0);
+        packer.pack_array(1);
+        packer.pack_map(removed ? 4 : 9);
+        packer.pack("type");
+        packer.pack(removed ? "BlockRemoved" : "BlockStored");
+        packer.pack("block_hashes");
+        packer.pack_array(static_cast<uint32_t>(values.size()));
+        for (auto hash : values) packer.pack(hash.value);
+        packer.pack("medium");
+        packer.pack("GPU");
+        packer.pack("group_idx");
+        packer.pack(group);
+        if (!removed) {
+            packer.pack("block_size");
+            packer.pack(16);
+            packer.pack("parent_block_hash");
+            packer.pack_nil();
+            packer.pack("token_ids");
+            packer.pack(group == 0 ? request.token_ids
+                                   : std::vector<int32_t>{});
+            packer.pack("lora_id");
+            packer.pack_nil();
+            packer.pack("lora_name");
+            packer.pack_nil();
+        }
+        packer.pack(0);
+        publisher.Publish(std::string(buffer.data(), buffer.size()));
+    };
+    coro_http::coro_http_client http;
+    const auto http_port = EventManagerTestPeer::HttpPort(manager);
+    auto wait_for = [&](int64_t expected) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            const auto result = client.Query(request);
+            const auto response =
+                HttpPost(http, http_port, "/query", QueryMsgpackBody(request));
+            if (result && result->instances.contains(service.instance_id) &&
+                response.status == 200 &&
+                result->instances.at(service.instance_id).device == expected &&
+                DecodeMsgpackBody(response.body) == QueryResultToJson(*result))
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    publish(false, 0, hashes);
+    ASSERT_TRUE(wait_for(0));  // Full presence cannot manufacture a checkpoint.
+    publish(false, 1, {hashes.back()});
+    ASSERT_TRUE(wait_for(0));  // No complete deployed group inventory on wire.
+    publish(true, 1, {hashes.back()});
+    ASSERT_TRUE(wait_for(0));
+    const auto view = client.GetGlobalView();
+    ASSERT_TRUE(view);
+    EXPECT_EQ(view->contexts.at(0).prefix_count, 0u);
+    ASSERT_TRUE(client.Unregister(service.instance_id, "default", 0));
+    const auto empty = client.Query(request);
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->instances.empty());
+
+    // A different, unlisted model still uses the ordinary event/query path.
+    service.model_name = "unlisted-model";
+    request.context.model_name = service.model_name;
+    ASSERT_TRUE(client.Register(service));
+    ASSERT_TRUE(publisher.WaitForSubscriber());
+    const auto ordinary_hashes =
+        ProjectedFor(request.context, service.hash_profile, request.token_ids);
+    publish(false, 0, ordinary_hashes);
+    ASSERT_TRUE(wait_for(48));
+    publish(true, 0, ordinary_hashes);
+    ASSERT_TRUE(wait_for(0));
+    ASSERT_TRUE(client.Unregister(service.instance_id, "default", 0));
+    client.Close();
+    manager.Stop();
 }
 
 INSTANTIATE_TEST_SUITE_P(

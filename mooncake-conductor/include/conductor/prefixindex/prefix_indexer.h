@@ -18,6 +18,10 @@
 
 namespace mooncake::conductor::prefixindex {
 
+class HybridIndex;
+struct GroupMutation;
+struct SourceLayout;
+
 struct RegistrationResult {
     bool inserted = false;
     std::string error;
@@ -26,6 +30,11 @@ struct RegistrationResult {
 struct BlockPresence {
     std::set<EngineOwner> device_owners;
     std::set<EngineOwner> cpu_local_owners;
+    // vLLM CPU-tier store announcements per owner. vLLM's offloading
+    // connector re-announces a hash once per chunk that contains it and fans a
+    // chunk eviction out to all of the chunk's hashes, so an owner leaves
+    // cpu_local_owners only when its last announcement is removed.
+    std::map<EngineOwner, uint32_t> cpu_local_refs;
     std::set<SharedObjectOwner> cpu_share_owners;
     std::set<TierOwner> disk_owners;
 
@@ -51,6 +60,8 @@ struct ContextState {
     mutable std::shared_mutex mutex;
     const HashProfile profile;
     std::map<std::string, std::set<int64_t>> instance_ranks;
+    std::map<std::string, std::map<int64_t, common::PublisherKind>>
+        instance_publishers;
     std::unordered_map<ProjectedPrefix, BlockPresence> blocks;
 
     // Store order: newest prefix at the front, oldest at the back. Query does
@@ -61,6 +72,8 @@ struct ContextState {
     const size_t max_blocks;
     // Cumulative number of entries removed by capacity eviction.
     int64_t evicted_by_capacity = 0;
+    // Allocated only for contexts requiring grouped KV matching.
+    std::shared_ptr<HybridIndex> hybrid;
 };
 
 struct RankCacheHitResult {
@@ -108,8 +121,17 @@ class PrefixCacheTable {
         const EngineRegistration& registration);
 
     RegistrationResult Register(const EngineRegistration& registration);
-    std::string ValidateProfileBinding(const ContextKey& context,
-                                       const HashProfile& profile) const;
+    std::string BindLayout(const ContextKey& context,
+                           const HashProfile& profile,
+                           std::shared_ptr<const CacheLayout> layout);
+    std::string ActivateDeployment(const ContextKey& context,
+                                   const HashProfile& profile,
+                                   const SourceLayout& binding,
+                                   const std::string& instance, int64_t rank);
+    bool GetDeployment(const ContextKey& context, SourceLayout* binding) const;
+    std::string ValidateProfileBinding(
+        const ContextKey& context, const HashProfile& profile,
+        std::shared_ptr<const CacheLayout> layout = nullptr) const;
     std::string Unregister(const ContextKey& context,
                            const std::string& instance_id, int64_t dp_rank);
 
@@ -120,6 +142,12 @@ class PrefixCacheTable {
     std::string StoreShared(const SharedMutation& mutation);
     std::string RemoveShared(const SharedMutation& mutation);
     std::string ClearShared(const SharedClear& clear);
+
+    std::string StoreGrouped(const GroupMutation& mutation);
+    std::string RemoveGrouped(const GroupMutation& mutation);
+    std::string ClearGroupedSource(
+        const ContextKey& context, const std::string& source,
+        const std::optional<std::string>& backend = std::nullopt);
 
     std::map<std::string, CacheHitResult> Query(
         const ContextKey& context, std::span<const int32_t> token_ids,

@@ -5,6 +5,8 @@
 #include <limits>
 #include <mutex>
 
+#include "storage/distributed/kvcs/kvcs_capacity_provider.h"
+
 namespace mooncake::test {
 
 ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
@@ -27,12 +29,6 @@ std::string MasterServiceTestPeer::SerializeMetadataForOpLogForTesting(
     return service.SerializeMetadataForOpLog(metadata);
 }
 
-std::string
-MasterServiceTestPeer::SerializeMetadataForOpLogWithoutMemReplicasForTesting(
-    MasterService& service, const ObjectMetadata& metadata) {
-    return service.SerializeMetadataForOpLogWithoutMemReplicas(metadata);
-}
-
 std::string MasterServiceTestPeer::
     SerializeMetadataForOpLogFromReplicaDescriptorsForTesting(
         MasterService& service, const ObjectMetadata& metadata,
@@ -53,6 +49,22 @@ void MasterServiceTestPeer::RunNoFBatchEvictForTesting(
 
 void MasterServiceTestPeer::RunDfsEvictionForTesting() {
     service_.RunDfsEviction();
+}
+
+void MasterServiceTestPeer::ConfigureKvcsCapacityForTesting(
+    std::unique_ptr<KvcsCapacityProvider> provider, bool eviction_enabled,
+    double high_watermark, double low_watermark) {
+    service_.enable_dfs_ = true;
+    service_.use_kvcs_ = true;
+    service_.dfs_kvcs_capacity_provider_ = std::move(provider);
+    service_.dfs_kvcs_eviction_enabled_ = eviction_enabled;
+    service_.dfs_kvcs_eviction_high_watermark_ = high_watermark;
+    service_.dfs_kvcs_eviction_low_watermark_ = low_watermark;
+    service_.InitKvcsDfsEviction();
+}
+
+void MasterServiceTestPeer::RefreshKvcsDfsUsageForTesting() {
+    service_.RefreshKvcsDfsUsage();
 }
 
 void MasterServiceTestPeer::CleanupHttpMetadataForTesting(
@@ -190,6 +202,43 @@ size_t MasterServiceTestPeer::SoftPinRegistrationCount() const {
     const auto& index = service_.soft_pin_deadline_index_;
     std::lock_guard lock(index.mutex_);
     return index.registrations_.size();
+}
+
+tl::expected<void, ErrorCode>
+MasterServiceTestPeer::RunTwoPhaseRemountForTesting(
+    const std::vector<Segment>& segments, const UUID& client_id,
+    const std::function<void()>& after_import_before_commit) {
+    auto remount = service_.client_sessions_.BeginRemount(client_id);
+    if (!remount) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    std::vector<MasterService::RemountSegmentPlan> plans;
+    auto status =
+        service_.PrepareRemountPlans(segments, client_id, *remount, plans);
+    if (!status) {
+        return tl::make_unexpected(status.error());
+    }
+    if (*status != MasterService::RemountPrepareStatus::kNeedsImport) {
+        return {};
+    }
+    for (auto& plan : plans) {
+        auto err = MasterService::ImportRemountAllocator(
+            plan, service_.memory_allocator_type_);
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
+        }
+    }
+    if (after_import_before_commit) {
+        after_import_before_commit();
+    }
+    auto committed = service_.CommitRemountPlans(segments, *remount, plans);
+    if (!committed) {
+        return tl::make_unexpected(committed.error());
+    }
+    if (!*committed) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    return {};
 }
 
 }  // namespace mooncake::test
