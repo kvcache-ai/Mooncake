@@ -4582,6 +4582,7 @@ TEST_F(FileStorageTest,
     SetStorageBackendForTest(storage, backend);
 
     std::string val_evict(32 * 1024, '\0');
+    std::string val_idle(32 * 1024, 'I');
     std::string val_delete(32 * 1024, '\0');
     std::string val_filler(32 * 1024, 'F');
     for (size_t i = 0; i < val_evict.size(); ++i) {
@@ -4591,7 +4592,7 @@ TEST_F(FileStorageTest,
     ASSERT_TRUE(backend->BatchOffload(
         {{"race-evict", {{val_evict.data(), val_evict.size()}}}}, nullptr));
     ASSERT_TRUE(backend->BatchOffload(
-        {{"race-delete", {{val_delete.data(), val_delete.size()}}}}, nullptr));
+        {{"race-idle", {{val_idle.data(), val_idle.size()}}}}, nullptr));
 
     // 1) Pause ReadLocalStreaming on "race-evict" after AcquireReadSources has
     // opened the .bucket fd and released BucketReadGuard, declaring `reader`
@@ -4616,6 +4617,11 @@ TEST_F(FileStorageTest,
         }
         ASSERT_EQ(backend->acquired_count.load(std::memory_order_acquire), 1u);
 
+        // Because "race-evict" is still pinned open by `reader`, unlinking it
+        // does not free its 32 KiB data blocks yet; to stay within the 75 KiB
+        // quota when writing "race-filler", PrepareEviction unlinks
+        // "race-evict" immediately AND evicts "race-idle" to reclaim real disk
+        // space.
         std::vector<std::string> evicted;
         const auto evict_start = std::chrono::steady_clock::now();
         ASSERT_TRUE(backend->BatchOffload(
@@ -4628,8 +4634,13 @@ TEST_F(FileStorageTest,
             }));
         EXPECT_LT(std::chrono::steady_clock::now() - evict_start,
                   std::chrono::seconds(2));
-        EXPECT_EQ(evicted, std::vector<std::string>{"race-evict"});
+        EXPECT_EQ(evicted,
+                  (std::vector<std::string>{"race-evict", "race-idle"}));
         EXPECT_FALSE(*backend->IsExist("race-evict"));
+        EXPECT_FALSE(*backend->IsExist("race-idle"));
+        auto meta_during = backend->GetStoreMetadata();
+        ASSERT_TRUE(meta_during.has_value());
+        EXPECT_GT(meta_during->total_size, 64 * 1024);
 
         init_gate.unlock();
         auto res = reader.get();
@@ -4638,6 +4649,23 @@ TEST_F(FileStorageTest,
             std::memcmp(out_evict.data(), val_evict.data(), val_evict.size()),
             0);
     }
+
+    // Once `reader` closed the unlinked fd, its 32 KiB quota is released so
+    // "race-delete" fits alongside "race-filler" with zero eviction.
+    auto meta_after_close = backend->GetStoreMetadata();
+    ASSERT_TRUE(meta_after_close.has_value());
+    EXPECT_LT(meta_after_close->total_size, 40 * 1024);
+    std::vector<std::string> unexpected_evicted;
+    ASSERT_TRUE(backend->BatchOffload(
+        {{"race-delete", {{val_delete.data(), val_delete.size()}}}}, nullptr,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            unexpected_evicted.insert(unexpected_evicted.end(), keys.begin(),
+                                      keys.end());
+            return {};
+        }));
+    EXPECT_TRUE(unexpected_evicted.empty());
+    EXPECT_TRUE(*backend->IsExist("race-filler"));
 
     // 2) Pause a second stream (creating a fresh FileStorage over the existing
     // backend so streaming_reads_ is uninitialized again) and race concurrent
@@ -4754,6 +4782,86 @@ TEST_F(FileStorageTest, LocalStreamingSupportsAlignedDirectBuckets) {
                                      {{range_out.data(), range_out.size()}}}});
     ASSERT_TRUE(range_res.has_value()) << range_res.error();
     EXPECT_EQ(range_out, payloads.at("aligned-key-3").substr(1234, 1500));
+}
+
+TEST_F(FileStorageTest,
+       LocalStreamingUnlinkedOpenBucketEnforcesPhysicalCapUntilFdCloses) {
+    const std::string phys_dir = data_path + "/stream-phys-cap";
+    ASSERT_TRUE(fs::create_directories(phys_dir));
+    FileStorageConfig config;
+    config.storage_filepath = phys_dir;
+    config.local_buffer_size = 2 * 1024 * 1024;
+    config.streaming_read.enabled = true;
+    config.streaming_read.slot_bytes = 64 * 1024;
+    config.streaming_read.slots = 2;
+
+    BucketBackendConfig bucket_cfg;
+    bucket_cfg.eviction_policy = BucketEvictionPolicy::FIFO;
+    bucket_cfg.bucket_size_limit = 64 * 1024;
+    // Generous logical quota so ONLY max_physical_bytes (ActualDiskBytesUsed +
+    // phys_over_cap) gates incoming writes.
+    bucket_cfg.max_total_size = 10 * 1024 * 1024;
+    bucket_cfg.max_physical_bytes = 96 * 1024;
+    bucket_cfg.disk_scan_cache_ms = 0;
+    auto backend = std::make_shared<BucketStorageBackend>(config, bucket_cfg);
+    ASSERT_TRUE(backend->Init());
+
+    std::string p1(40 * 1024, 'A');
+    std::string p2(40 * 1024, 'B');
+    std::string p3(40 * 1024, 'C');
+    ASSERT_TRUE(backend->BatchOffload({{"phys-k1", {{p1.data(), p1.size()}}}},
+                                      nullptr));
+    ASSERT_TRUE(backend->BatchOffload({{"phys-k2", {{p2.data(), p2.size()}}}},
+                                      nullptr));
+
+    std::unordered_map<std::string, StorageObjectMetadata> q1;
+    ASSERT_TRUE(backend->BatchQuery({"phys-k1"}, q1));
+    const int64_t b1_id = q1.at("phys-k1").bucket_id;
+
+    // Acquire streaming read sources on BOTH buckets (pinning their open FDs),
+    // then unlink bucket 1 via DeleteBucket so bucket 1 disappears from
+    // directory traversal while its blocks remain allocated in the kernel.
+    auto acquired1 = backend->AcquireReadSources({{"phys-k1", p1.size()}});
+    ASSERT_TRUE(acquired1.has_value()) << acquired1.error();
+    auto acquired2 = backend->AcquireReadSources({{"phys-k2", p2.size()}});
+    ASSERT_TRUE(acquired2.has_value()) << acquired2.error();
+    ASSERT_TRUE(backend->DeleteBucket(b1_id));
+
+    // Both bucket 1 (unlinked-but-open, ~40 KiB) and bucket 2 (live-and-open,
+    // ~40 KiB) still hold blocks on disk (~80 KiB). Writing bucket 3 (~40 KiB)
+    // would push real physical usage to ~120 KiB > 96 KiB max_physical_bytes
+    // even if bucket 2 were unlinked, so BatchOffload must fail closed with
+    // FILE_WRITE_FAIL AND preserve bucket 2 intact!
+    std::vector<std::string> notified_evictions;
+    auto blocked_write = backend->BatchOffload(
+        {{"phys-k3", {{p3.data(), p3.size()}}}}, nullptr,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            notified_evictions.insert(notified_evictions.end(), keys.begin(),
+                                      keys.end());
+            return {};
+        });
+    ASSERT_FALSE(blocked_write.has_value());
+    EXPECT_EQ(blocked_write.error(), ErrorCode::FILE_WRITE_FAIL);
+    EXPECT_TRUE(notified_evictions.empty());
+    EXPECT_TRUE(*backend->IsExist("phys-k2"));
+
+    // Closing bucket 1's unlinked streaming FD reclaims its ~40 KiB physical
+    // blocks, allowing bucket 3 to fit (~40 + ~40 = ~80 KiB <= 96 KiB) with
+    // zero eviction of bucket 2.
+    acquired1->sources.clear();
+    auto ok_write = backend->BatchOffload(
+        {{"phys-k3", {{p3.data(), p3.size()}}}}, nullptr,
+        [&](const std::vector<std::string>& keys)
+            -> tl::expected<void, ErrorCode> {
+            notified_evictions.insert(notified_evictions.end(), keys.begin(),
+                                      keys.end());
+            return {};
+        });
+    ASSERT_TRUE(ok_write.has_value()) << ok_write.error();
+    EXPECT_TRUE(notified_evictions.empty());
+    EXPECT_TRUE(*backend->IsExist("phys-k2"));
+    EXPECT_TRUE(*backend->IsExist("phys-k3"));
 }
 
 }  // namespace mooncake

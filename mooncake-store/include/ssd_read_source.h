@@ -30,6 +30,9 @@ struct ReadSourceResult {
     Error error;
     std::shared_ptr<ReadSource> source;
     int sys_errno{0};
+    // On-disk allocated footprint from fstat (st_blocks * 512, falling back to
+    // st_size when st_blocks is unavailable).
+    uint64_t allocated_bytes{0};
 };
 
 // Opens a regular file read-only (non-blocking open cleared after S_ISREG

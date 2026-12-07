@@ -190,8 +190,6 @@ Error CoalesceReadPlan(ReadPlan& plan, std::vector<size_t>& chunk_sources,
             cur_chunk.read_bytes =
                 static_cast<size_t>(next_end - cur_chunk.file_offset);
             cur_chunk.payload_bytes += next_chunk.payload_bytes;
-            cur_chunk.fragments.reserve(cur_chunk.fragments.size() +
-                                        next_chunk.fragments.size());
             for (auto& fragment : next_chunk.fragments) {
                 fragment.buffer_offset += delta;
                 cur_chunk.fragments.push_back(fragment);

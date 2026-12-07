@@ -15,6 +15,8 @@ namespace {
 class ScopedFd {
    public:
     explicit ScopedFd(int fd) : fd_(fd) {}
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
     ~ScopedFd() {
         if (fd_ >= 0) close(fd_);
     }
@@ -29,6 +31,11 @@ class PosixReadSource final : public ReadSource {
    public:
     PosixReadSource(int fd, uint64_t file_bytes, std::shared_ptr<void> lifetime)
         : fd_(fd), file_bytes_(file_bytes), lifetime_(std::move(lifetime)) {}
+    PosixReadSource(const PosixReadSource&) = delete;
+    PosixReadSource& operator=(const PosixReadSource&) = delete;
+    // close(fd_) runs in the destructor body before member lifetime_ is
+    // destroyed, so any release callback in lifetime_ observes the kernel block
+    // reclamation already completed.
     ~PosixReadSource() override { close(fd_); }
     uint64_t file_bytes() const noexcept override { return file_bytes_; }
     ReadResult ReadAt(std::span<std::byte> buffer,
@@ -85,10 +92,15 @@ ReadSourceResult OpenPosixReadSource(const std::string& path,
     const int status = fcntl(fd.get(), F_GETFL);
     if (status < 0 || fcntl(fd.get(), F_SETFL, status & ~O_NONBLOCK) < 0)
         return {Error::kIoError, {}, errno};
-    auto source = std::make_shared<PosixReadSource>(
-        fd.get(), static_cast<uint64_t>(metadata.st_size), std::move(lifetime));
+    const uint64_t file_bytes = static_cast<uint64_t>(metadata.st_size);
+    const uint64_t allocated_bytes =
+        metadata.st_blocks > 0
+            ? static_cast<uint64_t>(metadata.st_blocks) * 512ULL
+            : file_bytes;
+    auto source = std::make_shared<PosixReadSource>(fd.get(), file_bytes,
+                                                    std::move(lifetime));
     fd.Release();
-    return {Error::kOk, std::move(source)};
+    return {Error::kOk, std::move(source), 0, allocated_bytes};
 }
 
 }  // namespace mooncake::ssd_offload

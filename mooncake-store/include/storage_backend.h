@@ -1541,6 +1541,12 @@ class BucketStorageBackend : public StorageBackendInterface {
 
     // Clear file cache (called on destruction or when needed)
     void ClearFileCache();
+
+    // Tracks open streaming ReadSource file descriptors per (disk, bucket) so
+    // unlinked-but-still-open bucket inodes continue to count against logical
+    // and physical disk limits until the last fd closes.
+    class OpenStreamTracker;
+    std::shared_ptr<OpenStreamTracker> stream_tracker_;
 };
 
 class OffsetAllocatorStorageBackend : public StorageBackendInterface {

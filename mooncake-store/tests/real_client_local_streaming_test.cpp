@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -778,6 +779,129 @@ TEST(RealClientPublicOffloadStreamingTest,
     EXPECT_FALSE(bad_cfg_storage->SupportsLocalStreamingRead());
     EXPECT_FALSE(RealClientShutdownTestPeer::IsLocalStreamingEnabledForTest(
         *bad_cfg_client));
+}
+
+TEST(RealClientLocalStreamingDefaultOffTest,
+     EmfileDuringStreamingAcquireFallsBackToSequentialRestore) {
+    ScopedTestEnvVar streaming_on("MOONCAKE_OFFLOAD_LOCAL_STREAMING_READ",
+                                  "true");
+    ScopedTestEnvVar one_key_per_bucket("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT",
+                                        "1");
+    ScopedTestEnvVar local_buf("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                               "4194304");
+
+    const auto ssd_dir =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_stream_emfile_" + std::to_string(::getpid()) + "_" +
+         std::to_string(getFreeTcpPort()));
+    std::filesystem::create_directories(ssd_dir);
+
+    testing::InProcMaster offload_master;
+    std::shared_ptr<RealClient> client;
+    std::vector<char> reg_buf(64 * 1024, '\0');
+    bool reg = false;
+    struct Cleanup {
+        std::shared_ptr<RealClient>& c;
+        bool& is_reg;
+        std::vector<char>& buf;
+        testing::InProcMaster& m;
+        const std::filesystem::path& dir;
+        ~Cleanup() {
+            if (c) {
+                if (is_reg) (void)c->unregister_buffer(buf.data());
+                (void)c->tearDownAll();
+            }
+            m.Stop();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{client, reg, reg_buf, offload_master, ssd_dir};
+
+    // Pre-seed 10 keys into 10 distinct buckets before setup_real() so
+    // ScanMeta() publishes all 10 SSD-only replicas immediately.
+    constexpr size_t kNumKeys = 10;
+    constexpr size_t kValBytes = 4096;
+    std::vector<std::string> keys(kNumKeys);
+    std::vector<std::string> expected(kNumKeys);
+    {
+        FileStorageConfig seed_cfg = FileStorageConfig::FromEnvironment();
+        seed_cfg.storage_filepath = ssd_dir.string();
+        auto seed_backend = std::make_shared<BucketStorageBackend>(
+            seed_cfg, BucketBackendConfig{});
+        ASSERT_TRUE(seed_backend->Init());
+        for (size_t i = 0; i < kNumKeys; ++i) {
+            keys[i] = "emfile-key-" + std::to_string(i);
+            expected[i].assign(kValBytes, static_cast<char>('A' + i));
+            ASSERT_TRUE(seed_backend->BatchOffload(
+                {{TenantId::Default().MakeScopedKey(keys[i]),
+                  {{expected[i].data(), expected[i].size()}}}},
+                nullptr));
+        }
+    }
+
+    ASSERT_TRUE(offload_master.Start(
+        InProcMasterConfigBuilder().set_enable_offload(true).build()));
+    client = RealClient::create();
+    const std::string host = "127.0.0.1:" + std::to_string(getFreeTcpPort());
+    ASSERT_EQ(client->setup_real(host, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                                 16 * 1024 * 1024, "tcp", "",
+                                 offload_master.master_address(), nullptr, "",
+                                 /*enable_ssd_offload=*/true, ssd_dir.string()),
+              0);
+    ASSERT_EQ(client->register_buffer(reg_buf.data(), reg_buf.size()), 0);
+    reg = true;
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        ASSERT_EQ(client->isExist(keys[i]), 1) << keys[i];
+    }
+
+    rlimit orig_lim{};
+    ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &orig_lim), 0);
+    std::vector<int> filler_fds;
+    struct FdLimitGuard {
+        rlimit orig;
+        std::vector<int>& fds;
+        ~FdLimitGuard() {
+            (void)::setrlimit(RLIMIT_NOFILE, &orig);
+            for (int fd : fds) {
+                if (fd >= 0) ::close(fd);
+            }
+        }
+    } fd_guard{orig_lim, filler_fds};
+
+    // Leave 6 spare FDs (< 10 simultaneous bucket FDs required by streaming
+    // AcquireReadSources, while plenty for loopback RPC/TCP sockets + 1
+    // sequential bucket FD in the fallback path).
+    while (filler_fds.size() < 64) {
+        int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) break;
+        filler_fds.push_back(fd);
+    }
+    ASSERT_GE(filler_fds.size(), 10u);
+    const int highest_fd = filler_fds.back();
+    for (int i = 0; i < 6; ++i) {
+        ::close(filler_fds.back());
+        filler_fds.pop_back();
+    }
+    rlimit tight_lim = orig_lim;
+    tight_lim.rlim_cur = static_cast<rlim_t>(highest_fd + 1);
+    ASSERT_EQ(::setrlimit(RLIMIT_NOFILE, &tight_lim), 0);
+
+    std::vector<void*> out_ptrs(kNumKeys);
+    std::vector<size_t> out_sizes(kNumKeys, kValBytes);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        std::memset(reg_buf.data() + i * kValBytes, 0, kValBytes);
+        out_ptrs[i] = reg_buf.data() + i * kValBytes;
+    }
+    auto batch_res = client->batch_get_into(keys, out_ptrs, out_sizes);
+    ASSERT_EQ(batch_res.size(), kNumKeys);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        ASSERT_EQ(batch_res[i], static_cast<int64_t>(kValBytes)) << keys[i];
+        EXPECT_EQ(std::memcmp(reg_buf.data() + i * kValBytes,
+                              expected[i].data(), kValBytes),
+                  0);
+    }
+    EXPECT_EQ(client->get_local_streaming_read_count(), 0);
+    EXPECT_EQ(client->get_offload_rpc_read_count(), 1);
 }
 
 }  // namespace
