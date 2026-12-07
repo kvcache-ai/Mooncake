@@ -217,6 +217,19 @@ class MasterService {
                         const UUID& client_id) -> tl::expected<void, ErrorCode>;
 
     /**
+     * @brief Refresh a client session's liveness as a side effect of serving
+     * traffic. Only Ping() and registration currently advance
+     * last_liveness_at_, so a high-concurrency client whose Ping replies are
+     * delayed past client_active_ttl is flipped to SUSPECTED by the expiry
+     * busy-drain even though its data path is continuously served; the
+     * resulting NEED_REMOUNT churn forces clients to re-mount mid-workload.
+     * Serving RPCs call this on their hot path (rpc_service.cpp::PutStart)
+     * so admission itself keeps the session alive. Cheap: a registry shared
+     * lock plus a timestamp update; transitions are rare.
+     */
+    void RefreshClientLiveness(const UUID& client_id);
+
+    /**
      * @brief Re-mount NoF SSD segments, invoked when the client is the first
      * time to connect to the master or the client Ping TTL is expired and need
      * to remount. This function is idempotent. Client should retry if the

@@ -1435,6 +1435,14 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     return true;
 }
 
+void MasterService::RefreshClientLiveness(const UUID& client_id) {
+    // See master_service.h. Ping() is the public wrapper over Observe() and
+    // also recovers a SUSPECTED session back to ACTIVE, which is exactly the
+    // spurious-suspicion path this call exists to prevent: data-path traffic
+    // is proof of liveness.
+    (void)client_sessions_.Ping(client_id);
+}
+
 auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
