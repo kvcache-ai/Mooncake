@@ -11,7 +11,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 
 class CodeFormatBaseTests(unittest.TestCase):
-    def run_format_step(self, event, *, base_ref="", before=""):
+    def run_format_step(self, event, *, base_ref="", before="", merge_base=""):
         workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
         steps = workflow["jobs"]["fast-checks"]["steps"]
         resolve_step = next(
@@ -24,6 +24,7 @@ class CodeFormatBaseTests(unittest.TestCase):
             "github.event_name": event,
             "github.base_ref": base_ref,
             "github.event.before": before,
+            "github.event.merge_group.base_sha": merge_base,
             "github.event.repository.default_branch": "main",
         }
 
@@ -97,6 +98,38 @@ class CodeFormatBaseTests(unittest.TestCase):
     def test_existing_branch_push_compares_against_previous_commit(self):
         previous = "a" * 40
         self.assertEqual(self.run_format_step("push", before=previous), previous)
+
+    def test_merge_group_checks_changes_from_every_queued_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=CI Test",
+                        "-c",
+                        "user.email=ci@example.com",
+                        *args,
+                    ],
+                    cwd=root,
+                    text=True,
+                ).strip()
+
+            git("init", "--quiet")
+            git("commit", "--quiet", "--allow-empty", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            for name in ("first.py", "second.py"):
+                (root / name).write_text("pass\n")
+                git("add", name)
+                git("commit", "--quiet", "-m", name)
+
+            selected_base = self.run_format_step("merge_group", merge_base=base)
+            self.assertEqual(
+                git("diff", "--name-only", f"{selected_base}...HEAD").splitlines(),
+                ["first.py", "second.py"],
+            )
 
 
 if __name__ == "__main__":

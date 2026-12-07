@@ -162,6 +162,13 @@ tl::expected<std::string, ErrorCode> GetResidencyAffinityIdForKey(
     return config.residency_affinity_ids->at(key_index);
 }
 
+// A completed memory replica whose allocator is gone has no transport endpoint,
+// so it stays out of a PUT_END payload until the stale-handle sweep removes it
+// (the rule PersistStaleHandleCleanupForHA applies).
+bool IsDeadAllocatorReplica(const Replica& replica) {
+    return replica.is_memory_replica() && replica.has_invalid_mem_handle();
+}
+
 }  // namespace
 
 // Defined unconditionally (CreateNofRuntime() exists in every build and
@@ -207,6 +214,15 @@ struct MasterService::MemoryEviction {
                 service_.weight_manager_.IsManagedGroup(metadata.group_id)) {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
+            }
+            const auto kind_control = service_.KindEvictControl(metadata);
+            if (kind_control == KVCacheEvictControl::PROTECT) {
+                return tl::make_unexpected(
+                    eviction::SkipReason::kKindProtected);
+            }
+            if (kind_control == KVCacheEvictControl::DEFER &&
+                !candidate.fallback) {
+                return tl::make_unexpected(eviction::SkipReason::kDeferred);
             }
             if (service_.IsSoftPinActive(candidate.object, candidate.now)) {
                 if (!allow_soft_pinned_) {
@@ -495,6 +511,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       default_kv_soft_pin_ttl_(config.default_kv_soft_pin_ttl),
       max_kv_soft_pin_ttl_(config.max_kv_soft_pin_ttl),
       allow_evict_soft_pinned_objects_(config.allow_evict_soft_pinned_objects),
+      kv_cache_kind_policy_(
+          ParseKVCacheKindPolicyOrDie(config.kv_cache_kind_evict)),
       eviction_ratio_(config.eviction_ratio),
       eviction_high_watermark_ratio_(config.eviction_high_watermark_ratio),
       nof_eviction_ratio_(config.nof_eviction_ratio),
@@ -3603,12 +3621,13 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
             // writer held off, so this is a key the objects name twice.
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
-        const route::Generation generation =
-            accessor.Publish(standby_meta.client_id, now, standby_meta.size,
-                             std::move(object.replicas), std::nullopt,
-                             standby_meta.hard_pinned.value_or(false),
-                             standby_meta.data_type, standby_meta.group_id,
-                             standby_meta.residency_affinity_id.value_or(""));
+        const route::Generation generation = accessor.Publish(
+            standby_meta.client_id, now, standby_meta.size,
+            std::move(object.replicas), std::nullopt,
+            standby_meta.hard_pinned.value_or(false), standby_meta.data_type,
+            standby_meta.group_id,
+            standby_meta.residency_affinity_id.value_or(""),
+            standby_meta.kv_cache_kind.value_or(KVCacheKind::UNSPECIFIED));
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
@@ -5213,7 +5232,7 @@ auto MasterService::InsertMetadata(
     accessor.Publish(client_id, now, value_length, std::move(replicas),
                      std::move(committed_soft_pin_timeout),
                      config.with_hard_pin, config.data_type, group_id,
-                     residency_affinity_id);
+                     residency_affinity_id, config.KVCacheKindForKey(0));
     auto& metadata = accessor.Get();
     metadata.shared_kv_allocation_id = shared_allocation_id;
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
@@ -5351,7 +5370,7 @@ auto MasterService::PrepareWriteStart(
     VLOG(1) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=" << action << "_begin";
 
-    if (!config.ValidSessionIds(1)) {
+    if (!config.ValidSessionIds(1) || !config.ValidKVCacheKinds(1)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     auto group_id = GetGroupIdForKey(config, 1, 0);
@@ -5771,6 +5790,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
             if (existing.status() != ReplicaStatus::COMPLETE) continue;
+            if (IsDeadAllocatorReplica(existing)) continue;
             if (replacing_existing &&
                 existing.type() == ReplicaType::LOCAL_DISK &&
                 existing.get_descriptor()
@@ -6087,6 +6107,22 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             // Cleanup follows the membership checks so rejected writes leave
             // managed objects and their replicas unchanged.
             if (accessor.IsPublished()) {
+                // A legacy writer may omit both fields. Preserve the KV
+                // classification even when this write has to replace the
+                // object.
+                const auto& current = accessor.Get();
+                allocation_config = config;
+                if (config.data_type == ObjectDataType::UNKNOWN &&
+                    current.data_type == ObjectDataType::KVCACHE) {
+                    allocation_config.data_type = current.data_type;
+                }
+                if (!config.kv_cache_kinds &&
+                    current.data_type == ObjectDataType::KVCACHE &&
+                    allocation_config.data_type == ObjectDataType::KVCACHE &&
+                    current.kv_cache_kind != KVCacheKind::UNSPECIFIED) {
+                    allocation_config.kv_cache_kinds =
+                        std::vector<KVCacheKind>{current.kv_cache_kind};
+                }
                 CleanupInvalidMemoryReplicas(accessor);
             }
             // --- Step 0: stale handle cleanup ---
@@ -6292,6 +6328,13 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
+                    if (metadata.data_type == ObjectDataType::KVCACHE ||
+                        allocation_config.data_type ==
+                            ObjectDataType::KVCACHE) {
+                        metadata.data_type = allocation_config.data_type;
+                    }
+                    metadata.kv_cache_kind =
+                        allocation_config.KVCacheKindForKey(0);
 
                     // Mark COMPLETE → PROCESSING so readers won't see stale
                     // data mid-transfer.  The key becomes unreadable until
@@ -6339,7 +6382,6 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // Preserve hard_pin and soft_pin from the old metadata so that
                 // eviction protection survives a size-changing upsert (RFC
                 // §2.2.2).
-                allocation_config = config;
                 allocation_config.with_hard_pin =
                     allocation_config.with_hard_pin || metadata.IsHardPinned();
                 allocation_committed_soft_pin_timeout =
@@ -7899,15 +7941,19 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
     if (force_one && retried > 0) return evicted;
 
     const TenantId tenant_id = TenantId::Default();
-    std::set<int64_t> attempted;
+    std::unordered_set<int64_t> excluded;
+    std::vector<int64_t> deferred_buckets;
+    bool fallback = false;
     while (true) {
-        auto pending =
-            force_one ? bucket_allocator_->PrepareEvictionForAllocationFailure()
-                      : bucket_allocator_->PrepareEviction();
-        if (pending.Empty()) return evicted;
-        if (!attempted.insert(pending.bucket_id()).second) {
-            bucket_allocator_->AbortEviction(std::move(pending));
-            return evicted;
+        auto pending = bucket_allocator_->PrepareEviction(force_one, excluded);
+        if (pending.Empty()) {
+            if (evicted || deferred_buckets.empty()) return evicted;
+            // Reopen only the buckets that passed every check except DEFER.
+            // Reclaiming an ordinary bucket leaves fallback for a later round.
+            for (const auto id : deferred_buckets) excluded.erase(id);
+            deferred_buckets.clear();
+            fallback = true;
+            continue;
         }
 
         const auto& candidates = pending.Candidates();
@@ -7936,6 +7982,7 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
         // committed, but its reader holds a lease: the file is kept until the
         // last lease seen on a member that drops a replica has run out.
         bool all_accepted = true;
+        bool deferred = false;
         ImmutableBucketAllocator::EvictedBucket evicted_bucket;
         bool logical_committed = false;
         std::chrono::system_clock::time_point keep_until{};
@@ -7968,9 +8015,17 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
                     all_accepted = false;
                     break;
                 }
+                const auto control = KindEvictControl(metadata);
+                if (control == KVCacheEvictControl::PROTECT) {
+                    all_accepted = false;
+                    break;
+                }
+                if (control == KVCacheEvictControl::DEFER && !fallback) {
+                    deferred = true;
+                }
             }
 
-            if (all_accepted) {
+            if (all_accepted && !deferred) {
                 auto logical = bucket_allocator_->CommitEvictionLogical(
                     std::move(pending));
                 if (logical) {
@@ -8010,6 +8065,10 @@ bool MasterService::RunBucketDfsEvictionInternal(bool force_one) {
         }
 
         if (!logical_committed) {
+            excluded.insert(pending.bucket_id());
+            if (all_accepted && deferred) {
+                deferred_buckets.push_back(pending.bucket_id());
+            }
             bucket_allocator_->AbortEviction(std::move(pending));
             continue;
         }
@@ -8128,6 +8187,8 @@ void MasterService::RunShardDfsEviction() {
     const TenantId tenant_id = TenantId::Default();
     using CandidateIdentity = std::tuple<std::string, int, uint64_t>;
     std::set<CandidateIdentity> attempted;
+    bool fallback = false;
+    bool saw_deferred = false;
 
     while (true) {
         auto pending = shard_allocator_->PrepareEviction();
@@ -8206,6 +8267,13 @@ void MasterService::RunShardDfsEviction() {
                               (!IsSoftPinActive(accessor.View(), now) ||
                                allow_evict_soft_pinned_objects_);
                 if (!accepted[i]) continue;
+                const auto control = KindEvictControl(metadata);
+                if (control == KVCacheEvictControl::PROTECT ||
+                    (control == KVCacheEvictControl::DEFER && !fallback)) {
+                    saw_deferred |= control == KVCacheEvictControl::DEFER;
+                    accepted[i] = false;
+                    continue;
+                }
 
                 // A missing descriptor was accepted above and is already
                 // evicted from the master's point of view. Otherwise remove
@@ -8238,7 +8306,11 @@ void MasterService::RunShardDfsEviction() {
         }
 
         if (saw_repeated_candidate) {
-            return;
+            if (fallback || !saw_deferred) return;
+            // The normal scan wrapped. One fallback pass may take deferred
+            // kinds after ordinary objects have had a turn.
+            fallback = true;
+            attempted.clear();
         }
     }
 }
@@ -9847,7 +9919,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             const bool had_complete_replica =
                 metadata.HasReplica(&Replica::fn_is_completed);
             // Predict post-discard descriptors WITHOUT mutating: drop
-            // PROCESSING replicas; keep COMPLETE replicas.
+            // PROCESSING replicas; keep live COMPLETE replicas.
             auto post_descriptors = BuildRemainingReplicaDescriptors(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
@@ -9917,7 +9989,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                    replica_ids.end();
         };
         // Predict post-discard descriptor list WITHOUT mutating: drop
-        // task target replicas; keep the rest of the COMPLETE replicas.
+        // task target replicas; keep the rest of the live COMPLETE replicas.
         auto post_descriptors =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
@@ -10151,34 +10223,53 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
     // is rotated to a random start, so that the objects a walk reaches first
     // are not the ones every round prefers.
     std::vector<std::pair<TenantId, route::ObjectRef>> candidates;
+    std::vector<std::pair<TenantId, route::ObjectRef>> deferred;
     VisitNamespaces([&](const TenantId& tenant_id, metadata::Namespace& ns) {
         DiscardExpiredProcessingReplicas(ns, now);
         for (auto object : ns.objects.ReadCursor()) {
             object_count++;
             if (may_evict(ns.View(object))) {
-                candidates.emplace_back(tenant_id, object.ref());
+                const auto control = KindEvictControl(object.metadata());
+                if (control != KVCacheEvictControl::PROTECT) {
+                    auto& list = control == KVCacheEvictControl::DEFER
+                                     ? deferred
+                                     : candidates;
+                    list.emplace_back(tenant_id, object.ref());
+                }
             }
         }
     });
     const long ideal_evict_num =
         static_cast<long>(std::ceil(object_count * evict_ratio_target));
-    if (!candidates.empty()) {
-        std::rotate(candidates.begin(),
-                    candidates.begin() + randomIndex(candidates.size()),
-                    candidates.end());
+    const long minimum_evict_num =
+        static_cast<long>(std::ceil(object_count * evict_ratio_lowerbound));
+    for (auto* list : {&candidates, &deferred}) {
+        if (!list->empty()) {
+            std::rotate(list->begin(),
+                        list->begin() + randomIndex(list->size()), list->end());
+        }
     }
+    const size_t normal_count = candidates.size();
+    candidates.insert(candidates.end(),
+                      std::make_move_iterator(deferred.begin()),
+                      std::make_move_iterator(deferred.end()));
 
-    for (const auto& [tenant_id, object] : candidates) {
-        if (evicted_count >= ideal_evict_num) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const bool fallback = i >= normal_count;
+        if (evicted_count >= (fallback ? minimum_evict_num : ideal_evict_num)) {
             break;
         }
+        const auto& [tenant_id, object] = candidates[i];
         const std::string& key = object.key;
         MetadataAccessorRW accessor(this, tenant_id, object);
         if (!accessor.IsPublished()) {
             continue;
         }
         auto& metadata = accessor.Get();
-        if (!may_evict(accessor.View())) {
+        const auto control = KindEvictControl(metadata);
+        if (!may_evict(accessor.View()) ||
+            control == KVCacheEvictControl::PROTECT ||
+            (control == KVCacheEvictControl::DEFER && !fallback)) {
             continue;
         }
 
@@ -11968,6 +12059,7 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.hard_pinned = metadata.IsHardPinned();
     payload.object_checksum = metadata.GetPart(0).checksum();
     payload.residency_affinity_id = metadata.residency_affinity_id;
+    payload.kv_cache_kind = metadata.kv_cache_kind;
     auto result = struct_pack::serialize(payload);
     return std::string(result.begin(), result.end());
 }
@@ -12194,8 +12286,11 @@ MasterService::BuildRemainingReplicaDescriptors(
     const std::function<bool(const Replica&)>& should_remove) const {
     std::vector<Replica::Descriptor> remaining;
     for (const auto& replica : metadata.GetAllReplicas()) {
+        // Dead-allocator replicas stay out of the payload, so an object whose
+        // only complete replicas are dead is logged as REMOVE, not PUT_END([]).
         if (!should_remove(replica) &&
-            replica.status() == ReplicaStatus::COMPLETE) {
+            replica.status() == ReplicaStatus::COMPLETE &&
+            !IsDeadAllocatorReplica(replica)) {
             remaining.push_back(replica.get_descriptor());
         }
     }
