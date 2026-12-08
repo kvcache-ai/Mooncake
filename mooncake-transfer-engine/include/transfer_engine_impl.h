@@ -507,7 +507,9 @@ class TransferEngineImpl {
     }
 
     // See TransferEngine::config().
-    TransferEngineConfig config() const { return configForInit(); }
+    TransferEngineConfig config() const {
+        return frozen_ ? *frozen_ : configForInit();
+    }
 
     int numContexts() const {
         return (int)local_topology_->getHcaList().size();
@@ -612,9 +614,16 @@ class TransferEngineImpl {
     static std::shared_ptr<const TransferEngineConfig> legacyConfig(
         bool auto_discover, const std::vector<std::string>& filter);
 
-    // The configuration init() would use if it started now; see
+    // The configuration init() would fix if it started now; see
     // TransferEngine::config().
     TransferEngineConfig configForInit() const;
+
+    // The body of init(), which reads auto-discovery, the protocol hint and
+    // the whitelist from `config` (the frozen configuration) only.
+    int initWithConfig(std::shared_ptr<const TransferEngineConfig> config,
+                       const std::string& metadata_conn_string,
+                       const std::string& local_server_name,
+                       const std::string& ip_or_host_name, uint64_t rpc_port);
 
     // Replaces pending_ with a copy that `update` changed; the object pending_
     // pointed to stays as it was.
@@ -629,6 +638,12 @@ class TransferEngineImpl {
     // which init() starts from. Never changed in place: a setter swaps in a
     // changed copy.
     std::shared_ptr<const TransferEngineConfig> pending_;
+    // What the last successful init() fixed: null before init() and after an
+    // init() that failed. The MultiTransport and every transport hold this
+    // same object. As before, the setters, init(), config() and freeEngine()
+    // of one engine must not run at the same time; after a successful init()
+    // config() reads only frozen_, which the setters leave alone.
+    std::shared_ptr<const TransferEngineConfig> frozen_;
     // Set by setRdmaNotifyEnabled(); unset follows the configuration.
     std::optional<bool> rdma_notify_enabled_;
     // Built by one of the two constructors that take no TransferEngineConfig:

@@ -412,8 +412,10 @@ class TransferEngine {
 
     bool checkOverlap(void* addr, uint64_t length);
 
-    // setAutoDiscover() and setWhitelistFilters() take effect when init()
-    // starts; a call after init() changes nothing the engine uses.
+    // setAutoDiscover() and setWhitelistFilters() change the configuration
+    // the next init() fixes, a retry after an init() that failed included.
+    // After a successful init() they change nothing the engine uses and do
+    // not show in config().
     void setAutoDiscover(bool auto_discover);
     void setAutoDiscover(const AutoDiscoverConfig& config);
 
@@ -427,11 +429,16 @@ class TransferEngine {
 
     void setWhitelistFilters(std::vector<std::string>&& filters);
 
-    // The configuration init() would use if it ran now, by value: the
-    // constructor's config, or for the other constructors the notification
-    // settings of the current globalConfig(); auto-discovery and the whitelist
-    // as the setters above left them. On TENT (MC_USE_TENT), which does not
-    // use it, only whitelist_filters is filled in.
+    // The engine's configuration, by value. After a successful init() it is
+    // the one init() fixed and handed to the transports; later setter calls
+    // and changes to globalConfig() do not show up here. Before init(), and
+    // again after an init() that failed, it is the one init() would fix if it
+    // started now: the constructor's config, or for the other constructors
+    // the notification settings globalConfig() has now; auto-discovery and
+    // the whitelist as the setters above left them. A USE_UBSHMEM build
+    // installs the ubshmem transport instead of discovering devices, so
+    // auto_discover.enabled is false there. On TENT (MC_USE_TENT), which does
+    // not use it, only whitelist_filters is filled in.
     TransferEngineConfig config() const;
 
     int numContexts() const;
