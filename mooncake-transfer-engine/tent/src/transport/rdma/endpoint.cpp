@@ -126,6 +126,8 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
     const int total_qp = layout.total_qp;
 
     qp_list_.resize(total_qp);
+    qp_wr_scratch_ =
+        std::make_unique<mooncake::rdma::WrChainScratch[]>(total_qp);
     // Value-initialize the full array because cleanup may run after only a
     // prefix of QPs has been created.
     wr_depth_list_ = new WrDepthBlock[total_qp]();
@@ -133,6 +135,7 @@ int RdmaEndPoint::construct(RdmaContext* context, EndPointParams* params,
     recv_cqe_counts_.assign(total_qp, 0);
 
     for (int i = 0; i < total_qp; ++i) {
+        qp_wr_scratch_[i].reserve(params_->max_qp_wr, params_->max_qp_wr);
         wr_depth_list_[i].value.store(0, std::memory_order_relaxed);
         ibv_qp_init_attr attr;
         memset(&attr, 0, sizeof(attr));
@@ -326,6 +329,7 @@ int RdmaEndPoint::deconstructUnlocked() {
         }
         pending_probe_cancellations_.clear();
         qp_list_.clear();
+        qp_wr_scratch_.reset();
         slice_queue_.clear();
         delete[] queue_lock_list_;
         queue_lock_list_ = nullptr;
@@ -841,10 +845,14 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
     const int cqe_count = wr_count;
     int sge_count = wr_count * kSgeEntries;
 
+    // Serialize descriptor preparation as well as post on this QP. Other
+    // QPs keep independent scratch and can prepare concurrently.
+    std::lock_guard<TicketLock> qp_guard(queue_lock_list_[qp_index]);
+    auto& scratch = qp_wr_scratch_[qp_index];
+    scratch.prepare(wr_count, sge_count);
+    auto* wr_list = scratch.wrs();
+    auto* sge_list = scratch.sges();
     if (!reserveQuota(qp_index, wr_count, cqe_count)) return 0;
-
-    std::vector<ibv_send_wr> wr_list(wr_count, ibv_send_wr{});
-    std::vector<ibv_sge> sge_list(sge_count);
     ibv_send_wr* bad_wr = nullptr;
     int sge_idx = 0;
 
@@ -882,12 +890,11 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
         // The queue mirrors the QP's posting order, so posting and
         // enqueueing must not interleave with another lane's post or
         // acknowledge on this QP.
-        std::lock_guard<TicketLock> qp_guard(queue_lock_list_[qp_index]);
-        rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);
+        rc = ibv_post_send(qp_list_[qp_index], wr_list, &bad_wr);
         if (rc) {
             // A provider normally returns the first failed WR, but retain no
             // quota if it cannot identify the boundary: none is known posted.
-            const int first_failed = bad_wr ? bad_wr - wr_list.data() : 0;
+            const int first_failed = bad_wr ? bad_wr - wr_list : 0;
             int failed_cqe = 0;
             for (int index = first_failed; index < wr_count; ++index) {
                 slice_list[index]->failed = true;

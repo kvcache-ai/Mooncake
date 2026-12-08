@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <future>
@@ -304,6 +305,10 @@ class RdmaEndPointTestPeer {
             delete[] endpoint_.wr_depth_list_;
             endpoint_.wr_depth_list_ = new std::atomic<int>[1]();
             endpoint_.qp_list_ = {&qp_};
+            // The endpoint was built without queue pairs, so size the per-QP
+            // posting lanes to match the one fake pair.
+            endpoint_.submit_lanes_ =
+                std::make_unique<RdmaEndPoint::SubmitLane[]>(1);
             endpoint_.posted_fifo_.assign(1, {});
             endpoint_.max_wr_depth_ = 1;
             endpoint_.status_.store(RdmaEndPoint::CONNECTED);
@@ -327,6 +332,7 @@ class RdmaEndPointTestPeer {
                 endpoint_.wr_depth_list_[0].exchange(0));
             endpoint_.posted_fifo_.clear();
             endpoint_.qp_list_.clear();
+            endpoint_.submit_lanes_.reset();
             RdmaContextTestPeer::bindWorkerPool(endpoint_.context_,
                                                 std::move(previous_pool_));
         }
@@ -360,6 +366,36 @@ class RdmaEndPointTestPeer {
         ibv_qp qp_{};
         Transport::Slice::RdmaCompletionToken token_{};
     };
+
+    static void bindSubmitQps(RdmaEndPoint& endpoint,
+                               const std::vector<ibv_qp*>& qps,
+                               std::atomic<int>& cq_outstanding) {
+        endpoint.qp_list_ = qps;
+        endpoint.submit_lanes_ =
+            std::make_unique<RdmaEndPoint::SubmitLane[]>(qps.size());
+        endpoint.wr_depth_list_ = new std::atomic<int>[qps.size()]();
+        endpoint.posted_fifo_.resize(qps.size());
+        endpoint.max_wr_depth_ = 8;
+        endpoint.cq_outstanding_ = &cq_outstanding;
+        endpoint.status_.store(RdmaEndPoint::CONNECTED);
+    }
+
+    static void clearSubmitQps(RdmaEndPoint& endpoint) {
+        // Fake QPs have no device resources to destroy.
+        endpoint.qp_list_.clear();
+        endpoint.posted_fifo_.clear();
+        endpoint.submit_lanes_.reset();
+        delete[] endpoint.wr_depth_list_;
+        endpoint.wr_depth_list_ = nullptr;
+    }
+
+    static int submitDepth(const RdmaEndPoint& endpoint) {
+        return endpoint.wr_depth_list_[0].load();
+    }
+
+    static size_t submitFifoSize(const RdmaEndPoint& endpoint) {
+        return endpoint.posted_fifo_[0].size();
+    }
 
     static void setStatus(RdmaEndPoint &endpoint, RdmaEndPoint::Status status) {
         endpoint.status_.store(status, std::memory_order_relaxed);
@@ -629,6 +665,243 @@ TEST_F(RdmaEndPointStateTest, ConnectedIsReadyToSend) {
 
     EXPECT_TRUE(endpoint_->connected());
     EXPECT_TRUE(endpoint_->readyToSend());
+}
+
+struct SubmitLaneProbe {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool released = false;
+    std::atomic<int> calls[2]{};
+    std::atomic<int> first_flags[2]{};
+    std::atomic<bool> descriptors_intact{true};
+    int post_rc = 0;
+    int bad_index = 0;
+
+    static int post(ibv_qp* qp, ibv_send_wr* wr, ibv_send_wr** bad) {
+        auto& self = *static_cast<SubmitLaneProbe*>(qp->qp_context);
+        if (self.calls[qp->qp_num].fetch_add(1) == 0)
+            self.first_flags[qp->qp_num].store(wr->send_flags);
+        const auto cookie = wr->wr_id;
+        const auto next = wr->next;
+        if (qp->qp_num == 0) {
+            std::unique_lock<std::mutex> lock(self.mutex);
+            self.entered = true;
+            self.cv.notify_all();
+            self.cv.wait(lock, [&] { return self.released; });
+        }
+        if (wr->wr_id != cookie || wr->sg_list->length != 64 || wr->next != next)
+            self.descriptors_intact.store(false);
+        if (self.post_rc) {
+            auto* failed = wr;
+            for (int i = 0; i < self.bad_index && failed; ++i) failed = failed->next;
+            *bad = failed;
+        }
+        return self.post_rc;
+    }
+};
+
+class RdmaSubmitLaneTest : public RdmaEndPointStateTest {
+   protected:
+    void SetUp() override {
+        RdmaEndPointStateTest::SetUp();
+        old_signal_interval_ = globalConfig().rdma_signal_interval;
+        globalConfig().rdma_signal_interval = 1;
+        pool_ = std::make_shared<WorkerPool>(*context_);
+        WorkerPoolTestPeer::stopWorkers(*pool_);
+        RdmaContextTestPeer::bindWorkerPool(*context_, pool_);
+        verbs_.ops.post_send = SubmitLaneProbe::post;
+        for (size_t i = 0; i < 2; ++i) {
+            qps_[i].context = &verbs_;
+            qps_[i].qp_num = i;
+            qps_[i].qp_context = &probe_;
+        }
+        RdmaEndPointTestPeer::bindSubmitQps(*endpoint_, {&qps_[0], &qps_[1]},
+                                            outstanding_);
+    }
+
+    void TearDown() override {
+        RdmaEndPointTestPeer::clearSubmitQps(*endpoint_);
+        RdmaContextTestPeer::bindWorkerPool(*context_, nullptr);
+        pool_.reset();
+        globalConfig().rdma_signal_interval = old_signal_interval_;
+        RdmaEndPointStateTest::TearDown();
+    }
+
+    void verifyKnownPostFailure(int signal_interval, int accepted,
+                                bool should_retire) {
+        globalConfig().rdma_signal_interval = signal_interval;
+        RdmaEndPointTestPeer::clearSubmitQps(*endpoint_);
+        RdmaEndPointTestPeer::bindSubmitQps(*endpoint_, {&qps_[0]}, outstanding_);
+        probe_.released = true;
+        probe_.post_rc = ENOMEM;
+        probe_.bad_index = accepted;
+        Transport::Slice slices[2]{};
+        slices[0].length = slices[1].length = 64;
+        std::vector<Transport::Slice*> queued{&slices[0], &slices[1]}, failed;
+        endpoint_->submitPostSend(queued, failed);
+        EXPECT_TRUE(queued.empty());
+        ASSERT_EQ(failed.size(), static_cast<size_t>(2 - accepted));
+        for (size_t i = 0; i < failed.size(); ++i)
+            EXPECT_EQ(failed[i], &slices[accepted + i]);
+        EXPECT_EQ(outstanding_.load(), accepted);
+        EXPECT_EQ(RdmaEndPointTestPeer::submitDepth(*endpoint_), accepted);
+        EXPECT_EQ(RdmaEndPointTestPeer::submitFifoSize(*endpoint_),
+                  signal_interval > 1 ? static_cast<size_t>(accepted) : 0u);
+        EXPECT_EQ((probe_.first_flags[0].load() & IBV_SEND_SIGNALED) != 0,
+                  signal_interval == 1);
+        EXPECT_EQ(endpoint_->readyToSend(), !should_retire);
+        if (!should_retire) {
+            probe_.post_rc = 0;
+            auto retry = failed;
+            for (auto* slice : retry) slice->status = Transport::Slice::PENDING;
+            std::vector<Transport::Slice*> retry_failed;
+            endpoint_->submitPostSend(retry, retry_failed);
+            EXPECT_TRUE(retry.empty());
+            EXPECT_TRUE(retry_failed.empty());
+            EXPECT_EQ(probe_.calls[0].load(), 2);
+            EXPECT_EQ(outstanding_.load(), 2);
+            EXPECT_EQ(RdmaEndPointTestPeer::submitDepth(*endpoint_), 2);
+        }
+    }
+
+    SubmitLaneProbe probe_;
+    ibv_context verbs_{};
+    ibv_qp qps_[2]{};
+    std::atomic<int> outstanding_{0};
+    std::shared_ptr<WorkerPool> pool_;
+    int old_signal_interval_ = 1;
+};
+
+TEST_F(RdmaSubmitLaneTest, BusyFirstQpDoesNotBlockSecondQp) {
+    Transport::Slice first{};
+    Transport::Slice second{};
+    first.length = second.length = 64;
+    std::vector<Transport::Slice*> first_list{&first}, second_list{&second};
+    std::vector<Transport::Slice*> first_failed, second_failed;
+    auto submitting = std::async(std::launch::async, [&] {
+        endpoint_->submitPostSend(first_list, first_failed);
+    });
+    bool entered = false;
+    {
+        std::unique_lock<std::mutex> lock(probe_.mutex);
+        entered = probe_.cv.wait_for(lock, std::chrono::seconds(2),
+                                     [&] { return probe_.entered; });
+    }
+    auto second_submit = std::async(std::launch::async, [&] {
+        endpoint_->submitPostSend(second_list, second_failed);
+    });
+    const bool independent = second_submit.wait_for(std::chrono::seconds(2)) ==
+                             std::future_status::ready;
+    {
+        std::lock_guard<std::mutex> lock(probe_.mutex);
+        probe_.released = true;
+    }
+    probe_.cv.notify_all();
+    submitting.get();
+    second_submit.get();
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(independent);
+    EXPECT_EQ(probe_.calls[0].load(), 1);
+    EXPECT_EQ(probe_.calls[1].load(), 1);
+    EXPECT_TRUE(probe_.descriptors_intact.load());
+    EXPECT_TRUE(first_list.empty());
+    EXPECT_TRUE(second_list.empty());
+    EXPECT_TRUE(first_failed.empty());
+    EXPECT_TRUE(second_failed.empty());
+    EXPECT_EQ(outstanding_.load(), 2);
+}
+
+TEST_F(RdmaSubmitLaneTest, SameQpIsNotPostedAgainUntilActiveSubmitExits) {
+    RdmaEndPointTestPeer::clearSubmitQps(*endpoint_);
+    RdmaEndPointTestPeer::bindSubmitQps(*endpoint_, {&qps_[0]}, outstanding_);
+    Transport::Slice first{}, second{};
+    first.length = second.length = 64;
+    std::vector<Transport::Slice*> first_list{&first}, second_list{&second};
+    std::vector<Transport::Slice*> first_failed, second_failed;
+    auto first_submit = std::async(std::launch::async, [&] {
+        endpoint_->submitPostSend(first_list, first_failed);
+    });
+    bool entered;
+    {
+        std::unique_lock<std::mutex> lock(probe_.mutex);
+        entered = probe_.cv.wait_for(lock, std::chrono::seconds(2),
+                                     [&] { return probe_.entered; });
+    }
+    auto second_submit = std::async(std::launch::async, [&] {
+        endpoint_->submitPostSend(second_list, second_failed);
+    });
+    const bool deferred = second_submit.wait_for(std::chrono::seconds(2)) ==
+                          std::future_status::ready;
+    const int calls_before_release = probe_.calls[0].load();
+    {
+        std::lock_guard<std::mutex> lock(probe_.mutex);
+        probe_.released = true;
+    }
+    probe_.cv.notify_all();
+    first_submit.get();
+    second_submit.get();
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(deferred);
+    EXPECT_EQ(calls_before_release, 1);
+    ASSERT_EQ(second_list.size(), 1u);
+    endpoint_->submitPostSend(second_list, second_failed);
+    EXPECT_TRUE(second_list.empty());
+    EXPECT_EQ(probe_.calls[0].load(), 2);
+    EXPECT_TRUE(probe_.descriptors_intact.load());
+}
+
+TEST_F(RdmaSubmitLaneTest, BeginDestroyWaitsForActiveSubmitAndStopsNewPosts) {
+    Transport::Slice slice{};
+    slice.length = 64;
+    std::vector<Transport::Slice*> queued{&slice}, failed;
+    auto submitting = std::async(std::launch::async, [&] {
+        endpoint_->submitPostSend(queued, failed);
+    });
+    bool entered;
+    {
+        std::unique_lock<std::mutex> lock(probe_.mutex);
+        entered = probe_.cv.wait_for(lock, std::chrono::seconds(2),
+                                     [&] { return probe_.entered; });
+    }
+    std::promise<void> writer_started;
+    auto started = writer_started.get_future();
+    auto writer = std::async(std::launch::async, [&] {
+        writer_started.set_value();
+        endpoint_->beginDestroy();
+    });
+    started.wait();
+    const bool blocked = writer.wait_for(std::chrono::milliseconds(50)) ==
+                         std::future_status::timeout;
+    {
+        std::lock_guard<std::mutex> lock(probe_.mutex);
+        probe_.released = true;
+    }
+    probe_.cv.notify_all();
+    submitting.get();
+    writer.get();
+    EXPECT_TRUE(entered);
+    EXPECT_TRUE(blocked);
+    EXPECT_FALSE(endpoint_->readyToSend());
+    Transport::Slice later{};
+    std::vector<Transport::Slice*> later_list{&later};
+    endpoint_->submitPostSend(later_list, failed);
+    EXPECT_TRUE(later_list.empty());
+    ASSERT_EQ(failed.size(), 1u);
+    EXPECT_EQ(failed[0], &later);
+    EXPECT_EQ(probe_.calls[0].load(), 1);
+}
+
+TEST_F(RdmaSubmitLaneTest, SignaledPartialRejectionKeepsEndpointForRetry) {
+    verifyKnownPostFailure(1, 1, false);
+}
+
+TEST_F(RdmaSubmitLaneTest, UnsignaledFullRejectionKeepsEndpointForRetry) {
+    verifyKnownPostFailure(4, 0, false);
+}
+
+TEST_F(RdmaSubmitLaneTest, UnsignaledPartialRejectionRetiresAcceptedPrefix) {
+    verifyKnownPostFailure(4, 1, true);
 }
 
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL

@@ -76,6 +76,10 @@ if(USE_HIP)
   set(WORKSPACE "${CMAKE_BINARY_DIR}/${EXAMPLE_REL_PATH}")
 endif()
 
+add_executable(rdma_wr_chain_test ${WORKSPACE}/rdma_wr_chain_test.cpp)
+target_link_libraries(rdma_wr_chain_test PRIVATE gtest gtest_main ibverbs)
+add_test(NAME rdma_wr_chain_test COMMAND rdma_wr_chain_test)
+
 add_executable(rdma_transport_test ${WORKSPACE}/rdma_transport_test.cpp)
 target_link_libraries(rdma_transport_test PUBLIC transfer_engine gflags::gflags
                                                  glog::glog)
@@ -917,6 +921,31 @@ add_executable(rdma_nic_selection_test ${WORKSPACE}/rdma_nic_selection_test.cpp)
 target_link_libraries(rdma_nic_selection_test PUBLIC transfer_engine gtest
                                                      gtest_main)
 add_test(NAME rdma_nic_selection_test COMMAND rdma_nic_selection_test)
+
+# The per-QP slice split is header-only policy: it must follow free WR slots
+# and stay bounded without touching a device.
+add_executable(qp_share_test ${WORKSPACE}/qp_share_test.cpp)
+target_include_directories(qp_share_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(qp_share_test PUBLIC gtest gtest_main)
+add_test(NAME qp_share_test COMMAND qp_share_test)
+
+# The queue-pair count is header-only policy too: pairs and the skew margin
+# follow the measured member rate and single-pair ceiling, with no device
+# required.
+add_executable(link_plan_test ${WORKSPACE}/link_plan_test.cpp)
+target_include_directories(link_plan_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(link_plan_test PUBLIC gtest gtest_main)
+add_test(NAME link_plan_test COMMAND link_plan_test)
+
+# The sysfs layout reader runs against a fake tree, so bond members and member
+# rate are checked without a bonded NIC.
+add_executable(link_topology_test ${WORKSPACE}/link_topology_test.cpp)
+target_include_directories(link_topology_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(link_topology_test PUBLIC gtest gtest_main)
+add_test(NAME link_topology_test COMMAND link_topology_test)
 
 # Needs GPUs and RDMA NICs; skips unless MC_RUN_RDMA_GPU_TESTS is set.
 if(USE_CUDA OR USE_HIP)

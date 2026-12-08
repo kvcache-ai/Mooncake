@@ -125,6 +125,7 @@ int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
     }
 
     qp_list_.resize(num_qp_list);
+    submit_lanes_ = std::make_unique<SubmitLane[]>(num_qp_list);
     cq_ = cq;
     cq_outstanding_ = static_cast<std::atomic<int> *>(cq->cq_context);
 
@@ -139,6 +140,7 @@ int RdmaEndPoint::construct(ibv_cq *cq, size_t num_qp_list,
     }
     posted_fifo_.assign(num_qp_list, {});
     for (size_t i = 0; i < num_qp_list; ++i) {
+        submit_lanes_[i].scratch.reserve(max_wr_depth, max_wr_depth);
         wr_depth_list_[i].store(0, std::memory_order_relaxed);
         ibv_qp_init_attr attr;
         memset(&attr, 0, sizeof(attr));
@@ -256,6 +258,7 @@ int RdmaEndPoint::deconstructLocked() {
     if (result) return result;
 
     qp_list_.clear();
+    submit_lanes_.reset();
     peer_qp_num_list_.clear();
     connected_auto_gid_.reset();
     delete[] wr_depth_list_;
@@ -1349,7 +1352,16 @@ int RdmaEndPoint::submitPostSend(
     std::vector<Transport::Slice *> &slice_list,
     std::vector<Transport::Slice *> &failed_slice_list) {
 #endif
-    RWSpinlock::WriteGuard guard(lock_);
+    // Destruction needs the lifecycle write lock, so request it only after
+    // this call and any concurrent submitter have released their read locks.
+    struct RetireAfterUnlock {
+        RdmaEndPoint* endpoint;
+        bool requested = false;
+        ~RetireAfterUnlock() {
+            if (requested) endpoint->beginDestroy();
+        }
+    } retire{this};
+    RWSpinlock::ReadGuard guard(lock_);
     if (!active_.load(std::memory_order_acquire) ||
         status_.load(std::memory_order_relaxed) != CONNECTED) {
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
@@ -1379,33 +1391,77 @@ int RdmaEndPoint::submitPostSend(
     const bool use_fifo = signal_interval > 1;
     const int period = rdmaSignalPeriod(signal_interval, max_wr_depth_);
 
+    // Split this batch by free WR slots instead of by queue count. When the
+    // legs behind the QPs drain at different rates, the slower ones fill up
+    // and stop attracting slices, so the work follows the free capacity.
+    // With equal slots this is exactly the previous even split.
+    constexpr size_t kMaxQpShare = 64;
+    int slot_snapshot[kMaxQpShare];
+    int qp_share[kMaxQpShare];
+    const bool share_by_slots = num_qp <= kMaxQpShare;
+    if (share_by_slots) {
+        for (size_t i = 0; i < num_qp; ++i) {
+            const int available = max_wr_depth_ -
+                wr_depth_list_[i].load(std::memory_order_relaxed);
+            slot_snapshot[i] = available > 0 ? available : 0;
+        }
+        const size_t rotate =
+            share_cursor_.fetch_add(1, std::memory_order_relaxed);
+        mooncake::rdma::qpShare(slot_snapshot, num_qp, requested, rotate,
+                                qp_share);
+    }
+
     // Charge every posted WR to CQ depth. A failed/flushed WR generates a
     // CQE even without IBV_SEND_SIGNALED, so unsignaled posts cannot exceed
     // max_cqe. The unsignaled win is fewer CQEs on the success path.
-    size_t max_postable_per_qp =
-        std::min({(size_t)max_wr_depth_, (size_t)cq_remaining, requested});
-    std::vector<ibv_send_wr> wr_list(max_postable_per_qp, ibv_send_wr{});
-    std::vector<ibv_sge> sge_list(max_postable_per_qp);
     size_t total_posted = 0;
     size_t cursor = 0;
 
     for (size_t qp_index = 0;
          qp_index < num_qp && cq_remaining > 0 && cursor < requested;
          ++qp_index) {
+        auto& lane = submit_lanes_[qp_index];
+        // A busy first QP must not serialize callers that can use another
+        // QP. Unconsumed slices stay queued for the worker's next pass.
+        std::unique_lock<std::mutex> lane_guard(lane.mutex, std::try_to_lock);
+        if (!lane_guard.owns_lock()) continue;
+        if (!active_.load(std::memory_order_acquire)) break;
         int qp_avail = max_wr_depth_ -
                        wr_depth_list_[qp_index].load(std::memory_order_relaxed);
         if (qp_avail <= 0) continue;
 
-        size_t remaining_qps = num_qp - qp_index;
-        size_t remaining_slices = requested - cursor;
-        size_t chunk = (remaining_slices + remaining_qps - 1) / remaining_qps;
         size_t start = cursor;
-        size_t end = std::min(start + chunk, requested);
+        size_t end = start;
+        if (share_by_slots) {
+            end = std::min(start + (size_t)qp_share[qp_index], requested);
+        } else {
+            size_t remaining_qps = num_qp - qp_index;
+            size_t remaining_slices = requested - cursor;
+            size_t chunk =
+                (remaining_slices + remaining_qps - 1) / remaining_qps;
+            end = std::min(start + chunk, requested);
+        }
         int assigned_count = (int)(end - start);
 
+        // CQ capacity is shared by every endpoint on this worker thread, so
+        // one lane must not spend the whole remaining budget.
+        const int remaining_qp_count =
+            (int)std::max<size_t>(1, num_qp - qp_index);
+        int cq_share = std::max(1, cq_remaining / remaining_qp_count);
         int wr_count = std::min(assigned_count, qp_avail);
-        wr_count = std::min(wr_count, cq_remaining);
+        wr_count = std::min(wr_count, std::min(cq_share, cq_remaining));
         if (wr_count <= 0) continue;
+        lane.scratch.prepare(wr_count, wr_count);
+        auto* wr_list = lane.scratch.wrs();
+        auto* sge_list = lane.scratch.sges();
+        // CQ capacity is shared across endpoint/QP lanes. Reserve atomically;
+        // the initial remaining snapshot is only a sizing hint.
+        const int previous_cq = cq_outstanding_->fetch_add(
+            wr_count, std::memory_order_acq_rel);
+        if (previous_cq > int(globalConfig().max_cqe) - wr_count) {
+            cq_outstanding_->fetch_sub(wr_count, std::memory_order_acq_rel);
+            continue;
+        }
 
         // All WRs of this chain go out in one ibv_post_send below, so stamp
         // them with one clock read rather than one per WR under lock_.
@@ -1420,7 +1476,6 @@ int RdmaEndPoint::submitPostSend(
             sge.lkey = slice->rdma.source_lkey;
 
             auto &wr = wr_list[i];
-            memset(&wr, 0, sizeof(ibv_send_wr));
             wr.wr_id = (uint64_t)slice;
             wr.opcode = slice->opcode == Transport::TransferRequest::READ
                             ? IBV_WR_RDMA_READ
@@ -1441,20 +1496,19 @@ int RdmaEndPoint::submitPostSend(
 
         ibv_send_wr *bad_wr = nullptr;
         wr_depth_list_[qp_index].fetch_add(wr_count, std::memory_order_acq_rel);
-        cq_outstanding_->fetch_add(wr_count, std::memory_order_acq_rel);
         // Register before ringing the doorbell. A fast completion may otherwise
         // be polled before the diagnostic registry sees the slice.
         context_.trackPostedSlices(slice_list, start, wr_count);
-        int rc = ibv_post_send(qp_list_[qp_index], wr_list.data(), &bad_wr);
+        int rc = ibv_post_send(qp_list_[qp_index], wr_list, &bad_wr);
         size_t posted = static_cast<size_t>(wr_count);
         if (rc) {
             LOG(ERROR) << "Failed to ibv_post_send: " << strerror(rc);
-            posted = bad_wr ? static_cast<size_t>(bad_wr - wr_list.data()) : 0;
+            posted = bad_wr ? static_cast<size_t>(bad_wr - wr_list) : 0;
             context_.untrackPostedSlices(slice_list, start + posted,
                                          wr_count - posted);
             int failed_count = 0;
             while (bad_wr) {
-                int i = bad_wr - wr_list.data();
+                int i = bad_wr - wr_list;
                 failed_slice_list.push_back(slice_list[start + i]);
                 failed_count++;
                 bad_wr = bad_wr->next;
@@ -1468,7 +1522,12 @@ int RdmaEndPoint::submitPostSend(
             q.insert(
                 q.end(), slice_list.begin() + static_cast<ptrdiff_t>(start),
                 slice_list.begin() + static_cast<ptrdiff_t>(start + posted));
-            if (rc) beginDestroyLocked();
+            if (rc) {
+                // A rejected tail may leave an accepted unsignaled prefix
+                // without a success CQE. Keep the original flush behavior.
+                active_.store(false, std::memory_order_release);
+                retire.requested = true;
+            }
         }
         if (rc) {
             total_posted += wr_count;
