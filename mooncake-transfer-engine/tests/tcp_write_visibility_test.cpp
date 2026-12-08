@@ -4711,23 +4711,33 @@ class ScopedBusyPortRange {
    private:
     bool holdAll(uint16_t first, uint16_t count) {
         for (uint16_t i = 0; i < count; ++i) {
-            sockaddr_in addr{};
-            addr.sin_family = AF_INET;
-            addr.sin_addr.s_addr = htonl(INADDR_ANY);
-            addr.sin_port = htons(first + i);
-            const int one = 1;
-            const int fd = socket(AF_INET, SOCK_STREAM, 0);
-            if (fd >= 0) fds_.push_back(fd);
-            if (fd < 0 ||
-                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) !=
-                    0 ||
-                bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
-                    0) {
+            // A bind with SO_REUSEADDR also succeeds on a port that the
+            // engine cannot bind, so check the port without the option first.
+            const int probe = bindPort(first + i, false);
+            if (probe >= 0) close(probe);
+            const int fd = probe >= 0 ? bindPort(first + i, true) : -1;
+            if (fd < 0) {
                 closeAll();
                 return false;
             }
+            fds_.push_back(fd);
         }
         return true;
+    }
+
+    static int bindPort(uint16_t port, bool reuse_address) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port);
+        const int one = reuse_address ? 1 : 0;
+        const int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0 &&
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0 &&
+            bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0)
+            return fd;
+        if (fd >= 0) close(fd);
+        return -1;
     }
 
     void closeAll() {
@@ -4760,10 +4770,10 @@ TEST(TcpWriteVisibilityTest, InstallSurvivesForkWhilePublishingSegment) {
 }
 
 TEST(TcpWriteVisibilityTest, InstallListensOnAFreePortAmongBusyOnes) {
-    ScopedBusyPortRange range(8);
+    ScopedBusyPortRange range(64);
     ASSERT_TRUE(range.ok());
     // One port for the RPC listener and one for the data listener.
-    const std::set<uint16_t> free_ports = {range.release(2), range.release(5)};
+    const std::set<uint16_t> free_ports = {range.release(5), range.release(40)};
 
     EngineHandle h;
     h.init(P2PHANDSHAKE, "127.0.0.1:0", 64 * 1024);

@@ -1039,8 +1039,8 @@ struct TcpContext {
           validate_addr_(std::move(validate_addr)) {
         // The acceptor binds without SO_REUSEADDR. TcpTransport::install()
         // finds a free port by binding candidates, and with the option a bind
-        // succeeds on a port that another socket has bound but does not
-        // listen on yet.
+        // succeeds on a port that another socket has bound with the same
+        // option but does not listen on yet.
         std::error_code ec;
         asio::ip::tcp::endpoint endpoint(asio::ip::tcp::v6(), port);
 
@@ -1054,24 +1054,25 @@ struct TcpContext {
             std::error_code close_ec;
             acceptor.close(close_ec);
         }
-        // A port in use is left to the caller, which tries another one. Any
-        // other failure means IPv6 is not available: fall back to IPv4.
-        if (ec == asio::error::address_in_use) return;
-        LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
-                   << ec.message() << " (error code: " << ec.value() << ")";
+        const std::error_code ipv6_error = ec;
         asio::ip::tcp::endpoint endpoint_v4(asio::ip::tcp::v4(), port);
         acceptor.open(endpoint_v4.protocol(), ec);
         if (!ec) acceptor.bind(endpoint_v4, ec);
         if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
-        if (!ec) return;
-        if (ec != asio::error::address_in_use)
-            LOG(ERROR) << "Failed to set up IPv4 listener: " << ec.message()
-                       << " (error code: " << ec.value() << ")";
+        if (!ec) {
+            LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
+                       << ipv6_error.message()
+                       << " (error code: " << ipv6_error.value() << ")";
+            return;
+        }
+        // Not logged here: the caller tries other ports and reports the last
+        // error if none of them can be used.
+        listen_error_ = ec;
         acceptor.close(ec);
     }
 
-    // False when no listener could be set up on the port.
-    bool listening() const { return acceptor.is_open(); }
+    // Empty when the acceptor listens on the port.
+    const std::error_code& listenError() const { return listen_error_; }
 
     void doAccept() {
         // Round-robin each accepted connection onto a shard so ServerSession
@@ -1100,4 +1101,5 @@ struct TcpContext {
     asio::io_context& io_context;
     asio::ip::tcp::acceptor acceptor;
     ValidateAddrFn validate_addr_;
+    std::error_code listen_error_;
 };

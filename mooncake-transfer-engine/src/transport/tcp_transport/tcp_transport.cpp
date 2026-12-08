@@ -416,6 +416,7 @@ int TcpTransport::install(std::string& local_server_name,
     const int min_port = globalConfig().rpc_min_port;
     const int max_port = globalConfig().rpc_max_port;
     int tcp_port = 0;
+    std::error_code listen_error;
     for (int attempt = 0; attempt < kMaxListenAttempts && !context_;
          ++attempt) {
         tcp_port = min_port + SimpleRandom::Get().next(max_port - min_port + 1);
@@ -423,12 +424,14 @@ int TcpTransport::install(std::string& local_server_name,
             *io_pool_, tcp_port, [meta](uint64_t addr, uint64_t size) {
                 return validateTcpAddress(meta, addr, size);
             });
-        if (context->listening()) context_ = context.release();
+        listen_error = context->listenError();
+        if (!listen_error) context_ = context.release();
     }
     if (!context_) {
         LOG(ERROR) << "TcpTransport: unable to find available tcp port for "
                       "data transmission in ["
-                   << min_port << ", " << max_port << "]";
+                   << min_port << ", " << max_port
+                   << "]: " << listen_error.message();
         return -1;
     }
 
