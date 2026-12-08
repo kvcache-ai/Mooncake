@@ -816,11 +816,17 @@ target_link_libraries(config_test PUBLIC transfer_engine gtest gtest_main)
 add_test(NAME config_test COMMAND config_test)
 
 # Per-engine configuration (#6048); TCP only, no RDMA device needed.
-add_executable(transfer_engine_config_test
-               ${WORKSPACE}/transfer_engine_config_test.cpp)
-target_link_libraries(transfer_engine_config_test PUBLIC transfer_engine gtest
-                                                         gtest_main)
-add_test(NAME transfer_engine_config_test COMMAND transfer_engine_config_test)
+if(USE_TCP)
+  add_executable(transfer_engine_config_test
+                 ${WORKSPACE}/transfer_engine_config_test.cpp)
+  target_link_libraries(transfer_engine_config_test PUBLIC transfer_engine
+                                                           gtest gtest_main)
+  if(USE_TENT)
+    # As transport_uint_test: enables the MC_USE_TENT case.
+    target_compile_definitions(transfer_engine_config_test PRIVATE USE_TENT)
+  endif()
+  add_test(NAME transfer_engine_config_test COMMAND transfer_engine_config_test)
+endif()
 
 # transfer_engine_config.h must compile on its own from the installed headers,
 # without config.h or <infiniband/verbs.h>.

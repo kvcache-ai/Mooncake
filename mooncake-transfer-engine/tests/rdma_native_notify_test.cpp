@@ -538,6 +538,79 @@ TEST_F(NativeNotifyTest, EngineSwitchAppliesToTwosided) {
     EXPECT_EQ(got[0].name, "quiet");
 }
 
+// Two engines in one process, one configured with notifications on and one
+// with them off. Both disallow the TCP fallback.
+TEST_F(NativeNotifyTest, ConfigNotifyOnOffPerEngine) {
+    auto on = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = true;
+        c.rdma_notify_oob_fallback = false;
+    });
+    auto off = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = false;
+        c.rdma_notify_oob_fallback = false;
+    });
+    ASSERT_NE(on, nullptr);
+    ASSERT_NE(off, nullptr);
+    EXPECT_TRUE(RdmaNotificationTestPeer::hasNativeService(*on));
+    EXPECT_FALSE(RdmaNotificationTestPeer::hasNativeService(*off));
+    // With the fallback off, only the native channel can deliver this one.
+    ASSERT_EQ(on->sendNotifyByName(receiver_name_, {"on", "rdma"}), 0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "on");
+    // TCP is the selected path of the engine with notifications off, so its
+    // disabled fallback does not apply.
+    ASSERT_EQ(off->sendNotifyByName(receiver_name_, {"off", "tcp"}), 0);
+    ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "off");
+    // The engine with notifications off has no channel to deliver to, and
+    // the sender may not fall back.
+    EXPECT_EQ(on->sendNotifyByName(off->getLocalIpAndPort(), {"x", "y"}),
+              ERR_NOT_IMPLEMENTED);
+}
+
+TEST_F(NativeNotifyTest, ConfigNotifyOnOffPerEngineTwosided) {
+    sender_.reset();
+    receiver_.reset();
+    setenv("MC_USE_RDMA_TWOSIDED", "1", 1);
+    loadGlobalConfig(globalConfig());
+    auto on = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = true;
+        c.rdma_notify_oob_fallback = false;
+    });
+    auto on2 = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = true;
+        c.rdma_notify_oob_fallback = false;
+    });
+    auto off = makeConfiguredEngine("127.0.0.1:0", [](TransferEngineConfig &c) {
+        c.rdma_notify_enabled = false;
+        c.rdma_notify_oob_fallback = false;
+    });
+    ASSERT_NE(on, nullptr);
+    ASSERT_NE(on2, nullptr);
+    ASSERT_NE(off, nullptr);
+    ASSERT_NE(on->getTransport("rdma_twosided"), nullptr);
+    ASSERT_NE(off->getTransport("rdma_twosided"), nullptr);
+    // Two engines with notifications on use the control channel.
+    ASSERT_EQ(on2->sendNotifyByName(on->getLocalIpAndPort(), {"ctrl", "x"}), 0);
+    std::vector<Notify> got;
+    ASSERT_TRUE(waitForNotifies(*on, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "ctrl");
+    // The engine with notifications off refuses the control channel, and the
+    // sender may not fall back.
+    EXPECT_EQ(on->sendNotifyByName(off->getLocalIpAndPort(), {"refused", "x"}),
+              ERR_ENDPOINT);
+    // Its own notifications use TCP.
+    ASSERT_EQ(off->sendNotifyByName(on->getLocalIpAndPort(), {"off", "tcp"}),
+              0);
+    ASSERT_TRUE(waitForNotifies(*on, 1, got));
+    ASSERT_EQ(got.size(), 1u);
+    EXPECT_EQ(got[0].name, "off");
+}
+
 TEST_F(NativeNotifyTest, TwosidedKeepsItsOwnNotificationService) {
     sender_.reset();
     receiver_.reset();
