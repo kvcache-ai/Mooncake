@@ -1,10 +1,12 @@
 #ifndef MOONCAKE_PG_XPU_RUNTIME_H
 #define MOONCAKE_PG_XPU_RUNTIME_H
 
-// Intel XPU: the subset of the CUDA runtime API that Mooncake PG's legacy
-// collective path and P2P proxy call, implemented over SYCL in
-// src/xpu/pg_xpu_runtime.cpp. The host core includes only this header, so it
-// needs no SYCL compiler; the handles are opaque here.
+// Intel XPU: the runtime API that Mooncake PG's legacy collective path and P2P
+// proxy call, implemented over SYCL in src/xpu/pg_xpu_runtime.cpp. It mirrors
+// the subset of the CUDA runtime API the PG core is written against, under xpu
+// names; the end of this header maps the CUDA names to them, as the transfer
+// engine's gpu_vendor headers do for MUSA and MACA. The host core includes
+// only this header, so it needs no SYCL compiler; the handles are opaque here.
 //
 // - A stream is an in-order sycl::queue: PyTorch's XPU stream when the caller
 //   passes one, or a queue this runtime creates.
@@ -35,102 +37,154 @@ inline constexpr int kPgXpuMinHostTaskThreads = 2;
 struct MooncakePgXpuQueue;  // a sycl::queue
 struct MooncakePgXpuEvent;
 
-using cudaStream_t = MooncakePgXpuQueue*;
-using cudaEvent_t = MooncakePgXpuEvent*;
+using xpuStream_t = MooncakePgXpuQueue*;
+using xpuEvent_t = MooncakePgXpuEvent*;
 
-enum cudaError_t : int {
-    cudaSuccess = 0,
-    cudaErrorInvalidValue = 1,
-    cudaErrorMemoryAllocation = 2,
-    cudaErrorNoDevice = 100,
-    cudaErrorInvalidDevice = 101,
-    cudaErrorNotReady = 600,
-    cudaErrorNotSupported = 801,
-    cudaErrorUnknown = 999,
+enum xpuError_t : int {
+    xpuSuccess = 0,
+    xpuErrorInvalidValue = 1,
+    xpuErrorMemoryAllocation = 2,
+    xpuErrorNoDevice = 100,
+    xpuErrorInvalidDevice = 101,
+    xpuErrorNotReady = 600,
+    xpuErrorNotSupported = 801,
+    xpuErrorUnknown = 999,
 };
 
-enum cudaStreamCaptureStatus : int {
-    cudaStreamCaptureStatusNone = 0,
-    cudaStreamCaptureStatusActive = 1,
-    cudaStreamCaptureStatusInvalidated = 2,
+enum xpuStreamCaptureStatus : int {
+    xpuStreamCaptureStatusNone = 0,
+    xpuStreamCaptureStatusActive = 1,
+    xpuStreamCaptureStatusInvalidated = 2,
 };
 
-enum cudaMemcpyKind : int {
-    cudaMemcpyHostToHost = 0,
-    cudaMemcpyHostToDevice = 1,
-    cudaMemcpyDeviceToHost = 2,
-    cudaMemcpyDeviceToDevice = 3,
-    cudaMemcpyDefault = 4,
+enum xpuMemcpyKind : int {
+    xpuMemcpyHostToHost = 0,
+    xpuMemcpyHostToDevice = 1,
+    xpuMemcpyDeviceToHost = 2,
+    xpuMemcpyDeviceToDevice = 3,
+    xpuMemcpyDefault = 4,
 };
 
-constexpr unsigned int cudaEventDefault = 0x0;
-constexpr unsigned int cudaEventDisableTiming = 0x2;
-constexpr unsigned int cudaStreamDefault = 0x0;
-constexpr unsigned int cudaStreamNonBlocking = 0x1;
-constexpr unsigned int cudaHostAllocDefault = 0x0;
-constexpr unsigned int cudaHostAllocPortable = 0x1;
-constexpr unsigned int cudaHostAllocMapped = 0x2;
+constexpr unsigned int xpuEventDefault = 0x0;
+constexpr unsigned int xpuEventDisableTiming = 0x2;
+constexpr unsigned int xpuStreamDefault = 0x0;
+constexpr unsigned int xpuStreamNonBlocking = 0x1;
+constexpr unsigned int xpuHostAllocDefault = 0x0;
+constexpr unsigned int xpuHostAllocPortable = 0x1;
+constexpr unsigned int xpuHostAllocMapped = 0x2;
 
-const char* cudaGetErrorString(cudaError_t error);
+const char* xpuGetErrorString(xpuError_t error);
 // The error of the last failed call on this thread, which it then clears.
-cudaError_t cudaGetLastError();
+xpuError_t xpuGetLastError();
 
-cudaError_t cudaGetDeviceCount(int* count);
-cudaError_t cudaGetDevice(int* device);
-cudaError_t cudaSetDevice(int device);
+xpuError_t xpuGetDeviceCount(int* count);
+xpuError_t xpuGetDevice(int* device);
+xpuError_t xpuSetDevice(int device);
 // Waits for every stream of the current device that this runtime has seen.
-cudaError_t cudaDeviceSynchronize();
+xpuError_t xpuDeviceSynchronize();
 
-cudaError_t cudaMalloc(void** ptr, size_t size);
-// Waits for the device's streams first, as cudaFree does.
-cudaError_t cudaFree(void* ptr);
+xpuError_t xpuMalloc(void** ptr, size_t size);
+// Waits for the device's streams first, as cudaFree does on CUDA.
+xpuError_t xpuFree(void* ptr);
 // Host USM is always device-accessible, so every allocation is "mapped" and
-// cudaHostGetDevicePointer returns the host pointer itself.
-cudaError_t cudaHostAlloc(void** ptr, size_t size, unsigned int flags);
-cudaError_t cudaHostGetDevicePointer(void** device_ptr, void* host_ptr,
-                                     unsigned int flags);
-// Waits for the current device's streams first, as cudaFreeHost does.
-cudaError_t cudaFreeHost(void* ptr);
+// xpuHostGetDevicePointer returns the host pointer itself.
+xpuError_t xpuHostAlloc(void** ptr, size_t size, unsigned int flags);
+xpuError_t xpuHostGetDevicePointer(void** device_ptr, void* host_ptr,
+                                   unsigned int flags);
+// Waits for the current device's streams first, as cudaFreeHost does on CUDA.
+xpuError_t xpuFreeHost(void* ptr);
 
-cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count,
-                            cudaMemcpyKind kind, cudaStream_t stream = nullptr);
-cudaError_t cudaMemsetAsync(void* ptr, int value, size_t count,
-                            cudaStream_t stream = nullptr);
+xpuError_t xpuMemcpyAsync(void* dst, const void* src, size_t count,
+                          xpuMemcpyKind kind, xpuStream_t stream = nullptr);
+xpuError_t xpuMemsetAsync(void* ptr, int value, size_t count,
+                          xpuStream_t stream = nullptr);
 
-// The stream is owned by the caller and released by cudaStreamDestroy.
-cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned int flags);
-cudaError_t cudaStreamDestroy(cudaStream_t stream);
-cudaError_t cudaStreamSynchronize(cudaStream_t stream);
-cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event,
-                                unsigned int flags = 0);
+// The stream is owned by the caller and released by xpuStreamDestroy.
+xpuError_t xpuStreamCreateWithFlags(xpuStream_t* stream, unsigned int flags);
+xpuError_t xpuStreamDestroy(xpuStream_t stream);
+xpuError_t xpuStreamSynchronize(xpuStream_t stream);
+xpuError_t xpuStreamWaitEvent(xpuStream_t stream, xpuEvent_t event,
+                              unsigned int flags = 0);
 // Active while the queue records a SYCL graph (torch.xpu graph capture).
-cudaError_t cudaStreamIsCapturing(cudaStream_t stream,
-                                  cudaStreamCaptureStatus* status);
+xpuError_t xpuStreamIsCapturing(xpuStream_t stream,
+                                xpuStreamCaptureStatus* status);
 
-// The event is owned by the caller and released by cudaEventDestroy.
-cudaError_t cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags);
-cudaError_t cudaEventDestroy(cudaEvent_t event);
-cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream = nullptr);
-// cudaSuccess once the work recorded before it is done, or if it was never
-// recorded; cudaErrorNotReady before that.
-cudaError_t cudaEventQuery(cudaEvent_t event);
+// The event is owned by the caller and released by xpuEventDestroy.
+xpuError_t xpuEventCreateWithFlags(xpuEvent_t* event, unsigned int flags);
+xpuError_t xpuEventDestroy(xpuEvent_t event);
+xpuError_t xpuEventRecord(xpuEvent_t event, xpuStream_t stream = nullptr);
+// xpuSuccess once the work recorded before it is done, or if it was never
+// recorded; xpuErrorNotReady before that.
+xpuError_t xpuEventQuery(xpuEvent_t event);
 
 // The typed-pointer overloads the CUDA runtime header also provides.
 template <typename T>
-inline cudaError_t cudaMalloc(T** ptr, size_t size) {
-    return cudaMalloc(reinterpret_cast<void**>(ptr), size);
+inline xpuError_t xpuMalloc(T** ptr, size_t size) {
+    return xpuMalloc(reinterpret_cast<void**>(ptr), size);
 }
 
 template <typename T>
-inline cudaError_t cudaHostAlloc(T** ptr, size_t size, unsigned int flags) {
-    return cudaHostAlloc(reinterpret_cast<void**>(ptr), size, flags);
+inline xpuError_t xpuHostAlloc(T** ptr, size_t size, unsigned int flags) {
+    return xpuHostAlloc(reinterpret_cast<void**>(ptr), size, flags);
 }
 
 template <typename T>
-inline cudaError_t cudaHostGetDevicePointer(T** device_ptr, void* host_ptr,
-                                            unsigned int flags) {
-    return cudaHostGetDevicePointer(reinterpret_cast<void**>(device_ptr),
-                                    host_ptr, flags);
+inline xpuError_t xpuHostGetDevicePointer(T** device_ptr, void* host_ptr,
+                                          unsigned int flags) {
+    return xpuHostGetDevicePointer(reinterpret_cast<void**>(device_ptr),
+                                   host_ptr, flags);
 }
+
+// The CUDA runtime names the PG core uses, mapped to this runtime.
+#define cudaError_t xpuError_t
+#define cudaStream_t xpuStream_t
+#define cudaEvent_t xpuEvent_t
+#define cudaStreamCaptureStatus xpuStreamCaptureStatus
+#define cudaMemcpyKind xpuMemcpyKind
+#define cudaDeviceSynchronize xpuDeviceSynchronize
+#define cudaErrorInvalidDevice xpuErrorInvalidDevice
+#define cudaErrorInvalidValue xpuErrorInvalidValue
+#define cudaErrorMemoryAllocation xpuErrorMemoryAllocation
+#define cudaErrorNoDevice xpuErrorNoDevice
+#define cudaErrorNotReady xpuErrorNotReady
+#define cudaErrorNotSupported xpuErrorNotSupported
+#define cudaErrorUnknown xpuErrorUnknown
+#define cudaEventCreateWithFlags xpuEventCreateWithFlags
+#define cudaEventDefault xpuEventDefault
+#define cudaEventDestroy xpuEventDestroy
+#define cudaEventDisableTiming xpuEventDisableTiming
+#define cudaEventQuery xpuEventQuery
+#define cudaEventRecord xpuEventRecord
+#define cudaFree xpuFree
+#define cudaFreeHost xpuFreeHost
+#define cudaGetDevice xpuGetDevice
+#define cudaGetDeviceCount xpuGetDeviceCount
+#define cudaGetErrorString xpuGetErrorString
+#define cudaGetLastError xpuGetLastError
+#define cudaHostAlloc xpuHostAlloc
+#define cudaHostAllocDefault xpuHostAllocDefault
+#define cudaHostAllocMapped xpuHostAllocMapped
+#define cudaHostAllocPortable xpuHostAllocPortable
+#define cudaHostGetDevicePointer xpuHostGetDevicePointer
+#define cudaMalloc xpuMalloc
+#define cudaMemcpyAsync xpuMemcpyAsync
+#define cudaMemcpyDefault xpuMemcpyDefault
+#define cudaMemcpyDeviceToDevice xpuMemcpyDeviceToDevice
+#define cudaMemcpyDeviceToHost xpuMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice xpuMemcpyHostToDevice
+#define cudaMemcpyHostToHost xpuMemcpyHostToHost
+#define cudaMemsetAsync xpuMemsetAsync
+#define cudaSetDevice xpuSetDevice
+#define cudaStreamCaptureStatusActive xpuStreamCaptureStatusActive
+#define cudaStreamCaptureStatusInvalidated xpuStreamCaptureStatusInvalidated
+#define cudaStreamCaptureStatusNone xpuStreamCaptureStatusNone
+#define cudaStreamCreateWithFlags xpuStreamCreateWithFlags
+#define cudaStreamDefault xpuStreamDefault
+#define cudaStreamDestroy xpuStreamDestroy
+#define cudaStreamIsCapturing xpuStreamIsCapturing
+#define cudaStreamNonBlocking xpuStreamNonBlocking
+#define cudaStreamSynchronize xpuStreamSynchronize
+#define cudaStreamWaitEvent xpuStreamWaitEvent
+#define cudaSuccess xpuSuccess
 
 #endif  // MOONCAKE_PG_XPU_RUNTIME_H
