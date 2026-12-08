@@ -43,7 +43,8 @@ namespace {
 // Set when this library is unloaded at process exit. A gate still held then,
 // by a collective that never completed, is released: the SYCL runtime waits
 // for running host tasks when it shuts down, after this library's static
-// objects are destroyed.
+// objects are destroyed. The work queued behind it then runs while the process
+// exits.
 std::atomic<bool> g_unloading{false};
 struct UnloadFlag {
     ~UnloadFlag() { g_unloading.store(true, std::memory_order_relaxed); }
@@ -119,22 +120,18 @@ void publishTask(int opType, size_t dataSize, int64_t broadcastRoot,
     active.store(true, std::memory_order_release);
 }
 
-// Waits until the host worker releases the slot, or until the stream is
-// destroyed. The worker stops before it destroys its enqueue streams, so a
-// gate still held then, by a collective that never completed, would otherwise
-// make xpuStreamDestroy wait forever. Such a collective's communicator found
-// it hung while draining and kept its buffers, and the worker never frees its
-// tasks, so the PG storage that the work queued behind the gate uses is still
-// allocated when that work runs.
-void holdUntilReleased(Task* task, const std::atomic<bool>& closing) {
+// Waits until the host worker releases the slot. The gate of a collective that
+// never completes is not released: the worker stops before its owner destroys
+// the enqueue streams, and xpuStreamDestroy then leaves the stream held rather
+// than run the work queued behind the gate, which writes caller tensors that
+// the PG backend may have released at shutdown. Such a gate keeps its host-task
+// thread until the process exits.
+void holdUntilReleased(Task* task) {
     std::atomic_ref<bool> active(const_cast<bool&>(task->active));
     // The worker takes microseconds to milliseconds: spin briefly, then
     // yield the core.
     for (int spins = 0; active.load(std::memory_order_acquire); ++spins) {
-        if (closing.load(std::memory_order_relaxed) ||
-            g_unloading.load(std::memory_order_relaxed)) {
-            return;
-        }
+        if (g_unloading.load(std::memory_order_relaxed)) return;
         if (spins < 1024) {
             __builtin_ia32_pause();
         } else {
@@ -256,11 +253,16 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
         publishTask(opType, dataSize, broadcastRoot, bufferOffset,
                     submitSequence, failedRanksHint, resetFailedRanksHint, meta,
                     task);
-        queue.submit(
-            [&, closing = pgXpuStreamClosing(stream)](sycl::handler& cgh) {
-                cgh.host_task(
-                    [task, closing] { holdUntilReleased(task, *closing); });
+        // Counted until it returns, so xpuStreamDestroy can tell a gate that
+        // nobody will release.
+        auto gates = pgXpuStreamGates(stream);
+        gates->fetch_add(1, std::memory_order_relaxed);
+        queue.submit([&](sycl::handler& cgh) {
+            cgh.host_task([task, gates] {
+                holdUntilReleased(task);
+                gates->fetch_sub(1, std::memory_order_release);
             });
+        });
         if (activeRanksMirror) {
             queue.single_task<ActiveRanksMirrorKernel>([=] {
                 updateActiveRanksMirror(activeRanks, activeRanksMirror,

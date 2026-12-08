@@ -56,7 +56,7 @@ struct XpuRuntime {
     // One in-order queue per device for calls that pass no stream.
     std::vector<std::unique_ptr<sycl::queue>> default_queues;
 
-    std::mutex mu;  // guards seen_queues and closing
+    std::mutex mu;  // guards seen_queues, gates and abandoned_queues
     // Every queue a call has used, per device, so xpuDeviceSynchronize and
     // xpuFree can wait for work this runtime submitted to them. The set
     // holds copies, which share the queue, so a queue stays valid here after
@@ -64,10 +64,14 @@ struct XpuRuntime {
     // stream pool keeps its queues for the life of the process; queues this
     // runtime creates leave the set in xpuStreamDestroy.
     std::vector<std::unordered_set<sycl::queue>> seen_queues;
-    // The flag pgXpuStreamClosing returns for a queue, created by its first
-    // call; xpuStreamDestroy sets it and removes it.
-    std::unordered_map<sycl::queue, std::shared_ptr<std::atomic<bool>>>
-        closing;  // guarded by mu
+    // The count pgXpuStreamGates returns for a queue, created by its first
+    // call; xpuStreamDestroy removes it.
+    std::unordered_map<sycl::queue, std::shared_ptr<std::atomic<int>>>
+        gates;  // guarded by mu
+    // Queues destroyed while a gate still held them (see abandonIfGated).
+    // They are kept, with the work queued behind their gates, until the
+    // process exits; nothing releases them.
+    std::vector<sycl::queue> abandoned_queues;  // guarded by mu
 
     XpuRuntime(std::vector<sycl::device> devs, sycl::context ctx)
         : devices(std::move(devs)),
@@ -269,17 +273,25 @@ void forgetQueue(XpuRuntime& rt, sycl::queue* queue) {
     rt.seen_queues[device].erase(*queue);
 }
 
-// Sets the queue's closing flag, if a host task asked for it.
-void closeQueue(XpuRuntime& rt, const sycl::queue& queue) {
-    std::shared_ptr<std::atomic<bool>> flag;
-    {
-        std::lock_guard<std::mutex> lock(rt.mu);
-        auto it = rt.closing.find(queue);
-        if (it == rt.closing.end()) return;
-        flag = std::move(it->second);
-        rt.closing.erase(it);
-    }
-    flag->store(true, std::memory_order_relaxed);
+// Called by xpuStreamDestroy. Returns true, and keeps the queue, if an enqueue
+// gate on it has not returned. That gate belongs to a collective that never
+// completed: the PG worker stops before its owner destroys the enqueue
+// streams, so nothing will release it. Waiting for it would wait forever, and
+// releasing it would run the reduction and copies queued behind it into
+// caller tensors that the PG backend may have released at shutdown. As with
+// cudaStreamDestroy and CUDA's spinning enqueue kernel, the stream is left
+// held instead, and the device's waits no longer wait for it.
+bool abandonIfGated(XpuRuntime& rt, const sycl::queue& queue) {
+    std::lock_guard<std::mutex> lock(rt.mu);
+    auto it = rt.gates.find(queue);
+    if (it == rt.gates.end()) return false;
+    const bool gated = it->second->load(std::memory_order_acquire) > 0;
+    rt.gates.erase(it);
+    if (!gated) return false;
+    const int device = deviceIndexOf(rt, queue.get_device());
+    if (device >= 0) rt.seen_queues[device].erase(queue);
+    rt.abandoned_queues.push_back(queue);
+    return true;
 }
 
 // Waits for the device's default queue and every queue seen on it.
@@ -307,15 +319,14 @@ sycl::queue& pgXpuQueue(xpuStream_t stream) {
     return *rt->default_queues[current_device];
 }
 
-std::shared_ptr<const std::atomic<bool>> pgXpuStreamClosing(
-    xpuStream_t stream) {
+std::shared_ptr<std::atomic<int>> pgXpuStreamGates(xpuStream_t stream) {
     XpuRuntime* rt = runtimeOrNull();
-    if (!rt) return std::make_shared<std::atomic<bool>>(false);
+    if (!rt) return std::make_shared<std::atomic<int>>(0);
     const sycl::queue& queue = pgXpuQueue(stream);
     std::lock_guard<std::mutex> lock(rt->mu);
-    auto& flag = rt->closing[queue];
-    if (!flag) flag = std::make_shared<std::atomic<bool>>(false);
-    return flag;
+    auto& gates = rt->gates[queue];
+    if (!gates) gates = std::make_shared<std::atomic<int>>(0);
+    return gates;
 }
 
 bool pgXpuEventRecorded(xpuEvent_t event) { return event && event->recorded; }
@@ -502,9 +513,13 @@ xpuError_t xpuStreamDestroy(xpuStream_t stream) {
     if (!stream) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
     std::unique_ptr<sycl::queue> queue(reinterpret_cast<sycl::queue*>(stream));
-    // Release the host tasks that hold the stream for another thread before
-    // waiting for them; see pgXpuStreamClosing.
-    if (rt) mooncake::closeQueue(*rt, *queue);
+    if (rt && mooncake::abandonIfGated(*rt, *queue)) {
+        mooncake::logToStderr(
+            "stream destroyed while the enqueue gate of a collective that "
+            "never completed held it; the work queued behind the gate will "
+            "not run");
+        return xpuSuccess;
+    }
     try {
         queue->wait_and_throw();
     } catch (const std::exception& e) {
