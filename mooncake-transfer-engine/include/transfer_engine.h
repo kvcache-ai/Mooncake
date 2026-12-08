@@ -29,6 +29,7 @@
 #include "memory_location.h"
 #include "multi_transport.h"
 #include "task_congestion_status.h"
+#include "transfer_engine_config.h"
 #include "transfer_metadata.h"
 #include "transport/transport.h"
 
@@ -81,15 +82,6 @@ enum class PeerLiveness : uint8_t {
     Unreachable = 1,
 };
 
-struct AutoDiscoverConfig {
-    bool enabled = false;
-    // Transport hint, read whether or not auto-discovery is enabled: "efa"
-    // selects EFA, and on an Ascend Direct build the hint decides between
-    // Ascend Direct and the host transports. Written by setAutoDiscover(), or
-    // by the protocol argument of init() when that is not empty.
-    std::string protocol;
-};
-
 class TransferEngine {
    public:
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -112,9 +104,17 @@ class TransferEngine {
     };
 #endif
 
+    // These two take the notification settings of the engine's configuration
+    // from globalConfig() when init() starts; see config().
     TransferEngine(bool auto_discover = false);
 
     TransferEngine(bool auto_discover, const std::vector<std::string>& filter);
+
+    // Takes the settings in `config` instead of those of globalConfig(); later
+    // changes to globalConfig() or to the MC_* variables do not reach them.
+    // MC_TE_FILTERS, which is not one of them, still filters devices when
+    // init() discovers them.
+    explicit TransferEngine(const TransferEngineConfig& config);
 
     TransferEngine(TransferEngine&& other) noexcept;
 
@@ -412,6 +412,8 @@ class TransferEngine {
 
     bool checkOverlap(void* addr, uint64_t length);
 
+    // setAutoDiscover() and setWhitelistFilters() take effect when init()
+    // starts; a call after init() changes nothing the engine uses.
     void setAutoDiscover(bool auto_discover);
     void setAutoDiscover(const AutoDiscoverConfig& config);
 
@@ -424,6 +426,13 @@ class TransferEngine {
     void* getBaseAddr();
 
     void setWhitelistFilters(std::vector<std::string>&& filters);
+
+    // The configuration init() would use if it ran now, by value: the
+    // constructor's config, or for the other constructors the notification
+    // settings of the current globalConfig(); auto-discovery and the whitelist
+    // as the setters above left them. On TENT (MC_USE_TENT), which does not
+    // use it, only whitelist_filters is filled in.
+    TransferEngineConfig config() const;
 
     int numContexts() const;
 
