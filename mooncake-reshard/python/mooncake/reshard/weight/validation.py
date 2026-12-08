@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from itertools import product as cartesian_product
+from math import prod
 
 from ..contracts import RuntimeBindingFragment, RuntimeInstanceId, TensorId
 from ..geometry import boxes_exactly_cover, boxes_overlap
 from .topology import ParallelTopology
 from .types import (
+    FlatSplitAxis,
     OwnershipAxis,
     ParallelRank,
     PlacementFragment,
@@ -16,6 +18,7 @@ from .types import (
     SplitAxis,
     TensorDescriptor,
     validate_fragment_geometry,
+    split_rank_coordinates,
 )
 
 
@@ -122,18 +125,6 @@ def _validate_complete_weight_placement(
         _validate_tensor_axis_covers(tensor, tensor_fragments, topology=topology)
 
 
-def _split_axis_kinds(tensor: TensorDescriptor) -> tuple[str, ...]:
-    return tuple(
-        axis.kind for axis in tensor.parallel_axes if isinstance(axis, SplitAxis)
-    )
-
-
-def _replicated_axis_kinds(tensor: TensorDescriptor) -> tuple[str, ...]:
-    return tuple(
-        axis.kind for axis in tensor.parallel_axes if isinstance(axis, ReplicatedAxis)
-    )
-
-
 def _ownership_axis_kinds(tensor: TensorDescriptor) -> tuple[str, ...]:
     return tuple(
         axis.kind for axis in tensor.parallel_axes if isinstance(axis, OwnershipAxis)
@@ -156,8 +147,12 @@ def _validate_tensor_axis_covers(
 ) -> None:
     _validate_undeclared_axis_dependencies(tensor, fragments, topology=topology)
 
+    split_axes = tuple(
+        a for a in tensor.parallel_axes if isinstance(a, (SplitAxis, FlatSplitAxis))
+    )
+    for axis in split_axes:
+        split_rank_coordinates(axis, 0, getattr(topology, f"{axis.kind}_size"))
     ownership_kinds = _ownership_axis_kinds(tensor)
-    replicated_kinds = _replicated_axis_kinds(tensor)
     declared_owners = {
         _axis_rank(fragment.rank, ownership_kinds) for fragment in fragments
     }
@@ -168,13 +163,34 @@ def _validate_tensor_axis_covers(
             for fragment in fragments
             if _axis_rank(fragment.rank, ownership_kinds) == owner
         ]
+        for axis in split_axes:
+            topology_ranks = {
+                getattr(p.rank, axis.kind)
+                for p in topology.participants
+                if _rank_matches(p.rank, owner)
+            }
+            if topology_ranks != set(range(getattr(topology, f"{axis.kind}_size"))):
+                raise ValueError(
+                    f"global placement tensor is not fully covered: missing split-axis participant in topology for {tensor.tensor_id}"
+                )
         expected_replicas = {
-            _axis_rank(participant.rank, replicated_kinds)
+            _replica_coordinates(tensor, participant.rank, topology)
             for participant in topology.participants
             if _rank_matches(participant.rank, owner)
         }
+        # A declared HSDP replica count is a completeness requirement even if
+        # its participants were omitted from the supplied topology inventory.
+        for axis in split_axes:
+            if axis.replicas == 1:
+                continue
+            expected_replicas = {
+                tuple(sorted(dict(replica, **{axis.kind: r}).items()))
+                for replica in expected_replicas
+                for r in range(axis.replicas)
+            }
         actual_replicas = {
-            _axis_rank(fragment.rank, replicated_kinds) for fragment in owner_fragments
+            _replica_coordinates(tensor, fragment.rank, topology)
+            for fragment in owner_fragments
         }
         if actual_replicas != expected_replicas:
             raise ValueError(
@@ -187,19 +203,168 @@ def _validate_tensor_axis_covers(
             cover = [
                 fragment
                 for fragment in owner_fragments
-                if _axis_rank(fragment.rank, replicated_kinds) == replica
+                if _replica_coordinates(tensor, fragment.rank, topology) == replica
             ]
             if not _fragments_exactly_cover_tensor(tensor, cover):
                 raise ValueError(
                     f"global placement tensor is not fully covered: {tensor.tensor_id}"
                 )
-            _validate_split_axis_participation(
-                tensor,
-                cover,
-                topology=topology,
-                fixed_coordinates=owner + replica,
+            _validate_split_axis_geometry(tensor, cover, topology=topology)
+            for axis in split_axes:
+                if isinstance(axis, SplitAxis):
+                    actual_shards = {
+                        split_rank_coordinates(
+                            axis,
+                            getattr(f.rank, axis.kind),
+                            getattr(topology, f"{axis.kind}_size"),
+                        )[0]
+                        for f in cover
+                    }
+                    if actual_shards != set(
+                        range(getattr(topology, f"{axis.kind}_size") // axis.replicas)
+                    ):
+                        raise ValueError(
+                            f"global placement tensor is not fully covered: missing split-axis participant for {tensor.tensor_id}"
+                        )
+            _validate_flat_axis_geometry(tensor, cover, topology)
+        if not any(a.replicas > 1 for a in split_axes):
+            continue
+        geometries: dict[
+            tuple[tuple[str, int], ...], set[tuple[tuple[int, ...], tuple[int, ...]]]
+        ] = {}
+        for replica in sorted(expected_replicas):
+            current: dict[
+                tuple[tuple[str, int], ...],
+                set[tuple[tuple[int, ...], tuple[int, ...]]],
+            ] = {}
+            for f in owner_fragments:
+                if _replica_coordinates(tensor, f.rank, topology) != replica:
+                    continue
+                key = tuple(
+                    (
+                        a.kind,
+                        split_rank_coordinates(
+                            a,
+                            getattr(f.rank, a.kind),
+                            getattr(topology, f"{a.kind}_size"),
+                        )[0],
+                    )
+                    for a in split_axes
+                )
+                current.setdefault(key, set()).add((f.global_offset, f.local_shape))
+            if geometries and (
+                current.keys() != geometries.keys()
+                or any(
+                    not _same_box_union(current[key], geometries[key])
+                    for key in current
+                )
+            ):
+                raise ValueError(
+                    f"split replicas have inconsistent shard geometry: {tensor.tensor_id}"
+                )
+            geometries = current
+
+
+def _same_box_union(
+    left: set[tuple[tuple[int, ...], tuple[int, ...]]],
+    right: set[tuple[tuple[int, ...], tuple[int, ...]]],
+) -> bool:
+    """Compare disjoint logical coverage independently of fragment tiling."""
+    if left == right:
+        return True
+    if sum(prod(shape) for _, shape in left) != sum(prod(shape) for _, shape in right):
+        return False
+    for offset, shape in left:
+        covered = 0
+        for other_offset, other_shape in right:
+            overlap = tuple(
+                max(0, min(a + n, b + m) - max(a, b))
+                for a, n, b, m in zip(offset, shape, other_offset, other_shape)
             )
-            _validate_split_axis_geometry(tensor, cover)
+            covered += prod(overlap)
+        if covered != prod(shape):
+            return False
+    return True
+
+
+def _replica_coordinates(
+    tensor: TensorDescriptor,
+    rank: ParallelRank,
+    topology: ParallelTopology,
+) -> tuple[tuple[str, int], ...]:
+    coordinates: list[tuple[str, int]] = []
+    for axis in tensor.parallel_axes:
+        if isinstance(axis, ReplicatedAxis):
+            coordinates.append((axis.kind, getattr(rank, axis.kind)))
+        elif isinstance(axis, (SplitAxis, FlatSplitAxis)) and axis.replicas > 1:
+            coordinates.append(
+                (
+                    axis.kind,
+                    split_rank_coordinates(
+                        axis,
+                        getattr(rank, axis.kind),
+                        getattr(topology, f"{axis.kind}_size"),
+                    )[1],
+                )
+            )
+    return tuple(sorted(coordinates))
+
+
+def _validate_flat_axis_geometry(
+    tensor: TensorDescriptor,
+    fragments: Sequence[PlacementFragment],
+    topology: ParallelTopology,
+) -> None:
+    flat_axes = [a for a in tensor.parallel_axes if isinstance(a, FlatSplitAxis)]
+    if not flat_axes:
+        return
+    flat = flat_axes[0]
+    rectangular = [a for a in tensor.parallel_axes if isinstance(a, SplitAxis)]
+    groups: dict[tuple[int, ...], list[PlacementFragment]] = {}
+    for f in fragments:
+        key = tuple(
+            split_rank_coordinates(
+                a, getattr(f.rank, a.kind), getattr(topology, f"{a.kind}_size")
+            )[0]
+            for a in rectangular
+        )
+        groups.setdefault(key, []).append(f)
+    for group in groups.values():
+        origin = tuple(
+            min(f.global_offset[d] for f in group)
+            for d in range(len(tensor.global_shape))
+        )
+        shape = tuple(
+            max(f.global_offset[d] + f.local_shape[d] for f in group) - origin[d]
+            for d in range(len(origin))
+        )
+        if not boxes_exactly_cover(
+            origin, shape, tuple((f.global_offset, f.local_shape) for f in group)
+        ):
+            raise ValueError(
+                "flat split requires a rectangular region per split coordinate"
+            )
+        intervals: dict[int, list[tuple[int, int]]] = {}
+        for f in group:
+            begin = sum(
+                (f.global_offset[d] - origin[d]) * prod(shape[d + 1 :])
+                for d in range(len(shape))
+            )
+            last = sum(
+                (f.global_offset[d] - origin[d] + f.local_shape[d] - 1)
+                * prod(shape[d + 1 :])
+                for d in range(len(shape))
+            )
+            if last - begin + 1 != prod(f.local_shape):
+                raise ValueError(
+                    "flat split box is not contiguous in its rectangular region"
+                )
+            shard, _ = split_rank_coordinates(
+                flat, getattr(f.rank, flat.kind), getattr(topology, f"{flat.kind}_size")
+            )
+            intervals.setdefault(shard, []).append((begin, last + 1))
+        if any(len(_merge_intervals(items)) != 1 for items in intervals.values()):
+            raise ValueError("flat split shard must own one contiguous interval")
 
 
 def _validate_undeclared_axis_dependencies(
@@ -249,6 +414,8 @@ def _validate_undeclared_axis_dependencies(
 def _validate_split_axis_geometry(
     tensor: TensorDescriptor,
     fragments: Sequence[PlacementFragment],
+    *,
+    topology: ParallelTopology,
 ) -> None:
     """Validate that every declared split rank owns its logical dimension."""
 
@@ -258,11 +425,29 @@ def _validate_split_axis_geometry(
     if not split_axes:
         return
     coordinate_values = tuple(
-        tuple(sorted({getattr(fragment.rank, axis.kind) for fragment in fragments}))
+        tuple(
+            sorted(
+                {
+                    split_rank_coordinates(
+                        axis,
+                        getattr(fragment.rank, axis.kind),
+                        getattr(topology, f"{axis.kind}_size"),
+                    )[0]
+                    for fragment in fragments
+                }
+            )
+        )
         for axis in split_axes
     )
     observed_coordinates = {
-        tuple(getattr(fragment.rank, axis.kind) for axis in split_axes)
+        tuple(
+            split_rank_coordinates(
+                axis,
+                getattr(fragment.rank, axis.kind),
+                getattr(topology, f"{axis.kind}_size"),
+            )[0]
+            for axis in split_axes
+        )
         for fragment in fragments
     }
     expected_coordinates = set(cartesian_product(*coordinate_values))
@@ -277,9 +462,12 @@ def _validate_split_axis_geometry(
         for fragment in fragments:
             begin = fragment.global_offset[axis.dim]
             end = begin + fragment.local_shape[axis.dim]
-            intervals_by_rank.setdefault(getattr(fragment.rank, axis.kind), []).append(
-                (begin, end)
+            shard, _ = split_rank_coordinates(
+                axis,
+                getattr(fragment.rank, axis.kind),
+                getattr(topology, f"{axis.kind}_size"),
             )
+            intervals_by_rank.setdefault(shard, []).append((begin, end))
 
         owned_intervals = sorted(
             (begin, end, rank)
@@ -311,42 +499,6 @@ def _merge_intervals(
         else:
             merged[-1][1] = max(merged[-1][1], end)
     return tuple((begin, end) for begin, end in merged)
-
-
-def _parallel_split_rank(
-    tensor: TensorDescriptor,
-    rank: ParallelRank,
-) -> tuple[tuple[str, int], ...]:
-    return _axis_rank(rank, _split_axis_kinds(tensor))
-
-
-def _validate_split_axis_participation(
-    tensor: TensorDescriptor,
-    fragments: Sequence[PlacementFragment],
-    *,
-    topology: ParallelTopology,
-    fixed_coordinates: tuple[tuple[str, int], ...],
-) -> None:
-    split_axis_kinds = _split_axis_kinds(tensor)
-    if not split_axis_kinds:
-        return
-
-    expected = {
-        _parallel_split_rank(tensor, participant.rank)
-        for participant in topology.participants
-        if _rank_matches(participant.rank, fixed_coordinates)
-    }
-    actual = {_parallel_split_rank(tensor, fragment.rank) for fragment in fragments}
-    complete_axis_ranges = all(
-        {dict(split_rank)[kind] for split_rank in expected}
-        == set(range(getattr(topology, f"{kind}_size")))
-        for kind in split_axis_kinds
-    )
-    if not complete_axis_ranges or actual != expected:
-        raise ValueError(
-            "global placement tensor is not fully covered: missing or unexpected "
-            f"split-axis participant for {tensor.tensor_id}"
-        )
 
 
 def _fragments_exactly_cover_tensor(
@@ -477,27 +629,30 @@ def _validate_runtime_binding_address_ranges(
                 )
             active.append((current_placement, current_binding))
 
+        # Many tensor views can share one backing arena. Collapse those exact
+        # allocation aliases before the overlap sweep; retaining every view in
+        # the active set makes validation quadratic for MoE models.
+        unique_allocations: dict[tuple[int, int], RuntimeBindingFragment] = {}
+        for _, binding in fragments:
+            unique_allocations.setdefault(
+                (binding.storage_address, binding.storage_nbytes),
+                binding,
+            )
         allocation_order = sorted(
-            (binding for _, binding in fragments),
+            unique_allocations.values(),
             key=lambda binding: binding.storage_address,
         )
-        active_allocations: list[RuntimeBindingFragment] = []
+        previous_with_furthest_end: RuntimeBindingFragment | None = None
+        furthest_end = -1
         for current in allocation_order:
-            active_allocations = [
-                previous
-                for previous in active_allocations
-                if previous.storage_address + previous.storage_nbytes
-                > current.storage_address
-            ]
-            for previous in active_allocations:
-                if (
-                    previous.storage_address == current.storage_address
-                    and previous.storage_nbytes == current.storage_nbytes
-                ):
-                    continue
+            if current.storage_address < furthest_end:
+                assert previous_with_furthest_end is not None
                 raise ValueError(
                     "runtime binding storage allocation ranges overlap: "
-                    f"{previous.fragment_id} and {current.fragment_id} "
-                    f"in {address_space}"
+                    f"{previous_with_furthest_end.fragment_id} and "
+                    f"{current.fragment_id} in {address_space}"
                 )
-            active_allocations.append(current)
+            current_end = current.storage_address + current.storage_nbytes
+            if current_end > furthest_end:
+                previous_with_furthest_end = current
+                furthest_end = current_end

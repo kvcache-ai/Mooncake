@@ -7,6 +7,7 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <utility>
 
 #include <cuda_alike.h>
 #include <glog/logging.h>
@@ -43,6 +44,13 @@ int hybrid_num_max_tokens_per_channel(int num_max_tokens_per_rank, int num_sms,
                      hybrid_num_channels(num_sms, channels_per_sm)));
 }
 
+std::vector<int32_t> identity_rank_map(int num_ranks) {
+    if (num_ranks <= 0) return {};
+    std::vector<int32_t> slots(num_ranks);
+    for (int rank = 0; rank < num_ranks; ++rank) slots[rank] = rank;
+    return slots;
+}
+
 int64_t elastic_workspace_num_bytes() {
     // Preserve the established host reservation and payload offset.
     constexpr int64_t kNumMaxRanks = 1024;
@@ -72,6 +80,35 @@ int64_t elastic_atomic_scratch_num_bytes() {
 }
 
 #ifdef USE_NCCL_DEVICE
+class ScopedCudaDevice {
+   public:
+    explicit ScopedCudaDevice(int device) {
+        CUDA_CHECK(cudaGetDevice(&previous_device_));
+        if (previous_device_ != device) {
+            CUDA_CHECK(cudaSetDevice(device));
+            restore_ = true;
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+    ~ScopedCudaDevice() {
+        if (!restore_) return;
+        const auto status = cudaSetDevice(previous_device_);
+        if (status != cudaSuccess) {
+            LOG(ERROR)
+                << "failed to restore CUDA device after NCCL ElasticBuffer "
+                   "reconfiguration: "
+                << cudaGetErrorString(status);
+        }
+    }
+
+   private:
+    int previous_device_ = -1;
+    bool restore_ = false;
+};
+
 class NcclCommStream {
    public:
     NcclCommStream() {
@@ -133,15 +170,21 @@ struct NcclElasticState {
     void* allocation = nullptr;
     size_t allocation_bytes = 0;
     int device_id = -1;
+    int gin_context_count = 0;
     int clock_rate_khz = 0;
     NcclCommStream comm_stream;
 
     NcclElasticState(int rank, int num_ranks, size_t bytes,
-                     int gin_context_count, bool use_rail_gin,
+                     int requested_gin_context_count, bool use_rail_gin,
                      int gin_traffic_class,
-                     const std::vector<int32_t>& nccl_unique_id)
-        : transport(device::createNcclDeviceTransport()),
-          allocation_bytes(bytes) {
+                     const std::vector<int32_t>& nccl_unique_id,
+                     std::weak_ptr<std::function<bool(bool)>> status_callback)
+        : transport(status_callback.expired()
+                        ? device::createNcclDeviceTransport()
+                        : device::createNcclDeviceTransportWithStatusCallback(
+                              std::move(status_callback))),
+          allocation_bytes(bytes),
+          gin_context_count(requested_gin_context_count) {
         if (!transport) {
             throw std::runtime_error(
                 "failed to create the NCCL device transport");
@@ -158,7 +201,8 @@ struct NcclElasticState {
         config.gin_connection_type = use_rail_gin
                                          ? device::NcclGinConnectionType::kRail
                                          : device::NcclGinConnectionType::kFull;
-        config.gin_context_count = config.enable_gin ? gin_context_count : 0;
+        config.gin_context_count =
+            config.enable_gin ? requested_gin_context_count : 0;
         config.gin_exclusive_contexts = config.enable_gin;
         config.gin_queue_depth = config.enable_gin ? 1024 : 0;
         config.gin_signal_count = config.enable_gin ? num_ranks + 4 : 0;
@@ -216,6 +260,32 @@ struct NcclElasticState {
         }
         return status;
     }
+
+    int abort() noexcept {
+        if (!transport) return 0;
+
+        int status = 0;
+        int previous_device = -1;
+        if (cudaGetDevice(&previous_device) != cudaSuccess ||
+            cudaSetDevice(device_id) != cudaSuccess) {
+            status = -1;
+        }
+        if (cudaStreamSynchronize(comm_stream.stream()) != cudaSuccess) {
+            status = -1;
+        }
+        if (transport->abort() != 0) status = -1;
+        if (comm_stream.reset() != cudaSuccess) status = -1;
+
+        allocation = nullptr;
+        registration = {};
+        device_context = {};
+        transport.reset();
+        if (previous_device >= 0 && previous_device != device_id &&
+            cudaSetDevice(previous_device) != cudaSuccess) {
+            status = -1;
+        }
+        return status;
+    }
 #endif
 
     ~NcclElasticState() {
@@ -224,6 +294,70 @@ struct NcclElasticState {
 #endif
     }
 };
+
+#ifdef USE_NCCL_DEVICE
+namespace {
+ElasticTopology make_nccl_topology(NcclElasticState& state, int rank,
+                                   int num_ranks, bool allow_hybrid_mode) {
+    const auto& properties = state.properties;
+    const auto& lsa = state.lsa_topology;
+    const bool local_lsa_topology_valid =
+        properties.rank == rank && properties.num_ranks == num_ranks &&
+        lsa.rank >= 0 && lsa.size > 0 && lsa.first_rank >= 0 &&
+        lsa.first_rank + lsa.rank == rank &&
+        lsa.first_rank + lsa.size <= num_ranks && num_ranks % lsa.size == 0 &&
+        lsa.first_rank == (rank / lsa.size) * lsa.size;
+    if (!state.transport->allRanksSucceeded(local_lsa_topology_valid)) {
+        throw std::runtime_error(
+            "NCCL LSA membership on one or more ranks is not a "
+            "contiguous, equal-sized EP local team; reorder "
+            "process-group ranks by node/device");
+    }
+
+    ElasticTopology topology;
+    topology.rank_idx = rank;
+    topology.num_ranks = num_ranks;
+    topology.num_rdma_ranks = num_ranks / lsa.size;
+    topology.num_nvlink_ranks = lsa.size;
+    const bool local_mode_supported =
+        topology.num_rdma_ranks <= 1 || allow_hybrid_mode;
+    if (!state.transport->allRanksSucceeded(local_mode_supported)) {
+        throw std::runtime_error(
+            "multi-node NCCL ElasticBuffer requires "
+            "allow_hybrid_mode=true; full-world GIN kernels are not part "
+            "of the initial backend");
+    }
+    const bool local_topology_supported =
+        topology.num_rdma_ranks == 1
+            ? (lsa.size == 2 || lsa.size == 8)
+            : ((topology.num_rdma_ranks == 2 &&
+                (lsa.size == 4 || lsa.size == 8)) ||
+               (topology.num_rdma_ranks == 4 && lsa.size == 4));
+    if (!state.transport->allRanksSucceeded(local_topology_supported)) {
+        throw std::runtime_error(
+            "NCCL ElasticBuffer currently supports one LSA team of 2 or 8 "
+            "GPUs, two LSA teams of 4 or 8 GPUs, or four LSA teams of 4 "
+            "GPUs");
+    }
+    if (allow_hybrid_mode && topology.num_rdma_ranks > 1) {
+        topology.num_scaleout_ranks = topology.num_rdma_ranks;
+        topology.num_scaleup_ranks = topology.num_nvlink_ranks;
+        topology.scaleout_rank_idx = lsa.first_rank / lsa.size;
+        topology.scaleup_rank_idx = lsa.rank;
+        topology.hybrid_enabled = true;
+        topology.scaleup_lsa = true;
+    } else {
+        topology.num_scaleout_ranks = 1;
+        topology.num_scaleup_ranks = num_ranks;
+        topology.scaleout_rank_idx = 0;
+        topology.scaleup_rank_idx = rank;
+        topology.hybrid_enabled = false;
+        topology.scaleup_lsa = topology.num_rdma_ranks == 1;
+    }
+    return topology;
+}
+}  // namespace
+#endif
 
 ElasticLaunchContext MooncakeElasticBuffer::make_launch_context(
     int64_t timeout_cycles) const {
@@ -269,8 +403,10 @@ ElasticLaunchContext MooncakeElasticBuffer::make_launch_context(
     ctx.workspace = local_base;
     ctx.buffer = local_base + workspace_bytes + scratch_bytes;
     ctx.mapped_host_workspace = mapped_host_workspace_;
-    ctx.rank = topology_.rank_idx;
+    ctx.rank = transport_rank_;
     ctx.num_ranks = topology_.num_ranks;
+    ctx.logical_to_transport_slots = logical_to_transport_slots_;
+    ctx.qps_per_rank = qps_per_rank_;
     ctx.scaleout_rank_idx = topology_.scaleout_rank_idx;
     ctx.scaleup_rank_idx = topology_.scaleup_rank_idx;
     ctx.num_scaleout_ranks = topology_.num_scaleout_ranks;
@@ -318,9 +454,46 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
     bool allow_multiple_reduction, bool prefer_overlap_with_compute, int sl_idx,
     int num_allocated_qps, int num_cpu_timeout_secs, int num_gpu_timeout_secs,
     const std::string& transport, const std::vector<int32_t>& nccl_unique_id)
-    : transport_(transport) {
-    if (rank < 0 || num_ranks <= 0 || rank >= num_ranks) {
+    : MooncakeElasticBuffer(
+          rank, num_ranks, rank, num_ranks, num_buffer_bytes,
+          num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch,
+          deterministic, allow_hybrid_mode, allow_multiple_reduction,
+          prefer_overlap_with_compute, sl_idx, num_allocated_qps,
+          num_cpu_timeout_secs, num_gpu_timeout_secs, transport, nccl_unique_id,
+          identity_rank_map(num_ranks)) {}
+
+MooncakeElasticBuffer::MooncakeElasticBuffer(
+    int transport_rank, int capacity_ranks, int logical_rank,
+    int logical_num_ranks, int64_t num_buffer_bytes,
+    int64_t num_max_tokens_per_rank, int64_t hidden, int64_t num_topk,
+    bool use_fp8_dispatch, bool deterministic, bool allow_hybrid_mode,
+    bool allow_multiple_reduction, bool prefer_overlap_with_compute, int sl_idx,
+    int num_allocated_qps, int num_cpu_timeout_secs, int num_gpu_timeout_secs,
+    const std::string& transport, const std::vector<int32_t>& nccl_unique_id,
+    const std::vector<int32_t>& logical_to_transport_slots,
+    std::function<bool(bool)> init_status_callback)
+    : transport_(transport),
+      transport_rank_(transport_rank),
+      capacity_ranks_(capacity_ranks),
+      qps_per_rank_(capacity_ranks > 0 ? MAX_QP_COUNT / capacity_ranks : 0),
+      logical_to_transport_slots_host_(logical_to_transport_slots) {
+    if (capacity_ranks_ <= 0 || transport_rank_ < 0 ||
+        transport_rank_ >= capacity_ranks_ || logical_num_ranks <= 0 ||
+        logical_rank < 0 || logical_rank >= logical_num_ranks ||
+        logical_to_transport_slots_host_.size() !=
+            static_cast<size_t>(logical_num_ranks) ||
+        qps_per_rank_ <= 0 ||
+        logical_to_transport_slots_host_[logical_rank] != transport_rank_) {
         throw std::invalid_argument("invalid ElasticBuffer rank or world size");
+    }
+    std::vector<int32_t> sorted_slots = logical_to_transport_slots_host_;
+    std::sort(sorted_slots.begin(), sorted_slots.end());
+    if (sorted_slots.front() < 0 || sorted_slots.back() >= capacity_ranks_ ||
+        std::adjacent_find(sorted_slots.begin(), sorted_slots.end()) !=
+            sorted_slots.end()) {
+        throw std::invalid_argument(
+            "logical ElasticBuffer members must map to distinct capacity "
+            "slots");
     }
     if (!allow_multiple_reduction) {
         throw std::runtime_error(
@@ -330,6 +503,10 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
     if (transport_ != "ibgda" && transport_ != "nccl") {
         throw std::invalid_argument(
             "ElasticBuffer transport must be either 'ibgda' or 'nccl'");
+    }
+    if (init_status_callback && transport_ != "nccl") {
+        throw std::invalid_argument(
+            "NCCL init status callbacks require transport='nccl'");
     }
 
     CUDA_CHECK(cudaGetDevice(&device_id_));
@@ -359,11 +536,17 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
 
     if (num_buffer_bytes == 0) {
         num_buffer_bytes = calculate_buffer_size(
-            num_ranks, num_max_tokens_per_rank, hidden, num_topk,
+            capacity_ranks_, num_max_tokens_per_rank, hidden, num_topk,
             use_fp8_dispatch, allow_hybrid_mode, allow_multiple_reduction);
     }
     if (num_buffer_bytes <= 0) {
         throw std::invalid_argument("ElasticBuffer size must be positive");
+    }
+
+    std::shared_ptr<std::function<bool(bool)>> status_callback_holder;
+    if (init_status_callback) {
+        status_callback_holder = std::make_shared<std::function<bool(bool)>>(
+            std::move(init_status_callback));
     }
 
     if (transport_ == "nccl") {
@@ -371,65 +554,11 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
         const int context_count =
             nccl_gin_context_count(num_allocated_qps, allow_hybrid_mode);
         nccl_state_ = std::make_unique<NcclElasticState>(
-            rank, num_ranks, static_cast<size_t>(num_buffer_bytes),
-            context_count, allow_hybrid_mode, sl_idx, nccl_unique_id);
-        const auto& properties = nccl_state_->properties;
-        const auto& lsa = nccl_state_->lsa_topology;
-        const bool local_lsa_topology_valid =
-            properties.rank == rank && properties.num_ranks == num_ranks &&
-            lsa.rank >= 0 && lsa.size > 0 && lsa.first_rank >= 0 &&
-            lsa.first_rank + lsa.rank == rank &&
-            lsa.first_rank + lsa.size <= num_ranks &&
-            num_ranks % lsa.size == 0 &&
-            lsa.first_rank == (rank / lsa.size) * lsa.size;
-        if (!nccl_state_->transport->allRanksSucceeded(
-                local_lsa_topology_valid)) {
-            throw std::runtime_error(
-                "NCCL LSA membership on one or more ranks is not a "
-                "contiguous, equal-sized EP local team; reorder "
-                "process-group ranks by node/device");
-        }
-
-        topology_.rank_idx = rank;
-        topology_.num_ranks = num_ranks;
-        topology_.num_rdma_ranks = num_ranks / lsa.size;
-        topology_.num_nvlink_ranks = lsa.size;
-        const bool local_mode_supported =
-            topology_.num_rdma_ranks <= 1 || allow_hybrid_mode;
-        if (!nccl_state_->transport->allRanksSucceeded(local_mode_supported)) {
-            throw std::runtime_error(
-                "multi-node NCCL ElasticBuffer requires "
-                "allow_hybrid_mode=true; full-world GIN kernels are not part "
-                "of the initial backend");
-        }
-        const bool local_topology_supported =
-            topology_.num_rdma_ranks == 1
-                ? (lsa.size == 2 || lsa.size == 8)
-                : ((topology_.num_rdma_ranks == 2 &&
-                    (lsa.size == 4 || lsa.size == 8)) ||
-                   (topology_.num_rdma_ranks == 4 && lsa.size == 4));
-        if (!nccl_state_->transport->allRanksSucceeded(
-                local_topology_supported)) {
-            throw std::runtime_error(
-                "NCCL ElasticBuffer currently supports one LSA team of 2 or 8 "
-                "GPUs, two LSA teams of 4 or 8 GPUs, or four LSA teams of 4 "
-                "GPUs");
-        }
-        if (allow_hybrid_mode && topology_.num_rdma_ranks > 1) {
-            topology_.num_scaleout_ranks = topology_.num_rdma_ranks;
-            topology_.num_scaleup_ranks = topology_.num_nvlink_ranks;
-            topology_.scaleout_rank_idx = lsa.first_rank / lsa.size;
-            topology_.scaleup_rank_idx = lsa.rank;
-            topology_.hybrid_enabled = true;
-            topology_.scaleup_lsa = true;
-        } else {
-            topology_.num_scaleout_ranks = 1;
-            topology_.num_scaleup_ranks = num_ranks;
-            topology_.scaleout_rank_idx = 0;
-            topology_.scaleup_rank_idx = rank;
-            topology_.hybrid_enabled = false;
-            topology_.scaleup_lsa = topology_.num_rdma_ranks == 1;
-        }
+            logical_rank, logical_num_ranks,
+            static_cast<size_t>(num_buffer_bytes), context_count,
+            allow_hybrid_mode, sl_idx, nccl_unique_id, status_callback_holder);
+        topology_ = make_nccl_topology(*nccl_state_, logical_rank,
+                                       logical_num_ranks, allow_hybrid_mode);
 #else
         (void)nccl_unique_id;
         throw std::runtime_error(
@@ -441,9 +570,23 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
             throw std::invalid_argument(
                 "nccl_unique_id must be empty for transport='ibgda'");
         }
-        topology_ = discover_topology(rank, num_ranks, allow_hybrid_mode);
-        native_buffer_ = std::make_unique<MooncakeEpBuffer>(rank, num_ranks,
-                                                            num_buffer_bytes);
+        topology_ = discover_topology(logical_rank, logical_num_ranks,
+                                      allow_hybrid_mode);
+        native_buffer_ = std::make_unique<MooncakeEpBuffer>(
+            transport_rank_, capacity_ranks_, num_buffer_bytes);
+        native_buffer_->initialize_local_peer();
+    }
+
+    if (!using_nccl()) {
+        CUDA_CHECK(cudaMalloc(&logical_to_transport_slots_,
+                              capacity_ranks_ * sizeof(int32_t)));
+        logical_to_transport_slots_owner_ = std::shared_ptr<void>(
+            logical_to_transport_slots_, [](void* ptr) { cudaFree(ptr); });
+        CUDA_CHECK(cudaMemcpy(
+            logical_to_transport_slots_,
+            logical_to_transport_slots_host_.data(),
+            logical_to_transport_slots_host_.size() * sizeof(int32_t),
+            cudaMemcpyHostToDevice));
     }
 
     host_workspace_bytes_ = elastic_workspace_num_bytes();
@@ -532,7 +675,126 @@ void MooncakeElasticBuffer::destroy() {
         host_workspace_ = nullptr;
         mapped_host_workspace_ = nullptr;
     }
+    logical_to_transport_slots_owner_.reset();
+    logical_to_transport_slots_ = nullptr;
     if (cleanup_error) std::rethrow_exception(cleanup_error);
+}
+
+void MooncakeElasticBuffer::reconfigure_nccl(
+    const std::vector<int32_t>& nccl_unique_id) {
+    reconfigure_nccl_membership(nccl_unique_id, topology_.rank_idx,
+                                topology_.num_ranks,
+                                logical_to_transport_slots_host_);
+}
+
+void MooncakeElasticBuffer::reconfigure_nccl_membership(
+    const std::vector<int32_t>& nccl_unique_id, int logical_rank,
+    int logical_num_ranks,
+    const std::vector<int32_t>& logical_to_transport_slots) {
+    if (destroyed_ || !nccl_state_) {
+        throw std::runtime_error(
+            "NCCL ElasticBuffer reconfiguration requires a live NCCL buffer");
+    }
+    if (logical_num_ranks <= 0 || logical_rank < 0 ||
+        logical_rank >= logical_num_ranks ||
+        logical_to_transport_slots.size() !=
+            static_cast<size_t>(logical_num_ranks)) {
+        throw std::invalid_argument("invalid NCCL ElasticBuffer membership");
+    }
+#ifdef USE_NCCL_DEVICE
+    const ScopedCudaDevice device_guard(device_id_);
+    // update_ep_member() is a quiescent-boundary operation. Synchronizing the
+    // communication stream makes the lifetime boundary explicit even for
+    // direct native callers that do not use the Python wrapper.
+    CUDA_CHECK(cudaStreamSynchronize(nccl_state_->comm_stream.stream()));
+
+    const int rank = logical_rank;
+    const int num_ranks = logical_num_ranks;
+    const int context_count = nccl_state_->gin_context_count;
+
+    // Build the complete replacement before publishing it. This intentionally
+    // uses a second allocation: GIN VA-signal storage cannot be cleared with
+    // ordinary CUDA stores while its old NCCL window remains registered.
+    auto candidate = std::make_unique<NcclElasticState>(
+        rank, num_ranks, nccl_state_->allocation_bytes, context_count,
+        config_.allow_hybrid_mode, config_.sl_idx, nccl_unique_id,
+        std::weak_ptr<std::function<bool(bool)>>{});
+    const auto candidate_topology = make_nccl_topology(
+        *candidate, rank, num_ranks, config_.allow_hybrid_mode);
+
+    // Initial construction performs this same status collective after
+    // creating its host workspace. Reconfiguration participates as well so a
+    // replacement rank constructing a new buffer and surviving ranks updating
+    // an old one execute an identical NCCL setup sequence.
+    const bool local_workspace_valid =
+        host_workspace_ != nullptr && mapped_host_workspace_ != nullptr;
+    if (!candidate->transport->allRanksSucceeded(local_workspace_valid)) {
+        throw std::runtime_error(
+            "NCCL ElasticBuffer host workspace is unavailable on one or more "
+            "recovered ranks");
+    }
+
+    auto previous = std::move(nccl_state_);
+    nccl_state_ = std::move(candidate);
+    topology_ = candidate_topology;
+    logical_to_transport_slots_host_ = logical_to_transport_slots;
+    std::memset(host_workspace_, 0, host_workspace_bytes_);
+    deterministic_rank_count_buffer_.reset();
+    deterministic_rank_count_buffer_bytes_ = 0;
+
+    // A replacement process never owned the previous communicator, so normal
+    // collective destruction cannot be required here. Retire it locally after
+    // the new generation is already usable.
+    if (previous->abort() != 0) {
+        LOG(WARNING) << "failed to completely release an obsolete NCCL "
+                        "ElasticBuffer generation";
+    }
+#else
+    (void)nccl_unique_id;
+    (void)logical_to_transport_slots;
+    throw std::runtime_error(
+        "Mooncake EP was built without NCCL Device API support");
+#endif
+}
+
+void MooncakeElasticBuffer::set_ibgda_membership(
+    int logical_rank, int logical_num_ranks,
+    const std::vector<int32_t>& logical_to_transport_slots) {
+    if (destroyed_ || using_nccl() || !native_buffer_) {
+        throw std::runtime_error(
+            "IBGDA ElasticBuffer membership requires a live IBGDA buffer");
+    }
+    if (logical_num_ranks <= 0 || logical_rank < 0 ||
+        logical_rank >= logical_num_ranks ||
+        logical_to_transport_slots.size() !=
+            static_cast<size_t>(logical_num_ranks)) {
+        throw std::invalid_argument("invalid IBGDA ElasticBuffer membership");
+    }
+    std::vector<int32_t> sorted_slots = logical_to_transport_slots;
+    std::sort(sorted_slots.begin(), sorted_slots.end());
+    if (sorted_slots.front() < 0 || sorted_slots.back() >= capacity_ranks_ ||
+        std::adjacent_find(sorted_slots.begin(), sorted_slots.end()) !=
+            sorted_slots.end() ||
+        logical_to_transport_slots[logical_rank] != transport_rank_) {
+        throw std::invalid_argument(
+            "logical IBGDA members must map to distinct capacity slots");
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    topology_ = discover_topology(logical_rank, logical_num_ranks,
+                                  config_.allow_hybrid_mode);
+    logical_to_transport_slots_host_ = logical_to_transport_slots;
+    CUDA_CHECK(cudaMemcpy(
+        logical_to_transport_slots_, logical_to_transport_slots_host_.data(),
+        logical_to_transport_slots_host_.size() * sizeof(int32_t),
+        cudaMemcpyHostToDevice));
+    std::memset(host_workspace_, 0, host_workspace_bytes_);
+    CUDA_CHECK(cudaMemsetAsync(
+        native_buffer_->gdr_buffer, 0,
+        elastic_workspace_num_bytes() + elastic_atomic_scratch_num_bytes(),
+        native_buffer_->comm_stream));
+    CUDA_CHECK(cudaStreamSynchronize(native_buffer_->comm_stream));
+    deterministic_rank_count_buffer_.reset();
+    deterministic_rank_count_buffer_bytes_ = 0;
 }
 
 MooncakeEpBuffer& MooncakeElasticBuffer::native_buffer() {
@@ -609,6 +871,22 @@ void MooncakeElasticBuffer::sync_nvlink_ipc_handles(
     const std::vector<std::vector<int32_t>>& remote_handles,
     const std::vector<int>& active_ranks_mask) {
     native_buffer().sync_nvlink_ipc_handles(remote_handles, active_ranks_mask);
+}
+
+void MooncakeElasticBuffer::connect_peer(
+    int peer_rank, int64_t raddr, int32_t rkey, int64_t subnet_prefix,
+    int64_t interface_id, const std::vector<int32_t>& qpns,
+    const std::vector<int32_t>& lids, const std::vector<int32_t>& ipc_handle) {
+    native_buffer().connect_peer(peer_rank, raddr, rkey, subnet_prefix,
+                                 interface_id, qpns, lids, ipc_handle);
+}
+
+void MooncakeElasticBuffer::disconnect_peer(int peer_rank) {
+    native_buffer().disconnect_peer(peer_rank);
+}
+
+void MooncakeElasticBuffer::drain_queue_pairs() {
+    native_buffer().drain_queue_pairs();
 }
 
 cudaStream_t MooncakeElasticBuffer::communication_stream() const {

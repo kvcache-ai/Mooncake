@@ -1,8 +1,11 @@
 #include "master_service.h"
+#include "master_service/master_service_test_peer.h"
 
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -10,6 +13,7 @@
 #include <vector>
 
 #include "master_metric_manager.h"
+#include "object_test_helpers.h"
 #include "types.h"
 
 namespace mooncake::test {
@@ -29,23 +33,19 @@ class MasterServiceSSDTest : public ::testing::Test {
 
     void TearDown() override { google::ShutdownGoogleLogging(); }
 
-    // PushOffloadingQueue AND its ObjectIdentity parameter type are both
-    // private to MasterService; this fixture is a friend, but friendship is not
-    // inherited by the per-test subclass TEST_F generates. So both naming
-    // ObjectIdentity and calling PushOffloadingQueue must happen inside a
-    // member of this class, not in the TEST_F body. Take plain tenant/key args
-    // and build the private identity here. See issue #2997.
+    // Reach PushOffloadingQueue and its private identity type through the
+    // test peer to exercise replica states unavailable via PutStart (#2997).
     static tl::expected<void, ErrorCode> CallPushOffloadingQueue(
         MasterService& service, const TenantId& tenant, const std::string& key,
         Replica& replica) {
-        const MasterService::ObjectIdentity id{tenant, key};
-        return service.PushOffloadingQueue(id, replica);
+        const MasterServiceTestPeer::ObjectIdentity id{tenant, key};
+        return MasterServiceTestPeer(service).PushOffloadingQueue(id, replica);
     }
 };
 
 std::unique_ptr<MasterService> CreateSsdAwareOffloadService() {
     MasterServiceConfig config;
-    config.enable_offload = true;
+    config.offload_config.enable_offload = true;
     config.default_kv_lease_ttl = 0;
     config.allocation_strategy_type =
         AllocationStrategyType::SSD_FREE_RATIO_FIRST;
@@ -89,6 +89,65 @@ void PutAndOffload(MasterService& service, const UUID& client_id,
                          .size = object_size};
     ASSERT_TRUE(service.NotifyOffloadSuccess(client_id, {task}, {metadata})
                     .has_value());
+}
+
+TEST_F(MasterServiceSSDTest, IdleRequestPathsLeaveTaskFieldsUnallocated) {
+    MasterServiceConfig config;
+    config.offload_config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    MasterService service(config);
+    const UUID client_id = generate_uuid();
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "idle-node";
+    segment.te_endpoint = segment.name;
+    segment.base = 0x310000000;
+    segment.size = 16 * 1024 * 1024;
+    ASSERT_TRUE(service.MountSegment(segment, client_id));
+    ASSERT_TRUE(service.MountLocalDiskSegment(client_id, false));
+
+    const auto tenant = TenantId::Default();
+    const std::string key = "idle-key";
+    auto expect_idle = [&] {
+        auto object = MasterServiceTestPeer::ReadObject(service, {tenant, key});
+        ASSERT_TRUE(object);
+        EXPECT_FALSE(object->state().HasTaskFields());
+    };
+
+    ASSERT_TRUE(service.PutStart(client_id, key, tenant, 1024, {}));
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    expect_idle();
+    ASSERT_TRUE(service.UpsertStart(client_id, key, tenant, 1024, {}));
+    expect_idle();
+    ASSERT_TRUE(service.PutEnd(client_id, key, tenant, ReplicaType::MEMORY));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(service.NotifyPromotionFailure(client_id, key, tenant));
+        expect_idle();
+    }
+    ASSERT_TRUE(service.Remove(key, tenant, true));
+    EXPECT_FALSE(MasterServiceTestPeer::ReadObject(service, {tenant, key}));
+}
+
+TEST_F(MasterServiceSSDTest,
+       EraseMetadataKeepsIdleTaskFieldsAbsentUntilTearDown) {
+    // Inspect after service cleanup, while the route still owns the record.
+    struct Observer : metadata::NamespaceObserver {
+        bool saw_teardown = false;
+        void OnBeforeTearDown(const TenantId&,
+                              const route::WriteGuard& guard) override {
+            saw_teardown = true;
+            EXPECT_FALSE(guard.state().HasTaskFields());
+        }
+        void OnWriteRelease(const TenantId&,
+                            const route::WriteGuard&) override {}
+    } observer;
+    MasterService service(MasterServiceConfig{});
+    metadata::Namespace ns(TenantId::Default(), nullptr, nullptr, nullptr,
+                           &observer);
+    auto guard = ns.objects.WriteKey("idle");
+    PublishEnvelope(guard);
+    MasterServiceTestPeer(service).EraseMetadata(ns, guard);
+    EXPECT_TRUE(observer.saw_teardown);
 }
 
 TEST_F(MasterServiceSSDTest, PutRevokeProcessingDiskKeepsSsdTotal) {
@@ -357,7 +416,7 @@ TEST_F(MasterServiceSSDTest,
         [&](AllocationStrategyType strategy, bool with_ssd, size_t base_start,
             const std::string& tag) -> std::unique_ptr<MasterService> {
         MasterServiceConfig config;
-        config.enable_offload = with_ssd;
+        config.offload_config.enable_offload = with_ssd;
         config.default_kv_lease_ttl = 10000;
         config.allocation_strategy_type = strategy;
         auto svc = std::make_unique<MasterService>(config);
@@ -453,22 +512,21 @@ TEST_F(MasterServiceSSDTest,
         << "%\n\n";
 }
 
-// Friended by MasterService: runs the two halves of UnmountLocalDiskSegment
+// Uses the test peer to run the two halves of UnmountLocalDiskSegment
 // (deregistration, replica sweep) as separate steps, so a competing mount +
 // register can be serialized between them -- the interleaving is pinned by
-// construction instead of hoping a scheduler produces it. The helpers are
-// members of this class because friendship does not extend to the
-// TEST_F-generated subclasses.
+// construction instead of hoping a scheduler produces it.
 class LocalDiskUnmountInterleavingTest : public MasterServiceSSDTest {
    protected:
     static void DeregisterHalf(MasterService& service, const UUID& client_id) {
         std::unique_lock<std::shared_mutex> snapshot_lock(
-            service.snapshot_mutex_);
-        service.local_ssd_manager_.UnregisterClient(client_id);
+            MasterServiceTestPeer::MasterStateMutex(service));
+        MasterServiceTestPeer::LocalSsdManager(service).UnregisterClient(
+            client_id);
     }
 
     static void SweepHalf(MasterService& service, const UUID& client_id) {
-        service.ClearLocalDiskHandlesOwnedBy(client_id);
+        MasterServiceTestPeer(service).ClearLocalDiskHandlesOwnedBy(client_id);
     }
 };
 
@@ -488,7 +546,7 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     DeregisterHalf(*service, leaving);
 
     // The interleaving under test: another store mounts and registers a
-    // replica before the sweep reaches its shard. Whether the client monitor
+    // replica before the sweep reaches its key. Whether the client monitor
     // has admitted `late` to the alive set yet does not matter to an
     // owner-targeted sweep -- while a liveness-complement sweep taken before
     // this mount would classify the replica stale and erase it, and with it
@@ -522,6 +580,50 @@ TEST_F(LocalDiskUnmountInterleavingTest,
     EXPECT_TRUE(late_replicas.value().replicas[0].is_local_disk_replica());
 }
 
+// The replica-sweep half runs after UnmountLocalDiskSegment releases its
+// exclusive deregistration lock. It must still take master_state_mutex_
+// shared so it cannot erase or shift replicas while an exclusive state holder
+// (ReMountSegment, snapshot export, or standby restore) walks and mutates
+// object metadata.
+TEST_F(LocalDiskUnmountInterleavingTest,
+       SweepHalfWaitsForExclusiveMasterStateLock) {
+    auto service = CreateSsdAwareOffloadService();
+    UUID client_id = generate_uuid();
+    const std::string segment = "ssd_interleave_state_lock_segment";
+    const std::string key = "ssd_interleave_state_lock_key";
+    MountMemoryAndLocalDisk(*service, client_id, segment, 0x1500000000);
+    PutAndOffload(*service, client_id, key, 1024, segment);
+
+    DeregisterHalf(*service, client_id);
+
+    std::unique_lock<std::shared_mutex> state_lock(
+        MasterServiceTestPeer::MasterStateMutex(*service));
+    auto sweeping =
+        std::async(std::launch::async, [&] { SweepHalf(*service, client_id); });
+    EXPECT_EQ(std::future_status::timeout,
+              sweeping.wait_for(std::chrono::milliseconds(250)));
+
+    // Inspect the key directly under its shard read lock while
+    // master_state_mutex_ is held exclusively: the sweep must not have
+    // mutated or removed the LOCAL_DISK replica yet.
+    {
+        auto object = MasterServiceTestPeer::ReadObject(
+            *service,
+            MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key});
+        ASSERT_TRUE(object.has_value());
+        EXPECT_TRUE(
+            object->metadata().HasReplica(&Replica::fn_is_local_disk_replica));
+    }
+
+    state_lock.unlock();
+    sweeping.get();
+
+    auto replicas = service->GetReplicaList(key, TenantId::Default());
+    ASSERT_TRUE(replicas.has_value());
+    ASSERT_EQ(1u, replicas.value().replicas.size());
+    EXPECT_TRUE(replicas.value().replicas[0].is_memory_replica());
+}
+
 // Regression test for issue #2997.
 //
 // PushOffloadingQueue has two no-op paths that used to return a silent success
@@ -531,12 +633,12 @@ TEST_F(LocalDiskUnmountInterleavingTest,
 //      metadata (e.g. a DISK/LOCAL_DISK/DFS replica).
 //   2. every segment name is nullopt  — a MEMORY/NOF replica whose backing
 //      buffer is absent or has an invalid allocator, so get_segment_names()
-//      yields a single nullopt entry and the loop body is skipped for it.
+//      yields a single nullopt entry.
 //
-// In both cases the caller's `if (result)` branch fired and executed
-// inc_refcnt() + offloading_tasks.emplace() for work that was never submitted,
-// leaking the source replica's refcount until the 600s TTL reaper cleared the
-// phantom task. The fix returns UNABLE_OFFLOADING from both paths.
+// In both cases the caller's `if (result)` branch fired, pinned the source
+// replica, and recorded an offloading task for work that was never submitted,
+// leaking the source pin until the 600s TTL reaper cleared the phantom task.
+// The fix returns UNABLE_OFFLOADING from both paths.
 //
 // These two states cannot arise from the public PutStart/PutEnd path — that
 // path always produces a MEMORY replica with a valid buffer, whose
@@ -544,18 +646,15 @@ TEST_F(LocalDiskUnmountInterleavingTest,
 // EnqueueOffload and (pre-fix as well as post-fix) already returned
 // UNABLE_OFFLOADING via SEGMENT_NOT_FOUND. To actually guard the two lines this
 // PR changed, the test constructs the degenerate replicas directly and calls
-// PushOffloadingQueue through the test-friend seam, asserting the no-op is
+// PushOffloadingQueue through the test peer, asserting the no-op is
 // reported as a failure rather than a silent success.
 TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
     auto service = CreateSsdAwareOffloadService();
-    // ObjectIdentity is private to MasterService, so it is constructed inside
-    // the friend helper from these plain args rather than named here (see
-    // helper).
+    // The helper constructs the peer-exposed identity from tenant/key args.
     const TenantId tenant = TenantId::Default();
     const std::string key = "noop_offload_key";
 
-    // Path 2: MEMORY replica with a null buffer -> get_segment_names() is
-    // [nullopt] -> the loop enqueues nothing -> the !any_enqueued guard fires.
+    // A memory replica with a null buffer yields one absent segment name.
     Replica all_nullopt_replica(/*buffer=*/nullptr, ReplicaStatus::COMPLETE);
     ASSERT_FALSE(all_nullopt_replica.get_segment_names().empty());
     auto r2 =
@@ -565,8 +664,7 @@ TEST_F(MasterServiceSSDTest, PushOffloadingQueueReportsNoopAsFailure) {
            "(issue #2997)";
     EXPECT_EQ(ErrorCode::UNABLE_OFFLOADING, r2.error());
 
-    // Path 1: a non-MEMORY/non-NOF replica -> get_segment_names() is empty ->
-    // the empty-source guard fires before the loop.
+    // A disk replica has no source segment names.
     Replica empty_names_replica(/*file_path=*/"/tmp/nonexistent_offload_src",
                                 /*object_size=*/1024, ReplicaStatus::COMPLETE);
     ASSERT_TRUE(empty_names_replica.get_segment_names().empty());

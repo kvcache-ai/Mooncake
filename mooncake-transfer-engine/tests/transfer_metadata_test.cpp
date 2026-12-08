@@ -1,3 +1,5 @@
+#include <map>
+#include <memory>
 // Copyright 2024 KVCache.AI
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,7 +20,13 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 #include <arpa/inet.h>
+#include <fcntl.h>
+#ifdef __linux__
+#include <dirent.h>
+#endif
+#include <optional>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -35,6 +43,7 @@
 #include "common.h"
 #include "config.h"
 #include "transfer_metadata_plugin.h"
+#include "transfer_engine.h"
 #include "transport/transport.h"
 
 using namespace mooncake;
@@ -48,7 +57,7 @@ class TransferMetadataTest : public ::testing::Test {
         google::InitGoogleLogging("TransferMetadataTest");
         FLAGS_logtostderr = 1;  // output to stdout
 
-        const char* env = std::getenv("MC_METADATA_SERVER");
+        const char *env = std::getenv("MC_METADATA_SERVER");
         if (env)
             metadata_server = env;
         else
@@ -110,11 +119,11 @@ TEST_F(TransferMetadataTest, LocalMemoryBufferTest) {
         ASSERT_EQ(re, 0);
     }
     addr = 1000;
-    re = metadata_client->removeLocalMemoryBuffer((void*)addr, false);
+    re = metadata_client->removeLocalMemoryBuffer((void *)addr, false);
     ASSERT_EQ(re, ERR_ADDRESS_NOT_REGISTERED);
     for (int i = 9; i > 0; --i) {
         addr = i * 2048;
-        re = metadata_client->removeLocalMemoryBuffer((void*)addr, false);
+        re = metadata_client->removeLocalMemoryBuffer((void *)addr, false);
         ASSERT_EQ(re, 0);
     }
     re = metadata_client->removeLocalSegment("test_local_segment");
@@ -157,6 +166,7 @@ TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
                   [](const TransferMetadata::HandShakeDesc& peer,
                      TransferMetadata::HandShakeDesc& local) {
                       local.payload = "reply:" + peer.payload;
+                      local.auto_gid_reprobe_from = peer.auto_gid_reprobe_from;
                       return 0;
                   },
                   port, sockfd),
@@ -185,9 +195,19 @@ TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
 
     TransferMetadata::HandShakeDesc request;
     request.payload = "bootstrap";
+    request.auto_gid_reprobe_from = "gid-before-reprobe";
     TransferMetadata::HandShakeDesc response;
     ASSERT_EQ(client.sendHandshake(server_name, request, response), 0);
     EXPECT_EQ(response.payload, "reply:bootstrap");
+    EXPECT_EQ(response.auto_gid_reprobe_from, "gid-before-reprobe");
+
+    TransferMetadata::HandShakeDesc legacy_request;
+    legacy_request.payload = "legacy";
+    TransferMetadata::HandShakeDesc legacy_response;
+    ASSERT_EQ(
+        client.sendHandshake(server_name, legacy_request, legacy_response), 0);
+    EXPECT_EQ(legacy_response.payload, "reply:legacy");
+    EXPECT_TRUE(legacy_response.auto_gid_reprobe_from.empty());
 }
 
 // add, get and remove RPCMetaEntryMeta
@@ -207,6 +227,37 @@ TEST_F(TransferMetadataTest, RpcMetaEntryTest) {
 }
 
 namespace {
+
+uint64_t rpcSocketInode(uint16_t port) {
+#ifdef __linux__
+    DIR *fds = opendir("/proc/self/fd");
+    EXPECT_NE(fds, nullptr);
+    if (!fds) return 0;
+    uint64_t inode = 0;
+    while (auto *entry = readdir(fds)) {
+        if (entry->d_name[0] == '.') continue;
+        int fd = atoi(entry->d_name), type = 0;
+        sockaddr_storage addr{};
+        socklen_t size = sizeof(addr), type_size = sizeof(type);
+        if (getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &size) ||
+            getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_size) ||
+            type != SOCK_STREAM)
+            continue;
+        uint16_t bound =
+            addr.ss_family == AF_INET
+                ? ntohs(reinterpret_cast<sockaddr_in *>(&addr)->sin_port)
+            : addr.ss_family == AF_INET6
+                ? ntohs(reinterpret_cast<sockaddr_in6 *>(&addr)->sin6_port)
+                : 0;
+        struct stat info{};
+        if (port && bound == port && fstat(fd, &info) == 0) inode = info.st_ino;
+    }
+    closedir(fds);
+    return inode;
+#else
+    return 0;  // Keep HTTP/status assertions on platforms without /proc.
+#endif
+}
 
 #ifdef USE_HTTP
 class LocalHttpMetadataServer {
@@ -245,9 +296,29 @@ class LocalHttpMetadataServer {
         if (listen_fd_ >= 0) close(listen_fd_);
     }
 
+    std::atomic<int> rpc_put_status{200};
+    std::atomic<int> rpc_puts{0};
+    std::atomic<int> rpc_deletes{0};
+    std::atomic<uint16_t> rpc_port{0};
+    std::atomic<uint64_t> rpc_inode{0};
+    void seed(const std::string &key, const std::string &value) {
+        std::lock_guard<std::mutex> lock(values_mutex_);
+        values_[key] = value;
+    }
+    std::string value(const std::string &key) {
+        std::lock_guard<std::mutex> lock(values_mutex_);
+        auto it = values_.find(key);
+        return it == values_.end() ? "" : it->second;
+    }
+
     bool ok() const { return ok_; }
     std::string uri() const {
         return "http://127.0.0.1:" + std::to_string(port_) + "/metadata";
+    }
+
+    std::string lastPutHeaders() {
+        std::lock_guard<std::mutex> lock(values_mutex_);
+        return last_put_headers_;
     }
 
    private:
@@ -288,7 +359,7 @@ class LocalHttpMetadataServer {
     }
 
     static bool readRequest(int fd, std::string& request) {
-        constexpr size_t kMaximumRequestSize = 1 << 20;
+        constexpr size_t kMaximumRequestSize = 4 << 20;
         char buffer[4096];
         size_t header_end = std::string::npos;
         while ((header_end = request.find("\r\n\r\n")) == std::string::npos) {
@@ -347,7 +418,19 @@ class LocalHttpMetadataServer {
             const size_t header_end = request.find("\r\n\r\n");
             const std::string value = request.substr(header_end + 4);
             std::lock_guard<std::mutex> lock(values_mutex_);
-            values_[key] = value;
+            if (key.find("/rpc_meta/") != std::string::npos) {
+                ++rpc_puts;
+                status = rpc_put_status;
+                rpc_port = 0;
+                rpc_inode = 0;
+                Json::Value rpc;
+                if (Json::Reader().parse(value, rpc)) {
+                    rpc_port = rpc["rpc_port"].asUInt();
+                    rpc_inode = rpcSocketInode(rpc_port);
+                }
+            }
+            if (status == 200) values_[key] = value;
+            last_put_headers_ = request.substr(0, header_end);
         } else if (method == "GET") {
             std::lock_guard<std::mutex> lock(values_mutex_);
             auto it = values_.find(key);
@@ -357,6 +440,7 @@ class LocalHttpMetadataServer {
                 body = it->second;
             }
         } else if (method == "DELETE") {
+            if (key.find("/rpc_meta/") != std::string::npos) ++rpc_deletes;
             std::lock_guard<std::mutex> lock(values_mutex_);
             values_.erase(key);
         } else {
@@ -388,7 +472,31 @@ class LocalHttpMetadataServer {
     std::atomic<bool> stopped_{false};
     std::mutex values_mutex_;
     std::unordered_map<std::string, std::string> values_;
+    std::string last_put_headers_;
 };
+
+TEST(HttpMetadataPluginTest, BufferedPutDoesNotRequest100Continue) {
+    LocalHttpMetadataServer server;
+    ASSERT_TRUE(server.ok());
+    auto plugin = MetadataStoragePlugin::Create(server.uri());
+    ASSERT_NE(plugin, nullptr);
+    // Exceed modern libcurl's automatic Expect threshold as well as testing
+    // a small request. The server deliberately never sends 100 Continue.
+    for (size_t size : {size_t{32}, size_t{2 * 1024 * 1024}}) {
+        Json::Value value;
+        value["payload"] = std::string(size, 'x');
+        ASSERT_TRUE(plugin->set("buffered-put", value));
+        auto headers = server.lastPutHeaders();
+        std::transform(headers.begin(), headers.end(), headers.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        EXPECT_EQ(headers.find("\r\nexpect:"), std::string::npos);
+        EXPECT_NE(headers.find("content-type: application/json"),
+                  std::string::npos);
+        Json::Value actual;
+        ASSERT_TRUE(plugin->get("buffered-put", actual));
+        EXPECT_EQ(actual, value);
+    }
+}
 #endif
 
 struct ScopedMetadataRefreshConfig {
@@ -421,7 +529,7 @@ TransferMetadata::BufferDesc makeRdmaBufferDesc(uint64_t addr) {
 }
 
 std::shared_ptr<TransferMetadata::SegmentDesc> makeRdmaSegmentDesc(
-    const std::string& name, uint64_t addr) {
+    const std::string &name, uint64_t addr) {
     auto segment_desc = std::make_shared<TransferMetadata::SegmentDesc>();
     segment_desc->name = name;
     segment_desc->protocol = "rdma";
@@ -438,6 +546,104 @@ std::shared_ptr<TransferMetadata::SegmentDesc> makeRdmaSegmentDesc(
 }
 
 }  // namespace
+
+TEST(TransferMetadataInvalidationTest, UnknownRemoteIsIdempotent) {
+    TransferMetadata metadata(P2PHANDSHAKE);
+    EXPECT_EQ(metadata.getCachedSegmentID("not-an-endpoint"),
+              static_cast<TransferMetadata::SegmentID>(-1));
+    EXPECT_EQ(metadata.invalidateRemoteSegmentCache("127.0.0.1:0"), 0);
+    EXPECT_EQ(metadata.invalidateRemoteSegmentCache("127.0.0.1:0"), 0);
+}
+
+TEST(TransferMetadataInvalidationTest, CachedLookupUsesTheRequestedName) {
+    TransferMetadata metadata(P2PHANDSHAKE);
+    constexpr TransferMetadata::SegmentID kRemoteID = 17;
+    auto remote = makeRdmaSegmentDesc("127.0.0.1:1234", 0x1000);
+    ASSERT_EQ(metadata.addLocalSegment(
+                  kRemoteID, "localhost:1234",
+                  std::shared_ptr<TransferMetadata::SegmentDesc>(remote)),
+              0);
+    EXPECT_EQ(metadata.getCachedSegmentID("localhost:1234"), kRemoteID);
+    EXPECT_EQ(metadata.getCachedSegmentID(remote->name),
+              static_cast<TransferMetadata::SegmentID>(-1));
+    ASSERT_EQ(metadata.invalidateRemoteSegmentCache("localhost:1234"), 0);
+    EXPECT_EQ(metadata.getCachedSegmentID("localhost:1234"),
+              static_cast<TransferMetadata::SegmentID>(-1));
+}
+
+TEST(TransferMetadataInvalidationTest, RejectsLocalAndPreservesDescriptor) {
+    TransferMetadata metadata(P2PHANDSHAKE);
+    const std::string local_name = "127.0.0.1:0";
+    auto local_desc = makeRdmaSegmentDesc(local_name, 0x3000);
+    ASSERT_EQ(metadata.addLocalSegment(
+                  LOCAL_SEGMENT_ID, local_name,
+                  std::shared_ptr<TransferMetadata::SegmentDesc>(local_desc)),
+              0);
+
+    EXPECT_NE(metadata.invalidateRemoteSegmentCache(local_name), 0);
+    EXPECT_EQ(metadata.getCachedSegmentID(local_name), LOCAL_SEGMENT_ID);
+    EXPECT_EQ(metadata.getSegmentID(local_name), LOCAL_SEGMENT_ID);
+    EXPECT_EQ(metadata.getSegmentDescByID(LOCAL_SEGMENT_ID), local_desc);
+    EXPECT_EQ(metadata.getSegmentDescByName(local_name), local_desc);
+}
+
+TEST(TransferMetadataInvalidationTest,
+     RefetchesUpdatedPeerAndPreservesAuthoritativeDescriptor) {
+    constexpr uint64_t kInitialAddr = 0x1000;
+    constexpr uint64_t kUpdatedAddr = 0x2000;
+    ScopedMetadataRefreshConfig restore(0, true);
+    TransferMetadata server(P2PHANDSHAKE);
+    TransferMetadata client(P2PHANDSHAKE);
+
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_GT(port, 0);
+    const std::string remote_name = "127.0.0.1:" + std::to_string(port);
+    ASSERT_EQ(
+        server.addLocalSegment(LOCAL_SEGMENT_ID, remote_name,
+                               makeRdmaSegmentDesc(remote_name, kInitialAddr)),
+        0);
+    TransferMetadata::RpcMetaDesc rpc_desc;
+    rpc_desc.ip_or_host_name = "127.0.0.1";
+    rpc_desc.rpc_port = port;
+    rpc_desc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry(remote_name, rpc_desc), 0);
+    ASSERT_EQ(
+        client.addLocalSegment(LOCAL_SEGMENT_ID, "127.0.0.1:0",
+                               makeRdmaSegmentDesc("127.0.0.1:0", 0x3000)),
+        0);
+
+    const auto old_id = client.getSegmentID(remote_name);
+    ASSERT_NE(old_id, static_cast<TransferMetadata::SegmentID>(-1));
+    auto cached_desc = client.getSegmentDescByID(old_id);
+    ASSERT_NE(cached_desc, nullptr);
+    ASSERT_EQ(cached_desc->buffers.size(), 1U);
+    ASSERT_EQ(cached_desc->buffers[0].addr, kInitialAddr);
+    ASSERT_EQ(server.removeLocalMemoryBuffer(
+                  reinterpret_cast<void *>(kInitialAddr), false),
+              0);
+    ASSERT_EQ(
+        server.addLocalMemoryBuffer(makeRdmaBufferDesc(kUpdatedAddr), false),
+        0);
+    EXPECT_EQ(client.getSegmentDescByName(remote_name), cached_desc);
+
+    ASSERT_EQ(client.invalidateRemoteSegmentCache(remote_name), 0);
+    ASSERT_EQ(client.invalidateRemoteSegmentCache(remote_name), 0);
+    EXPECT_EQ(client.getSegmentDescByID(old_id), nullptr);
+    auto refreshed_desc = client.getSegmentDescByName(remote_name);
+    ASSERT_NE(refreshed_desc, nullptr);
+    ASSERT_EQ(refreshed_desc->buffers.size(), 1U);
+    EXPECT_EQ(refreshed_desc->buffers[0].addr, kUpdatedAddr);
+    EXPECT_NE(client.getSegmentID(remote_name), old_id);
+    auto authoritative_desc = server.getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_NE(authoritative_desc, nullptr);
+    ASSERT_EQ(authoritative_desc->buffers.size(), 1U);
+    EXPECT_EQ(authoritative_desc->buffers[0].addr, kUpdatedAddr);
+    auto fetched_desc = client.getSegmentDesc(remote_name);
+    ASSERT_NE(fetched_desc, nullptr);
+    ASSERT_EQ(fetched_desc->buffers.size(), 1U);
+    EXPECT_EQ(fetched_desc->buffers[0].addr, kUpdatedAddr);
+}
 
 TEST(TransferMetadataPollingTest, PollingRefreshesCachedRemoteSegmentDesc) {
     constexpr uint64_t kInitialAddr = 0x1000;
@@ -474,7 +680,7 @@ TEST(TransferMetadataPollingTest, PollingRefreshesCachedRemoteSegmentDesc) {
     ASSERT_EQ(cached_desc->buffers[0].addr, kInitialAddr);
 
     ASSERT_EQ(server.removeLocalMemoryBuffer(
-                  reinterpret_cast<void*>(kInitialAddr), false),
+                  reinterpret_cast<void *>(kInitialAddr), false),
               0);
     ASSERT_EQ(
         server.addLocalMemoryBuffer(makeRdmaBufferDesc(kUpdatedAddr), false),
@@ -1055,9 +1261,765 @@ TEST(HandshakeFrameTest, RejectsInvalidLength) {
     close(fds[1]);
 }
 
+TEST(HandshakeFrameTest, WriteToSilentPeerFailsWithinSendTimeout) {
+    int fds[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    // Nobody reads fds[1], so a payload far larger than the send buffer
+    // stalls the writer. With SO_SNDTIMEO the write has to fail fast instead
+    // of blocking (or spinning on EAGAIN) forever.
+    int sndbuf = 4096;
+    ASSERT_EQ(
+        setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)), 0);
+    struct timeval timeout;
+    timeout.tv_sec = 1;
+    timeout.tv_usec = 0;
+    ASSERT_EQ(
+        setsockopt(fds[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)),
+        0);
+
+    const std::string payload(8 << 20, 'x');
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(writeString(fds[0], HandShakeRequestType::Metadata, payload),
+              ERR_SOCKET);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::seconds(30));
+
+    close(fds[0]);
+    close(fds[1]);
+}
+
+// Every notify frame the daemon accepts lands in an in-memory vector that
+// used to have no bound, so any peer that can reach the RPC port could grow
+// the host's RSS forever (#4445). The queue now caps at
+// getHandshakeMaxNotifyEntries() and evicts the oldest undrained entry once
+// full. Flood cap + 64 frames over the real socket, then drain.
+TEST(HandshakeNotifyTest, BoundedQueueEvictsOldestUnderFlood) {
+    TransferMetadata server(P2PHANDSHAKE);
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0);
+
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = "127.0.0.1";
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry("notify-bounded-test", rpc), 0);
+
+    const size_t cap = getHandshakeMaxNotifyEntries();
+    const size_t total = cap + 64;
+    for (size_t i = 0; i < total; ++i) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_NE(fd, -1);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(
+            connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)), 0);
+        Json::Value body;
+        body["name"] = "atk";
+        body["notify_msg"] = "m" + std::to_string(i);
+        ASSERT_EQ(writeString(fd, HandShakeRequestType::Notify,
+                              Json::FastWriter{}.write(body)),
+                  0);
+        // The daemon answers each accepted frame before half-closing, so
+        // reading the reply orders frame i before frame i+1. Read the whole
+        // frame: a bare read() can return after the header alone, and closing
+        // while the daemon is still writing the payload resets the socket
+        // and kills the process with SIGPIPE on its next write.
+        auto [rtype, rjson] = readString(fd);
+        ASSERT_EQ(rtype, HandShakeRequestType::Notify);
+        ASSERT_FALSE(rjson.empty());
+        close(fd);
+    }
+
+    std::vector<TransferMetadata::NotifyDesc> drained;
+    ASSERT_EQ(server.getNotifies(drained), 0);
+    ASSERT_EQ(drained.size(), cap);
+    // The oldest 64 frames were evicted; the survivors keep arrival order.
+    EXPECT_EQ(drained.front().notify_msg, "m64");
+    EXPECT_EQ(drained.back().notify_msg, "m" + std::to_string(total - 1));
+}
+
+namespace {
+
+// Hardware-free in-memory MetadataStoragePlugin. get() returns false for keys
+// absent from the store (a removed/unmounted segment) and can be made to fail
+// a bounded number of times via failNext() to reproduce a transient backend
+// blip. No RDMA/CUDA/etcd is required.
+class FakeMetadataStoragePlugin : public MetadataStoragePlugin {
+   public:
+    bool get(const std::string &key, Json::Value &value) override {
+        auto fit = forced_failures_.find(key);
+        if (fit != forced_failures_.end() && fit->second > 0) {
+            --fit->second;
+            return false;  // transient blip: the key may still be in store_
+        }
+        auto it = store_.find(key);
+        if (it == store_.end()) return false;
+        value = it->second;
+        return true;
+    }
+
+    // Error-aware variant: forced failures report kUnavailable (the key may
+    // still live in the backend), missing keys report kNotFound (the master
+    // removed them), and present keys report kFound.
+    GetResult getWithStatus(const std::string &key,
+                            Json::Value &value) override {
+        auto fit = forced_failures_.find(key);
+        if (fit != forced_failures_.end() && fit->second > 0) {
+            --fit->second;
+            return GetResult::kUnavailable;
+        }
+        auto it = store_.find(key);
+        if (it == store_.end()) return GetResult::kNotFound;
+        value = it->second;
+        return GetResult::kFound;
+    }
+    bool set(const std::string &key, const Json::Value &value) override {
+        store_[key] = value;
+        return true;
+    }
+    bool remove(const std::string &key) override {
+        store_.erase(key);
+        return true;
+    }
+
+    // Simulate the master-side cleanup of a peer's segment key (unmount or
+    // client expiry): the key vanishes from the backend, so every later
+    // get() returns false.
+    void drop(const std::string &key) { store_.erase(key); }
+
+    // Inject n transient get() failures for key without removing the key,
+    // modelling a curl timeout / etcd blip that resolves next sync cycle.
+    void failNext(const std::string &key, int n) { forced_failures_[key] = n; }
+
+   private:
+    std::map<std::string, Json::Value> store_;
+    std::map<std::string, int> forced_failures_;
+};
+
+// A backend that only implements the legacy bool get() and cannot tell a
+// missing key from a backend failure, so it inherits the default
+// getWithStatus() mapping instead of overriding it.
+class OpaqueMetadataStoragePlugin : public MetadataStoragePlugin {
+   public:
+    bool get(const std::string &key, Json::Value &value) override {
+        auto fit = forced_failures_.find(key);
+        if (fit != forced_failures_.end() && fit->second > 0) {
+            --fit->second;
+            return false;
+        }
+        auto it = store_.find(key);
+        if (it == store_.end()) return false;
+        value = it->second;
+        return true;
+    }
+    bool set(const std::string &key, const Json::Value &value) override {
+        store_[key] = value;
+        return true;
+    }
+    bool remove(const std::string &key) override {
+        store_.erase(key);
+        return true;
+    }
+    void failNext(const std::string &key, int n) { forced_failures_[key] = n; }
+
+   private:
+    std::map<std::string, Json::Value> store_;
+    std::map<std::string, int> forced_failures_;
+};
+
+// Exposes the protected storage-plugin injection seam to hardware-free tests.
+class TestableTransferMetadata : public TransferMetadata {
+   public:
+    explicit TestableTransferMetadata(
+        std::shared_ptr<MetadataStoragePlugin> storage_plugin)
+        : TransferMetadata(std::move(storage_plugin)) {}
+};
+
+class RpcOwnershipStoragePlugin : public FakeMetadataStoragePlugin {
+   public:
+    bool reject = true;
+    bool reject_remove = false;
+    int puts = 0, deletes = 0;
+    bool set(const std::string &key, const Json::Value &value) override {
+        ++puts;
+        return !reject && FakeMetadataStoragePlugin::set(key, value);
+    }
+    bool remove(const std::string &key) override {
+        ++deletes;
+        return !reject_remove && FakeMetadataStoragePlugin::remove(key);
+    }
+};
+
+int createRpcTestSocket(int type) {
+    int fd = socket(AF_INET, type, 0);
+    if (fd < 0) return -1;
+    // Isolate intentional reuse from low descriptors opened by runtime threads.
+    int reserved = fcntl(fd, F_DUPFD, 64);
+    close(fd);
+    return reserved;
+}
+
+int reuseRpcTestSocket(int fd) {
+    int replacement = socket(AF_INET, SOCK_STREAM, 0);
+    if (replacement < 0 || replacement == fd) return replacement;
+    int result = dup2(replacement, fd);
+    close(replacement);
+    return result;
+}
+
+class TransferMetadataRpcOwnershipTest : public ::testing::Test {
+   protected:
+    const std::string key = "mooncake/rpc_meta/127.0.0.1";
+    const std::string original =
+        R"({"ip_or_host_name":"127.0.0.1","rpc_port":12345,"metadata_version":1})";
+    std::map<std::string, std::optional<std::string>> environment;
+    void SetUp() override {
+        google::InitGoogleLogging("TransferMetadataRpcOwnershipTest");
+        FLAGS_logtostderr = 1;
+        for (const char *name :
+             {"MC_FORCE_TCP", "MC_LEGACY_RPC_PORT_BINDING",
+              "MC_METADATA_CLUSTER_ID", "MC_USE_TENT", "MC_USE_TEV1",
+              "MC_TCP_BIND_ADDRESS", "MC_NUM_TCP_IO_THREADS"}) {
+            const char *value = getenv(name);
+            environment[name] =
+                value ? std::optional<std::string>(value) : std::nullopt;
+            unsetenv(name);
+        }
+        setenv("MC_TCP_BIND_ADDRESS", "127.0.0.1", 1);
+        setenv("MC_NUM_TCP_IO_THREADS", "1", 1);
+    }
+    void TearDown() override {
+        for (const auto &[name, value] : environment) {
+            if (value)
+                setenv(name.c_str(), value->c_str(), 1);
+            else
+                unsetenv(name.c_str());
+        }
+        google::ShutdownGoogleLogging();
+    }
+};
+
+TEST_F(TransferMetadataRpcOwnershipTest, RejectedHttpPublicationAndRetry) {
+#ifdef USE_HTTP
+    std::vector<std::string> retries{""};
+#ifdef USE_TCP
+    retries.insert(retries.end(), {"http", "p2p"});
+#endif
+    for (int status : {400, 503})
+        for (const auto &retry : retries) {
+            SCOPED_TRACE(std::to_string(status) + retry);
+            LocalHttpMetadataServer server;
+            ASSERT_TRUE(server.ok());
+            server.seed(key, original);
+            server.rpc_put_status = status;
+            {
+                TransferEngine engine(false);
+                for (int attempt = 0; attempt < 8; ++attempt) {
+                    ASSERT_EQ(engine.init(server.uri(), "127.0.0.1"),
+                              ERR_METADATA);
+                    EXPECT_EQ(server.rpc_puts, attempt + 1);  // Must reach PUT.
+                    EXPECT_GT(server.rpc_port, 0);
+#ifdef __linux__
+                    EXPECT_NE(server.rpc_inode,
+                              0);  // Reservation existed during PUT.
+                    EXPECT_EQ(rpcSocketInode(server.rpc_port), 0);
+#endif
+                    EXPECT_EQ(engine.getMetadata()->localRpcMeta().sockfd, -1);
+                    EXPECT_EQ(engine.getRpcPort(), 0);
+                    EXPECT_EQ(server.value(key), original);
+                    EXPECT_EQ(server.rpc_deletes, 0);
+                }
+                if (!retry.empty()) {
+                    server.rpc_put_status = 200;
+                    ASSERT_EQ(engine.init(
+                                  retry == "http" ? server.uri() : P2PHANDSHAKE,
+                                  "127.0.0.1"),
+                              0);
+                    ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
+                    EXPECT_EQ(server.rpc_deletes, 0);
+                    EXPECT_EQ(server.rpc_puts, retry == "http" ? 9 : 8);
+                    if (retry == "http")
+                        EXPECT_NE(server.value(key), original);
+                    else
+                        EXPECT_EQ(server.value(key), original);
+                }
+            }
+            EXPECT_EQ(server.rpc_deletes, retry == "http" ? 1 : 0);
+            EXPECT_EQ(server.value(key), retry == "http" ? "" : original);
+            EXPECT_EQ(rpcSocketInode(server.rpc_port), 0);
+        }
+#else
+    GTEST_SKIP() << "requires HTTP";
+#endif
+}
+
+TEST_F(TransferMetadataRpcOwnershipTest,
+       PublicationOwnershipAndStoreRepublish) {
+    auto storage = std::make_shared<RpcOwnershipStoragePlugin>();
+    Json::Value previous;
+    ASSERT_TRUE(Json::Reader().parse(original, previous));
+    storage->FakeMetadataStoragePlugin::set(key, previous);
+    TestableTransferMetadata metadata(storage);
+    TransferMetadata::RpcMetaDesc desc;
+    desc.ip_or_host_name = "127.0.0.1";
+    desc.rpc_port = 23456;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        EXPECT_EQ(metadata.addRpcMetaEntry("127.0.0.1", desc), ERR_METADATA);
+        EXPECT_EQ(metadata.removeRpcMetaEntry("127.0.0.1"), 0);
+        EXPECT_EQ(metadata.rePublishRpcMetaEntry("127.0.0.1"), ERR_METADATA);
+        Json::Value value;
+        ASSERT_TRUE(storage->get(key, value));
+        EXPECT_EQ(value, previous);
+    }
+    EXPECT_EQ(storage->puts, 8);
+    EXPECT_EQ(storage->deletes, 0);
+    storage->reject = false;
+    ASSERT_EQ(metadata.addRpcMetaEntry("127.0.0.1", desc), 0);
+    storage->drop(key);  // Store heartbeat recovery after server-side loss.
+    storage->reject = true;
+    EXPECT_EQ(metadata.rePublishRpcMetaEntry("127.0.0.1"), ERR_METADATA);
+    EXPECT_EQ(storage->deletes, 0);
+    storage->reject = false;
+    ASSERT_EQ(metadata.rePublishRpcMetaEntry("127.0.0.1"), 0);
+    Json::Value value;
+    ASSERT_TRUE(storage->get(key, value));
+    EXPECT_EQ(value["ip_or_host_name"].asString(), desc.ip_or_host_name);
+    EXPECT_EQ(value["rpc_port"].asUInt(), desc.rpc_port);
+    EXPECT_GT(value["metadata_version"].asUInt64(), desc.metadata_version);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("other-owner"), 0);
+    EXPECT_EQ(storage->deletes, 0);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("127.0.0.1"), 0);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("127.0.0.1"), 0);
+    EXPECT_EQ(storage->deletes, 1);
+    storage->reject = true;
+    EXPECT_EQ(metadata.addRpcMetaEntry("127.0.0.1", desc), ERR_METADATA);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("127.0.0.1"), 0);
+    EXPECT_EQ(storage->deletes, 1);
+
+    // One metadata instance may acknowledge more than one RPC key. Removing
+    // an earlier key must not lose eligibility for the current publication.
+    storage->reject = false;
+    ASSERT_EQ(metadata.addRpcMetaEntry("first", desc), 0);
+    ASSERT_EQ(metadata.addRpcMetaEntry("second", desc), 0);
+    storage->reject = true;
+    EXPECT_EQ(metadata.addRpcMetaEntry("unpublished", desc), ERR_METADATA);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("unpublished"), 0);
+    EXPECT_EQ(storage->deletes, 1);
+    EXPECT_EQ(metadata.rePublishRpcMetaEntry("first"), ERR_METADATA);
+    storage->reject_remove = true;
+    EXPECT_EQ(metadata.removeRpcMetaEntry("first"), ERR_METADATA);
+    storage->reject_remove = false;
+    EXPECT_EQ(metadata.removeRpcMetaEntry("first"), 0);
+    EXPECT_FALSE(storage->get("mooncake/rpc_meta/first", value));
+    EXPECT_TRUE(storage->get("mooncake/rpc_meta/second", value));
+    storage->drop("mooncake/rpc_meta/second");
+    storage->reject = false;
+    EXPECT_EQ(metadata.rePublishRpcMetaEntry("second"), 0);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("second"), 0);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("first"), 0);
+    EXPECT_EQ(metadata.removeRpcMetaEntry("second"), 0);
+    EXPECT_EQ(metadata.rePublishRpcMetaEntry("second"), ERR_METADATA);
+    EXPECT_EQ(storage->deletes, 4);
+}
+
+TEST_F(TransferMetadataRpcOwnershipTest, FailedHandshakeConsumesFdOnce) {
+    std::vector<std::string> connections{P2PHANDSHAKE};
+#ifdef USE_HTTP
+    LocalHttpMetadataServer server;
+    ASSERT_TRUE(server.ok());
+    connections.push_back(server.uri());
+#endif
+    for (const auto &connection : connections) {
+        int fd = createRpcTestSocket(SOCK_DGRAM), replacement = -1;
+        ASSERT_GE(fd, 0);
+        {
+            TransferMetadata metadata(connection);
+            TransferMetadata::RpcMetaDesc desc;
+            desc.ip_or_host_name = "127.0.0.1";
+            desc.rpc_port = 0;
+            desc.sockfd = fd;
+            // listen() fails only after the daemon consumes this datagram fd.
+            int rc = metadata.addRpcMetaEntry("owner", desc);
+            if (connection == P2PHANDSHAKE)
+                EXPECT_EQ(rc, ERR_SOCKET);
+            else {
+                ASSERT_EQ(rc, 0);
+                EXPECT_EQ(metadata.startHandshakeDaemon(nullptr, 0, fd),
+                          ERR_SOCKET);
+            }
+            EXPECT_EQ(desc.sockfd, -1);
+            EXPECT_EQ(metadata.localRpcMeta().sockfd, -1);
+            EXPECT_EQ(fcntl(fd, F_GETFD), -1);
+            replacement = reuseRpcTestSocket(fd);
+            ASSERT_EQ(replacement, fd);
+        }
+        EXPECT_NE(fcntl(replacement, F_GETFD), -1);
+        close(replacement);
+    }
+}
+
+TEST_F(TransferMetadataRpcOwnershipTest, SuccessfulHttpP2pAndLegacyCleanup) {
+#if defined(USE_HTTP) && defined(USE_TCP)
+    for (const std::string mode : {"http", "p2p", "legacy"}) {
+        SCOPED_TRACE(mode);
+        LocalHttpMetadataServer server;
+        ASSERT_TRUE(server.ok());
+        server.seed(key, original);
+        std::string name = "127.0.0.1";
+        if (mode == "legacy") {
+            int fd = -1;
+            auto port = findAvailableTcpPort(fd);
+            ASSERT_NE(port, 0);
+            close(fd);
+            name += ":" + std::to_string(port);
+            setenv("MC_LEGACY_RPC_PORT_BINDING", "1", 1);
+        }
+        uint16_t rpc_port = 0, data_port = 0;
+        {
+            TransferEngine engine(false);
+            ASSERT_EQ(
+                engine.init(mode == "p2p" ? P2PHANDSHAKE : server.uri(), name),
+                0);
+            auto metadata = engine.getMetadata();
+            int reserved = metadata->localRpcMeta().sockfd;
+            rpc_port = engine.getRpcPort();
+            auto inode = rpcSocketInode(rpc_port);
+            if (mode == "http") {
+                EXPECT_GE(reserved, 0);
+            }
+            ASSERT_NE(engine.installTransport("tcp", nullptr), nullptr);
+            EXPECT_EQ(metadata->localRpcMeta().sockfd, -1);
+#ifdef __linux__
+            EXPECT_NE(rpcSocketInode(rpc_port), 0);
+            if (mode != "legacy") {
+                EXPECT_EQ(rpcSocketInode(rpc_port), inode);
+            }
+#endif
+            auto local = metadata->getSegmentDescByID(LOCAL_SEGMENT_ID);
+            ASSERT_NE(local, nullptr);
+            data_port = local->tcp_data_port;
+#ifdef __linux__
+            EXPECT_NE(rpcSocketInode(data_port), 0);
+#endif
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                // Exact Store-RS shim call sequence, using a borrowed cache
+                // copy.
+                auto cached = metadata->localRpcMeta();
+                ASSERT_EQ(metadata->addRpcMetaEntry(local->name, cached), 0);
+                ASSERT_EQ(metadata->updateLocalSegmentDesc(), 0);
+                EXPECT_EQ(cached.sockfd, -1);
+                EXPECT_EQ(metadata->localRpcMeta().sockfd, -1);
+                EXPECT_EQ(metadata->sendProbe(local->name), 0);
+            }
+            EXPECT_EQ(metadata->rePublishRpcMetaEntry(name), 0);
+            if (mode != "p2p") {
+                EXPECT_FALSE(server.value("mooncake/rpc_meta/" + name).empty());
+            }
+            if (mode == "legacy") {
+                EXPECT_EQ(server.value(key), original);
+            }
+            EXPECT_EQ(server.rpc_deletes, 0);
+        }
+        EXPECT_EQ(rpcSocketInode(rpc_port), 0);
+        EXPECT_EQ(rpcSocketInode(data_port), 0);
+        EXPECT_EQ(server.rpc_puts, mode == "p2p" ? 0 : 4);
+        EXPECT_EQ(server.rpc_deletes, mode == "p2p" ? 0 : 1);
+        EXPECT_EQ(server.value("mooncake/rpc_meta/" + name),
+                  mode == "p2p" ? original : "");
+        unsetenv("MC_LEGACY_RPC_PORT_BINDING");
+    }
+#else
+    GTEST_SKIP() << "requires HTTP and TCP";
+#endif
+}
+
+TEST_F(TransferMetadataRpcOwnershipTest,
+       RepeatedDaemonStartConsumesNewReservation) {
+    int listener = -1;
+    const uint16_t port = findAvailableTcpPort(listener);
+    ASSERT_NE(port, 0);
+    int replacement = -1;
+    {
+        TransferMetadata metadata(P2PHANDSHAKE);
+        TransferMetadata::RpcMetaDesc desc;
+        desc.ip_or_host_name = "127.0.0.1";
+        desc.rpc_port = port;
+        desc.sockfd = listener;
+        ASSERT_EQ(metadata.addRpcMetaEntry("owner", desc), 0);
+        EXPECT_EQ(desc.sockfd, -1);
+        EXPECT_EQ(metadata.localRpcMeta().sockfd, -1);
+        EXPECT_EQ(metadata.startHandshakeDaemon(nullptr, port, listener), 0);
+        EXPECT_NE(fcntl(listener, F_GETFD), -1);
+        int unused = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(unused, 0);
+        EXPECT_EQ(metadata.startHandshakeDaemon(nullptr, port, unused), 0);
+        EXPECT_EQ(fcntl(unused, F_GETFD), -1);
+        replacement = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(replacement, 0);
+    }
+    EXPECT_EQ(fcntl(listener, F_GETFD), -1);
+    EXPECT_NE(fcntl(replacement, F_GETFD), -1);
+    close(replacement);
+}
+
+TEST_F(TransferMetadataRpcOwnershipTest,
+       DeferredReservationRepublishAndDestruction) {
+    auto storage = std::make_shared<RpcOwnershipStoragePlugin>();
+    storage->reject = false;
+    int fd = createRpcTestSocket(SOCK_STREAM);
+    ASSERT_GE(fd, 0);
+    {
+        TestableTransferMetadata metadata(storage);
+        TransferMetadata::RpcMetaDesc desc;
+        desc.ip_or_host_name = "127.0.0.1";
+        desc.rpc_port = 23456;
+        desc.sockfd = fd;
+        ASSERT_EQ(metadata.addRpcMetaEntry("owner", desc), 0);
+        EXPECT_EQ(desc.sockfd, -1);
+        struct stat identity{}, current{};
+        ASSERT_EQ(fstat(fd, &identity), 0);
+        auto cached = metadata.localRpcMeta();
+        ASSERT_EQ(metadata.addRpcMetaEntry("owner", cached), 0);
+        EXPECT_EQ(cached.sockfd, -1);
+        EXPECT_EQ(metadata.localRpcMeta().sockfd, fd);
+        ASSERT_EQ(fstat(fd, &current), 0);
+        EXPECT_EQ(current.st_ino, identity.st_ino);
+        EXPECT_EQ(current.st_dev, identity.st_dev);
+        EXPECT_EQ(metadata.removeRpcMetaEntry("owner"), 0);
+        EXPECT_EQ(storage->deletes, 1);
+    }
+    EXPECT_EQ(fcntl(fd, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+}
+
+}  // namespace
+
+class TransferMetadataStaleSegmentInvalidationTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        google::InitGoogleLogging(
+            "TransferMetadataStaleSegmentInvalidationTest");
+        FLAGS_logtostderr = 1;
+    }
+    void TearDown() override { google::ShutdownGoogleLogging(); }
+
+    // Publish a remote rdma segment to the fake backend and cache it locally
+    // (as a non-local id), returning the cached descriptor so callers can
+    // assert on cache state.
+    std::shared_ptr<TransferMetadata::SegmentDesc> seedRemoteSegment(
+        TransferMetadata &client, const std::string &name) {
+        auto desc = makeRdmaSegmentDesc(name, 0x1000);
+        EXPECT_EQ(client.updateSegmentDesc(name, *desc), 0);
+        EXPECT_NE(client.getSegmentID(name),
+                  static_cast<TransferMetadata::SegmentID>(-1));
+        return client.getSegmentDescByName(name);
+    }
+};
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshRequiresCachedRemoteButLegacySyncDoesNot) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    ASSERT_EQ(
+        client.updateSegmentDesc("peer", *makeRdmaSegmentDesc("peer", 0x1000)),
+        0);
+    EXPECT_NE(client.refreshCachedSegment(""), 0);
+    EXPECT_NE(client.refreshCachedSegment("peer"), 0);
+    // openSegmentNoCache calls sync before its first lookup. Keep that
+    // contract.
+    EXPECT_EQ(client.syncSegmentCache("peer"), 0);
+    ASSERT_TRUE(client.getSegmentDescByName("peer"));
+    EXPECT_EQ(client.refreshCachedSegment("peer"), 0);
+    EXPECT_EQ(client.syncSegmentCache(""), 0);
+}
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshAcceptsUnchangedAndRetainsOldReferences) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    auto old = seedRemoteSegment(client, "peer");
+    ASSERT_TRUE(old);
+    ASSERT_EQ(client.refreshCachedSegment("peer"), 0);
+    ASSERT_EQ(
+        client.updateSegmentDesc("peer", *makeRdmaSegmentDesc("peer", 0x2000)),
+        0);
+    ASSERT_EQ(client.refreshCachedSegment("peer"), 0);
+    EXPECT_EQ(client.getSegmentDescByName("peer")->buffers.front().addr,
+              0x2000);
+    EXPECT_EQ(old->buffers.front().addr, 0x1000);
+}
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshRejectsUnavailableAndMissingMetadata) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    auto old = seedRemoteSegment(client, "peer");
+    ASSERT_TRUE(old);
+    plugin->failNext("mooncake/ram/peer", 1);
+    EXPECT_NE(client.refreshCachedSegment("peer"), 0);
+    EXPECT_EQ(client.getSegmentDescByName("peer"), old);
+    EXPECT_EQ(client.refreshCachedSegment("peer"), 0);
+    plugin->drop("mooncake/ram/peer");
+    EXPECT_NE(client.refreshCachedSegment("peer"), 0);
+    // All-cache refresh remains best effort even with missing metadata.
+    EXPECT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_EQ(old->buffers.front().addr, 0x1000);
+}
+
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       StrictRefreshRejectsRollbackAndSameVersionConflict) {
+    ScopedMetadataRefreshConfig restore(0, true);
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+    auto old = seedRemoteSegment(client, "peer");
+    ASSERT_TRUE(old);
+    Json::Value original;
+    ASSERT_TRUE(plugin->get("mooncake/ram/peer", original));
+    auto stale = original;
+    stale["metadata_version"] = Json::UInt64(old->metadata_version - 1);
+    plugin->set("mooncake/ram/peer", stale);
+    EXPECT_NE(client.refreshCachedSegment("peer"), 0);
+    EXPECT_EQ(client.syncSegmentCache("peer"), 0);
+    auto conflict = original;
+    conflict["buffers"][0]["addr"] = Json::UInt64(0x2000);
+    plugin->set("mooncake/ram/peer", conflict);
+    EXPECT_NE(client.refreshCachedSegment("peer"), 0);
+    EXPECT_EQ(client.syncSegmentCache("peer"), 0);
+    EXPECT_EQ(client.getSegmentDescByName("peer"), old);
+    original["metadata_version"] = Json::UInt64(old->metadata_version + 1);
+    plugin->set("mooncake/ram/peer", original);
+    EXPECT_EQ(client.refreshCachedSegment("peer"), 0);
+    EXPECT_EQ(client.getSegmentDescByName("peer")->metadata_version,
+              old->metadata_version + 1);
+}
+
+// Red on master / green on branch: a cached remote segment whose backend key
+// is removed (peer unmount) is invalidated only after the consecutive-failure
+// streak reaches the threshold -- not on the first failure. On master there
+// is no invalidation branch, so the stale entry is never erased and the final
+// expectation fails.
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       ErasesStaleEntryAfterConsecutiveFailures) {
+    // No background refresh thread (interval == 0) with the cache-hit fast path
+    // on (metacache == true): getSegmentDescByName reflects the local cache,
+    // and we drive syncSegmentCache explicitly to count failures precisely.
+    ScopedMetadataRefreshConfig restore(0, true);
+
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+
+    const std::string name = "B";
+    ASSERT_TRUE(seedRemoteSegment(client, name));
+
+    // Peer B unmounts: the master removes mooncake/ram/B; every get() fails.
+    plugin->drop("mooncake/ram/B");
+
+    // First failed sync: streak is 1, below the threshold -> retain the entry,
+    // guarding against a single transient blip purging the whole cache.
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_NE(client.getSegmentDescByName(name), nullptr);
+
+    // Second consecutive failed sync: streak reaches the threshold -> the
+    // stale cached entry is invalidated. Red-on-master: master never erases,
+    // so getSegmentDescByName keeps returning the cached descriptor.
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_EQ(client.getSegmentDescByName(name), nullptr);
+}
+
+// Transient-failure guard: a segment that fails once and then succeeds on the
+// next cycle must NOT be invalidated -- the successful fetch resets its
+// streak. Guards against an erase-on-first-failure regression.
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       TransientFailureIsRetained) {
+    ScopedMetadataRefreshConfig restore(0, true);
+
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+
+    const std::string name = "C";
+    ASSERT_TRUE(seedRemoteSegment(client, name));
+
+    // One transient get() failure: the key still lives in the backend, so the
+    // segment is genuinely alive and must not count toward removal.
+    plugin->failNext("mooncake/ram/C", 1);
+
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_NE(client.getSegmentDescByName(name), nullptr);
+
+    // Next cycle the blip clears: get() succeeds again, the streak resets to
+    // zero, and the cached entry survives.
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_NE(client.getSegmentDescByName(name), nullptr);
+}
+
+// Backend-outage guard: a sustained transient failure (kUnavailable) must NOT
+// advance the invalidation streak, so the cached entry survives even after
+// many consecutive sync cycles -- only an authoritative key removal
+// (kNotFound) can invalidate. Guards against a metadata-service outage
+// purging the entire live cache.
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       BackendOutageDoesNotInvalidateCache) {
+    ScopedMetadataRefreshConfig restore(0, true);
+
+    auto plugin = std::make_shared<FakeMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+
+    const std::string name = "D";
+    ASSERT_TRUE(seedRemoteSegment(client, name));
+
+    // Sustained backend outage: every get() fails for 5 sync cycles (well
+    // past the invalidation threshold of 2), but the key still lives in
+    // the backend -- this is kUnavailable, not kNotFound.
+    plugin->failNext("mooncake/ram/D", 5);
+
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(client.syncSegmentCache(""), 0);
+        EXPECT_NE(client.getSegmentDescByName(name), nullptr)
+            << "entry purged after " << (i + 1) << " transient failures";
+    }
+
+    // Outage clears: get() succeeds again, the entry was never invalidated.
+    ASSERT_EQ(client.syncSegmentCache(""), 0);
+    EXPECT_NE(client.getSegmentDescByName(name), nullptr);
+}
+
+// Default-mapping guard: a backend that only implements the legacy bool
+// get() (no getWithStatus() override) inherits the default mapping, which
+// must fail closed -- an ambiguous false is kUnavailable, never kNotFound --
+// so a sustained failure cannot purge the cached entry. Guards against the
+// default treating an opaque backend failure as an authoritative removal.
+TEST_F(TransferMetadataStaleSegmentInvalidationTest,
+       DefaultPluginMappingFailsClosed) {
+    ScopedMetadataRefreshConfig restore(0, true);
+
+    auto plugin = std::make_shared<OpaqueMetadataStoragePlugin>();
+    TestableTransferMetadata client(plugin);
+
+    const std::string name = "E";
+    ASSERT_TRUE(seedRemoteSegment(client, name));
+
+    // Sustained failures through the inherited default path: 5 sync cycles
+    // of get() == false with no way to prove the key is gone.
+    plugin->failNext("mooncake/ram/E", 5);
+
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(client.syncSegmentCache(""), 0);
+        EXPECT_NE(client.getSegmentDescByName(name), nullptr)
+            << "default mapping invalidated after " << (i + 1)
+            << " opaque failures";
+    }
+}
+
 }  // namespace mooncake
 
-int main(int argc, char** argv) {
+int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

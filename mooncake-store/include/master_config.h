@@ -3,13 +3,21 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include <glog/logging.h>
 
+#include "config/metrics_bootstrap_config.h"
+#include "config/offload_config.h"
 #include "config_helper.h"
+#include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
 
 namespace mooncake {
+
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND = 64;
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND = 1ULL
+                                                                         << 30;
 
 struct ClientLivenessConfigSource {
     std::optional<int64_t> active_ttl_sec;
@@ -92,11 +100,10 @@ inline std::string ResolveConfiguredHABackendConnstring(
 
 // The configuration for the master server
 struct MasterConfig {
-    bool enable_metric_reporting;
-    uint32_t metrics_port;
-    std::string metrics_host;
+    MetricsBootstrapConfig metrics;
     uint32_t rpc_port;
     uint32_t rpc_thread_num;
+    uint32_t handler_worker_thread_num;
     std::string rpc_address;
     std::string rpc_interface;
     int32_t rpc_conn_timeout_seconds;
@@ -105,9 +112,15 @@ struct MasterConfig {
     uint64_t default_kv_lease_ttl;
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
+    double tenant_eviction_high_watermark_ratio;
+    uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     double nof_eviction_ratio;
     double nof_eviction_high_watermark_ratio;
     int64_t client_active_ttl_sec;
@@ -120,14 +133,23 @@ struct MasterConfig {
     bool enable_offload;
     std::string ha_backend_type;
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
+    int64_t ha_leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
     std::string etcd_endpoints;
+    int32_t etcd_max_send_message_bytes = 2 * 1024 * 1024;
 
     // OpLog store configuration
     bool enable_oplog = false;
+    bool weight_management_oplog_capability_confirmed = false;
+    uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
 
     std::string cluster_id;
@@ -160,24 +182,15 @@ struct MasterConfig {
     std::string tenant_quota_connector_type = "file";
     std::string tenant_quota_connector_uri;
 
-    bool enable_snapshot_restore;
-    bool enable_snapshot;
-    std::string snapshot_backup_dir;
     uint64_t snapshot_interval_seconds;
-    uint64_t snapshot_child_timeout_seconds;
-    uint32_t snapshot_retention_count;
 
     // Snapshot object store type: "local" or "s3", required when
-    // snapshot or restore is enabled
+    // batch OpLog snapshot is enabled
     std::string snapshot_object_store_type;
-
-    // Snapshot catalog store type: ""/"embedded" or "redis". Empty keeps the
-    // embedded catalog behavior. "payload" remains a deprecated alias.
-    std::string snapshot_catalog_store_type;
-
-    // Optional connection string for snapshot catalog store. When empty, the
-    // implementation may fall back to a backend-specific default.
-    std::string snapshot_catalog_store_connstring;
+    // KIND=CONTROL list. Empty leaves every KV cache kind on NORMAL eviction.
+    // Kinds: UNSPECIFIED, FULL, SWA, DSA, INDEXER, MLA, MAMBA, LINEAR.
+    // Controls: NORMAL, DEFER, PROTECT.
+    std::string kv_cache_kind_evict;
 
     // Task manager configuration
     uint32_t max_total_finished_tasks;
@@ -233,8 +246,7 @@ struct MasterConfig {
 class MasterServiceSupervisorConfig {
    public:
     // no default values (required parameters) - using RequiredParam
-    RequiredParam<bool> enable_metric_reporting{"enable_metric_reporting"};
-    RequiredParam<int> metrics_port{"metrics_port"};
+    RequiredParam<MetricsBootstrapConfig> metrics{"metrics"};
     RequiredParam<int64_t> default_kv_lease_ttl{"default_kv_lease_ttl"};
     RequiredParam<int64_t> default_kv_soft_pin_ttl{"default_kv_soft_pin_ttl"};
     RequiredParam<bool> allow_evict_soft_pinned_objects{
@@ -258,21 +270,37 @@ class MasterServiceSupervisorConfig {
     RequiredParam<size_t> rpc_thread_num{"rpc_thread_num"};
 
     // Parameters with default values (optional parameters)
+    double tenant_eviction_high_watermark_ratio =
+        DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     std::string rpc_address = "0.0.0.0";
-    std::string metrics_host = "0.0.0.0";
     std::chrono::steady_clock::duration rpc_conn_timeout = std::chrono::seconds(
         0);  // Client connection timeout. 0 = no timeout (infinite)
     bool rpc_enable_tcp_no_delay = true;
+    // 0 = as many as rpc_thread_num.
+    uint32_t handler_worker_thread_num = 0;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
+    int64_t ha_leader_lease_ttl_sec = DEFAULT_MASTER_VIEW_LEASE_TTL_SEC;
     std::string etcd_endpoints = "0.0.0.0:2379";
     // OpLog store configuration
     bool enable_oplog = false;
+    bool weight_management_oplog_capability_confirmed = false;
+    uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     uint32_t batch_oplog_retry_timeout_sec = 180;
     std::string local_hostname = "0.0.0.0:50051";
     std::string cluster_id = DEFAULT_CLUSTER_ID;
@@ -297,16 +325,9 @@ class MasterServiceSupervisorConfig {
         DEFAULT_PROCESSING_TASK_TIMEOUT_SEC;  // 0 = no timeout(infinite)
     uint32_t max_retry_attempts = DEFAULT_MAX_RETRY_ATTEMPTS;
 
-    bool enable_snapshot_restore = false;
-    bool enable_snapshot = false;
-    std::string snapshot_backup_dir = DEFAULT_SNAPSHOT_BACKUP_DIR;
     uint64_t snapshot_interval_seconds = DEFAULT_SNAPSHOT_INTERVAL_SEC;
-    uint64_t snapshot_child_timeout_seconds =
-        DEFAULT_SNAPSHOT_CHILD_TIMEOUT_SEC;
-    uint32_t snapshot_retention_count = DEFAULT_SNAPSHOT_RETENTION_COUNT;
     std::string snapshot_object_store_type;
-    std::string snapshot_catalog_store_type;
-    std::string snapshot_catalog_store_connstring;
+    std::string kv_cache_kind_evict;
 
     std::string cxl_path = DEFAULT_CXL_PATH;
     size_t cxl_size = DEFAULT_CXL_SIZE;
@@ -352,16 +373,21 @@ class MasterServiceSupervisorConfig {
     // From MasterConfig
     MasterServiceSupervisorConfig(const MasterConfig& config) {
         // Set required parameters using RequiredParam
-        enable_metric_reporting = config.enable_metric_reporting;
-        metrics_port = static_cast<int>(config.metrics_port);
-        metrics_host = config.metrics_host;
+        metrics = config.metrics;
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
+        tenant_eviction_high_watermark_ratio =
+            config.tenant_eviction_high_watermark_ratio;
+        eviction_worker_threads = config.eviction_worker_threads;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -407,15 +433,27 @@ class MasterServiceSupervisorConfig {
         rpc_conn_timeout =
             std::chrono::seconds(config.rpc_conn_timeout_seconds);
         rpc_enable_tcp_no_delay = config.rpc_enable_tcp_no_delay;
+        handler_worker_thread_num = config.handler_worker_thread_num;
         ha_backend_type = config.ha_backend_type;
+        ha_leader_lease_ttl_sec = config.ha_leader_lease_ttl_sec;
         etcd_endpoints = config.etcd_endpoints;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring, etcd_endpoints);
         enable_oplog = config.enable_oplog;
+        weight_management_oplog_capability_confirmed =
+            config.weight_management_oplog_capability_confirmed;
+        weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         batch_oplog_retry_timeout_sec = config.batch_oplog_retry_timeout_sec;
         local_hostname = rpc_address + ":" + std::to_string(rpc_port);
         cluster_id = config.cluster_id;
@@ -459,16 +497,9 @@ class MasterServiceSupervisorConfig {
         tenant_quota_connector_type = config.tenant_quota_connector_type;
         tenant_quota_connector_uri = config.tenant_quota_connector_uri;
 
-        enable_snapshot_restore = config.enable_snapshot_restore;
-        enable_snapshot = config.enable_snapshot;
-        snapshot_backup_dir = config.snapshot_backup_dir;
         snapshot_interval_seconds = config.snapshot_interval_seconds;
-        snapshot_child_timeout_seconds = config.snapshot_child_timeout_seconds;
-        snapshot_retention_count = config.snapshot_retention_count;
         snapshot_object_store_type = config.snapshot_object_store_type;
-        snapshot_catalog_store_type = config.snapshot_catalog_store_type;
-        snapshot_catalog_store_connstring =
-            config.snapshot_catalog_store_connstring;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
         max_total_finished_tasks = config.max_total_finished_tasks;
         max_total_pending_tasks = config.max_total_pending_tasks;
         max_total_processing_tasks = config.max_total_processing_tasks;
@@ -490,11 +521,8 @@ class MasterServiceSupervisorConfig {
     // to avoid unexpected errors in the future.
     void validate() const {
         // Validate that all required parameters are set
-        if (!enable_metric_reporting.IsSet()) {
-            throw std::runtime_error("enable_metric_reporting is not set");
-        }
-        if (!metrics_port.IsSet()) {
-            throw std::runtime_error("metrics_port is not set");
+        if (!metrics.IsSet()) {
+            throw std::runtime_error("metrics is not set");
         }
         if (!default_kv_lease_ttl.IsSet()) {
             throw std::runtime_error("default_kv_lease_ttl is not set");
@@ -543,6 +571,15 @@ class MasterServiceSupervisorConfig {
         if (!rpc_thread_num.IsSet()) {
             throw std::runtime_error("rpc_thread_num is not set");
         }
+        OffloadConfig{
+            .enable_offload =
+                enable_offload.IsSet() ? bool(enable_offload) : false,
+            .offload_on_evict = offload_on_evict,
+            .offload_force_evict = offload_force_evict,
+            .offloading_queue_limit = offloading_queue_limit,
+            .offload_cap_ratio = offload_cap_ratio,
+        }
+            .Validate();
     }
 };
 
@@ -554,6 +591,10 @@ class WrappedMasterServiceConfig {
     // Optional parameters (with default values)
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     bool enable_metric_reporting = true;
@@ -561,6 +602,9 @@ class WrappedMasterServiceConfig {
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
+    double tenant_eviction_high_watermark_ratio =
+        DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -600,12 +644,19 @@ class WrappedMasterServiceConfig {
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
     // OpLog store configuration
     bool enable_oplog = false;
+    bool weight_management_oplog_capability_confirmed = false;
+    uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
     std::string root_fs_dir = DEFAULT_ROOT_FS_DIR;
     int64_t global_file_segment_size = DEFAULT_GLOBAL_FILE_SEGMENT_SIZE;
@@ -620,16 +671,9 @@ class WrappedMasterServiceConfig {
     std::string tenant_quota_connector_type = "file";
     std::string tenant_quota_connector_uri;
 
-    bool enable_snapshot_restore = false;
-    bool enable_snapshot = false;
-    std::string snapshot_backup_dir = DEFAULT_SNAPSHOT_BACKUP_DIR;
     uint64_t snapshot_interval_seconds = DEFAULT_SNAPSHOT_INTERVAL_SEC;
-    uint64_t snapshot_child_timeout_seconds =
-        DEFAULT_SNAPSHOT_CHILD_TIMEOUT_SEC;
-    uint32_t snapshot_retention_count = DEFAULT_SNAPSHOT_RETENTION_COUNT;
     std::string snapshot_object_store_type;
-    std::string snapshot_catalog_store_type;
-    std::string snapshot_catalog_store_connstring;
+    std::string kv_cache_kind_evict;
     uint32_t max_total_finished_tasks = DEFAULT_MAX_TOTAL_FINISHED_TASKS;
     uint32_t max_total_pending_tasks = DEFAULT_MAX_TOTAL_PENDING_TASKS;
     uint32_t max_total_processing_tasks = DEFAULT_MAX_TOTAL_PROCESSING_TASKS;
@@ -653,12 +697,19 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
-        enable_metric_reporting = config.enable_metric_reporting;
-        http_port = static_cast<uint16_t>(config.metrics_port);
+        enable_metric_reporting = config.metrics.enabled;
+        http_port = static_cast<uint16_t>(config.metrics.port);
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
+        tenant_eviction_high_watermark_ratio =
+            config.tenant_eviction_high_watermark_ratio;
+        eviction_worker_threads = config.eviction_worker_threads;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -699,14 +750,24 @@ class WrappedMasterServiceConfig {
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring,
             config.etcd_endpoints);
         enable_oplog = config.enable_oplog;
+        weight_management_oplog_capability_confirmed =
+            config.weight_management_oplog_capability_confirmed;
+        weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -748,16 +809,9 @@ class WrappedMasterServiceConfig {
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
 
-        enable_snapshot_restore = config.enable_snapshot_restore;
-        enable_snapshot = config.enable_snapshot;
-        snapshot_backup_dir = config.snapshot_backup_dir;
         snapshot_interval_seconds = config.snapshot_interval_seconds;
-        snapshot_child_timeout_seconds = config.snapshot_child_timeout_seconds;
-        snapshot_retention_count = config.snapshot_retention_count;
         snapshot_object_store_type = config.snapshot_object_store_type;
-        snapshot_catalog_store_type = config.snapshot_catalog_store_type;
-        snapshot_catalog_store_connstring =
-            config.snapshot_catalog_store_connstring;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
         max_total_finished_tasks = config.max_total_finished_tasks;
         max_total_pending_tasks = config.max_total_pending_tasks;
         max_total_processing_tasks = config.max_total_processing_tasks;
@@ -773,18 +827,27 @@ class WrappedMasterServiceConfig {
     WrappedMasterServiceConfig(const MasterServiceSupervisorConfig& config,
                                ViewVersionId view_version_param)
         : WrappedMasterServiceConfig() {
+        const auto metrics = config.metrics.Get();
+
         // Set required parameters using assignment operator
         default_kv_lease_ttl = config.default_kv_lease_ttl;
 
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
-        enable_metric_reporting = config.enable_metric_reporting;
-        http_port = static_cast<uint16_t>(config.metrics_port);
+        enable_metric_reporting = metrics.enabled;
+        http_port = static_cast<uint16_t>(metrics.port);
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
+        tenant_eviction_high_watermark_ratio =
+            config.tenant_eviction_high_watermark_ratio;
+        eviction_worker_threads = config.eviction_worker_threads;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -826,14 +889,24 @@ class WrappedMasterServiceConfig {
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = ResolveConfiguredHABackendConnstring(
             ha_backend_type, config.ha_backend_connstring,
             config.etcd_endpoints);
         enable_oplog = config.enable_oplog;
+        weight_management_oplog_capability_confirmed =
+            config.weight_management_oplog_capability_confirmed;
+        weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -847,16 +920,9 @@ class WrappedMasterServiceConfig {
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
 
-        enable_snapshot = config.enable_snapshot;
-        enable_snapshot_restore = config.enable_snapshot_restore;
-        snapshot_backup_dir = config.snapshot_backup_dir;
         snapshot_interval_seconds = config.snapshot_interval_seconds;
-        snapshot_child_timeout_seconds = config.snapshot_child_timeout_seconds;
-        snapshot_retention_count = config.snapshot_retention_count;
         snapshot_object_store_type = config.snapshot_object_store_type;
-        snapshot_catalog_store_type = config.snapshot_catalog_store_type;
-        snapshot_catalog_store_connstring =
-            config.snapshot_catalog_store_connstring;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
         max_total_finished_tasks = config.max_total_finished_tasks;
         max_total_pending_tasks = config.max_total_pending_tasks;
         max_total_processing_tasks = config.max_total_processing_tasks;
@@ -879,11 +945,18 @@ class MasterServiceConfigBuilder {
     uint64_t default_kv_lease_ttl_ = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl_ = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl_ = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round_ =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round_ =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects_ =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio_ = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio_ =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
+    double tenant_eviction_high_watermark_ratio_ =
+        DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t eviction_worker_threads_ = DEFAULT_EVICTION_WORKER_THREADS;
     double nof_eviction_ratio_ = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio_ =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -900,12 +973,21 @@ class MasterServiceConfigBuilder {
     bool enable_offload_ = false;
     std::string ha_backend_type_ = "etcd";
     std::string ha_backend_connstring_;
+    uint32_t ha_redis_expected_replicas_per_shard_ = 0;
     // OpLog store configuration
     bool enable_oplog_ = false;
+    bool weight_management_oplog_capability_confirmed_ = false;
+    uint64_t weight_import_idle_timeout_ms_ = 5 * 60 * 1000;
     bool enable_oplog_snapshot_ = false;
     uint64_t snapshot_chunk_object_count_ = 1000000;
+    uint64_t oplog_prune_chunk_batch_count_ = 10;
+    uint64_t oplog_prune_max_batches_per_second_ = 50;
     int oplog_poll_interval_ms_ = 1000;
     uint32_t oplog_batch_max_entries_ = 1024;
+    uint32_t oplog_standby_max_batches_per_poll_ =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
+    uint64_t restore_repair_durable_timeout_ms_ =
+        DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id_ = DEFAULT_CLUSTER_ID;
     std::string root_fs_dir_ = DEFAULT_ROOT_FS_DIR;
     int64_t global_file_segment_size_ = DEFAULT_GLOBAL_FILE_SEGMENT_SIZE;
@@ -919,16 +1001,9 @@ class MasterServiceConfigBuilder {
     std::string tenant_quota_connector_uri_;
     uint64_t put_start_discard_timeout_sec_ = DEFAULT_PUT_START_DISCARD_TIMEOUT;
     uint64_t put_start_release_timeout_sec_ = DEFAULT_PUT_START_RELEASE_TIMEOUT;
-    bool enable_snapshot_restore_ = false;
-    bool enable_snapshot_ = false;
-    std::string snapshot_backup_dir_ = DEFAULT_SNAPSHOT_BACKUP_DIR;
     uint64_t snapshot_interval_seconds_ = DEFAULT_SNAPSHOT_INTERVAL_SEC;
-    uint64_t snapshot_child_timeout_seconds_ =
-        DEFAULT_SNAPSHOT_CHILD_TIMEOUT_SEC;
-    uint32_t snapshot_retention_count_ = DEFAULT_SNAPSHOT_RETENTION_COUNT;
     std::string snapshot_object_store_type_;
-    std::string snapshot_catalog_store_type_;
-    std::string snapshot_catalog_store_connstring_;
+    std::string kv_cache_kind_evict_;
     uint32_t max_total_finished_tasks_ = DEFAULT_MAX_TOTAL_FINISHED_TASKS;
     uint32_t max_total_pending_tasks_ = DEFAULT_MAX_TOTAL_PENDING_TASKS;
     uint32_t max_total_processing_tasks_ = DEFAULT_MAX_TOTAL_PROCESSING_TASKS;
@@ -958,9 +1033,26 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_weight_migration_max_members_per_round(
+        uint64_t max_members) {
+        weight_migration_max_members_per_round_ = max_members;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_migration_max_bytes_per_round(
+        uint64_t max_bytes) {
+        weight_migration_max_bytes_per_round_ = max_bytes;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_allow_evict_soft_pinned_objects(
         bool allow) {
         allow_evict_soft_pinned_objects_ = allow;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_kv_cache_kind_evict(std::string policy) {
+        kv_cache_kind_evict_ = std::move(policy);
         return *this;
     }
 
@@ -972,6 +1064,17 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_eviction_high_watermark_ratio(
         double ratio) {
         eviction_high_watermark_ratio_ = ratio;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_tenant_eviction_high_watermark_ratio(
+        double ratio) {
+        tenant_eviction_high_watermark_ratio_ = ratio;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_eviction_worker_threads(uint32_t threads) {
+        eviction_worker_threads_ = threads;
         return *this;
     }
 
@@ -1041,14 +1144,32 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_ha_redis_expected_replicas_per_shard(
+        uint32_t replicas) {
+        ha_redis_expected_replicas_per_shard_ = replicas;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_ha_backend_connstring(
         const std::string& connstring) {
         ha_backend_connstring_ = connstring;
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_weight_import_idle_timeout_ms(
+        uint64_t timeout_ms) {
+        weight_import_idle_timeout_ms_ = timeout_ms;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_enable_oplog(bool enable) {
         enable_oplog_ = enable;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder&
+    set_weight_management_oplog_capability_confirmed(bool confirmed) {
+        weight_management_oplog_capability_confirmed_ = confirmed;
         return *this;
     }
 
@@ -1063,6 +1184,18 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_oplog_prune_chunk_batch_count(
+        uint64_t count) {
+        oplog_prune_chunk_batch_count_ = count;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_oplog_prune_max_batches_per_second(
+        uint64_t rate) {
+        oplog_prune_max_batches_per_second_ = rate;
+        return *this;
+    }
+
     MasterServiceConfigBuilder& set_oplog_poll_interval_ms(int interval_ms) {
         oplog_poll_interval_ms_ = interval_ms;
         return *this;
@@ -1070,6 +1203,18 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_oplog_batch_max_entries(uint32_t entries) {
         oplog_batch_max_entries_ = entries;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_oplog_standby_max_batches_per_poll(
+        uint32_t batches) {
+        oplog_standby_max_batches_per_poll_ = batches;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_restore_repair_durable_timeout_ms(
+        uint64_t timeout_ms) {
+        restore_repair_durable_timeout_ms_ = timeout_ms;
         return *this;
     }
 
@@ -1130,36 +1275,9 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
-    MasterServiceConfigBuilder& set_enable_snapshot_restore(bool enable) {
-        enable_snapshot_restore_ = enable;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_enable_snapshot(bool enable) {
-        enable_snapshot_ = enable;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_backup_dir(
-        const std::string& dir) {
-        snapshot_backup_dir_ = dir;
-        return *this;
-    }
-
     MasterServiceConfigBuilder& set_snapshot_interval_seconds(
         uint64_t seconds) {
         snapshot_interval_seconds_ = seconds;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_child_timeout_seconds(
-        uint64_t seconds) {
-        snapshot_child_timeout_seconds_ = seconds;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_retention_count(uint32_t count) {
-        snapshot_retention_count_ = count;
         return *this;
     }
 
@@ -1167,39 +1285,6 @@ class MasterServiceConfigBuilder {
         const std::string& type) {
         snapshot_object_store_type_ = type;
         return *this;
-    }
-
-    // Deprecated compatibility shims for older tests and call sites.
-    MasterServiceConfigBuilder& set_snapshot_payload_store_type(
-        const std::string& type) {
-        return set_snapshot_object_store_type(type);
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_payload_backend_type(
-        const std::string& type) {
-        return set_snapshot_object_store_type(type);
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_catalog_store_type(
-        const std::string& type) {
-        snapshot_catalog_store_type_ = type;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_catalog_backend_type(
-        const std::string& type) {
-        return set_snapshot_catalog_store_type(type);
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_catalog_store_connstring(
-        const std::string& connstring) {
-        snapshot_catalog_store_connstring_ = connstring;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_snapshot_catalog_backend_connstring(
-        const std::string& connstring) {
-        return set_snapshot_catalog_store_connstring(connstring);
     }
 
     MasterServiceConfigBuilder& set_max_total_finished_tasks(
@@ -1266,14 +1351,25 @@ struct TaskManagerConfig {
 
 class MasterServiceConfig {
    public:
+    // Parallel eviction workers. Callbacks that do not support concurrent
+    // execution stay serial. Default 0 = ceil(filed keys / 16M), clamped
+    // to [1, 64] each round; explicit counts [1, 64] override automatic sizing.
+    // Set from the master's -eviction_worker_threads flag or config key.
+    uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    uint64_t weight_migration_max_members_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
+    uint64_t weight_migration_max_bytes_per_round =
+        DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
+    double tenant_eviction_high_watermark_ratio =
+        DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -1288,11 +1384,7 @@ class MasterServiceConfig {
     uint32_t nof_heartbeat_failures_threshold =
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha = false;
-    bool enable_offload = false;
-    bool offload_on_evict = false;
-    bool offload_force_evict = false;
-    size_t offloading_queue_limit = 50000;
-    double offload_cap_ratio = 0.5;
+    OffloadConfig offload_config;
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1315,12 +1407,21 @@ class MasterServiceConfig {
     uint32_t kv_events_queue_capacity = 65536;
     std::string ha_backend_type = "etcd";
     std::string ha_backend_connstring;
+    uint32_t ha_redis_expected_replicas_per_shard = 0;
     // OpLog store configuration
     bool enable_oplog = false;
+    bool weight_management_oplog_capability_confirmed = false;
+    uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    uint64_t oplog_prune_chunk_batch_count = 10;
+    uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
+    uint32_t oplog_standby_max_batches_per_poll =
+        kDefaultOpLogStandbyMaxBatchesPerPoll;
+    uint64_t restore_repair_durable_timeout_ms =
+        DEFAULT_RESTORE_REPAIR_DURABLE_TIMEOUT_MS;
     std::string cluster_id = DEFAULT_CLUSTER_ID;
     std::string root_fs_dir = DEFAULT_ROOT_FS_DIR;
     int64_t global_file_segment_size = DEFAULT_GLOBAL_FILE_SEGMENT_SIZE;
@@ -1335,16 +1436,9 @@ class MasterServiceConfig {
     std::string tenant_quota_connector_type = "file";
     std::string tenant_quota_connector_uri;
 
-    bool enable_snapshot_restore = false;
-    bool enable_snapshot = false;
-    std::string snapshot_backup_dir = DEFAULT_SNAPSHOT_BACKUP_DIR;
     uint64_t snapshot_interval_seconds = DEFAULT_SNAPSHOT_INTERVAL_SEC;
-    uint64_t snapshot_child_timeout_seconds =
-        DEFAULT_SNAPSHOT_CHILD_TIMEOUT_SEC;
-    uint32_t snapshot_retention_count = DEFAULT_SNAPSHOT_RETENTION_COUNT;
     std::string snapshot_object_store_type;
-    std::string snapshot_catalog_store_type;
-    std::string snapshot_catalog_store_connstring;
+    std::string kv_cache_kind_evict;
     TaskManagerConfig task_manager_config = {
         .max_total_finished_tasks = DEFAULT_MAX_TOTAL_FINISHED_TASKS,
         .max_total_pending_tasks = DEFAULT_MAX_TOTAL_PENDING_TASKS,
@@ -1366,10 +1460,17 @@ class MasterServiceConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        weight_migration_max_members_per_round =
+            config.weight_migration_max_members_per_round;
+        weight_migration_max_bytes_per_round =
+            config.weight_migration_max_bytes_per_round;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
+        tenant_eviction_high_watermark_ratio =
+            config.tenant_eviction_high_watermark_ratio;
+        eviction_worker_threads = config.eviction_worker_threads;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -1381,11 +1482,11 @@ class MasterServiceConfig {
         nof_heartbeat_failures_threshold =
             config.nof_heartbeat_failures_threshold;
         enable_ha = config.enable_ha;
-        enable_offload = config.enable_offload;
-        offload_on_evict = config.offload_on_evict;
-        offload_force_evict = config.offload_force_evict;
-        offloading_queue_limit = config.offloading_queue_limit;
-        offload_cap_ratio = config.offload_cap_ratio;
+        offload_config.enable_offload = config.enable_offload;
+        offload_config.offload_on_evict = config.offload_on_evict;
+        offload_config.offload_force_evict = config.offload_force_evict;
+        offload_config.offloading_queue_limit = config.offloading_queue_limit;
+        offload_config.offload_cap_ratio = config.offload_cap_ratio;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;
@@ -1410,12 +1511,22 @@ class MasterServiceConfig {
         kv_events_emit_object_key = config.kv_events_emit_object_key;
         kv_events_queue_capacity = config.kv_events_queue_capacity;
         ha_backend_type = config.ha_backend_type;
+        ha_redis_expected_replicas_per_shard =
+            config.ha_redis_expected_replicas_per_shard;
         ha_backend_connstring = config.ha_backend_connstring;
         enable_oplog = config.enable_oplog;
+        weight_management_oplog_capability_confirmed =
+            config.weight_management_oplog_capability_confirmed;
+        weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
+        oplog_prune_max_batches_per_second =
+            config.oplog_prune_max_batches_per_second;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
+        oplog_standby_max_batches_per_poll =
+            config.oplog_standby_max_batches_per_poll;
         cluster_id = config.cluster_id;
         root_fs_dir = config.root_fs_dir;
         global_file_segment_size = config.global_file_segment_size;
@@ -1430,16 +1541,9 @@ class MasterServiceConfig {
         put_start_discard_timeout_sec = config.put_start_discard_timeout_sec;
         put_start_release_timeout_sec = config.put_start_release_timeout_sec;
 
-        enable_snapshot_restore = config.enable_snapshot_restore;
-        enable_snapshot = config.enable_snapshot;
-        snapshot_backup_dir = config.snapshot_backup_dir;
         snapshot_interval_seconds = config.snapshot_interval_seconds;
-        snapshot_child_timeout_seconds = config.snapshot_child_timeout_seconds;
-        snapshot_retention_count = config.snapshot_retention_count;
         snapshot_object_store_type = config.snapshot_object_store_type;
-        snapshot_catalog_store_type = config.snapshot_catalog_store_type;
-        snapshot_catalog_store_connstring =
-            config.snapshot_catalog_store_connstring;
+        kv_cache_kind_evict = config.kv_cache_kind_evict;
 
         task_manager_config.max_total_finished_tasks =
             config.max_total_finished_tasks;
@@ -1456,6 +1560,8 @@ class MasterServiceConfig {
         cxl_size = config.cxl_size;
         enable_cxl = config.enable_cxl;
     }
+
+    void Validate() const { offload_config.Validate(); }
 
     // Static factory method to create a builder
     static MasterServiceConfigBuilder builder();
@@ -1474,9 +1580,16 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;
+    config.weight_migration_max_members_per_round =
+        weight_migration_max_members_per_round_;
+    config.weight_migration_max_bytes_per_round =
+        weight_migration_max_bytes_per_round_;
     config.allow_evict_soft_pinned_objects = allow_evict_soft_pinned_objects_;
     config.eviction_ratio = eviction_ratio_;
     config.eviction_high_watermark_ratio = eviction_high_watermark_ratio_;
+    config.tenant_eviction_high_watermark_ratio =
+        tenant_eviction_high_watermark_ratio_;
+    config.eviction_worker_threads = eviction_worker_threads_;
     config.nof_eviction_ratio = nof_eviction_ratio_;
     config.nof_eviction_high_watermark_ratio =
         nof_eviction_high_watermark_ratio_;
@@ -1487,14 +1600,26 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.nof_heartbeat_probe_timeout_ms = nof_heartbeat_probe_timeout_ms_;
     config.nof_heartbeat_failures_threshold = nof_heartbeat_failures_threshold_;
     config.enable_ha = enable_ha_;
-    config.enable_offload = enable_offload_;
+    config.offload_config.enable_offload = enable_offload_;
     config.ha_backend_type = ha_backend_type_;
     config.ha_backend_connstring = ha_backend_connstring_;
+    config.ha_redis_expected_replicas_per_shard =
+        ha_redis_expected_replicas_per_shard_;
     config.enable_oplog = enable_oplog_;
+    config.weight_management_oplog_capability_confirmed =
+        weight_management_oplog_capability_confirmed_;
+    config.weight_import_idle_timeout_ms = weight_import_idle_timeout_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
+    config.oplog_prune_chunk_batch_count = oplog_prune_chunk_batch_count_;
+    config.oplog_prune_max_batches_per_second =
+        oplog_prune_max_batches_per_second_;
     config.oplog_poll_interval_ms = oplog_poll_interval_ms_;
     config.oplog_batch_max_entries = oplog_batch_max_entries_;
+    config.oplog_standby_max_batches_per_poll =
+        oplog_standby_max_batches_per_poll_;
+    config.restore_repair_durable_timeout_ms =
+        restore_repair_durable_timeout_ms_;
     config.cluster_id = cluster_id_;
     config.root_fs_dir = root_fs_dir_;
     config.global_file_segment_size = global_file_segment_size_;
@@ -1507,16 +1632,9 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.enable_multi_tenants = enable_multi_tenants_;
     config.tenant_quota_connector_type = tenant_quota_connector_type_;
     config.tenant_quota_connector_uri = tenant_quota_connector_uri_;
-    config.enable_snapshot_restore = enable_snapshot_restore_;
-    config.enable_snapshot = enable_snapshot_;
-    config.snapshot_backup_dir = snapshot_backup_dir_;
     config.snapshot_interval_seconds = snapshot_interval_seconds_;
-    config.snapshot_child_timeout_seconds = snapshot_child_timeout_seconds_;
-    config.snapshot_retention_count = snapshot_retention_count_;
     config.snapshot_object_store_type = snapshot_object_store_type_;
-    config.snapshot_catalog_store_type = snapshot_catalog_store_type_;
-    config.snapshot_catalog_store_connstring =
-        snapshot_catalog_store_connstring_;
+    config.kv_cache_kind_evict = kv_cache_kind_evict_;
     config.task_manager_config.max_total_finished_tasks =
         max_total_finished_tasks_;
     config.task_manager_config.max_total_pending_tasks =
@@ -1553,6 +1671,8 @@ struct InProcMasterConfig {
     std::optional<std::string> root_fs_dir;
     std::optional<bool> enable_disk_eviction;
     std::optional<uint64_t> quota_bytes;
+    std::optional<bool> enable_multi_tenants;
+    std::optional<std::string> tenant_quota_connector_uri;
 };
 
 // Builder class for InProcMasterConfig
@@ -1570,6 +1690,8 @@ class InProcMasterConfigBuilder {
     std::optional<std::string> root_fs_dir_ = std::nullopt;
     std::optional<bool> enable_disk_eviction_ = std::nullopt;
     std::optional<uint64_t> quota_bytes_ = std::nullopt;
+    std::optional<bool> enable_multi_tenants_ = std::nullopt;
+    std::optional<std::string> tenant_quota_connector_uri_ = std::nullopt;
 
    public:
     InProcMasterConfigBuilder() = default;
@@ -1638,6 +1760,17 @@ class InProcMasterConfigBuilder {
         return *this;
     }
 
+    InProcMasterConfigBuilder& set_enable_multi_tenants(bool enable) {
+        enable_multi_tenants_ = enable;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_tenant_quota_connector_uri(
+        const std::string& uri) {
+        tenant_quota_connector_uri_ = uri;
+        return *this;
+    }
+
     InProcMasterConfig build() const;
 };
 
@@ -1656,6 +1789,8 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.root_fs_dir = root_fs_dir_;
     config.enable_disk_eviction = enable_disk_eviction_;
     config.quota_bytes = quota_bytes_;
+    config.enable_multi_tenants = enable_multi_tenants_;
+    config.tenant_quota_connector_uri = tenant_quota_connector_uri_;
     return config;
 }
 

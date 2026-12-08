@@ -16,7 +16,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace mooncake {
@@ -95,6 +97,8 @@ struct NcclDeviceContextAccess;
 }  // namespace detail
 
 class NcclDeviceTransportImpl;
+
+using NcclStatusCallback = std::function<bool(bool)>;
 
 // Opaque token for one collectively registered symmetric buffer. The token
 // does not own the allocation; deregister it before freeing the buffer.
@@ -204,10 +208,19 @@ class NcclTransport {
     // NCCL backend.
     virtual bool allRanksSucceeded(bool local_success) = 0;
     virtual NcclLsaTopology lsaTopology() const = 0;
+
+    // Failure path for an obsolete communicator generation. The caller must
+    // first ensure that no Mooncake kernel can still access its device context.
+    // Unlike shutdown(), an implementation may release it without healthy peer
+    // participation. The default preserves source compatibility for external
+    // transports that do not need a distinct local-abort path.
+    virtual int abort() { return shutdown(); }
 };
 
 // Create the CUDA-only NCCL LSA/GIN device transport.
 std::unique_ptr<NcclTransport> createNcclDeviceTransport();
+std::unique_ptr<NcclTransport> createNcclDeviceTransportWithStatusCallback(
+    std::weak_ptr<NcclStatusCallback> status_callback);
 
 }  // namespace device
 }  // namespace mooncake

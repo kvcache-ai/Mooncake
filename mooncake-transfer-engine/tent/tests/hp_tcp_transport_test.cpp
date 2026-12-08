@@ -6,6 +6,17 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
+// The bundled asio enables co_await on clang (and icpx, which is clang based)
+// only with the pre-C++20 coroutines TS, although it implements awaitable on
+// C++20 coroutines (ASIO_HAS_STD_COROUTINE) for every compiler defining
+// __GNUC__. Enable it for the relay below. It only gates the header-only
+// awaitable/co_spawn/use_awaitable templates, none of which the separately
+// compiled asio uses.
+#if defined(__clang__) && defined(__cpp_impl_coroutine) && \
+    !defined(ASIO_HAS_CO_AWAIT)
+#define ASIO_HAS_CO_AWAIT 1
+#endif
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -42,6 +53,24 @@ class HighPerformanceTcpTransportTestPeer {
 
     static Status barrier(HighPerformanceTcpTransport& transport) {
         return transport.workers_->barrier();
+    }
+
+    static uint64_t activeSessions(
+        const HighPerformanceTcpTransport& transport) {
+        return transport.server_->activeSessionsForTest();
+    }
+
+    // Outstanding operations per lane towards `target` (empty if none planned).
+    static std::vector<int32_t> laneLoad(HighPerformanceTcpTransport& transport,
+                                         SegmentID target) {
+        std::lock_guard<std::mutex> lock(transport.lane_sequence_mutex_);
+        std::vector<int32_t> out;
+        auto it = transport.lane_load_.find(target);
+        if (it == transport.lane_load_.end() || !it->second) return out;
+        for (const auto& lane : *it->second) {
+            out.push_back(lane.load(std::memory_order_relaxed));
+        }
+        return out;
     }
 };
 
@@ -794,6 +823,253 @@ TEST(HighPerformanceTcpTransportTest,
     ASSERT_TRUE(client.freeSubBatch(batch).ok());
     ASSERT_TRUE(client.removeMemoryBuffer(local).ok());
     ASSERT_TRUE(server.removeMemoryBuffer(registration_b).ok());
+    ASSERT_TRUE(client.quiesce().ok());
+    ASSERT_TRUE(server.quiesce().ok());
+    ASSERT_TRUE(client.uninstall().ok());
+    ASSERT_TRUE(server.uninstall().ok());
+}
+
+class HighPerformanceTcpLaneDistributionTest
+    : public ::testing::TestWithParam<bool> {};
+
+TEST_P(HighPerformanceTcpLaneDistributionTest,
+       InterleavedPeersUseEveryConfiguredLane) {
+    const bool sliced_read = GetParam();
+    const size_t peer_count = sliced_read ? 2 : 4;
+    const size_t length = sliced_read ? 4ULL << 20 : 4;
+    auto params = MakeParams();
+    params.bind_address.clear();
+    params.rail_addresses = {"127.0.0.1", "127.0.0.2"};
+    params.connections_per_peer = 4;
+    params.max_outstanding_bytes = 8ULL << 20;
+    params.max_transfer_bytes = 8ULL << 20;
+
+    // Each peer has its own listener, making per-peer socket counts observable.
+    // Storage outlives the transports even if an assertion ends the test.
+    std::vector<std::vector<uint8_t>> remote(peer_count,
+                                             std::vector<uint8_t>(length, 0));
+    std::vector<uint8_t> local(length, 0x5a);
+    std::vector<std::shared_ptr<ControlService>> server_metadata;
+    std::vector<std::unique_ptr<HighPerformanceTcpTransport>> servers;
+    std::vector<SegmentID> targets;
+    auto client_metadata = MakeLocalMetadata();
+    HighPerformanceTcpTransport client(params);
+    std::string client_name = "hp_lane_distribution_client";
+    ASSERT_TRUE(
+        client.install(client_name, client_metadata, nullptr, nullptr).ok());
+    for (size_t peer = 0; peer < peer_count; ++peer) {
+        if (sliced_read) {
+            std::fill(remote[peer].begin(), remote[peer].end(),
+                      static_cast<uint8_t>(peer + 1));
+        }
+        auto metadata = MakeLocalMetadata();
+        server_metadata.push_back(metadata);
+        uint16_t rpc_port = 0;
+        ASSERT_TRUE(metadata->start(rpc_port).ok());
+        std::string name = "127.0.0.1:" + std::to_string(rpc_port);
+        ASSERT_TRUE(metadata->segmentManager()
+                        .updateLocal([&](SegmentDesc& segment) -> Status {
+                            segment.name = name;
+                            segment.rpc_server_addr = name;
+                            return Status::OK();
+                        })
+                        .ok());
+        servers.push_back(
+            std::make_unique<HighPerformanceTcpTransport>(params));
+        ASSERT_TRUE(
+            servers.back()->install(name, metadata, nullptr, nullptr).ok());
+        BufferDesc buffer;
+        buffer.addr = reinterpret_cast<uint64_t>(remote[peer].data());
+        buffer.length = length;
+        buffer.location = "cpu:0";
+        MemoryOptions options;
+        options.perm = kGlobalReadWrite;
+        ASSERT_TRUE(servers.back()->addMemoryBuffer(buffer, options).ok());
+        ASSERT_TRUE(PublishBuffers(metadata, {buffer}).ok());
+        SegmentID target = 0;
+        ASSERT_TRUE(
+            client_metadata->segmentManager().openRemote(target, name).ok());
+        // Process-wide RPC pool can keep a dead connection to a recycled port;
+        // one retry after RpcServiceError matches production reconnect
+        // behavior.
+        SegmentDescRef remote_desc;
+        Status resolved = client_metadata->segmentManager().getRemoteCached(
+            remote_desc, target);
+        if (resolved.IsRpcServiceError()) {
+            resolved = client_metadata->segmentManager().getRemoteCached(
+                remote_desc, target);
+        }
+        ASSERT_TRUE(resolved.ok()) << resolved.ToString();
+        targets.push_back(target);
+    }
+    BufferDesc buffer;
+    buffer.addr = reinterpret_cast<uint64_t>(local.data());
+    buffer.length = length;
+    buffer.location = "cpu:0";
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    ASSERT_TRUE(client.addMemoryBuffer(buffer, options).ok());
+
+    // One request per peer per round, across separate submissions. The old
+    // global request ID stride used one lane per peer for the WRITE case and
+    // one lane per rail per peer for sliced READs.
+    for (size_t round = 0; round < params.connections_per_peer; ++round) {
+        for (size_t peer = 0; peer < peer_count; ++peer) {
+            if (sliced_read) std::fill(local.begin(), local.end(), 0);
+            Transport::SubBatchRef batch = nullptr;
+            ASSERT_TRUE(client.allocateSubBatch(batch, 1).ok());
+            Request request{};
+            request.opcode = sliced_read ? Request::READ : Request::WRITE;
+            request.source = local.data();
+            request.target_id = targets[peer];
+            request.target_offset =
+                reinterpret_cast<uint64_t>(remote[peer].data());
+            request.length = length;
+            const Status submitted =
+                client.submitTransferTasks(batch, {request});
+            ASSERT_TRUE(submitted.ok()) << submitted.ToString();
+            TransferStatus status{};
+            ASSERT_TRUE(WaitForTransportResult(client, batch, status).ok());
+            ASSERT_EQ(status.s, COMPLETED);
+            EXPECT_EQ(status.transferred_bytes, length);
+            EXPECT_EQ(std::memcmp(local.data(), remote[peer].data(), length),
+                      0);
+            ASSERT_TRUE(client.freeSubBatch(batch).ok());
+        }
+    }
+    for (const auto& server : servers) {
+        // Keep strict lane fan-out (#3987). #4080 flake is submit/RPC-pool,
+        // not lane utilization — see review on PR #4219.
+        EXPECT_EQ(HighPerformanceTcpTransportTestPeer::activeSessions(*server),
+                  params.connections_per_peer);
+    }
+    ASSERT_TRUE(client.quiesce().ok());
+    ASSERT_TRUE(client.uninstall().ok());
+    for (const auto& server : servers) {
+        ASSERT_TRUE(server->quiesce().ok());
+        ASSERT_TRUE(server->uninstall().ok());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(WriteAndSlicedRead,
+                         HighPerformanceTcpLaneDistributionTest,
+                         ::testing::Bool());
+
+// Lane selection counts outstanding operations per lane. Commands that are
+// planned but never run must give their count back, or the lane is avoided
+// forever: an admission rejection (the normal backpressure path) and a batch
+// whose later request fails to plan both drop already planned commands.
+TEST(HighPerformanceTcpTransportTest, LaneLoadReturnsToZeroOnRejectedSubmits) {
+    constexpr size_t kLength = 768ULL << 10;
+    auto params = MakeParams();
+    params.connections_per_peer = 4;
+    params.max_outstanding_bytes = 1ULL << 20;  // two requests do not fit
+    params.max_transfer_bytes = 1ULL << 20;
+
+    std::vector<uint8_t> remote(2 * kLength, 0);
+    std::vector<uint8_t> local(2 * kLength, 0x5a);
+    std::vector<uint8_t> unregistered(kLength, 0x11);
+
+    auto server_metadata = MakeLocalMetadata();
+    uint16_t rpc_port = 0;
+    ASSERT_TRUE(server_metadata->start(rpc_port).ok());
+    const std::string server_name = "127.0.0.1:" + std::to_string(rpc_port);
+    ASSERT_TRUE(server_metadata->segmentManager()
+                    .updateLocal([&](SegmentDesc& segment) -> Status {
+                        segment.name = server_name;
+                        segment.rpc_server_addr = server_name;
+                        return Status::OK();
+                    })
+                    .ok());
+    HighPerformanceTcpTransport server(params);
+    std::string installed_server_name = server_name;
+    ASSERT_TRUE(
+        server.install(installed_server_name, server_metadata, nullptr, nullptr)
+            .ok());
+    BufferDesc remote_buffer;
+    remote_buffer.addr = reinterpret_cast<uint64_t>(remote.data());
+    remote_buffer.length = remote.size();
+    remote_buffer.location = "cpu:0";
+    MemoryOptions remote_options;
+    remote_options.perm = kGlobalReadWrite;
+    ASSERT_TRUE(server.addMemoryBuffer(remote_buffer, remote_options).ok());
+    ASSERT_TRUE(PublishBuffers(server_metadata, {remote_buffer}).ok());
+
+    auto client_metadata = MakeLocalMetadata();
+    HighPerformanceTcpTransport client(params);
+    std::string client_name = "hp_lane_load_client";
+    ASSERT_TRUE(
+        client.install(client_name, client_metadata, nullptr, nullptr).ok());
+    SegmentID target = 0;
+    ASSERT_TRUE(
+        client_metadata->segmentManager().openRemote(target, server_name).ok());
+    SegmentDescRef remote_desc;
+    Status resolved =
+        client_metadata->segmentManager().getRemoteCached(remote_desc, target);
+    if (resolved.IsRpcServiceError()) {
+        resolved = client_metadata->segmentManager().getRemoteCached(
+            remote_desc, target);
+    }
+    ASSERT_TRUE(resolved.ok()) << resolved.ToString();
+    BufferDesc local_buffer;
+    local_buffer.addr = reinterpret_cast<uint64_t>(local.data());
+    local_buffer.length = local.size();
+    local_buffer.location = "cpu:0";
+    MemoryOptions local_options;
+    local_options.perm = kLocalReadWrite;
+    ASSERT_TRUE(client.addMemoryBuffer(local_buffer, local_options).ok());
+
+    const auto write = [&](void* source, size_t offset) {
+        Request request{};
+        request.opcode = Request::WRITE;
+        request.source = source;
+        request.target_id = target;
+        request.target_offset =
+            reinterpret_cast<uint64_t>(remote.data()) + offset;
+        request.length = kLength;
+        return request;
+    };
+    const auto all_zero = [&] {
+        for (int32_t load :
+             HighPerformanceTcpTransportTestPeer::laneLoad(client, target)) {
+            if (load != 0) return false;
+        }
+        return true;
+    };
+
+    Transport::SubBatchRef batch = nullptr;
+    ASSERT_TRUE(client.allocateSubBatch(batch, 2).ok());
+
+    // Admission rejection: both requests plan (taking two lane counts), then
+    // the batch's 1.5 MB do not fit the 1 MB budget.
+    Status rejected = client.submitTransferTasks(
+        batch,
+        {write(local.data(), 0), write(local.data() + kLength, kLength)});
+    ASSERT_TRUE(rejected.IsTooManyRequests()) << rejected.ToString();
+    EXPECT_FALSE(
+        HighPerformanceTcpTransportTestPeer::laneLoad(client, target).empty());
+    EXPECT_TRUE(WaitUntil(all_zero));
+
+    // Mid-batch planning failure: the first request plans, the second has an
+    // unregistered source and fails to plan.
+    Status failed = client.submitTransferTasks(
+        batch, {write(local.data(), 0), write(unregistered.data(), kLength)});
+    ASSERT_FALSE(failed.ok());
+    EXPECT_TRUE(WaitUntil(all_zero));
+
+    // The transport still works, and completed operations give their counts
+    // back as well.
+    ASSERT_TRUE(
+        client.submitTransferTasks(batch, {write(local.data(), 0)}).ok());
+    TransferStatus status{};
+    ASSERT_TRUE(WaitForTransportResult(client, batch, status).ok());
+    ASSERT_EQ(status.s, COMPLETED);
+    EXPECT_EQ(std::memcmp(remote.data(), local.data(), kLength), 0);
+    EXPECT_TRUE(WaitUntil(all_zero));
+
+    ASSERT_TRUE(client.freeSubBatch(batch).ok());
+    ASSERT_TRUE(client.removeMemoryBuffer(local_buffer).ok());
+    ASSERT_TRUE(server.removeMemoryBuffer(remote_buffer).ok());
     ASSERT_TRUE(client.quiesce().ok());
     ASSERT_TRUE(server.quiesce().ok());
     ASSERT_TRUE(client.uninstall().ok());

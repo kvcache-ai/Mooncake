@@ -1,0 +1,99 @@
+name: 'Build (macOS)'
+
+on:
+  push:
+    branches:
+      - "main"
+      - "release/**"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  changes:
+    name: Select macOS build paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      macos: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.macos }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+        sparse-checkout: .github/workflows
+    - uses: dorny/paths-filter@v3
+      if: github.event_name != 'workflow_dispatch'
+      id: filter
+      with:
+        base: ${{ github.ref }}
+        filters: |
+          macos:
+            - 'mooncake-common/**'
+            - 'mooncake-transfer-engine/**'
+            - 'mooncake-store/**'
+            - 'mooncake-integration/**'
+            - 'extern/**'
+            - 'cmake/**'
+            - 'CMakeLists.txt'
+            - '.github/workflows/ci-macos.yml'
+
+  # Only mooncake_master builds on macOS today (no RDMA/NUMA), so this job
+  # guards that target from Linux-only regressions.
+  build-master-macos:
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      BREW_PACKAGES: >-
+        ninja boost fmt gflags glog jsoncpp msgpack-cxx yaml-cpp xxhash zstd
+        openssl@3
+
+    steps:
+    # extern/pybind11 is required at configure time. Linux CI gets it from
+    # dependencies.sh, which this job does not run.
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+        submodules: recursive
+
+    # Cache downloaded bottles only. ImageVersion changes with the runner
+    # image, which also pins the formula versions (auto-update is off).
+    - name: Cache Homebrew downloads
+      uses: actions/cache@v4
+      with:
+        path: ~/Library/Caches/Homebrew/downloads
+        key: brew-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-${{ env.BREW_PACKAGES }}
+        restore-keys: |
+          brew-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageVersion }}-
+          brew-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install dependencies
+      run: brew install $BREW_PACKAGES
+      shell: bash
+
+    - name: Configure
+      run: |
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_UNIT_TESTS=OFF \
+          -DBUILD_EXAMPLES=OFF \
+          -DBUILD_BENCHMARK=OFF
+      shell: bash
+
+    - name: Build mooncake_master
+      run: cmake --build build --target mooncake_master --parallel "$(sysctl -n hw.ncpu)"
+      shell: bash
+
+    - name: Smoke test
+      run: ./build/mooncake-store/src/mooncake_master --version
+      shell: bash

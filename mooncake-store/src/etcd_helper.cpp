@@ -13,6 +13,19 @@ std::mutex EtcdHelper::etcd_mutex_;
 bool EtcdHelper::etcd_connected_ = false;
 
 #ifdef STORE_USE_ETCD
+ErrorCode EtcdHelper::SetMaxSendMessageBytes(int32_t max_bytes) {
+    std::lock_guard<std::mutex> lock(etcd_mutex_);
+    char* err_msg = nullptr;
+    const int ret = SetStoreEtcdMaxSendMessageBytes(max_bytes, &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "Failed to configure etcd store send limit: "
+                   << (err_msg == nullptr ? "" : err_msg);
+        free(err_msg);
+        return ErrorCode::INVALID_PARAMS;
+    }
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
     const std::string& etcd_endpoints) {
     std::lock_guard<std::mutex> lock(etcd_mutex_);
@@ -248,15 +261,18 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     std::vector<int> put_key_sizes;
     std::vector<char*> put_values;
     std::vector<int> put_value_sizes;
+    std::vector<int> put_preserve_leases;
     put_keys.reserve(puts.size());
     put_key_sizes.reserve(puts.size());
     put_values.reserve(puts.size());
     put_value_sizes.reserve(puts.size());
+    put_preserve_leases.reserve(puts.size());
     for (const auto& put : puts) {
         put_keys.push_back(const_cast<char*>(put.key.data()));
         put_key_sizes.push_back(static_cast<int>(put.key.size()));
         put_values.push_back(const_cast<char*>(put.value.data()));
         put_value_sizes.push_back(static_cast<int>(put.value.size()));
+        put_preserve_leases.push_back(put.preserve_lease ? 1 : 0);
     }
 
     char* err_msg = nullptr;
@@ -265,7 +281,8 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
         compare_values.data(), compare_value_sizes.data(),
         compare_revisions.data(), static_cast<int>(compares.size()),
         put_keys.data(), put_key_sizes.data(), put_values.data(),
-        put_value_sizes.data(), static_cast<int>(puts.size()), &err_msg);
+        put_value_sizes.data(), put_preserve_leases.data(),
+        static_cast<int>(puts.size()), &err_msg);
     if (ret == -2) {
         if (err_msg != nullptr) {
             free(err_msg);
@@ -409,12 +426,10 @@ ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
-                                     const size_t start_key_size,
-                                     const char* end_key,
-                                     const size_t end_key_size, size_t limit,
-                                     std::string& json,
-                                     EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
     char* err_msg = nullptr;
     char* json_ptr = nullptr;
     int json_size = 0;
@@ -422,8 +437,9 @@ ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
     // Go wrapper takes int limit.
     int ret = EtcdStoreGetRangeAsJsonWrapper(
         const_cast<char*>(start_key), (int)start_key_size,
-        const_cast<char*>(end_key), (int)end_key_size, (int)limit, &json_ptr,
-        &json_size, &go_revision_id, &err_msg);
+        const_cast<char*>(end_key), (int)end_key_size, (int)limit,
+        static_cast<int>(serializable), &json_ptr, &json_size, &go_revision_id,
+        &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "start_key=" << std::string(start_key, start_key_size)
                    << ", end_key=" << std::string(end_key, end_key_size)
@@ -556,6 +572,11 @@ ErrorCode EtcdHelper::WaitWatchWithPrefixStopped(const char* prefix,
     return ErrorCode::OK;
 }
 #else
+ErrorCode EtcdHelper::SetMaxSendMessageBytes(int32_t max_bytes) {
+    (void)max_bytes;
+    return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+}
+
 ErrorCode EtcdHelper::ConnectToEtcdStoreClient(
     const std::string& etcd_endpoints) {
     (void)etcd_endpoints;
@@ -701,17 +722,16 @@ ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::GetRangeAsJson(const char* start_key,
-                                     const size_t start_key_size,
-                                     const char* end_key,
-                                     const size_t end_key_size, size_t limit,
-                                     std::string& json,
-                                     EtcdRevisionId& revision_id) {
+ErrorCode EtcdHelper::GetRangeAsJson(
+    const char* start_key, const size_t start_key_size, const char* end_key,
+    const size_t end_key_size, size_t limit, std::string& json,
+    EtcdRevisionId& revision_id, bool serializable) {
     (void)start_key;
     (void)start_key_size;
     (void)end_key;
     (void)end_key_size;
     (void)limit;
+    (void)serializable;
     (void)json;
     (void)revision_id;
     LOG(FATAL) << "Etcd is not enabled in compilation";

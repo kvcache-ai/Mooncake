@@ -1,422 +1,114 @@
 name: 'Build & Test (Linux)'
 
+# Automatic PR checks run ordinary validation only; heavy PR CI is triggered
+# separately by writer comments via ci-comment.yml. Merge groups and release
+# pushes call _ci-heavy.yml directly, and a daily schedule on main warms the
+# shared sccache and Cargo caches so main pushes do not run a third pass.
 on:
   push:
     branches:
-      - "main"
       - "release/**"
+  schedule:
+    - cron: '0 19 * * *'  # 03:00 Beijing Time (UTC+8), after nightly.yml
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
   pull_request:
     branches:
       - "main"
       - "release/**"
-    # `labeled` is intentionally omitted. Auto-labeler already applies
-    # `run-ci`, so any new label (including `run-e2e-ci`) would retrigger
-    # this whole workflow and cancel the in-progress run. Same-SHA
-    # retrigger via the `run-ci` label lives in ci-on-label.yml.
     types: [opened, synchronize, reopened]
   workflow_dispatch: {}
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' && github.event_name != 'schedule' }}
 
 jobs:
-  # Build the artifact tested below through the exact release wheel path. The
-  # Ubuntu jobs remain consumer tests, not an alternate wheel build environment.
-  build-wheel:
-    needs: [spell-check, clang-format, check-paths]
-    if: &run-ci-for-source-changes needs.check-paths.outputs.src == 'true'
-    uses: ./.github/workflows/_build-wheel.yaml
-    with:
-      python-versions: '["3.10", "3.12"]'
-      artifact-prefix: mooncake-wheel-ci
-      version-override: 0.0.0.dev0
-
-  test-wheel-ubuntu:
-    needs: [build-wheel]
-    strategy:
-      matrix:
-        include:
-          - ubuntu-version: ubuntu-22.04
-            python-version: '3.12'
-            artifact: mooncake-wheel-ci-py312
-          - ubuntu-version: ubuntu-24.04
-            python-version: '3.10'
-            artifact: mooncake-wheel-ci-py310
-    runs-on: ${{ matrix.ubuntu-version }}
+  fast-checks:
+    name: Fast lint, format, contract, and path checks
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    outputs:
+      src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
+      tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
+      store_rs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.store_rs }}
+      docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
     steps:
     - uses: actions/checkout@v4
       with:
+        fetch-depth: 0
         persist-credentials: false
 
-    - name: Set up Python ${{ matrix.python-version }}
+    - uses: dorny/paths-filter@v3
+      if: github.event_name != 'workflow_dispatch'
+      id: filter
+      with:
+        # Queue builds compare the entire group between its recorded base and head.
+        # Branch pushes compare against the previous push on the same ref.
+        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
+        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
+        filters: .github/ci-paths.json
+
+    - name: Set up Python 3.10 and 3.12
       uses: actions/setup-python@v5
       with:
-        python-version: ${{ matrix.python-version }}
+        python-version: |
+          3.10
+          3.12
 
-    - name: Download wheel artifact
-      uses: actions/download-artifact@v4
-      with:
-        name: ${{ matrix.artifact }}
-        path: mooncake-wheel/dist
-
-    - name: Verify wheel file exists
-      run: |
-        ls -la mooncake-wheel/dist/
-        if [ ! -f mooncake-wheel/dist/*.whl ]; then
-          echo "ERROR: No wheel file found in mooncake-wheel/dist/"
-          exit 1
-        fi
-      shell: bash
-
-    - name: Free up disk space
-      uses: ./.github/actions/free-disk-space
-
-    - name: Install CUDA Toolkit
-      uses: Jimver/cuda-toolkit@v0.2.24
-      with:
-        cuda: '12.8.1'
-        linux-local-args: '["--toolkit"]'
-        method: 'network'
-
-    - name: Run installation test script
-      run: |
-        bash scripts/test_installation.sh
-      shell: bash
-
-    - name: Run all PG CPU tests with latest PyTorch
-      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
-      env:
-        MC_FORCE_TCP: "true"
-      run: |
-        source test_env/bin/activate
-        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
-        python -m unittest discover -s mooncake-pg/tests -k CPU -v
-      shell: bash
-
-    - name: Run Store API and RPC smoke tests
-      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
-      env:
-        MOONCAKE_MASTER: "127.0.0.1:50051"
-        MOONCAKE_TE_META_DATA_SERVER: "http://127.0.0.1:8080/metadata"
-        MOONCAKE_PROTOCOL: "tcp"
-        LOCAL_HOSTNAME: "127.0.0.1"
-      run: |
-        source test_env/bin/activate
-        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
-        python -m pip install safetensors
-
-        reserved_ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
-        sudo sysctl -w \
-          "net.ipv4.ip_local_reserved_ports=${reserved_ports:+$reserved_ports,}50052"
-
-        ./scripts/ci/run_store_api_smoke.sh
-        ./scripts/ci/run_rpc_smoke.sh
-      shell: bash
-
-    - name: Run SSD offload and promotion end-to-end tests
-      if: matrix.ubuntu-version == 'ubuntu-22.04' && matrix.python-version == '3.12'
-      run: |
-        source test_env/bin/activate
-        ./scripts/ci/run_ssd_offload_smoke.sh
-      shell: bash
-
-  unit-tests:
-    name: CTest unit tests (Python 3.12)
-    needs: [check-paths]
-    if: *run-ci-for-source-changes
-    runs-on: ubuntu-22.04
-    env:
-      CI: "true"
-      SCCACHE_GHA_ENABLED: "true"
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Install and start etcd
-      run: |
-        wget -q https://github.com/etcd-io/etcd/releases/download/v3.6.1/etcd-v3.6.1-linux-amd64.tar.gz
-        tar xzf etcd-v3.6.1-linux-amd64.tar.gz
-        sudo mv etcd-v3.6.1-linux-amd64/etcd* /usr/local/bin/
-        etcd --advertise-client-urls http://127.0.0.1:2379 --listen-client-urls http://127.0.0.1:2379 &
-        sleep 3
-        ETCDCTL_API=3 etcdctl --endpoints=http://127.0.0.1:2379 endpoint health
-      shell: bash
-
-    - name: Free up disk space
-      uses: ./.github/actions/free-disk-space
-
-    - name: Install CUDA Toolkit
-      uses: Jimver/cuda-toolkit@v0.2.24
-      with:
-        cuda: '12.8.1'
-        linux-local-args: '["--toolkit"]'
-        method: 'network'
-        sub-packages: '["nvcc"]'
-
-    - name: Install build utilities and dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y ninja-build
-        sudo bash -x dependencies.sh -y
-        echo "/usr/local/go/bin" >> "$GITHUB_PATH"
-      shell: bash
-
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-    - name: Configure project with unit tests
-      run: |
-        cmake -S . -B build -G Ninja \
-          -DUSE_HTTP=ON \
-          -DUSE_CXL=ON \
-          -DUSE_UB=ON \
-          -DUSE_ETCD=ON \
-          -DUSE_CUDA=ON \
-          -DWITH_P2P_STORE=ON \
-          -DWITH_CONDUCTOR=ON \
-          -DSTORE_USE_ETCD=ON \
-          -DCMAKE_BUILD_TYPE=Release \
-          -DBUILD_UNIT_TESTS=ON \
-          -DENABLE_SCCACHE=ON
-      shell: bash
-
-    - name: Configure CUDA driver runtime
-      run: |
-        cuda_driver_library=$(sed -n \
-          's/^CUDA_cuda_driver_LIBRARY:FILEPATH=//p' build/CMakeCache.txt)
-        if [ -z "$cuda_driver_library" ] || [ ! -f "$cuda_driver_library" ]; then
-          echo "::error::CMake did not resolve the CUDA driver library"
-          exit 1
-        fi
-
-        cuda_driver_dir=$(dirname "$cuda_driver_library")
-        if [ ! -e "$cuda_driver_dir/libcuda.so.1" ]; then
-          sudo ln -s "$(basename "$cuda_driver_library")" \
-            "$cuda_driver_dir/libcuda.so.1"
-        fi
-        echo "LIBRARY_PATH=$cuda_driver_dir:${LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-        echo "LD_LIBRARY_PATH=$cuda_driver_dir:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-      shell: bash
-
-    - name: Build project and unit tests
-      run: |
-        cmake --build build --parallel 128
-        sudo -E cmake --install build
-      shell: bash
-
-    - name: Run Mooncake Store Rust unit tests
-      env:
-        MOONCAKE_BUILD_DIR: ${{ github.workspace }}/build
-        MOONCAKE_STORE_LIB_DIR: ${{ github.workspace }}/build/mooncake-store/src
-        MOONCAKE_STORE_INCLUDE_DIR: ${{ github.workspace }}/mooncake-store/include
-      run: |
-        export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/build/mooncake-asio:$GITHUB_WORKSPACE/build/mooncake-store/src:$GITHUB_WORKSPACE/build/mooncake-store/src/cachelib_memory_allocator:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src:$GITHUB_WORKSPACE/build/mooncake-transfer-engine/src/common/base:$GITHUB_WORKSPACE/build/mooncake-common/etcd:/usr/local/lib:${LD_LIBRARY_PATH:-}"
-        cargo test --manifest-path mooncake-store/rust/Cargo.toml --lib
-      shell: bash
-
-    - name: Start Metadata Server
-      run: |
-        cd mooncake-transfer-engine/example/http-metadata-server-python
-        pip install aiohttp
-        python ./bootstrap_server.py &
-        sleep 2
-      shell: bash
-
-    - name: Run all CTest unit tests
-      id: ctest
-      run: |
-        reserved_ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
-        sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${reserved_ports:+$reserved_ports,}50052"
-        mkdir -p build/test-results
-        export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}:/usr/local/lib
-        MC_METADATA_SERVER=http://127.0.0.1:8080/metadata \
-        DEFAULT_KV_LEASE_TTL=500 \
-          ctest --test-dir build --parallel "$(nproc)" --output-on-failure \
-            --output-junit "$GITHUB_WORKSPACE/build/test-results/ctest.xml"
-      shell: bash
-
-    - name: Preserve CTest diagnostics
-      if: ${{ always() && steps.ctest.outcome == 'failure' }}
-      uses: ./.github/actions/ctest-diagnostics
-      with:
-        summary-title: PR CTest failure
-        artifact-name: ctest-diagnostics-pr
-        junit-report: build/test-results/ctest.xml
-        failed-tests-log: build/Testing/Temporary/LastTestsFailed.log
-        last-test-log: build/Testing/Temporary/LastTest.log
-
-  build-flags:
-    needs: [check-paths]
-    if: *run-ci-for-source-changes
-    runs-on: ubuntu-22.04
-    env:
-      CI: "true"
-      SCCACHE_GHA_ENABLED: "true"
-      PIP_NO_CACHE_DIR: "1"
-      CMAKE_RELWITHDEBINFO_FLAGS: "-O2 -DNDEBUG"
-
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: Free up disk space
-      uses: ./.github/actions/free-disk-space
-
-    - name: Install CUDA Toolkit
-      uses: Jimver/cuda-toolkit@v0.2.24
-      with:
-        cuda: '12.8.1'
-        linux-local-args: '["--toolkit"]'
-        method: 'network'
-        sub-packages: '["nvcc", "nvrtc-dev"]'
-        non-cuda-sub-packages: '["libcusparse-dev", "libcublas-dev", "libcusolver-dev"]'
-
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-    - name: Install dependencies
-      run: |
-        sudo apt update -y
-        sudo apt install -y ninja-build
-        sudo bash -x dependencies.sh -y
-        df -h
-      shell: bash
-
-    - name: Build transfer engine only
-      run: |
-        cd mooncake-transfer-engine
-        mkdir build
-        cd build
-        export PATH=/usr/local/nvidia/bin:/usr/local/nvidia/lib64:$PATH
-        export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        cmake -G Ninja .. \
-          -DUSE_ETCD=OFF \
-          -DUSE_CXL=ON \
-          -DUSE_REDIS=ON \
-          -DUSE_HTTP=ON \
-          -DWITH_METRICS=ON \
-          -DBUILD_UNIT_TESTS=ON \
-          -DBUILD_EXAMPLES=ON \
-          -DENABLE_SCCACHE=ON \
-          -DUSE_CUDA=OFF \
-          -DUSE_MNNVL=OFF \
-          -DUSE_UB=OFF \
-          -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs" \
-          "-DCMAKE_C_FLAGS_RELWITHDEBINFO=${CMAKE_RELWITHDEBINFO_FLAGS}" \
-          "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=${CMAKE_RELWITHDEBINFO_FLAGS}" \
-          -DENABLE_DEBUG_SYMBOLS=OFF
-        cmake --build .
-        sudo cmake --install .
-        df -h
-        cd ..
-        rm -rf build
-        df -h
-      shell: bash
-
-  spell-check:
-    name: Spell Check with Typos
-    runs-on: ubuntu-22.04
-    steps:
-    - name: Checkout Actions Repository
-      uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-    - name: Spell Check Repo
-      uses: crate-ci/typos@v1.30.2
-
-  reshard-type-check:
-    name: Check reshard manifest types
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: Check canonical reshard contract types
-      run: |
-        python -m pip install --disable-pip-version-check pyright==1.1.411
-        bash scripts/check_reshard_types.sh
-      shell: bash
-
-  ci-script-tests:
-    name: Test CI scripts
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: Run focused release gate tests
+    - name: Install Python check and format tools
       run: |
         python -m pip install --disable-pip-version-check \
-          packaging pytest==8.3.5
-        python -m pytest -q mooncake-wheel/tests/test_testpypi_wheel_gate.py
+          ruff==0.6.9 pyright==1.1.411 packaging pytest==8.3.5 pyyaml \
+          clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0
+        python3.10 -m pip install --disable-pip-version-check \
+          numpy pytest msgpack requests hypothesis==6.141.0
       shell: bash
 
-    - name: Test CI service and smoke scripts
-      run: python -m unittest discover -s scripts/ci/tests -v
-
-  clang-format:
-    name: Check code format
-    runs-on: ubuntu-22.04
-    steps:
-    - name: Checkout Actions Repository
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0  # Need full history for branch comparison
-        persist-credentials: false
-
-    - name: Install clang-format 20
+    - name: Resolve base ref
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        EVENT_BEFORE: ${{ github.event.before }}
+        MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
-        wget https://apt.llvm.org/llvm.sh
-        chmod +x llvm.sh
-        sudo ./llvm.sh 20
-        sudo apt-get install -y clang-format-20
+        if [ "${EVENT_NAME}" = "pull_request" ]; then
+          # For PRs: compare against the target branch.
+          base_ref="origin/${PR_BASE_REF}"
+        elif [ "${EVENT_NAME}" = "merge_group" ]; then
+          # Include changes from every PR in the group, not just HEAD^.
+          base_ref="${MERGE_GROUP_BASE_SHA:?Missing merge group base SHA}"
+        elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+          # Manual runs have no previous push SHA.
+          base_ref="origin/${DEFAULT_BRANCH}"
+        elif [ "${EVENT_BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+          # New branch push, compare against default branch.
+          base_ref="origin/${DEFAULT_BRANCH}"
+        elif [ -n "${EVENT_BEFORE}" ]; then
+          # Normal push (single or multiple commits).
+          base_ref="${EVENT_BEFORE}"
+        else
+          base_ref="HEAD^"
+        fi
+        echo "Comparing against: ${base_ref}"
+        echo "BASE_REF=${base_ref}" >> "$GITHUB_ENV"
+      shell: bash
+
+    - name: Spell Check Repo
+      id: typos
+      continue-on-error: true
+      uses: crate-ci/typos@v1.30.2
 
     - name: Check code format
+      id: code_format
+      continue-on-error: true
       run: |
         # Check script exists and is executable
         if [[ ! -x ./scripts/code_format.sh ]]; then
@@ -424,57 +116,15 @@ jobs:
           exit 1
         fi
 
-        # Determine base ref for comparison
-        if [ "${{ github.event_name }}" == "pull_request" ]; then
-          # For PRs: compare against the target branch
-          BASE_REF="origin/${{ github.base_ref }}"
-        else
-          # For push events: use github.event.before to handle multi-commit pushes
-          BEFORE_SHA="${{ github.event.before }}"
-          if [ "${BEFORE_SHA}" == "0000000000000000000000000000000000000000" ]; then
-            # New branch push, compare against default branch
-            BASE_REF="origin/${{ github.event.repository.default_branch }}"
-          else
-            # Normal push (single or multiple commits)
-            BASE_REF="${BEFORE_SHA}"
-          fi
-        fi
-        echo "Comparing against: ${BASE_REF}"
         ./scripts/code_format.sh --check --changed-lines --base "${BASE_REF}"
       shell: bash
 
-  python-lint:
-    name: Check Python with Ruff
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        persist-credentials: false
-
-    - name: Set up Python 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: Install Ruff
-      run: python -m pip install --disable-pip-version-check ruff==0.6.9
-
     - name: Check changed Python files
+      id: python_checks
+      continue-on-error: true
       run: |
-        if [ "${{ github.event_name }}" = "pull_request" ]; then
-          base_ref="origin/${{ github.base_ref }}"
-        elif [ "${{ github.event.before }}" = \
-               "0000000000000000000000000000000000000000" ]; then
-          base_ref="origin/${{ github.event.repository.default_branch }}"
-        elif [ -n "${{ github.event.before }}" ]; then
-          base_ref="${{ github.event.before }}"
-        else
-          base_ref="HEAD^"
-        fi
-
         mapfile -d '' python_files < <(
-          git diff --name-only --diff-filter=ACMR -z "$base_ref"...HEAD -- \
+          git diff --name-only --diff-filter=ACMR -z "${BASE_REF}"...HEAD -- \
             '*.py' \
             ':(exclude)extern/**' \
             ':(exclude)FAST25-release/**'
@@ -484,16 +134,118 @@ jobs:
           exit 0
         fi
 
-        ruff check "${python_files[@]}"
-        ruff format --check "${python_files[@]}"
+        status=0
+        ruff check "${python_files[@]}" || status=1
+        python scripts/ci/check_changed_python_format.py \
+          "${BASE_REF}" "${python_files[@]}" || status=1
+        exit "$status"
       shell: bash
 
+    - name: Check canonical reshard contract types
+      id: reshard_types
+      continue-on-error: true
+      run: bash scripts/check_reshard_types.sh
+      shell: bash
+
+    - name: Run focused release gate tests
+      id: release_gate_tests
+      continue-on-error: true
+      run: python -m pytest -q mooncake-wheel/tests/test_testpypi_wheel_gate.py
+      shell: bash
+
+    - name: Test CI service and smoke scripts
+      id: ci_script_tests
+      continue-on-error: true
+      run: python -m unittest discover -s scripts/ci/tests -v
+      shell: bash
+
+    - name: Run focused shell regression tests
+      id: shell_regression_tests
+      continue-on-error: true
+      run: |
+        status=0
+        bash scripts/tone_tests/tests/test_common_cleanup.sh || status=1
+        python3 -m unittest discover -s scripts/tone_tests/tests -p 'test_*.py' || status=1
+        exit "$status"
+      shell: bash
+
+    - name: Run CPU table, facade and range-plan contracts without a native build
+      id: engram_contracts
+      continue-on-error: true
+      env:
+        # mooncake-wheel holds the pure-Python modules the installed wheel
+        # merges into the package, such as mooncake._partial_read.
+        PYTHONPATH: ${{ github.workspace }}/python:${{ github.workspace }}/mooncake-wheel
+      run: |
+        status=0
+        for py in python3.10 python3.12; do
+          echo "=== Running Engram CPU contracts with ${py} ==="
+          "${py}" -m pytest -q scripts/test_engram_tables.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py || status=1
+        done
+        exit "$status"
+      shell: bash
+
+    - name: Run Reshard SDK CPU contracts without a native build
+      id: reshard_sdk_tests
+      continue-on-error: true
+      env:
+        # The reshard SDK is a split package: its source tree supplies
+        # mooncake.reshard without building or installing the wheel. The
+        # real-TE suites skip unless MC_R2R_NATIVE=1, so this stays CPU-only.
+        PYTHONPATH: ${{ github.workspace }}/mooncake-reshard/python
+      run: |
+        status=0
+        for py in python3.10 python3.12; do
+          echo "=== Running Reshard SDK contracts with ${py} ==="
+          "${py}" -m pytest -q mooncake-reshard/tests || status=1
+        done
+        exit "$status"
+      shell: bash
+
+    - name: Verify fast-checks results
+      env:
+        TYPOS_OUTCOME: ${{ steps.typos.outcome }}
+        CODE_FORMAT_OUTCOME: ${{ steps.code_format.outcome }}
+        PYTHON_CHECKS_OUTCOME: ${{ steps.python_checks.outcome }}
+        RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
+        RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
+        CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
+        SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
+        ENGRAM_CONTRACTS_OUTCOME: ${{ steps.engram_contracts.outcome }}
+        RESHARD_SDK_TESTS_OUTCOME: ${{ steps.reshard_sdk_tests.outcome }}
+      run: |
+        failed=()
+        check_outcome() {
+          local label="$1" outcome="$2"
+          echo "${label}: ${outcome}"
+          if [ "${outcome}" != "success" ]; then
+            echo "::error::${label} did not succeed (outcome: ${outcome})"
+            failed+=("${label}")
+          fi
+        }
+
+        check_outcome "Spell Check Repo" "${TYPOS_OUTCOME}"
+        check_outcome "Check code format" "${CODE_FORMAT_OUTCOME}"
+        check_outcome "Check changed Python files" "${PYTHON_CHECKS_OUTCOME}"
+        check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
+        check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"
+        check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
+        check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
+        check_outcome "Run CPU table, facade and range-plan contracts" "${ENGRAM_CONTRACTS_OUTCOME}"
+        check_outcome "Run Reshard SDK CPU contracts" "${RESHARD_SDK_TESTS_OUTCOME}"
+
+        if [ "${#failed[@]}" -gt 0 ]; then
+          echo "Failed fast-checks (${#failed[@]}): ${failed[*]}"
+          exit 1
+        fi
+      shell: bash
 
   docs-check:
     name: Check Sphinx docs build
-    needs: check-paths
-    if: needs.check-paths.outputs.docs == 'true'
+    needs: [fast-checks]
+    if: needs.fast-checks.outputs.docs == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v4
       with:
@@ -513,293 +265,77 @@ jobs:
       working-directory: docs
       run: make html SPHINXOPTS=-W
 
-  check-paths:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      src: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.src }}
-      tent: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.tent }}
-      docs: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.docs }}
-    steps:
-      - uses: actions/checkout@v4
-        if: github.event_name != 'workflow_dispatch'
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: dorny/paths-filter@v3
-        if: github.event_name != 'workflow_dispatch'
-        id: filter
-        with:
-          # PRs use their base branch; pushes compare against the previous push
-          # on this ref, including release branches.
-          base: ${{ github.event_name == 'push' && github.ref || '' }}
-          filters: |
-            src:
-              - 'mooncake-*/**'
-              - 'extern/**'
-              - 'cmake/**'
-              - 'CMakeLists.txt'
-              - 'dependencies.sh'
-              - 'scripts/**'
-              - '.github/actions/**'
-              - '.github/workflows/**'
-            tent:
-              - 'mooncake-transfer-engine/**'
-              - 'mooncake-common/**'
-              - 'extern/**'
-              - 'cmake/**'
-              - 'CMakeLists.txt'
-              - 'dependencies.sh'
-              - 'scripts/ci/run_transfer_engine_rust_smoke.sh'
-              - '.github/actions/**'
-              - '.github/workflows/ci.yml'
-            docs:
-              - 'docs/**'
-              - '.github/workflows/ci.yml'
-
-  build-wheel-cu13:
-    needs: [spell-check, clang-format, check-paths]
-    if: *run-ci-for-source-changes
-    uses: ./.github/workflows/_build-wheel.yaml
-    with:
-      variant: cuda13
-      python-versions: '["3.12"]'
-      artifact-prefix: mooncake-wheel-cu130
-      version-override: 0.0.0.dev0
-
-  build-wheel-efa:
-    needs: [spell-check, clang-format, check-paths]
-    if: *run-ci-for-source-changes
-    uses: ./.github/workflows/ci_efa.yml
-    secrets: inherit
-
-  build-wheel-rocm:
-    needs: [spell-check, clang-format, check-paths]
-    if: needs.check-paths.outputs.src == 'true'
-    uses: ./.github/workflows/ci_rocm.yml
-    secrets: inherit
-
-  tent-ci:
-    needs: [spell-check, clang-format, check-paths]
-    if: needs.check-paths.outputs.tent == 'true'
+  ordinary-result:
+    name: Automatic Ordinary CI
+    if: github.event_name != 'push' && github.event_name != 'schedule' && always()
+    needs: [fast-checks, docs-check]
     runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: cuda-on
-            cmake_flags: '-DUSE_CUDA=ON -DCMAKE_EXE_LINKER_FLAGS=-L/usr/local/cuda/lib64/stubs'
-            need_cuda: true
-            metrics_flags: ''
-          - name: cuda-off
-            cmake_flags: '-DUSE_CUDA=OFF'
-            need_cuda: false
-            metrics_flags: ''
-          - name: cuda-off-metrics-on
-            cmake_flags: '-DUSE_CUDA=OFF'
-            need_cuda: false
-            metrics_flags: '-DTENT_METRICS_ENABLED=ON'
-          # Exercise the native UB target with its injected mock adapter. A
-          # Debug build also catches ODR/link errors hidden by optimization.
-          - name: ub-mock
-            cmake_flags: '-DUSE_CUDA=OFF -DUSE_UB=ON -DCMAKE_BUILD_TYPE=Debug'
-            need_cuda: false
-            metrics_flags: ''
-    name: tent-ci (${{ matrix.name }})
-    env:
-      CI: "true"
-      SCCACHE_GHA_ENABLED: "true"
-
+    timeout-minutes: 5
     steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
+      - name: Require completed ordinary checks
+        env:
+          FAST: ${{ needs.fast-checks.result }}
+          DOCS: ${{ needs.docs-check.result }}
+          EXPECTED_DOCS: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
+        run: |
+          test "$FAST" = success
+          test "$DOCS" = "$EXPECTED_DOCS"
 
-    - name: Free up disk space
-      if: matrix.need_cuda
-      uses: ./.github/actions/free-disk-space
+  heavy:
+    needs: [fast-checks]
+    if: >-
+      !failure() && !cancelled() &&
+      ((github.event_name == 'schedule' &&
+        github.repository == 'kvcache-ai/Mooncake') ||
+       (github.event_name != 'pull_request' &&
+        needs.fast-checks.result == 'success' &&
+        (needs.fast-checks.outputs.src == 'true' ||
+         needs.fast-checks.outputs.tent == 'true' ||
+         needs.fast-checks.outputs.store_rs == 'true')))
+    uses: ./.github/workflows/_ci-heavy.yml
+    with:
+      checkout_ref: ${{ github.event.merge_group.head_sha || github.sha }}
+      src: ${{ github.event_name == 'schedule' || needs.fast-checks.outputs.src == 'true' }}
+      tent: ${{ github.event_name == 'schedule' || needs.fast-checks.outputs.tent == 'true' }}
+      store_rs: ${{ github.event_name == 'schedule' || needs.fast-checks.outputs.store_rs == 'true' }}
 
-    - name: Install CUDA Toolkit
-      if: matrix.need_cuda
-      uses: Jimver/cuda-toolkit@v0.2.24
-      with:
-        cuda: '12.8.1'
-        linux-local-args: '["--toolkit"]'
-        method: 'network'
-        sub-packages: '["nvcc", "nvrtc-dev"]'
-
-    - name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - name: Configure sccache
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_RESULTS_URL', process.env.ACTIONS_RESULTS_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-    - name: Install dependencies
-      run: |
-        sudo apt update -y
-        sudo apt install -y ninja-build
-        sudo bash -x dependencies.sh -y
-        df -h
-      shell: bash
-
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-
-    - name: Configure project with TENT
-      run: |
-        mkdir build-tent
-        cd build-tent
-        cmake -G Ninja .. -DUSE_TENT=ON -DUSE_HTTP=ON -DENABLE_SCCACHE=ON -DBUILD_UNIT_TESTS=ON -DBUILD_EXAMPLES=ON -DENABLE_DEBUG_SYMBOLS=OFF ${{ matrix.cmake_flags }} ${{ matrix.metrics_flags }}
-      shell: bash
-
-    - name: Build project with TENT
-      run: |
-        if [ "${{ matrix.need_cuda }}" = "true" ]; then
-          export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-          export LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LIBRARY_PATH
-        fi
-        cd build-tent
-        cmake --build .
-        sudo cmake --install .
-      shell: bash
-
-    # Check the Transfer Engine Rust crate against the freshly built C++
-    # libraries. This is a compile/link check, so it is safe to run on every
-    # matrix leg (including the cuda-on leg, which only verifies that the
-    # USE_CUDA code paths compile).
-    - name: Check Transfer Engine Rust bindings, examples, and tests
-      run: |
-        if [ -f /usr/local/cuda/lib64/stubs/libcuda.so ] && \
-           [ ! -e /usr/local/cuda/lib64/stubs/libcuda.so.1 ]; then
-          sudo ln -s libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
-        fi
-        if [ "${{ matrix.need_cuda }}" = "true" ]; then
-          export LD_LIBRARY_PATH=/usr/local/cuda/lib64/stubs:$LD_LIBRARY_PATH
-        fi
-        cd mooncake-transfer-engine/rust
-        export MOONCAKE_BUILD_DIR=$GITHUB_WORKSPACE/build-tent
-        export MOONCAKE_TE_LIB_DIR=$GITHUB_WORKSPACE/build-tent/mooncake-transfer-engine/src
-        export MOONCAKE_TE_INCLUDE_DIR=$GITHUB_WORKSPACE/mooncake-transfer-engine/include
-        cargo test --lib
-        cargo test --examples --tests --no-run
-        cargo clean
-      shell: bash
-
-    # Only run tests on the cuda-off leg. GitHub runners have no real GPU;
-    # with USE_CUDA=ON tent's cuda_probe hits the CUDA stub library at
-    # runtime and drives some dispatch paths past the fake objects the
-    # unit tests rely on, causing false failures. cuda-on still validates
-    # that every #ifdef USE_CUDA branch compiles.
-    - name: Test (TENT)
-      id: ctest
-      if: '!matrix.need_cuda'
-      run: |
-        cd build-tent
-        mkdir -p test-results
-        ctest --test-dir mooncake-transfer-engine/tent/tests -j \
-          --output-on-failure \
-          --output-junit "$GITHUB_WORKSPACE/build-tent/test-results/ctest.xml"
-      shell: bash
-
-    - name: Preserve TENT CTest diagnostics
-      if: ${{ always() && steps.ctest.outcome == 'failure' }}
-      uses: ./.github/actions/ctest-diagnostics
-      with:
-        summary-title: TENT CTest failure (${{ matrix.name }})
-        artifact-name: ctest-diagnostics-tent-${{ matrix.name }}
-        junit-report: build-tent/test-results/ctest.xml
-        failed-tests-log: build-tent/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTestsFailed.log
-        last-test-log: build-tent/mooncake-transfer-engine/tent/tests/Testing/Temporary/LastTest.log
-
-    - name: Start Metadata Server
-      if: '!matrix.need_cuda'
-      run: |
-        cd mooncake-transfer-engine/example/http-metadata-server-python
-        pip install aiohttp
-        python ./bootstrap_server.py &
-        sleep 2
-      shell: bash
-
-    - name: Run Transfer Engine Rust smoke test
-      if: '!matrix.need_cuda'
-      env:
-        MOONCAKE_BUILD_DIR: ${{ github.workspace }}/build-tent
-        MOONCAKE_TE_RUST_LINK_ASAN: "0"
-      run: ./scripts/ci/run_transfer_engine_rust_smoke.sh
-      shell: bash
-
-    - name: Run sccache stat for check
-      if: ${{ env.SCCACHE_PATH != '' }}
-      shell: bash
-      run: ${SCCACHE_PATH} --show-stats
-
-  ci-gate:
-    name: CI Gate
-    if: always()
-    needs:
-      - check-paths
-      - spell-check
-      - clang-format
-      - python-lint
-      - docs-check
-      - reshard-type-check
-      - ci-script-tests
-      - build-wheel
-      - unit-tests
-      - build-flags
-      - test-wheel-ubuntu
-      - build-wheel-cu13
-      - build-wheel-efa
-      - build-wheel-rocm
-      - tent-ci
-    runs-on: ubuntu-latest
+  queue-heavy-result:
+    name: Report merge queue heavy result
+    if: github.event_name == 'merge_group' && always()
+    needs: [fast-checks, heavy]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
     steps:
-      # Each path-gated group must succeed when selected and be skipped otherwise.
-      # A failed selector must never turn skipped builds into a successful gate.
-      - name: Check unconditional jobs
+      # Queue commits have a different SHA from the PR head approved by /ci.
+      # Report their own required status without executing any checked-out code.
+      - uses: actions/github-script@v7
         env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-          PASSED: >-
-            ${{ needs.check-paths.result == 'success' &&
-                needs.spell-check.result == 'success' &&
-                needs.clang-format.result == 'success' &&
-                needs.python-lint.result == 'success' &&
-                needs.reshard-type-check.result == 'success' &&
-                needs.ci-script-tests.result == 'success' }}
-        run: |
-          echo "$NEEDS_JSON"
-          test "$PASSED" = true
-
-      - name: Check source jobs
-        env:
-          EXPECTED: ${{ needs.check-paths.outputs.src == 'true' && 'success' || 'skipped' }}
-          RESULTS: >-
-            ${{ needs.build-wheel.result }}
-            ${{ needs.unit-tests.result }}
-            ${{ needs.build-flags.result }}
-            ${{ needs.test-wheel-ubuntu.result }}
-            ${{ needs.build-wheel-cu13.result }}
-            ${{ needs.build-wheel-efa.result }}
-            ${{ needs.build-wheel-rocm.result }}
-        run: |
-          for result in $RESULTS; do
-            test "$result" = "$EXPECTED" || exit 1
-          done
-
-      - name: Check TENT jobs
-        env:
-          EXPECTED: ${{ needs.check-paths.outputs.tent == 'true' && 'success' || 'skipped' }}
-          RESULT: ${{ needs.tent-ci.result }}
-        run: test "$RESULT" = "$EXPECTED"
-
-      - name: Check documentation job
-        env:
-          EXPECTED: ${{ needs.check-paths.outputs.docs == 'true' && 'success' || 'skipped' }}
-          RESULT: ${{ needs.docs-check.result }}
-        run: test "$RESULT" = "$EXPECTED"
+          FAST_RESULT: ${{ needs.fast-checks.result }}
+          NEEDS_HEAVY: >-
+            ${{ needs.fast-checks.outputs.src == 'true' ||
+                needs.fast-checks.outputs.tent == 'true' ||
+                needs.fast-checks.outputs.store_rs == 'true' }}
+          HEAVY_RESULT: ${{ needs.heavy.result }}
+        with:
+          script: |
+            const needsHeavy = process.env.NEEDS_HEAVY === 'true';
+            const passed =
+              process.env.FAST_RESULT === 'success' &&
+              (needsHeavy
+                ? process.env.HEAVY_RESULT === 'success'
+                : process.env.HEAVY_RESULT === 'skipped');
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.payload.merge_group.head_sha,
+              context: 'Heavy CI',
+              state: passed ? 'success' : 'failure',
+              description:
+                process.env.FAST_RESULT !== 'success'
+                  ? 'Merge queue fast checks did not succeed'
+                  : needsHeavy
+                    ? 'Merge queue heavy CI result'
+                    : 'No heavy paths changed in merge group',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            });

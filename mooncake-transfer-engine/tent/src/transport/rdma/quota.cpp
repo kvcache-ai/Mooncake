@@ -106,16 +106,17 @@ Status DeviceSelector::allocate(uint64_t total_length, uint32_t num_slices,
 
     // Exclude NICs that have proven unable to GPUDirect-DMA to this GPU. Only
     // engaged once something has actually been learned (permissive fabrics pay
-    // nothing) and only for GPU/cuda locations.
+    // nothing) and only for CUDA/MLU device locations.
     if (GdrReachability::hasAnyExclusion()) {
         LocationParser lp(location);
-        if (lp.type() == "cuda" && lp.index() >= 0) {
+        const int gpu_ordinal = gdrOrdinal(lp);
+        if (gpu_ordinal >= 0) {
             auto& gdr = GdrReachability::instance();
             for (const auto& kv : devices_) {
                 int dev_id = kv.first;
                 if (dev_id < 0 || dev_id >= 64) continue;
                 const auto* nic = local_topology_->getNicEntry(dev_id);
-                if (nic && !gdr.localReachable(nic->name, lp.index()))
+                if (nic && !gdr.localReachable(nic->name, gpu_ordinal))
                     device_mask &= ~(1ULL << dev_id);
             }
         }
@@ -142,8 +143,11 @@ Status DeviceSelector::allocate(uint64_t total_length, uint32_t num_slices,
                 int dev_id = tl_eligible[tl_rr_counter % tl_eligible.size()];
                 tl_rr_counter++;
                 slice_dev_ids.push_back(dev_id);
+                // Last slice takes what is left; see the header.
                 uint64_t this_slice_bytes =
-                    std::min(slice_bytes, total_length - offset);
+                    (i + 1 == num_slices)
+                        ? total_length - offset
+                        : std::min(slice_bytes, total_length - offset);
                 offset += this_slice_bytes;
                 // Baseline mode does not track inflight (release() and
                 // chargeDevice() skip it too); only lifetime traffic counts.
@@ -218,6 +222,19 @@ int DeviceSelector::getDeviceRank(const std::string& location,
     return 0;
 }
 
+size_t DeviceSelector::candidateRankEnd(const Topology::MemEntry* entry,
+                                        uint64_t device_mask) const {
+    if (!sched_params_.closest_tier_only) return Topology::DevicePriorityRanks;
+    for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
+        for (int dev_id : entry->device_list[rank]) {
+            if (usable(dev_id) && (device_mask & (1ULL << dev_id)) != 0 &&
+                isNumaEligible(entry, dev_id))
+                return rank + 1;
+        }
+    }
+    return Topology::DevicePriorityRanks;
+}
+
 Status DeviceSelector::buildCandidates(const Topology::MemEntry* entry,
                                        uint64_t slice_bytes,
                                        uint64_t device_mask,
@@ -244,8 +261,10 @@ Status DeviceSelector::buildCandidates(const Topology::MemEntry* entry,
         candidates.push_back(c);
     };
 
+    const size_t rank_end = candidateRankEnd(entry, device_mask);
+
     // First pass: filter by device priority (QoS filtering)
-    for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
+    for (size_t rank = 0; rank < rank_end; ++rank) {
         for (int dev_id : entry->device_list[rank]) {
             if (!usable(dev_id)) continue;
             if ((device_mask & (1ULL << dev_id)) == 0) continue;
@@ -263,7 +282,7 @@ Status DeviceSelector::buildCandidates(const Topology::MemEntry* entry,
 
     // Retry without QoS filtering; availability and NUMA exclusion stay.
     if (candidates.empty()) {
-        for (size_t rank = 0; rank < Topology::DevicePriorityRanks; ++rank) {
+        for (size_t rank = 0; rank < rank_end; ++rank) {
             for (int dev_id : entry->device_list[rank]) {
                 if (!usable(dev_id)) continue;
                 if ((device_mask & (1ULL << dev_id)) == 0) continue;
@@ -360,10 +379,16 @@ void DeviceSelector::selectMultiPath(const std::vector<Candidate>& candidates,
     }
     // Charge each device what its slices actually carry, in the caller's
     // slice order, so release() (which returns the slice's length) balances
-    // per device; ceil(total / n) per slice would not.
+    // per device; ceil(total / n) per slice would not. The last slice takes
+    // what is left rather than a whole block -- planRdmaSlices() folds a
+    // short tail into it -- so it can be longer than slice_bytes, and
+    // charging it a block would leave the fold released but never charged.
     uint64_t offset = 0;
     for (size_t i = first; i < slice_dev_ids.size(); ++i) {
-        const uint64_t bytes = std::min(slice_bytes, total_length - offset);
+        const uint64_t bytes =
+            (i + 1 == slice_dev_ids.size())
+                ? total_length - offset
+                : std::min(slice_bytes, total_length - offset);
         offset += bytes;
         auto& dev = devices_[slice_dev_ids[i]];
         dev.addInflight(bytes);

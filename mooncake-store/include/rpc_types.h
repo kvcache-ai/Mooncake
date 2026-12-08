@@ -2,17 +2,31 @@
 
 #include <optional>
 
+#include <ylt/util/tl/expected.hpp>
+
 #include "types.h"
 #include "replica.h"
 #include "task_manager.h"
+#include "weight_management.h"
 
 namespace mooncake {
+
+template <typename T>
+using WeightRpcResult =
+    tl::expected<tl::expected<T, WeightManagementError>, ErrorCode>;
 
 struct ObjectMeta {
     std::string key;
     std::optional<uint64_t> object_checksum;
+    uint64_t shared_kv_allocation_id = 0;
 };
-YLT_REFL(ObjectMeta, key, object_checksum);
+YLT_REFL(ObjectMeta, key, object_checksum, shared_kv_allocation_id);
+
+struct SharedKvObjectRef {
+    std::string key;
+    uint64_t allocation_id = 0;
+};
+YLT_REFL(SharedKvObjectRef, key, allocation_id);
 
 enum class ReplicaActionType {
     ADD = 0,
@@ -78,6 +92,12 @@ struct GetReplicaListResponse {
     std::vector<Replica::Descriptor> replicas;
     uint64_t lease_ttl_ms;
     std::optional<uint64_t> object_checksum;
+    // The tenant the master resolved the query to: the requesting tenant when
+    // tenant isolation is on, "default" otherwise. Readers forward it in
+    // VerifyDiskReplicaRequest so the replica owner probes and evicts under
+    // the exact scope the write path used. Empty when the master predates
+    // this field.
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
 
     GetReplicaListResponse() : lease_ttl_ms(0) {}
     GetReplicaListResponse(
@@ -88,7 +108,8 @@ struct GetReplicaListResponse {
           lease_ttl_ms(lease_ttl_ms_param),
           object_checksum(object_checksum_param) {}
 };
-YLT_REFL(GetReplicaListResponse, replicas, lease_ttl_ms, object_checksum);
+YLT_REFL(GetReplicaListResponse, replicas, lease_ttl_ms, object_checksum,
+         resolved_tenant_id);
 
 struct CachedQueryResultResponse {
     bool success;
@@ -182,6 +203,8 @@ enum class JobStatus {
     SUCCEEDED,
     FAILED,
     CANCELED,
+    CANCELING,
+    TIMED_OUT,
 };
 
 inline std::ostream& operator<<(std::ostream& os, const JobStatus& status) {
@@ -203,6 +226,12 @@ inline std::ostream& operator<<(std::ostream& os, const JobStatus& status) {
             break;
         case JobStatus::CANCELED:
             os << "CANCELED";
+            break;
+        case JobStatus::CANCELING:
+            os << "CANCELING";
+            break;
+        case JobStatus::TIMED_OUT:
+            os << "TIMED_OUT";
             break;
         default:
             os << "UNKNOWN_JOB_STATUS";
@@ -236,6 +265,20 @@ YLT_REFL(QueryJobResponse, id, type, status, created_at_ms_epoch,
          last_updated_at_ms_epoch, segments, succeeded_units, failed_units,
          blocked_units, active_units, migrated_bytes, message);
 
+struct DrainJobListRequest {
+    std::optional<JobStatus> status;
+    std::optional<std::string> segment;
+    std::string page_token;
+    uint32_t limit = 100;
+};
+YLT_REFL(DrainJobListRequest, status, segment, page_token, limit);
+
+struct ListDrainJobsResponse {
+    std::vector<QueryJobResponse> jobs;
+    std::string next_page_token;
+};
+YLT_REFL(ListDrainJobsResponse, jobs, next_page_token);
+
 /**
  * @brief Response structure for QueryTask operation
  */
@@ -267,6 +310,12 @@ struct QueryTaskResponse {
 YLT_REFL(QueryTaskResponse, id, type, status, created_at_ms_epoch,
          last_updated_at_ms_epoch, assigned_client, message);
 
+struct ListTasksResponse {
+    std::vector<QueryTaskResponse> tasks;
+    std::string next_page_token;
+};
+YLT_REFL(ListTasksResponse, tasks, next_page_token);
+
 /**
  * @brief Task execution structure
  */
@@ -276,6 +325,7 @@ struct TaskAssignment {
     std::string payload;
     int64_t created_at_ms_epoch;
     uint32_t max_retry_attempts;
+    struct_pack::compatible<bool, 1> retry_capacity_on_master;
 
     TaskAssignment() = default;
     TaskAssignment(const Task& task)
@@ -286,10 +336,14 @@ struct TaskAssignment {
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   task.created_at.time_since_epoch())
                   .count())),
-          max_retry_attempts(task.max_retry_attempts) {}
+          max_retry_attempts(task.max_retry_attempts) {
+        if (task.retained_by_drain) {
+            retry_capacity_on_master = true;
+        }
+    }
 };
 YLT_REFL(TaskAssignment, id, type, payload, created_at_ms_epoch,
-         max_retry_attempts);
+         max_retry_attempts, retry_capacity_on_master);
 
 /**
  * @brief Task update structure
@@ -298,10 +352,11 @@ struct TaskCompleteRequest {
     UUID id;
     TaskStatus status;
     std::string message;
+    struct_pack::compatible<bool, 1> target_allocation_failed;
 
     TaskCompleteRequest() = default;
 };
-YLT_REFL(TaskCompleteRequest, id, status, message);
+YLT_REFL(TaskCompleteRequest, id, status, message, target_allocation_failed);
 
 struct BatchGetOffloadObjectResponse {
     uint64_t batch_id;
@@ -321,5 +376,58 @@ struct BatchGetOffloadObjectResponse {
 };
 YLT_REFL(BatchGetOffloadObjectResponse, batch_id, pointers,
          transfer_engine_addr, gc_ttl_ms);
+
+// Verify request on the offload RPC server. Offload files are written under
+// the object's recorded tenant, which is not necessarily the owning client's
+// own tenant, so the reader ships its own tenant along: the master only ever
+// shows a reader replicas of its own tenant's objects, which makes the
+// reader's tenant the same scope the write path used.
+//
+// resolved_tenant_id carries the tenant the master resolved for the reader's
+// query, forwarded verbatim from GetReplicaListResponse. That is the exact
+// scope the write path used, so an owner that sees it probes and evicts under
+// it alone and skips the default-scope ambiguity probe entirely; with tenant
+// isolation on, a same-named healthy object under the default scope no longer
+// shields a dangling tenant-scoped replica from eviction. Empty when the
+// reader or the master predates the field: the owner keeps the old
+// probe-both-scopes behavior.
+//
+// replica_ids is parallel to keys and carries the id of the replica the
+// reader failed on, taken from the replica descriptor the master handed out.
+// The owner forwards it as an eviction precondition: the master evicts only
+// when its current record is still that replica, so a replica replaced
+// between the reader's query and the verify is left untouched and the reader
+// re-queries to discover the replacement. When the reader predates the field
+// the owner cannot enforce the precondition and reports undetermined for the
+// key rather than falling back to an unconditional eviction.
+struct VerifyDiskReplicaRequest {
+    std::string tenant_id;
+    std::vector<std::string> keys;
+    struct_pack::compatible<std::string, 1> resolved_tenant_id;
+    struct_pack::compatible<std::vector<uint64_t>, 2> replica_ids;
+
+    VerifyDiskReplicaRequest() = default;
+    VerifyDiskReplicaRequest(std::string tenant_id_param,
+                             std::vector<std::string> keys_param)
+        : tenant_id(std::move(tenant_id_param)), keys(std::move(keys_param)) {}
+};
+YLT_REFL(VerifyDiskReplicaRequest, tenant_id, keys, resolved_tenant_id,
+         replica_ids);
+
+// Answer to a replica verify on the offload RPC server: per-key what the
+// owner found and did. 1 = backing file present (reader retries the same
+// replica), 0 = the replica the reader failed on is no longer in the master's
+// metadata (the owner evicted it, or a replacement superseded it; the reader
+// re-queries), 2 = the owner could not determine (storage layer trouble, the
+// reader shipped no replica id to enforce, or the eviction did not go
+// through) — a reader must never treat an undetermined answer as gone.
+struct VerifyDiskReplicaResponse {
+    std::vector<uint8_t> states;
+
+    VerifyDiskReplicaResponse() = default;
+    explicit VerifyDiskReplicaResponse(std::vector<uint8_t> states_param)
+        : states(std::move(states_param)) {}
+};
+YLT_REFL(VerifyDiskReplicaResponse, states);
 
 }  // namespace mooncake

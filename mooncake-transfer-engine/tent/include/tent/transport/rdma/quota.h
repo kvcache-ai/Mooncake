@@ -188,7 +188,15 @@ class DeviceSelector {
 
     // Allocate devices for a request (new API)
     // slice_bytes: pre-calculated slice size from rdma_transport to ensure
-    // consistency
+    // consistency.
+    //
+    // The slices partition the request: the first num_slices - 1 carry
+    // slice_bytes each and the last carries what is left, which is a block
+    // plus a folded-in tail when planRdmaSlices() folded one -- so it can be
+    // longer than slice_bytes. Each device is charged what its slices
+    // actually carry, so release(), which returns a slice's real length,
+    // balances. Charging every slice slice_bytes would leave the folded tail
+    // released but never charged, and inflight_bytes is unsigned.
     Status allocate(uint64_t total_length, uint32_t num_slices,
                     uint64_t slice_bytes, const std::string &location,
                     std::vector<int> &slice_dev_ids, int priority = PRIO_HIGH,
@@ -291,6 +299,10 @@ class DeviceSelector {
         // Hard-exclude known cross-NUMA NICs; unknown NUMA keeps
         // numa_tier_weights.
         bool strict_local_numa = false;
+
+        // Score only the closest rank holding an eligible NIC, as baseline
+        // mode does, instead of spraying slices across every rank.
+        bool closest_tier_only = false;
 
         // EWMA bandwidth learning rate (0.0 = full adaptation, 1.0 = no
         // learning)
@@ -400,6 +412,11 @@ class DeviceSelector {
         if (!entry || !local_topology_) return true;
         return !local_topology_->isCrossNuma(*entry, dev_id);
     }
+
+    // One past the last rank buildCandidates scans: every rank, or with
+    // closest_tier_only the first rank holding an eligible NIC.
+    size_t candidateRankEnd(const Topology::MemEntry *entry,
+                            uint64_t device_mask) const;
 
     Status buildCandidates(const Topology::MemEntry *entry,
                            uint64_t slice_bytes, uint64_t device_mask,

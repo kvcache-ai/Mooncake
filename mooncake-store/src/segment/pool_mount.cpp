@@ -14,8 +14,9 @@ RegionKind ClassifyRegion(const Segment& segment) {
 }
 
 RegionResourceSpec MakeResourceSpec(const Segment& segment) {
-    return RegionResourceSpec{segment.id, segment.name, segment.base,
-                              segment.size, segment.te_endpoint};
+    return RegionResourceSpec{segment.id,          segment.name,
+                              segment.base,        segment.size,
+                              segment.te_endpoint, segment.protocol};
 }
 
 }  // namespace
@@ -88,6 +89,7 @@ SegmentPool::WriteAccess::PrepareWithLiveAllocations(
     if (!resource) {
         return tl::make_unexpected(resource.error());
     }
+    resource->resource().allocator()->SetLocality(segment.locality);
     resource->resource().allocator()->AttachUsageTracker(
         segment_pool_.usage_tracker_);
     MountedRegion mounted{segment, client_id, SegmentStatus::OK, kind};
