@@ -3835,12 +3835,76 @@ TEST(TentUpdateSliceStatusTest, SingleSliceDoesNotOverwriteCanceledTask) {
     slice->length = 4096;
     slice->word = PENDING;
 
-    updateSliceStatus(slice, COMPLETED);
+    EXPECT_TRUE(updateSliceStatus(slice, COMPLETED));
     EXPECT_EQ(task->status_word, CANCELED);
     EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
 
     RdmaSliceStorage::Get().deallocate(slice);
     task->deref();
+}
+
+TEST(TentSlabAllocatorTest, ExitingThreadReturnsCachedBlocksToGlobalPool) {
+    struct EphemeralObj {
+        uint64_t magic = 0xabcdef0123456789ULL;
+    };
+    auto& slab = Slab<EphemeralObj>::Get();
+    // Stay strictly below kMaxFreeListSizeInThread so nothing overflows to
+    // the global free list before the thread exits.
+    constexpr size_t kCount = SlabBase::kMaxFreeListSizeInThread / 2;
+    std::unordered_set<EphemeralObj*> thread_blocks;
+    thread_blocks.reserve(kCount);
+    std::thread short_lived([&]() {
+        std::vector<EphemeralObj*> ptrs;
+        ptrs.reserve(kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = slab.allocate();
+            ASSERT_NE(p, nullptr);
+            ptrs.push_back(p);
+            thread_blocks.insert(p);
+        }
+        for (auto* p : ptrs) slab.deallocate(p);
+    });
+    short_lived.join();
+
+    // A fresh thread must reuse the exited thread's returned blocks from the
+    // global pool instead of leaking them for the process lifetime.
+    std::thread consumer([&]() {
+        std::vector<EphemeralObj*> reused;
+        reused.reserve(kCount);
+        size_t hits = 0;
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = slab.allocate();
+            ASSERT_NE(p, nullptr);
+            if (thread_blocks.count(p)) ++hits;
+            reused.push_back(p);
+        }
+        EXPECT_EQ(hits, kCount);
+        for (auto* p : reused) slab.deallocate(p);
+    });
+    consumer.join();
+}
+
+TEST(TentSlabAllocatorTest, ThreadExitAfterSlabDestroyedIsSafe) {
+    std::atomic<bool> cached{false};
+    std::atomic<bool> slab_destroyed{false};
+    std::thread worker;
+    {
+        SlabBase local_slab(64);
+        worker = std::thread([&]() {
+            void* p = local_slab.allocate();
+            EXPECT_NE(p, nullptr);
+            if (p) local_slab.deallocate(p);
+            cached.store(true, std::memory_order_release);
+            while (!slab_destroyed.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        });
+        while (!cached.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+    slab_destroyed.store(true, std::memory_order_release);
+    worker.join();
 }
 
 TEST(TentSlabAllocatorTest, CrossThreadGlobalFreeListTransfer) {
@@ -4712,6 +4776,36 @@ TEST_F(RdmaWorkersSharedQpTest,
         EXPECT_EQ(slice->word, PENDING);
         EXPECT_EQ(slice->completions_owed.fetch_sub(1), 1);
     }
+}
+
+TEST_F(RdmaWorkersSharedQpTest, AcknowledgeBatchReportsOnlyActualTransitions) {
+    auto* s_ok = makeSlice();
+    auto* s_canceled = makeSlice();
+    auto* s_missing = makeSlice();
+    RdmaEndPointTestPeer::pretendPosted(endpoint_, 0, s_ok);
+    RdmaEndPointTestPeer::pretendPosted(endpoint_, 0, s_canceled);
+    // Simulate a concurrent cancel/timeout resolving s_canceled before poll.
+    ASSERT_TRUE(updateSliceStatus(s_canceled, CANCELED));
+
+    RdmaSlice* batch[3] = {s_ok, s_canceled, s_missing};
+    uint8_t transitioned[3] = {0xff, 0xff, 0xff};
+    const size_t popped =
+        endpoint_->acknowledgeBatch(0, batch, 3, COMPLETED, {}, transitioned);
+
+    EXPECT_EQ(popped, 2u);
+    EXPECT_EQ(transitioned[0], 1u);
+    EXPECT_EQ(transitioned[1], 0u);
+    EXPECT_EQ(transitioned[2], 0u);
+    EXPECT_EQ(s_ok->word, COMPLETED);
+    EXPECT_EQ(s_canceled->word, CANCELED);
+    EXPECT_EQ(s_missing->word, PENDING);
+    EXPECT_TRUE(RdmaEndPointTestPeer::queueEmpty(endpoint_, 0));
+    EXPECT_EQ(RdmaEndPointTestPeer::wrDepth(endpoint_, 0), 0);
+    EXPECT_EQ(cq_.getQuota(), 0);
+    // Caller pays completions_owed after post-ack handling.
+    EXPECT_EQ(s_ok->completions_owed.fetch_sub(1), 1);
+    EXPECT_EQ(s_canceled->completions_owed.fetch_sub(1), 1);
+    EXPECT_TRUE(updateSliceStatus(s_missing, CANCELED));
 }
 
 TEST_F(RdmaWorkersSharedQpTest, TimeoutSweepGivesTheOtherLaneItsSliceBack) {
@@ -6790,7 +6884,7 @@ TEST(TentUpdateSliceStatusTest, SingleSliceCompletedFastPath) {
     slice->length = 4096;
     slice->word = PENDING;
 
-    updateSliceStatus(slice, COMPLETED);
+    EXPECT_TRUE(updateSliceStatus(slice, COMPLETED));
     EXPECT_EQ(slice->word, COMPLETED);
     EXPECT_EQ(task->status_word, COMPLETED);
     EXPECT_EQ(task->transferred_bytes, 4096u);
@@ -6798,7 +6892,7 @@ TEST(TentUpdateSliceStatusTest, SingleSliceCompletedFastPath) {
     EXPECT_EQ(task->resolved_slices.load(std::memory_order_acquire), 1);
     EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
 
-    updateSliceStatus(slice, COMPLETED);
+    EXPECT_FALSE(updateSliceStatus(slice, COMPLETED));
     EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
     EXPECT_EQ(task->transferred_bytes, 4096u);
 

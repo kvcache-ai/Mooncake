@@ -16,6 +16,7 @@
 #define TENT_ENDPOINT_H
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <queue>
@@ -289,12 +290,14 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // same QP: acquires endpoint/QP locks and releases quota once per run.
     // `on_swept` is invoked only for earlier prefix slices swept ahead of a
     // target slice (the target slices themselves are already retired by
-    // caller).
+    // caller). When `out_transitioned` is non-null, `out_transitioned[i]` is
+    // set to 1 iff `slices[i]` was popped from the queue and won the
+    // PENDING -> `status` transition, and 0 otherwise.
     size_t acknowledgeBatch(
         int qp_index, RdmaSlice* const* slices, size_t slice_count,
         TransferStatusEnum status,
         const std::function<void(RdmaSlice*)>& on_swept = {},
-        bool pay_completion_owed = false);
+        uint8_t* out_transitioned = nullptr);
 
     // Resolve a posting-order prefix without retiring its hardware/CQ
     // accounting. Used for software timeouts: the endpoint is moved to ERR
