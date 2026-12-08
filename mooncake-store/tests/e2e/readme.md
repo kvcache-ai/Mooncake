@@ -208,6 +208,28 @@ This smoke does not cover the full crash/corruption/lease-contention matrix,
 S3 outages, large-scale memory/freeze-time measurements, or safe OpLog pruning.
 Keep batch history until retention/pruning has its own verified recovery gate.
 
+## Redis Cluster routing and OpLog integration
+
+Build `redis_ha_kv_backend_test`, `high_availability_test`, `mooncake_master`, and
+`oplog_ha_client` with `STORE_USE_REDIS=ON`. From the repository root, run:
+
+```bash
+bash mooncake-store/tests/e2e/run_oplog_batch_cluster_test.sh --redis-cluster build
+```
+
+The same entry point retains its offline script tests when called without
+arguments. Redis mode starts two private three-primary, six-replica clusters and
+a standalone primary/replica pair. The second cluster, on
+`REDIS_TEST_BASE_PORT + 100`, enables AOF on every node with `appendfsync
+always` so WAITAOF acknowledgments are deterministic; it serves the
+`MC_REDIS_DURABILITY_PROFILE=persistent` cases, which exercise real replica
+fsync acknowledgments, controlled failover, and resharding. It tests routing,
+migration, replica confirmation, controlled failover, and two Masters with OpLog
+enabled. All processes started by the fixture are stopped on exit; logs are
+retained in its temporary directory. It requires Redis 7.2 or newer for the
+persistent cases, Python 3, and `redis-cli --json` support. Override
+`REDIS_SERVER`, `REDIS_CLI`, or `REDIS_TEST_BASE_PORT` as needed.
+
 ## Batch OpLog capacity tests
 
 Build `mooncake_master`, `oplog_batch_inspector`, and `oplog_ha_client` with

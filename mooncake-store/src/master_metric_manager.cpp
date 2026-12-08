@@ -768,18 +768,6 @@ void MasterMetricManager::update_metrics_for_zero_output() {
 }
 
 // Memory Storage Metrics
-void MasterMetricManager::inc_allocated_mem_size(const std::string& segment,
-                                                 int64_t val) {
-    mem_allocated_size_.inc(val);
-    if (!segment.empty()) mem_allocated_size_per_segment_.inc({segment}, val);
-}
-
-void MasterMetricManager::dec_allocated_mem_size(const std::string& segment,
-                                                 int64_t val) {
-    mem_allocated_size_.dec(val);
-    if (!segment.empty()) mem_allocated_size_per_segment_.dec({segment}, val);
-}
-
 void MasterMetricManager::reset_allocated_mem_size() {
     mem_allocated_size_.reset();
 }
@@ -840,18 +828,6 @@ void MasterMetricManager::remove_segment_metrics(const std::string& segment) {
 }
 
 // NoF segment Metrics
-void MasterMetricManager::inc_allocated_nof_size(const std::string& segment,
-                                                 int64_t val) {
-    nof_allocated_size_.inc(val);
-    if (!segment.empty()) nof_allocated_size_per_segment_.inc({segment}, val);
-}
-
-void MasterMetricManager::dec_allocated_nof_size(const std::string& segment,
-                                                 int64_t val) {
-    nof_allocated_size_.dec(val);
-    if (!segment.empty()) nof_allocated_size_per_segment_.dec({segment}, val);
-}
-
 void MasterMetricManager::reset_allocated_nof_size() {
     nof_allocated_size_.reset();
 }
