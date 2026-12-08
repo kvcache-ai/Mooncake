@@ -12,7 +12,7 @@ Mooncake Transfer Engine supports multiple communication protocols for data tran
 | **cxi** | HPE Slingshot Cassini NIC | Slingshot transfers via libfabric's CXI provider | ✅ Primary (classic TE) |
 | **nvmeof** | NVMe-oF capable storage | Direct NVMe storage access | ⚠️ Advanced |
 | **nvlink** | NVIDIA MNNVL | Inter-node GPU communication | ⚠️ Advanced |
-| **mnnvl** (native TENT) | [T-Head ZW-M890P with ICN](../performance/mooncake/thead-ppu-icn.md) | Cross-node PPU device-memory reads and writes | Tested via native TENT C API |
+| **mnnvl** (native TENT) | Inter-node fabrics that support CUDA FABRIC handles, such as NVIDIA MNNVL and T-Head ICN | Cross-node reads and writes to exported device memory | Native TENT C API tested on [T-Head ZW-M890P](../performance/mooncake/thead-ppu-icn.md); Python not tested here |
 | **musa** | Moore Threads GPU + MTLink | Intra-node GPU IPC/P2P | ⚠️ Advanced |
 | **nvlink_intra** | NVIDIA NVLink | Intra-node GPU communication | ⚠️ Advanced |
 | **hip** | AMD ROCm/HIP | AMD GPU communication | ⚠️ Advanced |
