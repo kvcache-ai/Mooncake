@@ -145,6 +145,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     posix_file.cpp
     client_buffer.cpp
     aligned_client_buffer.cpp
+    read_layout.cpp
     config/registered_pinned_memory_config.cpp
     registered_pinned_memory.cpp
     shm_helper.cpp

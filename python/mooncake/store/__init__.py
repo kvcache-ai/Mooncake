@@ -10,6 +10,9 @@ _CPP_EXPORTS = frozenset(
     {
         "NOF_ENABLED",
         "RangedReadSnapshot",
+        "ReadComponent",
+        "ReadKeyMapping",
+        "ReadLayout",
         "KeyProber",
         "ObjectDataType",
         "KVCacheKind",

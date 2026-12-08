@@ -3539,6 +3539,105 @@ assert store.batch_get_session_end(keys) == 0
 ```
 </details>
 
+### Layout-based batch reads
+
+Use `MooncakeDistributedStore.batch_get_into_layouts()` to read object ranges
+into selected rows of strided buffers. It requires a real C++ Store client and
+supports the same replicas as `batch_get_into_multi_buffer_ranges()`.
+
+#### Class: ReadComponent
+
+`ReadComponent(*, destination_base, destination_stride, byte_count, source_offset=0)`
+describes a range of `byte_count` bytes starting at `source_offset` in the
+source object. For row `r`, the read writes to
+`destination_base + r * destination_stride`. Offsets and strides are in bytes.
+
+#### Class: ReadLayout
+
+`ReadLayout(*, keys, rows, key_mapping, components)` pairs object keys with
+destination row indices and an ordered list of `ReadComponent` objects.
+Pass `keys` as a list of strings and `rows` as a sequence of Python integers.
+Both classes expose their arguments as read-only properties. A layout copies
+its inputs and can be reused. Neither class owns or registers the buffers.
+
+For `R = len(rows)` and `C = len(components) > 0`, the key for component `j`
+at destination row `rows[i]` depends on the mapping.
+
+| `key_mapping` | Required keys | Source key | Expected bytes per key |
+|---|---:|---|---|
+| `ReadKeyMapping.PER_ROW` | `R` | `keys[i]` | Sum of all component byte counts |
+| `ReadKeyMapping.PER_ROW_COMPONENT` | `R * C` | `keys[i * C + j]` | `components[j].byte_count` |
+
+Component fields and row indices must be nonnegative integers. Invalid key
+counts or null destination addresses raise `ValueError`. Arithmetic overflow
+or a per-key byte count exceeding a signed C++ `int` raises `OverflowError`.
+
+#### batch_get_into_layouts()
+
+`batch_get_into_layouts(layouts: List[ReadLayout]) -> List[List[int]]` blocks
+until the reads finish and releases the GIL during native execution.
+Keep the Store and get sessions open and the buffers registered and alive
+throughout the call. Destination ranges must fit in the buffers and must
+not overlap. Even zero-byte reads require an active session, a valid source
+range and a nonzero destination address.
+
+`results[i][j]` gives the byte count or negative error code for
+`layouts[i].keys[j]`, preserving duplicate keys. Check each count before
+using the data. Failed or short reads can leave partial writes.
+An empty batch returns `[]`. A layout without components skips all its keys
+and returns `[]` in its slot. With components but no rows, keys must also be
+empty and the result for that layout is `[]`.
+
+**NumPy example**
+
+Given an initialized `store` and two objects of at least eight bytes each,
+read the first eight bytes of `a` into row 2 and `b` into row 0. Row 1 stays
+unchanged.
+
+```python
+import numpy as np
+from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
+
+keys = ["a", "b"]
+dst = np.zeros((3, 8), dtype=np.uint8)
+base = dst.ctypes.data
+layout = ReadLayout(
+    keys=keys,
+    rows=[2, 0],
+    key_mapping=ReadKeyMapping.PER_ROW,
+    components=[
+        ReadComponent(
+            destination_base=base + offset,
+            destination_stride=dst.strides[0],
+            byte_count=4,
+            source_offset=offset,
+        )
+        for offset in (0, 4)
+    ],
+)
+
+if store.register_buffer(base, dst.nbytes) != 0:
+    raise RuntimeError("Buffer registration failed")
+try:
+    statuses = store.batch_get_session_start(keys)
+    if statuses != [0, 0]:
+        raise RuntimeError(f"Session start failed for {keys} with {statuses}")
+    results = store.batch_get_into_layouts([layout])
+    if results != [[8, 8]]:
+        raise RuntimeError(f"Unexpected read results {results}")
+    print(dst)
+finally:
+    # A partially successful start can leave some sessions open.
+    try:
+        store.batch_get_session_end(keys)
+    finally:
+        store.unregister_buffer(base)
+```
+
+For `PER_ROW_COMPONENT`, use `keys=["a0", "a1", "b0", "b1"]` and set both
+source offsets to zero. Each key supplies four bytes, so expect four zero
+statuses and `[[4, 4, 4, 4]]` as the read result.
+
 ## MooncakeHostMemAllocator Class
 
 The `MooncakeHostMemAllocator` class provides host memory allocation capabilities for Mooncake Store operations.
