@@ -129,6 +129,127 @@ class TcpTransport;
 
 using ValidateAddrFn = std::function<bool(uint64_t, uint64_t)>;
 
+// Classic TCP analogue of TENT's TcpBufferRegistry::Lease (#5253). The
+// metadata descriptor is only a publication. ServerSession copies through a
+// staging buffer and holds one of these leases across the copy into or out of
+// the registered mapping, so unregisterLocalMemory can hide the range and wait
+// until that copy has left the caller's memory. #6001.
+class TcpRegistrationLeases {
+   private:
+    struct Entry {
+        uint64_t base = 0;
+        uint64_t length = 0;
+        int active = 0;
+        bool published = true;
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+
+   public:
+    class Lease {
+       public:
+        Lease() = default;
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept : entry_(std::move(other.entry_)) {}
+        Lease& operator=(Lease&& other) noexcept {
+            if (this != &other) {
+                reset();
+                entry_ = std::move(other.entry_);
+            }
+            return *this;
+        }
+        ~Lease() { reset(); }
+
+        void reset() {
+            if (!entry_) return;
+            {
+                std::lock_guard<std::mutex> lock(entry_->mu);
+                --entry_->active;
+            }
+            entry_->cv.notify_all();
+            entry_.reset();
+        }
+
+       private:
+        friend class TcpRegistrationLeases;
+        explicit Lease(std::shared_ptr<Entry> entry)
+            : entry_(std::move(entry)) {}
+        std::shared_ptr<Entry> entry_;
+    };
+
+    void add(uint64_t base, uint64_t length) {
+        if (length == 0 || base + length < base) return;
+        auto entry = std::make_shared<Entry>();
+        entry->base = base;
+        entry->length = length;
+        std::lock_guard<std::mutex> lock(mu_);
+        entries_.push_back(std::move(entry));
+    }
+
+    void retireAndDrain(uint64_t base) {
+        std::vector<std::shared_ptr<Entry>> retired;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                if ((*it)->base == base) {
+                    retired.push_back(*it);
+                    it = entries_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const auto& entry : retired) {
+            std::unique_lock<std::mutex> lock(entry->mu);
+            entry->published = false;
+            entry->cv.wait(lock, [&] { return entry->active == 0; });
+        }
+    }
+
+    bool tryAcquire(uint64_t addr, uint64_t length, Lease* lease) {
+        if (lease == nullptr) return false;
+        lease->reset();
+        if (length == 0 || addr + length < addr) return false;
+        std::vector<std::shared_ptr<Entry>> candidates;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            candidates.reserve(entries_.size());
+            for (const auto& entry : entries_) candidates.push_back(entry);
+        }
+        for (const auto& entry : candidates) {
+            std::lock_guard<std::mutex> lock(entry->mu);
+            if (!entry->published) continue;
+            if (entry->base + entry->length < entry->base) continue;
+            if (entry->base <= addr &&
+                addr + length <= entry->base + entry->length) {
+                ++entry->active;
+                *lease = Lease(entry);
+                return true;
+            }
+        }
+        return false;
+    }
+
+   private:
+    std::mutex mu_;
+    std::vector<std::shared_ptr<Entry>> entries_;
+};
+
+// Network bytes land here before they touch a registered mapping, so a WRITE
+// accepted at header time cannot spill into a replacement mmap after
+// unregisterLocalMemory has returned.
+class TcpCopyStagingBuffer {
+   public:
+    char* ensure(size_t size) {
+        if (buffer_.size() < size) buffer_.resize(size);
+        return buffer_.data();
+    }
+
+   private:
+    std::vector<char> buffer_;
+};
+
 // --- Acknowledged framing (protocol v2, #2086) ------------------------------
 // v1 framing gives the initiator no channel to learn whether the receiver
 // applied (or even accepted) a WRITE: COMPLETED fires when the final chunk
@@ -170,16 +291,24 @@ static bool forceLegacyTcpProto() {
 // (start()/next handler) drops the last reference and closes the connection.
 struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     explicit ServerSession(std::shared_ptr<tcpsocket> socket,
-                           ValidateAddrFn validate_addr)
+                           ValidateAddrFn validate_addr,
+                           std::shared_ptr<TcpRegistrationLeases> registrations)
         : socket_(std::move(socket)),
-          validate_addr_(std::move(validate_addr)) {}
+          validate_addr_(std::move(validate_addr)),
+          registrations_(std::move(registrations)) {}
 
     std::shared_ptr<tcpsocket> socket_;
     ValidateAddrFn validate_addr_;
+    std::shared_ptr<TcpRegistrationLeases> registrations_;
+    TcpCopyStagingBuffer copy_staging_;
     SessionHeader header_;
     uint64_t total_transferred_bytes_;
     char* local_buffer_;
     bool v2_ = false;
+    // Set once unregister wins the race. Later chunks are discarded from the
+    // socket so the initiator can finish sending, and no byte reaches the
+    // registered mapping.
+    bool drop_payload_ = false;
     uint64_t status_frame_;
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
@@ -214,6 +343,20 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                                   return;  // connection closes with the session
                               if (next) next();
                           });
+    }
+
+    bool acquireRegistration(TcpRegistrationLeases::Lease* lease) {
+        if (!registrations_ || local_buffer_ == nullptr) return false;
+        return registrations_->tryAcquire(
+            reinterpret_cast<uint64_t>(local_buffer_), le64toh(header_.size),
+            lease);
+    }
+
+    void rejectRetiredRegistration() {
+        LOG(ERROR) << "ServerSession: registration retired before copy, addr=0x"
+                   << std::hex << reinterpret_cast<uint64_t>(local_buffer_)
+                   << std::dec << " size=" << le64toh(header_.size);
+        if (v2_) sendStatus(kStatusAddrRejected, nullptr);
     }
 
     void readHeader() {
@@ -280,43 +423,68 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
             return;
         }
 
-        char* dram_buffer = addr + total_transferred_bytes_;
-
+        bool device_staged = false;
+        char* dram_buffer = nullptr;
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
             dram_buffer = staging_buffer_.ensure(buffer_size);
-            cudaSetDevice(cuda_device_);
-#ifdef USE_MACA
-            cudaError_t cuda_status = copyTcpCudaMemory(
-                dram_buffer, addr + total_transferred_bytes_, buffer_size);
-#else
-            cudaError_t cuda_status =
-                cudaMemcpy(dram_buffer, addr + total_transferred_bytes_,
-                           buffer_size, cudaMemcpyDefault);
-#endif
-            if (cuda_status != cudaSuccess) {
-                LOG(ERROR) << "ServerSession::writeBody failed to copy from "
-                              "CUDA memory. "
-                           << "Error: " << cudaGetErrorString(cuda_status);
-                return;  // Connection will be closed
-            }
+            device_staged = true;
         }
 #endif
-
 #ifdef MOONCAKE_TCP_ASCEND
         if (ascend_device_ >= 0) {
             dram_buffer = staging_buffer_.ensure(buffer_size);
-            auto status = copyTcpAscendMemory(
-                dram_buffer, addr + total_transferred_bytes_, buffer_size,
-                ascend_device_, ACL_MEMCPY_DEVICE_TO_HOST);
-            if (status != ACL_SUCCESS) {
-                LOG(ERROR) << "TCP Ascend D2H copy failed: " << status;
-                return;
-            }
+            device_staged = true;
         }
 #endif
+        if (!device_staged) dram_buffer = copy_staging_.ensure(buffer_size);
+
+        {
+            TcpRegistrationLeases::Lease lease;
+            if (!acquireRegistration(&lease)) {
+                rejectRetiredRegistration();
+                return;
+            }
+#if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
+    defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
+    defined(USE_COREX) || defined(USE_SUPA)
+            if (cuda_device_ >= 0) {
+                cudaSetDevice(cuda_device_);
+#ifdef USE_MACA
+                cudaError_t cuda_status = copyTcpCudaMemory(
+                    dram_buffer, addr + total_transferred_bytes_, buffer_size);
+#else
+                cudaError_t cuda_status =
+                    cudaMemcpy(dram_buffer, addr + total_transferred_bytes_,
+                               buffer_size, cudaMemcpyDefault);
+#endif
+                if (cuda_status != cudaSuccess) {
+                    LOG(ERROR)
+                        << "ServerSession::writeBody failed to copy from "
+                           "CUDA memory. "
+                        << "Error: " << cudaGetErrorString(cuda_status);
+                    return;  // Connection will be closed
+                }
+            } else
+#endif
+#ifdef MOONCAKE_TCP_ASCEND
+                if (ascend_device_ >= 0) {
+                auto status = copyTcpAscendMemory(
+                    dram_buffer, addr + total_transferred_bytes_, buffer_size,
+                    ascend_device_, ACL_MEMCPY_DEVICE_TO_HOST);
+                if (status != ACL_SUCCESS) {
+                    LOG(ERROR) << "TCP Ascend D2H copy failed: " << status;
+                    return;
+                }
+            } else
+#endif
+            {
+                memcpy(dram_buffer, addr + total_transferred_bytes_,
+                       buffer_size);
+            }
+        }
 
         asio::async_write(
             *socket_, asio::buffer(dram_buffer, buffer_size),
@@ -347,7 +515,12 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
             // Destination memory now holds the complete payload. Under v2,
             // acknowledge before accepting the next request — this is what
             // makes the initiator's COMPLETED mean "applied at the
-            // destination" rather than "left my socket buffer".
+            // destination" rather than "left my socket buffer". A retired
+            // registration consumes the body and reports rejection instead.
+            if (drop_payload_) {
+                if (v2_) sendStatus(kStatusAddrRejected, nullptr);
+                return;
+            }
             if (v2_) {
                 sendStatus(kStatusOk, [this] { start(); });
             } else {
@@ -356,20 +529,23 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
             return;
         }
 
-        char* dram_buffer = addr + total_transferred_bytes_;
-
+        bool device_staged = false;
+        char* dram_buffer = nullptr;
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
         if (cuda_device_ >= 0) {
             dram_buffer = staging_buffer_.ensure(buffer_size);
+            device_staged = true;
         }
 #endif
-
 #ifdef MOONCAKE_TCP_ASCEND
-        if (ascend_device_ >= 0)
+        if (ascend_device_ >= 0) {
             dram_buffer = staging_buffer_.ensure(buffer_size);
+            device_staged = true;
+        }
 #endif
+        if (!device_staged) dram_buffer = copy_staging_.ensure(buffer_size);
 
         asio::async_read(
             *socket_, asio::buffer(dram_buffer, buffer_size),
@@ -390,41 +566,60 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                     return;  // Connection will be closed
                 }
 
+                if (!drop_payload_) {
+                    TcpRegistrationLeases::Lease lease;
+                    if (!acquireRegistration(&lease)) {
+                        drop_payload_ = true;
+                        LOG(ERROR)
+                            << "ServerSession: registration retired "
+                               "before copy, addr=0x"
+                            << std::hex
+                            << reinterpret_cast<uint64_t>(local_buffer_)
+                            << std::dec << " size=" << le64toh(header_.size);
+                    } else {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA)
-                if (cuda_device_ >= 0) {
-                    cudaSetDevice(cuda_device_);
+                        if (cuda_device_ >= 0) {
+                            cudaSetDevice(cuda_device_);
 #ifdef USE_MACA
-                    cudaError_t cuda_status =
-                        copyTcpCudaMemory(addr + total_transferred_bytes_,
-                                          dram_buffer, transferred_bytes);
+                            cudaError_t cuda_status = copyTcpCudaMemory(
+                                addr + total_transferred_bytes_, dram_buffer,
+                                transferred_bytes);
 #else
-                    cudaError_t cuda_status =
-                        cudaMemcpy(addr + total_transferred_bytes_, dram_buffer,
-                                   transferred_bytes, cudaMemcpyDefault);
+                            cudaError_t cuda_status = cudaMemcpy(
+                                addr + total_transferred_bytes_, dram_buffer,
+                                transferred_bytes, cudaMemcpyDefault);
 #endif
-                    if (cuda_status != cudaSuccess) {
-                        LOG(ERROR)
-                            << "ServerSession::readBody failed to copy to CUDA "
-                               "memory. "
-                            << "Error: " << cudaGetErrorString(cuda_status);
-                        return;  // Connection will be closed
-                    }
-                }
+                            if (cuda_status != cudaSuccess) {
+                                LOG(ERROR)
+                                    << "ServerSession::readBody failed to "
+                                       "copy to CUDA memory. "
+                                    << "Error: "
+                                    << cudaGetErrorString(cuda_status);
+                                return;  // Connection will be closed
+                            }
+                        } else
 #endif
 #ifdef MOONCAKE_TCP_ASCEND
-                if (ascend_device_ >= 0) {
-                    auto status = copyTcpAscendMemory(
-                        addr + total_transferred_bytes_, dram_buffer,
-                        transferred_bytes, ascend_device_,
-                        ACL_MEMCPY_HOST_TO_DEVICE);
-                    if (status != ACL_SUCCESS) {
-                        LOG(ERROR) << "TCP Ascend H2D copy failed: " << status;
-                        return;
+                            if (ascend_device_ >= 0) {
+                            auto status = copyTcpAscendMemory(
+                                addr + total_transferred_bytes_, dram_buffer,
+                                transferred_bytes, ascend_device_,
+                                ACL_MEMCPY_HOST_TO_DEVICE);
+                            if (status != ACL_SUCCESS) {
+                                LOG(ERROR)
+                                    << "TCP Ascend H2D copy failed: " << status;
+                                return;
+                            }
+                        } else
+#endif
+                        {
+                            memcpy(addr + total_transferred_bytes_, dram_buffer,
+                                   transferred_bytes);
+                        }
                     }
                 }
-#endif
                 total_transferred_bytes_ += transferred_bytes;
                 readBody();
             });
@@ -1032,11 +1227,13 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
 };
 
 struct TcpContext {
-    TcpContext(TcpIoPool& pool, short port, ValidateAddrFn validate_addr)
+    TcpContext(TcpIoPool& pool, short port, ValidateAddrFn validate_addr,
+               std::shared_ptr<TcpRegistrationLeases> registrations)
         : pool_(pool),
           io_context(pool.context(0)),
           acceptor(io_context),
-          validate_addr_(std::move(validate_addr)) {
+          validate_addr_(std::move(validate_addr)),
+          registrations_(std::move(registrations)) {
         std::error_code ec;
         asio::ip::tcp::endpoint endpoint(asio::ip::tcp::v6(), port);
 
@@ -1078,7 +1275,7 @@ struct TcpContext {
                     auto socket_ptr =
                         std::make_shared<tcpsocket>(std::move(socket));
                     auto session = std::make_shared<ServerSession>(
-                        socket_ptr, validate_addr_);
+                        socket_ptr, validate_addr_, registrations_);
                     asio::post(socket_ptr->get_executor(),
                                [session] { session->start(); });
                 }
@@ -1090,4 +1287,5 @@ struct TcpContext {
     asio::io_context& io_context;
     asio::ip::tcp::acceptor acceptor;
     ValidateAddrFn validate_addr_;
+    std::shared_ptr<TcpRegistrationLeases> registrations_;
 };
