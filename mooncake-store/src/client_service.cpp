@@ -1012,13 +1012,6 @@ ErrorCode Client::InitTransferEngine(
         globalConfig().ascend_store_te_init = true;
     }
 
-    // The Store never sends or reads Transfer Engine notifications, so the
-    // engine it creates keeps RDMA notifications off; on ordinary rdma their
-    // channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED does not
-    // turn them back on here. It still applies to an engine passed to
-    // Client::Create and to other engines in the process.
-    transfer_engine_->setRdmaNotifyEnabled(false);
-
     // Check if using TENT mode - TENT handles transport configuration
     // internally. Use the engine's own check rather than the raw env var:
     // if Mooncake was built without USE_TENT, the env var has no effect on
@@ -1457,7 +1450,15 @@ Client::CreateWithError(const std::string& local_hostname,
 
     // Initialize transfer engine
     if (transfer_engine == nullptr) {
-        client->transfer_engine_ = std::make_shared<TransferEngine>();
+        // The Store never sends or reads Transfer Engine notifications, so the
+        // engine it creates keeps RDMA notifications off; on ordinary rdma
+        // their channel registers 32 MiB per endpoint. MC_RDMA_NOTIFY_ENABLED
+        // does not turn them back on here. It still applies to engines built
+        // elsewhere with the other TransferEngine constructors; an engine
+        // passed to Client::Create keeps its own setting.
+        auto te_config = TransferEngineConfig::FromEnvironment();
+        te_config.rdma_notify_enabled = false;
+        client->transfer_engine_ = std::make_shared<TransferEngine>(te_config);
         bool retryable_on_new_endpoint = false;
         err = client->InitTransferEngine(local_hostname, metadata_connstring,
                                          protocol, device_names,
