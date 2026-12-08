@@ -421,14 +421,6 @@ class TransferEngine {
     void setAutoDiscover(bool auto_discover);
     void setAutoDiscover(const AutoDiscoverConfig& config);
 
-    // Sets rdma_notify_enabled in the configuration init() will use (see
-    // config()), which turns RDMA notifications on or off for the rdma and
-    // rdma_twosided transports of this engine; without a call the value comes
-    // from MC_RDMA_NOTIFY_ENABLED or from the constructor's config. Must be
-    // called before init(); a later call logs an error and changes nothing.
-    // Has no effect with TENT.
-    void setRdmaNotifyEnabled(bool enabled);
-
     void* getBaseAddr();
 
     void setWhitelistFilters(std::vector<std::string>&& filters);

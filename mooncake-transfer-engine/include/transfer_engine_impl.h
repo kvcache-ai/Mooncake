@@ -463,16 +463,6 @@ class TransferEngineImpl {
         });
     }
 
-    // See TransferEngine::setRdmaNotifyEnabled().
-    void setRdmaNotifyEnabled(bool enabled) {
-        if (multi_transports_) {
-            LOG(ERROR) << "setRdmaNotifyEnabled() must be called before "
-                          "init(); ignoring it";
-            return;
-        }
-        rdma_notify_enabled_ = enabled;
-    }
-
     // The notification switches of the configuration the last successful
     // init() fixed; before init(), and after an init() that failed, of the one
     // init() would fix. Not through config(), which copies the whole
@@ -654,8 +644,6 @@ class TransferEngineImpl {
     // config(), rdmaNotifyEnabled() and rdmaNotifyOobFallback() read only
     // frozen_, which the setters leave alone.
     std::shared_ptr<const TransferEngineConfig> frozen_;
-    // Set by setRdmaNotifyEnabled(); unset follows the configuration.
-    std::optional<bool> rdma_notify_enabled_;
     // Built by one of the two constructors that take no TransferEngineConfig:
     // the notification settings then come from globalConfig() through
     // TransferEngineConfig::FromEnvironment(), and only auto-discovery and the

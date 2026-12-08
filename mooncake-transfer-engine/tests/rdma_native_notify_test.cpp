@@ -479,10 +479,12 @@ TEST_F(NativeNotifyTest, SharedSwitchDisablesNativeServiceAndUsesTcp) {
 
 TEST_F(NativeNotifyTest, EngineSwitchLeavesOtherEnginesAlone) {
     sender_.reset();
-    auto quiet = std::make_unique<TransferEngine>(
-        true, std::vector<std::string>{device_});
-    quiet->setRdmaNotifyEnabled(false);
-    // An engine set up between the call and init() keeps its own setting.
+    auto quiet_config = TransferEngineConfig::FromEnvironment();
+    quiet_config.rdma_notify_enabled = false;
+    quiet_config.auto_discover.enabled = true;
+    quiet_config.whitelist_filters = {device_};
+    auto quiet = std::make_unique<TransferEngine>(quiet_config);
+    // An engine set up between construction and init() keeps its own setting.
     sender_ = makeEngine("127.0.0.1:0");
     ASSERT_NE(sender_, nullptr);
     ASSERT_EQ(quiet->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
@@ -501,9 +503,10 @@ TEST_F(NativeNotifyTest, EngineSwitchLeavesOtherEnginesAlone) {
     ASSERT_TRUE(waitForNotifies(*receiver_, 1, got));
     ASSERT_EQ(got.size(), 1u);
     EXPECT_EQ(got[0].name, "quiet");
-    // A call after init() changes nothing: the native channel stays selected
-    // and refuses a payload larger than its slot.
-    sender_->setRdmaNotifyEnabled(false);
+    // Turning the process-wide switch off after init() changes nothing: the
+    // native channel stays selected and refuses a payload larger than its
+    // slot.
+    globalConfig().rdma_notify_enabled = false;
     EXPECT_EQ(sender_->sendNotifyByName(receiver_name_,
                                         {"late", std::string(kSlotBytes, 'x')}),
               ERR_NOT_IMPLEMENTED);
@@ -516,10 +519,10 @@ TEST_F(NativeNotifyTest, EngineSwitchAppliesToTwosided) {
     loadGlobalConfig(globalConfig());
     sender_ = makeEngine("127.0.0.1:0");
     ASSERT_NE(sender_, nullptr);
-    auto quiet = std::make_unique<TransferEngine>(
-        true, std::vector<std::string>{device_});
-    quiet->setRdmaNotifyEnabled(false);
-    ASSERT_EQ(quiet->init("P2PHANDSHAKE", "127.0.0.1:0"), 0);
+    auto quiet = makeConfiguredEngine(
+        "127.0.0.1:0",
+        [](TransferEngineConfig &c) { c.rdma_notify_enabled = false; });
+    ASSERT_NE(quiet, nullptr);
     ASSERT_NE(quiet->getTransport("rdma_twosided"), nullptr);
     // The quiet engine refuses the control channel, and fallback is off.
     EXPECT_EQ(
