@@ -49,11 +49,26 @@ jobs:
     with:
       checkout_ref: ${{ github.sha }}
 
+  build-wheel-cu13:
+    if: *upstream-main
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      checkout_ref: ${{ github.sha }}
+      variant: cuda13
+      python-versions: '["3.12"]'
+      artifact-prefix: mooncake-wheel-cu130
+      version-override: 0.0.0.dev0
+      use-tent: true
+
   integration-test:
     if: *upstream-main
+    needs:
+      - build-wheel-cu13
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ github.sha }}
+      source_run_id: ${{ github.run_id }}
+      artifact_name: mooncake-wheel-cu130-py312
     secrets: inherit
 
   rocm-integration-test:
@@ -71,9 +86,13 @@ jobs:
   # is validated on its way to becoming the default runtime.
   integration-test-tent:
     if: *upstream-main
+    needs:
+      - build-wheel-cu13
     uses: ./.github/workflows/integration-test.yml
     with:
       pr_sha: ${{ github.sha }}
+      source_run_id: ${{ github.run_id }}
+      artifact_name: mooncake-wheel-cu130-py312
       use-tent: true
     secrets: inherit
 
@@ -85,6 +104,7 @@ jobs:
       github.ref == 'refs/heads/main'
     needs:
       - ascend-test
+      - build-wheel-cu13
       - build-wheel-rocm
       - integration-test
       - rocm-integration-test
