@@ -19,7 +19,7 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         return inner_.Apply(ns, hold, plan, so_far);
     }
     // The replica an offload in flight pinned keeps the data until it lands.
-    if (hold.state().offloading_task.has_value()) {
+    if (hold.state().offloading_task()) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
     if (options_.force_evict && static_cast<long>(so_far.Count(
@@ -34,8 +34,8 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
             !queue_.Push(ns.id(), hold.key(), *source, &mirror_clients)) {
             continue;
         }
-        hold.state().offloading_task = OffloadingTask{
-            id, Clock::now(), std::move(mirror_clients), source->Pin()};
+        hold.state().EmplaceOffloadingTask(
+            {id, Clock::now(), std::move(mirror_clients), source->Pin()});
 
         Plan rest;
         for (const ReplicaID other : plan.release) {
