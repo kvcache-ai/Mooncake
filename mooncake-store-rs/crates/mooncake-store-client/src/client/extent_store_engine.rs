@@ -898,6 +898,10 @@ struct ExtentStoreSegment {
     dead_bytes: u64,
     deleted_extents: BTreeSet<ExtentStoreDeletedExtent>,
     packed_blocks: BTreeMap<(u64, u64), PackedBlockLiveState>,
+    // Payload checksum mismatches found during recovery. The slot stays occupied,
+    // so an append cannot land on it, and reads treat the payload as absent.
+    // Delete removes the mark and only then returns the slot to the free list.
+    corrupt_records: BTreeSet<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1736,6 +1740,13 @@ impl ExtentStoreEngine {
                         continue;
                     }
                 };
+                if segment
+                    .corrupt_records
+                    .contains(&(locator.offset, locator.record_len))
+                {
+                    results[index] = Err(discarded_extent_store_record_error(locator.segment_id));
+                    continue;
+                }
                 if extent_store_locator_deleted(segment, &locator) {
                     results[index] = Err(StoreError::NotFound(format!(
                         "extent store locator in segment {} was deleted",
@@ -2733,10 +2744,22 @@ impl ExtentStoreEngine {
     }
 }
 
+fn discarded_extent_store_record_error(segment_id: u64) -> StoreError {
+    StoreError::NotFound(format!(
+        "extent store record in segment {segment_id} was discarded after a payload checksum mismatch"
+    ))
+}
+
 fn validate_extent_store_locator(
     segment: &ExtentStoreSegment,
     locator: &ExtentStoreLocator,
 ) -> Result<()> {
+    if segment
+        .corrupt_records
+        .contains(&(locator.offset, locator.record_len))
+    {
+        return Err(discarded_extent_store_record_error(locator.segment_id));
+    }
     if extent_store_locator_deleted(segment, locator) {
         return Err(StoreError::NotFound(format!(
             "extent store locator in segment {} was deleted",
@@ -2828,6 +2851,11 @@ fn apply_delete_to_segment(
     segment: &mut ExtentStoreSegment,
     locator: &ExtentStoreLocator,
 ) -> Option<ExtentStoreDeleteResult> {
+    // The discarded mark is only a recovery-time read barrier. Once the
+    // locator is deleted, the slot is the free list's to reuse.
+    segment
+        .corrupt_records
+        .remove(&(locator.offset, locator.record_len));
     if segment
         .packed_blocks
         .contains_key(&(locator.offset, locator.record_len))

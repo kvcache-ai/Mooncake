@@ -44,12 +44,8 @@ fn recover_extent_store_segments(
     for segment_id in segment_ids.iter().copied() {
         let mut segment = open_segment(root, segment_id, segment_size)?;
         let scan_len = segment.allocated_len;
-        let live_bytes = recover_extent_store_segment_live_bytes(
-            &segment.file,
-            segment_id,
-            scan_len,
-            &mut segment.packed_blocks,
-        )?;
+        let live_bytes =
+            recover_extent_store_segment_live_bytes(&mut segment, segment_id, scan_len)?;
         if live_bytes == 0 {
             empty_segment_ids.push(segment_id);
             continue;
@@ -168,11 +164,11 @@ fn apply_recovered_delete_locator(
 }
 
 fn recover_extent_store_segment_live_bytes(
-    file: &ExtentStoreFile,
+    segment: &mut ExtentStoreSegment,
     segment_id: u64,
     segment_size: u64,
-    packed_blocks: &mut BTreeMap<(u64, u64), PackedBlockLiveState>,
 ) -> Result<u64> {
+    let file = segment.file.clone();
     scan_extent_store_headers(
         0,
         segment_size,
@@ -203,9 +199,11 @@ fn recover_extent_store_segment_live_bytes(
                 checksum: Some(header.checksum),
                 record_kind: header.record_kind,
             };
-            if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED && recovered.key_len > 0 {
+            let validation = if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED
+                && recovered.key_len > 0
+            {
                 validate_recovered_packed_record_payload(RecoveredPackedRecordPayload {
-                    file,
+                    file: &file,
                     segment_id,
                     offset,
                     record_len: recovered.record_len,
@@ -213,22 +211,45 @@ fn recover_extent_store_segment_live_bytes(
                     value_len: recovered.value_len,
                     checksum: recovered.checksum,
                     entry_count: recovered.key_len,
-                })?;
+                })
             } else {
                 validate_extent_store_recovery_record_payload(
-                    file,
+                    &file,
                     segment_id,
                     offset,
                     recovered.value_offset,
                     recovered.value_len,
                     recovered.checksum,
-                )?;
+                )
+            };
+            if let Err(error) = validation {
+                if extent_store_checksum_mismatch(&error) {
+                    warn!(
+                        segment_id,
+                        offset,
+                        record_len = recovered.record_len,
+                        error = %error,
+                        "discarding extent store record after payload checksum mismatch"
+                    );
+                    segment
+                        .corrupt_records
+                        .insert((offset, recovered.record_len));
+                    return Ok(());
+                }
+                return Err(error);
             }
             if recovered.record_kind == EXTENT_STORE_RECORD_KIND_PACKED {
-                register_recovered_packed_block(packed_blocks, offset, &recovered)?;
+                register_recovered_packed_block(&mut segment.packed_blocks, offset, &recovered)?;
             }
             Ok(())
         },
+    )
+}
+
+fn extent_store_checksum_mismatch(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::InvalidState(message) if message.contains("checksum mismatch")
     )
 }
 
@@ -928,6 +949,7 @@ fn open_segment(
         dead_bytes: 0,
         deleted_extents: BTreeSet::new(),
         packed_blocks: BTreeMap::new(),
+        corrupt_records: BTreeSet::new(),
     })
 }
 
