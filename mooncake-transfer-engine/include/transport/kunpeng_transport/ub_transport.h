@@ -32,6 +32,9 @@ class UbWorkerpool;
 
 enum UB_ENDPOINT_TYPE { URMA_ENDPOINT = 0, OBMM_ENDPOINT = 1 };
 
+// MC_UB_BACKEND=urma|obmm, default urma. Returns false for any other value.
+bool ubEndpointTypeFromEnv(UB_ENDPOINT_TYPE& type);
+
 // ub transport supports integration of endpoints that use UB protocol software.
 // Currently, two types of endpoints are supported: urma and obmm.
 // urma link : https://atomgit.com/openeuler/umdk
@@ -41,6 +44,7 @@ class UbTransport : public Transport {
     friend class UbEndPoint;
     friend class UbWorkerPool;
     friend class UbTransportTestPeer;
+    friend class UbObmmTestPeer;
 
    public:
     using BufferDesc = TransferMetadata::BufferDesc;
@@ -56,6 +60,20 @@ class UbTransport : public Transport {
     // which is the only mode supported by UBoE (UB over Ethernet) devices.
     // Selected via the MC_UB_TRANS_MODE=rm environment variable.
     bool rmMode() const { return rm_mode_; }
+
+    UB_ENDPOINT_TYPE endpointType() const { return endpoint_type_; }
+
+    // The backend name published in segment and handshake descriptors:
+    // "obmm", or empty for URMA (what older peers send).
+    std::string ubBackend() const {
+        return endpoint_type_ == OBMM_ENDPOINT ? "obmm" : "";
+    }
+
+    const std::string& localServerName() const { return local_server_name_; }
+
+    // Local mapping of the exported OBMM device, or nullptr for URMA.
+    void* obmmDeviceBase() const;
+    size_t obmmDeviceSize() const;
 
     int install(std::string& local_server_name,
                 std::shared_ptr<TransferMetadata> meta,
@@ -102,6 +120,11 @@ class UbTransport : public Transport {
     bool tryBeginTargetRefresh(SegmentID target_id);
 
    public:
+    // A segment published by the other UB backend cannot be reached.
+    bool backendMatches(const SegmentDesc* desc) const;
+
+   private:
+   public:
     int onSetupConnections(const HandShakeDesc& peer_desc,
                            HandShakeDesc& local_desc);
 
@@ -118,6 +141,10 @@ class UbTransport : public Transport {
     static void uninit(UbTransport* transport);
 
     static int initializeUbResources(UbTransport* transport);
+
+    // OBMM has no NICs: its one "device" is the exported memory device,
+    // reachable from every memory location.
+    int buildObmmTopology();
 
     static std::shared_ptr<UbContext> buildContext(
         UbTransport* transport, const std::string& device_name,

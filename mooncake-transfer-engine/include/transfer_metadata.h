@@ -149,6 +149,8 @@ class TransferMetadata {
         // this is for cxl.
         std::string cxl_name;
         uint64_t cxl_base_addr;
+        // this is for ub: "obmm" for the load/store backend, empty for URMA.
+        std::string ub_backend;
         // TODO : make these two a union or a std::variant
         std::string timestamp;
         // this is for ascend
@@ -203,6 +205,9 @@ class TransferMetadata {
         std::string peer_nic_path;
 #ifdef USE_UB
         std::vector<uint32_t> jetty_num;  // for ub/urma
+        // UB backend of the sender: "obmm", or empty for URMA. Older peers
+        // omit it, which reads as URMA.
+        std::string ub_backend;
 #endif
 #ifdef USE_BAREX
         uint16_t barex_port;
@@ -245,8 +250,10 @@ class TransferMetadata {
     // etcd/redis/http backend) and the P2P handshake daemon. Derived
     // hardware-free unit tests substitute an in-memory
     // MetadataStoragePlugin to exercise syncSegmentCache without RDMA/CUDA.
+    // A test that needs handshakes passes an in-process HandShakePlugin.
     explicit TransferMetadata(
-        std::shared_ptr<MetadataStoragePlugin> storage_plugin);
+        std::shared_ptr<MetadataStoragePlugin> storage_plugin,
+        std::shared_ptr<HandShakePlugin> handshake_plugin = nullptr);
 
    public:
     std::shared_ptr<SegmentDesc> getSegmentDescByName(

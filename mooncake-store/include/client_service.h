@@ -664,6 +664,12 @@ class Client {
     void* GetBaseAddr();
 
     /**
+     * @brief Local mapping and size of the exported OBMM device, or
+     * {nullptr, 0} when the UB transport does not run the OBMM backend.
+     */
+    std::pair<void*, size_t> GetObmmDevice();
+
+    /**
      * @brief Mounts a local disk segment into the master.
      * @param enable_offloading If true, enables offloading (write-to-file).
      */

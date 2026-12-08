@@ -41,6 +41,9 @@
 #include "topology.h"
 #include "transfer_task.h"
 #include "transport/transport.h"
+#ifdef USE_UB
+#include "transport/kunpeng_transport/ub_transport.h"
+#endif
 #include "config.h"
 #include "ha/leadership/leader_coordinator_factory.h"
 #include "types.h"
@@ -1157,15 +1160,28 @@ ErrorCode Client::InitTransferEngine(
                 return ErrorCode::INTERNAL_ERROR;
             }
         } else if (protocol == "ub") {
-            auto deviceName = device_names.value_or("bonding_dev_0");
-            LOG(ERROR) << "ub protocol entable device names is " << deviceName;
-            auto devices = ParseDeviceNames(deviceName);
-            auto topology = transfer_engine_->getLocalTopology();
-            if (topology) {
-                topology->discover(devices);
-                LOG(INFO) << "Topology discovery complete with specified "
-                             "devices. Found "
-                          << topology->getHcaList().size() << " HCAs";
+            bool discover_nics = true;
+#ifdef USE_UB
+            UB_ENDPOINT_TYPE ub_backend = URMA_ENDPOINT;
+            if (!ubEndpointTypeFromEnv(ub_backend)) {
+                return ErrorCode::INVALID_PARAMS;
+            }
+            // The OBMM backend maps memory devices and has no NICs to
+            // discover; it builds its own topology at install.
+            discover_nics = ub_backend == URMA_ENDPOINT;
+#endif
+            if (discover_nics) {
+                auto deviceName = device_names.value_or("bonding_dev_0");
+                LOG(ERROR) << "ub protocol entable device names is "
+                           << deviceName;
+                auto devices = ParseDeviceNames(deviceName);
+                auto topology = transfer_engine_->getLocalTopology();
+                if (topology) {
+                    topology->discover(devices);
+                    LOG(INFO) << "Topology discovery complete with specified "
+                                 "devices. Found "
+                              << topology->getHcaList().size() << " HCAs";
+                }
             }
             transport = transfer_engine_->installTransport("ub", nullptr);
             if (!transport) {
@@ -4610,6 +4626,18 @@ WeightRpcResult<WeightRevisionMetadata> Client::DeleteWeightRevision(
 }
 
 void* Client::GetBaseAddr() { return transfer_engine_->getBaseAddr(); }
+
+std::pair<void*, size_t> Client::GetObmmDevice() {
+#ifdef USE_UB
+    if (!transfer_engine_->isUsingTent()) {
+        if (auto* ub = dynamic_cast<UbTransport*>(
+                transfer_engine_->getTransport("ub"))) {
+            return {ub->obmmDeviceBase(), ub->obmmDeviceSize()};
+        }
+    }
+#endif
+    return {nullptr, 0};
+}
 
 tl::expected<void, ErrorCode> Client::MountLocalDiskSegment(
     bool enable_offloading) {

@@ -167,6 +167,58 @@ UBoE support requires a UBoE-capable device with URMA RM support, for example a 
 
 In RM mode, jfs/jfr use `URMA_TM_RM` and `depth = min(device capability, 2048)`. UBoE devices report `max_jfs_depth` / `max_jfr_depth` = 2047; RC keeps 2048. The channel is established by `urma_import_jetty()` alone; `urma_bind_jetty()` / `urma_unbind_jetty()` are RC-only.
 
+## OBMM Load/Store Backend
+
+The UB transport also has an OBMM backend. Instead of posting work requests to a URMA device, it copies data with the CPU through OBMM shared-memory devices (`/dev/obmm_shmdev*`): a peer's device is reached through the mirror device that importing it created on this host, and the process's own exported device is mapped directly. Copies finish inside `submitTransfer()`. The protocol name stays `ub`, so Mooncake Store and other callers use it unchanged.
+
+The backend uses memory that the deployment has already exported and imported with OBMM. It does not call libobmm and does not create or release OBMM devices.
+
+### Build
+
+The OBMM backend is built with the UB transport and needs no library beyond what `USE_UB` already uses:
+
+```bash
+cmake .. -DUSE_UB=ON
+```
+
+The backend is chosen at runtime with `MC_UB_BACKEND` (see below); without it the transport runs URMA as before.
+
+### Configuration
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MC_UB_BACKEND` | `urma` | Set to `obmm` to run the OBMM backend. Every process of a cluster must use the same backend: a handshake from a process of the other backend is rejected, and a transfer to a segment of the other backend fails. |
+| `MC_UB_OBMM_DEV_PATH` | (required) | The local exported device, for example `/dev/obmm_shmdev1`. Store places its global segment at the start of this device. |
+| `MC_UB_OBMM_DEV_SIZE` | from sysfs | Device size in bytes. By default it is read from `/sys/devices/obmm/obmm_shmdev<id>/size`. |
+| `MC_UB_OBMM_PEER_MAP` | (empty) | Mirrors for peer devices: `peerhost:/dev/peerdev=/dev/localmirror,...`. `peerhost` is compared with the host part of the peer's segment name. Only listed devices are opened, so another process on the same host needs an entry naming its device (mapping to itself) as well. |
+| `MC_UB_OBMM_PEER_MAP_FILE` | (empty) | A cluster-wide JSON file of mirrors, used when `MC_UB_OBMM_PEER_MAP` is not set. Each node keeps the rows that name it as a reader. |
+| `MC_UB_OBMM_COPY_THREADS` | `4` | Threads that share one large copy. `1` disables parallel copies. |
+| `MC_UB_OBMM_PARALLEL_THRESHOLD` | `1048576` | Copies at least this many bytes are split across the copy threads. |
+
+The JSON file maps each exporting host and device to the mirror each reader host uses:
+
+```json
+{
+  "192.168.1.161": {
+    "/dev/obmm_shmdev2": {
+      "192.168.1.162": "/dev/obmm_shmdev10",
+      "192.168.1.163": "/dev/obmm_shmdev6"
+    }
+  }
+}
+```
+
+With this file, host `192.168.1.162` reads `/dev/obmm_shmdev2` of `192.168.1.161` through its local `/dev/obmm_shmdev10`.
+
+### Behavior
+
+- **Handshake.** Every UB handshake carries the sender's backend (`ub_backend`; absent means URMA, which is what older versions send), and the receiver rejects a peer of the other backend before it looks up any device. Before an OBMM process first copies through a mirror, and again when the peer republishes its segment, it sends the exporter a handshake naming the device. The exporter rejects it unless it exports that device, and otherwise replies with the device's size, which must equal the mirror's size. A mirror that fails this check, or an exporter that cannot be reached, fails the transfer instead of copying. Equal sizes do not prove that the mirror maps that device, so the peer map must still be correct.
+- **What peers can reach.** A registered buffer that lies inside the exported device is published with its offset in the device, and peers reach it through their mirror. Any other registered buffer, such as a client buffer in DRAM, can be used as the local side of a transfer but is not reachable by peers.
+- **Caching.** Every device, including the local exported one, is mapped noncacheable (`O_SYNC`). OBMM keeps no cache coherence across nodes, and a cacheable mapping would need `obmm_set_ownership()` around each access, which this backend does not manage.
+- **Re-export.** When a peer republishes its segment, for example after restarting, the next transfer follows the new descriptor. Mappings still used by in-flight copies stay valid until those copies finish.
+- **Batch reads.** Copies finish inside submit, so per-key batches add bookkeeping without overlapping any work. Callers that accept one result per target segment can pass `prefer_alloc_in_same_node` to the multi-buffer Store APIs, which group the keys of each target into one batch.
+- **Consistency.** OBMM provides no hardware cache coherence across nodes. Store publishes an object only after its put completes, and every copy ends with a memory barrier.
+
 ## Unit Tests
 
 Run the UB transport unit tests:
