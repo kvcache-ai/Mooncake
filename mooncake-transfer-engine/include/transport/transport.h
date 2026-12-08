@@ -34,6 +34,7 @@
 #include "mooncake_te_build_config.h"
 #include "common/base/status.h"
 #include "error.h"
+#include "transfer_engine_config.h"
 #include "transfer_metadata.h"
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 #include "adaptive_congestion_control.h"
@@ -1005,6 +1006,24 @@ class Transport {
 
     std::shared_ptr<TransferMetadata> &meta() { return metadata_; }
 
+    // The configuration the engine this transport belongs to fixed in init().
+    // MultiTransport sets it before install(), on one thread, and it does not
+    // change afterwards. A transport that builds another transport inside
+    // itself passes it on the same way, as HeterogeneousRdmaTransport does;
+    // the inner one would read globalConfig() otherwise. A transport built
+    // outside an engine, as many tests do, has none.
+    void setEngineConfig(std::shared_ptr<const TransferEngineConfig> config) {
+        engine_config_ = std::move(config);
+    }
+
+    // The per-engine settings this transport uses: its engine's
+    // configuration, or, without one, TransferEngineConfig::FromEnvironment()
+    // read now, so that a transport outside an engine follows globalConfig()
+    // as before. Never null. Keep the returned pointer while reading through
+    // it (const auto cfg = engineConfig();): a reference to *engineConfig()
+    // dangles once the copy made for the fallback is released.
+    std::shared_ptr<const TransferEngineConfig> engineConfig() const;
+
     struct BufferEntry {
         void *addr;
         size_t length;
@@ -1027,6 +1046,8 @@ class Transport {
 
     std::string local_server_name_;
     std::shared_ptr<TransferMetadata> metadata_;
+    // See setEngineConfig(); null outside an engine.
+    std::shared_ptr<const TransferEngineConfig> engine_config_;
 
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;

@@ -110,9 +110,12 @@ bool isClassicRdma(Transport* transport) {
 }
 }  // namespace
 
-MultiTransport::MultiTransport(std::shared_ptr<TransferMetadata> metadata,
-                               std::string& local_server_name)
-    : metadata_(metadata), local_server_name_(local_server_name) {
+MultiTransport::MultiTransport(
+    std::shared_ptr<TransferMetadata> metadata, std::string& local_server_name,
+    std::shared_ptr<const TransferEngineConfig> config)
+    : metadata_(metadata),
+      local_server_name_(local_server_name),
+      config_(std::move(config)) {
     completion_stub_ = new CompletionRecord;
     completion_tail_ = completion_stub_;
     completion_head_.store(completion_stub_, std::memory_order_relaxed);
@@ -1433,6 +1436,9 @@ Transport* MultiTransport::installTransport(const std::string& proto,
         }
     }
 #endif
+    // Before install(), which already reads the configuration. Without an
+    // engine configuration the transport keeps reading globalConfig().
+    transport->setEngineConfig(config_);
     if (transport->install(local_server_name_, metadata_, topo)) {
         delete transport;
         return nullptr;

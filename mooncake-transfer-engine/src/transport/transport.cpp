@@ -14,10 +14,17 @@
 
 #include "transport/transport.h"
 
+#include "transfer_engine_config.h"
 #include "error.h"
 #include "transfer_engine.h"
 
 namespace mooncake {
+
+std::shared_ptr<const TransferEngineConfig> Transport::engineConfig() const {
+    if (engine_config_) return engine_config_;
+    return std::make_shared<const TransferEngineConfig>(
+        TransferEngineConfig::FromEnvironment());
+}
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
 void Transport::releaseCongestionPermit(Slice *slice) {
     adaptive_congestion_control::complete(
