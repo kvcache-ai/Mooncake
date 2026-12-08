@@ -109,15 +109,15 @@ class TransferEngineImplTestPeer {
 
     static AutoDiscoverConfig autoDiscoverConfig(
         const TransferEngineImpl& engine) {
-        return engine.auto_discover_config_;
+        return engine.pending_->auto_discover;
     }
 
     static std::string autoDiscoverTransport(const TransferEngineImpl& engine) {
-        return engine.autoDiscoverTransport();
+        return engine.autoDiscoverTransport(engine.pending_->auto_discover);
     }
 
     static bool autoDiscoverUsesEfa(const TransferEngineImpl& engine) {
-        return engine.autoDiscoverUsesEfa();
+        return engine.autoDiscoverUsesEfa(engine.pending_->auto_discover);
     }
 
     static void setUseBarex(TransferEngineImpl& engine, bool use_barex) {
