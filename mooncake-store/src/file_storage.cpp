@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -19,6 +23,7 @@
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
 #include "common/client_buffer_allocation.h"
+#include "config/hugepage_config.h"
 #include "device/accelerator_registry.h"
 #ifdef USE_URING
 #include "file_interface.h"
@@ -88,6 +93,81 @@ std::vector<OffloadTaskItem> BuildOffloadTasksFromStorageKeys(
     return tasks;
 }
 
+// Allocates the staging buffer. MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE moves it
+// onto the MC_STORE_USE_HUGEPAGE HugeTLB path (MC_STORE_HUGEPAGE_SIZE pages):
+// the buffer is registered with the NIC, and NICs that budget
+// memory-registration translations per 4 KiB page (e.g. ionic) cannot
+// register a multi-GiB base-page buffer. As for the HugeTLB global segment,
+// an explicit request never falls back to base pages. When the switch is
+// ignored, the allocation is the same as without it.
+std::shared_ptr<AlignedClientBufferAllocator> CreateStagingBufferAllocator(
+    const FileStorageConfig& config, const std::string& protocol) {
+    bool use_hugepage = config.staging_use_hugepage;
+    if (use_hugepage && !HugepageConfig::IsEnabledFromEnvironment()) {
+        LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE: "
+                        "MC_STORE_USE_HUGEPAGE is not set, so the SSD offload "
+                        "staging buffer keeps base pages";
+        use_hugepage = false;
+    }
+    if (use_hugepage &&
+        AlignedClientBufferAllocator::uses_protocol_allocator(protocol)) {
+        LOG(WARNING) << "Ignoring MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE: "
+                        "protocol "
+                     << protocol << " allocates the staging buffer itself";
+        use_hugepage = false;
+    }
+    if (!use_hugepage) {
+        return AlignedClientBufferAllocator::create(config.local_buffer_size,
+                                                    protocol);
+    }
+    if (config.local_buffer_size <= 0) {
+        const std::string message =
+            "Invalid MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=" +
+            std::to_string(config.local_buffer_size) +
+            ": the HugeTLB staging buffer "
+            "(MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE) needs a positive size";
+        LOG(ERROR) << message;
+        throw std::invalid_argument(message);
+    }
+
+    const size_t usable = static_cast<size_t>(config.local_buffer_size);
+    const size_t page_size = get_hugepage_size_from_env();
+    const size_t mapped = align_up(usable, page_size);
+    const size_t pages = mapped / page_size;
+    auto allocator = AlignedClientBufferAllocator::create(
+        usable, protocol, /*use_hugepage=*/true);
+    if (!allocator) {
+        const std::string message =
+            "Failed to allocate the " + std::to_string(usable) +
+            "-byte SSD offload staging buffer from HugeTLB pages "
+            "(MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE): it needs " +
+            std::to_string(pages) +
+            " free pages in /sys/kernel/mm/hugepages/hugepages-" +
+            std::to_string(page_size / 1024) +
+            "kB. Reserve them or unset MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE";
+        LOG(ERROR) << message;
+        throw std::runtime_error(message);
+    }
+    if (is_mmap_arena_allocation(allocator->getBase())) {
+        // The arena pool is a HugeTLB mapping of the same page size, and the
+        // buffer takes only its own bytes from it.
+        LOG(INFO) << "SSD offload staging buffer: " << usable
+                  << " bytes from the mmap arena's " << page_size / 1024
+                  << " kB HugeTLB pool";
+        return allocator;
+    }
+    LOG(INFO) << "SSD offload staging buffer: " << mapped << " bytes mapped in "
+              << pages << " HugeTLB pages of " << page_size / 1024 << " kB";
+    if (mapped != usable) {
+        LOG(WARNING) << "MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=" << usable
+                     << " is not a multiple of the " << page_size / 1024
+                     << " kB hugepage size: the staging buffer maps " << mapped
+                     << " bytes, " << usable << " of them usable and "
+                     << mapped - usable << " wasted";
+    }
+    return allocator;
+}
+
 }  // namespace
 
 FileStorage::DiskErrorAction FileStorage::ClassifyDiskErrno(int err) {
@@ -120,8 +200,8 @@ FileStorage::FileStorage(const FileStorageConfig& config,
       ssd_metric_(ssd_metric),
       local_rpc_addr_(local_rpc_addr),
       pinned_buffer_pool_(std::make_unique<PinnedBufferPool>()),
-      client_buffer_allocator_(AlignedClientBufferAllocator::create(
-          config.local_buffer_size, client ? client->GetProtocol() : "")) {
+      client_buffer_allocator_(CreateStagingBufferAllocator(
+          config, client ? client->GetProtocol() : "")) {
     if (!config_.Validate()) {
         throw std::invalid_argument("Invalid FileStorage configuration");
     }
@@ -331,6 +411,18 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
             LOG(ERROR) << "Failed to scan meta and send to master: "
                        << scan_meta_result.error();
             return scan_meta_result;
+        }
+    }
+    // Replicas of an earlier incarnation make the master's answers
+    // untrustworthy, so reclaim stays off on a non-empty directory.
+    if (auto bucket_backend =
+            std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+        bucket_backend && config_.reclaim_interval_seconds != 0) {
+        auto store_metadata = bucket_backend->GetStoreMetadata();
+        if (!store_metadata || store_metadata->total_keys != 0) {
+            reclaim_disabled_ = true;
+            LOG(WARNING) << "Reclaim of removed objects is disabled: the "
+                            "offload directory was not empty at start";
         }
     }
 
@@ -553,6 +645,22 @@ FileStorage::LoadBatchShared(const std::vector<std::string>& keys,
             return LoadBatch(keys, sizes, prefer_pinned);
         }
     }
+    const int required_waiters =
+        cold_read_waiters_required_for_test_.load(std::memory_order_acquire);
+    if (required_waiters > 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (flight.WaiterCount() < required_waiters) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                LOG(ERROR) << "Cold-read leader timed out waiting for "
+                           << required_waiters << " coalesced waiters";
+                auto failure = tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+                flight.Publish(failure);
+                return failure;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
     auto result = LoadBatch(keys, sizes, prefer_pinned);
     flight.Publish(result);
     return result;
@@ -718,6 +826,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     std::vector<std::vector<std::string>> buckets_keys;
     std::vector<std::string> deferred_keys;
     if (bucket_backend) {
+        DropStaleCopiesOfOffloadTargets(*bucket_backend, storage_object_sizes);
         auto allocate_res = bucket_backend->AllocateOffloadingBuckets(
             storage_object_sizes, buckets_keys, &deferred_keys);
         if (!allocate_res) {
@@ -1077,6 +1186,156 @@ tl::expected<void, ErrorCode> FileStorage::RunDiskWatermarkEviction() {
     return {};
 }
 
+bool FileStorage::MasterKnowsOurObjects() const {
+    return !rescan_future_.valid() && !metadata_resync_pending_.load() &&
+           rescanned_epoch_.load() == segment_lost_epoch_.load();
+}
+
+namespace {
+// Per-RPC caps keep requests and replies well under the 4 MiB message limit.
+constexpr size_t kReclaimQueryKeys = 10'000;
+constexpr size_t kReclaimQueryKeyBytes = 512 * 1024;
+// A pass stops querying after this long and resumes from its cursor, so the
+// heartbeat stays well inside the master's client TTL.
+constexpr auto kReclaimPassBudget = std::chrono::seconds(2);
+}  // namespace
+
+bool FileStorage::FindDeadKeys(
+    const std::vector<std::pair<int64_t, std::string>>& bucket_keys,
+    bool offload_targets,
+    std::unordered_map<int64_t, std::vector<std::string>>& dead_keys) {
+    std::unordered_map<TenantId, std::vector<size_t>, TenantIdHash>
+        indices_by_tenant;
+    for (size_t i = 0; i < bucket_keys.size(); ++i) {
+        indices_by_tenant[TenantId::ParseScopedKey(bucket_keys[i].second).first]
+            .push_back(i);
+    }
+    const auto is_ours = [this](const Replica::Descriptor& replica) {
+        const auto* disk =
+            std::get_if<LocalDiskDescriptor>(&replica.descriptor_variant);
+        return disk != nullptr && disk->transport_endpoint == local_rpc_addr_;
+    };
+    for (const auto& [tenant_id, indices] : indices_by_tenant) {
+        for (size_t begin = 0, end = 0; begin < indices.size(); begin = end) {
+            std::vector<std::string> keys;
+            for (size_t bytes = 0;
+                 end < indices.size() && keys.size() < kReclaimQueryKeys &&
+                 bytes < kReclaimQueryKeyBytes;
+                 ++end) {
+                keys.push_back(
+                    TenantId::ParseScopedKey(bucket_keys[indices[end]].second)
+                        .second);
+                bytes += keys.back().size();
+            }
+            auto results = client_->BatchQueryReadOnly(keys, tenant_id.value());
+            for (size_t i = 0; i < results.size(); ++i) {
+                // Stored key: dead once the object is gone (replica lists omit
+                // unreadable replicas). Offload target: dead without ours.
+                bool dead = false;
+                if (results[i]) {
+                    dead = offload_targets &&
+                           std::none_of(results[i]->replicas.begin(),
+                                        results[i]->replicas.end(), is_ours);
+                } else if (results[i].error() == ErrorCode::OBJECT_NOT_FOUND) {
+                    dead = !offload_targets;
+                } else if (results[i].error() !=
+                           ErrorCode::REPLICA_IS_NOT_READY) {
+                    return false;
+                }
+                if (dead) {
+                    const auto& [bucket_id, storage_key] =
+                        bucket_keys[indices[begin + i]];
+                    dead_keys[bucket_id].push_back(storage_key);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void FileStorage::DropStaleCopiesOfOffloadTargets(
+    BucketStorageBackend& backend,
+    const std::unordered_map<std::string, int64_t>& storage_object_sizes) {
+    if (config_.reclaim_interval_seconds == 0 || !MasterKnowsOurObjects()) {
+        return;
+    }
+    // A target we still map is a stale copy of a removed object unless the
+    // master lists our replica; left mapped, the new value would be skipped.
+    const auto mapped = backend.GetMappedBuckets(storage_object_sizes);
+    std::unordered_map<int64_t, std::vector<std::string>> stale;
+    if (!mapped.empty() &&
+        FindDeadKeys(mapped, /*offload_targets=*/true, stale)) {
+        ColdReadInvalidation invalidate(*this);
+        backend.UnmapKeys(stale);
+    }
+}
+
+void FileStorage::ReclaimRemovedObjects() {
+    auto bucket_backend =
+        std::dynamic_pointer_cast<BucketStorageBackend>(storage_backend_);
+    if (!bucket_backend) {
+        return;
+    }
+    if (config_.reclaim_interval_seconds == 0 || reclaim_disabled_ ||
+        !MasterKnowsOurObjects()) {
+        reclaim_dead_keys_.clear();
+        return;
+    }
+    auto verdicts = std::move(reclaim_dead_keys_);
+    reclaim_dead_keys_.clear();
+
+    const auto now = std::chrono::steady_clock::now();
+    auto store_metadata = bucket_backend->GetStoreMetadata();
+    if (now >= next_reclaim_at_ && store_metadata) {
+        next_reclaim_at_ =
+            now + std::chrono::seconds(config_.reclaim_interval_seconds);
+        // The share is fixed per lap from the key count at its start, so a
+        // lap takes about reclaim_cycle_seconds as buckets go.
+        if (reclaim_passes_left_ == 0) {
+            reclaim_passes_left_ =
+                std::max<uint32_t>(1, config_.reclaim_cycle_seconds /
+                                          config_.reclaim_interval_seconds);
+            reclaim_keys_per_pass_ = std::max<size_t>(
+                1, (store_metadata->total_keys + reclaim_passes_left_ - 1) /
+                       reclaim_passes_left_);
+        }
+        --reclaim_passes_left_;
+
+        auto candidates = bucket_backend->GetReclaimCandidates(
+            reclaim_cursor_, reclaim_keys_per_pass_);
+        std::vector<std::pair<int64_t, std::string>> bucket_keys;
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            auto& [bucket_id, storage_keys] = candidates[i];
+            reclaim_dead_keys_[bucket_id];
+            for (auto& storage_key : storage_keys) {
+                bucket_keys.emplace_back(bucket_id, std::move(storage_key));
+            }
+            if (bucket_keys.size() < kReclaimQueryKeys &&
+                i + 1 < candidates.size()) {
+                continue;
+            }
+            // A master that does not answer for every key voids this pass
+            // and the previous one's verdicts; a later pass takes them again.
+            if (!FindDeadKeys(bucket_keys, /*offload_targets=*/false,
+                              reclaim_dead_keys_)) {
+                LOG(WARNING) << "Reclaim pass skipped: the master did not "
+                                "answer for every key";
+                reclaim_dead_keys_.clear();
+                return;
+            }
+            bucket_keys.clear();
+            reclaim_cursor_ = bucket_id;
+            if (std::chrono::steady_clock::now() >= now + kReclaimPassBudget) {
+                break;
+            }
+        }
+    }
+    if (!verdicts.empty()) {
+        ColdReadInvalidation invalidate(*this);
+        bucket_backend->RemoveDeadBuckets(verdicts);
+    }
+}
+
 tl::expected<bool, ErrorCode> FileStorage::IsEnableOffloading() {
     auto is_enable_offloading_result = storage_backend_->IsEnableOffloading();
     if (!is_enable_offloading_result) {
@@ -1115,20 +1374,6 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         rescan_future_ = std::future<void>();
     }
 
-    // Retry metadata resync if previous attempt failed.
-    if (metadata_resync_pending_.load() && !rescan_future_.valid()) {
-        LOG(INFO) << "Retrying background metadata rescan";
-        rescan_future_ = std::async(std::launch::async, [this]() {
-            auto result = ReRegisterOffloadedObjects();
-            if (!result) {
-                LOG(ERROR) << "Background metadata rescan retry "
-                           << "failed: " << result.error();
-            } else {
-                metadata_resync_pending_.store(false);
-            }
-        });
-    }
-
     std::vector<OffloadTaskItem>
         offloading_objects;  // Objects selected for offloading
 
@@ -1158,6 +1403,10 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                              << "SEGMENT_NOT_FOUND, attempting to "
                              << "re-register local disk segment and "
                              << "re-register object metadata";
+                // A rescan is owed from here on, even if the remount reply
+                // or the retried heartbeat below is lost.
+                segment_lost_epoch_.fetch_add(1);
+                reclaim_dead_keys_.clear();
                 auto remount_result =
                     client_->MountLocalDiskSegment(enable_offloading_);
                 if (remount_result) {
@@ -1187,13 +1436,15 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                         LOG(INFO) << "Triggering background metadata rescan "
                                   << "after LOCAL_DISK segment re-registration";
                         metadata_resync_pending_.store(true);
-                        rescan_future_ =
-                            std::async(std::launch::async, [this]() {
+                        rescan_future_ = std::async(
+                            std::launch::async,
+                            [this, epoch = segment_lost_epoch_.load()]() {
                                 auto result = ReRegisterOffloadedObjects();
                                 if (!result) {
                                     LOG(ERROR) << "Background metadata rescan "
                                                << "failed: " << result.error();
                                 } else {
+                                    rescanned_epoch_.store(epoch);
                                     metadata_resync_pending_.store(false);
                                 }
                             });
@@ -1210,6 +1461,25 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
+    // Retry a failed rescan, or one owed to a later segment loss; only after
+    // a successful heartbeat, as an unmounted segment registers nothing.
+    if ((metadata_resync_pending_.load() ||
+         rescanned_epoch_.load() != segment_lost_epoch_.load()) &&
+        !rescan_future_.valid()) {
+        LOG(INFO) << "Retrying background metadata rescan";
+        rescan_future_ = std::async(
+            std::launch::async, [this, epoch = segment_lost_epoch_.load()]() {
+                auto result = ReRegisterOffloadedObjects();
+                if (!result) {
+                    LOG(ERROR) << "Background metadata rescan retry "
+                               << "failed: " << result.error();
+                } else {
+                    rescanned_epoch_.store(epoch);
+                    metadata_resync_pending_.store(false);
+                }
+            });
+    }
+
     // Generic removal reclaims files through metadata-checked eviction, not a
     // backend-wide wipe that could remove managed objects or another tenant.
     // === STEP 2: Persist offloaded objects (trigger actual data migration) ===
@@ -1218,12 +1488,16 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         if (!offload_result) {
             LOG(ERROR) << "Failed to persist objects with error: "
                        << offload_result.error();
+            // A full disk is a reason to reclaim, not to skip it.
+            ReclaimRemovedObjects();
             return offload_result;
         }
     }
 
     VLOG(1) << "Completed heartbeat with offloaded objects count: "
             << offloading_objects.size();
+
+    ReclaimRemovedObjects();
 
     // Drive any pending L2->L1 promotion work for this client. Failures
     // inside ProcessPromotionTasks are logged per-key and do not propagate;
@@ -1765,7 +2039,9 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
     std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-    auto batched_query_results = client_->BatchQuery(keys, tenant_id);
+    // The offload task's refcount already pins the source replica; a read
+    // lease would keep the object unevictable for a full TTL after offload.
+    auto batched_query_results = client_->BatchQueryReadOnly(keys, tenant_id);
     if (batched_query_results.empty()) {
         return {};
     }

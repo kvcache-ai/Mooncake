@@ -1,0 +1,292 @@
+{
+  "format": "mooncake-master-profile-v1",
+  "model": "fast25-conversation",
+  "desensitized": true,
+  "source": "FAST25",
+  "key_bytes": 64,
+  "object_bytes": 24576,
+  "keys_per_clone": 1000000,
+  "amplify_for_100m": 100,
+  "read_hit_ratio": 0.5024,
+  "prefix_probe_ratio": 0.0,
+  "prefix_probe_hit_ratio": 0.0,
+  "hot_key_fraction": 0.0153,
+  "hot_access_prob": 0.8,
+  "put_batch_pmf": [
+    {
+      "size": 18,
+      "weight": 6396
+    },
+    {
+      "size": 84,
+      "weight": 1910
+    },
+    {
+      "size": 142,
+      "weight": 1090
+    },
+    {
+      "size": 198,
+      "weight": 653
+    },
+    {
+      "size": 254,
+      "weight": 516
+    },
+    {
+      "size": 308,
+      "weight": 321
+    },
+    {
+      "size": 369,
+      "weight": 222
+    },
+    {
+      "size": 424,
+      "weight": 171
+    },
+    {
+      "size": 479,
+      "weight": 120
+    },
+    {
+      "size": 534,
+      "weight": 87
+    },
+    {
+      "size": 592,
+      "weight": 68
+    },
+    {
+      "size": 647,
+      "weight": 57
+    },
+    {
+      "size": 706,
+      "weight": 30
+    },
+    {
+      "size": 756,
+      "weight": 29
+    },
+    {
+      "size": 814,
+      "weight": 31
+    },
+    {
+      "size": 877,
+      "weight": 17
+    },
+    {
+      "size": 933,
+      "weight": 18
+    },
+    {
+      "size": 1012,
+      "weight": 21
+    },
+    {
+      "size": 1060,
+      "weight": 21
+    },
+    {
+      "size": 1122,
+      "weight": 17
+    },
+    {
+      "size": 1174,
+      "weight": 13
+    },
+    {
+      "size": 1253,
+      "weight": 13
+    },
+    {
+      "size": 1335,
+      "weight": 12
+    },
+    {
+      "size": 1413,
+      "weight": 11
+    },
+    {
+      "size": 1506,
+      "weight": 19
+    },
+    {
+      "size": 1655,
+      "weight": 11
+    },
+    {
+      "size": 1770,
+      "weight": 17
+    },
+    {
+      "size": 1869,
+      "weight": 19
+    },
+    {
+      "size": 1949,
+      "weight": 3
+    }
+  ],
+  "get_batch_pmf": [
+    {
+      "size": 11,
+      "weight": 8915
+    },
+    {
+      "size": 75,
+      "weight": 951
+    },
+    {
+      "size": 123,
+      "weight": 600
+    },
+    {
+      "size": 171,
+      "weight": 325
+    },
+    {
+      "size": 221,
+      "weight": 294
+    },
+    {
+      "size": 269,
+      "weight": 214
+    },
+    {
+      "size": 312,
+      "weight": 137
+    },
+    {
+      "size": 365,
+      "weight": 122
+    },
+    {
+      "size": 412,
+      "weight": 112
+    },
+    {
+      "size": 455,
+      "weight": 69
+    },
+    {
+      "size": 504,
+      "weight": 49
+    },
+    {
+      "size": 552,
+      "weight": 26
+    },
+    {
+      "size": 605,
+      "weight": 28
+    },
+    {
+      "size": 651,
+      "weight": 20
+    },
+    {
+      "size": 699,
+      "weight": 14
+    },
+    {
+      "size": 748,
+      "weight": 11
+    },
+    {
+      "size": 792,
+      "weight": 20
+    },
+    {
+      "size": 846,
+      "weight": 10
+    },
+    {
+      "size": 901,
+      "weight": 13
+    },
+    {
+      "size": 954,
+      "weight": 14
+    },
+    {
+      "size": 1029,
+      "weight": 15
+    },
+    {
+      "size": 1100,
+      "weight": 10
+    },
+    {
+      "size": 1166,
+      "weight": 18
+    },
+    {
+      "size": 1268,
+      "weight": 9
+    },
+    {
+      "size": 1379,
+      "weight": 9
+    },
+    {
+      "size": 1482,
+      "weight": 7
+    },
+    {
+      "size": 1614,
+      "weight": 10
+    },
+    {
+      "size": 1884,
+      "weight": 8
+    }
+  ],
+  "prefix_probe_pmf": [
+    {
+      "size": 1,
+      "weight": 1
+    }
+  ],
+  "arrival_us": {
+    "intra_burst_p50": 3000000,
+    "intra_burst_p99": 3001000,
+    "burst_gap_prob": 0.0,
+    "burst_gap_us": 3001000
+  },
+  "block_tokens": 64,
+  "provenance": {
+    "converter": "trace_to_profile.py",
+    "version": "2",
+    "trace": "conversation_trace.jsonl",
+    "trace_url": "FAST25-release/traces/conversation_trace.jsonl",
+    "licence": "see the Mooncake FAST25-release directory",
+    "trace_sha256": "b8cbb061a85206d729d91cdc2981f43c9e0d99209dce588d3af5f7934408b9df",
+    "rows": 12031,
+    "format": "flat",
+    "timestamp_unit": "ms",
+    "session_limit": null,
+    "max_batch_keys": null,
+    "trace_block_tokens": 512,
+    "page_tokens": 64,
+    "page_scale": 8.0,
+    "keys_per_clone": 1000000,
+    "replay_write_keys": 1469928,
+    "read_batches": 12030,
+    "write_batches": 11913,
+    "read_share_key": 0.3631,
+    "read_share_batch": 0.5024,
+    "read_share_req": 0.5024,
+    "mean_get_batch": 69.67,
+    "mean_put_batch": 123.39,
+    "session_field": null,
+    "replay": "gateway",
+    "nodes": null,
+    "local_share": null,
+    "sticky": null,
+    "global_share": 0.5,
+    "seed": 42
+  }
+}

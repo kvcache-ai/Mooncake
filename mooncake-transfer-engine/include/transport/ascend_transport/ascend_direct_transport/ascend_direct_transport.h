@@ -41,6 +41,8 @@ class AscendDirectTransport : public Transport {
 
     ~AscendDirectTransport() override;
 
+    // In agent mode, bound callers use their current engine. Context-less
+    // callers resolve each local buffer from its registration.
     Status submitTransfer(BatchID batch_id,
                           const std::vector<TransferRequest>& entries) override;
 
@@ -55,6 +57,8 @@ class AscendDirectTransport : public Transport {
                 std::shared_ptr<Topology> topo) override;
 
     const char* getName() const override { return "ascend_direct"; }
+
+    int disconnectAllPeers();
 
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location, bool remote_accessible,
@@ -71,6 +75,9 @@ class AscendDirectTransport : public Transport {
 
    private:
     int allocateLocalSegmentID();
+    int32_t resolveLocalEngine(const TransferRequest& request,
+                               const SegmentDesc* local_desc,
+                               bool use_range_index) const;
 
     // Add one engine to segment desc
     int addEngineToSegmentDesc(int32_t device_id, aclrtContext context,
