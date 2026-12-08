@@ -1149,7 +1149,7 @@ the positional overload.
 - `metadata_server` (str): **Required**. Metadata connection string, e.g. `"P2PHANDSHAKE"` or `"http://localhost:8080/metadata"`.
 - `global_segment_size` (int): **Required by the positional overload**. Memory segment size in bytes for mounting.
 - `local_buffer_size` (int): **Required by the positional overload**. Local buffer size in bytes.
-- `protocol` (str): **Required by the positional overload**. Network protocol, usually `"tcp"`, `"rdma"`, `"efa"`, `"cxl"`, or `"ascend"` depending on the build.
+- `protocol` (str): **Required by the positional overload**. Network protocol, usually `"tcp"`, `"rdma"`, `"efa"`, `"cxl"`, `"ascend"`, or `"hip"` depending on the build. `"hip"` (ROCm builds, `USE_HIP=ON`) installs the HIP transport next to TCP: device memory moves GPU-to-GPU, host memory and targets HIP cannot reach go over TCP.
 - `rdma_devices` (str): **Required by the positional overload**. RDMA/EFA device name(s), e.g. `"mlx5_0"` or `"mlx5_0,mlx5_1"`. Leave empty to auto-discover NICs unless `MC_MS_AUTO_DISC=0`; always empty for TCP.
 - `master_server_addr` (str): **Required by the positional overload**. Master server address (e.g., "localhost:50051")
 - `engine` (Optional[TransferEngine]): Existing Transfer Engine instance to reuse. Defaults to `None`.

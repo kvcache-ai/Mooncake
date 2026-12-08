@@ -1182,6 +1182,34 @@ ErrorCode Client::InitTransferEngine(
                               "devices";
                 return ErrorCode::INTERNAL_ERROR;
             }
+        } else if (protocol == "hip") {
+#ifdef USE_HIP
+            if (device_names.has_value()) {
+                LOG(WARNING) << "hip protocol does not use device names, "
+                                "ignoring";
+            }
+            // hip moves device memory GPU-to-GPU; tcp carries host memory and
+            // the targets hip cannot reach.
+            for (const char* name : {"tcp", "hip"}) {
+                try {
+                    transport =
+                        transfer_engine_->installTransport(name, nullptr);
+                } catch (std::exception& e) {
+                    LOG(ERROR)
+                        << name << "_transport_install_failed error_message=\""
+                        << e.what() << "\"";
+                    return ErrorCode::INTERNAL_ERROR;
+                }
+                if (!transport) {
+                    LOG(ERROR) << "Failed to install " << name << " transport";
+                    return ErrorCode::INTERNAL_ERROR;
+                }
+            }
+#else
+            LOG(ERROR) << "--protocol=hip requires USE_HIP=ON, please rebuild "
+                          "mooncake from source.";
+            return ErrorCode::INVALID_PARAMS;
+#endif
         } else if (protocol == "nvlink_intra") {
 #ifdef USE_INTRA_NVLINK
             LOG(INFO) << "Using intra-NVLink protocol.";
