@@ -56,9 +56,65 @@ engine.unregisterLocalMemory(local_addr);
 ```cpp
 TransferEngine(bool auto_discover = false);
 TransferEngine(bool auto_discover, const std::vector<std::string>& filter);
+explicit TransferEngine(const TransferEngineConfig& config);
 ```
 
 Constructs a Transfer Engine instance. `auto_discover` enables topology discovery; `filter` constrains discovery or device selection with a whitelist.
+
+`TransferEngineConfig` (`transfer_engine_config.h`) holds the settings an
+engine keeps for itself: `auto_discover` (an `AutoDiscoverConfig`, so discovery
+is turned on with `config.auto_discover.enabled = true`), `whitelist_filters`,
+and the six RDMA notification settings `rdma_notify_enabled`,
+`rdma_notify_recv_count`, `rdma_notify_buffer_size`,
+`rdma_notify_max_pending_sends`, `rdma_notify_oob_fallback` and
+`rdma_notify_connect_timeout_ms`, with the meaning and defaults of the
+`MC_RDMA_NOTIFY_*` variables (see Notifications below). Every other setting is
+still process-wide. A default-constructed `TransferEngineConfig` has the
+built-in defaults; `TransferEngineConfig::FromEnvironment()` takes the
+notification settings from the process-wide configuration, which reads the
+`MC_*` environment variables the first time it is used:
+
+```cpp
+auto config = mooncake::TransferEngineConfig::FromEnvironment();
+config.auto_discover.enabled = true;
+config.whitelist_filters = {"mlx5_1", "mlx5_2"};
+config.rdma_notify_enabled = false;
+mooncake::TransferEngine engine(config);
+```
+
+- An engine built from a `TransferEngineConfig` uses its notification
+  settings; later changes to the environment variables or to the process-wide
+  configuration do not reach them. The other two constructors take them from
+  the process-wide configuration when `init()` starts.
+- In both cases `init()` fixes the engine's configuration, with
+  `setAutoDiscover()` and `setWhitelistFilters()` applied. Changing the
+  process-wide configuration after `init()` does not change the notification
+  settings of a running engine. An `init()` that fails fixes nothing: setter
+  calls made after it apply to the next `init()`.
+- Before it fixes anything, `init()` checks the four notification sizes
+  against the ranges the `MC_RDMA_NOTIFY_*` environment variables allow:
+  `rdma_notify_recv_count` 1 to 4096, `rdma_notify_buffer_size` 256 to
+  65536, `rdma_notify_max_pending_sends` 1 to 4096 and
+  `rdma_notify_connect_timeout_ms` 100 to 600000 (the `kMin...` and
+  `kMax...` constants of `TransferEngineConfig`). A value outside its range
+  makes `init()` log the field and return `ERR_INVALID_ARGUMENT`.
+- With TENT (`MC_USE_TENT`) only `whitelist_filters` is used, as with the
+  `filter` argument, and the check above does not apply. An `init()` that
+  fails keeps no TENT instance, so `setWhitelistFilters()` still applies
+  afterwards and the retry uses it.
+
+#### TransferEngine::config
+
+```cpp
+TransferEngineConfig config() const;
+```
+
+Returns the engine's configuration by value: after a successful `init()`, the
+one `init()` fixed and handed to the transports; before `init()`, and again
+after an `init()` that failed, the one `init()` would fix if it started now,
+with the setter calls made so far. A `USE_UBSHMEM` build installs the ubshmem
+transport instead of discovering devices, so `auto_discover.enabled` is `false`
+there. With TENT (`MC_USE_TENT`) only `whitelist_filters` is filled in.
 
 ### Data Transfer
 
@@ -520,10 +576,24 @@ Notifications are sent only when requested through the APIs below. For classic T
   `rdma_twosided`; set it to `0` before initialization to use TCP.
   An engine that Mooncake Store creates for itself keeps them off whatever the
   variable says, because the Store does not use notifications. An engine passed
-  to the Store follows the variable.
+  to the Store keeps its own setting: from its `TransferEngineConfig`, or from
+  the variable when it was built with one of the other constructors.
 - Ordinary `rdma` supports up to 65528 combined bytes of `name` and `msg`. Unsupported
   peers or larger messages fall back to TCP when `MC_RDMA_NOTIFY_OOB_FALLBACK=1`
   (default); set it to `0` to return an error instead.
+- `rdma_twosided` also has `MC_RDMA_NOTIFY_RECV_COUNT` (receive slots, 1–4096,
+  default 64), `MC_RDMA_NOTIFY_BUFFER_SIZE` (slot size in bytes, 256–65536,
+  default 4096), `MC_RDMA_NOTIFY_MAX_PENDING_SENDS` (pending SENDs, 1–4096,
+  default 64) and `MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS` (how long a notification
+  waits for an in-flight control-channel connect to the same peer before
+  falling back, 100–600000, default 10000). Ordinary `rdma` uses fixed slots.
+- These settings are per engine: an engine takes them from its
+  `TransferEngineConfig`, or from the process-wide configuration when
+  `init()` starts (see Constructors above), and keeps them while it runs. The
+  process-wide configuration reads the variables once, the first time it is
+  used. A variable outside its range is ignored with a warning, but a value
+  outside these ranges in an engine's settings makes `init()` return
+  `ERR_INVALID_ARGUMENT`.
 - A successful ordinary RDMA send indicates local submission, without confirming
   remote receipt. Connection setup or backpressure may block; applications must
   ensure delivery before shutting down either engine.
@@ -571,15 +641,16 @@ int sendNotifyByName(std::string remote_agent, TransferMetadata::NotifyDesc noti
 Sends a notification to a remote agent by name.
 - Typical use: best-effort coordination when you only know the peer's name (segment name), not the handle.
 
-#### TransferEngine::setRdmaNotifyEnabled
+#### Turning RDMA notifications off for one engine
+
+Set `rdma_notify_enabled = false` in the engine's `TransferEngineConfig` (see Constructors above). The `rdma` and `rdma_twosided` transports of that engine then open no RDMA notification channel, and its notifications go over TCP. Other engines in the process keep their own setting.
 
 ```cpp
-void setRdmaNotifyEnabled(bool enabled);
+auto config = mooncake::TransferEngineConfig::FromEnvironment();
+config.rdma_notify_enabled = false;
+mooncake::TransferEngine engine(config);
 ```
 
-Overrides `MC_RDMA_NOTIFY_ENABLED` for the `rdma` and `rdma_twosided` transports of this engine. Other engines in the process keep following the variable.
-
-- Call it before `init()`; a later call logs an error and changes nothing.
 - Typical use: an engine that never sends or reads notifications turns them off, which saves the registered memory ordinary `rdma` keeps per endpoint.
 
 ### Segment Cache and Metadata Access
@@ -612,7 +683,9 @@ Returns the metadata subsystem instance for advanced workflows.
 void setAutoDiscover(bool auto_discover);
 ```
 
-Enables or disables topology discovery.
+Enables or disables topology discovery. Takes effect when `init()` starts, a retry
+after an `init()` that failed included; after a successful `init()` a call
+changes nothing the engine uses and does not show in `config()`.
 - Typical use: controlled environments or debugging where auto discovery is not desired.
 
 #### TransferEngine::setWhitelistFilters
@@ -621,7 +694,10 @@ Enables or disables topology discovery.
 void setWhitelistFilters(std::vector<std::string>&& filters);
 ```
 
-Sets the device whitelist used during topology discovery.
+Sets the device whitelist used during topology discovery. Takes effect when
+`init()` starts, a retry after an `init()` that failed included; after a
+successful `init()` a call changes nothing the engine uses and does not show in
+`config()`. The same holds with TENT.
 - Typical use: restrict transfers to a subset of NICs or GPUs for performance isolation or testing.
 
 In classic Transfer Engine, a non-empty whitelist also filters the topology
