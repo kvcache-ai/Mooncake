@@ -7,13 +7,17 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
 #include <glog/logging.h>
+#include <numa.h>
+#include <unistd.h>
 
 namespace mooncake {
 namespace {
@@ -30,6 +34,28 @@ Status missingDriverFunction(const char* name) {
 
 bool isPowerOfTwo(size_t value) {
     return value != 0 && (value & (value - 1)) == 0;
+}
+
+// Free pages kept on the node beyond the allocation itself, so the kernel's
+// own reserves do not make cuMemCreate fall short.
+constexpr size_t kHostNumaFreeHeadroom = size_t{1} << 30;
+
+// Reads the bytes of "Node <id> <field>: <value> kB" from a node's meminfo.
+bool nodeMeminfoBytes(const std::string& meminfo, const std::string& field,
+                      size_t& bytes) {
+    std::istringstream lines(meminfo);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream words(line);
+        std::string node_word, node_id, name;
+        unsigned long long kib = 0;
+        if (!(words >> node_word >> node_id >> name >> kib)) continue;
+        if (name == field + ":") {
+            bytes = static_cast<size_t>(kib) * 1024;
+            return true;
+        }
+    }
+    return false;
 }
 
 CUmemAllocationProp hostNumaProp(int numa_node) {
@@ -79,7 +105,80 @@ NvlinkHostNumaAllocation::ProductionDriverApi() {
         cuMemExportToShareableHandle,
         cuDevicePrimaryCtxRetain,
         cuDevicePrimaryCtxRelease,
+        MakeHostNumaPagesFree,
     };
+}
+
+Status NvlinkHostNumaAllocation::PlanHostNumaReclaim(
+    int numa_node, const std::string& meminfo, size_t length,
+    HostNumaReclaimPlan& plan) {
+    size_t file_bytes = 0;
+    size_t shmem_bytes = 0;
+    if (!nodeMeminfoBytes(meminfo, "MemFree", plan.free_bytes) ||
+        !nodeMeminfoBytes(meminfo, "FilePages", file_bytes) ||
+        !nodeMeminfoBytes(meminfo, "Shmem", shmem_bytes)) {
+        return Status::InvalidArgument(
+            "NUMA node " + std::to_string(numa_node) +
+            " meminfo lacks MemFree, FilePages or Shmem");
+    }
+    // Shmem is counted in FilePages but cannot be dropped without swap.
+    plan.reclaimable_bytes =
+        file_bytes > shmem_bytes ? file_bytes - shmem_bytes : 0;
+    plan.reclaim_bytes = 0;
+    if (length > std::numeric_limits<size_t>::max() - kHostNumaFreeHeadroom)
+        return Status::InvalidArgument("HOST_NUMA allocation length overflows");
+    const size_t needed = length + kHostNumaFreeHeadroom;
+    if (plan.free_bytes >= needed) return Status::OK();
+    if (plan.free_bytes + plan.reclaimable_bytes < needed) {
+        return Status::Memory(
+            "HOST_NUMA allocation of " + std::to_string(length) +
+            " bytes does not fit NUMA node " + std::to_string(numa_node) +
+            ": " + std::to_string(plan.free_bytes) + " bytes free and " +
+            std::to_string(plan.reclaimable_bytes) +
+            " bytes of reclaimable page cache");
+    }
+    plan.reclaim_bytes = needed - plan.free_bytes;
+    return Status::OK();
+}
+
+Status NvlinkHostNumaAllocation::MakeHostNumaPagesFree(int numa_node,
+                                                       size_t length) {
+    std::ifstream file("/sys/devices/system/node/node" +
+                       std::to_string(numa_node) + "/meminfo");
+    // Without per-node accounting cuMemCreate is the only judge.
+    if (!file) return Status::OK();
+    std::stringstream meminfo;
+    meminfo << file.rdbuf();
+    HostNumaReclaimPlan plan;
+    Status status = PlanHostNumaReclaim(numa_node, meminfo.str(), length, plan);
+    if (!status.ok() || plan.reclaim_bytes == 0) return status;
+
+    if (numa_available() < 0) return Status::OK();
+    struct bitmask* allowed = numa_get_mems_allowed();
+    const bool node_allowed =
+        allowed != nullptr && numa_bitmask_isbitset(allowed, numa_node);
+    if (allowed != nullptr) numa_bitmask_free(allowed);
+    if (!node_allowed) return Status::OK();
+
+    // cuMemCreate on HOST_NUMA takes only free pages and fails with out of
+    // memory instead of reclaiming page cache, as a node that recently read
+    // model weights is full of. Faulting in anonymous pages bound to the node
+    // makes the kernel reclaim that cache; the plan above checked that enough
+    // of it is reclaimable.
+    LOG(INFO) << "Reclaiming " << plan.reclaim_bytes
+              << " bytes of page cache on NUMA node " << numa_node
+              << " for a HOST_NUMA allocation of " << length << " bytes ("
+              << plan.free_bytes << " bytes free)";
+    void* scratch = numa_alloc_onnode(plan.reclaim_bytes, numa_node);
+    if (scratch == nullptr)
+        return Status::Memory("failed to map pages to reclaim on NUMA node " +
+                              std::to_string(numa_node));
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* bytes = static_cast<volatile char*>(scratch);
+    for (size_t offset = 0; offset < plan.reclaim_bytes; offset += page)
+        bytes[offset] = 0;
+    numa_free(scratch, plan.reclaim_bytes);
+    return Status::OK();
 }
 
 bool NvlinkHostNumaAllocation::RegisterOwnedRange(void* base, size_t length,
@@ -397,6 +496,11 @@ Status NvlinkHostNumaAllocation::CreateWithDriverApi(
             return cudaFailure("cuDevicePrimaryCtxRetain", result);
         owner->local_gpu_ = local_gpu;
         owner->context_retained_ = true;
+    }
+
+    if (api.make_host_numa_pages_free) {
+        Status pages = api.make_host_numa_pages_free(numa_node, length);
+        if (!pages.ok()) return rollback(pages);
     }
 
     CUmemAllocationProp prop = hostNumaProp(numa_node);
