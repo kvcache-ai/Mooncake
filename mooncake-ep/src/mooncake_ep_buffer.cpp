@@ -1,4 +1,5 @@
 #include <mooncake_ep_buffer.h>
+#include <mooncake_ep_topk_shadow.h>
 #include <glog/logging.h>
 #include <algorithm>
 #include <cstdlib>
@@ -9,6 +10,9 @@
 namespace mooncake {
 
 namespace {
+
+// Match the dispatch and combine kernel launch limits in mooncake_ep_kernel.cu.
+constexpr int kEpKernelMaxTopk = 17;
 
 int active_qps_per_rank_for_ep(int qps_per_rank, bool is_roce, int cap,
                                int num_local_experts) {
@@ -60,12 +64,6 @@ bool stream_is_capturing(cudaStream_t stream) {
     return status != cudaStreamCaptureStatusNone;
 }
 
-constexpr int kTopkShadowMaxTokens = 1024;
-constexpr int kTopkShadowMaxTopk = 32;
-constexpr int kTopkShadowSlots = kEpDispatchSlots;
-constexpr size_t kTopkShadowBytes = static_cast<size_t>(kTopkShadowMaxTokens) *
-                                    kTopkShadowMaxTopk * sizeof(int64_t);
-
 int validate_rank(int rank, int num_ranks) {
     if (num_ranks <= 0 || num_ranks > MAX_QP_COUNT || rank < 0 ||
         rank >= num_ranks) {
@@ -82,15 +80,14 @@ int64_t validate_buffer_size(int64_t num_ep_buffer_bytes) {
 }
 
 int64_t* topk_shadow(void* workspace, int shadow_slot, int capacity_experts) {
-    const size_t workspace_bytes = static_cast<size_t>(NUM_WORKSPACE_BYTES);
-    const size_t counter_bytes =
-        2 * static_cast<size_t>(capacity_experts) * sizeof(int);
-    const size_t shadow_pool_bytes =
-        static_cast<size_t>(kTopkShadowSlots) * kTopkShadowBytes;
-    EP_HOST_ASSERT(shadow_pool_bytes <= workspace_bytes &&
-                   counter_bytes <= workspace_bytes - shadow_pool_bytes);
-    auto* base = reinterpret_cast<uint8_t*>(workspace) + counter_bytes;
-    return reinterpret_cast<int64_t*>(base + shadow_slot * kTopkShadowBytes);
+    size_t offset = 0;
+    std::string err;
+    const bool offset_ok = computeTopkShadowOffset(
+        shadow_slot, capacity_experts, NUM_WORKSPACE_BYTES, offset, &err);
+    if (!offset_ok) LOG(ERROR) << "[EP] " << err;
+    EP_HOST_ASSERT(offset_ok && "topk_shadow offset out of bounds");
+    return reinterpret_cast<int64_t*>(static_cast<uint8_t*>(workspace) +
+                                      offset);
 }
 
 }  // namespace
@@ -757,43 +754,16 @@ MooncakeEpBuffer::dispatch(
     EP_HOST_ASSERT(USE_QP_COUNT % qp_num_ranks == 0);
     EP_HOST_ASSERT(hidden % static_cast<int>(sizeof(int4)) == 0 &&
                    hidden % 128 == 0);
+    size_t shadow_copy_bytes;
+    std::string shadow_err;
+    const bool shadow_shape_ok = validateTopkShadowShape(
+        num_tokens, num_topk, shadow_copy_bytes, &shadow_err);
+    if (!shadow_shape_ok) LOG(ERROR) << "[EP] dispatch " << shadow_err;
+    EP_HOST_ASSERT(shadow_shape_ok && "topk_shadow bounds exceeded");
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
     EP_HOST_ASSERT(num_tokens <= num_max_dispatch_tokens_per_rank);
-
-    auto num_scales = hidden / 128;
-    int num_local_experts = num_experts / num_ranks;
-
-    auto compute_stream_raw =
-        reinterpret_cast<cudaStream_t>(compute_stream_ptr);
-    const bool graph_capture = stream_is_capturing(compute_stream_raw);
-
-    // Buffer control
-    BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
-                      qp_num_ranks, capacity_experts);
-    const size_t required_bytes =
-        layout.total_bytes +
-        (elastic_enabled_
-             ? 2 * static_cast<size_t>(capacity_ranks) * sizeof(int32_t)
-             : 0);
-    EP_HOST_ASSERT(required_bytes <= static_cast<size_t>(num_ep_buffer_bytes));
-    int current_buffer_idx = buffer_idx;
-    auto buffer = layout.buffers[current_buffer_idx];
-    auto next_buffer = layout.buffers[buffer_idx ^= 1];
-    int shadow_slot;
-    {
-        std::lock_guard<std::mutex> lock(buffer_mutex);
-        shadow_slot = dispatch_slots.take(packed_recv_src_info_ptr);
-    }
-
-    // Wait previous tasks to be finished
-    // NOTES: the hook mode will always use the default stream, whose native
-    // handle is allowed to be nullptr in CUDA/PyTorch.
-    auto launch_stream =
-        (return_recv_hook || graph_capture) ? compute_stream_raw : comm_stream;
     EP_HOST_ASSERT(not(async and return_recv_hook));
-    if (not return_recv_hook and not graph_capture)
-        stream_wait(launch_stream, compute_stream_raw);
 
-    // Allocate packed tensors
     void* x = reinterpret_cast<void*>(x_ptr);
     auto* topk_idx = reinterpret_cast<int64_t*>(topk_idx_ptr);
     auto* active_ranks = reinterpret_cast<int32_t*>(active_ranks_ptr);
@@ -818,12 +788,40 @@ MooncakeEpBuffer::dispatch(
                        "TMA requires the number of tokens to be multiple of 4");
         EP_HOST_ASSERT(packed_recv_x_scales != nullptr);
     }
-    EP_HOST_ASSERT(num_topk <= kTopkShadowMaxTopk);
+
+    // Validate the entire shadow pool before taking a slot from it.
+    auto* shadow_base = topk_shadow(workspace, 0, capacity_experts);
+    BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
+                      qp_num_ranks, capacity_experts);
+    const size_t required_bytes =
+        layout.total_bytes +
+        (elastic_enabled_
+             ? 2 * static_cast<size_t>(capacity_ranks) * sizeof(int32_t)
+             : 0);
+    EP_HOST_ASSERT(required_bytes <= static_cast<size_t>(num_ep_buffer_bytes));
+
+    auto compute_stream_raw =
+        reinterpret_cast<cudaStream_t>(compute_stream_ptr);
+    const bool graph_capture = stream_is_capturing(compute_stream_raw);
+    auto buffer = layout.buffers[buffer_idx];
+    auto next_buffer = layout.buffers[buffer_idx ^= 1];
+    int shadow_slot;
+    {
+        std::lock_guard<std::mutex> lock(buffer_mutex);
+        shadow_slot = dispatch_slots.take(packed_recv_src_info_ptr);
+    }
+
+    // The hook can use the default stream, whose CUDA handle can be nullptr.
+    auto launch_stream =
+        (return_recv_hook || graph_capture) ? compute_stream_raw : comm_stream;
+    if (not return_recv_hook and not graph_capture)
+        stream_wait(launch_stream, compute_stream_raw);
+
     if (num_tokens > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            topk_shadow(workspace, shadow_slot, capacity_experts), topk_idx,
-            static_cast<size_t>(num_tokens) * num_topk * sizeof(int64_t),
-            cudaMemcpyDeviceToDevice, launch_stream));
+        auto* shadow = BufferPair::advance<int64_t*>(
+            shadow_base, shadow_slot * kTopkShadowBytes);
+        CUDA_CHECK(cudaMemcpyAsync(shadow, topk_idx, shadow_copy_bytes,
+                                   cudaMemcpyDeviceToDevice, launch_stream));
     }
 
     int64_t timeout_ticks =
@@ -919,7 +917,15 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
     EP_HOST_ASSERT(num_local_experts == num_experts / num_ranks);
     EP_HOST_ASSERT(hidden % static_cast<int>(sizeof(int4)) == 0 &&
                    hidden % 128 == 0);
+    size_t shadow_read_bytes;
+    std::string shadow_err;
+    const bool shadow_shape_ok = validateTopkShadowShape(
+        num_combined_tokens, num_topk, shadow_read_bytes, &shadow_err);
+    if (!shadow_shape_ok) LOG(ERROR) << "[EP] combine " << shadow_err;
+    EP_HOST_ASSERT(shadow_shape_ok && "topk_shadow bounds exceeded");
+    EP_HOST_ASSERT(num_topk <= kEpKernelMaxTopk);
     EP_HOST_ASSERT(num_combined_tokens <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(not(async and return_recv_hook));
     void* x = reinterpret_cast<void*>(x_ptr);
     auto* topk_idx = reinterpret_cast<int64_t*>(topk_idx_ptr);
     auto* topk_weights = reinterpret_cast<float*>(topk_weights_ptr);
@@ -958,6 +964,8 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
     EP_HOST_ASSERT(shadow_slot >= 0 &&
                    "the combine handle must come from one of the last "
                    "kEpDispatchSlots dispatches on this buffer");
+    auto* kernel_topk_idx =
+        topk_shadow(workspace, shadow_slot, capacity_experts);
     int current_buffer_idx = buffer_idx;
     auto buffer = layout.buffers[current_buffer_idx];
     auto next_buffer = layout.buffers[buffer_idx ^= 1];
@@ -967,7 +975,6 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
     // handle is allowed to be nullptr in CUDA/PyTorch.
     auto launch_stream =
         (return_recv_hook || graph_capture) ? compute_stream_raw : comm_stream;
-    EP_HOST_ASSERT(not(async and return_recv_hook));
     if (not return_recv_hook and not graph_capture)
         stream_wait(launch_stream, compute_stream_raw);
 
@@ -988,8 +995,6 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
 
     // Kernel launch
     auto launcher = [=](int phases) {
-        auto* kernel_topk_idx =
-            topk_shadow(workspace, shadow_slot, capacity_experts);
         mooncake::combine(
             combined_x, active_ranks, gdr_buffer,
             buffer.rdma_send_signal_buffer, buffer.rdma_recv_signal_buffer,
