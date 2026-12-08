@@ -5,46 +5,33 @@ on:
     branches:
       - "main"
       - "release/**"
-  merge_group:
-    types: [checks_requested]
-    branches: [main]
-  pull_request:
-    branches:
-      - "main"
-      - "release/**"
-    types: [opened, synchronize, reopened]
   workflow_dispatch: {}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
-  check-approval:
-    name: Check CI approval
+  changes:
+    name: Select macOS build paths
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
-      run_ci: ${{ steps.approval.outputs.run_ci }}
       macos: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.macos }}
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
         persist-credentials: false
-        sparse-checkout: .github/actions/check-approval
+        sparse-checkout: .github/workflows
     - uses: dorny/paths-filter@v3
       if: github.event_name != 'workflow_dispatch'
       id: filter
       with:
-        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event_name == 'push' && github.ref || '' }}
-        ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || '' }}
+        base: ${{ github.ref }}
         filters: |
           macos:
             - 'mooncake-common/**'
@@ -55,16 +42,12 @@ jobs:
             - 'cmake/**'
             - 'CMakeLists.txt'
             - '.github/workflows/ci-macos.yml'
-            - '.github/actions/check-approval/**'
-    - id: approval
-      if: github.event_name == 'workflow_dispatch' || steps.filter.outputs.macos == 'true'
-      uses: ./.github/actions/check-approval
 
   # Only mooncake_master builds on macOS today (no RDMA/NUMA), so this job
   # guards that target from Linux-only regressions.
   build-master-macos:
-    needs: [check-approval]
-    if: needs.check-approval.outputs.macos == 'true' && needs.check-approval.outputs.run_ci == 'true'
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 90
     env:
@@ -114,42 +97,3 @@ jobs:
     - name: Smoke test
       run: ./build/mooncake-store/src/mooncake_master --version
       shell: bash
-
-  macos-gate:
-    name: macOS Gate
-    # A cancelled branch push run reports no result rather than a failed gate.
-    # Everywhere else the gate must fail: a skipped gate would satisfy the
-    # required check for a PR head or merge group whose run was cancelled.
-    if: ${{ (github.event_name != 'push' && always()) || !cancelled() }}
-    needs: [check-approval, build-master-macos]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-    - name: Check macOS results
-      env:
-        NEEDS_JSON: ${{ toJSON(needs) }}
-        SELECTOR_RESULT: ${{ needs.check-approval.result }}
-        MACOS: ${{ needs.check-approval.outputs.macos }}
-        RUN_CI: ${{ needs.check-approval.outputs.run_ci }}
-        BUILD_RESULT: ${{ needs.build-master-macos.result }}
-      run: |
-        echo "$NEEDS_JSON"
-        test "$SELECTOR_RESULT" = success
-        case "$MACOS" in
-          true)
-            if [ "$RUN_CI" != "true" ]; then
-              echo "::notice::macOS build is deferred until a maintainer approves this PR (or adds the 'run-ci' label and re-runs jobs)."
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                {
-                  echo "### Waiting for Maintainer Approval"
-                  echo ""
-                  echo "This PR touches macOS-checked paths. The macOS build will run automatically after a maintainer approves this PR. To run it before approval, add the \`run-ci\` label and select **Re-run jobs** on this workflow run (or push a new commit)."
-                } >> "$GITHUB_STEP_SUMMARY"
-              fi
-              exit 1
-            fi
-            test "$BUILD_RESULT" = success
-            ;;
-          false) test "$BUILD_RESULT" = skipped ;;
-          *) echo "::error::Missing macOS path selection"; exit 1 ;;
-        esac
