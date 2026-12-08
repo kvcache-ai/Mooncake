@@ -667,12 +667,10 @@ fi
 if [ "$NPU_BUILD" = "1" ]; then
     echo "Pre-setting RPATH=\$ORIGIN on NPU ELF files..."
     find "$WHEEL_PACKAGE_DIR" -type f -exec sh -c 'file "$1" | grep -q ELF' _ {} \; -print0 | xargs -0 patchelf --force-rpath --set-rpath '$ORIGIN'
-fi
-
-# Prioritize the package directory for sibling-library lookup while preserving
-# build-time dependency paths needed by auditwheel; TENT wheels rely on $ORIGIN
-# to find libtent_metrics.so instead of a bundled second copy.
-if [ "${MEMFABRIC_BUILD:-0}" = "1" ] || [ "${TENT_BUILD:-0}" = "1" ]; then
+elif [ "${MEMFABRIC_BUILD:-0}" = "1" ] || [ "${TENT_BUILD:-0}" = "1" ]; then
+    # Prioritize the package directory for sibling-library lookup while preserving
+    # build-time dependency paths needed by auditwheel; TENT wheels rely on $ORIGIN
+    # to find libtent_metrics.so instead of a bundled second copy.
     echo "Prioritizing package-local RPATH for staged ELF files..."
     package_origin_rpath='$ORIGIN'
     while IFS= read -r -d '' elf_file; do
