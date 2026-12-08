@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -293,15 +294,17 @@ class WorkflowTest(unittest.TestCase):
         )
 
     def test_xpu_selection_and_strict_gate_are_wired(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/_ci-heavy.yml").read_text()
+        )
         jobs = workflow["jobs"]
         self.assertEqual(jobs["build-wheel-xpu"]["if"], jobs["build-wheel"]["if"])
-        self.assertIn("outputs.src == 'true'", jobs["build-wheel-xpu"]["if"])
+        self.assertIn("inputs.src", jobs["build-wheel-xpu"]["if"])
         gate = jobs["ci-gate"]
         self.assertIn("build-wheel-xpu", gate["needs"])
         step = next(s for s in gate["steps"] if s["name"] == "Check source jobs")
         self.assertIn("needs.build-wheel-xpu.result", step["env"]["RESULTS"])
-        self.assertIn("outputs.src == 'true'", step["env"]["EXPECTED"])
+        self.assertIn("inputs.src", step["env"]["EXPECTED"])
         for selected, result, passes in (
             (True, "success", True),
             (False, "skipped", True),
@@ -437,6 +440,7 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
             set(jobs["e2e-gate"]["needs"]),
             {
                 "ascend-test",
+                "build-wheel-cu13",
                 "build-wheel-rocm",
                 "integration-test",
                 "rocm-integration-test",
@@ -1172,6 +1176,138 @@ class ReportTest(unittest.TestCase):
                             VERIFY.preflight(output)
 
 
+class PDProcessLifecycleTest(unittest.TestCase):
+    def setUp(self):
+        base = SimpleNamespace(
+            torch=SimpleNamespace(xpu=SimpleNamespace(device_count=lambda: 2))
+        )
+        with (
+            patch.dict(sys.modules, {"vllm_store_smoke": base}),
+            patch.object(sys, "path", list(sys.path)),
+        ):
+            self.module = load_script(
+                "vllm_store_pd_smoke", "scripts/xpu/vllm_store_pd_smoke.py"
+            )
+        with patch.object(sys, "argv", ["pd", "--model", "test"]):
+            self.args = self.module.parse_args()
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.workdir = patch.object(
+            self.module.tempfile, "mkdtemp", return_value=self.temporary.name
+        )
+        self.workdir.start()
+        self.addCleanup(self.workdir.stop)
+
+    def test_second_spawn_failure_cleans_prefill_and_logs(self):
+        prefill = unittest.mock.MagicMock(pid=12345)
+        logs = []
+
+        def spawn(*args, **kwargs):
+            logs.append(kwargs["stdout"])
+            if len(logs) == 2:
+                raise OSError("decode spawn failed")
+            return prefill
+
+        with (
+            patch.object(self.module.subprocess, "Popen", side_effect=spawn),
+            patch.object(self.module.os, "killpg") as killpg,
+        ):
+            try:
+                with self.assertRaisesRegex(OSError, "decode spawn failed"):
+                    self.module.run_local(self.args)
+                killpg.assert_called_once()
+                self.assertEqual(killpg.call_args.args[0], prefill.pid)
+                prefill.wait.assert_called_once()
+                self.assertTrue(all(log.closed for log in logs))
+            finally:
+                for log in logs:
+                    log.close()
+
+    def test_first_spawn_failure_closes_log_without_signalling(self):
+        logs = []
+
+        def spawn(*args, **kwargs):
+            logs.append(kwargs["stdout"])
+            raise OSError("prefill spawn failed")
+
+        with (
+            patch.object(self.module.subprocess, "Popen", side_effect=spawn),
+            patch.object(self.module.os, "killpg") as killpg,
+        ):
+            with self.assertRaisesRegex(OSError, "prefill spawn failed"):
+                self.module.run_local(self.args)
+            killpg.assert_not_called()
+        self.assertEqual(len(logs), 1)
+        self.assertTrue(logs[0].closed)
+
+    def test_wait_timeouts_clean_both_process_groups_and_preserve_logs(self):
+        for role in ("prefill", "decode"):
+            with self.subTest(role=role):
+                prefill = unittest.mock.MagicMock(pid=12345)
+                decode = unittest.mock.MagicMock(pid=12346)
+                prefill.wait.return_value = decode.wait.return_value = 0
+                failed = prefill if role == "prefill" else decode
+                timeout = subprocess.TimeoutExpired(role, 1)
+                failed.wait.side_effect = [timeout, 0]
+                logs = []
+
+                def spawn(*args, **kwargs):
+                    log = kwargs["stdout"]
+                    log.write("full diagnostic\n")
+                    logs.append(log)
+                    self.assertTrue(kwargs["start_new_session"])
+                    return prefill if len(logs) == 1 else decode
+
+                with (
+                    patch.object(self.module.subprocess, "Popen", side_effect=spawn),
+                    patch.object(self.module.os, "killpg") as killpg,
+                ):
+                    with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                        self.module.run_local(self.args)
+                    self.assertIs(raised.exception, timeout)
+                    self.assertEqual(
+                        killpg.call_args_list,
+                        [
+                            unittest.mock.call(decode.pid, signal.SIGKILL),
+                            unittest.mock.call(prefill.pid, signal.SIGKILL),
+                        ],
+                    )
+                self.assertGreaterEqual(prefill.wait.call_count, 1)
+                self.assertGreaterEqual(decode.wait.call_count, 1)
+                for log in logs:
+                    self.assertTrue(log.closed)
+                    self.assertEqual(Path(log.name).read_text(), "full diagnostic\n")
+
+    def test_exit_codes_and_already_exited_process_groups(self):
+        for prefill_status, decode_status, expected in (
+            (0, 0, 0),
+            (0, 7, 7),
+            (7, 0, 1),
+        ):
+            with self.subTest(prefill=prefill_status, decode=decode_status):
+                prefill = unittest.mock.MagicMock(pid=12345)
+                decode = unittest.mock.MagicMock(pid=12346)
+                prefill.wait.return_value = prefill_status
+                decode.wait.return_value = decode_status
+                with (
+                    patch.object(
+                        self.module.subprocess, "Popen", side_effect=[prefill, decode]
+                    ) as spawn,
+                    patch.object(
+                        self.module.os, "killpg", side_effect=ProcessLookupError
+                    ) as killpg,
+                    patch("sys.stdout", new_callable=io.StringIO),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                ):
+                    self.assertEqual(self.module.run_local(self.args), expected)
+                self.assertEqual(killpg.call_count, 2)
+                self.assertEqual(prefill.wait.call_count, 2)
+                self.assertEqual(decode.wait.call_count, 2)
+                self.assertTrue(
+                    all(call.kwargs["stdout"].closed for call in spawn.call_args_list)
+                )
+
+
 class ShellLifecycleTest(unittest.TestCase):
     def test_hardware_shell_syntax_and_trusted_entry_points(self):
         result = subprocess.run(
@@ -1203,6 +1339,31 @@ class ShellLifecycleTest(unittest.TestCase):
                 hardware_step(name).strip(),
                 f"bash xpu-control/scripts/xpu/run_core.sh {command}",
             )
+        core_step = next(
+            step
+            for step in INTEGRATION["jobs"]["core"]["steps"]
+            if step.get("name") == "Execute isolated two-B60 core"
+        )
+        self.assertEqual(
+            core_step["env"]["RUN_MODEL_TESTS"], "${{ inputs.run_model_tests }}"
+        )
+        self.assertNotIn(
+            "Run XPU Store pytest on device",
+            {step.get("name") for step in INTEGRATION["jobs"]["core"]["steps"]},
+        )
+        core_script = CORE_SCRIPT.read_text()
+        self.assertIn("run_model_tests()", core_script)
+        self.assertIn("vllm_store_smoke.py", core_script)
+        self.assertIn("vllm_store_pd_smoke.py", core_script)
+        self.assertIn("--network bridge", core_script)
+        self.assertIn("dst=/cache", core_script)
+        self.assertIn("dst=/control,readonly", core_script)
+        self.assertNotIn("/source/scripts/xpu", core_script)
+        self.assertIn("revision=7ae557604adf67be50417f59c2c2f167def9a775", core_script)
+        self.assertNotIn("HF_HUB_OFFLINE=1", core_script)
+        build_workflow = (ROOT / ".github/workflows/ci_xpu.yml").read_text()
+        self.assertNotIn("include_application_model", build_workflow)
+        self.assertNotIn("model-provenance.json", build_workflow)
         cleanup_step = next(
             step
             for step in INTEGRATION["jobs"]["core"]["steps"]
@@ -1234,6 +1395,7 @@ class ShellLifecycleTest(unittest.TestCase):
             "timeout() {\n"
             '  printf "%s\\n" "$@" > "$RUN_DIRECTORY/timeout.arguments"\n'
             '  if [[ -n "${SUITE_SIGNAL:-}" ]]; then kill -s "$SUITE_SIGNAL" "$BASHPID"; fi\n'
+            '  if [[ "${MOCK_MODEL_TIMEOUT:-false}" = true && "$5" = run ]]; then return 124; fi\n'
             "  shift 3\n"
             '  "$@"\n'
             "}\n"
@@ -1244,7 +1406,13 @@ class ShellLifecycleTest(unittest.TestCase):
             "set -eu\n"
             'echo "$*" >> "$RUN_DIRECTORY/docker.commands"\n'
             'case "$1" in\n'
-            "  pull|image|info|stop) exit 0 ;;\n"
+            "  pull|info|stop) exit 0 ;;\n"
+            "  image)\n"
+            '    [ "${MOCK_IMAGE_CACHE:-warm}" = warm ] ||\n'
+            '      grep -Fxq "pull $3" "$RUN_DIRECTORY/docker.commands" ;;\n'
+            "  run)\n"
+            '    printf "%s\\n" "$@" > "$RUN_DIRECTORY/docker.model.arguments"\n'
+            '    exit "${MODEL_STATUS:-0}" ;;\n'
             "  create)\n"
             '    printf "%s\\n" "$@" > "$RUN_DIRECTORY/docker.arguments"\n'
             "    echo owned-container ;;\n"
@@ -1343,6 +1511,99 @@ class ShellLifecycleTest(unittest.TestCase):
                 "python3 /control/e2e/python/verify_xpu_ci.py run /bundle /source /output",
                 "\n".join(args),
             )
+
+    def test_pinned_images_and_model_hub_cache(self):
+        for image_cache in ("warm", "cold"):
+            with (
+                self.subTest(image_cache=image_cache),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary).resolve()
+                environment = self.prepare_host(root)
+                home = root / "runner home"
+                default_hub = home / ".cache/huggingface/hub"
+                custom_hub = root / "custom hub"
+                hub = default_hub if image_cache == "warm" else custom_hub
+                environment.update(
+                    HOME=str(home),
+                    RUNNER_TOOL_CACHE=str(root / "tools"),
+                    RUN_MODEL_TESTS="true",
+                    MOCK_IMAGE_CACHE=image_cache,
+                    XPU_APP_IMAGE="model-image@sha256:" + "c" * 64,
+                    XPU_MODEL_CACHE_DIR="" if hub == default_hub else str(hub),
+                )
+                result = subprocess.run(
+                    ["bash", str(CORE_SCRIPT), "run"],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run_directory = Path(environment["RUN_DIRECTORY"])
+                commands = (run_directory / "docker.commands").read_text().splitlines()
+                images = [environment["XPU_IMAGE"], environment["XPU_APP_IMAGE"]]
+                pulls = [command for command in commands if command.startswith("pull ")]
+                self.assertEqual(
+                    pulls,
+                    [f"pull {image}" for image in images]
+                    if image_cache == "cold"
+                    else [],
+                )
+                for image in images:
+                    self.assertEqual(commands.count(f"image inspect {image}"), 2)
+                args = (
+                    (run_directory / "docker.model.arguments").read_text().splitlines()
+                )
+                self.assertTrue(hub.is_dir())
+                self.assertIn(f"type=bind,src={hub},dst=/cache/huggingface/hub", args)
+                self.assertIn("HF_HUB_CACHE=/cache/huggingface/hub", args)
+
+    def test_model_failures_and_timeouts_preserve_status_and_cleanup(self):
+        for model_status, timed_out, cleanup_failure, expected in (
+            (23, False, "no", 23),
+            (0, True, "no", 124),
+            (23, False, "yes", 1),
+            (0, True, "yes", 1),
+        ):
+            with (
+                self.subTest(
+                    status=model_status, timeout=timed_out, cleanup=cleanup_failure
+                ),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                environment = self.prepare_host(root)
+                environment.update(
+                    RUN_MODEL_TESTS="true",
+                    XPU_APP_IMAGE="model-image@sha256:" + "c" * 64,
+                    HOME=str(root / "home"),
+                    RUNNER_TOOL_CACHE=str(root / "tools"),
+                    MODEL_STATUS=str(model_status),
+                    MOCK_MODEL_TIMEOUT=str(timed_out).lower(),
+                    CLEANUP_FAILURE=cleanup_failure,
+                )
+                result = subprocess.run(
+                    ["bash", str(CORE_SCRIPT), "run"],
+                    cwd=root,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    result.returncode, expected, result.stdout + result.stderr
+                )
+                run_directory = Path(environment["RUN_DIRECTORY"])
+                report = json.loads((run_directory / "output/cleanup.json").read_text())
+                self.assertEqual(
+                    report["suite_status"], 124 if timed_out else model_status
+                )
+                self.assertEqual(report["cleanup_status"], int(cleanup_failure != "no"))
+                commands = (run_directory / "docker.commands").read_text()
+                self.assertIn("stop --time 10 owned-container", commands)
+                self.assertIn("rm owned-container", commands)
 
     def test_pid_diagnostics_preserve_suite_status(self):
         for layout in ("v2", "v1", "missing"):
