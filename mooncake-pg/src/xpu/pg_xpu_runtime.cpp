@@ -4,15 +4,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "pg_xpu_queue.h"
@@ -20,6 +25,8 @@
 struct MooncakePgXpuEvent {
     sycl::event event;
     bool recorded = false;
+    // The last xpuEventRecord failed; xpuStreamWaitEvent then fails too.
+    bool record_failed = false;
 };
 
 namespace mooncake {
@@ -56,7 +63,7 @@ struct XpuRuntime {
     // One in-order queue per device for calls that pass no stream.
     std::vector<std::unique_ptr<sycl::queue>> default_queues;
 
-    std::mutex mu;  // guards seen_queues, gates and abandoned_queues
+    std::mutex mu;  // guards seen_queues, streams and abandoned_queues
     // Every queue a call has used, per device, so xpuDeviceSynchronize and
     // xpuFree can wait for work this runtime submitted to them. The set
     // holds copies, which share the queue, so a queue stays valid here after
@@ -64,10 +71,10 @@ struct XpuRuntime {
     // stream pool keeps its queues for the life of the process; queues this
     // runtime creates leave the set in xpuStreamDestroy.
     std::vector<std::unordered_set<sycl::queue>> seen_queues;
-    // The count pgXpuStreamGates returns for a queue, created by its first
+    // The state pgXpuStreamState returns for a queue, created by its first
     // call; xpuStreamDestroy removes it.
-    std::unordered_map<sycl::queue, std::shared_ptr<std::atomic<int>>>
-        gates;  // guarded by mu
+    std::unordered_map<sycl::queue, std::shared_ptr<PgXpuStreamState>>
+        streams;  // guarded by mu
     // Queues destroyed while a gate still held them (see abandonIfGated).
     // They are kept, with the work queued behind their gates, until the
     // process exits; nothing releases them.
@@ -242,6 +249,17 @@ xpuError_t failWith(const char* call, const std::exception& e) {
     return fail(xpuErrorUnknown);
 }
 
+// A call that was to submit work to the stream failed, so that work will not
+// run. Besides returning the error, the stream keeps the first such failure;
+// see PgXpuStreamState::failed.
+xpuError_t failSubmission(xpuStream_t stream, const char* call,
+                          xpuError_t error, const std::string& detail);
+
+xpuError_t failSubmission(xpuStream_t stream, const char* call,
+                          const std::exception& e) {
+    return failSubmission(stream, call, xpuErrorUnknown, e.what());
+}
+
 int deviceIndexOf(const XpuRuntime& rt, const sycl::device& device) {
     for (size_t i = 0; i < rt.devices.size(); ++i) {
         if (rt.devices[i] == device) return static_cast<int>(i);
@@ -283,11 +301,12 @@ void forgetQueue(XpuRuntime& rt, sycl::queue* queue) {
 // held instead, and the device's waits no longer wait for it.
 bool abandonIfGated(XpuRuntime& rt, const sycl::queue& queue) {
     std::lock_guard<std::mutex> lock(rt.mu);
-    auto it = rt.gates.find(queue);
-    if (it == rt.gates.end()) return false;
-    const bool gated = it->second->load(std::memory_order_acquire) > 0;
-    rt.gates.erase(it);
-    if (!gated) return false;
+    auto it = rt.streams.find(queue);
+    if (it == rt.streams.end()) return false;
+    const std::shared_ptr<PgXpuStreamState> state = std::move(it->second);
+    rt.streams.erase(it);
+    if (state->gates.load(std::memory_order_acquire) == 0) return false;
+    state->abandoned.store(true, std::memory_order_relaxed);
     const int device = deviceIndexOf(rt, queue.get_device());
     if (device >= 0) rt.seen_queues[device].erase(queue);
     rt.abandoned_queues.push_back(queue);
@@ -319,17 +338,194 @@ sycl::queue& pgXpuQueue(xpuStream_t stream) {
     return *rt->default_queues[current_device];
 }
 
-std::shared_ptr<std::atomic<int>> pgXpuStreamGates(xpuStream_t stream) {
+std::shared_ptr<PgXpuStreamState> pgXpuStreamState(xpuStream_t stream) {
     XpuRuntime* rt = runtimeOrNull();
-    if (!rt) return std::make_shared<std::atomic<int>>(0);
+    if (!rt) return std::make_shared<PgXpuStreamState>();
     const sycl::queue& queue = pgXpuQueue(stream);
     std::lock_guard<std::mutex> lock(rt->mu);
-    auto& gates = rt->gates[queue];
-    if (!gates) gates = std::make_shared<std::atomic<int>>(0);
-    return gates;
+    auto& state = rt->streams[queue];
+    if (!state) state = std::make_shared<PgXpuStreamState>();
+    return state;
 }
 
+namespace {
+
+xpuError_t failSubmission(xpuStream_t stream, const char* call,
+                          xpuError_t error, const std::string& detail) {
+    const std::string failure = std::string(call) + " failed: " + detail;
+    logToStderr(failure);
+    if (XpuRuntime* rt = runtimeOrNull()) {
+        auto state = pgXpuStreamState(stream);
+        std::lock_guard<std::mutex> lock(rt->mu);  // one writer of failure
+        if (!state->failed.load(std::memory_order_relaxed)) {
+            state->failure = failure;
+            state->failed.store(true, std::memory_order_release);
+        }
+    }
+    return fail(error);
+}
+
+// The thread behind pgXpuWatchUntilComplete. It starts with the first watch,
+// and checks each stream with open watches every kWatchInterval: a watch
+// closes when its event completes or its stream was left held. A new watch
+// waits for the next check, so collectives in quick succession do not wake the
+// thread; only once an interval passed with no watch open does it sleep until
+// the next one. Like the runtime, it is never destroyed, because SYCL objects
+// must not be released after the SYCL runtime shuts down; its thread stops
+// when this library is unloaded.
+class CompletionWatcher {
+   public:
+    static CompletionWatcher& get() {
+        static CompletionWatcher* const watcher = new CompletionWatcher();
+        return *watcher;
+    }
+
+    void watch(const sycl::queue& queue, sycl::event event,
+               std::shared_ptr<const PgXpuStreamState> state,
+               const char* what) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (stopping_) return;
+        auto it = std::find_if(
+            streams_.begin(), streams_.end(),
+            [&](const StreamWatches& s) { return s.state == state; });
+        if (it == streams_.end()) {
+            streams_.push_back({queue, std::move(state), what, {}});
+            it = std::prev(streams_.end());
+        }
+        // The next collective's gate waits for the work before it, so the
+        // stream's earlier events have usually completed by now. The stream
+        // stays watched, so the next check still reports their errors.
+        try {
+            closeCompleted(*it);
+        } catch (const std::exception& e) {
+            pgXpuLaunchFailed(what, e);
+        }
+        it->events.push_back(std::move(event));
+        if (!thread_.joinable()) {
+            thread_ = std::thread([this] { run(); });
+        } else if (idle_) {
+            cv_.notify_one();
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopping_ = true;
+        }
+        cv_.notify_one();
+        if (thread_.joinable()) thread_.join();
+    }
+
+   private:
+    // A failure stops the process, so finding it within an interval is soon
+    // enough. Each check reads the streams' queues, and checking every
+    // millisecond made a 2-rank all_reduce on two B60s about 2% slower.
+    static constexpr auto kWatchInterval = std::chrono::milliseconds(10);
+
+    // The open watches of one stream, oldest first.
+    struct StreamWatches {
+        sycl::queue queue;
+        std::shared_ptr<const PgXpuStreamState> state;
+        const char* what;
+        std::vector<sycl::event> events;
+    };
+
+    void run() {
+        std::vector<StreamWatches> checking;
+        bool quiet = false;  // no watch was open in the last interval
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                if (quiet) {
+                    idle_ = true;
+                    cv_.wait(lock,
+                             [&] { return stopping_ || !streams_.empty(); });
+                    idle_ = false;
+                } else {
+                    cv_.wait_for(lock, kWatchInterval,
+                                 [&] { return stopping_; });
+                }
+                if (stopping_) return;
+                quiet = streams_.empty();
+                checking.swap(streams_);
+            }
+            // Checked without mu_: throw_asynchronous() calls the queue's
+            // asynchronous handler.
+            checking.erase(
+                std::remove_if(checking.begin(), checking.end(),
+                               [](StreamWatches& s) { return closes(s); }),
+                checking.end());
+            std::lock_guard<std::mutex> lock(mu_);
+            for (StreamWatches& s : checking) {
+                auto it = std::find_if(
+                    streams_.begin(), streams_.end(),
+                    [&](const StreamWatches& t) { return t.state == s.state; });
+                if (it == streams_.end()) {
+                    streams_.push_back(std::move(s));
+                } else {  // watched meanwhile; s holds the older events
+                    it->events.insert(it->events.begin(),
+                                      std::make_move_iterator(s.events.begin()),
+                                      std::make_move_iterator(s.events.end()));
+                }
+            }
+            checking.clear();
+        }
+    }
+
+    // Closes the stream's watches whose events completed, oldest first, up to
+    // the first that has not.
+    static void closeCompleted(StreamWatches& s) {
+        size_t complete = 0;
+        while (complete < s.events.size() && completed(s.events[complete])) {
+            ++complete;
+        }
+        s.events.erase(s.events.begin(), s.events.begin() + complete);
+    }
+
+    static bool completed(const sycl::event& event) {
+        return event.get_info<sycl::info::event::command_execution_status>() ==
+               sycl::info::event_command_status::complete;
+    }
+
+    // Whether none of the stream's watches is left open; stops the process on
+    // an error. An error of work before an event is on the queue by the time
+    // the event completes, so the events are read before the queue's errors.
+    static bool closes(StreamWatches& s) {
+        if (s.state->abandoned.load(std::memory_order_relaxed)) return true;
+        try {
+            closeCompleted(s);
+            s.queue.throw_asynchronous();
+            return s.events.empty();
+        } catch (const std::exception& e) {
+            pgXpuLaunchFailed(s.what, e);
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    // The streams with open watches, guarded by mu_. While run() checks them
+    // it holds them outside streams_, and merges them back after.
+    std::vector<StreamWatches> streams_;
+    bool idle_ = false;      // guarded by mu_: run() waits for a watch
+    bool stopping_ = false;  // guarded by mu_
+    std::thread thread_;     // started under mu_ by the first watch
+};
+
+struct StopCompletionWatcherOnUnload {
+    ~StopCompletionWatcherOnUnload() { CompletionWatcher::get().stop(); }
+} g_stop_completion_watcher;
+
+}  // namespace
+
 bool pgXpuEventRecorded(xpuEvent_t event) { return event && event->recorded; }
+
+void pgXpuWatchUntilComplete(sycl::queue& queue, xpuEvent_t event,
+                             std::shared_ptr<const PgXpuStreamState> state,
+                             const char* what) {
+    if (!event || !event->recorded) return;
+    CompletionWatcher::get().watch(queue, event->event, std::move(state), what);
+}
 
 void pgXpuLaunchFailed(const char* what, const std::exception& e) {
     logToStderr(std::string(what) +
@@ -340,6 +536,7 @@ void pgXpuLaunchFailed(const char* what, const std::exception& e) {
 }  // namespace mooncake
 
 using mooncake::fail;
+using mooncake::failSubmission;
 using mooncake::failWith;
 using mooncake::runtimeOrNull;
 
@@ -467,26 +664,32 @@ xpuError_t xpuFreeHost(void* ptr) {
 xpuError_t xpuMemcpyAsync(void* dst, const void* src, size_t count,
                           xpuMemcpyKind /*kind*/, xpuStream_t stream) {
     if (count == 0) return xpuSuccess;
-    if (!dst || !src) return fail(xpuErrorInvalidValue);
     if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
+    if (!dst || !src) {
+        return failSubmission(stream, "xpuMemcpyAsync", xpuErrorInvalidValue,
+                              "null pointer");
+    }
     try {
         mooncake::copyOnStream(mooncake::pgXpuQueue(stream), dst, src, count);
         return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("xpuMemcpyAsync", e);
+        return failSubmission(stream, "xpuMemcpyAsync", e);
     }
 }
 
 xpuError_t xpuMemsetAsync(void* ptr, int value, size_t count,
                           xpuStream_t stream) {
     if (count == 0) return xpuSuccess;
-    if (!ptr) return fail(xpuErrorInvalidValue);
     if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
+    if (!ptr) {
+        return failSubmission(stream, "xpuMemsetAsync", xpuErrorInvalidValue,
+                              "null pointer");
+    }
     try {
         mooncake::fillOnStream(mooncake::pgXpuQueue(stream), ptr, value, count);
         return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("xpuMemsetAsync", e);
+        return failSubmission(stream, "xpuMemsetAsync", e);
     }
 }
 
@@ -543,8 +746,14 @@ xpuError_t xpuStreamSynchronize(xpuStream_t stream) {
 xpuError_t xpuStreamWaitEvent(xpuStream_t stream, xpuEvent_t event,
                               unsigned int /*flags*/) {
     if (!event) return fail(xpuErrorInvalidValue);
-    if (!event->recorded) return xpuSuccess;
     if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
+    // The work the event was to stand for is not ordered before the stream's
+    // later work, for example the copy of a collective's input.
+    if (event->record_failed) {
+        return failSubmission(stream, "xpuStreamWaitEvent", xpuErrorUnknown,
+                              "the event's last record failed");
+    }
+    if (!event->recorded) return xpuSuccess;
     try {
         // Not a barrier with a wait list: submitting one blocks the caller
         // until the event's command is enqueued, and a command behind a host
@@ -555,7 +764,7 @@ xpuError_t xpuStreamWaitEvent(xpuStream_t stream, xpuEvent_t event,
             [&](sycl::handler& cgh) { cgh.depends_on(waited); });
         return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("xpuStreamWaitEvent", e);
+        return failSubmission(stream, "xpuStreamWaitEvent", e);
     }
 }
 
@@ -596,9 +805,11 @@ xpuError_t xpuEventRecord(xpuEvent_t event, xpuStream_t stream) {
         // On an in-order queue a barrier completes when all earlier work does.
         event->event = mooncake::pgXpuQueue(stream).ext_oneapi_submit_barrier();
         event->recorded = true;
+        event->record_failed = false;
         return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("xpuEventRecord", e);
+        event->record_failed = true;
+        return failSubmission(stream, "xpuEventRecord", e);
     }
 }
 

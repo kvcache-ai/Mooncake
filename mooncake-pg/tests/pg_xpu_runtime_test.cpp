@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <sycl/sycl.hpp>
+#include <thread>
 
 #include "mooncake_worker_kernels.cuh"
 #include "xpu/pg_xpu_queue.h"
@@ -152,7 +153,7 @@ TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenWorkBehindTheGateFailed) {
 
             // What putTaskCuda does after the last chunk.
             xpuEventRecord(event_, stream_);
-            checkEnqueueEndEvent(stream_, event_);
+            checkEnqueueEndEvent(stream_, event_, /*callerWaits=*/true);
             xpuStream_t caller = nullptr;
             if (xpuStreamCreateWithFlags(&caller, xpuStreamNonBlocking) ==
                     xpuSuccess &&
@@ -164,6 +165,147 @@ TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenWorkBehindTheGateFailed) {
         },
         "work queued behind the enqueue gate failed, so the operation cannot "
         "complete");
+}
+
+// Holds stream with an enqueue gate on the slot of tasks[0], as putTaskCuda
+// does for each chunk.
+void launchGate(Task* tasks, xpuStream_t stream) {
+    launchEnqueueTaskKernel(
+        /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
+        /*bufferOffset=*/0, /*submitSequence=*/1,
+        /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+        /*meta=*/nullptr, /*activeRanks=*/nullptr,
+        /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
+        /*taskId=*/0, stream);
+}
+
+// What the host worker does once it has moved the chunk.
+void releaseGate(Task* tasks) {
+    std::atomic_ref<bool>(const_cast<bool&>(tasks[0].active))
+        .store(false, std::memory_order_release);
+}
+
+// When the work behind the last gate fails after checkEnqueueEndEvent
+// returned, the end event, queued before the failure, never completes, and
+// the caller would wait for it forever. The runtime must keep watching the
+// queue and stop the process when the failure arrives.
+TEST_F(PgXpuRuntimeTest, EndEventWatchStopsWhenWorkBehindTheGateFailsLater) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            Task tasks[1];
+            launchGate(tasks, stream_);
+            failToSubmit(stream_);  // in place of the reduction
+            if (xpuEventRecord(event_, stream_) != xpuSuccess) std::_Exit(2);
+            checkEnqueueEndEvent(stream_, event_, /*callerWaits=*/true);
+            releaseGate(tasks);  // the failure comes now
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            std::_Exit(3);  // nothing reported the failure
+        },
+        "work queued behind the enqueue gate failed, so the operation cannot "
+        "complete");
+}
+
+// A copy into the send buffer that failed to submit returns an error, which
+// release builds do not check. The gate must not publish the task, or the
+// worker would send the send buffer's stale contents.
+TEST_F(PgXpuRuntimeTest, EnqueueGateStopsWhenACopyIntoItsStreamFailed) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            int dst = 0;
+            if (xpuMemcpyAsync(&dst, nullptr, sizeof(dst),
+                               xpuMemcpyDeviceToDevice,
+                               stream_) == xpuSuccess) {
+                std::_Exit(2);
+            }
+            Task tasks[1];
+            launchGate(tasks, stream_);
+            std::_Exit(3);  // the gate published the task
+        },
+        "the enqueue gate failed, so the operation cannot complete: "
+        "xpuMemcpyAsync failed");
+}
+
+// A copy out of the receive buffer after the last gate that failed to submit
+// never runs, so the collective must not complete.
+TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenACopyAfterTheLastGateFailed) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            Task tasks[1];
+            launchGate(tasks, stream_);
+            releaseGate(tasks);
+            if (xpuMemsetAsync(nullptr, 0, 16, stream_) == xpuSuccess) {
+                std::_Exit(2);
+            }
+            if (xpuEventRecord(event_, stream_) != xpuSuccess) std::_Exit(2);
+            checkEnqueueEndEvent(stream_, event_, /*callerWaits=*/true);
+            std::_Exit(3);  // the collective would complete
+        },
+        "work queued behind the enqueue gate failed, so the operation cannot "
+        "complete: xpuMemsetAsync failed");
+}
+
+// When the caller's stream could not be made to wait for the end event, it
+// would read the collective's output at once.
+TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenTheCallerCannotWait) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            if (xpuEventRecord(event_, stream_) != xpuSuccess) std::_Exit(2);
+            checkEnqueueEndEvent(stream_, event_, /*callerWaits=*/false);
+            std::_Exit(3);
+        },
+        "the caller's stream waiting for the collective failed, so the "
+        "operation cannot complete");
+}
+
+// putTaskCuda records an event on the caller's stream and makes the enqueue
+// stream wait for it, so that the copy into the send buffer comes after the
+// caller's work. If the record failed, the wait would do nothing, and release
+// builds check neither result: the wait must fail, and the gate must stop.
+TEST_F(PgXpuRuntimeTest, EnqueueGateStopsWhenItsStreamWaitedForAFailedRecord) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            xpuStream_t caller = nullptr;
+            if (xpuStreamCreateWithFlags(&caller, xpuStreamNonBlocking) !=
+                xpuSuccess) {
+                std::_Exit(2);
+            }
+            // Make the caller's next submission fail, as in the test above
+            // that records the end event after a failure.
+            Task held[1];
+            launchGate(held, caller);
+            failToSubmit(caller);
+            releaseGate(held);
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (xpuEventRecord(event_, caller) == xpuSuccess) {
+                if (std::chrono::steady_clock::now() > deadline) std::_Exit(2);
+            }
+            // The injected kernel's asynchronous error, which the gate would
+            // report too, is not what this test checks.
+            for (xpuStream_t stream : {caller, stream_}) {
+                try {
+                    pgXpuQueue(stream).throw_asynchronous();
+                } catch (const std::exception&) {
+                }
+            }
+            if (xpuStreamWaitEvent(stream_, event_, 0) == xpuSuccess) {
+                std::_Exit(4);  // the wait did nothing
+            }
+            Task tasks[1];
+            launchGate(tasks, stream_);
+            std::_Exit(3);  // the gate published the task
+        },
+        "the enqueue gate failed, so the operation cannot complete: "
+        "xpuStreamWaitEvent failed");
 }
 
 // The PG worker stops before it destroys its enqueue streams, so a gate still

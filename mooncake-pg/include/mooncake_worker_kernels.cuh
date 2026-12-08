@@ -66,10 +66,14 @@ void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream);
 
 #if defined(USE_XPU)
 // Intel XPU only, called once the end event after a collective's last chunk
-// is recorded: stops the process if the work queued behind that chunk's gate
-// failed, because the end event would not hold the caller's stream back until
-// that work is done. See mooncake_worker_xpu.cpp.
-void checkEnqueueEndEvent(cudaStream_t stream, cudaEvent_t endEvent);
+// is recorded and the caller's stream was made to wait for it (callerWaits
+// tells whether that wait was installed): stops the process if the work
+// queued behind that chunk's gate failed, now or before the end event
+// completes, because the end event would not hold the caller's stream back
+// until that work is done, or would never complete. Does not wait. See
+// mooncake_worker_xpu.cpp.
+void checkEnqueueEndEvent(cudaStream_t stream, cudaEvent_t endEvent,
+                          bool callerWaits);
 #endif
 
 void launchReduceKernel_uint8(uint8_t* dst, const uint8_t* src,

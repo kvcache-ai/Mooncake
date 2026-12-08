@@ -347,13 +347,16 @@ void MooncakeWorker::putTaskCuda(
               event_end_result.error().message);
     auto event_end = std::move(event_end_result).value();
     PG_ASSERT_OK(event_end.record(enq_stream));
+    const auto caller_waits = issue_stream.waitEvent(event_end);
 #if defined(USE_XPU)
-    // On XPU, when the work queued behind the last chunk's gate fails, this
-    // record can fail, which release builds do not check, or the event can
-    // complete without that work. The caller's stream would then go on.
-    checkEnqueueEndEvent(enq_stream.get(), event_end.get());
+    // On XPU, the work queued behind the last chunk's gate is submitted only
+    // when the gate returns, and can fail then. The end event would then not
+    // hold the caller's stream back, or never complete, and release builds do
+    // not check these results, so the device library checks the collective.
+    checkEnqueueEndEvent(enq_stream.get(), event_end.get(),
+                         caller_waits.has_value());
 #endif
-    PG_ASSERT_OK(issue_stream.waitEvent(event_end));
+    PG_ASSERT_OK(caller_waits);
 }
 
 }  // namespace mooncake
