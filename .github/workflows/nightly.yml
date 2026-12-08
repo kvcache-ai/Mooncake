@@ -580,6 +580,80 @@ jobs:
         run: ./scripts/ci/run_store_rs_nightly.sh all
         shell: bash
 
+  nightly-store-p2p:
+    name: Store-P2P nightly suite
+    needs: version-stamp
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      CI: "true"
+      SCCACHE_GHA_ENABLED: "true"
+      MOONCAKE_ROOT_DIR: ${{ github.workspace }}
+      MOONCAKE_BUILD_DIR: ${{ github.workspace }}/build/store-p2p-nightly
+      MOONCAKE_PYTHON_BIN: python3
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Free up disk space
+        uses: ./.github/actions/free-disk-space
+
+      - name: Set up compiler cache
+        uses: ./.github/actions/setup-sccache
+
+      - name: Install dependencies
+        run: |
+          sudo bash -x dependencies.sh -y
+          python -m pip install --disable-pip-version-check nanobind numpy pybind11
+        shell: bash
+
+      - name: Configure Store-P2P
+        run: |
+          cmake -S "$MOONCAKE_ROOT_DIR" -B "$MOONCAKE_BUILD_DIR" -G Ninja \
+            -DSKBUILD=ON -DPython3_EXECUTABLE="$(command -v python3)" \
+            -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+            -DWITH_STORE=OFF -DWITH_STORE_RUST=OFF -DWITH_STORE_RS=OFF \
+            -DWITH_STORE_P2P=ON -DWITH_P2P_STORE=OFF -DWITH_TE=ON \
+            -DWITH_CONDUCTOR=OFF -DWITH_EP=OFF -DWITH_PG=OFF \
+            -DUSE_CUDA=OFF -DUSE_TENT=ON -DUSE_HTTP=ON -DUSE_TCP=ON \
+            -DBUILD_SHARED_LIBS=ON -DBUILD_UNIT_TESTS=OFF \
+            -DBUILD_BENCHMARK=OFF -DBUILD_EXAMPLES=OFF \
+            -DENABLE_DEBUG_SYMBOLS=OFF -DENABLE_SCCACHE=ON -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+
+      - name: Build Store-P2P and the Python component
+        run: |
+          cpu_count=$(nproc)
+          build_jobs=$(( (cpu_count + 1) / 2 ))
+          cmake --build "$MOONCAKE_BUILD_DIR" --target _fast_copy engine build_store_p2p \
+            --parallel "$build_jobs"
+        shell: bash
+
+      - name: Install Store-P2P Python component
+        run: |
+          prefix="$RUNNER_TEMP/store-p2p-nightly-python-prefix"
+          cmake --install "$MOONCAKE_BUILD_DIR" --component python --prefix "$prefix"
+          cp -a "$MOONCAKE_ROOT_DIR/python/mooncake/." "$prefix/mooncake/"
+          printf 'MOONCAKE_PYTHON_PREFIX=%s\n' "$prefix" >>"$GITHUB_ENV"
+        shell: bash
+
+      - name: Run Store-P2P nightly suite
+        env:
+          MC_STORE_P2P_TRANSPORT_BACKENDS: "classic-te tent"
+          MOONCAKE_TEST_LOG_DIR: ${{ runner.temp }}/store-p2p-nightly-logs
+        run: |
+          reserved_ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+          sudo sysctl -w "net.ipv4.ip_local_reserved_ports=${reserved_ports:+$reserved_ports,}50051-50052"
+          ./scripts/ci/run_store_p2p_nightly.sh all
+        shell: bash
+
   nightly-coverage:
     runs-on: ubuntu-22.04
     env:
@@ -736,6 +810,7 @@ jobs:
       - publish-testpypi
       - nightly-test
       - nightly-store-rs
+      - nightly-store-p2p
       - nightly-coverage
     runs-on: ubuntu-22.04
     steps:

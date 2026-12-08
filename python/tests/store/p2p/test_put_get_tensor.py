@@ -30,6 +30,30 @@ def get_client(store):
         raise RuntimeError(f"Failed to set up P2P Store: {result}")
 
 
+class TestDictionarySetup(unittest.TestCase):
+    def test_p2p_real_client_setup_from_dict(self):
+        store = MooncakeDistributedStore()
+        self.addCleanup(lambda: self.assertEqual(store.close(), 0))
+        config = {
+            "local_hostname": os.getenv("LOCAL_HOSTNAME", "localhost"),
+            "metadata_server": os.getenv("MC_METADATA_SERVER", "127.0.0.1:2379"),
+            "tiered_backend_config": os.environ["MOONCAKE_TIERED_BACKEND_CONFIG"],
+            "local_buffer_size": 16 * 1024 * 1024,
+            "protocol": os.getenv("PROTOCOL", "tcp"),
+            "rdma_devices": os.getenv("DEVICE_NAME", "ibp6s0"),
+            "master_server_addr": os.getenv("MASTER_SERVER", "127.0.0.1:50051"),
+            "client_rpc_port": 0,
+            "enable_http_server": False,
+            "enable_metric_collection": False,
+        }
+        self.assertEqual(store.setup_p2p_real_client(config), 0)
+
+        key = f"p2p_setup_dict_{os.getpid()}"
+        payload = b"p2p dictionary setup"
+        self.assertEqual(store.put(key, payload), 0)
+        self.assertEqual(store.get(key), payload)
+
+
 class TestDistributedObjectStore(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

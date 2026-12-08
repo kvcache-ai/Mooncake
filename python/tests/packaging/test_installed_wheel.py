@@ -498,7 +498,7 @@ assert not {
         check=True,
     )
 
-    for backend in ("centralized", "rs"):
+    for backend in ("centralized", "rs", "p2p"):
         command_environment = clean_environment.copy()
         command_environment["MOONCAKE_STORE_BACKEND"] = backend
         for name in (
@@ -545,3 +545,129 @@ assert not {
         text=True,
     )
     assert result.returncode == 0
+
+
+def test_store_p2p_backend_from_installed_root_wheel(tmp_path: Path) -> None:
+    wheel_value = os.environ.get("MOONCAKE_TEST_STORE_P2P_WHEEL")
+    if not wheel_value:
+        pytest.skip("set MOONCAKE_TEST_STORE_P2P_WHEEL to a WITH_STORE_P2P=ON root wheel")
+
+    wheel = Path(wheel_value).resolve()
+    assert wheel.is_file(), f"wheel does not exist: {wheel}"
+    with zipfile.ZipFile(wheel) as archive:
+        wheel_files = set(archive.namelist())
+    p2p_extensions = [
+        name
+        for name in wheel_files
+        if name.startswith("mooncake/_store_p2p.") and name.endswith(".so")
+    ]
+    assert len(p2p_extensions) == 1
+    assert {
+        "mooncake/mooncake_p2p_master",
+        "mooncake/mooncake_p2p_client",
+        "mooncake/store/p2p/conf/p2p_master.json",
+    } <= wheel_files
+    assert not any(name.endswith("mooncake_store_rs.pth") for name in wheel_files)
+    assert not any(name.startswith("mooncake_store_rs/") for name in wheel_files)
+    assert not tmp_path.resolve().is_relative_to(REPOSITORY_ROOT), tmp_path
+
+    clean_environment = os.environ.copy()
+    for key in (
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+    ):
+        clean_environment.pop(key, None)
+    clean_environment["PYTHONNOUSERSITE"] = "1"
+    clean_environment["MOONCAKE_STORE_BACKEND"] = "p2p"
+
+    environment = tmp_path / "p2p-environment"
+    subprocess.run(
+        [sys.executable, "-I", "-m", "venv", str(environment)],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+    python = environment / "bin" / "python"
+    subprocess.run(
+        [python, "-I", "-m", "pip", "install", str(wheel)],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+
+    smoke = """
+from importlib import metadata
+from pathlib import Path
+import sys
+
+import mooncake
+from mooncake import _store_p2p, async_store, store
+from mooncake.store.p2p.store import MooncakeDistributedStore
+
+package = Path(mooncake.__file__).resolve().parent
+assert package.is_relative_to(Path(sys.prefix).resolve()), package
+assert store._BACKEND == "p2p"
+assert store.MooncakeDistributedStore is MooncakeDistributedStore
+assert issubclass(MooncakeDistributedStore, _store_p2p.MooncakeDistributedStore)
+assert issubclass(async_store.MooncakeDistributedStoreAsync, MooncakeDistributedStore)
+for name, module in tuple(sys.modules.items()):
+    path = getattr(module, "__file__", None)
+    if path and (name == "mooncake" or name.startswith("mooncake.")):
+        assert Path(path).resolve().is_relative_to(package), (name, path)
+
+entry_points = {
+    point.name: point.value
+    for point in metadata.distribution("mooncake-transfer-engine").entry_points
+    if point.group == "console_scripts"
+}
+assert entry_points["mooncake_p2p_master"] == "mooncake._launcher:store_p2p_master"
+assert entry_points["mooncake_p2p_client"] == "mooncake._launcher:store_p2p_client"
+print(f"Store-P2P loaded from {package}")
+"""
+    subprocess.run(
+        [python, "-I", "-c", smoke],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )
+
+    for backend in ("centralized", "rs", "p2p"):
+        for command in ("mooncake_p2p_master", "mooncake_p2p_client"):
+            subprocess.run(
+                [python.parent / command, "--version"],
+                cwd=tmp_path,
+                env={**clean_environment, "MOONCAKE_STORE_BACKEND": backend},
+                check=True,
+                timeout=15,
+            )
+
+    for backend in ("", "other", "cpp"):
+        result = subprocess.run(
+            [python, "-I", "-c", "import mooncake.store"],
+            cwd=tmp_path,
+            env={**clean_environment, "MOONCAKE_STORE_BACKEND": backend},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "must be exactly 'centralized', 'p2p', or 'rs'" in result.stderr
+
+    engine_smoke = """
+from pathlib import Path
+import sys
+
+import mooncake.engine as engine
+
+assert "mooncake.store" not in sys.modules
+assert Path(engine.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+assert engine.TransferEngine is not None and engine.TransferOpcode is not None
+"""
+    subprocess.run(
+        [python, "-I", "-c", engine_smoke],
+        cwd=tmp_path,
+        env=clean_environment,
+        check=True,
+    )

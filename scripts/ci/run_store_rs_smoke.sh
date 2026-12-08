@@ -126,6 +126,9 @@ unset MOONCAKE_ROOT_DIR MOONCAKE_STORE_RS_DIR
 export PYTHONNOUSERSITE=1
 export PATH="${VENV_DIR}/bin:${PATH}"
 
+# TODO: In Stage 4 (CUDA combined wheel), install the repaired three-backend
+# wheel before upload. Verify default and explicit centralized, rs, and p2p
+# selection on that same wheel and check each installed native extension's origin.
 if [[ "${CHECK_CPP_FACADE}" == "true" ]]; then
   env -u MOONCAKE_STORE_BACKEND "${PYTHON_BIN}" -I - <<'PY'
 from pathlib import Path
