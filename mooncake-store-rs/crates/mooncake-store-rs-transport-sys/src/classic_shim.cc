@@ -176,9 +176,11 @@ uint64_t segmentCacheId(const std::string &segment_name) {
 extern "C" transfer_engine_t mooncake_classic_create_engine(
     const char *metadata_conn_string, const char *local_server_name,
     const char *ip_or_host_name, uint64_t rpc_port, int auto_discover) {
-    auto engine = std::make_unique<mooncake::TransferEngine>(auto_discover);
+    auto config = mooncake::TransferEngineConfig::FromEnvironment();
+    config.auto_discover.enabled = auto_discover != 0;
     // Store-RS never uses the 32 MiB notification channel per RDMA endpoint.
-    engine->setRdmaNotifyEnabled(false);
+    config.rdma_notify_enabled = false;
+    auto engine = std::make_unique<mooncake::TransferEngine>(config);
     if (engine->init(metadata_conn_string, local_server_name, ip_or_host_name,
                      rpc_port)) {
         return nullptr;
