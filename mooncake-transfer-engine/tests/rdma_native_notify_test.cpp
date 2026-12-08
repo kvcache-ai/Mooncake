@@ -285,10 +285,10 @@ class NativeNotifyTest : public ::testing::Test {
         const std::string &name,
         const std::function<void(TransferEngineConfig &)> &tweak) {
         auto config = TransferEngineConfig::FromEnvironment();
+        config.auto_discover.enabled = true;
+        config.whitelist_filters = {device_};
         tweak(config);
         auto engine = std::make_unique<TransferEngine>(config);
-        engine->setAutoDiscover(true);
-        engine->setWhitelistFilters(std::vector<std::string>{device_});
         if (engine->init("P2PHANDSHAKE", name)) return nullptr;
         return engine;
     }

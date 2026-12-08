@@ -114,6 +114,8 @@ class TransferEngine {
     // changes to globalConfig() or to the MC_* variables do not reach them.
     // MC_TE_FILTERS, which is not one of them, still filters devices when
     // init() discovers them.
+    // Under MC_USE_TENT only whitelist_filters is used, as with the filter
+    // argument above.
     explicit TransferEngine(const TransferEngineConfig& config);
 
     TransferEngine(TransferEngine&& other) noexcept;
@@ -489,7 +491,8 @@ class TransferEngine {
     std::once_flag tent_compat_log_once_;
     std::shared_ptr<ShutdownToken> shutdown_token_;
     // Classic callers provide this through TransferEngine(auto_discover,
-    // filter) before init() creates the native TENT engine.
+    // filter) or the whitelist of TransferEngine(const TransferEngineConfig&)
+    // before init() creates the native TENT engine.
     std::vector<std::string> tent_device_filter_;
     std::string metadata_conn_string_;
     bool use_tent_{false};
