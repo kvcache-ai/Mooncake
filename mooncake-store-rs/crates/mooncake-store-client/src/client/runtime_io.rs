@@ -790,6 +790,28 @@ impl StoreClient {
                 object.key
             )));
         }
+        let registration = self.state.lock().registered_range(buffer, size)
+            .ok_or_else(|| StoreError::Allocator("put_from source is not registered".into()))?;
+        if let RegisteredMemoryKind::Cuda(context) = registration.kind {
+            mooncake_store_rs_transport::cuda::synchronize_context(context)
+                .map_err(StoreError::Transport)?;
+            let source = BatchPutItem {
+                key: object.key,
+                tenant: object.tenant,
+                domain: object.domain,
+                object_set: object.object_set,
+                qos_tier: object.qos_tier,
+                value: None,
+                value_len: size,
+                registered_source: Some(buffer),
+            };
+            return Self::expect_exactly_one(
+                self.batch_put_scoped_routed_with_route_conflicts(
+                    &[source], policy, BatchPutRouteConflictPolicy::Strict,
+                )?,
+                "CUDA put_from",
+            );
+        }
         let value = unsafe { slice::from_raw_parts(buffer.cast::<u8>(), size) };
         self.put_object_with_policy_current(
             &object_id,

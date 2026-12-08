@@ -83,6 +83,10 @@ pub trait StoreTransport: Send + Sync {
 
     fn allocate_batch(&self, batch_size: usize) -> Result<u64>;
     fn free_batch(&self, batch_id: u64) -> Result<()>;
+    /// Whether ordinary batch WRITE requests may use registered CUDA device pointers.
+    fn supports_registered_cuda_writes(&self) -> bool {
+        false
+    }
     fn submit(&self, batch_id: u64, requests: &[TransferRequest]) -> Result<()>;
 
     fn submit_with_hints(

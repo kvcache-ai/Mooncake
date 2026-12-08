@@ -963,6 +963,12 @@ impl StoreDispatcher {
         Ok(())
     }
 
+    /// Borrow the client so a dispatcher timeout cannot detach the submitting worker.
+    pub fn registered_put_client(&self) -> Result<&StoreClient, StoreError> {
+        self.ensure_open()?;
+        Ok(&self.client)
+    }
+
     pub fn object_scope(&self, tenant: Option<String>) -> CompatObjectScope {
         CompatObjectScope::from_defaults(&self.default_scope, tenant)
     }

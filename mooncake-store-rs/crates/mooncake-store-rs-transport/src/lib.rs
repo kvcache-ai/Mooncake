@@ -2,6 +2,8 @@ mod classic;
 mod env;
 mod tent;
 
+pub use mooncake_store_rs_transport_sys::cuda;
+
 use std::ffi::c_void;
 
 use serde::{Deserialize, Serialize};

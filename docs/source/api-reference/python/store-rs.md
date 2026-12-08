@@ -56,9 +56,9 @@ can coalesce placement, remote transfer, route publication, and replica tracking
 prefer Python-side sharding for a specific workload can set
 `MC_STORE_RS_PY_BATCH_PUT_FROM_FANOUT` to an explicit positive fanout width.
 Real-mode callers use `register_buffer(ptr, size)` for registered source buffers,
-matching the upstream Mooncake Python API. CUDA buffers are transferred as
-registered sources and are not read by the CPU; writes therefore require remote
-registered-transfer placement and publish routes without a CPU payload checksum.
+matching the upstream Mooncake Python API. Flat CUDA writes copy to local DRAM
+with the CUDA driver and submit the registered source to the transfer engine
+for remote DRAM replicas.
 
 `setup(...)` accepts `eviction_high_watermark_percent=` and
 `eviction_low_watermark_percent=` for storage-role runtimes. The same values can come from
@@ -478,6 +478,34 @@ Important notes:
 - `batch_get_into`
 - `batch_get_into_multi_buffers`
 - tensor-parallel `_into` reads can reconstruct full or shard targets directly into registered buffers; full batch reconstruction shares route-query results and issues combined ranged reads when possible
+
+### Registered flat CUDA writes
+
+`batch_put_from(keys, buffer_ptrs, sizes, config)` accepts one contiguous,
+registered NVIDIA source per key and returns a status for each input row.
+Keep the source allocation live, registered and unchanged while a transfer
+may still access it. Concurrent unregistration does not wait for in-flight PUTs.
+For a remote flat PUT the registered CUDA pool base must be 2 MiB-aligned.
+Interior source addresses and lengths may be unaligned. A local D2H copy
+also accepts an unaligned pool base. With the default Python batch fanout of 1, repeated
+keys are processed in input order. With parallel fanout, requests for the same
+key can race across shards. The status list still follows input order.
+The client waits for the source CUDA context's producers before submission.
+For a remote DRAM replica it submits the original registered address to Classic
+TE or TENT. RDMA requires a working GPU memory registration on the selected
+NIC; the TCP transport may stage device data internally. A local DRAM replica
+is filled directly at its final address. Remote-only CUDA replicas use the
+existing optional checksum representation.
+
+Remote CUDA writes use the same batch submission, completion polling and
+batch-handle cleanup as registered host writes. A submission or wait error
+can leave admitted DMA outstanding, including after a timeout. Freeing the
+batch handle can defer physical cleanup. Before reusing a KV page or
+unregistering its memory after such a failure, the caller must establish
+transport quiescence separately. This API provides no per-PUT quiescence
+notification. A successful retry only confirms completion of that attempt.
+The transfer deadline applies to a batch wait. Producer synchronization,
+placement and retries also contribute to the duration of a PUT.
 
 ## Cache Soft-Fail Semantics
 

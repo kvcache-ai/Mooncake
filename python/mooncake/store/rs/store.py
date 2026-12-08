@@ -35,6 +35,7 @@ _CACHE_STATUS_LIST = "status_list"
 _CACHE_BYTES = "bytes"
 _CACHE_BYTES_LIST = "bytes_list"
 _CACHE_BOOL = "bool"
+_UNSET = object()
 
 # Python compatibility policy: cache data-plane failures degrade to misses or
 # failed cache operations. Non-cache control-plane methods stay strict.
@@ -516,9 +517,11 @@ class MooncakeDistributedStore:
     ):
         return self.batch_put(keys=keys, values=values, tenant=tenant, config=config)
 
-    def batch_put_from(self, *args, tenant: str | None = None, config=None):
-        if len(args) == 1:
-            items = _normalize_pointer_items(args[0])
+    def batch_put_from(
+        self, keys, buffer_ptrs=_UNSET, sizes=_UNSET, config=None, *, tenant=None
+    ):
+        if buffer_ptrs is _UNSET and sizes is _UNSET:
+            items = _normalize_pointer_items(keys)
             result = self._invoke_cache(
                 "batch_put_from",
                 items,
@@ -528,8 +531,10 @@ class MooncakeDistributedStore:
             )
             statuses = _coerce_batch_status_result(result, len(items))
             return statuses
-        if len(args) == 3:
-            keys, buffer_ptrs, sizes = _normalize_raw_batch_args(*args)
+        if buffer_ptrs is not _UNSET and sizes is not _UNSET:
+            keys, buffer_ptrs, sizes = _normalize_raw_batch_args(
+                keys, buffer_ptrs, sizes
+            )
             result = self._invoke_cache(
                 "batch_put_from_raw",
                 keys,

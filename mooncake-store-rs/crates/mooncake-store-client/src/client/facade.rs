@@ -649,6 +649,14 @@ impl StoreClient {
             .then_some(Some(shared))
     }
 
+    pub fn has_registered_cuda_source(&self, addresses: impl Iterator<Item = usize>) -> bool {
+        let state = self.state.lock();
+        addresses.into_iter().any(|address| {
+            state.registered_range(address as *mut c_void, 1)
+                .is_some_and(|registration| matches!(registration.kind, RegisteredMemoryKind::Cuda(_)))
+        })
+    }
+
     fn record_batch_put_from_items(
         &self,
         tracker: &OperationTracker,
@@ -774,6 +782,8 @@ impl StoreClient {
         (tenant, domain, object_set)
     }
 
+    /// The caller keeps each source live, registered and unmodified until all
+    /// operations using that allocation have returned, including on error.
     pub fn batch_put_from_statuses(
         &self,
         requests: &[PutFromRequest<'_>],
@@ -819,6 +829,7 @@ impl StoreClient {
         let mut routed_requests = Vec::with_capacity(requests.len());
         let shared_put_from_policy = Self::shared_batch_put_from_replication_policy(requests);
         let use_batch_put_from = shared_put_from_policy.is_some();
+        let mut ready_contexts = BTreeSet::new();
 
         for (index, request) in requests.iter().enumerate() {
             let tenant = request.tenant.unwrap_or(self.default_tenant());
@@ -832,18 +843,26 @@ impl StoreClient {
                 )));
                 continue;
             }
-            {
-                let state = self.state.lock();
-                if !state.buffer_is_registered(request.buffer.cast_mut(), request.size) {
-                    statuses[index] = Some(Err(StoreError::Allocator(format!(
-                        "put_from buffer is not registered for tenant={tenant} key={}",
-                        request.key
-                    ))));
-                    continue;
-                }
-            }
-
+            // A flat source must start inside its registration even for an empty row.
+            let registration = self.state.lock().registered_range(
+                request.buffer.cast_mut(), request.size.max(1),
+            );
+            let Some(registration) = registration.filter(|_| request.size <= isize::MAX as usize) else {
+                statuses[index] = Some(Err(StoreError::Allocator(format!(
+                    "put_from buffer is not registered for tenant={tenant} key={}", request.key
+                ))));
+                continue;
+            };
             if use_batch_put_from {
+                if let RegisteredMemoryKind::Cuda(context) = registration.kind {
+                    if !ready_contexts.contains(&context) {
+                        if let Err(error) = mooncake_store_rs_transport::cuda::synchronize_context(context) {
+                            statuses[index] = Some(Err(StoreError::Transport(error)));
+                            continue;
+                        }
+                        ready_contexts.insert(context);
+                    }
+                }
                 let routed = BatchPutItem {
                     tenant: request.tenant,
                     domain: request.domain,
@@ -873,24 +892,16 @@ impl StoreClient {
                 object = object.qos_tier(qos_tier);
             }
             statuses[index] = Some(self.put_object_from_registered(
-                &object,
-                request.buffer.cast_mut(),
-                request.size,
-                request.policy.as_ref(),
+                &object, request.buffer.cast_mut(), request.size, request.policy.as_ref(),
             ));
         }
 
-        if !routed_requests.is_empty() {
-            let routed_statuses =
-                if let Some(shared_policy) = shared_put_from_policy {
-                    self.batch_put_scoped_routed_accept_existing_statuses(
-                        &routed_requests,
-                        shared_policy.as_ref(),
-                    )
-                } else {
-                    unreachable!("routed requests are only built for shared put_from policy")
-                };
-
+        if let Some(shared_policy) = shared_put_from_policy.filter(|_| !routed_requests.is_empty())
+        {
+            let routed_statuses = self.batch_put_scoped_routed_accept_existing_statuses(
+                &routed_requests,
+                shared_policy.as_ref(),
+            );
             for (index, status) in routed_indices.into_iter().zip(routed_statuses) {
                 statuses[index] = Some(status);
             }

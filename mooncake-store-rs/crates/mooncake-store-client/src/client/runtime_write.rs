@@ -1062,6 +1062,21 @@ impl StoreClient {
                         .iter()
                         .zip(current_routes.iter().cloned())
                     {
+                        let registration = match entry.registered_source {
+                            Some(ptr) => Some(
+                                self.state
+                                    .lock()
+                                    .registered_span(ptr, entry.value_len)
+                                    .ok_or_else(|| {
+                                        StoreError::Allocator("PUT source is no longer registered".into())
+                                    })?,
+                            ),
+                            None => None,
+                        };
+                        let cuda_source = registration.and_then(|(base, reg)| match reg.kind {
+                            RegisteredMemoryKind::Cuda(ctx) => Some((ctx, reg.can_write_remote_directly(base))),
+                            _ => None,
+                        });
                         let mut route_checksum = entry.checksum;
                         let mut replicas = Vec::with_capacity(entry.targets.len());
                         let mut remote_requests = Vec::new();
@@ -1078,7 +1093,27 @@ impl StoreClient {
                                     .memory_ref()
                                     .map(|memory| memory.has_storage_segment(&target.segment_name))
                                     .unwrap_or(false);
-                            let offset = if is_local {
+                            let offset = if let (Some(source), Some((context, _)), true) = (entry.registered_source, cuda_source, is_local) {
+                                let destination = self.state.lock().memory_ref()?.storage_slice(
+                                    &target.segment_name, reservation.offset_bytes as usize, entry.value_len,
+                                )?;
+                                let addr = destination.as_ptr().cast_mut();
+                                if mooncake_store_rs_transport::cuda::pointer_context(addr as usize)
+                                    .map_err(StoreError::Transport)?.is_some()
+                                    || mooncake_store_rs_transport::ascend_pointer_is_device(addr.cast()) == Some(true)
+                                {
+                                    return Err(StoreError::Unsupported("CUDA batch PUT requires a local DRAM destination".into()));
+                                }
+                                // Copy into the checked and pinned final replica. Its checksum is
+                                // computed from initialized host bytes, never from the device address.
+                                unsafe {
+                                    mooncake_store_rs_transport::cuda::copy_to_host(
+                                        context, source as usize, addr.cast(), entry.value_len,
+                                    )
+                                }.map_err(StoreError::Transport)?;
+                                route_checksum.get_or_insert_with(|| payload_checksum(destination.as_slice()));
+                                addr as u64
+                            } else if is_local {
                                 // NPU device sources cannot be hashed/copied on
                                 // the CPU; stage them into host memory once.
                                 let staged_source: Option<Vec<u8>> =
@@ -1186,7 +1221,26 @@ impl StoreClient {
                                 priority: priority as u16,
                             });
                         }
+                        // The local copy supplies a checksum for the same bytes on every
+                        // replica, including remote targets visited before the local one.
+                        if cuda_source.is_some() {
+                            for replica in &mut replicas {
+                                replica.checksum = route_checksum;
+                            }
+                        }
                         if !remote_requests.is_empty() {
+                            if let Some((_, can_write_remote_directly)) = cuda_source {
+                                if !transport.supports_registered_cuda_writes() {
+                                    return Err(StoreError::Unsupported(
+                                        "transport cannot write from registered CUDA memory".into(),
+                                    ));
+                                }
+                                if !can_write_remote_directly {
+                                    return Err(StoreError::Allocator(
+                                        "remote CUDA PUT requires a 2 MiB-aligned registered pool base".into(),
+                                    ));
+                                }
+                            }
                             remote_writes.push(RemoteBatchWrite {
                                 tenant: entry.value_tenant(),
                                 value: entry.value,
