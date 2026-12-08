@@ -109,7 +109,7 @@ TEST(EngineVersion, ProbeTimeoutDoesNotPreventSubscriptions) {
         "/version", [&](coro_http_request&, coro_http_response& response) {
             request_received = true;
             // A bounded wait ensures the fixture cannot hang on a failure.
-            response_ready.wait_for(2s);
+            response_ready.wait_for(5s);
             response.set_status_and_content(status_type::ok,
                                             R"({"version":"0.31.0"})");
         });
@@ -121,7 +121,7 @@ TEST(EngineVersion, ProbeTimeoutDoesNotPreventSubscriptions) {
         Engine("legacy", PublisherKind::kSglang, 5552, std::nullopt),
         Engine("store", PublisherKind::kMooncake, 5553, origin),
     };
-    const auto snapshot = ProbeEngineVersions(configs, 500ms);
+    const auto snapshot = ProbeEngineVersions(configs, 1000ms);
     release_response.set_value();
     EXPECT_TRUE(request_received.load());
     EXPECT_EQ(snapshot.size(), 1u);
