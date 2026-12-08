@@ -1657,8 +1657,8 @@ class MasterService {
     // cluster-wide in-flight counter. Safe no-op if no task exists.
     void ErasePromotionTaskIfPresent(route::ObjectState& state)
         NO_THREAD_SAFETY_ANALYSIS {
-        if (state.promotion_task) {
-            state.promotion_task.reset();
+        if (state.promotion_task()) {
+            state.ClearPromotionTask();
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             MasterMetricManager::instance().dec_promotion_in_flight();
             MasterMetricManager::instance().inc_promotion_cancelled();
@@ -1792,7 +1792,7 @@ class MasterService {
         }
 
         bool HasReplicationTask() const {
-            return IsPublished() && guard_->state().replication_task;
+            return IsPublished() && guard_->state().replication_task();
         }
 
         // The held key and its tenant; only while a key is held.
@@ -1830,7 +1830,7 @@ class MasterService {
         route::ObjectState& GetState() { return guard_->state(); }
 
         ReplicationTask& GetReplicationTask() {
-            return *guard_->state().replication_task;
+            return *guard_->state().replication_task();
         }
 
         // Publishes an object under the held key, which must hold none:
@@ -1858,7 +1858,7 @@ class MasterService {
 
         void EraseReplicationTask() {
             if (IsPublished()) {
-                guard_->state().replication_task.reset();
+                guard_->state().ClearReplicationTask();
             }
         }
 
@@ -2138,6 +2138,7 @@ class MasterService {
     // capacity made available by the first recovery instead of each evicting
     // a different frozen bucket.
     std::mutex dfs_bucket_recovery_mutex_;
+    std::atomic<size_t> dfs_bucket_recovery_waiters_{0};
 
     // Segment & LocalSSD management
     const OffloadConfig offload_config_;
@@ -2295,6 +2296,7 @@ class MasterService {
         bool retained_by_drain);
     void ProcessDrainJobs();
     void ProcessDrainJobStop(DrainJob& job);
+    bool ApplyDrainJobTimeout(DrainJob& job);
     void HandleDrainJobTimeout(const std::weak_ptr<DrainJob>& job);
     void RefreshDrainJobTasks(DrainJob& job);
     bool RecordDrainFailure(DrainJob& job, DrainCandidate& candidate);
