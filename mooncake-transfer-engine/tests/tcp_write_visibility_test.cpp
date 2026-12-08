@@ -33,19 +33,22 @@
 #include <json/json.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
-#include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -53,6 +56,7 @@
 #include <vector>
 
 #include "common.h"
+#include "config.h"
 #include "transfer_engine.h"
 #include "transport/transport.h"
 
@@ -74,8 +78,6 @@ void tcpTransportSetSessionProgressHookForTest(
     int (*hook)(int, bool) noexcept) noexcept;
 void tcpTransportSetStartTransferMetadataHookForTest(
     void (*hook)() noexcept) noexcept;
-void tcpTransportSetListenPortProbedHookForTest(
-    void (*hook)(uint16_t) noexcept) noexcept;
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept;
 }  // namespace mooncake
 #endif
@@ -601,7 +603,9 @@ static_assert(sizeof(TestSessionHeader) == 24,
 // SegmentDesc returned by getSegmentDescByID().
 class LocalHttpMetadataServer {
    public:
-    LocalHttpMetadataServer() {
+    // on_put runs on the server thread before a PUT is stored and answered.
+    explicit LocalHttpMetadataServer(std::function<void()> on_put = {})
+        : on_put_(std::move(on_put)) {
         listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd_ < 0) return;
         int one = 1;
@@ -793,6 +797,7 @@ class LocalHttpMetadataServer {
         std::string body = "{}";
         int status = 200;
         if (method == "PUT") {
+            if (on_put_) on_put_();
             const size_t header_end = request.find("\r\n\r\n");
             const std::string value = request.substr(header_end + 4);
             std::lock_guard<std::mutex> lock(values_mutex_);
@@ -837,6 +842,7 @@ class LocalHttpMetadataServer {
     std::atomic<bool> stopped_{false};
     std::mutex values_mutex_;
     std::unordered_map<std::string, std::string> values_;
+    std::function<void()> on_put_;
 };
 
 // Minimal legacy-server behavior for a flagged WRITE: v1 does not recognize
@@ -4638,64 +4644,141 @@ TEST(TcpWriteVisibilityTest, RpcMetadataRefreshInvalidatesCachedHost) {
         << initial_rpc.ip_or_host_name;
 }
 
-// Binds the ports that TcpTransport::install() has probed, between the probe
-// and the listener, the way the probe socket of another engine does.
-class ScopedProbedPortTaker {
+#endif
+
+namespace {
+// Forks children that keep a copy of every descriptor the process has open at
+// the time of the fork. They exit when this object is destroyed.
+class ScopedDescriptorHoldingChildren {
    public:
-    explicit ScopedProbedPortTaker(size_t limit) {
-        limit_ = limit;
-        ports_.clear();
-        tcpTransportSetListenPortProbedHookForTest(take);
+    ScopedDescriptorHoldingChildren() { ok_ = pipe(pipe_) == 0; }
+    ~ScopedDescriptorHoldingChildren() {
+        close(pipe_[1]);
+        for (pid_t child : children_) (void)waitpid(child, nullptr, 0);
+        close(pipe_[0]);
     }
-    ~ScopedProbedPortTaker() {
-        tcpTransportSetListenPortProbedHookForTest(nullptr);
-        for (int fd : fds_) close(fd);
-        fds_.clear();
+    bool ok() const { return ok_; }
+
+    void forkChild() {
+        const pid_t child = fork();
+        if (child == 0) {
+            // Block until the parent closes the write end of the pipe.
+            close(pipe_[1]);
+            char byte;
+            while (read(pipe_[0], &byte, 1) < 0 && errno == EINTR) {
+            }
+            _exit(0);
+        }
+        if (child > 0) children_.push_back(child);
     }
-    const std::vector<uint16_t>& ports() const { return ports_; }
 
    private:
-    static void take(uint16_t port) noexcept {
-        if (ports_.size() >= limit_) return;
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        addr.sin_port = htons(port);
-        if (fd < 0 || bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
-            if (fd >= 0) close(fd);
-            return;
-        }
-        fds_.push_back(fd);
-        ports_.push_back(port);
-    }
-
-    static inline size_t limit_ = 0;
-    static inline std::vector<int> fds_;
-    static inline std::vector<uint16_t> ports_;
+    int pipe_[2] = {-1, -1};
+    bool ok_ = false;
+    std::vector<pid_t> children_;
 };
 
-TEST(TcpWriteVisibilityTest, InstallPicksAnotherPortWhenProbedPortIsTaken) {
-    ScopedProbedPortTaker taker(1);
-    EngineHandle h;
-    h.init(P2PHANDSHAKE, "127.0.0.1:0", 64 * 1024);
-    ASSERT_TRUE(h.ok);
-    ASSERT_EQ(taker.ports().size(), 1u);
+// Narrows the engine's port range to `count` consecutive ports and holds each
+// of them with a socket that is bound with SO_REUSEADDR and does not listen.
+class ScopedBusyPortRange {
+   public:
+    explicit ScopedBusyPortRange(uint16_t count)
+        : saved_min_(globalConfig().rpc_min_port),
+          saved_max_(globalConfig().rpc_max_port) {
+        // Stay clear of the default range, which other test processes use.
+        for (uint16_t first = 20000; first < 30000; first += count) {
+            if (!holdAll(first, count)) continue;
+            first_ = first;
+            globalConfig().rpc_min_port = first;
+            globalConfig().rpc_max_port = first + count - 1;
+            return;
+        }
+    }
+    ~ScopedBusyPortRange() {
+        closeAll();
+        globalConfig().rpc_min_port = saved_min_;
+        globalConfig().rpc_max_port = saved_max_;
+    }
+    bool ok() const { return !fds_.empty(); }
 
-    auto desc = h.engine->getMetadata()->getSegmentDescByID(h.segment_id);
-    ASSERT_NE(desc, nullptr);
-    EXPECT_NE(desc->tcp_data_port, taker.ports()[0]);
-    // The engine listens on the port it published.
+    // Frees one port of the range and returns it.
+    uint16_t release(size_t index) {
+        close(fds_[index]);
+        fds_[index] = -1;
+        return first_ + index;
+    }
+
+   private:
+    bool holdAll(uint16_t first, uint16_t count) {
+        for (uint16_t i = 0; i < count; ++i) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(first + i);
+            const int one = 1;
+            const int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd >= 0) fds_.push_back(fd);
+            if (fd < 0 ||
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) !=
+                    0 ||
+                bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
+                    0) {
+                closeAll();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void closeAll() {
+        for (int fd : fds_)
+            if (fd >= 0) close(fd);
+        fds_.clear();
+    }
+
+    const uint16_t saved_min_;
+    const uint16_t saved_max_;
+    uint16_t first_ = 0;
+    std::vector<int> fds_;
+};
+}  // namespace
+
+TEST(TcpWriteVisibilityTest, InstallSurvivesForkWhilePublishingSegment) {
+    // install() publishes the segment with a PUT. A child forked during that
+    // PUT keeps every descriptor the engine has open at that point, including
+    // any socket that holds the data port.
+    ScopedDescriptorHoldingChildren children;
+    ASSERT_TRUE(children.ok());
+    LocalHttpMetadataServer metadata_server([&] { children.forkChild(); });
+    ASSERT_TRUE(metadata_server.ok());
+
+    EngineHandle h;
+    h.init(metadata_server.uri(), "127.0.0.2:18062", 64 * 1024);
+    ASSERT_TRUE(h.ok);
     EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, 1)),
               TransferStatusEnum::COMPLETED);
 }
 
-TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryProbedPortIsTaken) {
-    ScopedProbedPortTaker taker(std::numeric_limits<size_t>::max());
-    auto engine = std::make_unique<TransferEngine>(false);
-    ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
-    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
-    EXPECT_EQ(taker.ports().size(), 4u);
+TEST(TcpWriteVisibilityTest, InstallListensOnAFreePortAmongBusyOnes) {
+    ScopedBusyPortRange range(8);
+    ASSERT_TRUE(range.ok());
+    // One port for the RPC listener and one for the data listener.
+    const std::set<uint16_t> free_ports = {range.release(2), range.release(5)};
+
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.1:0", 64 * 1024);
+    ASSERT_TRUE(h.ok);
+    auto desc = h.engine->getMetadata()->getSegmentDescByID(h.segment_id);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_EQ(free_ports.count(desc->tcp_data_port), 1u);
+    EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, 1)),
+              TransferStatusEnum::COMPLETED);
 }
 
-#endif
+TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryPortInRangeIsBusy) {
+    auto engine = std::make_unique<TransferEngine>(false);
+    ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
+    ScopedBusyPortRange range(4);
+    ASSERT_TRUE(range.ok());
+    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+}
