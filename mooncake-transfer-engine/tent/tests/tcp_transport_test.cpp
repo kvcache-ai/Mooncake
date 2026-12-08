@@ -82,15 +82,19 @@ std::shared_ptr<ControlService> makeP2PMetadata() {
     return std::make_shared<ControlService>("p2p", "", nullptr);
 }
 
-std::shared_ptr<ControlService> startUniqueTcpService(uint16_t* port) {
+bool claimUniqueTcpPort(uint16_t port) {
     static std::mutex used_ports_mutex;
     static std::unordered_set<uint16_t> used_ports;
+    std::lock_guard<std::mutex> lock(used_ports_mutex);
+    return used_ports.insert(port).second;
+}
+
+std::shared_ptr<ControlService> startUniqueTcpService(uint16_t* port) {
     for (size_t attempt = 0; attempt < 64; ++attempt) {
         auto service = makeP2PMetadata();
         uint16_t candidate = 0;
         if (!service->start(candidate).ok()) continue;
-        std::lock_guard<std::mutex> lock(used_ports_mutex);
-        if (used_ports.insert(candidate).second) {
+        if (claimUniqueTcpPort(candidate)) {
             *port = candidate;
             return service;
         }
@@ -105,14 +109,38 @@ class LegacyTcpPeer {
    public:
     LegacyTcpPeer(char* target, size_t length)
         : target_(target), length_(length), process_(makeTcpProcessIdentity()) {
-        server_.registerFunction(GetSegmentDesc, [this](const std::string_view&,
-                                                        std::string& response) {
+        for (size_t attempt = 0; attempt < 64; ++attempt) {
+            auto candidate_server = std::make_unique<CoroRpcAgent>();
+            registerHandlers(*candidate_server);
+            uint16_t port = 0;
+            status_ = candidate_server->start(port);
+            if (!status_.ok()) continue;
+            if (claimUniqueTcpPort(port)) {
+                server_ = std::move(candidate_server);
+                address_ = "127.0.0.1:" + std::to_string(port);
+                return;
+            }
+            status_ =
+                Status::RpcServiceError("Failed to bind a unique RPC port");
+        }
+    }
+
+    bool available() const { return status_.ok() && server_ != nullptr; }
+    const std::string& address() const { return address_; }
+    void advertiseV2(bool enabled) { advertise_v2_.store(enabled); }
+    int v1Writes() const { return v1_writes_.load(); }
+    int v1Reads() const { return v1_reads_.load(); }
+
+   private:
+    void registerHandlers(CoroRpcAgent& server) {
+        server.registerFunction(GetSegmentDesc, [this](const std::string_view&,
+                                                       std::string& response) {
             nlohmann::json encoded = segment();
             response = encoded.dump();
         });
-        server_.registerFunction(SendData, [this](
-                                               const std::string_view& request,
-                                               std::string& response) {
+        server.registerFunction(SendData, [this](
+                                              const std::string_view& request,
+                                              std::string& response) {
             if (request.size() < sizeof(XferDataDesc)) {
                 response = "legacy WRITE request is too short";
                 return;
@@ -129,7 +157,7 @@ class LegacyTcpPeer {
             memcpy(target_, request.data() + sizeof(desc), length);
             ++v1_writes_;
         });
-        server_.registerFunction(
+        server.registerFunction(
             RecvData,
             [this](const std::string_view& request, std::string& response) {
                 if (request.size() != sizeof(XferDataDesc)) {
@@ -148,20 +176,8 @@ class LegacyTcpPeer {
                 response.assign(target_, length);
                 ++v1_reads_;
             });
-        uint16_t port = 0;
-        status_ = server_.start(port);
-        if (status_.ok()) {
-            address_ = "127.0.0.1:" + std::to_string(port);
-        }
     }
 
-    bool available() const { return status_.ok(); }
-    const std::string& address() const { return address_; }
-    void advertiseV2(bool enabled) { advertise_v2_.store(enabled); }
-    int v1Writes() const { return v1_writes_.load(); }
-    int v1Reads() const { return v1_reads_.load(); }
-
-   private:
     SegmentDesc segment() const {
         SegmentDesc result;
         result.name = address_;
@@ -185,7 +201,6 @@ class LegacyTcpPeer {
         return result;
     }
 
-    CoroRpcAgent server_;
     char* target_;
     size_t length_;
     TcpProcessIdentity process_;
@@ -194,6 +209,7 @@ class LegacyTcpPeer {
     std::atomic<int> v1_reads_{0};
     Status status_;
     std::string address_;
+    std::unique_ptr<CoroRpcAgent> server_;
 };
 
 TEST(TcpTransportConfigTest, InstallWithoutConfigKeepsStructDefaults) {
@@ -512,10 +528,10 @@ TEST_F(TcpIdentityRpcTest, IdentifiedRpcEnforcesRegistrationPermission) {
 }
 
 TEST(TcpTransportIdentityTest, PublishesAndResolvesRegistrationMetadata) {
-    TcpTransport transport;
-    auto metadata = makeP2PMetadata();
     uint16_t port = 0;
-    ASSERT_TRUE(metadata->start(port).ok());
+    auto metadata = startUniqueTcpService(&port);
+    ASSERT_NE(metadata, nullptr);
+    TcpTransport transport;
     std::string name = "127.0.0.1:" + std::to_string(port);
     ASSERT_TRUE(transport.install(name, metadata, nullptr).ok());
 
