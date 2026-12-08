@@ -1,6 +1,8 @@
 use crate::{Result, StoreError};
 
 const HUGE_2MB: usize = 2 * 1024 * 1024;
+// PMD hugepage size on arm64 kernels with 64K base pages.
+const HUGE_512MB: usize = 512 * 1024 * 1024;
 const HUGE_1GB: usize = 1024 * 1024 * 1024;
 const ENV_USE_HUGEPAGE: &str = "MC_STORE_USE_HUGEPAGE";
 const ENV_HUGEPAGE_SIZE: &str = "MC_STORE_HUGEPAGE_SIZE";
@@ -16,9 +18,9 @@ impl HugePageConfig {
 
     pub fn new(bytes: usize) -> Result<Self> {
         match bytes {
-            HUGE_2MB | HUGE_1GB => Ok(Self { bytes }),
+            HUGE_2MB | HUGE_512MB | HUGE_1GB => Ok(Self { bytes }),
             other => Err(StoreError::Allocator(format!(
-                "unsupported hugepage size {other}; supported values are 2MB and 1GB"
+                "unsupported hugepage size {other}; supported values are 2MB, 512MB and 1GB"
             ))),
         }
     }
@@ -30,6 +32,7 @@ impl HugePageConfig {
     pub fn label(self) -> &'static str {
         match self.bytes {
             HUGE_2MB => "2MB",
+            HUGE_512MB => "512MB",
             HUGE_1GB => "1GB",
             _ => "unknown",
         }
@@ -284,9 +287,10 @@ pub fn parse_hugepage_size(input: &str) -> Result<usize> {
     let normalized = input.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "2m" | "2mb" | "2097152" => Ok(HUGE_2MB),
+        "512m" | "512mb" | "536870912" => Ok(HUGE_512MB),
         "1g" | "1gb" | "1073741824" => Ok(HUGE_1GB),
         other => Err(StoreError::Allocator(format!(
-            "unsupported hugepage size '{other}'; supported values are 2MB and 1GB"
+            "unsupported hugepage size '{other}'; supported values are 2MB, 512MB and 1GB"
         ))),
     }
 }
@@ -345,6 +349,19 @@ mod tests {
             parse_hugepage_size("1073741824").expect("1GB bytes should parse"),
             HUGE_1GB
         );
+    }
+
+    #[test]
+    fn parse_512mb_hugepage_size() {
+        for input in ["512MB", "512m", " 512mb ", "536870912"] {
+            assert_eq!(
+                parse_hugepage_size(input).expect("512MB should parse"),
+                HUGE_512MB
+            );
+        }
+        let config = HugePageConfig::new(HUGE_512MB).expect("512MB should be supported");
+        assert_eq!(config.label(), "512MB");
+        assert_eq!(config.align_up(1), HUGE_512MB);
     }
 
     #[test]

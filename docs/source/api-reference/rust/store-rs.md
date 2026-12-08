@@ -236,7 +236,7 @@ Behavior boundary:
 
 `LocalMemoryConfig` can use reserved HugeTLB pages for local storage and
 scratch memory. The example below selects the 2 MiB pool. Store-RS also
-supports 1 GiB HugeTLB pages.
+supports 512 MiB and 1 GiB HugeTLB pages.
 
 ```rust
 let local_memory = LocalMemoryConfig::new()

@@ -1421,6 +1421,7 @@ fn free_hugepage_region(base: *mut c_void, mapped_len: usize) -> Result<()> {
 fn hugepage_map_flag(hugepage: HugePageConfig) -> i32 {
     match hugepage.bytes() {
         size if size == 2 * 1024 * 1024 => libc::MAP_HUGE_2MB,
+        size if size == 512 * 1024 * 1024 => libc::MAP_HUGE_512MB,
         size if size == 1024 * 1024 * 1024 => libc::MAP_HUGE_1GB,
         _ => 0,
     }
@@ -2936,7 +2937,10 @@ mod tests {
 
             let one_gb =
                 HugePageConfig::new(1024 * 1024 * 1024).expect("1GB hugepage should resolve");
+            let half_gb =
+                HugePageConfig::new(512 * 1024 * 1024).expect("512MB hugepage should resolve");
             assert_eq!(hugepage_map_flag(hugepage), libc::MAP_HUGE_2MB);
+            assert_eq!(hugepage_map_flag(half_gb), libc::MAP_HUGE_512MB);
             assert_eq!(hugepage_map_flag(one_gb), libc::MAP_HUGE_1GB);
             assert!(matches!(
                 free_hugepage_region(std::ptr::dangling_mut::<c_void>(), 4096),

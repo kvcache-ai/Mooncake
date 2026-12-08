@@ -334,7 +334,7 @@ store.register_buffer(ptr, 4096)
 `MooncakeHostMemAllocator` is the Python-side allocator for stable registered buffers.
 
 By default it allocates an ordinary shared `memfd` mapping. To use reserved
-HugeTLB pages, select `2MB` or `1GB` and provision a host pool of that size.
+HugeTLB pages, select `2MB`, `512MB`, or `1GB` and provision a host pool of that size.
 
 ```python
 from mooncake.store import MooncakeHostMemAllocator

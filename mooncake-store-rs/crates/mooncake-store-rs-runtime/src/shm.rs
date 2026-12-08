@@ -783,10 +783,15 @@ mod tests {
     #[test]
     fn explicit_hugetlb_sizes_select_kernel_memfd_flags() {
         let two_mb = HugePageConfig::new(HugePageConfig::DEFAULT_BYTES).expect("2 MiB is valid");
+        let half_gb = HugePageConfig::new(512 * 1024 * 1024).expect("512 MiB is valid");
         let one_gb = HugePageConfig::new(1024 * 1024 * 1024).expect("1 GiB is valid");
         assert_eq!(
             hugepage_memfd_flags(two_mb),
             libc::MFD_HUGETLB | libc::MFD_HUGE_2MB
+        );
+        assert_eq!(
+            hugepage_memfd_flags(half_gb),
+            libc::MFD_HUGETLB | libc::MFD_HUGE_512MB
         );
         assert_eq!(
             hugepage_memfd_flags(one_gb),
