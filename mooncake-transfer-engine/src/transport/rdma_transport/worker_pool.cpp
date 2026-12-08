@@ -1123,6 +1123,22 @@ void WorkerPool::performPostSend(int thread_id) {
     auto &pending_setups = pending_setups_[thread_id];
     std::unordered_map<std::string, SliceList> incoming;
     std::chrono::steady_clock::time_point incoming_cutoff;
+    // Callers hold the peer lifecycle gate. A handshake may retire its object
+    // without removing it from the store; never remove a concurrent
+    // replacement.
+    auto remove_inactive_endpoint =
+        [this](const std::string &path,
+               const std::shared_ptr<RdmaEndPoint> &expected) {
+            auto current = context_.findEndpoint(path);
+            if (!current || current.get() != expected.get() ||
+                (current->active() && !current->retired()))
+                return false;
+#ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
+            adaptive_congestion_control_.retireEndpoint(path, current.get());
+#endif
+            context_.deleteEndpointByPtr(current.get());
+            return true;
+        };
     {
         std::lock_guard<std::mutex> lock(worker_slice_queue_lock_[thread_id]);
         incoming.swap(worker_slice_queue_[thread_id]);
@@ -1152,8 +1168,9 @@ void WorkerPool::performPostSend(int thread_id) {
             setup.result.wait_for(std::chrono::milliseconds(0)) ==
                 std::future_status::ready) {
             const int ret = consumeRpcResult(setup.result);
-            if (ret && !isHandshakeRpcFailure(ret)) {
-                auto gate = context_.lockEndpointLifecycle(it->first);
+            auto gate = context_.lockEndpointLifecycle(it->first);
+            if (!remove_inactive_endpoint(it->first, setup.endpoint) && ret &&
+                !isHandshakeRpcFailure(ret)) {
                 auto current = context_.findEndpoint(it->first);
                 if (current && current.get() == setup.endpoint.get() &&
                     !current->retired()) {
@@ -1314,6 +1331,7 @@ void WorkerPool::performPostSend(int thread_id) {
             const bool endpoint_current =
                 setup_result.endpoint_current &&
                 endpoint.get() == setup.endpoint.get();
+            remove_inactive_endpoint(entry.first, setup.endpoint);
             pending_setups.erase(entry.first);
             if (isHandshakeRpcFailure(setup_result.ret)) {
                 fail_queued();

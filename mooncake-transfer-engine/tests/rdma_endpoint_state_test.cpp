@@ -403,6 +403,7 @@ class InProcessRdmaTransport : public RdmaTransport {
                       const HandShakeDesc &local_desc,
                       HandShakeDesc &peer_desc) override {
         (void)peer_server_name;
+        if (local_desc.ready_ack && ready_ack_error_) return ready_ack_error_;
         if (!local_desc.ready_ack) {
             auto lifecycle_lock = RdmaContextTestPeer::tryLockEndpointLifecycle(
                 *local_context_, local_desc.peer_nic_path);
@@ -455,6 +456,7 @@ class InProcessRdmaTransport : public RdmaTransport {
     std::shared_ptr<Barrier> barrier_;
     bool fail_after_barrier_ = false;
     int failure_code_ = ERR_ENDPOINT;
+    int ready_ack_error_ = 0;
 
    private:
     std::atomic<bool> lifecycle_gate_was_free_{true};
@@ -1331,6 +1333,130 @@ TEST_F(PendingHandshakeTest, IdleFailureDoesNotRetireReplacement) {
     EXPECT_EQ(WorkerPoolTestPeer::railErrors(*peers[0].worker_pool, paths[0]),
               0);
 }
+
+TEST_F(PendingHandshakeTest, FailedReadyAckRetiresCachedEndpointAndReconnects) {
+    const int saved_num_qp = globalConfig().num_qp_per_ep;
+    // All QPs are faked out; doSetupConnection still runs its real state
+    // machine.
+    globalConfig().num_qp_per_ep = 0;
+    peers[0].transport->peer_ = peers[1].transport.get();
+    peers[1].transport->peer_ = peers[0].transport.get();
+    peers[0].transport->fail_after_barrier_ = false;
+    paths[0] = MakeNicPath(peers[1].server_name, peers[1].device_name);
+    installZeroQpEndpoint(peers[0], paths[0]);
+    auto old = peers[0].context->findEndpoint(paths[0]);
+    peers[0].transport->ready_ack_error_ = ERR_SOCKET;
+    release();
+    queue(0);
+    post(0);
+    wait(0);
+    post(0);
+    EXPECT_EQ(slices[0].status, Transport::Slice::FAILED);
+    EXPECT_TRUE(old->retired());
+    EXPECT_EQ(peers[0].context->findEndpoint(paths[0]), nullptr);
+
+    peers[0].transport->ready_ack_error_ = 0;
+    auto fresh = peers[0].context->endpoint(paths[0]);
+    EXPECT_NE(fresh, old);
+    EXPECT_EQ(fresh->setupConnectionsByActive(), 0);
+    EXPECT_TRUE(fresh->readyToSend());
+    globalConfig().num_qp_per_ep = saved_num_qp;
+}
+
+// An admitted RPC can finish after retiring its cached endpoint, regardless
+// of whether its original result is a socket error or a QP/setup error.
+class RetiredHandshakeTest : public PendingHandshakeTest,
+                             public ::testing::WithParamInterface<int> {
+   protected:
+    void SetUp() override {
+        saved_num_qp_ = globalConfig().num_qp_per_ep;
+        globalConfig().num_qp_per_ep = 0;
+        PendingHandshakeTest::SetUp();
+    }
+    void TearDown() override {
+        PendingHandshakeTest::TearDown();
+        globalConfig().num_qp_per_ep = saved_num_qp_;
+    }
+    void startPending(std::promise<int> &result) {
+        WorkerPoolTestPeer::setPendingSetup(
+            *peers[0].worker_pool, paths[0],
+            peers[0].context->findEndpoint(paths[0]), result.get_future());
+        queue(0);
+        slices[0].rdma.max_retry_cnt = 0;
+        post(0);
+        EXPECT_EQ(slices[0].status, Transport::Slice::PENDING);
+    }
+
+   private:
+    int saved_num_qp_ = 0;
+};
+
+TEST_P(RetiredHandshakeTest, CompletedSetupRemovesRetiredEndpoint) {
+    auto old = peers[0].context->findEndpoint(paths[0]);
+    std::promise<int> result;
+    startPending(result);
+    old->beginDestroy();
+    result.set_value(GetParam());
+    post(0);
+
+    EXPECT_TRUE(old->retired());
+    ASSERT_EQ(peers[0].context->findEndpoint(paths[0]), nullptr);
+    EXPECT_EQ(slices[0].status, Transport::Slice::FAILED);
+    EXPECT_EQ(WorkerPoolTestPeer::pendingSetups(*peers[0].worker_pool), 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::railErrors(*peers[0].worker_pool, paths[0]),
+              0);
+
+    // The next lookup must create a fresh object, which can post work without
+    // restarting the context or clearing the whole endpoint cache.
+    auto fresh = peers[0].context->endpoint(paths[0]);
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_NE(fresh, old);
+    EXPECT_FALSE(fresh->retired());
+    RdmaEndPointTestPeer::FakePostSend posting(*fresh, *peers[0].worker_pool);
+    char payload[64]{};
+    queue(0);
+    slices[0].source_addr = payload;
+    slices[0].length = sizeof(payload);
+    post(0);
+    EXPECT_EQ(posting.calls, 1u);
+    EXPECT_EQ(slices[0].status, Transport::Slice::POSTED);
+}
+
+TEST_P(RetiredHandshakeTest, IdleResultRemovesRetiredEndpoint) {
+    auto old = peers[0].context->findEndpoint(paths[0]);
+    std::promise<int> result;
+    WorkerPoolTestPeer::setPendingSetup(*peers[0].worker_pool, paths[0], old,
+                                        result.get_future());
+    old->beginDestroy();
+    result.set_value(GetParam());
+    // No queued slices remain when the completion is collected.
+    post(0);
+    EXPECT_EQ(peers[0].context->findEndpoint(paths[0]), nullptr);
+    EXPECT_EQ(WorkerPoolTestPeer::pendingSetups(*peers[0].worker_pool), 0u);
+    EXPECT_EQ(WorkerPoolTestPeer::railErrors(*peers[0].worker_pool, paths[0]),
+              0);
+}
+
+TEST_P(RetiredHandshakeTest, CompletedSetupPreservesReplacement) {
+    auto old = peers[0].context->findEndpoint(paths[0]);
+    std::promise<int> result;
+    startPending(result);
+    peers[0].context->deleteEndpointByPtr(old.get());
+    installZeroQpEndpoint(peers[0], paths[0]);
+    auto replacement = peers[0].context->findEndpoint(paths[0]);
+    RdmaEndPointTestPeer::setStatus(*replacement, RdmaEndPoint::CONNECTED);
+    result.set_value(GetParam());
+    post(0);
+    EXPECT_EQ(peers[0].context->findEndpoint(paths[0]), replacement);
+    EXPECT_TRUE(replacement->readyToSend());
+    EXPECT_EQ(WorkerPoolTestPeer::railErrors(*peers[0].worker_pool, paths[0]),
+              0);
+}
+
+INSTANTIATE_TEST_SUITE_P(CompletionResults, RetiredHandshakeTest,
+                         ::testing::Values(0, ERR_ENDPOINT,
+                                           ERR_REJECT_HANDSHAKE, ERR_SOCKET,
+                                           ERR_DNS, ERR_MALFORMED_JSON));
 
 TEST_F(PendingHandshakeTest, ZeroTtlAllowsNextHandshakeAfterRpcFailure) {
     release();
