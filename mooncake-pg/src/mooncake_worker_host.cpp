@@ -347,6 +347,12 @@ void MooncakeWorker::putTaskCuda(
               event_end_result.error().message);
     auto event_end = std::move(event_end_result).value();
     PG_ASSERT_OK(event_end.record(enq_stream));
+#if defined(USE_XPU)
+    // On XPU, when the work queued behind the last chunk's gate fails, this
+    // record can fail, which release builds do not check, or the event can
+    // complete without that work. The caller's stream would then go on.
+    checkEnqueueEndEvent(enq_stream.get(), event_end.get());
+#endif
     PG_ASSERT_OK(issue_stream.waitEvent(event_end));
 }
 

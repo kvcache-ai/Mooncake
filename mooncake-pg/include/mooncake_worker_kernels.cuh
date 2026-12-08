@@ -64,6 +64,14 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
 
 void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream);
 
+#if defined(USE_XPU)
+// Intel XPU only, called once the end event after a collective's last chunk
+// is recorded: stops the process if the work queued behind that chunk's gate
+// failed, because the end event would not hold the caller's stream back until
+// that work is done. See mooncake_worker_xpu.cpp.
+void checkEnqueueEndEvent(cudaStream_t stream, cudaEvent_t endEvent);
+#endif
+
 void launchReduceKernel_uint8(uint8_t* dst, const uint8_t* src,
                               size_t numElements, size_t numRanks, int op,
                               bool* activeRanks, cudaStream_t stream);

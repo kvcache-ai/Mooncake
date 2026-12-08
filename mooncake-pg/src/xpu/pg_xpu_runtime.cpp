@@ -318,6 +318,8 @@ std::shared_ptr<const std::atomic<bool>> pgXpuStreamClosing(
     return flag;
 }
 
+bool pgXpuEventRecorded(xpuEvent_t event) { return event && event->recorded; }
+
 void pgXpuLaunchFailed(const char* what, const std::exception& e) {
     logToStderr(std::string(what) +
                 " failed, so the operation cannot complete: " + e.what());
