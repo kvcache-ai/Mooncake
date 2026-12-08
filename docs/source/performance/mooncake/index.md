@@ -11,7 +11,7 @@ This section collects Mooncake performance evaluations and benchmark results for
 | [Store-RS Benchmark Guide](store-rs-benchmark) | Rust-native Mooncake Store | CLI reference for throughput, latency, correctness verification, and soak runs. |
 | [Store-RS Cold-Tier Performance Design](store-rs-cold-tier-performance) | Cold-tier storage | Optimization priorities and profiling guidance for ExtentStore; this page records design direction rather than benchmark results. |
 | [Guide for tebench](tebench) | Transfer Engine | End-to-end bandwidth and latency benchmarking for classic TE and TENT backends across block size, batch size, and concurrency. |
-| [T-Head PPU: ICN path verification](thead-ppu-icn.md) | Native TENT device transfers | ICN counters tracked cross-node reads and writes on a ZW-M890P pair. RDMA failover was not tested. |
+| [T-Head PPU: ICN throughput and RDMA fallback](thead-ppu-icn.md) | Native TENT device transfers | On a ZW-M890P pair, TENT preferred MNNVL and selected RDMA on the first attempt when the same peer buffer advertised only RDMA. |
 
 :::{toctree}
 :maxdepth: 1

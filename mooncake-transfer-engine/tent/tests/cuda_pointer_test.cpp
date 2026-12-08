@@ -59,6 +59,23 @@ class CudaPointerTest : public testing::Test {
 };
 }  // namespace
 
+TEST(CudaPeerMemoryTest, DetectsPeerMemoryProvidersAndHonorsOverride) {
+    std::string dir = testing::TempDir() + "/tent-peermem-XXXXXX";
+    ASSERT_NE(mkdtemp(dir.data()), nullptr);
+    const std::filesystem::path modules(dir);
+    EXPECT_FALSE(useCudaPeerMemoryModule(modules, nullptr));
+    EXPECT_TRUE(useCudaPeerMemoryModule(modules, "1"));
+    for (const auto* name :
+         {"nvidia_peermem", "nv_peer_mem", "alixpu_peermem"}) {
+        SCOPED_TRACE(name);
+        EXPECT_TRUE(std::filesystem::create_directory(modules / name));
+        EXPECT_TRUE(useCudaPeerMemoryModule(modules, nullptr));
+        EXPECT_FALSE(useCudaPeerMemoryModule(modules, "0"));
+        EXPECT_TRUE(std::filesystem::remove(modules / name));
+    }
+    EXPECT_TRUE(std::filesystem::remove(modules));
+}
+
 extern "C" {
 CUresult __wrap_cuInit(unsigned int) {
     if (std::getenv("TENT_TEST_CUDA_NO_DEVICE")) return CUDA_ERROR_NO_DEVICE;
