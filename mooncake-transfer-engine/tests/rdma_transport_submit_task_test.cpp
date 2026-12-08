@@ -777,4 +777,109 @@ TEST_F(SubmitTransferTaskTest, WriteAcrossPeerMrsSelectsEachSliceByItsGpu) {
               lkeyForDevice(local_device_id_));
 }
 
+TEST(SmallSliceListTest, InlineToOverflowAndMoveSemantics) {
+    Transport::TransferTask::SmallSliceList list;
+    EXPECT_TRUE(list.empty());
+    EXPECT_EQ(list.size(), 0u);
+    EXPECT_THROW(list.at(0), std::out_of_range);
+
+    auto *s0 = reinterpret_cast<Transport::Slice *>(0x1000);
+    auto *s1 = reinterpret_cast<Transport::Slice *>(0x2000);
+    auto *s2 = reinterpret_cast<Transport::Slice *>(0x3000);
+
+    list.push_back(s0);
+    ASSERT_EQ(list.size(), 1u);
+    EXPECT_FALSE(list.empty());
+    EXPECT_EQ(list[0], s0);
+    EXPECT_EQ(list.at(0), s0);
+    EXPECT_EQ(list.front(), s0);
+    EXPECT_EQ(list.back(), s0);
+    EXPECT_THROW(list.at(1), std::out_of_range);
+
+    // Move while inline.
+    Transport::TransferTask::SmallSliceList moved_inline(std::move(list));
+    EXPECT_TRUE(list.empty());
+    ASSERT_EQ(moved_inline.size(), 1u);
+    EXPECT_EQ(moved_inline[0], s0);
+
+    // Spill to overflow vector.
+    moved_inline.push_back(s1);
+    moved_inline.push_back(s2);
+    ASSERT_EQ(moved_inline.size(), 3u);
+    EXPECT_EQ(moved_inline.at(0), s0);
+    EXPECT_EQ(moved_inline.at(1), s1);
+    EXPECT_EQ(moved_inline.at(2), s2);
+    EXPECT_EQ(moved_inline.front(), s0);
+    EXPECT_EQ(moved_inline.back(), s2);
+
+    // Move while in overflow.
+    Transport::TransferTask::SmallSliceList moved_overflow;
+    moved_overflow = std::move(moved_inline);
+    EXPECT_TRUE(moved_inline.empty());
+    ASSERT_EQ(moved_overflow.size(), 3u);
+    EXPECT_EQ(moved_overflow[2], s2);
+
+    // Clear and reuse inline slot cleanly.
+    moved_overflow.clear();
+    EXPECT_TRUE(moved_overflow.empty());
+    moved_overflow.push_back(s1);
+    ASSERT_EQ(moved_overflow.size(), 1u);
+    EXPECT_EQ(moved_overflow[0], s1);
+}
+
+TEST(ThreadLocalSliceCacheTest, GrowsFifoBeyondInitialCapacity) {
+    Transport::ThreadLocalSliceCache cache;
+    // Advance tail_ > 0 first so growth exercises the ring wrap-around path.
+    constexpr size_t kPrime = 1000;
+    std::vector<Transport::Slice *> primed;
+    primed.reserve(kPrime);
+    for (size_t i = 0; i < kPrime; ++i) primed.push_back(cache.allocate());
+    for (auto *s : primed) cache.deallocate(s);
+    for (size_t i = 0; i < kPrime; ++i) {
+        auto *s = cache.allocate();
+        ASSERT_EQ(s, primed[i]);
+    }
+    for (auto *s : primed) cache.deallocate(s);
+
+    constexpr size_t kExtra =
+        Transport::ThreadLocalSliceCache::kInitialSliceCapacity + 512;
+    std::vector<Transport::Slice *> extra;
+    extra.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) extra.push_back(cache.allocate());
+    // Ring now has kPrime drained and kExtra allocated; deallocate all to grow.
+    for (auto *s : extra) cache.deallocate(s);
+
+    // Strict FIFO reuse across the wrapped growth boundary.
+    std::vector<Transport::Slice *> reused;
+    reused.reserve(kExtra);
+    for (size_t i = 0; i < kExtra; ++i) {
+        auto *s = cache.allocate();
+        EXPECT_TRUE(s->from_cache);
+        EXPECT_EQ(s, extra[i]);
+        reused.push_back(s);
+    }
+    for (auto *s : reused) cache.deallocate(s);
+}
+
+TEST_F(SubmitTransferTaskTest, ZeroLengthTaskSealsAndPublishesCompletion) {
+    Transport::BatchDesc batch{};
+    batch.id = reinterpret_cast<Transport::BatchID>(&batch);
+    batch.batch_size = 1;
+    batch.task_list.resize(1);
+    auto request = makeRequest(Transport::TransferRequest::WRITE, kBufferAddr,
+                               0, kBufferAddr);
+    auto &task = batch.task_list[0];
+    task.batch_id = batch.id;
+    task.request = &request;
+
+    auto status = transport_->submitTransferTask({&task});
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(task.slice_count, 0u);
+    EXPECT_NE(__atomic_load_n(&task.completion_state, __ATOMIC_ACQUIRE) &
+                  Transport::Slice::kCompletionSealBit,
+              0u);
+    EXPECT_TRUE(__atomic_load_n(&task.completion_published, __ATOMIC_ACQUIRE));
+    EXPECT_EQ(batch.finished_task_count.load(std::memory_order_acquire), 1u);
+}
+
 }  // namespace

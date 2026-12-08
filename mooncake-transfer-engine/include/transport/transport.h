@@ -26,6 +26,8 @@
 #include <memory>
 #include <queue>
 #include <string>
+#include <algorithm>
+#include <stdexcept>
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -215,7 +217,7 @@ class Transport {
         using mr_key_t = uint32_t;
 #endif
         std::vector<mr_key_t> dest_rkeys;
-        bool from_cache;
+        bool from_cache = false;
 
         // Optional resource cleanup invoked exactly once before the slice is
         // deleted or returned to the thread-local cache. The callback must not
@@ -489,28 +491,26 @@ class Transport {
 
     struct ThreadLocalSliceCache {
         ThreadLocalSliceCache() : head_(0), tail_(0) {
-            lazy_delete_slices_.resize(kLazyDeleteSliceCapacity);
+            lazy_delete_slices_.resize(kInitialSliceCapacity);
         }
 
         ~ThreadLocalSliceCache() {
-            for (uint64_t i = tail_; i != head_; i++) {
-                auto slice = lazy_delete_slices_[i % kLazyDeleteSliceCapacity];
-                delete slice;
+            const size_t mask = lazy_delete_slices_.size() - 1;
+            for (uint64_t i = tail_; i != head_; ++i) {
+                delete lazy_delete_slices_[i & mask];
             }
         }
 
         Slice *allocate() {
-            Slice *slice;
-
-            if (head_ - tail_ == 0) {
-                slice = new Slice();
+            if (head_ == tail_) {
+                Slice *slice = new Slice();
                 slice->from_cache = false;
-            } else {
-                slice = lazy_delete_slices_[tail_ % kLazyDeleteSliceCapacity];
-                tail_++;
-                slice->from_cache = true;
+                return slice;
             }
-
+            const size_t mask = lazy_delete_slices_.size() - 1;
+            Slice *slice = lazy_delete_slices_[tail_ & mask];
+            ++tail_;
+            slice->from_cache = true;
             return slice;
         }
 
@@ -533,17 +533,43 @@ class Transport {
                     false, std::memory_order_relaxed);
 #endif
 
-            if (head_ - tail_ == kLazyDeleteSliceCapacity) {
-                delete slice;
-                return;
+            const size_t count = static_cast<size_t>(head_ - tail_);
+            if (count == lazy_delete_slices_.size()) {
+                if (count >= kLazyDeleteSliceCapacity || !grow()) {
+                    delete slice;
+                    return;
+                }
             }
-            lazy_delete_slices_[head_ % kLazyDeleteSliceCapacity] = slice;
-            head_++;
+            const size_t mask = lazy_delete_slices_.size() - 1;
+            lazy_delete_slices_[head_ & mask] = slice;
+            ++head_;
         }
 
-        const static size_t kLazyDeleteSliceCapacity = 4096;
+        static constexpr size_t kInitialSliceCapacity = 4096;
+        static constexpr size_t kLazyDeleteSliceCapacity = 65536;
         std::vector<Slice *> lazy_delete_slices_;
         uint64_t head_, tail_;
+
+       private:
+        bool grow() noexcept {
+            const size_t old_cap = lazy_delete_slices_.size();
+            const size_t new_cap =
+                std::min(old_cap * 2, kLazyDeleteSliceCapacity);
+            try {
+                std::vector<Slice *> next(new_cap);
+                const size_t old_mask = old_cap - 1;
+                const size_t count = static_cast<size_t>(head_ - tail_);
+                for (size_t i = 0; i < count; ++i) {
+                    next[i] = lazy_delete_slices_[(tail_ + i) & old_mask];
+                }
+                lazy_delete_slices_.swap(next);
+                tail_ = 0;
+                head_ = count;
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
     };
 
     struct TransferTask {
@@ -604,10 +630,97 @@ class Transport {
         const TransferRequest *request = nullptr;
 #endif
         size_t request_count = 1;
+        // Inline single-slice storage avoids a per-task heap allocation for
+        // the common single-slice request path while keeping std::vector API.
+        class SmallSliceList {
+           public:
+            SmallSliceList() = default;
+            SmallSliceList(const SmallSliceList &other) = default;
+            SmallSliceList &operator=(const SmallSliceList &other) = default;
+            SmallSliceList(SmallSliceList &&other) noexcept
+                : inline_slice_(other.inline_slice_),
+                  size_(other.size_),
+                  overflow_(std::move(other.overflow_)) {
+                other.inline_slice_ = nullptr;
+                other.size_ = 0;
+            }
+            SmallSliceList &operator=(SmallSliceList &&other) noexcept {
+                if (this != &other) {
+                    inline_slice_ = other.inline_slice_;
+                    size_ = other.size_;
+                    overflow_ = std::move(other.overflow_);
+                    other.inline_slice_ = nullptr;
+                    other.size_ = 0;
+                }
+                return *this;
+            }
+
+            void push_back(Slice *slice) {
+                if (size_ == 0) {
+                    inline_slice_ = slice;
+                    size_ = 1;
+                } else if (size_ == 1) {
+                    overflow_.reserve(4);
+                    overflow_.push_back(inline_slice_);
+                    overflow_.push_back(slice);
+                    size_ = 2;
+                } else {
+                    overflow_.push_back(slice);
+                    ++size_;
+                }
+            }
+
+            size_t size() const noexcept { return size_; }
+            bool empty() const noexcept { return size_ == 0; }
+
+            Slice **data() noexcept {
+                return size_ <= 1 ? &inline_slice_ : overflow_.data();
+            }
+            Slice *const *data() const noexcept {
+                return size_ <= 1 ? &inline_slice_ : overflow_.data();
+            }
+
+            Slice *&operator[](size_t idx) noexcept { return data()[idx]; }
+            Slice *const &operator[](size_t idx) const noexcept {
+                return data()[idx];
+            }
+            Slice *&at(size_t idx) {
+                if (idx >= size_) throw std::out_of_range("SmallSliceList::at");
+                return data()[idx];
+            }
+            Slice *const &at(size_t idx) const {
+                if (idx >= size_) throw std::out_of_range("SmallSliceList::at");
+                return data()[idx];
+            }
+            void reserve(size_t n) {
+                if (n > 1) overflow_.reserve(n);
+            }
+            Slice *&front() noexcept { return data()[0]; }
+            Slice *const &front() const noexcept { return data()[0]; }
+            Slice *&back() noexcept { return data()[size_ - 1]; }
+            Slice *const &back() const noexcept { return data()[size_ - 1]; }
+
+            Slice **begin() noexcept { return data(); }
+            Slice **end() noexcept { return data() + size_; }
+            Slice *const *begin() const noexcept { return data(); }
+            Slice *const *end() const noexcept { return data() + size_; }
+
+            void clear() noexcept {
+                inline_slice_ = nullptr;
+                size_ = 0;
+                overflow_.clear();
+            }
+
+           private:
+            Slice *inline_slice_ = nullptr;
+            size_t size_ = 0;
+            std::vector<Slice *> overflow_;
+        };
+
         // record the slice list for freeing objects
-        std::vector<Slice *> slice_list;
+        SmallSliceList slice_list;
         ~TransferTask() {
-            for (auto &slice : slice_list)
+            for (auto *slice : slice_list)
                 Transport::getSliceCache().deallocate(slice);
         }
     };
@@ -803,6 +916,10 @@ class Transport {
     // tasks, submits, then seals each task after submitTransferTask() has
     // finished constructing its slices.
     virtual bool supportsBatchCompletionCounter() const { return false; }
+
+    // True when submitTransferTask() seals every submitted task itself before
+    // returning, allowing MultiTransport to skip per-task unseal/seal passes.
+    virtual bool sealsTasksDuringSubmit() const { return false; }
 
     /// @brief Get the status of a submitted transfer. This function shall not
     /// be called again after completion.

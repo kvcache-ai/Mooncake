@@ -652,34 +652,48 @@ Status MultiTransport::submitTransfer(
     task_list.reserve(task_list.size() + entries.size());
     std::unordered_map<Transport*, std::vector<Transport::TransferTask*> >
         submit_tasks;
+    Transport* last_transport = nullptr;
+    std::vector<Transport::TransferTask*>* last_transport_tasks = nullptr;
+    bool last_needs_unseal = false;
+    bool last_seals_during_submit = false;
     if (task_sizes) task_sizes->reserve(entries.size());
     for (size_t i = 0; i < entries.size();) {
+        Transport* transport = transports[i];
+        if (transport != last_transport) {
+            last_transport = transport;
+            last_seals_during_submit = transport->sealsTasksDuringSubmit();
+            last_needs_unseal = transport->supportsBatchCompletionCounter() &&
+                                !last_seals_during_submit;
+            auto& vec = submit_tasks[transport];
+            if (vec.empty()) vec.reserve(entries.size() - i);
+            last_transport_tasks = &vec;
+        }
         size_t count = 1;
         const auto group_id = entries[i].task_group_id;
         if (task_sizes && group_id != TransferRequest::kNoTaskGroup &&
-            transports[i]->supportsGroupedScatter()) {
+            transport->supportsGroupedScatter()) {
             while (i + count < entries.size() &&
                    entries[i + count].task_group_id == group_id &&
                    entries[i + count].opcode == entries[i].opcode &&
-                   transports[i + count] == transports[i])
+                   transports[i + count] == transport)
                 ++count;
         }
         auto& task = task_list.emplace_back();
         task.batch_id = batch_id;
-        task.transport_ = transports[i];
+        task.transport_ = transport;
 #ifdef USE_ASCEND_HETEROGENEOUS
         task.request = const_cast<Transport::TransferRequest*>(&entries[i]);
 #else
         task.request = &entries[i];
 #endif
         task.request_count = count;
-        if (transports[i]->supportsBatchCompletionCounter())
-            Transport::Slice::unsealTaskSubmission(&task);
+        if (last_needs_unseal) Transport::Slice::unsealTaskSubmission(&task);
 #ifdef USE_EVENT_DRIVEN_COMPLETION
-        if (count > 1) Transport::Slice::unsealTaskSubmission(&task);
+        if (count > 1 && !last_seals_during_submit)
+            Transport::Slice::unsealTaskSubmission(&task);
 #endif
         recordTaskStart(task, entries[i]);
-        submit_tasks[transports[i]].push_back(&task);
+        last_transport_tasks->push_back(&task);
         if (task_sizes) task_sizes->push_back(count);
         i += count;
     }
@@ -694,10 +708,13 @@ Status MultiTransport::submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        for (auto* task : entry.second) {
-            if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
-                 Transport::Slice::kCompletionSealBit) == 0)
-                Transport::Slice::sealTaskSubmission(task);
+        if (!entry.first->sealsTasksDuringSubmit() || !status.ok()) {
+            for (auto* task : entry.second) {
+                if ((__atomic_load_n(&task->completion_state,
+                                     __ATOMIC_RELAXED) &
+                     Transport::Slice::kCompletionSealBit) == 0)
+                    Transport::Slice::sealTaskSubmission(task);
+            }
         }
         if (!status.ok()) {
             batch_desc.counter_eligible = false;
@@ -789,7 +806,8 @@ Status MultiTransport::mp_submitTransfer(
 #else
         task.request = &request;
 #endif
-        if (transport->supportsBatchCompletionCounter())
+        if (transport->supportsBatchCompletionCounter() &&
+            !transport->sealsTasksDuringSubmit())
             Transport::Slice::unsealTaskSubmission(&task);
         recordTaskStart(task, request);
         submit_tasks[transport].push_back(&task);
@@ -797,10 +815,13 @@ Status MultiTransport::mp_submitTransfer(
     Status overall_status = Status::OK();
     for (auto& entry : submit_tasks) {
         auto status = entry.first->submitTransferTask(entry.second);
-        for (auto* task : entry.second) {
-            if ((__atomic_load_n(&task->completion_state, __ATOMIC_RELAXED) &
-                 Transport::Slice::kCompletionSealBit) == 0)
-                Transport::Slice::sealTaskSubmission(task);
+        if (!entry.first->sealsTasksDuringSubmit() || !status.ok()) {
+            for (auto* task : entry.second) {
+                if ((__atomic_load_n(&task->completion_state,
+                                     __ATOMIC_RELAXED) &
+                     Transport::Slice::kCompletionSealBit) == 0)
+                    Transport::Slice::sealTaskSubmission(task);
+            }
         }
         if (!status.ok()) {
             // LOG(ERROR) << "Failed to submit transfer task to "
