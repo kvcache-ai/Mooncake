@@ -359,6 +359,7 @@ The same hugepage knobs are also accepted by `MooncakeDistributedStore.setup(...
 Supported hugepage sizes:
 
 - `2MB`
+- `512MB`
 - `1GB`
 
 Related environment variables:
