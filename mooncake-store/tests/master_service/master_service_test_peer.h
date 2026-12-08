@@ -1,6 +1,10 @@
 #pragma once
 
+#include <chrono>
+#include <shared_mutex>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "client_session/client_session_registry_test_peer.h"
 #include "master_service.h"
@@ -65,6 +69,32 @@ class MasterServiceTestPeer {
 
     void RunNoFBatchEvictForTesting(double evict_ratio_target,
                                     double evict_ratio_lowerbound);
+
+    // The expiry sweep of every namespace and of the replicas whose release
+    // was deferred, as of `now`, as an eviction round runs it.
+    void DiscardExpiredForTesting(std::chrono::system_clock::time_point now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        service_.VisitNamespaces([&](const TenantId&, metadata::Namespace& ns) {
+            service_.DiscardExpiredProcessingReplicas(ns, now);
+        });
+        service_.ReleaseExpiredDiscardedReplicas(now);
+    }
+    // The keys `tenant_id`'s eviction index has due at `now`, in the order a
+    // walk meets them.
+    std::vector<std::string> DueEvictionKeysForTesting(
+        const TenantId& tenant_id, std::chrono::system_clock::time_point now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        std::vector<std::string> keys;
+        const metadata::Namespace* ns = service_.namespaces_.Lookup(tenant_id);
+        if (ns == nullptr) {
+            return keys;
+        }
+        const auto cursor = ns->eviction_index().Scan(now);
+        while (const auto entry = cursor->Next()) {
+            keys.insert(keys.end(), entry->keys.begin(), entry->keys.end());
+        }
+        return keys;
+    }
 
     void RunDfsEvictionForTesting();
 
@@ -214,6 +244,27 @@ class MasterServiceTestPeer {
         return service.eviction_thread_;
     }
 
+    static void StopEvictionForTesting(MasterService& service) {
+        service.eviction_running_.store(false, std::memory_order_relaxed);
+        if (service.eviction_thread_.joinable()) {
+            service.eviction_thread_.join();
+        }
+    }
+
+    static void StartEvictionForTesting(MasterService& service) {
+        if (service.eviction_thread_.joinable()) {
+            return;
+        }
+        service.eviction_running_.store(true, std::memory_order_relaxed);
+        service.eviction_thread_ =
+            std::thread(&MasterService::EvictionThreadFunc, &service);
+    }
+
+    static size_t DfsBucketRecoveryWaiters(const MasterService& service) {
+        return service.dfs_bucket_recovery_waiters_.load(
+            std::memory_order_relaxed);
+    }
+
     static auto& LocalSsdManager(MasterService& service) {
         return service.local_ssd_manager_;
     }
@@ -247,6 +298,11 @@ class MasterServiceTestPeer {
             service.namespaces_.Lookup(object_id.tenant_id);
         return ns == nullptr ? std::nullopt
                              : ns->objects.Write(object_id.user_key);
+    }
+
+    void EraseMetadata(metadata::Namespace& ns,
+                       const route::WriteGuard& guard) {
+        service_.EraseMetadata(ns, guard);
     }
 
     static auto& NeedMemEviction(MasterService& service) {
@@ -350,6 +406,22 @@ class MasterServiceTestPeer {
     static const auto& TaskManager(const MasterService& service) {
         return service.task_manager_;
     }
+
+    static void StopDrainDispatchForTesting(MasterService& service) {
+        service.job_dispatch_running_ = false;
+        service.job_dispatch_thread_.join();
+    }
+
+    static void RunDrainRoundForTesting(MasterService& service) {
+        service.ProcessDrainJobs();
+    }
+
+    static void TriggerDrainJobTimeoutForTesting(MasterService& service,
+                                                 const UUID& job_id);
+
+    static void RescheduleDrainJobDeadlineForTesting(
+        MasterService& service, const UUID& job_id,
+        std::chrono::steady_clock::time_point deadline);
 
     static std::unique_lock<std::mutex> LockDrainJobForTesting(
         MasterService& service, const UUID& job_id) {
@@ -458,6 +530,16 @@ class MasterServiceTestPeer {
         }
     }
 
+    uint64_t ReleaseExpiredDiscardedReplicas(
+        const std::chrono::system_clock::time_point& now) {
+        std::shared_lock<std::shared_mutex> lock(service_.master_state_mutex_);
+        return service_.ReleaseExpiredDiscardedReplicas(now);
+    }
+
+    bool SetPutStartTimeForTesting(
+        const TenantId& tenant_id, const std::string& key,
+        std::chrono::system_clock::time_point put_start_time);
+
     uint32_t DynamicReplicationAdmissionMinHits() const {
         return service_.dynamic_replication_.AdmissionMinHits();
     }
@@ -480,11 +562,11 @@ class MasterServiceTestPeer {
     }
 
     size_t EraseReplicasWithCacheTotalAccounting(
-        ObjectMetadata& metadata,
+        MetadataAccessorRW& accessor,
         const std::function<bool(const Replica&)>& pred_fn,
         std::vector<ReplicaID>* erased_replica_ids = nullptr) {
         return service_.EraseReplicasWithCacheTotalAccounting(
-            metadata, pred_fn, erased_replica_ids);
+            accessor, pred_fn, erased_replica_ids);
     }
 
     NamespaceEvictionResult EvictNamespaceMemory(const TenantId& tenant_id,
@@ -571,6 +653,13 @@ class MasterServiceTestPeer {
                                                bool record_candidate = true) {
         return service_.TryPushPromotionQueue(object_id, record_candidate);
     }
+
+    // Drives ReMountSegment's Phase 1 (shared prepare), Phase 2 (lock-free
+    // import), optional callback, and Phase 3 (exclusive commit) synchronously
+    // so tests can deterministically interleave work between import and commit.
+    tl::expected<void, ErrorCode> RunTwoPhaseRemountForTesting(
+        const std::vector<Segment>& segments, const UUID& client_id,
+        const std::function<void()>& after_import_before_commit);
 
    private:
     MasterService& service_;
