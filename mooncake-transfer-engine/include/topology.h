@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -57,6 +58,24 @@ struct TopologyEntry {
         return matrix;
     }
 };
+
+struct CudaHcaCandidate {
+    std::string name;
+    std::string pci_root;
+    int pci_distance = -1;
+    bool same_numa = false;
+};
+
+// Select preferred_hca / avail_hca for one GPU. Same-NUMA HCAs take priority
+// when any exist. When `gpu_pci_root` is non-empty and every candidate HCA has
+// a non-empty PCI root different from `gpu_pci_root`, prefer candidate HCAs
+// whose Data Direct root matches `gpu_pci_root` before falling back to minimum
+// `pci_distance`.
+TopologyEntry buildCudaTopologyEntry(
+    const std::string &gpu_name, const std::string &gpu_pci_root,
+    const std::vector<CudaHcaCandidate> &all_hca,
+    const std::function<const std::map<std::string, std::string> &()>
+        &get_data_direct_roots = {});
 
 using TopologyMatrix =
     std::unordered_map<std::string /* storage type */, TopologyEntry>;

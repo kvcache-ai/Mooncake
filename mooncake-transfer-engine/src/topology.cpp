@@ -19,6 +19,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -590,6 +591,59 @@ static std::vector<TopologyEntry> discoverCpuTopology(
     return topology;
 }
 
+TopologyEntry buildCudaTopologyEntry(
+    const std::string &gpu_name, const std::string &gpu_pci_root,
+    const std::vector<CudaHcaCandidate> &all_hca,
+    const std::function<const std::map<std::string, std::string> &()>
+        &get_data_direct_roots) {
+    std::vector<const CudaHcaCandidate *> candidates;
+    for (const auto &hca : all_hca) {
+        if (hca.same_numa) candidates.push_back(&hca);
+    }
+    if (candidates.empty()) {
+        for (const auto &hca : all_hca) candidates.push_back(&hca);
+    }
+
+    std::vector<std::string> selected_hcas;
+    if (!gpu_pci_root.empty() && !candidates.empty() && get_data_direct_roots &&
+        std::all_of(candidates.begin(), candidates.end(),
+                    [&](const CudaHcaCandidate *hca) {
+                        return !hca->pci_root.empty() &&
+                               hca->pci_root != gpu_pci_root;
+                    })) {
+        const auto &dd_roots = get_data_direct_roots();
+        for (const auto *hca : candidates) {
+            auto it = dd_roots.find(hca->name);
+            if (it != dd_roots.end() && it->second == gpu_pci_root)
+                selected_hcas.push_back(hca->name);
+        }
+    }
+    if (selected_hcas.empty()) {
+        int min_distance = INT_MAX;
+        for (const auto *hca : candidates) {
+            if (hca->pci_distance < 0) continue;
+            if (hca->pci_distance < min_distance) {
+                min_distance = hca->pci_distance;
+                selected_hcas = {hca->name};
+            } else if (hca->pci_distance == min_distance) {
+                selected_hcas.push_back(hca->name);
+            }
+        }
+    }
+
+    TopologyEntry entry;
+    entry.name = gpu_name;
+    for (const auto &hca : all_hca) {
+        if (std::find(selected_hcas.begin(), selected_hcas.end(), hca.name) !=
+            selected_hcas.end()) {
+            entry.preferred_hca.push_back(hca.name);
+        } else {
+            entry.avail_hca.push_back(hca.name);
+        }
+    }
+    return entry;
+}
+
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_HIP) ||  \
     defined(USE_MLU) || defined(USE_MACA) || defined(USE_HYGON) || \
     defined(USE_COREX) || defined(USE_SUPA) || defined(USE_ENFLAME)
@@ -642,6 +696,7 @@ static std::vector<TopologyEntry> discoverCudaTopology(
     if (cudaGetDeviceCount(&device_count) != cudaSuccess) {
         device_count = 0;
     }
+    std::vector<std::string> hca_pci_roots;
 #if defined(USE_CUDA) && !defined(USE_CXI)
     // With MC_RDMA_DATA_DIRECT_PAIRING a GPU's memory is registered (and so
     // transferred) only through the NICs whose Data Direct function sits on
@@ -653,6 +708,17 @@ static std::vector<TopologyEntry> discoverCudaTopology(
     const bool pair_data_direct = globalConfig().rdma_data_direct &&
                                   globalConfig().rdma_data_direct_pairing;
     std::map<std::string, std::string> data_direct_roots;
+    std::optional<std::map<std::string, std::string>> lazy_dd_roots;
+    const auto get_data_direct_roots =
+        [&]() -> const std::map<std::string, std::string> & {
+        if (!lazy_dd_roots) {
+            std::vector<std::string> names;
+            for (const auto &hca : all_hca) names.push_back(hca.name);
+            lazy_dd_roots = names.empty() ? std::map<std::string, std::string>{}
+                                          : dataDirectRootsByDevice(names);
+        }
+        return *lazy_dd_roots;
+    };
     if (pair_data_direct) {
         std::vector<std::string> names;
         for (const auto &hca : all_hca) names.push_back(hca.name);
@@ -667,6 +733,9 @@ static std::vector<TopologyEntry> discoverCudaTopology(
             }
         }
     }
+#else
+    const std::function<const std::map<std::string, std::string> &()>
+        get_data_direct_roots;
 #endif
     for (int i = 0; i < device_count; i++) {
         char pci_bus_id[20];
@@ -676,11 +745,9 @@ static std::vector<TopologyEntry> discoverCudaTopology(
         }
         for (char *ch = pci_bus_id; (*ch = to_lower(*ch)); ch++);
 
-        std::vector<std::string> preferred_hca;
-        std::vector<std::string> avail_hca;
-
 #if defined(USE_CUDA) && !defined(USE_CXI)
         if (pair_data_direct) {
+            std::vector<std::string> preferred_hca;
             const std::string gpu_root = pciSysfsRoot(pci_bus_id);
             for (const auto &hca : all_hca) {
                 auto it = data_direct_roots.find(hca.name);
@@ -711,45 +778,37 @@ static std::vector<TopologyEntry> discoverCudaTopology(
         }
 #endif
 
-        // Find HCAs with minimum distance in one pass.
-        int min_distance = INT_MAX;
-        std::vector<std::string> min_distance_hcas;
-
-        std::vector<InfinibandDevice> same_numa_hca;
-        for (const auto &hca : all_hca) {
-            if (isSameNumaNode(hca.pci_bus_id.c_str(), pci_bus_id)) {
-                same_numa_hca.push_back(hca);
-            }
+        std::string gpu_root;
+#if defined(USE_CUDA) && !defined(USE_CXI)
+        if (hca_pci_roots.empty() && !all_hca.empty()) {
+            hca_pci_roots.reserve(all_hca.size());
+            for (const auto &hca : all_hca)
+                hca_pci_roots.push_back(pciSysfsRoot(hca.pci_bus_id));
         }
-        const auto &candidate_preferred_hca =
-            same_numa_hca.empty() ? all_hca : same_numa_hca;
+        gpu_root = pciSysfsRoot(pci_bus_id);
+#endif
 
-        for (const auto &hca : candidate_preferred_hca) {
-            int distance = getPciDistance(hca.pci_bus_id.c_str(), pci_bus_id);
-            if (distance >= 0) {
-                if (distance < min_distance) {
-                    min_distance = distance;
-                    min_distance_hcas.clear();
-                    min_distance_hcas.push_back(hca.name);
-                } else if (distance == min_distance) {
-                    min_distance_hcas.push_back(hca.name);
-                }
-            }
+        std::vector<CudaHcaCandidate> candidates;
+        candidates.reserve(all_hca.size());
+        bool has_same_numa = false;
+        for (size_t j = 0; j < all_hca.size(); ++j) {
+            const bool same_numa =
+                isSameNumaNode(all_hca[j].pci_bus_id.c_str(), pci_bus_id);
+            has_same_numa |= same_numa;
+            candidates.push_back(CudaHcaCandidate{
+                .name = all_hca[j].name,
+                .pci_root = j < hca_pci_roots.size() ? hca_pci_roots[j] : "",
+                .same_numa = same_numa});
         }
-
-        // Add HCAs with minimum distance to preferred_hca, others to avail_hca
-        for (const auto &hca : all_hca) {
-            if (std::find(min_distance_hcas.begin(), min_distance_hcas.end(),
-                          hca.name) != min_distance_hcas.end()) {
-                preferred_hca.push_back(hca.name);
-            } else {
-                avail_hca.push_back(hca.name);
+        for (size_t j = 0; j < all_hca.size(); ++j) {
+            if (!has_same_numa || candidates[j].same_numa) {
+                candidates[j].pci_distance =
+                    getPciDistance(all_hca[j].pci_bus_id.c_str(), pci_bus_id);
             }
         }
         topology.push_back(
-            TopologyEntry{.name = GPU_PREFIX + std::to_string(i),
-                          .preferred_hca = std::move(preferred_hca),
-                          .avail_hca = std::move(avail_hca)});
+            buildCudaTopologyEntry(GPU_PREFIX + std::to_string(i), gpu_root,
+                                   candidates, get_data_direct_roots));
     }
     return topology;
 }
