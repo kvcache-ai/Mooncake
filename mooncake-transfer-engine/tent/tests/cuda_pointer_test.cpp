@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <utility>
 
 using namespace mooncake::tent;
 
@@ -38,7 +39,7 @@ struct Attributes {
 };
 std::map<CUdeviceptr, Attributes> pointers;
 int copies, frees, host_frees, numa_probes, stream_creates;
-bool fail_copy;
+bool fail_copy, fail_next_stream_create;
 bool fail_set_device, fail_free;
 bool fail_restore_context;
 CUcontext current_context;
@@ -50,7 +51,7 @@ class CudaPointerTest : public testing::Test {
     void SetUp() override {
         pointers.clear();
         copies = frees = host_frees = numa_probes = stream_creates = 0;
-        fail_copy = false;
+        fail_copy = fail_next_stream_create = false;
         fail_set_device = fail_free = false;
         fail_restore_context = false;
         current_context = reinterpret_cast<CUcontext>(0x1234);
@@ -133,6 +134,8 @@ cudaError_t __wrap_cudaSetDevice(int device) {
 cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* stream,
                                              unsigned int) {
     ++stream_creates;
+    if (std::exchange(fail_next_stream_create, false))
+        return cudaErrorMemoryAllocation;
     *stream = reinterpret_cast<cudaStream_t>(0x3000);
     return cudaSuccess;
 }
@@ -174,6 +177,31 @@ TEST_F(CudaPointerTest, HostControl) {
     EXPECT_EQ(0, stream_creates);
     EXPECT_TRUE(platform.free(dst, sizeof(dst)).ok());
     EXPECT_EQ(1, host_frees);
+}
+
+TEST_F(CudaPointerTest, StreamCreationFailureRestoresCallerDevice) {
+    ASSERT_EQ(cudaSuccess, cudaSetDevice(0));
+    CUDAStreamPool pool;
+    CUDAStreamHandle stream;
+    fail_next_stream_create = true;
+
+    const auto failure = pool.acquire(stream, 1);
+    EXPECT_TRUE(failure.IsInternalError()) << failure;
+    EXPECT_NE(
+        failure.message().find(cudaGetErrorString(cudaErrorMemoryAllocation)),
+        std::string::npos);
+    EXPECT_EQ(nullptr, stream.get());
+    EXPECT_EQ(1, stream_creates);
+    int device = -1;
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
+
+    const auto retry = pool.acquire(stream, 1);
+    ASSERT_TRUE(retry.ok()) << retry;
+    EXPECT_NE(nullptr, stream.get());
+    EXPECT_EQ(2, stream_creates);
+    ASSERT_EQ(cudaSuccess, cudaGetDevice(&device));
+    EXPECT_EQ(0, device);
 }
 
 #ifdef TENT_TEST_SEGMENT_TRACKER

@@ -74,13 +74,29 @@ Status CUDAStreamPool::DevicePool::acquire(cudaStream_t& outStream) {
         CHECK_CUDA(cudaSetDevice(deviceId_));
     }
 
-    CHECK_CUDA(cudaStreamCreateWithFlags(&outStream, cudaStreamNonBlocking));
+    cudaStream_t stream = nullptr;
+    const auto createError =
+        cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (createError != cudaSuccess) {
+        if (currentDevice != deviceId_) {
+            const auto restoreError = cudaSetDevice(currentDevice);
+            if (restoreError != cudaSuccess) {
+                LOG(ERROR) << "cudaSetDevice(restore): "
+                           << cudaGetErrorString(restoreError);
+            }
+        }
+        auto message = std::string("cudaStreamCreateWithFlags: ") +
+                       cudaGetErrorString(createError) + LOC_MARK;
+        LOG(ERROR) << "CUDA error: " << message;
+        return Status::InternalError(std::move(message));
+    }
 
     // Restore previous device
     if (currentDevice != deviceId_) {
         CHECK_CUDA(cudaSetDevice(currentDevice));
     }
 
+    outStream = stream;
     return Status::OK();
 }
 
