@@ -65,6 +65,7 @@ using LaneObserverHook = void (*)(int, size_t, uint64_t, size_t, bool) noexcept;
 using LaneFailureReasonHook = void (*)(int) noexcept;
 using SessionProgressHook = int (*)(int, bool) noexcept;
 using StartTransferMetadataHook = void (*)() noexcept;
+using ListenPortProbedHook = void (*)(uint16_t) noexcept;
 
 std::mutex lane_test_hook_mutex;
 LaneConnectHandlerHook lane_connect_handler_hook = nullptr;
@@ -75,6 +76,7 @@ LaneObserverHook lane_observer_hook = nullptr;
 LaneFailureReasonHook lane_failure_reason_hook = nullptr;
 SessionProgressHook session_progress_hook = nullptr;
 StartTransferMetadataHook start_transfer_metadata_hook = nullptr;
+ListenPortProbedHook listen_port_probed_hook = nullptr;
 std::atomic<size_t> staging_buffer_allocation_count{0};
 std::atomic<size_t> staging_device_query_count{0};
 
@@ -199,6 +201,15 @@ void invokeStartTransferMetadataHook() noexcept {
     }
     if (hook) hook();
 }
+
+void invokeListenPortProbedHook(uint16_t port) noexcept {
+    ListenPortProbedHook hook;
+    {
+        std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
+        hook = listen_port_probed_hook;
+    }
+    if (hook) hook(port);
+}
 }  // namespace
 
 void tcpTransportSetLaneConnectHandlerHookForTest(
@@ -246,6 +257,12 @@ void tcpTransportSetStartTransferMetadataHookForTest(
     StartTransferMetadataHook hook) noexcept {
     std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
     start_transfer_metadata_hook = hook;
+}
+
+void tcpTransportSetListenPortProbedHookForTest(
+    ListenPortProbedHook hook) noexcept {
+    std::lock_guard<std::mutex> lock(lane_test_hook_mutex);
+    listen_port_probed_hook = hook;
 }
 
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept {
@@ -407,11 +424,41 @@ int TcpTransport::install(std::string& local_server_name,
                           std::shared_ptr<Topology> topo) {
     metadata_ = meta;
     local_server_name_ = local_server_name;
-    int sockfd = -1;
-    int tcp_port = findAvailableTcpPort(sockfd);
-    if (tcp_port == 0) {
-        LOG(ERROR) << "TcpTransport: unable to find available tcp port for "
-                      "data transmission";
+    io_pool_ = std::make_unique<TcpIoPool>(num_io_threads_);
+    // findAvailableTcpPort() holds the port with a probe socket, which has to
+    // be closed before the listener can bind the port. Another socket can take
+    // the port in between; pick another port when that happens.
+    constexpr int kMaxListenAttempts = 4;
+    int tcp_port = 0;
+    for (int attempt = 0; attempt < kMaxListenAttempts && !context_;
+         ++attempt) {
+        int sockfd = -1;
+        tcp_port = findAvailableTcpPort(sockfd);
+        if (tcp_port == 0) {
+            LOG(ERROR) << "TcpTransport: unable to find available tcp port for "
+                          "data transmission";
+            return -1;
+        }
+        close(sockfd);
+#ifdef MOONCAKE_TCP_TRANSPORT_TEST_HOOKS
+        invokeListenPortProbedHook(static_cast<uint16_t>(tcp_port));
+#endif
+        auto context = std::make_unique<TcpContext>(
+            *io_pool_, tcp_port, [meta](uint64_t addr, uint64_t size) {
+                return validateTcpAddress(meta, addr, size);
+            });
+        if (context->listening()) {
+            context_ = context.release();
+        } else {
+            LOG(WARNING) << "TcpTransport: cannot listen on port " << tcp_port
+                         << " (attempt " << attempt + 1 << " of "
+                         << kMaxListenAttempts << ")";
+        }
+    }
+    if (!context_) {
+        LOG(ERROR) << "TcpTransport: unable to listen on a tcp port for data "
+                      "transmission after "
+                   << kMaxListenAttempts << " attempts";
         return -1;
     }
 
@@ -434,15 +481,7 @@ int TcpTransport::install(std::string& local_server_name,
         return -1;
     }
 
-    close(sockfd);  // the above function has opened a socket
     LOG(INFO) << "TcpTransport: listen on port " << tcp_port;
-    auto metadata = metadata_;
-    io_pool_ = std::make_unique<TcpIoPool>(num_io_threads_);
-    context_ = new TcpContext(
-        *io_pool_, tcp_port,
-        [metadata = std::move(metadata)](uint64_t addr, uint64_t size) {
-            return validateTcpAddress(metadata, addr, size);
-        });
     lane_runtime_ = std::make_shared<ConnectionLaneRuntime>(*io_pool_);
     lane_state_->runtime = lane_runtime_;
     running_ = true;

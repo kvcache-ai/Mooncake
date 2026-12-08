@@ -1045,23 +1045,33 @@ struct TcpContext {
             acceptor.set_option(asio::ip::v6_only(false), ec);
             if (!ec) {
                 acceptor.set_option(
-                    asio::ip::tcp::acceptor::reuse_address(true));
-                acceptor.bind(endpoint, ec);
-                if (!ec) {
-                    acceptor.listen();
-                    return;
-                }
+                    asio::ip::tcp::acceptor::reuse_address(true), ec);
+                if (!ec) acceptor.bind(endpoint, ec);
+                if (!ec)
+                    acceptor.listen(asio::socket_base::max_listen_connections,
+                                    ec);
+                if (!ec) return;
             }
             acceptor.close();
         }
         LOG(ERROR) << "Failed to set up IPv6 dual-stack listener: "
                    << ec.message() << " (error code: " << ec.value() << ")";
         asio::ip::tcp::endpoint endpoint_v4(asio::ip::tcp::v4(), port);
-        acceptor.open(endpoint_v4.protocol());
-        acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true));
-        acceptor.bind(endpoint_v4);
-        acceptor.listen();
+        acceptor.open(endpoint_v4.protocol(), ec);
+        if (!ec)
+            acceptor.set_option(asio::ip::tcp::acceptor::reuse_address(true),
+                                ec);
+        if (!ec) acceptor.bind(endpoint_v4, ec);
+        if (!ec) acceptor.listen(asio::socket_base::max_listen_connections, ec);
+        if (ec) {
+            LOG(ERROR) << "Failed to set up IPv4 listener: " << ec.message()
+                       << " (error code: " << ec.value() << ")";
+            acceptor.close(ec);
+        }
     }
+
+    // False when no listener could be set up on the port.
+    bool listening() const { return acceptor.is_open(); }
 
     void doAccept() {
         // Round-robin each accepted connection onto a shard so ServerSession

@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -73,6 +74,8 @@ void tcpTransportSetSessionProgressHookForTest(
     int (*hook)(int, bool) noexcept) noexcept;
 void tcpTransportSetStartTransferMetadataHookForTest(
     void (*hook)() noexcept) noexcept;
+void tcpTransportSetListenPortProbedHookForTest(
+    void (*hook)(uint16_t) noexcept) noexcept;
 bool tcpTransportLaneTypesAreMoveOnlyForTest() noexcept;
 }  // namespace mooncake
 #endif
@@ -4633,6 +4636,66 @@ TEST(TcpWriteVisibilityTest, RpcMetadataRefreshInvalidatesCachedHost) {
         << "RED: segment metadata refreshed, but getRpcMetaEntry() retained "
            "the independently cached host "
         << initial_rpc.ip_or_host_name;
+}
+
+// Binds the ports that TcpTransport::install() has probed, between the probe
+// and the listener, the way the probe socket of another engine does.
+class ScopedProbedPortTaker {
+   public:
+    explicit ScopedProbedPortTaker(size_t limit) {
+        limit_ = limit;
+        ports_.clear();
+        tcpTransportSetListenPortProbedHookForTest(take);
+    }
+    ~ScopedProbedPortTaker() {
+        tcpTransportSetListenPortProbedHookForTest(nullptr);
+        for (int fd : fds_) close(fd);
+        fds_.clear();
+    }
+    const std::vector<uint16_t>& ports() const { return ports_; }
+
+   private:
+    static void take(uint16_t port) noexcept {
+        if (ports_.size() >= limit_) return;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port);
+        if (fd < 0 || bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0) {
+            if (fd >= 0) close(fd);
+            return;
+        }
+        fds_.push_back(fd);
+        ports_.push_back(port);
+    }
+
+    static inline size_t limit_ = 0;
+    static inline std::vector<int> fds_;
+    static inline std::vector<uint16_t> ports_;
+};
+
+TEST(TcpWriteVisibilityTest, InstallPicksAnotherPortWhenProbedPortIsTaken) {
+    ScopedProbedPortTaker taker(1);
+    EngineHandle h;
+    h.init(P2PHANDSHAKE, "127.0.0.1:0", 64 * 1024);
+    ASSERT_TRUE(h.ok);
+    ASSERT_EQ(taker.ports().size(), 1u);
+
+    auto desc = h.engine->getMetadata()->getSegmentDescByID(h.segment_id);
+    ASSERT_NE(desc, nullptr);
+    EXPECT_NE(desc->tcp_data_port, taker.ports()[0]);
+    // The engine listens on the port it published.
+    EXPECT_EQ(runOne(h.engine.get(), makeWriteRequest(h, 1)),
+              TransferStatusEnum::COMPLETED);
+}
+
+TEST(TcpWriteVisibilityTest, InstallFailsWhenEveryProbedPortIsTaken) {
+    ScopedProbedPortTaker taker(std::numeric_limits<size_t>::max());
+    auto engine = std::make_unique<TransferEngine>(false);
+    ASSERT_EQ(engine->init(P2PHANDSHAKE, "127.0.0.1:0", "127.0.0.1", 0), 0);
+    EXPECT_EQ(engine->installTransport("tcp", nullptr), nullptr);
+    EXPECT_EQ(taker.ports().size(), 4u);
 }
 
 #endif
