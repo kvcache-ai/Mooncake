@@ -109,6 +109,10 @@ TransferEngine::TransferEngine(bool auto_discover,
     : impl_(std::make_shared<TransferEngineImpl>(auto_discover, filter)),
       batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
 
+TransferEngine::TransferEngine(const TransferEngineConfig& config)
+    : impl_(std::make_shared<TransferEngineImpl>(config)),
+      batch_submit_executor_(std::make_shared<BatchSubmitExecutor>()) {}
+
 TransferEngine::TransferEngine(TransferEngine&& other) noexcept
     : impl_(std::move(other.impl_)),
       batch_submit_executor_(std::move(other.batch_submit_executor_)),
@@ -419,6 +423,10 @@ void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     impl_->setWhitelistFilters(std::move(filters));
 }
 
+TransferEngineConfig TransferEngine::config() const {
+    return impl_ ? impl_->config() : TransferEngineConfig();
+}
+
 int TransferEngine::numContexts() const { return impl_->numContexts(); }
 
 std::shared_ptr<Topology> TransferEngine::getLocalTopology() {
@@ -643,6 +651,17 @@ TransferEngine::TransferEngine(bool auto_discover,
         tent_device_filter_ = filter;
     } else {
         impl_ = std::make_shared<TransferEngineImpl>(auto_discover, filter);
+        batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>();
+    }
+}
+
+TransferEngine::TransferEngine(const TransferEngineConfig& config) {
+    if (isTransferEngineEnvEnabled("MC_USE_TENT") ||
+        isTransferEngineEnvEnabled("MC_USE_TEV1")) {
+        use_tent_ = true;
+    }
+    if (!use_tent_) {
+        impl_ = std::make_shared<TransferEngineImpl>(config);
         batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>();
     }
 }
@@ -1326,6 +1345,17 @@ void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
     } else {
         LOG(WARNING) << "Cannot change the TENT RDMA device filter after init";
     }
+}
+
+TransferEngineConfig TransferEngine::config() const {
+    if (use_tent_ || !impl_) {
+        // TENT does not use the classic configuration; only the whitelist
+        // carries over (tent_device_filter_).
+        TransferEngineConfig config;
+        config.whitelist_filters = tent_device_filter_;
+        return config;
+    }
+    return impl_->config();
 }
 
 int TransferEngine::numContexts() const {
