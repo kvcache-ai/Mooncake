@@ -1272,11 +1272,10 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
-    // When true (default), KVCS puts carry a synchronous DFS replica so the
-    // data is on KVCS before Put returns. When false, KVCS data only lands
-    // through the offload pipeline (DRAM eviction), trading durability for
-    // lower put latency.
-    bool kvcs_sync_write_ = true;
+    // False: KVCS writes go through the offload pipeline. True: every put
+    // also carries a synchronous DFS replica. See
+    // MOONCAKE_KVCS_SYNC_WRITE.
+    bool kvcs_sync_write_ = false;
     std::shared_ptr<SharedNvmeKvBackend> shared_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed

@@ -75,14 +75,15 @@ deployment variable is absent, the defaults are index `1` and mountpoint ID
 | `MOONCAKE_KVCS_SIMPLE_WORKERS` | 8 |
 | `MOONCAKE_KVCS_READ_WINDOW` | 8 |
 | `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 ms |
-| `MOONCAKE_KVCS_SYNC_WRITE` | true |
+| `MOONCAKE_KVCS_SYNC_WRITE` | false |
 
-Set `MOONCAKE_KVCS_SYNC_WRITE=false` to stop forcing a DFS replica on every
-put and rely only on the offload pipeline (DRAM eviction) to move data to
-KVCS. Puts then follow the caller's `dfs_replica_num` (default zero); a
-caller that explicitly requests DFS replicas still writes them
-synchronously. This lowers put latency but leaves a durability window until
-the offload heartbeat writes the data.
+By default puts only reach KVCS through the offload pipeline (DRAM
+eviction): they follow the caller's `dfs_replica_num` (default zero), which
+lowers put latency but leaves a durability window until the offload
+heartbeat writes the data. Set `MOONCAKE_KVCS_SYNC_WRITE=true` to opt into
+forcing a DFS replica on every put so the data is on KVCS before Put
+returns; a caller that explicitly requests DFS replicas still writes them
+synchronously in either mode.
 
 The three worker settings size pools inside the KVCS low-level SDK client
 (EFC), not DFS and not the Mooncake store server: GET dispatches read ring
