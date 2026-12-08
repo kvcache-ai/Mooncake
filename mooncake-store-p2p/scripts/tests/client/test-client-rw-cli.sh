@@ -19,14 +19,30 @@ timeout --verbose --kill-after=5s 300s python "$P2P_TEST_DIR/test_p2p_distribute
     2>&1 | tee "$LOG_DIR/p2p-distributed-object-store.log"
 
 p2p_start_real_service
-transport_log=""
+classic_marker="MC_FORCE_TCP is set, using TCP transport only"
+tent_marker="MC_FORCE_TCP is set, forcing TENT memory transfers to use TCP"
+expected_marker=""
 case "${MC_STORE_P2P_TRANSPORT_BACKEND:-}" in
-    classic-te) transport_log="MC_FORCE_TCP is set, using TCP transport only" ;;
-    tent) transport_log="MC_FORCE_TCP is set, forcing TENT memory transfers to use TCP" ;;
+    classic-te)
+        expected_marker=$classic_marker
+        opposite_marker=$tent_marker
+        ;;
+    tent)
+        expected_marker=$tent_marker
+        opposite_marker=$classic_marker
+        ;;
 esac
-if [[ -n "$transport_log" ]] && ! grep -Fq -- "$transport_log" "$LOG_DIR/real.log"; then
-    echo "P2P Real client did not start with $MC_STORE_P2P_TRANSPORT_BACKEND/TCP" >&2
-    exit 1
+if [[ -n "$expected_marker" ]]; then
+    for log in "$LOG_DIR/p2p-cross-process-io.log" "$LOG_DIR/real.log"; do
+        if ! grep -Fq -- "$expected_marker" "$log"; then
+            echo "Missing $MC_STORE_P2P_TRANSPORT_BACKEND/TCP marker in $log: $expected_marker" >&2
+            exit 1
+        fi
+        if grep -Fq -- "$opposite_marker" "$log"; then
+            echo "Conflicting marker for $MC_STORE_P2P_TRANSPORT_BACKEND/TCP in $log: $opposite_marker" >&2
+            exit 1
+        fi
+    done
 fi
 
 timeout --verbose --kill-after=5s 180s python "$P2P_TEST_DIR/dummy_client_integration.py" \
