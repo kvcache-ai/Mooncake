@@ -4,8 +4,10 @@
 // throws produces one. Needs an Intel GPU, and skips without one.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <stdexcept>
 #include <sycl/sycl.hpp>
 
@@ -99,6 +101,32 @@ TEST_F(PgXpuRuntimeTest, EnqueueGateStopsWhenWorkQueuedBeforeItFailed) {
         },
         "the enqueue gate failed, so the operation cannot complete: injected "
         "asynchronous error");
+}
+
+// The PG worker stops before it destroys its enqueue streams, so a gate still
+// held then, by a collective that never completed, has nobody to release it.
+// Destroying the stream must release the gate instead of waiting for it.
+TEST_F(PgXpuRuntimeTest, StreamDestroyReleasesAnAbandonedEnqueueGate) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            alarm(20);  // SIGALRM fails the test if the destroy hangs
+            xpuStream_t stream = nullptr;
+            if (xpuStreamCreateWithFlags(&stream, xpuStreamNonBlocking) !=
+                xpuSuccess) {
+                std::_Exit(2);
+            }
+            Task tasks[1];
+            launchEnqueueTaskKernel(
+                /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
+                /*bufferOffset=*/0, /*submitSequence=*/1,
+                /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+                /*meta=*/nullptr, /*activeRanks=*/nullptr,
+                /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
+                /*taskId=*/0, stream);
+            std::_Exit(xpuStreamDestroy(stream) == xpuSuccess ? 0 : 3);
+        },
+        ::testing::ExitedWithCode(0), "");
 }
 
 }  // namespace
