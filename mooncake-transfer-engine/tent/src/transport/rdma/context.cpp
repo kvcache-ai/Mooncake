@@ -548,14 +548,14 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
     }
 
 #ifdef USE_CUDA
-    // Use ibv_reg_mr() directly only when a peer-memory module is active;
-    // otherwise fall through to the shared dma-buf export path below.
+    // Keep the existing NVIDIA peer-memory preference and explicit override.
     CUmemorytype memType;
     CUresult result = cuPointerGetAttribute(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 
-    if (result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE &&
-        useCudaPeerMemoryModule()) {
+    const bool cuda_device =
+        result == CUDA_SUCCESS && memType == CU_MEMORYTYPE_DEVICE;
+    auto register_cuda_mr = [&]() -> MemReg {
         // Get device ordinal and set primary context current
         unsigned int devOrd = 0;
         result = cuPointerGetAttribute(
@@ -603,7 +603,8 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
         mr_set_.insert(entry);
         mr_set_mutex_.unlock();
         return entry;
-    }
+    };
+    if (cuda_device && useCudaPeerMemoryModule()) return register_cuda_mr();
 #endif
 
     // Register exported device memory so the NIC DMAs to VRAM directly.
@@ -650,6 +651,13 @@ RdmaContext::MemReg RdmaContext::registerMemReg(
             return nullptr;
         }
     }
+
+#ifdef USE_CUDA
+    // No DMA-BUF registration was available for this buffer. Only now
+    // consider the additional PPU peer-memory provider.
+    if (cuda_device && useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true))
+        return register_cuda_mr();
+#endif
 
     // Device memory without peer-memory must not reach the plain host MR path
     // when dma-buf verbs or export are unavailable. The engine may still use a
