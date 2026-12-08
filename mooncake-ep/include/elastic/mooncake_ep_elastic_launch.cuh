@@ -12,21 +12,21 @@ namespace mooncake {
 
 struct ElasticFaultState {
     int sticky_abort;
-    uint64_t failed_so_mask;
-    uint64_t failed_su_mask;
+    uint64_t failed_scaleout_mask;
+    uint64_t failed_scaleup_mask;
     int fence_ok;
 };
 
 struct ElasticDeviceFaultState {
     int sticky_abort;
     int phase_snapshots[4];
-    uint64_t active_so_mask;
-    uint64_t active_su_mask;
+    uint64_t active_scaleout_mask;
+    uint64_t active_scaleup_mask;
 };
 
 struct ElasticKernelFault {
-    uint64_t active_so_mask;
-    uint64_t active_su_mask;
+    uint64_t active_scaleout_mask;
+    uint64_t active_scaleup_mask;
     int64_t timeout_cycles;
     ElasticFaultState* state;
     ElasticDeviceFaultState* device_state;
@@ -34,29 +34,29 @@ struct ElasticKernelFault {
 };
 
 __device__ __forceinline__ uint64_t
-resolve_active_so_mask(const ElasticKernelFault& fault) {
+resolve_active_scaleout_mask(const ElasticKernelFault& fault) {
 #ifdef USE_NCCL_DEVICE
     if (fault.device_state != nullptr)
-        return fault.device_state->active_so_mask;
+        return fault.device_state->active_scaleout_mask;
 #endif
-    return fault.active_so_mask;
+    return fault.active_scaleout_mask;
 }
 
 __device__ __forceinline__ uint64_t
-resolve_active_su_mask(const ElasticKernelFault& fault) {
+resolve_active_scaleup_mask(const ElasticKernelFault& fault) {
 #ifdef USE_NCCL_DEVICE
     if (fault.device_state != nullptr)
-        return fault.device_state->active_su_mask;
+        return fault.device_state->active_scaleup_mask;
 #endif
-    return fault.active_su_mask;
+    return fault.active_scaleup_mask;
 }
 
 __device__ __forceinline__ ElasticKernelFault
 resolve_kernel_fault(ElasticKernelFault fault) {
 #ifdef USE_NCCL_DEVICE
     if (fault.device_state != nullptr) {
-        fault.active_so_mask = fault.device_state->active_so_mask;
-        fault.active_su_mask = fault.device_state->active_su_mask;
+        fault.active_scaleout_mask = fault.device_state->active_scaleout_mask;
+        fault.active_scaleup_mask = fault.device_state->active_scaleup_mask;
     }
 #endif
     return fault;
@@ -110,21 +110,21 @@ struct ElasticLaunchContext {
     bool is_scaleup_nvlink = true;
     int num_qps = 1;
     int64_t timeout_cycles = -1;
-    uint64_t active_so_mask = ~uint64_t{0};
-    uint64_t active_su_mask = ~uint64_t{0};
+    uint64_t active_scaleout_mask = ~uint64_t{0};
+    uint64_t active_scaleup_mask = ~uint64_t{0};
     ElasticFaultState* fault_state = nullptr;
     ElasticDeviceFaultState* device_fault_state = nullptr;
     bool check_host_abort_at_start = false;
 };
 
 void launch_nccl_elastic_recovery_fence(const ElasticLaunchContext& ctx,
-                                        uint64_t alive_so_mask,
+                                        uint64_t alive_scaleout_mask,
                                         uint64_t recovery_epoch,
                                         cudaStream_t stream);
 void launch_nccl_elastic_recovery_cleanup(const ElasticLaunchContext& ctx,
-                                          uint64_t fenced_so_mask,
-                                          uint64_t active_so_mask,
-                                          uint64_t active_su_mask,
+                                          uint64_t fenced_scaleout_mask,
+                                          uint64_t active_scaleout_mask,
+                                          uint64_t active_scaleup_mask,
                                           int max_channels_used,
                                           cudaStream_t stream);
 

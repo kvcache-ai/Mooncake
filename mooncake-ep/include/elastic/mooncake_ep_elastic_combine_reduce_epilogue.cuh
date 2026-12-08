@@ -113,11 +113,12 @@ __device__ __forceinline__ void combine_reduce_epilogue_kernel_impl(
                 combined_topk_idx[token_idx * kNumTopk + lane_idx]);
             if (stored_dst_expert_idx >= 0 && args.fault.state) {
                 const int rank = stored_dst_expert_idx / kNumExpertsPerRank;
-                const int so = rank / kNumScaleupRanks;
-                const int su = rank % kNumScaleupRanks;
-                if (!(resolve_active_so_mask(args.fault) &
-                      (uint64_t{1} << so)) ||
-                    !(resolve_active_su_mask(args.fault) & (uint64_t{1} << su)))
+                const int scaleout = rank / kNumScaleupRanks;
+                const int scaleup = rank % kNumScaleupRanks;
+                if (!(resolve_active_scaleout_mask(args.fault) &
+                      (uint64_t{1} << scaleout)) ||
+                    !(resolve_active_scaleup_mask(args.fault) &
+                      (uint64_t{1} << scaleup)))
                     stored_dst_expert_idx = -1;
             }
             stored_dst_rank_idx =

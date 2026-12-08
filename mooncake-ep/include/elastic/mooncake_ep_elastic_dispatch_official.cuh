@@ -151,7 +151,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                                             topk_idx + i * kNumTopk + lane_idx))
                                       : -1;
             if (dst_expert_idx >= 0 &&
-                !(fault.active_su_mask &
+                !(fault.active_scaleup_mask &
                   (uint64_t{1} << (dst_expert_idx / kNumExpertsPerRank))))
                 dst_expert_idx = -1;
             if (dst_expert_idx >= 0)
@@ -235,7 +235,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
             // TODO: for further optimization, we can fuse rank and expert
             // counters Issue scaleup rank count writes to peers
             for (int i = thread_idx; i < kNumRanks; i += kNumNotifyThreads) {
-                if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
+                if (!(fault.active_scaleup_mask & (uint64_t{1} << i))) continue;
                 // Rank counters
                 const auto dst_rank_counter =
                     workspace_layout.get_scaleup_rank_count_ptr<false>() +
@@ -253,7 +253,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 // different
                 for (int i = thread_idx; i < kNumExperts;
                      i += kNumNotifyThreads) {
-                    if (!(fault.active_su_mask &
+                    if (!(fault.active_scaleup_mask &
                           (uint64_t{1} << (i / kNumExpertsPerRank))))
                         continue;
                     const auto idx = kNumExpertsPerRank * rank_idx +
@@ -268,7 +268,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                 // RDMA bulk copy
                 for (int i = thread_idx; i < kNumRanks;
                      i += kNumNotifyThreads) {
-                    if (!(fault.active_su_mask & (uint64_t{1} << i))) continue;
+                    if (!(fault.active_scaleup_mask & (uint64_t{1} << i)))
+                        continue;
                     const auto src_ptr =
                         workspace_layout.get_scaleup_expert_count_ptr<true>() +
                         kNumExpertsPerRank * i;
@@ -292,7 +293,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                  i += kNumNotifyThreads) {
                 const int peer =
                     i < kNumRanks ? i : (i - kNumRanks) / kNumExpertsPerRank;
-                if (!(fault.active_su_mask & (uint64_t{1} << peer))) {
+                if (!(fault.active_scaleup_mask & (uint64_t{1} << peer))) {
                     rank_expert_count[i] = 0;
                     continue;
                 }
@@ -465,7 +466,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
                     __ldg(topk_idx + token_idx * kNumTopk + lane_idx);
                 auto dst_expert_idx = static_cast<int>(uncasted_dst_expert_idx);
                 if (dst_expert_idx >= 0 &&
-                    !(fault.active_su_mask &
+                    !(fault.active_scaleup_mask &
                       (uint64_t{1} << (dst_expert_idx / kNumExpertsPerRank))))
                     dst_expert_idx = -1;
                 stored_dst_rank_idx = dst_expert_idx >= 0

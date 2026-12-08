@@ -130,7 +130,8 @@ __device__ __forceinline__ void combine_kernel_impl(
             __ldg(src_metadata + i * kMetadataStride + 1);
         const int src_rank_idx = src_rank_topk_idx / kNumTopk;
         const int src_topk_idx = src_rank_topk_idx % kNumTopk;
-        if (!(fault.active_su_mask & (uint64_t{1} << src_rank_idx))) continue;
+        if (!(fault.active_scaleup_mask & (uint64_t{1} << src_rank_idx)))
+            continue;
 
         // Directly to the remote or via RDMA
         const bool nvlink_bypass =

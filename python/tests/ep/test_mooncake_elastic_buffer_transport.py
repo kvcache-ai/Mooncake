@@ -734,6 +734,31 @@ def gate_buffer(monkeypatch):
     return buffer
 
 
+def test_fault_status_uses_scaleout_and_scaleup_names(gate_buffer):
+    gate_buffer.runtime.query_fault_status.return_value = (True, 5, 2, 3)
+    assert gate_buffer.query_fault_status() == {
+        "aborted": True,
+        "failed_scaleout_mask": 5,
+        "failed_scaleup_mask": 2,
+        "reporter_scaleout": 0,
+        "reporter_scaleup": 0,
+        "generation": 0,
+        "recovery_epoch": 3,
+        "state": "FAULTED",
+    }
+
+
+def test_recover_in_place_accepts_scaleout_and_scaleup_keywords(gate_buffer):
+    gate_buffer.recover_in_place(
+        active_scaleout_mask=1,
+        active_scaleup_mask=1,
+        recovery_namespace="recovery",
+        alive_old_members=[0],
+    )
+    gate_buffer.runtime.run_recovery_fence.assert_called_once_with(1)
+    gate_buffer.runtime.cleanup_and_apply_masks.assert_called_once_with(1, 1)
+
+
 def _gate_dispatch(buffer, sync=False):
     x = torch.zeros((2, 4), dtype=torch.bfloat16)
     topk = torch.zeros((2, 1), dtype=torch.int64)
@@ -888,7 +913,7 @@ def test_synchronizing_dispatch_handles_concurrent_transition(
 
 
 @pytest.mark.parametrize(
-    ("missing", "so_faults", "su_faults", "expected_su"),
+    ("missing", "scaleout_faults", "scaleup_faults", "expected_scaleup"),
     [
         (
             15,
@@ -900,29 +925,41 @@ def test_synchronizing_dispatch_handles_concurrent_transition(
         (15, {0: 0x2, 8: 0x1}, [(8, 0x80)], 0x7E),
         (None, {}, [(0, 0x2), (0, 0x4)], 0xF9),
     ],
-    ids=("cascade", "rail", "mixed", "duplicate-su"),
+    ids=("cascade", "rail", "mixed", "duplicate-scaleup"),
 )
-def test_hybrid_rail_projection(missing, so_faults, su_faults, expected_su):
+def test_hybrid_rail_projection(
+    missing, scaleout_faults, scaleup_faults, expected_scaleup
+):
     reports = [
-        MaskFaultReport(rank, failed_so_mask=so_faults.get(rank, 0))
+        MaskFaultReport(rank, failed_scaleout_mask=scaleout_faults.get(rank, 0))
         for rank in range(16)
         if rank != missing
     ]
-    reports += [MaskFaultReport(rank, failed_su_mask=mask) for rank, mask in su_faults]
+    reports += [
+        MaskFaultReport(rank, failed_scaleup_mask=mask) for rank, mask in scaleup_faults
+    ]
 
     def project(reports):
-        return project_2d_hybrid_masks(range(16), 2, 8, 0x3, 0xFF, reports, "rail")
+        return project_2d_hybrid_masks(
+            range(16),
+            2,
+            8,
+            current_scaleout_mask=0x3,
+            current_scaleup_mask=0xFF,
+            reports=reports,
+            policy="rail",
+        )
 
-    alive, so, su, active = project(reports)
-    assert (alive, so, su, active) == project(list(reversed(reports)))
+    alive, scaleout, scaleup, active = project(reports)
+    assert (alive, scaleout, scaleup, active) == project(list(reversed(reports)))
     assert alive == tuple(rank for rank in range(16) if rank != missing)
-    assert (so, su) == (0x3, expected_su)
+    assert (scaleout, scaleup) == (0x3, expected_scaleup)
     assert active == tuple(
-        int(bool(expected_su & (1 << (rank % 8)))) for rank in range(16)
+        int(bool(expected_scaleup & (1 << (rank % 8)))) for rank in range(16)
     )
 
 
 def test_hybrid_projection_ors_duplicate_scaleout_masks():
     reports = [MaskFaultReport(rank) for rank in range(6)]
-    reports += [MaskFaultReport(0, failed_so_mask=bit) for bit in (0x2, 0x4)]
+    reports += [MaskFaultReport(0, failed_scaleout_mask=bit) for bit in (0x2, 0x4)]
     assert project_2d_hybrid_masks(range(6), 3, 2, 0x7, 0x3, reports, "node")[1] == 0x1

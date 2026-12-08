@@ -85,8 +85,8 @@ __device__ __forceinline__ void dispatch_deterministic_prologue_kernel_impl(
     // Util functions
     const auto map_expert_to_rank_idx = [&](const int& expert_idx) {
         const int rank = expert_idx >= 0 ? expert_idx / kNumExpertsPerRank : -1;
-        return rank >= 0 && (!fault.state ||
-                             (fault.active_su_mask & (uint64_t{1} << rank)))
+        return rank >= 0 && (!fault.state || (fault.active_scaleup_mask &
+                                              (uint64_t{1} << rank)))
                    ? rank
                    : -1;
     };

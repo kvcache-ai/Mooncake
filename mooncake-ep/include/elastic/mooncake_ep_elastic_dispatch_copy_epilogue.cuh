@@ -310,7 +310,7 @@ __device__ __forceinline__ void dispatch_copy_epilogue_kernel_impl(
                 if (const auto k = j * 32 + lane_idx;
                     (j < (kNumScaleupRanksPerLane - 1) or
                      k < kNumScaleupRanks) &&
-                    (fault.active_su_mask & (uint64_t{1} << k))) {
+                    (fault.active_scaleup_mask & (uint64_t{1} << k))) {
                     channel_linked_list
                         [*workspace_layout.get_channel_scaleup_tail_ptr(i, k)] =
                             -1;

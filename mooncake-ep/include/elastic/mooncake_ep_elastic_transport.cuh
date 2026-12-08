@@ -492,7 +492,8 @@ struct NcclOps {
         if (result == ncclSuccess) return !fault_detail::aborted(fault);
         if (result != ncclTimeout) {
             fault_detail::mark_timeout(
-                fault, fault.state ? &fault.state->failed_so_mask : nullptr,
+                fault,
+                fault.state ? &fault.state->failed_scaleout_mask : nullptr,
                 peer);
             return false;
         }
@@ -512,7 +513,8 @@ struct NcclOps {
                 (fault.timeout_cycles >= 0 &&
                  clock64() - start >= fault.timeout_cycles)) {
                 fault_detail::mark_timeout(
-                    fault, fault.state ? &fault.state->failed_so_mask : nullptr,
+                    fault,
+                    fault.state ? &fault.state->failed_scaleout_mask : nullptr,
                     peer);
                 return false;
             }

@@ -189,11 +189,11 @@ PYBIND11_MODULE(_ep, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("query_fault_status", &MooncakeElasticBuffer::query_fault_status)
         .def("run_recovery_fence", &MooncakeElasticBuffer::run_recovery_fence,
-             py::arg("alive_so_mask"), py::arg("stream_ptr") = 0,
+             py::arg("alive_scaleout_mask"), py::arg("stream_ptr") = 0,
              py::call_guard<py::gil_scoped_release>())
         .def("cleanup_and_apply_masks",
              &MooncakeElasticBuffer::cleanup_and_apply_masks,
-             py::arg("active_so_mask"), py::arg("active_su_mask"),
+             py::arg("active_scaleout_mask"), py::arg("active_scaleup_mask"),
              py::arg("stream_ptr") = 0,
              py::call_guard<py::gil_scoped_release>())
         .def("get_active_masks", &MooncakeElasticBuffer::get_active_masks)

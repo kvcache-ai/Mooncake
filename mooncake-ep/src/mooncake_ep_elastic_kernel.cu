@@ -39,7 +39,7 @@ constexpr int64_t kElasticTimeoutCycles = NUM_TIMEOUT_CYCLES;
 
 #ifdef USE_NCCL_DEVICE
 __global__ void nccl_elastic_recovery_fence_kernel(
-    ElasticLaunchContext ctx, uint64_t alive_so_mask, uint64_t epoch) {
+    ElasticLaunchContext ctx, uint64_t alive_scaleout_mask, uint64_t epoch) {
     const auto gin = elastic::transport::NcclOps(
         ctx.nccl, 0, 0, ctx.num_qps, ctx.scaleout_rank_idx,
         ctx.scaleup_rank_idx, ctx.num_scaleup_ranks, ctx.num_ranks);
@@ -48,7 +48,7 @@ __global__ void nccl_elastic_recovery_fence_kernel(
     for (int i = threadIdx.x; i < num_slots; i += blockDim.x) {
         const int context = i / ctx.num_scaleout_ranks;
         const int peer = i % ctx.num_scaleout_ranks;
-        if (!(alive_so_mask & (uint64_t{1} << peer))) continue;
+        if (!(alive_scaleout_mask & (uint64_t{1} << peer))) continue;
         gin.gin.signalAddWithCounterContext<device::NcclGinTeam::kRail>(
             context, peer,
             signals + context * ctx.num_scaleout_ranks + ctx.scaleout_rank_idx,
@@ -59,7 +59,7 @@ __global__ void nccl_elastic_recovery_fence_kernel(
     for (int i = threadIdx.x; i < num_slots; i += blockDim.x) {
         const int context = i / ctx.num_scaleout_ranks;
         const int peer = i % ctx.num_scaleout_ranks;
-        if (!(alive_so_mask & (uint64_t{1} << peer))) continue;
+        if (!(alive_scaleout_mask & (uint64_t{1} << peer))) continue;
         while (gin.gin.readCounterContext(context, peer) < epoch + 1 ||
                gin.gin.readSignalContext(context, signals + i) < epoch + 1) {
             if (ctx.timeout_cycles >= 0 &&
@@ -72,8 +72,9 @@ __global__ void nccl_elastic_recovery_fence_kernel(
 }
 
 __global__ void nccl_elastic_recovery_cleanup_kernel(
-    ElasticLaunchContext ctx, uint64_t fenced_so_mask, uint64_t active_so_mask,
-    uint64_t active_su_mask, int max_channels_used) {
+    ElasticLaunchContext ctx, uint64_t fenced_scaleout_mask,
+    uint64_t active_scaleout_mask, uint64_t active_scaleup_mask,
+    int max_channels_used) {
     const auto workspace = elastic::layout::WorkspaceLayout(
         ctx.workspace, ctx.num_scaleout_ranks, ctx.num_scaleup_ranks,
         ctx.num_ranks);
@@ -94,7 +95,7 @@ __global__ void nccl_elastic_recovery_cleanup_kernel(
         for (int i = threadIdx.x; i < max_channels_used * ctx.num_scaleout_ranks;
              i += blockDim.x) {
             const int peer = i % ctx.num_scaleout_ranks;
-            if (!(fenced_so_mask & (uint64_t{1} << peer))) continue;
+            if (!(fenced_scaleout_mask & (uint64_t{1} << peer))) continue;
             auto* signal = reinterpret_cast<uint64_t*>(
                 workspace.get_scaleout_channel_signaled_tail_ptr(
                     i / ctx.num_scaleout_ranks, peer));
@@ -107,20 +108,20 @@ __global__ void nccl_elastic_recovery_cleanup_kernel(
         }
         for (int peer = threadIdx.x; peer < ctx.num_scaleout_ranks;
              peer += blockDim.x) {
-            if (fenced_so_mask & (uint64_t{1} << peer))
+            if (fenced_scaleout_mask & (uint64_t{1} << peer))
                 gin.gin.syncSignalShadowContext0(peer);
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         ctx.fault_state->sticky_abort = 0;
-        ctx.fault_state->failed_so_mask = 0;
-        ctx.fault_state->failed_su_mask = 0;
+        ctx.fault_state->failed_scaleout_mask = 0;
+        ctx.fault_state->failed_scaleup_mask = 0;
         ctx.device_fault_state->sticky_abort = 0;
         for (int& snapshot : ctx.device_fault_state->phase_snapshots)
             snapshot = 0;
-        ctx.device_fault_state->active_so_mask = active_so_mask;
-        ctx.device_fault_state->active_su_mask = active_su_mask;
+        ctx.device_fault_state->active_scaleout_mask = active_scaleout_mask;
+        ctx.device_fault_state->active_scaleup_mask = active_scaleup_mask;
     }
 }
 #endif
@@ -128,8 +129,8 @@ __global__ void nccl_elastic_recovery_cleanup_kernel(
 inline int ceil_div(int x, int y) { return (x + y - 1) / y; }
 
 inline ElasticKernelFault kernel_fault(const ElasticLaunchContext& ctx) {
-    return {ctx.active_so_mask, ctx.active_su_mask, ctx.timeout_cycles,
-            ctx.fault_state, ctx.device_fault_state,
+    return {ctx.active_scaleout_mask, ctx.active_scaleup_mask,
+            ctx.timeout_cycles, ctx.fault_state, ctx.device_fault_state,
             ctx.check_host_abort_at_start};
 }
 
@@ -544,23 +545,24 @@ void launch_cooperative(Kernel kernel, int device_id, int num_sms,
 
 #ifdef USE_NCCL_DEVICE
 void launch_nccl_elastic_recovery_fence(const ElasticLaunchContext& ctx,
-                                         uint64_t alive_so_mask,
+                                         uint64_t alive_scaleout_mask,
                                          uint64_t recovery_epoch,
                                          cudaStream_t stream) {
     if (ctx.num_ranks == 1) return;
     nccl_elastic_recovery_fence_kernel<<<1, 128, 0, stream>>>(
-        ctx, alive_so_mask, recovery_epoch);
+        ctx, alive_scaleout_mask, recovery_epoch);
     CUDA_RUNTIME_CHECK(cudaGetLastError());
 }
 
 void launch_nccl_elastic_recovery_cleanup(const ElasticLaunchContext& ctx,
-                                           uint64_t fenced_so_mask,
-                                           uint64_t active_so_mask,
-                                           uint64_t active_su_mask,
+                                           uint64_t fenced_scaleout_mask,
+                                           uint64_t active_scaleout_mask,
+                                           uint64_t active_scaleup_mask,
                                            int max_channels_used,
                                            cudaStream_t stream) {
     nccl_elastic_recovery_cleanup_kernel<<<1, 128, 0, stream>>>(
-        ctx, fenced_so_mask, active_so_mask, active_su_mask, max_channels_used);
+        ctx, fenced_scaleout_mask, active_scaleout_mask, active_scaleup_mask,
+        max_channels_used);
     CUDA_RUNTIME_CHECK(cudaGetLastError());
 }
 #endif

@@ -203,10 +203,10 @@ class TCPStoreCollectives:
 class MaskFaultReport:
     rank: int
     local_active_mask: Optional[Tuple[int, ...]] = None
-    failed_so_mask: int = 0
-    failed_su_mask: int = 0
-    reporter_so: int = 0
-    reporter_su: int = 0
+    failed_scaleout_mask: int = 0
+    failed_scaleup_mask: int = 0
+    reporter_scaleout: int = 0
+    reporter_scaleup: int = 0
     generation: Optional[Tuple[int, ...]] = None
 
 
@@ -215,8 +215,8 @@ class MaskConsensusDecision:
     epoch: int
     alive_members: Tuple[int, ...]
     active_mask: Tuple[int, ...]
-    active_so_mask: Optional[int] = None
-    active_su_mask: Optional[int] = None
+    active_scaleout_mask: Optional[int] = None
+    active_scaleup_mask: Optional[int] = None
     proposer_rank: int = -1
     won_cas: bool = False
     fenced_out: bool = False
@@ -268,28 +268,28 @@ def project_2d_hybrid_masks(
     members: Sequence[int],
     num_scaleout_ranks: int,
     num_scaleup_ranks: int,
-    current_so_mask: int,
-    current_su_mask: int,
+    current_scaleout_mask: int,
+    current_scaleup_mask: int,
     reports: Sequence[MaskFaultReport],
     policy: str = "rail",
 ) -> Tuple[Tuple[int, ...], int, int, Tuple[int, ...]]:
     """Project missing ranks and conflicts deterministically onto a 2D view."""
     members = tuple(members)
-    num_so, num_su = num_scaleout_ranks, num_scaleup_ranks
+    num_scaleout, num_scaleup = num_scaleout_ranks, num_scaleup_ranks
     if (
-        num_so <= 0
-        or num_su <= 0
-        or len(members) != num_so * num_su
+        num_scaleout <= 0
+        or num_scaleup <= 0
+        or len(members) != num_scaleout * num_scaleup
         or len(set(members)) != len(members)
     ):
         raise ValueError("members must form a unique, complete 2D topology")
     if policy not in ("rail", "node"):
         raise ValueError("policy must be 'rail' or 'node'")
     if (
-        current_so_mask <= 0
-        or current_su_mask <= 0
-        or current_so_mask >> num_so
-        or current_su_mask >> num_su
+        current_scaleout_mask <= 0
+        or current_scaleup_mask <= 0
+        or current_scaleout_mask >> num_scaleout
+        or current_scaleup_mask >> num_scaleup
     ):
         raise ValueError("current masks must be nonempty and within the topology")
 
@@ -307,8 +307,10 @@ def project_2d_hybrid_masks(
             if previous is None
             else replace(
                 previous,
-                failed_so_mask=previous.failed_so_mask | report.failed_so_mask,
-                failed_su_mask=previous.failed_su_mask | report.failed_su_mask,
+                failed_scaleout_mask=previous.failed_scaleout_mask
+                | report.failed_scaleout_mask,
+                failed_scaleup_mask=previous.failed_scaleup_mask
+                | report.failed_scaleup_mask,
             )
         )
         if report.local_active_mask is not None:
@@ -320,72 +322,76 @@ def project_2d_hybrid_masks(
                 if not report.local_active_mask[pos]
             )
 
-    so_mask, su_mask = current_so_mask, current_su_mask
+    scaleout_mask, scaleup_mask = current_scaleout_mask, current_scaleup_mask
     for index in removed:
         if policy == "rail":
-            su_mask &= ~(1 << (index % num_su))
+            scaleup_mask &= ~(1 << (index % num_scaleup))
         else:
-            so_mask &= ~(1 << (index // num_su))
+            scaleout_mask &= ~(1 << (index // num_scaleup))
     if policy == "rail":
-        for so in range(num_so):
+        for scaleout in range(num_scaleout):
             if not any(
                 member in alive_set
-                for member in members[so * num_su : (so + 1) * num_su]
+                for member in members[
+                    scaleout * num_scaleup : (scaleout + 1) * num_scaleup
+                ]
             ):
-                so_mask &= ~(1 << so)
+                scaleout_mask &= ~(1 << scaleout)
 
     # Isolate scale-up conflicts before deciding whether scale-out timeouts
     # are independent faults or a consequence of an already isolated peer.
     for index, report in sorted(report_by_logical.items()):
-        reporter_so, reporter_su = divmod(index, num_su)
-        for peer_su in range(num_su):
+        reporter_scaleout, reporter_scaleup = divmod(index, num_scaleup)
+        for peer_scaleup in range(num_scaleup):
             if not (
-                report.failed_su_mask & (1 << peer_su)
-                and so_mask & (1 << reporter_so)
-                and su_mask & (1 << reporter_su)
-                and su_mask & (1 << peer_su)
+                report.failed_scaleup_mask & (1 << peer_scaleup)
+                and scaleout_mask & (1 << reporter_scaleout)
+                and scaleup_mask & (1 << reporter_scaleup)
+                and scaleup_mask & (1 << peer_scaleup)
             ):
                 continue
             if policy == "rail":
-                su_mask &= ~(1 << max(reporter_su, peer_su))
+                scaleup_mask &= ~(1 << max(reporter_scaleup, peer_scaleup))
             else:
-                so_mask &= ~(1 << reporter_so)
+                scaleout_mask &= ~(1 << reporter_scaleout)
 
     for index, report in sorted(report_by_logical.items()):
-        reporter_so, reporter_su = divmod(index, num_su)
-        for peer_so in range(num_so):
+        reporter_scaleout, reporter_scaleup = divmod(index, num_scaleup)
+        for peer_scaleout in range(num_scaleout):
             if not (
-                report.failed_so_mask & (1 << peer_so)
-                and so_mask & (1 << reporter_so)
-                and so_mask & (1 << peer_so)
-                and su_mask & (1 << reporter_su)
+                report.failed_scaleout_mask & (1 << peer_scaleout)
+                and scaleout_mask & (1 << reporter_scaleout)
+                and scaleout_mask & (1 << peer_scaleout)
+                and scaleup_mask & (1 << reporter_scaleup)
             ):
                 continue
-            peer_report = report_by_logical.get(peer_so * num_su + reporter_su)
+            peer_report = report_by_logical.get(
+                peer_scaleout * num_scaleup + reporter_scaleup
+            )
             if (
                 peer_report is not None
-                and peer_report.failed_su_mask
-                and not peer_report.failed_su_mask & su_mask
-                and not peer_report.failed_so_mask
+                and peer_report.failed_scaleup_mask
+                and not peer_report.failed_scaleup_mask & scaleup_mask
+                and not peer_report.failed_scaleout_mask
             ):
                 continue
             if policy == "rail":
-                su_mask &= ~(1 << reporter_su)
+                scaleup_mask &= ~(1 << reporter_scaleup)
             else:
-                so_mask &= ~(1 << max(reporter_so, peer_so))
+                scaleout_mask &= ~(1 << max(reporter_scaleout, peer_scaleout))
 
-    if not so_mask or not su_mask:
+    if not scaleout_mask or not scaleup_mask:
         raise ValueError("no active 2D view remains")
     active = tuple(
         int(
-            bool(so_mask & (1 << (index // num_su)))
-            and bool(su_mask & (1 << (index % num_su)))
+            bool(scaleout_mask & (1 << (index // num_scaleup)))
+            and bool(scaleup_mask & (1 << (index % num_scaleup)))
         )
         for index in range(len(members))
     )
     if any(bit and member not in alive_set for member, bit in zip(members, active)):
         raise ValueError("active 2D view selects a missing member")
-    return alive, so_mask, su_mask, active
+    return alive, scaleout_mask, scaleup_mask, active
 
 
 class TCPStoreMaskConsensus:
@@ -559,8 +565,8 @@ class TCPStoreMaskConsensus:
             ):
                 raise ValueError("proposal cannot reactivate an active mask bit")
             for new, old in (
-                (proposal.active_so_mask, previous.active_so_mask),
-                (proposal.active_su_mask, previous.active_su_mask),
+                (proposal.active_scaleout_mask, previous.active_scaleout_mask),
+                (proposal.active_scaleup_mask, previous.active_scaleup_mask),
             ):
                 if old is not None and new is None:
                     raise ValueError("proposal must retain its 2D mask dimensions")
@@ -586,8 +592,8 @@ class TCPStoreMaskConsensus:
         expected_alive: Sequence[int],
         expected_active_mask: Sequence[int],
         *,
-        expected_so_mask: Optional[int] = None,
-        expected_su_mask: Optional[int] = None,
+        expected_scaleout_mask: Optional[int] = None,
+        expected_scaleup_mask: Optional[int] = None,
     ) -> MaskConsensusDecision:
         decision = self.read_decision(expected_epoch)
         if decision is None:
@@ -595,8 +601,8 @@ class TCPStoreMaskConsensus:
         if (
             decision.alive_members != tuple(sorted(expected_alive))
             or decision.active_mask != tuple(expected_active_mask)
-            or decision.active_so_mask != expected_so_mask
-            or decision.active_su_mask != expected_su_mask
+            or decision.active_scaleout_mask != expected_scaleout_mask
+            or decision.active_scaleup_mask != expected_scaleup_mask
         ):
             raise RuntimeError(
                 "mask consensus view does not match the committed decision"

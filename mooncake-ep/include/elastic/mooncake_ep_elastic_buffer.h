@@ -107,12 +107,13 @@ class MooncakeElasticBuffer {
     void destroy();
     void abort();
     std::tuple<bool, uint64_t, uint64_t, uint64_t> query_fault_status() const;
-    bool run_recovery_fence(uint64_t alive_so_mask, uint64_t stream_ptr = 0);
-    uint64_t cleanup_and_apply_masks(uint64_t active_so_mask,
-                                     uint64_t active_su_mask,
+    bool run_recovery_fence(uint64_t alive_scaleout_mask,
+                            uint64_t stream_ptr = 0);
+    uint64_t cleanup_and_apply_masks(uint64_t active_scaleout_mask,
+                                     uint64_t active_scaleup_mask,
                                      uint64_t stream_ptr = 0);
     std::pair<uint64_t, uint64_t> get_active_masks() const {
-        return {active_so_mask_, active_su_mask_};
+        return {active_scaleout_mask_, active_scaleup_mask_};
     }
     uint64_t get_recovery_epoch() const { return recovery_epoch_; }
     bool using_nccl() const { return nccl_state_ != nullptr; }
@@ -208,16 +209,16 @@ class MooncakeElasticBuffer {
     ElasticFaultState* fault_state_ = nullptr;
     ElasticFaultState* mapped_fault_state_ = nullptr;
     std::shared_ptr<void> device_fault_state_owner_;
-    uint64_t active_so_mask_ = 1;
-    uint64_t active_su_mask_ = 1;
-    uint64_t last_fenced_rail_so_mask_ = 1;
+    uint64_t active_scaleout_mask_ = 1;
+    uint64_t active_scaleup_mask_ = 1;
+    uint64_t last_fenced_rail_scaleout_mask_ = 1;
     uint64_t recovery_epoch_ = 0;
     int max_channels_used_ = 0;
     bool fence_ready_ = false;
     bool fence_failed_ = false;
     bool aborted_ = false;
-    uint64_t aborted_so_mask_ = 0;
-    uint64_t aborted_su_mask_ = 0;
+    uint64_t aborted_scaleout_mask_ = 0;
+    uint64_t aborted_scaleup_mask_ = 0;
     std::shared_ptr<void> deterministic_rank_count_buffer_;
     int64_t deterministic_rank_count_buffer_bytes_ = 0;
     int device_id_ = -1;

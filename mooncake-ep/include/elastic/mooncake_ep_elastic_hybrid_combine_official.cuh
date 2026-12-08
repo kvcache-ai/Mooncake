@@ -201,7 +201,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                     if (const auto j = i * 32 + lane_idx;
                         (i < (kNumScaleupRanksPerLane - 1) or
                          j < kNumScaleupRanks) &&
-                        (fault.active_su_mask & (uint64_t{1} << j))) {
+                        (fault.active_scaleup_mask & (uint64_t{1} << j))) {
                         // NOTES: save some traffic with
                         // `stored_old_num_tokens_sent` Also, we cannot rewrite
                         // a finished slot, if the peer is going to clean it
@@ -238,7 +238,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                 stored_token_idx[i] =
                     (i < (kNumScaleupRanksPerLane - 1) or
                      j < kNumScaleupRanks) &&
-                            (fault.active_su_mask & (uint64_t{1} << j))
+                            (fault.active_scaleup_mask & (uint64_t{1} << j))
                         ? __ldg(
                               channel_linked_list +
                               channel_idx *
@@ -299,7 +299,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                 const auto src_scaleout_rank_idx =
                     src_global_token_idx /
                     (kNumMaxTokensPerRank * kNumScaleupRanks);
-                if (!(fault.active_so_mask &
+                if (!(fault.active_scaleout_mask &
                       (uint64_t{1} << src_scaleout_rank_idx)))
                     continue;
                 auto token_buffer = [&]() {
@@ -563,13 +563,13 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
                                                    2 + kNumTopk + lane_idx)
                                            : -1;
             if (src_token_global_idx < 0) break;
-            if (!(fault.active_so_mask &
+            if (!(fault.active_scaleout_mask &
                   (uint64_t{1} << src_scaleout_rank_idx)) ||
-                !(fault.active_su_mask &
+                !(fault.active_scaleup_mask &
                   (uint64_t{1} << (src_rank_idx % kNumScaleupRanks))))
                 continue;
             if (stored_src_scaleup_rank_idx >= 0 &&
-                !(fault.active_su_mask &
+                !(fault.active_scaleup_mask &
                   (uint64_t{1} << stored_src_scaleup_rank_idx))) {
                 stored_src_scaleup_rank_idx = -1;
                 stored_src_slot_idx = -1;
@@ -833,7 +833,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         for (int j = 0; j < kNumScaleupRanksPerLane; ++j) {
             const auto k = j * 32 + lane_idx;
             if ((j < (kNumScaleupRanksPerLane - 1) or k < kNumScaleupRanks) &&
-                (fault.active_su_mask & (uint64_t{1} << k)))
+                (fault.active_scaleup_mask & (uint64_t{1} << k)))
                 *workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, k) =
                     0;
         }
@@ -843,7 +843,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
         EP_STATIC_ASSERT(kNumScaleoutRanks <= 32, "Invalid ranks");
         const auto expected_signal = math::pack2<int, int64_t>(1, 0);
         if (lane_idx < kNumScaleoutRanks &&
-            (fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
+            (fault.active_scaleout_mask & (uint64_t{1} << lane_idx)) &&
             !comm::aborted(fault)) {
             // Update remote tails
             auto* remote_tail =
@@ -864,7 +864,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
 
         if constexpr (Ops::kIsNccl) {
             if (lane_idx < kNumScaleoutRanks && lane_idx != scaleout_rank_idx &&
-                (fault.active_so_mask & (uint64_t{1} << lane_idx)) &&
+                (fault.active_scaleout_mask & (uint64_t{1} << lane_idx)) &&
                 (sent_remote_put_mask & (1u << lane_idx))) {
                 gin.wait_flush_peer(fault, lane_idx);
             }
@@ -873,7 +873,7 @@ __device__ __forceinline__ void hybrid_combine_kernel_impl(
 
         // Wait tail arrival.
         if (lane_idx < kNumScaleoutRanks &&
-            (fault.active_so_mask & (uint64_t{1} << lane_idx))) {
+            (fault.active_scaleout_mask & (uint64_t{1} << lane_idx))) {
             const auto wait_ptr =
                 workspace_layout.get_scaleout_channel_signaled_tail_ptr(
                     channel_idx, lane_idx);

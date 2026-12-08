@@ -30,14 +30,14 @@ constexpr int kIbgdaElasticHybridChannelsPerSm = 4;
 constexpr int kNcclElasticHybridChannelsPerSm = 8;
 
 #ifdef USE_NCCL_DEVICE
-std::shared_ptr<void> allocate_device_fault_state(uint64_t active_so_mask,
-                                                  uint64_t active_su_mask) {
+std::shared_ptr<void> allocate_device_fault_state(
+    uint64_t active_scaleout_mask, uint64_t active_scaleup_mask) {
     void* ptr = nullptr;
     CUDA_CHECK(cudaMalloc(&ptr, sizeof(ElasticDeviceFaultState)));
     std::shared_ptr<void> owner(ptr, [](void* p) { cudaFree(p); });
     ElasticDeviceFaultState state{};
-    state.active_so_mask = active_so_mask;
-    state.active_su_mask = active_su_mask;
+    state.active_scaleout_mask = active_scaleout_mask;
+    state.active_scaleup_mask = active_scaleup_mask;
     CUDA_CHECK(cudaMemcpy(ptr, &state, sizeof(state), cudaMemcpyHostToDevice));
     return owner;
 }
@@ -452,8 +452,8 @@ ElasticLaunchContext MooncakeElasticBuffer::make_launch_context(
     ctx.num_scaleup_ranks = topology_.num_scaleup_ranks;
     ctx.is_scaleup_nvlink = topology_.scaleup_lsa;
     ctx.timeout_cycles = timeout_cycles;
-    ctx.active_so_mask = active_so_mask_;
-    ctx.active_su_mask = active_su_mask_;
+    ctx.active_scaleout_mask = active_scaleout_mask_;
+    ctx.active_scaleup_mask = active_scaleup_mask_;
     ctx.fault_state = mapped_fault_state_;
     ctx.device_fault_state =
         static_cast<ElasticDeviceFaultState*>(device_fault_state_owner_.get());
@@ -626,15 +626,15 @@ MooncakeElasticBuffer::MooncakeElasticBuffer(
         native_buffer_->initialize_local_peer();
     }
 
-    active_so_mask_ = full_rank_mask(topology_.num_scaleout_ranks);
-    active_su_mask_ = full_rank_mask(topology_.num_scaleup_ranks);
-    last_fenced_rail_so_mask_ = active_so_mask_;
+    active_scaleout_mask_ = full_rank_mask(topology_.num_scaleout_ranks);
+    active_scaleup_mask_ = full_rank_mask(topology_.num_scaleup_ranks);
+    last_fenced_rail_scaleout_mask_ = active_scaleout_mask_;
 #ifdef USE_NCCL_DEVICE
     bool fault_workspace_valid = true;
     if (using_nccl()) {
         try {
-            device_fault_state_owner_ =
-                allocate_device_fault_state(active_so_mask_, active_su_mask_);
+            device_fault_state_owner_ = allocate_device_fault_state(
+                active_scaleout_mask_, active_scaleup_mask_);
             if (config_.deterministic && topology_.num_scaleout_ranks == 1)
                 ensure_deterministic_rank_count_buffer(physical_num_sms_);
         } catch (...) {
@@ -776,8 +776,8 @@ void MooncakeElasticBuffer::abort() {
 #endif
     aborted_ = true;
     if (fault_state_) {
-        aborted_so_mask_ = fault_state_->failed_so_mask;
-        aborted_su_mask_ = fault_state_->failed_su_mask;
+        aborted_scaleout_mask_ = fault_state_->failed_scaleout_mask;
+        aborted_scaleup_mask_ = fault_state_->failed_scaleup_mask;
     }
     destroy();
     if (status != 0) {
@@ -788,19 +788,20 @@ void MooncakeElasticBuffer::abort() {
 std::tuple<bool, uint64_t, uint64_t, uint64_t>
 MooncakeElasticBuffer::query_fault_status() const {
     if (!fault_state_)
-        return {aborted_, aborted_so_mask_, aborted_su_mask_, recovery_epoch_};
-    return {fault_state_->sticky_abort != 0, fault_state_->failed_so_mask,
-            fault_state_->failed_su_mask, recovery_epoch_};
+        return {aborted_, aborted_scaleout_mask_, aborted_scaleup_mask_,
+                recovery_epoch_};
+    return {fault_state_->sticky_abort != 0, fault_state_->failed_scaleout_mask,
+            fault_state_->failed_scaleup_mask, recovery_epoch_};
 }
 
-bool MooncakeElasticBuffer::run_recovery_fence(uint64_t alive_so_mask,
+bool MooncakeElasticBuffer::run_recovery_fence(uint64_t alive_scaleout_mask,
                                                uint64_t stream_ptr) {
 #ifdef USE_NCCL_DEVICE
     if (!nccl_state_ || destroyed_ || fence_failed_ || fence_ready_ ||
-        !alive_so_mask ||
-        (alive_so_mask & ~full_rank_mask(topology_.num_scaleout_ranks)) ||
-        (alive_so_mask & ~last_fenced_rail_so_mask_) ||
-        !(alive_so_mask & (uint64_t{1} << topology_.scaleout_rank_idx))) {
+        !alive_scaleout_mask ||
+        (alive_scaleout_mask & ~full_rank_mask(topology_.num_scaleout_ranks)) ||
+        (alive_scaleout_mask & ~last_fenced_rail_scaleout_mask_) ||
+        !(alive_scaleout_mask & (uint64_t{1} << topology_.scaleout_rank_idx))) {
         return false;
     }
     const ScopedCudaDevice device_guard(device_id_);
@@ -813,8 +814,8 @@ bool MooncakeElasticBuffer::run_recovery_fence(uint64_t alive_so_mask,
                   config_.num_gpu_timeout_secs * 1000;
     auto ctx = make_launch_context(timeout_cycles);
     fault_state_->fence_ok = 1;
-    launch_nccl_elastic_recovery_fence(ctx, alive_so_mask, recovery_epoch_,
-                                       stream);
+    launch_nccl_elastic_recovery_fence(ctx, alive_scaleout_mask,
+                                       recovery_epoch_, stream);
     const auto fence_status = cudaStreamSynchronize(stream);
     if (fence_status != cudaSuccess) fence_failed_ = true;
     CUDA_CHECK(fence_status);
@@ -822,24 +823,24 @@ bool MooncakeElasticBuffer::run_recovery_fence(uint64_t alive_so_mask,
         fence_failed_ = true;
         return false;
     }
-    last_fenced_rail_so_mask_ = alive_so_mask;
+    last_fenced_rail_scaleout_mask_ = alive_scaleout_mask;
     fence_ready_ = true;
     return true;
 #else
-    (void)alive_so_mask;
+    (void)alive_scaleout_mask;
     (void)stream_ptr;
     return false;
 #endif
 }
 
-uint64_t MooncakeElasticBuffer::cleanup_and_apply_masks(uint64_t active_so_mask,
-                                                        uint64_t active_su_mask,
-                                                        uint64_t stream_ptr) {
+uint64_t MooncakeElasticBuffer::cleanup_and_apply_masks(
+    uint64_t active_scaleout_mask, uint64_t active_scaleup_mask,
+    uint64_t stream_ptr) {
 #ifdef USE_NCCL_DEVICE
     if (!nccl_state_ || destroyed_ || fence_failed_ || !fence_ready_ ||
-        !active_so_mask || !active_su_mask ||
-        (active_so_mask & ~active_so_mask_) ||
-        (active_su_mask & ~active_su_mask_)) {
+        !active_scaleout_mask || !active_scaleup_mask ||
+        (active_scaleout_mask & ~active_scaleout_mask_) ||
+        (active_scaleup_mask & ~active_scaleup_mask_)) {
         throw std::invalid_argument(
             "invalid NCCL ElasticBuffer recovery masks");
     }
@@ -848,16 +849,16 @@ uint64_t MooncakeElasticBuffer::cleanup_and_apply_masks(uint64_t active_so_mask,
                              : communication_stream();
     auto ctx = make_launch_context(-1);
     launch_nccl_elastic_recovery_cleanup(
-        ctx, active_so_mask & last_fenced_rail_so_mask_, active_so_mask,
-        active_su_mask, max_channels_used_, stream);
+        ctx, active_scaleout_mask & last_fenced_rail_scaleout_mask_,
+        active_scaleout_mask, active_scaleup_mask, max_channels_used_, stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    active_so_mask_ = active_so_mask;
-    active_su_mask_ = active_su_mask;
+    active_scaleout_mask_ = active_scaleout_mask;
+    active_scaleup_mask_ = active_scaleup_mask;
     fence_ready_ = false;
     return ++recovery_epoch_;
 #else
-    (void)active_so_mask;
-    (void)active_su_mask;
+    (void)active_scaleout_mask;
+    (void)active_scaleup_mask;
     (void)stream_ptr;
     throw std::runtime_error("NCCL device support is unavailable");
 #endif
@@ -931,9 +932,9 @@ void MooncakeElasticBuffer::reconfigure_nccl_membership(
     nccl_state_ = std::move(candidate);
     topology_ = candidate_topology;
     device_fault_state_owner_ = std::move(candidate_device_fault_state);
-    active_so_mask_ = full_rank_mask(topology_.num_scaleout_ranks);
-    active_su_mask_ = full_rank_mask(topology_.num_scaleup_ranks);
-    last_fenced_rail_so_mask_ = active_so_mask_;
+    active_scaleout_mask_ = full_rank_mask(topology_.num_scaleout_ranks);
+    active_scaleup_mask_ = full_rank_mask(topology_.num_scaleup_ranks);
+    last_fenced_rail_scaleout_mask_ = active_scaleout_mask_;
     recovery_epoch_ = 0;
     fence_ready_ = false;
     fence_failed_ = false;

@@ -43,9 +43,10 @@ __device__ __forceinline__ bool warp_aborted(const ElasticKernelFault& fault) {
 __device__ __forceinline__ void mark_timeout(const ElasticKernelFault& fault,
                                              FailedTeam team, int peer) {
     if (!fault.state) return;
-    auto* mask = team == FailedTeam::kScaleout  ? &fault.state->failed_so_mask
-                 : team == FailedTeam::kScaleup ? &fault.state->failed_su_mask
-                                                : nullptr;
+    auto* mask =
+        team == FailedTeam::kScaleout  ? &fault.state->failed_scaleout_mask
+        : team == FailedTeam::kScaleup ? &fault.state->failed_scaleup_mask
+                                       : nullptr;
     fault_detail::mark_timeout(fault, mask, peer);
 }
 
@@ -234,7 +235,7 @@ __forceinline__ __device__ void mooncake_barrier_wo_local_sync(
 
     if constexpr (Ops::kIsNccl &&
                   std::is_same_v<team_t, transport::ScaleupTeam>) {
-        const auto active_su_mask = resolve_active_su_mask(fault);
+        const auto active_scaleup_mask = resolve_active_scaleup_mask(fault);
         auto* aligned = reinterpret_cast<int*>(
             (reinterpret_cast<uintptr_t>(base_signal) + 31) & ~uintptr_t{31});
         const int epoch = static_cast<int>(sequence + 1);
@@ -243,7 +244,8 @@ __forceinline__ __device__ void mooncake_barrier_wo_local_sync(
             __syncthreads();
         }
         if (thread_idx < kNumRanks &&
-            (active_su_mask & (uint64_t{1} << thread_idx)) && !aborted(fault)) {
+            (active_scaleup_mask & (uint64_t{1} << thread_idx)) &&
+            !aborted(fault)) {
             auto* dst = static_cast<int*>(gin.template get_sym_ptr<team_t>(
                 aligned + rank_idx, thread_idx));
             ptx::st_release_sys(dst, epoch);
@@ -252,7 +254,7 @@ __forceinline__ __device__ void mooncake_barrier_wo_local_sync(
         if (thread_idx == 0)
             atomicAdd(workspace.get_nvl_barrier_counter_ptr(kTag), 1ULL);
         if (thread_idx < kNumRanks &&
-            (active_su_mask & (uint64_t{1} << thread_idx))) {
+            (active_scaleup_mask & (uint64_t{1} << thread_idx))) {
             timeout_while_abortable<kNumTimeoutCycles>(
                 fault,
                 [=](const bool&) {
@@ -302,18 +304,18 @@ __forceinline__ __device__ void nccl_gin_barrier_wo_local_sync(
     const ElasticKernelFault& fault) {
     if (barrier_sm_idx != 0) return;
     (void)workspace;
-    const auto active_so_mask = resolve_active_so_mask(fault);
+    const auto active_scaleout_mask = resolve_active_scaleout_mask(fault);
 
     for (int dst_team_rank = thread_idx; dst_team_rank < kNumTeamRanks;
          dst_team_rank += kNumThreads) {
-        if ((active_so_mask & (uint64_t{1} << dst_team_rank)) &&
+        if ((active_scaleout_mask & (uint64_t{1} << dst_team_rank)) &&
             !aborted(fault))
             gin.gin_barrier_signal_inc<team_t>(dst_team_rank, team_rank_idx);
     }
 
     for (int src_team_rank = thread_idx; src_team_rank < kNumTeamRanks;
          src_team_rank += kNumThreads) {
-        if (!(active_so_mask & (uint64_t{1} << src_team_rank))) continue;
+        if (!(active_scaleout_mask & (uint64_t{1} << src_team_rank))) continue;
         const uint64_t target = gin.gin_barrier_advance_shadow(src_team_rank);
         timeout_while_abortable<kNumTimeoutCycles>(
             fault,

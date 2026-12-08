@@ -970,8 +970,8 @@ class ElasticBuffer:
         self._reset_fault_masks()
 
     def _reset_fault_masks(self) -> None:
-        self._active_so_mask = (1 << self.num_scaleout_ranks) - 1
-        self._active_su_mask = (1 << self.num_scaleup_ranks) - 1
+        self._active_scaleout_mask = (1 << self.num_scaleout_ranks) - 1
+        self._active_scaleup_mask = (1 << self.num_scaleup_ranks) - 1
 
     def _check_data_path(self) -> None:
         state = self._ft_state
@@ -1042,7 +1042,7 @@ class ElasticBuffer:
         with self._transition_lock:
             runtime = self.runtime
             query = getattr(runtime, "query_fault_status", None)
-            aborted, failed_so, failed_su, epoch = (
+            aborted, failed_scaleout, failed_scaleup, epoch = (
                 query() if query is not None else (False, 0, 0, self._recovery_epoch)
             )
             if aborted and self._ft_state in (
@@ -1053,10 +1053,10 @@ class ElasticBuffer:
                 self._ft_state = "FAULTED"
             return {
                 "aborted": bool(aborted),
-                "failed_so_mask": int(failed_so),
-                "failed_su_mask": int(failed_su),
-                "reporter_so": self.scaleout_rank_idx,
-                "reporter_su": self.scaleup_rank_idx,
+                "failed_scaleout_mask": int(failed_scaleout),
+                "failed_scaleup_mask": int(failed_scaleup),
+                "reporter_scaleout": self.scaleout_rank_idx,
+                "reporter_scaleup": self.scaleup_rank_idx,
                 "generation": self._generation,
                 "recovery_epoch": int(epoch),
                 "state": self._ft_state,
@@ -1095,30 +1095,30 @@ class ElasticBuffer:
             status = self.query_fault_status()
             report = MaskFaultReport(
                 rank=self._transport_rank,
-                failed_so_mask=status["failed_so_mask"],
-                failed_su_mask=status["failed_su_mask"],
-                reporter_so=status["reporter_so"],
-                reporter_su=status["reporter_su"],
+                failed_scaleout_mask=status["failed_scaleout_mask"],
+                failed_scaleup_mask=status["failed_scaleup_mask"],
+                reporter_scaleout=status["reporter_scaleout"],
+                reporter_scaleup=status["reporter_scaleup"],
                 generation=status["generation"],
             )
-            num_so, num_su = self.num_scaleout_ranks, self.num_scaleup_ranks
-            current_so, current_su, epoch = (
-                self._active_so_mask,
-                self._active_su_mask,
+            num_scaleout, num_scaleup = self.num_scaleout_ranks, self.num_scaleup_ranks
+            current_scaleout, current_scaleup, epoch = (
+                self._active_scaleout_mask,
+                self._active_scaleup_mask,
                 self._recovery_epoch,
             )
 
         def compute(next_epoch, reports):
-            alive, so, su, active = project_2d_hybrid_masks(
+            alive, scaleout, scaleup, active = project_2d_hybrid_masks(
                 consensus.members,
-                num_so,
-                num_su,
-                current_so,
-                current_su,
+                num_scaleout,
+                num_scaleup,
+                current_scaleout,
+                current_scaleup,
                 reports,
                 policy=policy,
             )
-            return MaskConsensusDecision(next_epoch, alive, active, so, su)
+            return MaskConsensusDecision(next_epoch, alive, active, scaleout, scaleup)
 
         decision = consensus.propose_and_commit(
             report,
@@ -1130,8 +1130,8 @@ class ElasticBuffer:
             self.abort_and_destroy()
             raise RuntimeError("ElasticBuffer rank was fenced out by mask consensus")
         self.recover_in_place(
-            decision.active_so_mask,
-            decision.active_su_mask,
+            decision.active_scaleout_mask,
+            decision.active_scaleup_mask,
             f"{store_namespace}/recover-e{decision.epoch}",
             decision.alive_members,
         )
@@ -1142,8 +1142,11 @@ class ElasticBuffer:
     ) -> MaskConsensusDecision:
         with self._transition_lock:
             consensus = self._mask_consensus(store_namespace)
-            so_mask, su_mask = self._active_so_mask, self._active_su_mask
-            num_ranks, num_su = self.num_ranks, self.num_scaleup_ranks
+            scaleout_mask, scaleup_mask = (
+                self._active_scaleout_mask,
+                self._active_scaleup_mask,
+            )
+            num_ranks, num_scaleup = self.num_ranks, self.num_scaleup_ranks
             transport_rank = self._transport_rank
         decision = consensus.read_decision(epoch)
         if decision is None:
@@ -1154,8 +1157,8 @@ class ElasticBuffer:
             )
         active = tuple(
             int(
-                bool(so_mask & (1 << (rank // num_su)))
-                and bool(su_mask & (1 << (rank % num_su)))
+                bool(scaleout_mask & (1 << (rank // num_scaleup)))
+                and bool(scaleup_mask & (1 << (rank % num_scaleup)))
             )
             for rank in range(num_ranks)
         )
@@ -1163,14 +1166,14 @@ class ElasticBuffer:
             epoch,
             decision.alive_members,
             active,
-            expected_so_mask=so_mask,
-            expected_su_mask=su_mask,
+            expected_scaleout_mask=scaleout_mask,
+            expected_scaleup_mask=scaleup_mask,
         )
 
     def recover_in_place(
         self,
-        active_so_mask: int,
-        active_su_mask: int,
+        active_scaleout_mask: int,
+        active_scaleup_mask: int,
         recovery_namespace: str,
         alive_old_members: Sequence[int],
     ) -> str:
@@ -1186,10 +1189,10 @@ class ElasticBuffer:
                     "alive_old_members must contain this rank and be a unique old-member subset"
                 )
             if (
-                active_so_mask <= 0
-                or active_su_mask <= 0
-                or active_so_mask & ~self._active_so_mask
-                or active_su_mask & ~self._active_su_mask
+                active_scaleout_mask <= 0
+                or active_scaleup_mask <= 0
+                or active_scaleout_mask & ~self._active_scaleout_mask
+                or active_scaleup_mask & ~self._active_scaleup_mask
             ):
                 raise ValueError(
                     "recovery masks must be nonempty and cannot reactivate isolated bits"
@@ -1197,8 +1200,8 @@ class ElasticBuffer:
             active = {
                 member
                 for rank, member in enumerate(self._members)
-                if active_so_mask & (1 << (rank // self.num_scaleup_ranks))
-                and active_su_mask & (1 << (rank % self.num_scaleup_ranks))
+                if active_scaleout_mask & (1 << (rank // self.num_scaleup_ranks))
+                and active_scaleup_mask & (1 << (rank % self.num_scaleup_ranks))
             }
             if not active or not active.issubset(alive):
                 raise ValueError("recovery masks must select only alive old members")
@@ -1213,11 +1216,11 @@ class ElasticBuffer:
             self._wait_for_launches()
             if self.runtime is not runtime or self._ft_state != "RECOVERING":
                 raise RuntimeError("ElasticBuffer recovery was interrupted")
-            alive_so_mask = 0
+            alive_scaleout_mask = 0
             for member in alive:
                 logical = self._members.index(member)
                 if logical % self.num_scaleup_ranks == self.scaleup_rank_idx:
-                    alive_so_mask |= 1 << (logical // self.num_scaleup_ranks)
+                    alive_scaleout_mask |= 1 << (logical // self.num_scaleup_ranks)
         try:
             collectives = TCPStoreCollectives(
                 clone_tcp_store(self._tcp_store),
@@ -1226,7 +1229,7 @@ class ElasticBuffer:
                 recovery_namespace,
                 self._store_timeout_secs,
             )
-            plan = (int(active_so_mask), int(active_su_mask), tuple(alive))
+            plan = (int(active_scaleout_mask), int(active_scaleup_mask), tuple(alive))
             plans = collectives.all_gather("recover-plan", plan)
             if any(other != plan for other in plans):
                 raise RuntimeError(
@@ -1234,15 +1237,17 @@ class ElasticBuffer:
                 )
             if torch.cuda.is_available():
                 torch.cuda.synchronize(self._device_index)
-            if not runtime.run_recovery_fence(alive_so_mask):
+            if not runtime.run_recovery_fence(alive_scaleout_mask):
                 raise RuntimeError("ElasticBuffer recovery fence failed")
             collectives.barrier("recover-quiesced")
             with self._transition_lock:
                 if self.runtime is not runtime or self._ft_state != "RECOVERING":
                     raise RuntimeError("ElasticBuffer recovery was interrupted")
-                self._active_so_mask = active_so_mask
-                self._active_su_mask = active_su_mask
-            epoch = runtime.cleanup_and_apply_masks(active_so_mask, active_su_mask)
+                self._active_scaleout_mask = active_scaleout_mask
+                self._active_scaleup_mask = active_scaleup_mask
+            epoch = runtime.cleanup_and_apply_masks(
+                active_scaleout_mask, active_scaleup_mask
+            )
             if torch.cuda.is_available():
                 torch.cuda.synchronize(self._device_index)
             with self._transition_lock:
