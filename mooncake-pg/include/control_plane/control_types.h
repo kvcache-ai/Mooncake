@@ -127,6 +127,9 @@ struct DeviceTransferEndpoint {
     // request an installation or invalidate installed resources.
     uint64_t version = 0;
 
+    // Process identity for topology decisions. Empty when unavailable.
+    std::string host_id;
+
     bool operator==(const DeviceTransferEndpoint&) const = default;
 };
 
@@ -151,6 +154,10 @@ struct DeviceTransferRouteInfo {
     // the destination rank's directly mapped GPU memory.
     bool native_atomics = false;
 
+    [[nodiscard]] bool supportsDirectLl() const noexcept {
+        return directly_addressable && native_atomics;
+    }
+
     bool operator==(const DeviceTransferRouteInfo&) const = default;
 };
 
@@ -167,6 +174,7 @@ enum class DeviceCollectiveAlgorithm : uint8_t {
     TwoShot = 4,
     Pairwise = 5,
     Star = 6,
+    HierarchicalOneShotRing = 7,
 };
 
 // Runtime, protocol and algorithm endpoints owned by one communicator.
@@ -309,6 +317,9 @@ struct GroupView {
     int32_t max_group_size = 0;          // fixed in-group slot capacity
     std::vector<GlobalRank> rank_order;  // InGroupRank -> GlobalRank
     std::vector<GroupMember> members;    // indexed by GlobalRank
+
+    // Leader GlobalRank for each rank in active-view order.
+    std::vector<GlobalRank> hierarchical_leaders;
 
     bool operator==(const GroupView&) const = default;
 };
