@@ -39,8 +39,8 @@ struct AutoDiscoverConfig {
 // A default-constructed TransferEngineConfig holds the built-in defaults,
 // which are also those of the process-wide configuration when no MC_*
 // variable is set. FromEnvironment() starts from the process-wide
-// configuration instead. Values set here are not range-checked the way the
-// MC_* variables are.
+// configuration instead. init() checks the four notification sizes against
+// the ranges defined below.
 //
 // This header includes neither config.h nor any RDMA header.
 struct TransferEngineConfig {
@@ -69,6 +69,18 @@ struct TransferEngineConfig {
     // How long a notification waits for an in-flight rdma_twosided connect
     // to the same peer, in ms (MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS, 100-600000).
     std::uint32_t rdma_notify_connect_timeout_ms = 10000;
+
+    // Allowed ranges of the four notification sizes above, the same as for
+    // the MC_RDMA_NOTIFY_* environment variables. init() fails with
+    // ERR_INVALID_ARGUMENT if a value lies outside its range.
+    static constexpr std::size_t kMinRdmaNotifyRecvCount = 1;
+    static constexpr std::size_t kMaxRdmaNotifyRecvCount = 4096;
+    static constexpr std::size_t kMinRdmaNotifyBufferSize = 256;
+    static constexpr std::size_t kMaxRdmaNotifyBufferSize = 65536;
+    static constexpr std::size_t kMinRdmaNotifyMaxPendingSends = 1;
+    static constexpr std::size_t kMaxRdmaNotifyMaxPendingSends = 4096;
+    static constexpr std::uint32_t kMinRdmaNotifyConnectTimeoutMs = 100;
+    static constexpr std::uint32_t kMaxRdmaNotifyConnectTimeoutMs = 600000;
 
     // The notification settings as the process-wide configuration has them
     // now; auto_discover and whitelist_filters at their defaults.

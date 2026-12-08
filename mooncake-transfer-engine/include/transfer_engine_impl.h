@@ -477,9 +477,18 @@ class TransferEngineImpl {
         rdma_notify_enabled_ = enabled;
     }
 
+    // The notification switches of the configuration the last successful
+    // init() fixed; before init(), and after an init() that failed, of the one
+    // init() would fix. Not through config(), which copies the whole
+    // configuration: sendNotifyByName() reads these.
     bool rdmaNotifyEnabled() const {
-        return rdma_notify_enabled_.value_or(
-            globalConfig().rdma_notify_enabled);
+        return frozen_ ? frozen_->rdma_notify_enabled
+                       : configForInit().rdma_notify_enabled;
+    }
+
+    bool rdmaNotifyOobFallback() const {
+        return frozen_ ? frozen_->rdma_notify_oob_fallback
+                       : configForInit().rdma_notify_oob_fallback;
     }
 
     // Optional transport hint carried by the protocol argument of init(). An
@@ -646,7 +655,8 @@ class TransferEngineImpl {
     // init() that failed. The MultiTransport and every transport hold this
     // same object. As before, the setters, init(), config() and freeEngine()
     // of one engine must not run at the same time; after a successful init()
-    // config() reads only frozen_, which the setters leave alone.
+    // config(), rdmaNotifyEnabled() and rdmaNotifyOobFallback() read only
+    // frozen_, which the setters leave alone.
     std::shared_ptr<const TransferEngineConfig> frozen_;
     // Set by setRdmaNotifyEnabled(); unset follows the configuration.
     std::optional<bool> rdma_notify_enabled_;

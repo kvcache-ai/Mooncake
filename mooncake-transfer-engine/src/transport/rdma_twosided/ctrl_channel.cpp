@@ -63,10 +63,10 @@ CtrlChannel::CtrlChannel(RdmaTwoSidedTransport &transport, RdmaContext &context,
     : transport_(transport),
       context_(context),
       peer_server_name_(std::move(peer_server_name)) {
-    auto &cfg = globalConfig();
-    recv_count_ = cfg.rdma_notify_recv_count;
-    buffer_size_ = cfg.rdma_notify_buffer_size;
-    max_pending_sends_ = cfg.rdma_notify_max_pending_sends;
+    const auto cfg = transport_.engineConfig();
+    recv_count_ = cfg->rdma_notify_recv_count;
+    buffer_size_ = cfg->rdma_notify_buffer_size;
+    max_pending_sends_ = cfg->rdma_notify_max_pending_sends;
 }
 
 CtrlChannel::~CtrlChannel() { disconnect(); }
@@ -79,9 +79,11 @@ int CtrlChannel::construct() {
 
 int CtrlChannel::createResources() {
     auto &cfg = globalConfig();
-    recv_count_ = cfg.rdma_notify_recv_count;
-    buffer_size_ = cfg.rdma_notify_buffer_size;
-    max_pending_sends_ = cfg.rdma_notify_max_pending_sends;
+    // The notification sizes are per engine; max_cqe below stays process-wide.
+    const auto notify_cfg = transport_.engineConfig();
+    recv_count_ = notify_cfg->rdma_notify_recv_count;
+    buffer_size_ = notify_cfg->rdma_notify_buffer_size;
+    max_pending_sends_ = notify_cfg->rdma_notify_max_pending_sends;
     if (recv_count_ == 0 || buffer_size_ == 0 || max_pending_sends_ == 0) {
         return ERR_INVALID_ARGUMENT;
     }
