@@ -104,12 +104,13 @@ def _replica_types(descs, key):
 
 # NOTE on probe interval: batch_get_replica_desc goes through the normal
 # (lease-granting) replica query, so every poll extends the read lease of
-# every probed key, and leased objects cannot be evicted. The poll interval
-# MUST be larger than the master's default_kv_lease_ttl (500 ms in the CI
-# smoke); an interval at or below the lease TTL keeps every key leased
-# forever and livelocks eviction+offload (observed 2026-09-20: 2034
-# eviction rounds, zero victims).
+# every probed key, and leased objects cannot be evicted. When looking for
+# a cold key, leave more than one lease TTL between batch probes so eviction
+# can make progress (the CI smoke uses a 500 ms lease).
 POLL_INTERVAL_SECONDS = float(os.getenv("PREFETCH_POLL_INTERVAL_SECONDS", "1.0"))
+# After triggering prefetch, poll only the target faster than the lease TTL
+# to observe the promotion before its replica can be evicted again.
+PROMOTION_POLL_INTERVAL_SECONDS = 0.1
 
 
 def wait_until(cond, timeout_s, interval=None, desc=""):
@@ -145,16 +146,12 @@ class TestPrefetchOnExist(unittest.TestCase):
             raise unittest.SkipTest(
                 f"needs the smoke-script master at {master} (run via run_ssd_offload_smoke.sh)"
             )
-        cls.store = MooncakeDistributedStore()
-        setup_store(cls.store)
 
-    @classmethod
-    def tearDownClass(cls):
-        # Unmount this class's segment so it does not inflate the master's
-        # capacity accounting for the rest of the run.
-        if getattr(cls, "store", None) is not None:
-            cls.store.close()
-            cls.store = None
+    def setUp(self):
+        # Each test needs an empty segment so its own writes drive eviction.
+        self.store = MooncakeDistributedStore()
+        self.addCleanup(self.store.close)
+        setup_store(self.store)
 
     def _make_cold_keys(self, tag, num_keys=96, value_size=1024 * 1024):
         """Overflow DRAM so eviction + offload leaves some keys
@@ -216,13 +213,15 @@ class TestPrefetchOnExist(unittest.TestCase):
         self.assertEqual(self.store.is_exist(cold_key, _prefetch_options(True)), 1)
 
         def _promoted():
-            return self._has_memory_replica(cold_key), _replica_types(
+            types = _replica_types(
                 self.store.batch_get_replica_desc([cold_key]), cold_key
             )
+            return "MEMORY" in types, types
 
         wait_until(
             _promoted,
             PREFETCH_WAIT_SECONDS,
+            interval=PROMOTION_POLL_INTERVAL_SECONDS,
             desc=f"prefetch promotion of {cold_key} to a MEMORY replica",
         )
 
