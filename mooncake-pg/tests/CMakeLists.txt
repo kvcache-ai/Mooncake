@@ -53,3 +53,17 @@ if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_CUDA)
             CUDA::cudart CUDA::cuda_driver)
   gtest_discover_tests(pg_tree_runtime_host_test)
 endif()
+
+if(NOT MOONCAKE_PG_HOST_TESTS_ONLY AND USE_XPU)
+  # Runs on an Intel GPU and skips without one.
+  add_executable(pg_xpu_runtime_test pg_xpu_runtime_test.cpp)
+  target_compile_options(pg_xpu_runtime_test PRIVATE -fsycl)
+  target_link_options(pg_xpu_runtime_test PRIVATE -fsycl)
+  target_compile_features(pg_xpu_runtime_test PRIVATE cxx_std_20)
+  target_include_directories(
+    pg_xpu_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+                                ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_link_libraries(pg_xpu_runtime_test PRIVATE mooncake_pg_device
+                                                    gtest_main)
+  add_test(NAME pg_xpu_runtime_test COMMAND pg_xpu_runtime_test)
+endif()

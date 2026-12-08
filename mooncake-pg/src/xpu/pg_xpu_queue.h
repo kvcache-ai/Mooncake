@@ -16,12 +16,12 @@ namespace mooncake {
 // xpuDeviceSynchronize and xpuFree can wait for it.
 sycl::queue& pgXpuQueue(xpuStream_t stream);
 
-// Stops the process when a submission in the worker path fails. putTaskCuda
-// has no error path, so a reduction that never ran would otherwise complete
-// with wrong data, and a gate that never published its task would leave the
-// caller waiting for the worker forever.
-[[noreturn]] void pgXpuLaunchFailed(const char* kernel,
-                                    const std::exception& e);
+// Stops the process when work in the worker path fails: a submission, or for
+// the enqueue gate, the work queued before it. putTaskCuda has no error path,
+// so a reduction that never ran would otherwise complete with wrong data, a
+// failed copy into the send buffer would be sent, and a gate that never
+// published its task would leave the caller waiting for the worker forever.
+[[noreturn]] void pgXpuLaunchFailed(const char* what, const std::exception& e);
 
 }  // namespace mooncake
 

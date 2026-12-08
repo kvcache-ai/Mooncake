@@ -114,7 +114,9 @@ xpuError_t xpuEventCreateWithFlags(xpuEvent_t* event, unsigned int flags);
 xpuError_t xpuEventDestroy(xpuEvent_t event);
 xpuError_t xpuEventRecord(xpuEvent_t event, xpuStream_t stream = nullptr);
 // xpuSuccess once the work recorded before it is done, or if it was never
-// recorded; xpuErrorNotReady before that.
+// recorded; xpuErrorNotReady before that. Once it is done, a failure of work
+// on its stream that SYCL reported asynchronously is returned as an error,
+// once, as xpuStreamSynchronize returns it.
 xpuError_t xpuEventQuery(xpuEvent_t event);
 
 // The typed-pointer overloads the CUDA runtime header also provides.

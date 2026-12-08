@@ -220,7 +220,7 @@ void launchReduce(scalar_t* dst, const scalar_t* src, size_t numElements,
                 });
         });
     } catch (const std::exception& e) {
-        pgXpuLaunchFailed("reduceKernel", e);
+        pgXpuLaunchFailed("launching reduceKernel", e);
     }
 }
 
@@ -239,7 +239,10 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
         // The worker reads the send buffer as soon as the task is published,
         // and the slot's previous task is released by the host task queued
         // after it, so the queue is drained before the task is published.
-        queue.wait();
+        // wait_and_throw() also reports work on the queue that failed
+        // asynchronously, such as the copy into the send buffer; wait() would
+        // leave it pending, and the worker would send stale data.
+        queue.wait_and_throw();
         publishTask(opType, dataSize, broadcastRoot, bufferOffset,
                     submitSequence, failedRanksHint, resetFailedRanksHint, meta,
                     task);
@@ -262,7 +265,7 @@ void launchReadDoneKernel(uint32_t* halfReads, xpuStream_t stream) {
         pgXpuQueue(stream).single_task<ReadDoneKernel>(
             [=] { readDone(halfReads); });
     } catch (const std::exception& e) {
-        pgXpuLaunchFailed("readDoneKernel", e);
+        pgXpuLaunchFailed("launching readDoneKernel", e);
     }
 }
 
@@ -319,9 +322,11 @@ void preloadReduceKernels() {
     launchReduce<double>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bool>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
     launchReduce<bf16>(nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+    // A failed preload is not an error, and wait_and_throw() takes its errors
+    // off the queue, where they would fail a later, unrelated call.
     try {
-        queue.wait();
-    } catch (const sycl::exception&) {
+        queue.wait_and_throw();
+    } catch (const std::exception&) {
     }
     sycl::free(scratch, queue);
 }
