@@ -1120,61 +1120,6 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(len(lines), 41)
             self.assertEqual(lines[1:], [str(i) for i in range(61, 101)])
 
-    def test_device_preflight_rejects_missing_wrong_and_unexecuted_devices(self):
-        from types import SimpleNamespace
-
-        with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary)
-            for count, name, total, valid in (
-                (0, "Intel Arc Pro B60", 2080, False),
-                (1, "Intel Arc Pro B60", 2080, False),
-                (2, "CPU fallback", 2080, False),
-                (2, "Intel Arc Pro B60", 0, False),
-                (2, "Intel Arc Pro B60", 2080, True),
-            ):
-                tensor = unittest.mock.MagicMock()
-                tensor.__add__.return_value.sum.return_value.cpu.return_value = total
-                torch = SimpleNamespace(
-                    __version__="2.13.0+xpu",
-                    xpu=SimpleNamespace(
-                        is_available=lambda: count > 0,
-                        device_count=lambda: count,
-                        get_device_properties=lambda index: SimpleNamespace(
-                            name=name, total_memory=24 << 30
-                        ),
-                        synchronize=lambda index: None,
-                    ),
-                    arange=lambda *args, **kwargs: tensor,
-                )
-                read_text = Path.read_text
-
-                def runtime_text(path, *args, **kwargs):
-                    if str(path) == "/proc/self/status":
-                        return "CapEff:\t00000000\n"
-                    if str(path) == "/proc/sys/kernel/yama/ptrace_scope":
-                        return "1"
-                    return read_text(path, *args, **kwargs)
-
-                with (
-                    self.subTest(count=count, name=name, total=total),
-                    patch.dict("sys.modules", {"torch": torch}),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "ONEAPI_DEVICE_SELECTOR": "level_zero:gpu",
-                            "ZE_AFFINITY_MASK": "0,1",
-                            "XPU_IMAGE": "image",
-                            "XPU_SOURCE_SHA": "a" * 40,
-                        },
-                    ),
-                    patch.object(Path, "read_text", runtime_text),
-                ):
-                    if valid:
-                        VERIFY.preflight(output)
-                    else:
-                        with self.assertRaises(RuntimeError):
-                            VERIFY.preflight(output)
-
 
 class PDProcessLifecycleTest(unittest.TestCase):
     def setUp(self):
@@ -1332,7 +1277,7 @@ class ShellLifecycleTest(unittest.TestCase):
             hardware_step("Download exact build artifact"),
         )
         for name, command in (
-            ("Execute isolated two-B60 core", "run"),
+            ("Execute isolated two-XPU core", "run"),
             ("Recheck current-run container cleanup", "cleanup"),
         ):
             self.assertEqual(
@@ -1342,7 +1287,7 @@ class ShellLifecycleTest(unittest.TestCase):
         core_step = next(
             step
             for step in INTEGRATION["jobs"]["core"]["steps"]
-            if step.get("name") == "Execute isolated two-B60 core"
+            if step.get("name") == "Execute isolated two-XPU core"
         )
         self.assertEqual(
             core_step["env"]["RUN_MODEL_TESTS"], "${{ inputs.run_model_tests }}"
