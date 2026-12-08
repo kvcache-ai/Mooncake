@@ -29,6 +29,7 @@ struct LegacyReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -46,6 +47,7 @@ struct HcaReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -67,6 +69,7 @@ struct ResidencyReplicateConfig {
     size_t replica_num{1};
     size_t nof_replica_num{0};
     size_t dfs_replica_num{0};
+    size_t shared_nvme_kv_replica_num{0};
     SoftPinAction soft_pin_action{SoftPinAction::PRESERVE};
     std::optional<uint64_t> soft_pin_ttl_ms{};
     bool with_hard_pin{false};
@@ -443,6 +446,10 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
     ASSERT_FALSE(first->Allocate(1));
     EXPECT_TRUE(manager.hasEnoughServingNames(1));
     EXPECT_FALSE(manager.hasEnoughServingNames(2));
+    // Capacity, not free space: both registrations are kSize large and one
+    // of them is full.
+    EXPECT_TRUE(manager.hasServingCapacityFor(kSize));
+    EXPECT_FALSE(manager.hasServingCapacityFor(kSize + 1));
 
     const auto now = ClientLivenessRecord::Clock::now();
     const auto suspect = [&](const auto& session) {
@@ -454,6 +461,7 @@ TEST_F(SegmentTest, ServingNameThresholdCountsNamesRatherThanFreeSpace) {
     EXPECT_TRUE(manager.hasEnoughServingNames(1));
     suspect(second_session);
     EXPECT_FALSE(manager.hasEnoughServingNames(1));
+    EXPECT_FALSE(manager.hasServingCapacityFor(1));
     ASSERT_EQ(first_session->Observe(now),
               ClientLivenessObservation::RECOVERED_ACTIVE);
     // A full registration still serves when its same-name peer is suspected.
@@ -973,9 +981,9 @@ TEST_F(SegmentTest, NoFUsageSnapshotSurvivesMetricsReset) {
     EXPECT_EQ(usage.capacity_bytes, kSegmentSize);
     EXPECT_DOUBLE_EQ(usage.used_ratio(), 0.25);
 
-    // Restore global gauges before teardown because allocator and segment
-    // cleanup still emit their matching decrements.
-    metrics.inc_allocated_nof_size("", kAllocationSize);
+    // NOF capacity is still written on mount/unmount, so restore that gauge
+    // before teardown. Allocated bytes need no compensation because allocation
+    // no longer writes that gauge.
     metrics.inc_total_nof_capacity("", kSegmentSize);
     buffer.reset();
     {
@@ -1181,6 +1189,48 @@ TEST_F(SegmentTest, SegmentLifecycleStatusControlsAllocation) {
     EXPECT_EQ(status, SegmentStatus::OK);
     EXPECT_TRUE(segment_access.IsSegmentAllocatable(segment.name));
     EXPECT_TRUE(HasAllocatorForSegment(segment_manager, segment.id));
+}
+
+TEST_F(SegmentTest, MountRejectsClosedEarlierRegistrationOfSameName) {
+    SegmentManager segment_manager;
+    Segment first;
+    first.id = generate_uuid();
+    first.name = "shared_segment";
+    first.base = 0x100000000;
+    first.size = 16 * 1024 * 1024;
+
+    Segment second = first;
+    second.id = generate_uuid();
+    second.base = 0x200000000;
+    Segment replacement = first;
+    replacement.id = generate_uuid();
+    replacement.base = 0x300000000;
+
+    const auto client_id = generate_uuid();
+    auto session = SessionFor(client_id);
+    auto segments = segment_manager.getSegmentAccess();
+    ASSERT_EQ(segments.MountSegment(first, session), ErrorCode::OK);
+    ASSERT_EQ(segments.MountSegment(second, session), ErrorCode::OK);
+    for (auto status : {SegmentStatus::DRAINING, SegmentStatus::DRAINED}) {
+        segments.SetDrainSourceStatus(first.name, status);
+        // The indexed registration is open, while the earlier one is closed.
+        ASSERT_EQ(
+            segments.SetSegmentStatusByName(first.name, SegmentStatus::OK),
+            ErrorCode::OK);
+        EXPECT_EQ(segments.MountSegment(replacement, session),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+
+    size_t capacity = 0;
+    ASSERT_EQ(segments.PrepareUnmountSegment(first.id, capacity),
+              ErrorCode::OK);
+    EXPECT_EQ(segments.MountSegment(replacement, session),
+              ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ASSERT_EQ(segments.CommitUnmountSegment(first.id, client_id, capacity),
+              ErrorCode::OK);
+    ASSERT_EQ(segments.PrepareGracefulUnmountSegment(second.id), ErrorCode::OK);
+    EXPECT_EQ(segments.MountSegment(replacement, session), ErrorCode::OK);
+    EXPECT_TRUE(segments.IsSegmentAllocatable(replacement.name));
 }
 
 TEST_F(SegmentTest,

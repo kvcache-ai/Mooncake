@@ -17,6 +17,29 @@ bool HasAllocatorRegistration(
            allocators->end();
 }
 
+// Logs non-OK MountSegment results during remount and returns only errors that
+// should abort ReMountSegment rather than be ignored.
+ErrorCode LogAndFilterRemountError(const std::string& segment_name,
+                                   ErrorCode err) {
+    if (err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
+        err == ErrorCode::INTERNAL_ERROR) {
+        LOG(ERROR) << "segment_name=" << segment_name
+                   << ", error=fail_to_remount_segment";
+        return err;
+    }
+    if (err == ErrorCode::INVALID_PARAMS) {
+        LOG(WARNING) << "segment_name=" << segment_name
+                     << ", warn=invalid_params";
+    } else if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
+        LOG(WARNING) << "segment_name=" << segment_name
+                     << ", warn=segment_already_exists";
+    } else if (err != ErrorCode::OK) {
+        LOG(ERROR) << "segment_name=" << segment_name
+                   << ", error=unexpected_error (" << err << ")";
+    }
+    return ErrorCode::OK;
+}
+
 void AddHostSegment(HostSegmentIndex& index, const Segment& segment) {
     if (!segment.host_id.empty()) {
         index[segment.host_id][segment.name].insert(segment.id);
@@ -182,7 +205,8 @@ std::optional<UUID> ScopedAllocatorAccess::GetOwnerClientId(
 }
 
 ErrorCode ScopedSegmentAccess::MountSegment(
-    const Segment& segment, ClientSessionSharedPtr owner_session) {
+    const Segment& segment, ClientSessionSharedPtr owner_session,
+    std::shared_ptr<BufferAllocatorBase> prebuilt_allocator) {
     if (!owner_session) {
         return ErrorCode::INVALID_PARAMS;
     }
@@ -211,10 +235,24 @@ ErrorCode ScopedSegmentAccess::MountSegment(
             bool(indexed.physical_placement) !=
                 bool(segment.physical_placement) ||
             (indexed.physical_placement &&
-             *indexed.physical_placement != *segment.physical_placement))
+             *indexed.physical_placement != *segment.physical_placement)) {
             return ErrorCode::INVALID_PARAMS;
-        if (indexed_segment->second.status == SegmentStatus::UNMOUNTING) {
-            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+    }
+    if (IsDrainSourceFenced(segment.name)) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    const auto registrations =
+        segment_manager_->registrations_by_name_.find(segment.name);
+    if (registrations != segment_manager_->registrations_by_name_.end()) {
+        for (const auto& id : registrations->second) {
+            const auto status =
+                segment_manager_->mounted_segments_.at(id).status;
+            if (status == SegmentStatus::UNMOUNTING ||
+                status == SegmentStatus::DRAINING ||
+                status == SegmentStatus::DRAINED) {
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            }
         }
     }
     // SEGMENT_ALREADY_EXISTS is a liveness signal only for a confirmed replay
@@ -257,6 +295,9 @@ ErrorCode ScopedSegmentAccess::MountSegment(
 
     // Check if cxl storage is enable
     if (segment_manager_->enable_cxl_ && segment.protocol == "cxl") {
+        if (prebuilt_allocator != nullptr) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_MODE;
+        }
         LOG(INFO) << "Start Mounting CXL Segment.";
         if (segment_manager_->memory_allocator_ ==
             BufferAllocatorType::CACHELIB) {
@@ -274,6 +315,8 @@ ErrorCode ScopedSegmentAccess::MountSegment(
                 segment, SegmentStatus::OK, allocator, registration};
             segment_manager_->client_by_name_[segment.name] = client_id;
             segment_manager_->segment_id_by_name_[segment.name] = segment.id;
+            segment_manager_->registrations_by_name_[segment.name].insert(
+                segment.id);
             AddHostSegment(segment_manager_->segments_by_host_, segment);
 
             LOG(INFO) << "[CXL Segment Mounted Successfully] Segment name: "
@@ -300,13 +343,24 @@ ErrorCode ScopedSegmentAccess::MountSegment(
         return ErrorCode::INVALID_PARAMS;
     }
 
-    auto created = CreateBufferAllocator(segment_manager_->memory_allocator_,
-                                         segment.name, buffer, size,
-                                         segment.te_endpoint, segment.protocol);
-    if (!created) {
-        return created.error();
+    std::shared_ptr<BufferAllocatorBase> allocator;
+    if (prebuilt_allocator != nullptr) {
+        if (prebuilt_allocator->base() != buffer ||
+            prebuilt_allocator->capacity() != size ||
+            prebuilt_allocator->getSegmentName() != segment.name ||
+            prebuilt_allocator->getTransportEndpoint() != segment.te_endpoint) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        allocator = std::move(prebuilt_allocator);
+    } else {
+        auto created = CreateBufferAllocator(
+            segment_manager_->memory_allocator_, segment.name, buffer, size,
+            segment.te_endpoint, segment.protocol);
+        if (!created) {
+            return created.error();
+        }
+        allocator = std::move(*created);
     }
-    auto allocator = std::move(*created);
     allocator->SetLocality(segment.locality);
 
     allocator->AttachUsageTracker(segment_manager_->usage_tracker_);
@@ -318,6 +372,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
         segment, SegmentStatus::OK, std::move(allocator), registration};
     segment_manager_->client_by_name_[segment.name] = client_id;
     segment_manager_->segment_id_by_name_[segment.name] = segment.id;
+    segment_manager_->registrations_by_name_[segment.name].insert(segment.id);
     AddHostSegment(segment_manager_->segments_by_host_, segment);
     MasterMetricManager::instance().inc_total_mem_capacity(segment.name, size);
 
@@ -374,29 +429,77 @@ ErrorCode ScopedSegmentAccess::ReMountSegment(
         if (validation != ErrorCode::OK) {
             return validation;
         }
-        ErrorCode err = MountSegment(segment, owner_session);
-        if (err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS ||
-            err == ErrorCode::INTERNAL_ERROR) {
-            LOG(ERROR) << "segment_name=" << segment.name
-                       << ", error=fail_to_remount_segment";
+        ErrorCode err = LogAndFilterRemountError(
+            segment.name, MountSegment(segment, owner_session));
+        if (err != ErrorCode::OK) {
             return err;
-        } else if (err == ErrorCode::INVALID_PARAMS) {
-            // Ignore INVALID_PARAMS. This error cannot be solved by a new
-            // remount request.
-            LOG(WARNING) << "segment_name=" << segment.name
-                         << ", warn=invalid_params";
-        } else if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
-            // Segment already exists, no need to remount.
-            LOG(WARNING) << "segment_name=" << segment.name
-                         << ", warn=segment_already_exists";
-        } else if (err != ErrorCode::OK) {
-            // Ignore other errors. The error may not be solvable by a new
-            // remount request.
-            LOG(ERROR) << "segment_name=" << segment.name
-                       << ", error=unexpected_error (" << err << ")";
         }
     }
 
+    return ErrorCode::OK;
+}
+
+ErrorCode ScopedSegmentAccess::ApplyRemountSegments(
+    const std::vector<RemountSegmentSpec>& specs,
+    const ClientSessionSharedPtr& owner_session) {
+    if (!owner_session) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    const UUID client_id = owner_session->ClientId();
+    for (const auto& spec : specs) {
+        if (spec.segment == nullptr) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        ErrorCode validation = ValidateRemountSegment(*spec.segment, client_id);
+        if (validation != ErrorCode::OK) {
+            return validation;
+        }
+    }
+
+    std::vector<UUID> mounted_new;
+    auto rollback_new = [&] {
+        for (const UUID& segment_id : mounted_new) {
+            size_t capacity = 0;
+            if (PrepareUnmountSegment(segment_id, capacity) != ErrorCode::OK ||
+                CommitUnmountSegment(segment_id, client_id, capacity) !=
+                    ErrorCode::OK) {
+                LOG(ERROR) << "segment_id=" << segment_id
+                           << ", error=remount_rollback_unmount_failed";
+            }
+        }
+    };
+
+    for (const auto& spec : specs) {
+        const Segment& segment = *spec.segment;
+        ErrorCode err =
+            MountSegment(segment, owner_session, spec.prebuilt_allocator);
+        if (err == ErrorCode::OK) {
+            mounted_new.push_back(segment.id);
+        } else if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
+            if (spec.prebuilt_allocator != nullptr) {
+                rollback_new();
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            }
+        } else {
+            ErrorCode fatal = LogAndFilterRemountError(segment.name, err);
+            rollback_new();
+            return fatal != ErrorCode::OK ? fatal : ErrorCode::INTERNAL_ERROR;
+        }
+        if (!GetAllocator(segment.id)) {
+            rollback_new();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+    }
+
+    BindClientSession(owner_session);
+    for (const auto& spec : specs) {
+        if (spec.buffers == nullptr) {
+            continue;
+        }
+        for (auto& buffer : *spec.buffers) {
+            BindBufferToSegment(spec.segment->id, *buffer);
+        }
+    }
     return ErrorCode::OK;
 }
 
@@ -668,6 +771,14 @@ ErrorCode ScopedSegmentAccess::CommitUnmountSegment(
     if (!retain_name_registration) {
         ReindexSegmentNameAfterRemoval(segment_id, segment_name);
     }
+    auto registrations =
+        segment_manager_->registrations_by_name_.find(segment_name);
+    if (registrations != segment_manager_->registrations_by_name_.end()) {
+        registrations->second.erase(segment_id);
+        if (registrations->second.empty()) {
+            segment_manager_->registrations_by_name_.erase(registrations);
+        }
+    }
     // Remove from mounted_segments_
     segment_manager_->mounted_segments_.erase(mounted);
 
@@ -784,14 +895,17 @@ ErrorCode ScopedSegmentAccess::QuerySegments(const std::string& segment,
 
 bool ScopedSegmentAccess::HasAllocatedMemory(
     const std::string& segment_name) const {
-    const auto id = segment_manager_->segment_id_by_name_.find(segment_name);
-    if (id == segment_manager_->segment_id_by_name_.end()) {
+    const auto registrations =
+        segment_manager_->registrations_by_name_.find(segment_name);
+    if (registrations == segment_manager_->registrations_by_name_.end()) {
         return false;
     }
-    const auto mounted = segment_manager_->mounted_segments_.find(id->second);
-    return mounted != segment_manager_->mounted_segments_.end() &&
-           mounted->second.buf_allocator &&
-           mounted->second.buf_allocator->size() != 0;
+    const auto& ids = registrations->second;
+    return std::any_of(ids.begin(), ids.end(), [this](const UUID& id) {
+        const auto& allocator =
+            segment_manager_->mounted_segments_.at(id).buf_allocator;
+        return allocator && allocator->size() != 0;
+    });
 }
 
 ErrorCode ScopedSegmentAccess::GetUnreadySegments(
@@ -889,7 +1003,44 @@ ErrorCode ScopedSegmentAccess::SetSegmentStatusByName(
         return ErrorCode::SEGMENT_NOT_FOUND;
     }
 
-    auto& mounted_segment = mounted_segment_it->second;
+    return SetSegmentStatus(mounted_segment_it->second, status);
+}
+
+bool ScopedSegmentAccess::IsDrainSourceFenced(
+    const std::string& segment_name) const {
+    return segment_manager_->fenced_drain_sources_.contains(segment_name);
+}
+
+void ScopedSegmentAccess::FenceDrainSource(const std::string& segment_name) {
+    segment_manager_->fenced_drain_sources_.insert(segment_name);
+    SetDrainSourceStatus(segment_name, SegmentStatus::DRAINING);
+}
+
+void ScopedSegmentAccess::ReleaseDrainSourceFence(
+    const std::string& segment_name) {
+    segment_manager_->fenced_drain_sources_.erase(segment_name);
+}
+
+void ScopedSegmentAccess::SetDrainSourceStatus(const std::string& segment_name,
+                                               SegmentStatus status) {
+    const auto registrations =
+        segment_manager_->registrations_by_name_.find(segment_name);
+    if (registrations == segment_manager_->registrations_by_name_.end()) {
+        return;
+    }
+    for (const auto& id : registrations->second) {
+        auto& mounted = segment_manager_->mounted_segments_.at(id);
+        if (mounted.status == SegmentStatus::GRACEFULLY_UNMOUNTING ||
+            (status == SegmentStatus::DRAINING &&
+             mounted.status == SegmentStatus::DRAINED)) {
+            continue;
+        }
+        (void)SetSegmentStatus(mounted, status);
+    }
+}
+
+ErrorCode ScopedSegmentAccess::SetSegmentStatus(MountedSegment& mounted_segment,
+                                                SegmentStatus status) {
     if (mounted_segment.status == SegmentStatus::UNMOUNTING) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }

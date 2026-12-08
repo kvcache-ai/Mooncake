@@ -7,8 +7,10 @@
 #include <atomic>
 #include <barrier>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <tuple>
 
 #ifdef USE_TENT
@@ -21,13 +23,18 @@ namespace mooncake {
 class TransferEngineImplTestPeer {
    public:
     static void classic(TransferEngine& engine,
-                        std::shared_ptr<MultiTransport> multi,
+                        std::unique_ptr<MultiTransport> multi,
                         size_t threads = 2) {
         engine.use_tent_ = false;
         engine.impl_ = std::make_shared<TransferEngineImpl>(false);
         engine.impl_->multi_transports_ = std::move(multi);
         engine.batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>(
             BatchSubmitExecutor::Config{threads, 1, 4});
+    }
+    static bool hasPendingNotify(const TransferEngine& engine, BatchID id) {
+        auto& impl = *engine.impl_;
+        RWSpinlock::ReadGuard guard(impl.send_notifies_lock_);
+        return impl.notifies_to_send_.count(id) != 0;
     }
 #ifdef USE_TENT
     static tent::TransferEngineImpl& impl(tent::TransferEngine& engine) {
@@ -63,11 +70,37 @@ class MultiTransportBatchTestPeer {
         std::lock_guard<std::mutex> lock(multi.deferred_cleanup_mutex_);
         return multi.deferred_cleanup_batches_.count(id) != 0;
     }
+    // The free path and cleanup worker both poll under this mutex.
+    static bool stoppingWhilePolling(const MultiTransport& multi) {
+        return multi.stop_deferred_cleanup_;
+    }
 };
 
 namespace {
 using Executor = BatchSubmitExecutor;
 using namespace std::chrono_literals;
+
+// Signals a gate on the first call and again from the destructor. Declared
+// after the std::async future so a failing assertion opens the gate before
+// that future's destructor joins the callback.
+class SignalOnce {
+   public:
+    explicit SignalOnce(std::promise<void>& promise) : promise_(promise) {}
+    SignalOnce(const SignalOnce&) = delete;
+    SignalOnce& operator=(const SignalOnce&) = delete;
+
+    void signal() {
+        if (!sent_) {
+            sent_ = true;
+            promise_.set_value();
+        }
+    }
+    ~SignalOnce() { signal(); }
+
+   private:
+    std::promise<void>& promise_;
+    bool sent_ = false;
+};
 
 TEST(BatchSubmit, ConfigParsingAndEligibility) {
     struct SavedEnvironment {
@@ -154,7 +187,11 @@ TEST(BatchSubmit, ShutdownStopsAdmissionAndWaitsForActiveCallbacks) {
                                           : Executor::Result::Canceled();
                 });
         });
-        started.get_future().wait();
+        auto started_future = started.get_future();
+        if (started_future.wait_for(2s) != std::future_status::ready) {
+            executor.shutdown();
+            FAIL() << "batch submit callback did not start";
+        }
         executor.shutdown();
         EXPECT_EQ(returned.load(), 1);
         auto result = parent.get();
@@ -284,9 +321,12 @@ TEST(BatchSubmit, FailureJoinsAcceptedSiblingWithoutExpiringIt) {
                 return Executor::Result::OK();
             });
     });
-    cancel_seen.get_future().wait();
+    SignalOnce release_sibling_gate(release_sibling);
+    auto cancel_future = cancel_seen.get_future();
+    ASSERT_EQ(cancel_future.wait_for(2s), std::future_status::ready)
+        << "sibling did not observe cancellation";
     EXPECT_EQ(parent.wait_for(0s), std::future_status::timeout);
-    release_sibling.set_value();
+    release_sibling_gate.signal();
     EXPECT_EQ(parent.get().error, "first sub-batch failed");
     EXPECT_TRUE(
         executor
@@ -373,7 +413,9 @@ TEST(BatchSubmit, ExpiredParentDoesNotPublishOrRunQueuedWork) {
                                         return Executor::Result::OK();
                                     });
         });
-        started.get_future().wait();
+        SignalOnce release_workers(release);
+        ASSERT_EQ(started.get_future().wait_for(2s), std::future_status::ready)
+            << "occupied callbacks did not start";
         std::atomic<int> submitted{0};
         auto expired = std::async(std::launch::async, [&] {
             return executor.execute(4, Executor::Clock::now(),
@@ -386,7 +428,7 @@ TEST(BatchSubmit, ExpiredParentDoesNotPublishOrRunQueuedWork) {
         // occupied.
         EXPECT_EQ(expired.wait_for(2s), std::future_status::ready);
         EXPECT_EQ(submitted.load(), 0);
-        release.set_value();
+        release_workers.signal();
         EXPECT_TRUE(first.get().ok());
         EXPECT_FALSE(expired.get().ok());
         EXPECT_EQ(submitted.load(), 0);
@@ -511,6 +553,7 @@ class BatchSubmitProbe : public Transport {
     std::atomic<int> submits{0};
     std::function<void()> on_submit;
     std::function<void(BatchID, const TransferRequest*)> on_batch_submit;
+    std::function<TransferStatusEnum()> poll_status;
     std::mutex mutex;
     std::vector<TransferRequest> observed;
 
@@ -529,7 +572,8 @@ class BatchSubmitProbe : public Transport {
             std::lock_guard<std::mutex> lock(mutex);
             for (auto* task : tasks) {
                 observed.push_back(*task->request);
-                task->is_finished = true;
+                task->is_finished = !poll_status;
+                if (poll_status) task->slice_count = 1;
             }
         }
         if (on_submit) on_submit();
@@ -539,7 +583,7 @@ class BatchSubmitProbe : public Transport {
     }
     Status getTransferStatus(BatchID id, size_t index,
                              TransferStatus& status) override {
-        status.s = terminal.load();
+        status.s = poll_status ? poll_status() : terminal.load();
         status.transferred_bytes =
             toBatchDesc(id).task_list[index].request->length;
         return Status::OK();
@@ -568,16 +612,17 @@ class ClassicBatchSubmit : public ::testing::Test {
     std::string local = "local:1";
     std::shared_ptr<TransferMetadata> metadata =
         std::make_shared<TransferMetadata>(P2PHANDSHAKE);
-    std::shared_ptr<MultiTransport> multi =
-        std::make_shared<MultiTransport>(metadata, local);
+    MultiTransport* multi = nullptr;
     std::shared_ptr<BatchSubmitProbe> transport =
         std::make_shared<BatchSubmitProbe>();
     TransferEngine engine{false};
 
     void SetUp() override {
+        auto owned_multi = std::make_unique<MultiTransport>(metadata, local);
+        multi = owned_multi.get();
         MultiTransportBatchTestPeer::install(*multi, "probe", transport);
         add(1, "probe");
-        TransferEngineImplTestPeer::classic(engine, multi);
+        TransferEngineImplTestPeer::classic(engine, std::move(owned_multi));
     }
     void add(uint64_t peer, const std::string& protocol) {
         auto segment = std::make_shared<TransferMetadata::SegmentDesc>();
@@ -673,7 +718,11 @@ TEST_F(ClassicBatchSubmit,
             },
             10s);
     });
-    const auto id = published.get_future().get();
+    SignalOnce release_resume(resume_sibling);
+    auto published_future = published.get_future();
+    ASSERT_EQ(published_future.wait_for(5s), std::future_status::ready)
+        << "submit hook did not publish the batch";
+    const auto id = published_future.get();
     const auto until = BatchSubmitExecutor::Clock::now() + 5s;
     while (!MultiTransportBatchTestPeer::deferred(*multi, id) &&
            BatchSubmitExecutor::Clock::now() < until)
@@ -686,11 +735,35 @@ TEST_F(ClassicBatchSubmit,
     // Native cleanup owns the descriptor until this callback pin drops.
     // Do not access the id again after releasing it.
     Transport::toBatchDesc(id).active_completion_callbacks.store(0);
-    resume_sibling.set_value();
+    release_resume.signal();
     auto result = parent.get();
     ASSERT_TRUE(result.has_value());
     EXPECT_TRUE(result->ok()) << result->ToString();
     EXPECT_EQ(transport->submits.load(), 2);
+}
+
+TEST_F(ClassicBatchSubmit, DestructionFinishesDeferredNotifyCleanup) {
+    std::thread::id completed_on;
+    const auto entries = requests(0, 1);
+    {
+        TransferEngine owner(std::move(engine));
+        // Finish on the cleanup worker's final pass during destruction.
+        transport->poll_status = [&completed_on, multi = multi] {
+            if (!MultiTransportBatchTestPeer::stoppingWhilePolling(*multi)) {
+                return Transport::TransferStatusEnum::WAITING;
+            }
+            completed_on = std::this_thread::get_id();
+            return Transport::TransferStatusEnum::COMPLETED;
+        };
+        const auto id = owner.allocateBatchID(entries.size());
+        const auto submitted =
+            owner.submitTransferWithNotify(id, entries, {"test", "pending"});
+        ASSERT_TRUE(submitted.ok()) << submitted.ToString();
+        ASSERT_TRUE(owner.freeBatchID(id).IsBatchCleanupDeferred());
+        EXPECT_TRUE(TransferEngineImplTestPeer::hasPendingNotify(owner, id));
+    }
+    EXPECT_NE(completed_on, std::thread::id{});
+    EXPECT_NE(completed_on, std::this_thread::get_id());
 }
 
 TEST_F(ClassicBatchSubmit,

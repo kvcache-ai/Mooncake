@@ -34,7 +34,9 @@ def _run_python(
 
 _CPP_PUBLIC_NAMES = {
     "RangedReadSnapshot",
+    "KeyProber",
     "ObjectDataType",
+    "KVCacheKind",
     "SoftPinAction",
     "ReplicateConfig",
     "ExistOptions",
