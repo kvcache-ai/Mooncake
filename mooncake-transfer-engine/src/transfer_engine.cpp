@@ -664,7 +664,14 @@ TransferEngine::TransferEngine(const TransferEngineConfig& config) {
         isTransferEngineEnvEnabled("MC_USE_TEV1")) {
         use_tent_ = true;
     }
-    if (!use_tent_) {
+    if (use_tent_) {
+        // TENT has its own configuration; only the device whitelist carries
+        // over, as with TransferEngine(auto_discover, filter), and
+        // notifications turned off, which buildTentConfig() passes on. With
+        // notifications on, the default, TENT keeps its own setting.
+        tent_device_filter_ = config.whitelist_filters;
+        if (!config.rdma_notify_enabled) tent_rdma_notify_enabled_ = false;
+    } else {
         impl_ = std::make_shared<TransferEngineImpl>(config);
         batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>();
     }
@@ -823,8 +830,12 @@ int TransferEngine::init(const std::string& metadata_conn_string,
         config->set("transports/memfabric/store_te_init",
                     globalConfig().ascend_store_te_init);
 #endif
-        impl_tent_ = std::make_shared<mooncake::tent::TransferEngine>(config);
-        if (!impl_tent_->available()) return ERR_CONTEXT;
+        // Keep the TENT instance only once it is up: setWhitelistFilters()
+        // refuses changes while impl_tent_ is set, so a failed init() must
+        // leave it empty for the retry to see a new whitelist.
+        auto engine = std::make_shared<mooncake::tent::TransferEngine>(config);
+        if (!engine->available()) return ERR_CONTEXT;
+        impl_tent_ = std::move(engine);
         metadata_conn_string_ = metadata_conn_string;
         return 0;
     }
@@ -1382,9 +1393,12 @@ void TransferEngine::setWhitelistFilters(std::vector<std::string>&& filters) {
 TransferEngineConfig TransferEngine::config() const {
     if (use_tent_ || !impl_) {
         // TENT does not use the classic configuration; only the whitelist
-        // carries over (tent_device_filter_).
+        // and notifications turned off carry over.
         TransferEngineConfig config;
         config.whitelist_filters = tent_device_filter_;
+        if (tent_rdma_notify_enabled_) {
+            config.rdma_notify_enabled = *tent_rdma_notify_enabled_;
+        }
         return config;
     }
     return impl_->config();

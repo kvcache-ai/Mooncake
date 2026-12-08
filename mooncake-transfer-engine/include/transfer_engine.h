@@ -114,6 +114,10 @@ class TransferEngine {
     // changes to globalConfig() or to the MC_* variables do not reach them.
     // MC_TE_FILTERS, which is not one of them, still filters devices when
     // init() discovers them.
+    // Under MC_USE_TENT only whitelist_filters is used, as with the filter
+    // argument above, and rdma_notify_enabled: false turns TENT's RDMA
+    // notifications off, over MC_TENT_CONF, and true leaves TENT's own
+    // setting.
     explicit TransferEngine(const TransferEngineConfig& config);
 
     TransferEngine(TransferEngine&& other) noexcept;
@@ -453,7 +457,7 @@ class TransferEngine {
     // the whitelist as the setters above left them. A USE_UBSHMEM build
     // installs the ubshmem transport instead of discovering devices, so
     // auto_discover.enabled is false there. On TENT (MC_USE_TENT), which does
-    // not use it, only whitelist_filters is filled in.
+    // not use it, only whitelist_filters and rdma_notify_enabled are filled in.
     TransferEngineConfig config() const;
 
     int numContexts() const;
@@ -494,7 +498,8 @@ class TransferEngine {
     std::once_flag tent_compat_log_once_;
     std::shared_ptr<ShutdownToken> shutdown_token_;
     // Classic callers provide this through TransferEngine(auto_discover,
-    // filter) before init() creates the native TENT engine.
+    // filter) or the whitelist of TransferEngine(const TransferEngineConfig&)
+    // before init() creates the native TENT engine.
     std::vector<std::string> tent_device_filter_;
     std::optional<bool> tent_rdma_notify_enabled_;
     std::string metadata_conn_string_;
