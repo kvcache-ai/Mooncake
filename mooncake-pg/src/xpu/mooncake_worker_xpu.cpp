@@ -118,13 +118,22 @@ void publishTask(int opType, size_t dataSize, int64_t broadcastRoot,
     active.store(true, std::memory_order_release);
 }
 
-// Waits until the host worker releases the slot.
-void holdUntilReleased(Task* task) {
+// Waits until the host worker releases the slot, or until the stream is
+// destroyed. The worker stops before it destroys its enqueue streams, so a
+// gate still held then, by a collective that never completed, would otherwise
+// make xpuStreamDestroy wait forever. Such a collective's communicator found
+// it hung while draining and kept its buffers, and the worker never frees its
+// tasks, so the PG storage that the work queued behind the gate uses is still
+// allocated when that work runs.
+void holdUntilReleased(Task* task, const std::atomic<bool>& closing) {
     std::atomic_ref<bool> active(const_cast<bool&>(task->active));
     // The worker takes microseconds to milliseconds: spin briefly, then
     // yield the core.
     for (int spins = 0; active.load(std::memory_order_acquire); ++spins) {
-        if (g_unloading.load(std::memory_order_relaxed)) return;
+        if (closing.load(std::memory_order_relaxed) ||
+            g_unloading.load(std::memory_order_relaxed)) {
+            return;
+        }
         if (spins < 1024) {
             __builtin_ia32_pause();
         } else {
@@ -246,9 +255,11 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
         publishTask(opType, dataSize, broadcastRoot, bufferOffset,
                     submitSequence, failedRanksHint, resetFailedRanksHint, meta,
                     task);
-        queue.submit([&](sycl::handler& cgh) {
-            cgh.host_task([task] { holdUntilReleased(task); });
-        });
+        queue.submit(
+            [&, closing = pgXpuStreamClosing(stream)](sycl::handler& cgh) {
+                cgh.host_task(
+                    [task, closing] { holdUntilReleased(task, *closing); });
+            });
         if (activeRanksMirror) {
             queue.single_task<ActiveRanksMirrorKernel>([=] {
                 updateActiveRanksMirror(activeRanks, activeRanksMirror,

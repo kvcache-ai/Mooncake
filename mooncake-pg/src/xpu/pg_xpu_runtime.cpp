@@ -3,6 +3,7 @@
 #include "xpu/pg_xpu_runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -54,7 +56,7 @@ struct XpuRuntime {
     // One in-order queue per device for calls that pass no stream.
     std::vector<std::unique_ptr<sycl::queue>> default_queues;
 
-    std::mutex mu;  // guards seen_queues
+    std::mutex mu;  // guards seen_queues and closing
     // Every queue a call has used, per device, so xpuDeviceSynchronize and
     // xpuFree can wait for work this runtime submitted to them. The set
     // holds copies, which share the queue, so a queue stays valid here after
@@ -62,6 +64,10 @@ struct XpuRuntime {
     // stream pool keeps its queues for the life of the process; queues this
     // runtime creates leave the set in xpuStreamDestroy.
     std::vector<std::unordered_set<sycl::queue>> seen_queues;
+    // The flag pgXpuStreamClosing returns for a queue, created by its first
+    // call; xpuStreamDestroy sets it and removes it.
+    std::unordered_map<sycl::queue, std::shared_ptr<std::atomic<bool>>>
+        closing;  // guarded by mu
 
     XpuRuntime(std::vector<sycl::device> devs, sycl::context ctx)
         : devices(std::move(devs)),
@@ -263,6 +269,19 @@ void forgetQueue(XpuRuntime& rt, sycl::queue* queue) {
     rt.seen_queues[device].erase(*queue);
 }
 
+// Sets the queue's closing flag, if a host task asked for it.
+void closeQueue(XpuRuntime& rt, const sycl::queue& queue) {
+    std::shared_ptr<std::atomic<bool>> flag;
+    {
+        std::lock_guard<std::mutex> lock(rt.mu);
+        auto it = rt.closing.find(queue);
+        if (it == rt.closing.end()) return;
+        flag = std::move(it->second);
+        rt.closing.erase(it);
+    }
+    flag->store(true, std::memory_order_relaxed);
+}
+
 // Waits for the device's default queue and every queue seen on it.
 void waitDevice(XpuRuntime& rt, int device) {
     std::vector<sycl::queue> queues;
@@ -286,6 +305,17 @@ sycl::queue& pgXpuQueue(xpuStream_t stream) {
     }
     // Callers check xpuGetDeviceCount first, so a runtime exists here.
     return *rt->default_queues[current_device];
+}
+
+std::shared_ptr<const std::atomic<bool>> pgXpuStreamClosing(
+    xpuStream_t stream) {
+    XpuRuntime* rt = runtimeOrNull();
+    if (!rt) return std::make_shared<std::atomic<bool>>(false);
+    const sycl::queue& queue = pgXpuQueue(stream);
+    std::lock_guard<std::mutex> lock(rt->mu);
+    auto& flag = rt->closing[queue];
+    if (!flag) flag = std::make_shared<std::atomic<bool>>(false);
+    return flag;
 }
 
 void pgXpuLaunchFailed(const char* what, const std::exception& e) {
@@ -470,6 +500,9 @@ xpuError_t xpuStreamDestroy(xpuStream_t stream) {
     if (!stream) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
     std::unique_ptr<sycl::queue> queue(reinterpret_cast<sycl::queue*>(stream));
+    // Release the host tasks that hold the stream for another thread before
+    // waiting for them; see pgXpuStreamClosing.
+    if (rt) mooncake::closeQueue(*rt, *queue);
     try {
         queue->wait_and_throw();
     } catch (const std::exception& e) {

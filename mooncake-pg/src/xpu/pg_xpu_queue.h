@@ -3,7 +3,9 @@
 
 // Shared by the two SYCL translation units of the XPU device library.
 
+#include <atomic>
 #include <exception>
+#include <memory>
 
 #include <sycl/sycl.hpp>
 
@@ -15,6 +17,12 @@ namespace mooncake {
 // default queue for a null stream. The queue is remembered so that
 // xpuDeviceSynchronize and xpuFree can wait for it.
 sycl::queue& pgXpuQueue(xpuStream_t stream);
+
+// Set when xpuStreamDestroy is called for the stream, before it waits for the
+// stream's work. A host task that holds the stream until another thread
+// releases it returns once this is set: the thread that would release it has
+// stopped by the time the stream's owner destroys the stream.
+std::shared_ptr<const std::atomic<bool>> pgXpuStreamClosing(xpuStream_t stream);
 
 // Stops the process when work in the worker path fails: a submission, or for
 // the enqueue gate, the work queued before it. putTaskCuda has no error path,
