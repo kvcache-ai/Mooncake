@@ -1373,7 +1373,6 @@ TEST(ClientServerE2ETest, VllmCpuLocalYieldsToMooncakeAcrossPublicQueries) {
 TEST(ClientServerE2E, SpecialKVRegistrationEventsAndBothQueryTransports) {
     RouterEventPublisher publisher;
     RouterEventPublisher ordinary_publisher;
-    EventManager manager({}, 0, kRpcPort);
     const int rpc_port = test::PickFreeTcpPort();
     ASSERT_GT(rpc_port, 0);
     EventManager manager({}, 0, rpc_port);
