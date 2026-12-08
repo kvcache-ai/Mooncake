@@ -7770,22 +7770,60 @@ RealClient::classify_session_range_read_requests(
 void RealClient::execute_session_memory_range_reads(
     const std::vector<SessionRangeReadRequest> &requests,
     std::vector<int> &results) {
-    if (requests.empty()) return;
+    const auto plan = PlanDuplicateRangeReads(requests);
+    transfer_session_memory_ranges(requests, plan.primaries, results);
+
+    std::vector<size_t> retries;
+    for (const auto &[duplicate_index, primary_index] : plan.duplicates) {
+        const auto &request = requests[duplicate_index];
+        if (invalidate_expired_get_session(request, results)) continue;
+
+        const auto &primary = requests[primary_index];
+        const int primary_result = results[primary.result_index];
+        bool copied =
+            primary_result == static_cast<int>(request.transferred_bytes);
+        for (size_t i = 0; copied && i < request.range_sizes.size(); ++i) {
+            void *destination = request.destination_buffers[i];
+            const void *source = primary.destination_buffers[i];
+            if (request.range_sizes[i] != 0 && destination != source) {
+                copied =
+                    CopyMaybeDevice(
+                        destination, source, request.range_sizes[i],
+                        "session range fan-out, key: " + request.object_key)
+                        .has_value();
+            }
+        }
+        // A direct retry preserves independent per-row results when the first
+        // destination's transfer fails or the device copy is unsupported.
+        if (!copied) {
+            retries.push_back(duplicate_index);
+        } else if (!invalidate_expired_get_session(request, results)) {
+            results[request.result_index] = primary_result;
+        }
+    }
+    transfer_session_memory_ranges(requests, retries, results);
+}
+
+void RealClient::transfer_session_memory_ranges(
+    const std::vector<SessionRangeReadRequest> &requests,
+    const std::vector<size_t> &indices, std::vector<int> &results) {
+    if (indices.empty()) return;
 
     const bool select_by_destination =
         StoreHcaAffinityEnabled() && client_->GetProtocol() == "rdma" &&
-        std::any_of(requests.begin(), requests.end(), [](const auto &request) {
-            return request.cached_query_result.replicas.size() > 1;
+        std::any_of(indices.begin(), indices.end(), [&requests](size_t index) {
+            return requests[index].cached_query_result.replicas.size() > 1;
         });
     std::vector<Replica::Descriptor> replicas;
     std::vector<std::vector<Slice>> destination_slices;
     std::vector<std::vector<uint64_t>> source_offsets;
     std::vector<const QueryResult *> query_results;
-    replicas.reserve(requests.size());
-    destination_slices.reserve(requests.size());
-    source_offsets.reserve(requests.size());
-    if (select_by_destination) query_results.reserve(requests.size());
-    for (const auto &request : requests) {
+    replicas.reserve(indices.size());
+    destination_slices.reserve(indices.size());
+    source_offsets.reserve(indices.size());
+    if (select_by_destination) query_results.reserve(indices.size());
+    for (size_t index : indices) {
+        const auto &request = requests[index];
         std::vector<Slice> request_slices;
         std::vector<uint64_t> request_offsets;
         request_slices.reserve(request.destination_buffers.size());
@@ -7809,9 +7847,9 @@ void RealClient::execute_session_memory_range_reads(
         replicas, destination_slices, source_offsets,
         TransferIntent::kUnspecified, query_results);
     if (!SessionBackendResultCountMatches(
-            "Session memory range", requests.size(), transfer_results.size())) {
-        for (const auto &request : requests) {
-            results[request.result_index] =
+            "Session memory range", indices.size(), transfer_results.size())) {
+        for (size_t index : indices) {
+            results[requests[index].result_index] =
                 static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
         }
         return;
@@ -7819,9 +7857,9 @@ void RealClient::execute_session_memory_range_reads(
 
     std::lock_guard<std::mutex> lock(session_mutex_);
     const auto completion_time = std::chrono::steady_clock::now();
-    for (size_t request_index = 0; request_index < requests.size();
+    for (size_t request_index = 0; request_index < indices.size();
          ++request_index) {
-        const auto &request = requests[request_index];
+        const auto &request = requests[indices[request_index]];
         if (!transfer_results[request_index]) {
             results[request.result_index] = static_cast<int>(
                 toInt(transfer_results[request_index].error()));

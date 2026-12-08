@@ -2117,8 +2117,28 @@ TEST_F(RealClientTest, TestPutGetSessionRanges) {
         }
     }
 
-    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
     EXPECT_EQ(dst_data, src_data);
+
+    // The first two rows share their source ranges. The third row uses the
+    // same key with different offsets and must receive its own bytes.
+    std::fill_n(dst_data.begin(), 3 * kPageSize, 'B');
+    auto* first = dst_data.data();
+    auto* second = first + kPageSize;
+    auto* third = second + kPageSize;
+    EXPECT_EQ(
+        py_client_->batch_get_into_multi_buffer_ranges(
+            {keys[0], keys[0], keys[0]},
+            {{first, first + 32}, {second, second + 32}, {third, third + 32}},
+            {{8, 16}, {8, 16}, {8, 16}}, {{5, 81}, {5, 81}, {7, 103}}),
+        (std::vector<int>{24, 24, 24}));
+    for (const char* destination : {first, second}) {
+        EXPECT_EQ(std::string_view(destination, 8), src_data.substr(5, 8));
+        EXPECT_EQ(std::string_view(destination + 32, 16),
+                  src_data.substr(81, 16));
+    }
+    EXPECT_EQ(std::string_view(third, 8), src_data.substr(7, 8));
+    EXPECT_EQ(std::string_view(third + 32, 16), src_data.substr(103, 16));
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
 
     // Revoke path: start then revoke without end.
     std::vector<std::string> revoke_keys = {"session_revoke_0"};
