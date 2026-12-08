@@ -153,8 +153,6 @@ TransferEngineConfig TransferEngineImpl::configForInit() const {
         env.whitelist_filters = std::move(config.whitelist_filters);
         config = std::move(env);
     }
-    if (rdma_notify_enabled_)
-        config.rdma_notify_enabled = *rdma_notify_enabled_;
 #ifdef USE_UBSHMEM
     // init() installs the ubshmem transport instead of discovering devices.
     config.auto_discover.enabled = false;
