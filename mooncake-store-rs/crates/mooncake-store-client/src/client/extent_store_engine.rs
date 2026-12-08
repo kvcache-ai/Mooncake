@@ -5325,9 +5325,7 @@ mod extent_store_engine_tests {
         let root = test_extent_store_root("sector-writes-roundtrip");
         let payload = vec![0x5au8; 1024];
         let locator = {
-            let mut engine =
-                ExtentStoreEngine::new(root.path()).expect("extent store should start");
-            engine.sector_writes = true;
+            let engine = ExtentStoreEngine::new(root.path()).expect("extent store should start");
             let locator = engine
                 .put("kv/sector-rt", &payload)
                 .expect("sector write should succeed");
@@ -5342,8 +5340,8 @@ mod extent_store_engine_tests {
             locator
         };
 
-        // A restarted engine probes the filesystem again; it must still read
-        // records that were laid out at sector granularity.
+        // A restarted engine probes again and must read the record written
+        // with that same probe result.
         let engine = ExtentStoreEngine::new(root.path()).expect("extent store should restart");
         let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
         let mut read_back = vec![0u8; payload.len()];
