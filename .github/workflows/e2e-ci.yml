@@ -1,6 +1,11 @@
 name: E2E CI
 
 on:
+  schedule:
+    # 10:00, 14:00, and 19:00 Beijing Time (UTC+8); 00:00 is covered by nightly.yml.
+    - cron: '0 2 * * *'
+    - cron: '0 6 * * *'
+    - cron: '0 11 * * *'
   workflow_dispatch: {}
 
 permissions:
@@ -11,10 +16,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  prepare:
+    name: Check for new commits
+    if: &upstream-main >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      # Check out only the trusted controller script from the workflow revision.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/e2e_ci.py
+          sparse-checkout-cone-mode: false
+      - name: Decide whether E2E should run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          WORKFLOW_FILE: e2e-ci.yml
+          RUN_NUMBER: ${{ github.run_number }}
+        run: python3 scripts/ci/e2e_ci.py check
+
   build-wheel-xpu:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
+    needs: [prepare]
+    if: >-
+      needs.prepare.outputs.should_run == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'schedule')
     permissions:
       contents: read
     uses: ./.github/workflows/ci_xpu.yml
@@ -35,22 +73,23 @@ jobs:
       artifact_attempt: ${{ needs.build-wheel-xpu.outputs.artifact_attempt }}
 
   ascend-test:
-    if: &upstream-main >-
-      github.repository == 'kvcache-ai/Mooncake' &&
-      github.ref == 'refs/heads/main'
+    needs: [prepare]
+    if: &run-e2e needs.prepare.outputs.should_run == 'true'
     uses: ./.github/workflows/ci_ascend.yml
     with:
       checkout_ref: ${{ github.sha }}
     secrets: inherit
 
   build-wheel-rocm:
-    if: *upstream-main
+    needs: [prepare]
+    if: *run-e2e
     uses: ./.github/workflows/ci_rocm.yml
     with:
       checkout_ref: ${{ github.sha }}
 
   build-wheel-cu13:
-    if: *upstream-main
+    needs: [prepare]
+    if: *run-e2e
     uses: ./.github/workflows/_build-wheel.yaml
     with:
       checkout_ref: ${{ github.sha }}
@@ -98,11 +137,13 @@ jobs:
 
   e2e-gate:
     name: E2E Gate
-    if: >
+    if: >-
       always() &&
+      needs.prepare.outputs.should_run == 'true' &&
       github.repository == 'kvcache-ai/Mooncake' &&
       github.ref == 'refs/heads/main'
     needs:
+      - prepare
       - ascend-test
       - build-wheel-cu13
       - build-wheel-rocm
@@ -128,3 +169,43 @@ jobs:
           echo "All E2E checks passed."
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+
+  report-status:
+    name: Report E2E status
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.outputs.should_run == 'true' &&
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
+    needs:
+      - prepare
+      - e2e-gate
+      - ascend-test
+      - build-wheel-cu13
+      - build-wheel-rocm
+      - integration-test
+      - rocm-integration-test
+      - integration-test-tent
+      - build-wheel-xpu
+      - xpu-integration-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # Check out only the trusted reporter script from the workflow revision.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/e2e_ci.py
+          sparse-checkout-cone-mode: false
+      - name: Update E2E status issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          TESTED_SHA: ${{ github.sha }}
+          GIT_REF_NAME: ${{ github.ref_name }}
+        run: python3 scripts/ci/e2e_ci.py report

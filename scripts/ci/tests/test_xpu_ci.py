@@ -382,12 +382,12 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
     def test_unified_trigger_and_matching_artifact_handoff(self):
         jobs = E2E_WORKFLOW["jobs"]
         event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
-        self.assertEqual(set(event), {"workflow_dispatch"})
+        self.assertEqual(set(event), {"schedule", "workflow_dispatch"})
         self.assertNotIn("xpu-authorize", jobs)
         self.assertIn("workflow_dispatch", jobs["build-wheel-xpu"]["if"])
         self.assertTrue(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
         self.assertFalse((ROOT / ".github/workflows/xpu-core.yml").exists())
-        self.assertNotIn("needs", jobs["build-wheel-xpu"])
+        self.assertEqual(jobs["build-wheel-xpu"]["needs"], ["prepare"])
         self.assertEqual(
             jobs["build-wheel-xpu"]["with"]["checkout_ref"],
             "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
@@ -439,6 +439,7 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         self.assertEqual(
             set(jobs["e2e-gate"]["needs"]),
             {
+                "prepare",
                 "ascend-test",
                 "build-wheel-cu13",
                 "build-wheel-rocm",
