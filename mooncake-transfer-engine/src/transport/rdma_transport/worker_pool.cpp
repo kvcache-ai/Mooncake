@@ -14,6 +14,10 @@
 
 #include "transport/rdma_transport/worker_pool.h"
 
+#ifdef WITH_METRICS
+#include "rail_metrics.h"
+#endif
+
 #include <sys/epoll.h>
 
 #include <algorithm>
@@ -496,6 +500,14 @@ static bool isHandshakeRpcFailure(int ret) {
 // Shared by all local RNICs; pruned alongside the existing connection pauses.
 static ConnectPauseTracker active_endpoint_connect_pause(getCurrentTimeInNano);
 
+// Host part of a handshake server name ("host:port" -> "host"), stripped the
+// same way as normalizeNicPath(). Engines on one machine share the host and
+// differ only in their handshake port.
+static std::string setupHostOf(const std::string &server) {
+    const size_t colon = server.rfind(':');
+    return colon == std::string::npos ? server : server.substr(0, colon);
+}
+
 class ActiveEndpointSetupExecutor {
    public:
     explicit ActiveEndpointSetupExecutor(size_t thread_count) : running_(true) {
@@ -534,7 +546,8 @@ class ActiveEndpointSetupExecutor {
         }
         // One RPC per server; an invalid future defers admission without
         // queuing.
-        if (in_flight_.size() >= workers_.size() || in_flight_.count(server))
+        if (in_flight_.size() >= workers_.size() || in_flight_.count(server) ||
+            !hostAdmits(server))
             return {};
         std::packaged_task<int()> task([this, operation = std::move(operation),
                                         server, exception_error]() mutable {
@@ -551,7 +564,7 @@ class ActiveEndpointSetupExecutor {
             return ret;
         });
         auto future = task.get_future();
-        in_flight_.insert(server);
+        in_flight_.emplace(server, std::chrono::steady_clock::now());
         try {
             tasks_.emplace(std::move(task));
         } catch (...) {
@@ -563,6 +576,28 @@ class ActiveEndpointSetupExecutor {
     }
 
    private:
+    // Engines on one machine are separate servers, so without a host limit
+    // one hung machine (process stopped, kernel still accepting TCP) can hold
+    // every slot for the full handshake read timeout and starve new
+    // connections to healthy hosts. A host may hold at most half of the
+    // slots. Once every RPC it holds has been running longer than
+    // kStalledRpcThreshold, it may also use one extra slot, so that healthy
+    // engines on a partially hung machine are still reached one at a time.
+    // Caller holds mutex_.
+    bool hostAdmits(const std::string &server) const {
+        constexpr auto kStalledRpcThreshold = std::chrono::seconds(1);
+        const size_t limit = std::max<size_t>(1, workers_.size() / 2);
+        const auto host = setupHostOf(server);
+        const auto now = std::chrono::steady_clock::now();
+        size_t held = 0, recent = 0;
+        for (const auto &[in_flight_server, started] : in_flight_) {
+            if (setupHostOf(in_flight_server) != host) continue;
+            ++held;
+            if (now - started < kStalledRpcThreshold) ++recent;
+        }
+        return held < limit || (held == limit && recent == 0);
+    }
+
     void complete(const std::string &server, int ret) {
         std::lock_guard<std::mutex> lock(mutex_);
         in_flight_.erase(server);
@@ -593,7 +628,9 @@ class ActiveEndpointSetupExecutor {
     std::mutex mutex_;
     std::condition_variable cv_;
     bool running_;
-    std::unordered_set<std::string> in_flight_;
+    // Server -> submit time of its in-flight RPC.
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        in_flight_;
 };
 
 static ActiveEndpointSetupExecutor &activeEndpointSetupExecutor() {
@@ -1371,11 +1408,6 @@ void WorkerPool::performPostSend(int thread_id) {
             const size_t admitted_count =
                 adaptive_congestion_control_.gate(entry.second);
             if (admitted_count != 0) {
-                auto auto_gid_token = endpoint->autoGidCompletionToken();
-                for (size_t i = 0; i < admitted_count; ++i) {
-                    entry.second[i]->rdma.endpoint = endpoint.get();
-                    entry.second[i]->rdma.auto_gid_token = auto_gid_token;
-                }
                 const size_t failed_before = failed_slice_list.size();
                 const size_t queued_before = entry.second.size();
                 endpoint->submitPostSendLimited(entry.second, failed_slice_list,
@@ -1392,11 +1424,6 @@ void WorkerPool::performPostSend(int thread_id) {
             }
         } else {
 #endif
-            auto auto_gid_token = endpoint->autoGidCompletionToken();
-            for (auto *slice : entry.second) {
-                slice->rdma.endpoint = endpoint.get();
-                slice->rdma.auto_gid_token = auto_gid_token;
-            }
             endpoint->submitPostSend(entry.second, failed_slice_list);
 #ifdef MOONCAKE_ENABLE_ADAPTIVE_CONGESTION_CONTROL
         }
@@ -1474,6 +1501,13 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
         Transport::Slice *completed = (Transport::Slice *)wc[i].wr_id;
         if (!completed) continue;
         assert(postingThreadForPeer(completed->peerNicPath()) == thread_id);
+#ifdef WITH_METRICS
+        // Capture the registry entry before retiring the WRs that keep the
+        // endpoint alive. The entry remains valid after endpoint reclamation.
+        auto *rail = completed->rdma.endpoint
+                         ? completed->rdma.endpoint->railCounters()
+                         : nullptr;
+#endif
         drained.clear();
         if (use_fifo && completed->rdma.endpoint) {
             const size_t n = completed->rdma.endpoint->collectPostedCompletions(
@@ -1489,6 +1523,27 @@ int WorkerPool::performPollCq(int thread_id, bool defer_local_redispatch) {
                                                     std::memory_order_acq_rel);
         }
         wr_retired += static_cast<int>(drained.size());
+#ifdef WITH_METRICS
+        if (rail) {
+            uint64_t bytes = 0;
+            for (const auto *slice : drained) bytes += slice->length;
+            rail->bytes.fetch_add(bytes, std::memory_order_relaxed);
+            const auto post_ts = completed->ts;
+            if (post_ts > 0 && static_cast<uint64_t>(post_ts) < poll_ts) {
+                // Use the completing WR's timestamp for the drained prefix,
+                // weighted by WR count so signal batching does not skew the
+                // mean when dividing by the completion count.
+                rail->latency_ns.fetch_add((poll_ts - post_ts) * drained.size(),
+                                           std::memory_order_relaxed);
+            }
+            if (wc[i].status != IBV_WC_SUCCESS &&
+                wc[i].status != IBV_WC_WR_FLUSH_ERR) {
+                rail->errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            rail->completions.fetch_add(drained.size(),
+                                        std::memory_order_relaxed);
+        }
+#endif
         if (globalConfig().track_rdma_posted_slices) {
             std::lock_guard<std::mutex> lock(posted_slices_mutex_);
             for (auto *slice : drained) posted_slices_.erase(slice);

@@ -31,16 +31,42 @@ endif()
 include_directories("./")
 include_directories("../mooncake-transfer-engine/include")
 
-find_package(
-  Python3
-  COMPONENTS Interpreter Development.Module
-  REQUIRED)
-
-execute_process(
-  COMMAND ${Python3_EXECUTABLE} -c
-          "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"
-  OUTPUT_VARIABLE PYTHON_EXT_SUFFIX
-  OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(WITH_TE OR WITH_STORE)
+  set(Python_EXECUTABLE "${Python3_EXECUTABLE}")
+  find_package(
+    Python
+    COMPONENTS Interpreter Development.Module
+    OPTIONAL_COMPONENTS Development.SABIModule
+    REQUIRED)
+  execute_process(
+    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_VARIABLE _nanobind_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  find_package(nanobind CONFIG QUIET HINTS "${_nanobind_dir}")
+  if(NOT nanobind_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+      nanobind
+      GIT_REPOSITORY https://github.com/wjakob/nanobind.git
+      GIT_TAG v3.0.1
+      GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(nanobind)
+  endif()
+  if(SKBUILD_SABI_COMPONENT)
+    if(SKBUILD_SABI_VERSION VERSION_LESS 3.12)
+      message(
+        FATAL_ERROR
+          "Mooncake's nanobind extensions require CPython 3.12 or newer for abi3"
+      )
+    endif()
+    if(NOT TARGET Python::SABIModule)
+      message(
+        FATAL_ERROR
+          "Building an abi3 wheel requires Python Development.SABIModule")
+    endif()
+    set(MOONCAKE_NANOBIND_ABI STABLE_ABI)
+  endif()
+endif()
 
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
@@ -49,10 +75,19 @@ message(
   STATUS "Mooncake Python install directory: ${MOONCAKE_PYTHON_INSTALL_DIR}")
 
 if(WITH_TE)
-  pybind11_add_module(
-    engine ${SOURCES} ${CACHE_ALLOCATOR_SOURCES}
+  set(_rpc_dir
+      "${CMAKE_CURRENT_SOURCE_DIR}/../mooncake-transfer-engine/src/transport/rpc_communicator"
+  )
+  nanobind_add_module(
+    engine
+    ${MOONCAKE_NANOBIND_ABI}
+    ${SOURCES}
+    ${CACHE_ALLOCATOR_SOURCES}
     transfer_engine/transfer_engine_py.cpp
-    transfer_engine/shared_segment_py.cpp)
+    transfer_engine/shared_segment_py.cpp
+    "${_rpc_dir}/rpc_communicator.cpp"
+    "${_rpc_dir}/rpc_interface.cpp")
+  target_link_libraries(engine PRIVATE yalantinglibs::yalantinglibs)
   set_target_properties(engine PROPERTIES INSTALL_RPATH "$ORIGIN")
 
   # Propagate EFA compile definition to engine target
@@ -68,9 +103,6 @@ if(WITH_TE)
     target_compile_definitions(engine PRIVATE USE_TENT)
   endif()
 
-  target_link_libraries(engine PRIVATE $<TARGET_OBJECTS:rpc_communicator>)
-
-  target_include_directories(engine PRIVATE ${Python3_INCLUDE_DIRS})
   if(USE_ASCEND_DIRECT)
     target_link_libraries(engine PUBLIC ascendcl transfer_engine glog::glog
                                         gflags::gflags)
@@ -84,18 +116,8 @@ if(WITH_TE)
     target_link_libraries(engine PRIVATE CUDA::cudart)
 
     if(BUILD_UNIT_TESTS)
-      find_package(
-        Python3
-        COMPONENTS Development.Embed
-        REQUIRED)
       add_executable(on_cuda_transport_guard_test
                      tests/on_cuda_transport_guard_test.cpp)
-      target_include_directories(
-        on_cuda_transport_guard_test
-        PRIVATE $<TARGET_PROPERTY:transfer_engine,INTERFACE_INCLUDE_DIRECTORIES>
-      )
-      target_link_libraries(on_cuda_transport_guard_test
-                            PRIVATE pybind11::headers Python3::Python)
       add_test(NAME on_cuda_transport_guard_test
                COMMAND on_cuda_transport_guard_test)
     endif()
@@ -162,18 +184,20 @@ if(USE_UBSHMEM)
 endif()
 
 if(WITH_STORE)
-  if(USE_CUDA)
-    add_subdirectory(../mooncake-store/src/engram
-                     ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
-  endif()
-  pybind11_add_module(
-    store ${SOURCES} ${CACHE_ALLOCATOR_SOURCES} store/store_py.cpp
-    store/buffer_pool.cpp integration_utils.h)
+  add_subdirectory(../mooncake-store/src/engram
+                   ${CMAKE_BINARY_DIR}/mooncake-store/src/engram)
+  nanobind_add_module(
+    store
+    ${MOONCAKE_NANOBIND_ABI}
+    ${SOURCES}
+    ${CACHE_ALLOCATOR_SOURCES}
+    store/store_py.cpp
+    store/buffer_pool.cpp
+    integration_utils.h)
   set_target_properties(store PROPERTIES OUTPUT_NAME "_store" INSTALL_RPATH
                                                               "$ORIGIN")
-  if(USE_TENT)
-    target_link_libraries(store PRIVATE tent)
-  endif()
+  # transfer_engine provides TENT through tent_link_group. Linking tent
+  # directly would move its dependencies outside that archive rescan group.
   if(USE_ASCEND_DIRECT)
     target_link_libraries(
       store PUBLIC ascendcl transfer_engine glog::glog gflags::gflags
@@ -182,6 +206,28 @@ if(WITH_STORE)
     target_link_libraries(
       store PUBLIC transfer_engine glog::glog gflags::gflags mooncake_store
                    cachelib_memory_allocator)
+  endif()
+
+  if(BUILD_UNIT_TESTS)
+    find_package(
+      Python3
+      COMPONENTS Development.Embed
+      REQUIRED)
+    add_executable(store_key_py_test tests/store_key_py_test.cpp)
+    target_include_directories(store_key_py_test
+                               PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    # nanobind has no pybind11-style embed target; build a static helper and
+    # initialize the interpreter with the CPython C API in the test.
+    # Target name must end in "-static": nanobind_build_library keys off the
+    # name (a STATIC keyword is ignored) to choose static vs shared. Static
+    # avoids a runtime dependency on libstore_key_py_nanobind.so (CTest
+    # otherwise fails to link/start when that .so is missing or dropped by lld).
+    # The test also registers an empty NB_MODULE and imports it after
+    # Py_Initialize so nanobind internals are set up (otherwise SEGFAULT).
+    nanobind_build_library(store_key_py_nanobind-static)
+    target_link_libraries(store_key_py_test PRIVATE store_key_py_nanobind-static
+                                                     Python3::Python)
+    add_test(NAME store_key_py_test COMMAND store_key_py_test)
   endif()
 endif()
 
@@ -245,6 +291,12 @@ if(WITH_TE)
     DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
     COMPONENT python)
 endif()
+
+# Keep Engram available in both direct CMake installs and PEP 517 wheels.
+install(
+  FILES "${CMAKE_CURRENT_SOURCE_DIR}/../python/mooncake/engram.py"
+  DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
+  COMPONENT python)
 
 # scikit-build-core consumes these legacy modules through python/CMakeLists.txt.
 # Retain the direct CMake install surface only outside PEP 517 builds.
@@ -322,15 +374,15 @@ endif()
 if(WITH_EP)
   install(TARGETS _ep LIBRARY DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}
                               COMPONENT python)
-  if(USE_CUDA)
-    install(
-      FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
-      DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
-      COMPONENT python)
+  if(USE_CUDA OR USE_MUSA)
+    if(USE_CUDA)
+      install(
+        FILES "${EP_PG_STAGING_DIR}/libmooncake_ep_device.so"
+        DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}"
+        COMPONENT python)
+    endif()
 
-    # The CUDA EP JIT runs nvcc on the user's machine, so nvcc needs the kernel
-    # headers there too. Put them in the wheel, in a mooncake_ep_jit/ directory
-    # next to libmooncake_ep_device.so.
+    # Runtime EP JIT compilers need the kernel headers after installation.
     install(
       DIRECTORY "${CMAKE_BINARY_DIR}/mooncake_ep_jit/"
       DESTINATION "${MOONCAKE_PYTHON_INSTALL_DIR}/mooncake_ep_jit"
@@ -355,7 +407,7 @@ if(WITH_EP)
   install(
     CODE "
         execute_process(COMMAND ${CMAKE_COMMAND} -E create_symlink
-            \"engine${PYTHON_EXT_SUFFIX}\"
+            \"$<TARGET_FILE_NAME:engine>\"
             \"${_mooncake_engine_compat_path}\"
         )
     "

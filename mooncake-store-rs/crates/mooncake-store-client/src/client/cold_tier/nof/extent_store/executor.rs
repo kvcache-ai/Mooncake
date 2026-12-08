@@ -50,8 +50,22 @@ struct AllocatorState {
     free: FreeSpanSet,
 }
 
+/// Block I/O surface required by the managed ExtentStore executor.
+///
+/// Kept separate from the SPDK transport so the record layout and the release
+/// path can be exercised without a live NVMe-oF target.
+pub trait NofBlockIo: Send + Sync {
+    fn capacity_bytes(&self) -> u64;
+    fn sector_size(&self) -> u32;
+    fn submit_chunk_bytes(&self) -> u64;
+    fn write_all(&self, offset: u64, src: &[u8]) -> Result<()>;
+    fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()>;
+    fn flush(&self) -> Result<()>;
+    fn health(&self) -> Result<()>;
+}
+
 pub struct ExtentStoreExecutor {
-    device: Arc<SpdkNofBlockDevice>,
+    device: Arc<dyn NofBlockIo>,
     config: ExtentStoreExecutorConfig,
     limits: NofManagedLimits,
     state: Mutex<AllocatorState>,
@@ -59,7 +73,7 @@ pub struct ExtentStoreExecutor {
 }
 
 impl ExtentStoreExecutor {
-    pub fn new(device: Arc<SpdkNofBlockDevice>, config: ExtentStoreExecutorConfig) -> Result<Self> {
+    pub fn new(device: Arc<dyn NofBlockIo>, config: ExtentStoreExecutorConfig) -> Result<Self> {
         let config = validate_config(config, device.capacity_bytes(), device.sector_size())?;
         let free_len = config.device_bytes - config.start_offset;
         let buffer_pool_bytes = usize::try_from(free_len).unwrap_or(usize::MAX);
@@ -84,7 +98,32 @@ impl ExtentStoreExecutor {
         manifest_len: usize,
         checksum: u64,
     ) -> Result<ExtentStoreRecordHeader> {
-        ExtentStoreRecordHeader::single(manifest_len, payload_len, checksum, self.config.alignment)
+        // The payload only has to start on a device sector so the record can be
+        // written without padding it out to the allocation alignment.
+        ExtentStoreRecordHeader::single_with_alignments(
+            manifest_len,
+            payload_len,
+            checksum,
+            u64::from(self.device.sector_size()),
+            self.config.alignment,
+        )
+    }
+
+    /// Bytes that actually carry the record: header, manifest and payload,
+    /// rounded up to the device sector. The slot stays `alignment`-sized for
+    /// allocation and direct I/O; the unused tail is left untouched instead of
+    /// being rewritten with zeros on every put.
+    fn written_record_len(&self, locator: &ExtentStoreLocator) -> Result<usize> {
+        let used = locator
+            .value_offset
+            .checked_add(locator.value_len)
+            .ok_or_else(|| {
+                StoreError::InvalidState("managed ExtentStore record length overflows".to_string())
+            })?;
+        let written = align_up_checked(used, u64::from(self.device.sector_size()))?;
+        usize::try_from(written.min(locator.record_len)).map_err(|_| {
+            StoreError::InvalidState("managed ExtentStore record is too large".to_string())
+        })
     }
 
     fn validate_locator(
@@ -147,10 +186,8 @@ impl ExtentStoreExecutor {
                 "managed ExtentStore record layout does not match its reservation".to_string(),
             ));
         }
-        let record_len = usize::try_from(locator.record_len).map_err(|_| {
-            StoreError::InvalidState("managed ExtentStore record is too large".to_string())
-        })?;
-        let mut record = self.buffer_pool.lease(record_len)?;
+        let written_len = self.written_record_len(&locator)?;
+        let mut record = self.buffer_pool.lease(written_len)?;
         record.fill(0);
         header.encode_into(&mut record[..EXTENT_STORE_HEADER_LEN]);
         let manifest_end = EXTENT_STORE_HEADER_LEN + manifest_bytes.len();
@@ -163,10 +200,8 @@ impl ExtentStoreExecutor {
     fn read_one(&self, request: &NofManagedReadRequest) -> Result<Option<Vec<u8>>> {
         let locator =
             self.validate_locator(locator_from_managed(&request.locator)?, request.length)?;
-        let record_len = usize::try_from(locator.record_len).map_err(|_| {
-            StoreError::InvalidState("managed ExtentStore record is too large".to_string())
-        })?;
-        let mut record = self.buffer_pool.lease(record_len)?;
+        let written_len = self.written_record_len(&locator)?;
+        let mut record = self.buffer_pool.lease(written_len)?;
         match self.device.read_exact(locator.offset, &mut record) {
             Ok(()) => {}
             Err(StoreError::NotFound(_)) => return Ok(None),
@@ -329,7 +364,7 @@ impl NofManagedRead for ExtentStoreExecutor {
 impl NofManagedRecovery for ExtentStoreExecutor {
     fn scan_recovered_objects(&self, target_id: &str) -> Result<Vec<RecoveredColdObject>> {
         let mut recovered = Vec::new();
-        let cache_len = self.device.submit_chunk_bytes.max(self.config.alignment)
+        let cache_len = self.device.submit_chunk_bytes().max(self.config.alignment)
             / self.config.alignment
             * self.config.alignment;
         let cache_len = cache_len.min(self.config.device_bytes - self.config.start_offset);
@@ -446,6 +481,11 @@ fn validate_config(
     capacity: u64,
     sector_size: u32,
 ) -> Result<ExtentStoreExecutorConfig> {
+    if sector_size == 0 || !sector_size.is_power_of_two() {
+        return Err(StoreError::InvalidState(
+            "managed ExtentStore sector size must be a non-zero power of two".to_string(),
+        ));
+    }
     if config.alignment == 0 || !config.alignment.is_power_of_two() {
         return Err(StoreError::InvalidState(
             "managed ExtentStore alignment must be a non-zero power of two".to_string(),
@@ -748,6 +788,36 @@ impl Drop for SpdkNofBlockDevice {
     }
 }
 
+impl NofBlockIo for SpdkNofBlockDevice {
+    fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn submit_chunk_bytes(&self) -> u64 {
+        self.submit_chunk_bytes
+    }
+
+    fn write_all(&self, offset: u64, src: &[u8]) -> Result<()> {
+        SpdkNofBlockDevice::write_all(self, offset, src)
+    }
+
+    fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        SpdkNofBlockDevice::read_exact(self, offset, dst)
+    }
+
+    fn flush(&self) -> Result<()> {
+        SpdkNofBlockDevice::flush(self)
+    }
+
+    fn health(&self) -> Result<()> {
+        SpdkNofBlockDevice::health(self)
+    }
+}
+
 fn cstring(field: &str, value: &str) -> Result<CString> {
     CString::new(value).map_err(|_| StoreError::InvalidState(format!("SPDK {field} contains NUL")))
 }
@@ -798,4 +868,160 @@ extern "C" {
         err_len: usize,
     ) -> c_int;
     fn mc_nof_flush(device: *mut c_void, err: *mut c_char, err_len: usize) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::cold_tier::nof::managed::NofManagedRouteIdentity;
+    use mooncake_store_core::{ObjectKey, RouteVersion};
+
+    const SECTOR: u32 = 512;
+    const DEVICE_BYTES: u64 = 64 * 1024;
+
+    struct FakeBlockIo {
+        data: Mutex<Vec<u8>>,
+        writes: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl FakeBlockIo {
+        fn new() -> Self {
+            Self {
+                data: Mutex::new(vec![0u8; DEVICE_BYTES as usize]),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn last_write(&self) -> (u64, usize) {
+            *self.writes.lock().last().expect("expected a device write")
+        }
+    }
+
+    impl NofBlockIo for FakeBlockIo {
+        fn capacity_bytes(&self) -> u64 {
+            DEVICE_BYTES
+        }
+
+        fn sector_size(&self) -> u32 {
+            SECTOR
+        }
+
+        fn submit_chunk_bytes(&self) -> u64 {
+            4 * 1024
+        }
+
+        fn write_all(&self, offset: u64, src: &[u8]) -> Result<()> {
+            assert!(offset.is_multiple_of(u64::from(SECTOR)));
+            assert!(src.len().is_multiple_of(SECTOR as usize));
+            self.writes.lock().push((offset, src.len()));
+            let start = usize::try_from(offset).unwrap();
+            self.data.lock()[start..start + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+
+        fn read_exact(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+            let start = usize::try_from(offset).unwrap();
+            dst.copy_from_slice(&self.data.lock()[start..start + dst.len()]);
+            Ok(())
+        }
+
+        fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn health(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn identity() -> NofManagedRouteIdentity {
+        NofManagedRouteIdentity {
+            key: ObjectKey::new("object"),
+            namespace: None,
+            logical_key: None,
+            canonical_key: None,
+            sharing_scope: None,
+            qos_tier: None,
+            route_version: RouteVersion(1),
+            target_id: "target".to_string(),
+        }
+    }
+
+    fn executor(device: &Arc<FakeBlockIo>) -> ExtentStoreExecutor {
+        ExtentStoreExecutor::new(
+            device.clone(),
+            ExtentStoreExecutorConfig::new(0, DEVICE_BYTES),
+        )
+        .unwrap()
+    }
+
+    fn allocate(executor: &ExtentStoreExecutor, length: u64) -> ExtentStoreLocator {
+        let request = NofManagedAllocationRequest {
+            key: "object".to_string(),
+            length,
+            checksum: None,
+            route_identity: Some(identity()),
+        };
+        let locator = executor
+            .reserve_batch(std::slice::from_ref(&request))
+            .pop()
+            .expect("one reservation")
+            .expect("reservation succeeds");
+        locator_from_managed(&locator).unwrap()
+    }
+
+    fn put(executor: &ExtentStoreExecutor, locator: &ExtentStoreLocator, value: &[u8]) {
+        let locator = locator_to_managed(*locator).unwrap();
+        let request = NofManagedWriteRequest {
+            locator,
+            value,
+            checksum: None,
+            route_identity: Some(identity()),
+        };
+        executor
+            .put_batch(&[request])
+            .pop()
+            .expect("one write result")
+            .expect("write succeeds");
+    }
+
+    fn read(
+        executor: &ExtentStoreExecutor,
+        locator: &ExtentStoreLocator,
+    ) -> Result<Option<Vec<u8>>> {
+        let request = NofManagedReadRequest {
+            locator: locator_to_managed(*locator).unwrap(),
+            length: locator.value_len,
+            checksum: None,
+        };
+        executor
+            .get_batch(&[request])
+            .pop()
+            .expect("one read result")
+    }
+
+    #[test]
+    fn small_record_writes_only_the_used_sector_range() {
+        let device = Arc::new(FakeBlockIo::new());
+        let executor = executor(&device);
+        let value = vec![7u8; 1024];
+        let locator = allocate(&executor, value.len() as u64);
+
+        assert!(locator.offset.is_multiple_of(4096));
+        assert!(locator.record_len.is_multiple_of(4096));
+        assert!(locator.value_offset.is_multiple_of(u64::from(SECTOR)));
+
+        put(&executor, &locator, &value);
+
+        let (offset, len) = device.last_write();
+        let expected =
+            align_up_checked(locator.value_offset + locator.value_len, u64::from(SECTOR)).unwrap();
+        assert_eq!(offset, locator.offset);
+        assert_eq!(len as u64, expected);
+        assert!(
+            (len as u64) < locator.record_len,
+            "padding must not be written"
+        );
+        assert_eq!(read(&executor, &locator).unwrap().unwrap(), value);
+    }
 }

@@ -1451,6 +1451,78 @@ TEST(WeightPolicyStateTest, UpdatePinnedPolicyPublishesConvergenceAtomically) {
     }
 }
 
+TEST(WeightPolicyStateTest, UpdatePolicyPreservesMonotonicTimeOnClockRollback) {
+    for (const auto mode :
+         {WeightMigrationMode::MANUAL, WeightMigrationMode::PINNED}) {
+        WeightMetadataStore metadata_store;
+        const auto ready = PublishPolicyCommit(
+            metadata_store,
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+            });
+        auto update = metadata_store.PrepareUpdatePolicy(
+            UpdateWeightPolicyRequest{
+                .identity = ready.identity,
+                .expected_metadata_generation = ready.metadata_generation,
+                .policy = {.preferred_residency = WeightResidencyState::COLD,
+                           .migration_mode = mode},
+            },
+            50);
+        ASSERT_TRUE(update.has_value());
+        auto published = metadata_store.Publish(*update);
+        ASSERT_TRUE(published.has_value());
+        EXPECT_EQ(ready.updated_at_ms, published->updated_at_ms);
+        if (update->operation.has_value()) {
+            EXPECT_EQ(ready.updated_at_ms, update->operation->started_at_ms);
+            EXPECT_EQ(ready.updated_at_ms, update->operation->updated_at_ms);
+        }
+        WeightMetadataStore restored;
+        ASSERT_TRUE(restored.RestoreSnapshot(metadata_store.ExportSnapshot())
+                        .has_value());
+        EXPECT_EQ(metadata_store.ExportSnapshot(), restored.ExportSnapshot());
+    }
+}
+
+TEST(WeightPolicyStateTest, UpdatePinnedPolicyRetryKeepsPendingConvergence) {
+    WeightMetadataStore metadata_store;
+    const auto ready = PublishPolicyCommit(
+        metadata_store, WeightStoragePolicy{
+                            .preferred_residency = WeightResidencyState::HOT,
+                        });
+    const UpdateWeightPolicyRequest request{
+        .identity = ready.identity,
+        .expected_metadata_generation = ready.metadata_generation,
+        .policy = {.preferred_residency = WeightResidencyState::MIXED,
+                   .mixed_hot_ratio = 0.3,
+                   .migration_mode = WeightMigrationMode::PINNED},
+    };
+    auto update = metadata_store.PrepareUpdatePolicy(request, 300);
+    ASSERT_TRUE(update.has_value());
+    auto published = metadata_store.Publish(*update);
+    ASSERT_TRUE(published.has_value());
+    const auto pending = metadata_store.ExportSnapshot();
+    for (const auto generation :
+         {ready.metadata_generation, published->metadata_generation}) {
+        auto retry_request = request;
+        retry_request.expected_metadata_generation = generation;
+        auto retry = metadata_store.PrepareUpdatePolicy(retry_request, 301);
+        ASSERT_TRUE(retry.has_value());
+        EXPECT_TRUE(retry->no_op);
+        ASSERT_TRUE(metadata_store.Publish(*retry).has_value());
+        EXPECT_EQ(pending, metadata_store.ExportSnapshot());
+    }
+    auto stale = request;
+    stale.expected_metadata_generation = 99;
+    auto stale_retry = metadata_store.PrepareUpdatePolicy(stale, 302);
+    ASSERT_FALSE(stale_retry.has_value());
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale_retry.error());
+    auto different = request;
+    different.policy.mixed_hot_ratio = 0.4;
+    auto blocked = metadata_store.PrepareUpdatePolicy(different, 302);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(WeightManagementError::BUSY, blocked.error());
+}
+
 TEST(WeightPolicyStateTest, UpdateAcceptsPinnedPolicyWithSatisfiedTarget) {
     WeightMetadataStore metadata_store;
     const auto ready = PublishPolicyCommit(

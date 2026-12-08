@@ -28,11 +28,11 @@ placement of a model-weight generation. It contains:
 
 - a `ParallelTopology` with TP, PP, EP, and DP sizes plus the selected
   participants;
-- per-tensor `SplitAxis(kind, dim)`, `ReplicatedAxis(kind)`, and
+- per-tensor `SplitAxis(kind, dim)`, `FlatSplitAxis("dp")`, `ReplicatedAxis(kind)`, and
   `OwnershipAxis(kind)` entries that distinguish logical sharding, complete
   replicas, and ownership;
-- canonical `TensorDescriptor` values whose only shard representation is
-  `shard_dims`;
+- canonical `TensorDescriptor` values whose `shard_dims` records rectangular
+  split dimensions, with flat element sharding declared by `FlatSplitAxis`;
 - one `WeightPlacementPart` for every selected participant;
 - canonical global tensor descriptors and N-D logical fragments;
 - a placement ID and digest computed after the complete part set validates.
@@ -48,6 +48,72 @@ Framework adapters first construct address-free `WeightPlacementPart` values.
 A collection barrier assembles the complete participant set and validates
 logical tensor coverage. The logical planner does not consume GPU addresses or
 allocation metadata.
+
+### HSDP and flat DP shards
+
+`SplitAxis("dp", dim=0)` declares rectangular DP sharding. A split axis may
+also declare `replicas` and `replica_order`, for example:
+
+```python
+SplitAxis("dp", dim=0, replicas=2, replica_order="replica_major")
+```
+
+For an axis of size `N`, `R = replicas` must divide `N`, and `S = N // R`
+is the shard count. `shard_major` maps rank to `(rank // R, rank % R)`;
+`replica_major` maps rank to `(rank % S, rank // S)`. The pair is
+`(shard, replica)`. Every logical replica must cover the full tensor, and
+corresponding shards must have identical logical coverage. Fragment tiling
+may differ. The complete topology inventory must include all declared split
+ranks, including ranks whose local interval for a particular parameter is
+empty. Selecting a subset of HSDP replicas requires declaring a new topology
+and matching replica count; omitting participants does not reduce `replicas`.
+
+Use `FlatSplitAxis("dp", replicas=..., replica_order=...)` when a framework
+partitions C-order elements rather than a logical dimension. Keep the original
+N-D `global_shape`, tensor ID, dtype, and layout fingerprint. Flat axes do not
+add a dimension to `shard_dims`; that tuple contains only rectangular split
+dimensions. The SDK lowers flat intervals into ordinary placement boxes:
+
+```python
+from mooncake.reshard.weight import FlatSplitAxis, flat_interval_fragments
+
+# tensor.global_shape == (3, 5), tensor.parallel_axes == (FlatSplitAxis("dp"),)
+boxes_and_offsets = flat_interval_fragments(
+    tensor, rank=rank, start=0, end=8,
+    storage_offset_bytes=16, storage_nbytes=16 + 8 * tensor.itemsize + 32,
+)
+# Boxes: offset (0, 0), shape (1, 5); offset (1, 0), shape (1, 3).
+# Returned byte offsets start at 16 and 16 + 5 * tensor.itemsize.
+```
+
+Each returned pair contains a `PlacementFragment` and its allocation-relative
+byte offset. Bind it to `storage_address + offset` with canonical strides for
+that box, retaining the backing allocation's address and size. The helper
+copies no payload and excludes padding from logical coverage. Empty intervals
+return no fragments; retain their participants in `ParallelTopology`.
+If an executor has no fragments for any parameter, skip its local transfer
+invocation. `plan_placement_transfer_to_local_target` requires a nonempty local
+inventory; the complete global plan and Store upload/load can include empty
+participants. A participant with other parameters can simply omit this
+parameter's empty shard.
+
+For ZeRO-style flat shards within TP or EP, supply `region_offset` and
+`region_shape` for the local rectangular region. `start` and `end` refer to
+that region's C-order element sequence; the first local element is bound at
+`storage_offset_bytes`. Declare the other axis with the existing `SplitAxis`.
+One DP flat axis is supported per tensor; each other split coordinate must
+own a rectangular region. Automatic framework buffer extraction, reordered
+flat elements, and arbitrary composite views remain adapter responsibilities.
+
+Direct planning chooses one complete source replica for all shards of a
+target replica. Replica coordinates are matched by axis name, with each target
+coordinate reduced modulo the source axis replica count. If that combination
+is unavailable, planning selects the first complete source unit in coordinate
+order. Store uploads use the same complete source units, exclude
+internally mixed lease generations, and reject otherwise complete units at
+different generations. Stored snapshots retain the original N-D descriptors
+and can load into rectangular, flat, or HSDP placements. Default split fields
+are omitted from canonical JSON and identity, preserving existing manifests.
 
 An alias group may span placement parts. `WeightPlacementManifest` performs the
 global check after collection: every alias member must be in the complete
@@ -177,6 +243,71 @@ including a partial overlap hidden behind repeated aliases of another arena.
 The sweep sorts unique allocations once instead of repeatedly comparing every
 pair of views in the same arena. View-overlap and declared-alias checks are
 unchanged; no persistent validation cache or new lifetime owner is introduced.
+
+## Optional Logical Plan Cache
+
+`WeightTransferPlanCache` is an explicit, process-local LRU for address-free
+local-target plans. It is disabled by default; existing planner, Reader, Sink,
+and Store callers do not read its environment variables or use it
+automatically. See [configuration and costs](plan_cache.md).
+
+`MC_RESHARD_PLAN_CACHE_ENABLED=1` enables the cache when the new same-fleet
+entry point is constructed. `MC_RESHARD_PLAN_CACHE_MAX_ENTRIES` sets a positive
+entry limit (default `2`). Limits count entries, not bytes, and every execution
+still obtains and validates fresh runtime bindings and allocation guards.
+
+## Explicit Same-Fleet Weight Transfer
+
+`InplaceWeightResharder(reader)` adds an opt-in entry point for complete source
+and target placements with the same participant ID set. It calls the existing
+local-target planner, binds the logical plan to the current runtime bindings,
+and executes through the supplied `MooncakeTransferEngineReader`. A configured
+cache can reuse only the logical plan; bound plans, addresses, leases and native
+engine state are not retained in that cache.
+
+The framework owner must stop source writes, discard KV, provision distinct
+target storage within its memory budget, and retain all source allocations
+until global completion. Same participants do not prove physical GPU identity
+or permit destructive overlapping writes. This helper does not allocate GPU
+weights, switch a production scheduler, provide a distributed completion fence,
+or automatically fall back after unknown completion. The reader's existing
+quarantine and allocation-lifetime contracts remain in force.
+
+`MooncakeTransferEngineReader(engine, transfer_executor=executor)` accepts an
+explicit executor with the same engine, no pending transfers, and matching
+completion-drain settings. Omitting it creates the original executor. A
+collective executor requires its caller to coordinate participant order and
+completion; local completion is not a world fence.
+
+The native `reset_reshard_peers_quiescent(peers)` method explicitly clears cached
+IPC mappings, metadata and Python handles only for the listed peers. An empty
+list is a no-op; unknown or repeated peers are harmless. The caller must first
+drain transfers on all participants, prevent concurrent registration, submission
+and unregistration,
+and fence completion. The method is not a drain or cancellation API. A failure
+may leave only some peers reset and requires restarting the participating
+engines. Existing GPU and DRAM transfer paths never invoke it automatically.
+
+The opt-in public-binding regression needs three CUDA GPUs and the built
+Mooncake extension. From the repository root, with `CUDA_HOME` set:
+
+```bash
+mkdir -p build
+c++ -shared -fPIC -std=c++17 -I"$CUDA_HOME/include" \
+  mooncake-integration/tests/reshard_ipc_trace.cpp -ldl \
+  -o build/reshard_ipc_trace.so
+CUDA_VISIBLE_DEVICES=0,1,2 MC_INTRANODE_NVLINK=1 MC_RUN_RESHARD_IPC_TESTS=1 \
+  LD_PRELOAD="$PWD/build/reshard_ipc_trace.so" \
+  python mooncake-integration/tests/test_reshard_peer_reset.py
+```
+
+The trace library observes real CUDA IPC calls and can fail one close operation.
+The failure test destroys the engine without resuming transfers; it does not
+validate recovery after an unknown transfer completion.
+
+Model parameter semantics, framework tensor layouts, packing policy, and
+serving lifecycle belong in the framework integration. They are not part of
+this model-independent entry point.
 
 ## Transfer Engine Execution
 

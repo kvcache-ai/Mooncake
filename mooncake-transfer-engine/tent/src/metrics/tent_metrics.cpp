@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "tent/metrics/tent_metrics.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 #include <tent/thirdparty/nlohmann/json.h>
@@ -211,6 +212,8 @@ Status TentMetrics::initHttpServer() {
     // auto-scanned, so a rank's metrics port stays predictable.
     http_server_ = std::make_unique<coro_http_server>(
         config_.http_server_threads, config_.http_port);
+    // Copied onto each connection at accept time.
+    http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
     registerHttpHandlers();
 
@@ -534,10 +537,11 @@ void TentMetrics::recordInflightAttemptFinished(TransportType tp) {
 void TentMetrics::recordMnnvlEvent(MnnvlEvent event) {
     if (!initialized_ || !runtime_enabled_.load(std::memory_order_relaxed))
         return;
-    static constexpr const char* names[] = {"fabric_fallback",
-                                            "strict_failure"};
+    static constexpr const char* names[] = {"fabric_fallback", "strict_failure",
+                                            "pool_hit", "pool_miss",
+                                            "completion_query"};
     const size_t slot = static_cast<size_t>(event);
-    if (slot >= 2) return;
+    if (slot >= 5) return;
     mnnvl_events_total_.incCached(
         slot, [slot] { return std::array<std::string, 1>{names[slot]}; });
 }

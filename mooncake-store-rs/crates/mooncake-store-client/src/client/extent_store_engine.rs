@@ -25,6 +25,10 @@ use super::extent_store_format::{
 };
 
 const EXTENT_STORE_DENSE_COALESCE_MAX_VALUE_LEN: u64 = 4 * 1024;
+// Records are allocated in alignment-sized slots, but only the header sector
+// and the payload carry data. Sector-granular I/O keeps the zero gap between
+// them, and the zero tail after the payload, off the media.
+const EXTENT_STORE_WRITE_SECTOR_BYTES: u64 = 512;
 const EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES: u64 = 320 * 1024;
 const EXTENT_STORE_PACKED_BLOCK_MAX_ENTRIES: u64 = 64;
 const EXTENT_STORE_PACKED_BLOCK_MAX_PAYLOAD_BYTES: u64 = EXTENT_STORE_PACKED_BLOCK_TARGET_BYTES / 2;
@@ -159,6 +163,7 @@ struct ExtentStoreIoUringRsrcUpdate2 {
 
 struct ExtentStoreEngine {
     root: ExtentStorePathBuf,
+    sector_writes: bool,
     io: ExtentStoreIo,
     io_priority: ExtentStoreIoPriority,
     local_read_lanes: ExtentStoreLocalReadLanes,
@@ -1108,6 +1113,14 @@ struct EncodedExtentStoreRecord<'a> {
     prefix: ExtentStoreBufferLease,
     payload: EncodedExtentStorePayload<'a>,
     suffix_padding: ExtentStoreBufferLease,
+    /// Sector-granular layout: the header chunk and the payload chunk are
+    /// written separately, so the padding around them never reaches the disk.
+    sector_writes: bool,
+    /// Prefix bytes carrying the header (and packed index), rounded up to the
+    /// write granularity.
+    header_len: usize,
+    /// Payload bytes rounded up to the write granularity.
+    payload_written_len: usize,
 }
 
 enum EncodedExtentStorePayload<'a> {
@@ -1197,6 +1210,7 @@ impl ExtentStoreEngine {
                 segments_dir.display()
             ))
         })?;
+        let sector_writes = extent_store_sector_writes_supported(&segments_dir);
         let inner = recover_extent_store_segments(&root, segment_size.max(EXTENT_STORE_ALIGNMENT))?;
         let io_counters = std::sync::Arc::new(ExtentStoreIoCounters::default());
         let buffer_pool = std::sync::Arc::new(ExtentStoreBufferPool::new(io_counters.clone()));
@@ -1261,6 +1275,7 @@ impl ExtentStoreEngine {
         };
         Ok(Self {
             root,
+            sector_writes,
             io,
             io_priority: ExtentStoreIoPriority::new(),
             local_read_lanes: ExtentStoreLocalReadLanes::from_env(&io_counters),
@@ -1363,7 +1378,8 @@ impl ExtentStoreEngine {
         record_stage("engine_write_init", init_started.elapsed());
 
         let encode_packed_started = std::time::Instant::now();
-        let packed_records = encode_packed_extent_store_records(writes, &self.buffer_pool);
+        let packed_records =
+            encode_packed_extent_store_records(writes, &self.buffer_pool, self.sector_writes);
         let packed_indices = packed_records
             .iter()
             .flat_map(|record| record.result_locators.iter().map(|(index, _)| *index))
@@ -1386,6 +1402,7 @@ impl ExtentStoreEngine {
                         write.payload,
                         write.checksum,
                         &self.buffer_pool,
+                        self.sector_writes,
                     ),
                 )
             })
@@ -1419,6 +1436,7 @@ impl ExtentStoreEngine {
                     reserved: &mut reserved,
                     dead_non_active_segments: &mut dead_non_active_segments,
                     record_stage,
+                    sector_writes: self.sector_writes,
                 };
                 reserve_encoded_extent_store_record(
                     &mut reserve_context,
@@ -1445,6 +1463,7 @@ impl ExtentStoreEngine {
                     reserved: &mut reserved,
                     dead_non_active_segments: &mut dead_non_active_segments,
                     record_stage,
+                    sector_writes: self.sector_writes,
                 };
                 reserve_encoded_extent_store_record(
                     &mut reserve_context,
@@ -2872,6 +2891,7 @@ struct ExtentStoreRecordReservationContext<'a, 'b> {
     reserved: &'a mut Vec<(usize, ReservedExtentStoreWrite<'b>)>,
     dead_non_active_segments: &'a mut Vec<u64>,
     record_stage: &'a mut dyn FnMut(&'static str, std::time::Duration),
+    sector_writes: bool,
 }
 
 struct ExtentStoreRecordAllocation {
@@ -2894,6 +2914,31 @@ fn reserve_extent_store_generation(inner: &mut ExtentStoreEngineInner) -> Result
     Ok(generation)
 }
 
+/// Sector-granular writes leave the slot padding unwritten, so the file length
+/// has to be extended to the slot end explicitly: readers still address whole
+/// slots and would otherwise stop at EOF. Extending the length moves no data,
+/// so the padding stays a hole instead of a written zero range.
+fn ensure_sector_write_slot_len(segment: &ExtentStoreSegment, slot_end: u64) -> Result<()> {
+    let current_len = segment
+        .file
+        .metadata()
+        .map_err(|error| {
+            StoreError::Transport(format!(
+                "failed to stat extent store segment {}: {error}",
+                segment.path.display()
+            ))
+        })?
+        .len();
+    if current_len >= slot_end {
+        return Ok(());
+    }
+    segment.file.set_len(slot_end).map_err(|error| {
+        StoreError::Transport(format!(
+            "failed to extend extent store segment {}: {error}",
+            segment.path.display()
+        ))
+    })
+}
 fn reserve_extent_store_record_space(
     inner: &mut ExtentStoreEngineInner,
     root: &ExtentStorePath,
@@ -2901,6 +2946,7 @@ fn reserve_extent_store_record_space(
     dead_non_active_segments: &mut Vec<u64>,
     record_stage: &mut dyn FnMut(&'static str, std::time::Duration),
     record_len: u64,
+    sector_writes: bool,
 ) -> Result<ExtentStoreRecordAllocation> {
     if let Some((segment_id, offset)) = inner.free_extents.take_exact_aligned(record_len) {
         if !inner.segments.contains_key(&segment_id) {
@@ -2983,6 +3029,9 @@ fn reserve_extent_store_record_space(
             inner.segment_size,
             segment_preallocate_enabled(),
         )?;
+        if sector_writes {
+            ensure_sector_write_slot_len(segment, write_end)?;
+        }
     }
     let generation = reserve_extent_store_generation(inner)?;
     inner.active_offset = write_end;
@@ -3017,6 +3066,7 @@ fn reserve_encoded_extent_store_record<'record>(
         context.dead_non_active_segments,
         context.record_stage,
         encoded.record_len,
+        context.sector_writes,
     ) {
         Ok(allocation) => allocation,
         Err(error) => {
@@ -3258,7 +3308,9 @@ fn direct_file_for_write<'a>(
 }
 
 fn write_lane(write: &ReservedExtentStoreWrite<'_>) -> ExtentStoreWriteLane {
-    if direct_record_io_compatible(write.locator.offset, &write.record) {
+    if write.direct_file.is_some()
+        && direct_record_io_compatible(write.locator.offset, &write.record)
+    {
         ExtentStoreWriteLane::Direct
     } else {
         ExtentStoreWriteLane::Buffered
@@ -3267,11 +3319,18 @@ fn write_lane(write: &ReservedExtentStoreWrite<'_>) -> ExtentStoreWriteLane {
 
 #[cfg_attr(test, allow(dead_code))]
 fn direct_record_io_compatible(offset: u64, record: &EncodedExtentStoreRecord<'_>) -> bool {
+    let granularity = record.write_granularity();
     is_aligned_u64(offset)
         && is_aligned_u64(record.record_len)
-        && direct_iovec_compatible(&record.prefix)
-        && record.payload.direct_io_compatible()
-        && direct_iovec_compatible(&record.suffix_padding)
+        && write_iovec_compatible(record.header_window(), granularity)
+        && record.payload.io_compatible(granularity)
+        && write_iovec_compatible(record.tail_padding(), granularity)
+}
+
+fn write_iovec_compatible(buffer: &[u8], granularity: u64) -> bool {
+    buffer.is_empty()
+        || (is_aligned_usize(buffer.as_ptr() as usize)
+            && (buffer.len() as u64).is_multiple_of(granularity))
 }
 
 fn direct_payload_io_compatible(offset: u64, payload: &[u8]) -> bool {
@@ -3636,18 +3695,27 @@ fn write_all_at_blocking(
 
 fn write_vectored_all_at_blocking(
     file: &ExtentStoreFile,
-    mut offset: u64,
+    offset: u64,
     record: &EncodedExtentStoreRecord<'_>,
 ) -> Result<()> {
+    write_chunks_at_blocking(file, offset, record, false)
+}
+
+fn write_chunks_at_blocking(
+    file: &ExtentStoreFile,
+    offset: u64,
+    record: &EncodedExtentStoreRecord<'_>,
+    direct: bool,
+) -> Result<()> {
     let mut written = 0usize;
-    while written < record.record_len as usize {
-        let iovecs = record.iovecs_from(written);
+    while let Some((delta, chunk_len, skip)) = record.chunk_at(written) {
+        let iovecs = record.chunk_iovecs(delta, skip);
         let result = unsafe {
             libc::pwritev(
                 file.as_raw_fd(),
                 iovecs.as_ptr(),
                 iovecs.len() as i32,
-                offset as libc::off_t,
+                (offset + delta + skip as u64) as libc::off_t,
             )
         };
         if result < 0 {
@@ -3662,50 +3730,25 @@ fn write_vectored_all_at_blocking(
             ));
         }
         let result = result as usize;
+        if direct
+            && result < chunk_len - skip
+            && !result.is_multiple_of(record.write_granularity() as usize)
+        {
+            return Err(StoreError::Transport(format!(
+                "extent store blocking direct write completed at unaligned boundary: {result} bytes"
+            )));
+        }
         written = written.saturating_add(result);
-        offset = offset.saturating_add(result as u64);
     }
     Ok(())
 }
 
 fn write_vectored_all_direct_at_blocking(
     file: &ExtentStoreFile,
-    mut offset: u64,
+    offset: u64,
     record: &EncodedExtentStoreRecord<'_>,
 ) -> Result<()> {
-    let mut written = 0usize;
-    while written < record.record_len as usize {
-        let remaining = record.record_len as usize - written;
-        let iovecs = record.iovecs_from(written);
-        let result = unsafe {
-            libc::pwritev(
-                file.as_raw_fd(),
-                iovecs.as_ptr(),
-                iovecs.len() as i32,
-                offset as libc::off_t,
-            )
-        };
-        if result < 0 {
-            return Err(StoreError::Transport(format!(
-                "extent store blocking direct pwritev failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        if result == 0 {
-            return Err(StoreError::Transport(
-                "extent store direct write completed with zero bytes".to_string(),
-            ));
-        }
-        let result = result as usize;
-        if result < remaining && !result.is_multiple_of(EXTENT_STORE_ALIGNMENT as usize) {
-            return Err(StoreError::Transport(format!(
-                "extent store blocking direct write completed at unaligned boundary: {result} bytes"
-            )));
-        }
-        written = written.saturating_add(result);
-        offset = offset.saturating_add(result as u64);
-    }
-    Ok(())
+    write_chunks_at_blocking(file, offset, record, true)
 }
 
 fn read_exact_with_scratch_at_blocking(
@@ -3771,6 +3814,76 @@ fn read_exact_at_blocking(
 }
 
 impl<'a> EncodedExtentStoreRecord<'a> {
+    fn write_granularity(&self) -> u64 {
+        if self.sector_writes {
+            EXTENT_STORE_WRITE_SECTOR_BYTES
+        } else {
+            EXTENT_STORE_ALIGNMENT
+        }
+    }
+
+    /// Bytes the write actually puts on the device.
+    fn written_len(&self) -> usize {
+        if self.sector_writes {
+            self.header_len + self.payload_written_len
+        } else {
+            self.record_len as usize
+        }
+    }
+
+    fn header_window(&self) -> &[u8] {
+        &self.prefix[..self.header_len]
+    }
+
+    fn tail_padding(&self) -> &[u8] {
+        let pad = if self.sector_writes {
+            self.payload_written_len
+                .saturating_sub(self.value_len as usize)
+        } else {
+            self.suffix_padding.len()
+        };
+        &self.suffix_padding[..pad]
+    }
+
+    /// Next chunk to submit for a write that already pushed `written` bytes.
+    /// Returns `(offset delta from the slot start, chunk length, bytes of the
+    /// chunk already written)`.
+    fn chunk_at(&self, written: usize) -> Option<(u64, usize, usize)> {
+        if !self.sector_writes {
+            let total = self.record_len as usize;
+            return (written < total).then_some((0, total, written));
+        }
+        if written < self.header_len {
+            return Some((0, self.header_len, written));
+        }
+        let payload_written = written - self.header_len;
+        (payload_written < self.payload_written_len).then_some((
+            self.value_offset,
+            self.payload_written_len,
+            payload_written,
+        ))
+    }
+
+    fn chunk_iovecs(&self, delta: u64, skip: usize) -> Vec<libc::iovec> {
+        if !self.sector_writes {
+            return self.iovecs_from(skip);
+        }
+        let mut remaining_skip = skip;
+        let mut iovecs = Vec::with_capacity(2 + self.payload.slice_count());
+        if delta == 0 {
+            push_iovec_after_skip(
+                &mut iovecs,
+                &self.prefix[..self.header_len],
+                &mut remaining_skip,
+            );
+        } else {
+            self.payload
+                .push_iovecs_after_skip(&mut iovecs, &mut remaining_skip);
+            push_iovec_after_skip(&mut iovecs, self.tail_padding(), &mut remaining_skip);
+        }
+        iovecs
+    }
+
     fn iovecs_from(&self, written: usize) -> Vec<libc::iovec> {
         let mut remaining_skip = written;
         let mut iovecs = Vec::with_capacity(2 + self.payload.slice_count());
@@ -3787,6 +3900,15 @@ impl<'a> EncodedExtentStorePayload<'a> {
         match self {
             Self::Borrowed(_) => 1,
             Self::BorrowedSlices(slices) => slices.len(),
+        }
+    }
+
+    fn io_compatible(&self, granularity: u64) -> bool {
+        match self {
+            Self::Borrowed(payload) => write_iovec_compatible(payload, granularity),
+            Self::BorrowedSlices(payloads) => payloads
+                .iter()
+                .all(|payload| write_iovec_compatible(payload, granularity)),
         }
     }
 
@@ -3857,6 +3979,7 @@ struct PackedExtentStoreRecord<'a> {
 fn encode_packed_extent_store_records<'a>(
     writes: &[ExtentStoreWrite<'a>],
     buffer_pool: &std::sync::Arc<ExtentStoreBufferPool>,
+    sector_writes: bool,
 ) -> Vec<PackedExtentStoreRecord<'a>> {
     let mut records = Vec::new();
     let mut cursor = 0usize;
@@ -3896,6 +4019,7 @@ fn encode_packed_extent_store_records<'a>(
             start,
             cursor,
             buffer_pool,
+            sector_writes,
         ));
     }
     records
@@ -3911,6 +4035,7 @@ fn encode_packed_extent_store_record<'a>(
     start: usize,
     end: usize,
     buffer_pool: &std::sync::Arc<ExtentStoreBufferPool>,
+    sector_writes: bool,
 ) -> PackedExtentStoreRecord<'a> {
     let entry_count = (end - start) as u32;
     let index_len = entry_count as u64 * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN;
@@ -3986,6 +4111,18 @@ fn encode_packed_extent_store_record<'a>(
             prefix,
             payload: EncodedExtentStorePayload::BorrowedSlices(payload_slices),
             suffix_padding,
+            sector_writes,
+            header_len: extent_store_header_window_len(
+                EXTENT_STORE_HEADER_LEN
+                    + entry_count as usize * EXTENT_STORE_PACKED_ENTRY_INDEX_LEN as usize,
+                value_offset,
+                sector_writes,
+            ),
+            payload_written_len: extent_store_payload_window_len(
+                value_len,
+                record_len - value_offset,
+                sector_writes,
+            ),
         })
     })();
     PackedExtentStoreRecord {
@@ -4020,6 +4157,7 @@ fn encode_extent_store_record<'a>(
     payload: &'a [u8],
     checksum: Option<u64>,
     buffer_pool: &std::sync::Arc<ExtentStoreBufferPool>,
+    sector_writes: bool,
 ) -> Result<EncodedExtentStoreRecord<'a>> {
     let logical_locator = logical_locator.as_bytes();
     let record_header = ExtentStoreRecordHeader::single(
@@ -4052,7 +4190,68 @@ fn encode_extent_store_record<'a>(
         prefix,
         payload: EncodedExtentStorePayload::Borrowed(payload),
         suffix_padding: zeroed_extent_store_pool_buffer(buffer_pool, suffix_len)?,
+        sector_writes,
+        header_len: extent_store_header_window_len(
+            EXTENT_STORE_HEADER_LEN + logical_locator.len(),
+            value_offset,
+            sector_writes,
+        ),
+        payload_written_len: extent_store_payload_window_len(
+            value_len,
+            record_len - value_offset,
+            sector_writes,
+        ),
     })
+}
+
+fn extent_store_write_granularity(sector_writes: bool) -> u64 {
+    if sector_writes {
+        EXTENT_STORE_WRITE_SECTOR_BYTES
+    } else {
+        EXTENT_STORE_ALIGNMENT
+    }
+}
+
+fn extent_store_header_window_len(
+    header_used: usize,
+    value_offset: u64,
+    sector_writes: bool,
+) -> usize {
+    let granularity = extent_store_write_granularity(sector_writes) as usize;
+    let rounded = header_used.div_ceil(granularity) * granularity;
+    rounded.min(value_offset as usize)
+}
+
+fn extent_store_payload_window_len(value_len: u64, capacity: u64, sector_writes: bool) -> usize {
+    align_up(value_len, extent_store_write_granularity(sector_writes)).min(capacity) as usize
+}
+
+/// Probes whether the segment filesystem accepts O_DIRECT I/O at device-sector
+/// granularity. Slots stay alignment-sized either way; the probe only decides
+/// whether the padding around the header and the payload can stay unwritten.
+fn extent_store_sector_writes_supported(segments_dir: &ExtentStorePath) -> bool {
+    if env_u64("MC_STORE_RS_EXTENT_SECTOR_WRITES", 1) == 0 {
+        return false;
+    }
+    let probe = segments_dir.join(".sector-write-probe");
+    let Ok(file) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&probe)
+    else {
+        return false;
+    };
+    let supported = AlignedExtentStoreBuffer::zeroed(EXTENT_STORE_WRITE_SECTOR_BYTES as usize)
+        .map(|buffer| {
+            file.write_at(&buffer[..], 0)
+                .map(|written| written == EXTENT_STORE_WRITE_SECTOR_BYTES as usize)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&probe);
+    supported
 }
 
 fn zeroed_extent_store_pool_buffer(
@@ -5085,6 +5284,76 @@ mod extent_store_engine_tests {
         assert!(!packed_extent_store_write_eligible(&write));
     }
 
+    #[test]
+    fn sector_writes_send_only_header_and_payload() {
+        let counters = std::sync::Arc::new(ExtentStoreIoCounters::default());
+        let pool = std::sync::Arc::new(ExtentStoreBufferPool::new(counters));
+        let payload = vec![0x5au8; 1024];
+        let sector = encode_extent_store_record("kv/sector", &payload, None, &pool, true)
+            .expect("record should encode");
+        let legacy = encode_extent_store_record("kv/sector", &payload, None, &pool, false)
+            .expect("record should encode");
+
+        // The slot stays alignment-sized; only the header sector and the
+        // payload reach the device.
+        assert_eq!(sector.record_len, 2 * EXTENT_STORE_ALIGNMENT);
+        assert_eq!(sector.value_offset, EXTENT_STORE_ALIGNMENT);
+        assert_eq!(sector.written_len(), 1536);
+        assert_eq!(sector.chunk_at(0), Some((0, 512, 0)));
+        assert_eq!(
+            sector.chunk_at(512),
+            Some((EXTENT_STORE_ALIGNMENT, 1024, 0))
+        );
+        assert_eq!(sector.chunk_at(1536), None);
+        assert_eq!(
+            sector
+                .chunk_iovecs(EXTENT_STORE_ALIGNMENT, 0)
+                .iter()
+                .map(|iov| iov.iov_len)
+                .sum::<usize>(),
+            1024
+        );
+
+        // Without sector-granular I/O the whole slot is still written.
+        assert_eq!(legacy.value_offset, EXTENT_STORE_ALIGNMENT);
+        assert_eq!(legacy.written_len(), legacy.record_len as usize);
+        assert_eq!(legacy.chunk_at(0), Some((0, legacy.record_len as usize, 0)));
+    }
+
+    #[test]
+    fn sector_writes_round_trip_through_engine() {
+        let root = test_extent_store_root("sector-writes-roundtrip");
+        let payload = vec![0x5au8; 1024];
+        let locator = {
+            let mut engine =
+                ExtentStoreEngine::new(root.path()).expect("extent store should start");
+            engine.sector_writes = true;
+            let locator = engine
+                .put("kv/sector-rt", &payload)
+                .expect("sector write should succeed");
+            let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
+            assert_eq!(decoded.value_offset, EXTENT_STORE_ALIGNMENT);
+            assert_eq!(decoded.record_len, 2 * EXTENT_STORE_ALIGNMENT);
+            let mut read_back = vec![0u8; payload.len()];
+            engine
+                .get_decoded_into(&decoded, payload.len() as u64, &mut read_back)
+                .expect("sector read should succeed");
+            assert_eq!(read_back, payload);
+            locator
+        };
+
+        // A restarted engine probes the filesystem again; it must still read
+        // records that were laid out at sector granularity.
+        let engine = ExtentStoreEngine::new(root.path()).expect("extent store should restart");
+        let decoded = ExtentStoreLocator::decode(&locator).expect("locator should decode");
+        let mut read_back = vec![0u8; payload.len()];
+        engine
+            .get_decoded_into(&decoded, payload.len() as u64, &mut read_back)
+            .expect("restarted read should succeed");
+        assert_eq!(read_back, payload);
+        assert!(engine.delete(&locator).expect("delete should succeed"));
+    }
+
     // --- direct_iovec_compatible ---
 
     #[test]
@@ -5097,7 +5366,7 @@ mod extent_store_engine_tests {
         let counters = std::sync::Arc::new(ExtentStoreIoCounters::default());
         let pool = std::sync::Arc::new(ExtentStoreBufferPool::new(counters));
         let payload = vec![0x5au8; EXTENT_STORE_ALIGNMENT as usize + 17];
-        let record = encode_extent_store_record("unaligned/key", &payload, None, &pool)
+        let record = encode_extent_store_record("unaligned/key", &payload, None, &pool, false)
             .expect("record should encode");
 
         assert_eq!(record.value_len, payload.len() as u64);
@@ -5134,7 +5403,7 @@ mod extent_store_engine_tests {
             let key = "k".repeat(key_len);
             for value_len in value_lengths {
                 let payload = vec![0xabu8; value_len];
-                let record = encode_extent_store_record(&key, &payload, None, &pool)
+                let record = encode_extent_store_record(&key, &payload, None, &pool, false)
                     .expect("boundary record should encode");
                 let expected_value_offset = align_up(
                     (EXTENT_STORE_HEADER_LEN + key_len) as u64,
@@ -5214,7 +5483,7 @@ mod extent_store_engine_tests {
         let key = "k".repeat(max_bytes - EXTENT_STORE_HEADER_LEN);
 
         assert!(matches!(
-            encode_extent_store_record(&key, &[0x5a], None, &pool),
+            encode_extent_store_record(&key, &[0x5a], None, &pool, false),
             Err(StoreError::Backpressure(_))
         ));
         assert!(pool.state.lock().allocated_bytes <= max_bytes);
@@ -5238,7 +5507,7 @@ mod extent_store_engine_tests {
                 checksum: None,
             },
         ];
-        let mut packed = encode_packed_extent_store_records(&writes, &pool);
+        let mut packed = encode_packed_extent_store_records(&writes, &pool, false);
         let record = packed
             .pop()
             .expect("writes should form one packed record")
@@ -5427,7 +5696,11 @@ mod extent_store_engine_tests {
         assert_eq!(delta.direct_write_ops, 2);
         assert_eq!(delta.direct_scratch_write_ops, 0);
         assert_eq!(delta.buffered_write_ops, 1);
-        assert_eq!(delta.worker_write_batch_ops, 3);
+        // Sector-granular writes submit the header and the payload separately.
+        assert_eq!(
+            delta.worker_write_batch_ops,
+            if engine.sector_writes { 6 } else { 3 }
+        );
     }
 
     #[test]

@@ -179,6 +179,9 @@ class TransferFault:
         self._get_held = self._library.mooncakePgTestGetHeldFlagBatchCount
         self._get_held.argtypes = []
         self._get_held.restype = ctypes.c_uint64
+        self._get_flag_batches = self._library.mooncakePgTestGetFlagBatchCount
+        self._get_flag_batches.argtypes = []
+        self._get_flag_batches.restype = ctypes.c_uint64
         self._get_count_reads = self._library.mooncakePgTestGetCountReadCount
         self._get_count_reads.argtypes = []
         self._get_count_reads.restype = ctypes.c_uint64
@@ -250,7 +253,7 @@ class TransferFault:
         self._delay_flags(int(seconds * 1_000_000))
 
     def reset_transfer_counts(self) -> None:
-        """Restart held_flag_batches and count_reads from zero."""
+        """Restart held_flag_batches, flag_batches and count_reads from zero."""
         self._reset_counts()
 
     @property
@@ -260,6 +263,10 @@ class TransferFault:
     @property
     def held_flag_batches(self) -> int:
         return int(self._get_held())
+
+    @property
+    def flag_batches(self) -> int:
+        return int(self._get_flag_batches())
 
     @property
     def count_reads(self) -> int:

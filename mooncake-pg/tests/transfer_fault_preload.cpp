@@ -53,6 +53,10 @@ constexpr size_t kSyncFlagBytes = 2 * sizeof(uint64_t);
 std::unordered_map<mooncake::BatchID, std::chrono::steady_clock::time_point>
     held_flag_batches;
 std::atomic<uint64_t> held_flag_batch_count{0};
+// Batches that hold only writes of a flag's length. The worker sends one with
+// the flags of each chunk of a collective, and one with the data of a chunk
+// whose pieces have that length too.
+std::atomic<uint64_t> flag_batch_count{0};
 // The bytes of a READ of a peer's read counts, which the worker sends before it
 // stores into a half that the peer may still be reading:
 // sizeof(HalfSendSync::halfReads) in mooncake_worker.cuh.
@@ -159,6 +163,9 @@ Status TransferEngine::submitTransfer(
             }
         }
         count_read_count.fetch_add(count_reads, std::memory_order_relaxed);
+        if (flags_only) {
+            flag_batch_count.fetch_add(1, std::memory_order_relaxed);
+        }
         held_flag_batches.erase(batch_id);
         if (delay_us > 0 && flags_only) {
             held_flag_batches.emplace(batch_id,
@@ -238,11 +245,16 @@ extern "C" uint64_t mooncakePgTestGetFailureCount() {
 
 extern "C" void mooncakePgTestResetTransferCounts() {
     held_flag_batch_count.store(0, std::memory_order_release);
+    flag_batch_count.store(0, std::memory_order_release);
     count_read_count.store(0, std::memory_order_release);
 }
 
 extern "C" uint64_t mooncakePgTestGetHeldFlagBatchCount() {
     return held_flag_batch_count.load(std::memory_order_acquire);
+}
+
+extern "C" uint64_t mooncakePgTestGetFlagBatchCount() {
+    return flag_batch_count.load(std::memory_order_acquire);
 }
 
 extern "C" uint64_t mooncakePgTestGetCountReadCount() {
