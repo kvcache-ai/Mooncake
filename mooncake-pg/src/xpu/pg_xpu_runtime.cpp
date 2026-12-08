@@ -2,13 +2,14 @@
 
 #include "xpu/pg_xpu_runtime.h"
 
-#include <glog/logging.h>
-
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -21,6 +22,31 @@ struct MooncakePgXpuEvent {
 
 namespace mooncake {
 namespace {
+
+// This library logs to stderr instead of through glog. The wheel adds the
+// device libraries after auditwheel has repaired the others, so a glog
+// dependency here would name a library the wheel ships only under another
+// name.
+void logToStderr(const std::string& message) {
+    std::fprintf(stderr, "Mooncake PG (XPU): %s\n", message.c_str());
+}
+
+// The async_handler of the queues this runtime creates. SYCL reports a
+// command that fails after its submission returned as an asynchronous error;
+// a kernel queued behind a host task, for example, is enqueued only once the
+// host task returns. wait() and event status queries leave the error pending,
+// and wait_and_throw() passes it to this handler. Rethrowing makes
+// wait_and_throw() fail, as it does on PyTorch's XPU queues; without a
+// handler, SYCL's default one would terminate the process.
+void rethrowAsyncError(sycl::exception_list errors) {
+    if (errors.size() > 0) std::rethrow_exception(*errors.begin());
+}
+
+std::unique_ptr<sycl::queue> newQueue(const sycl::context& context,
+                                      const sycl::device& device) {
+    return std::make_unique<sycl::queue>(context, device, rethrowAsyncError,
+                                         sycl::property::queue::in_order{});
+}
 
 struct XpuRuntime {
     std::vector<sycl::device> devices;
@@ -42,8 +68,7 @@ struct XpuRuntime {
           context(std::move(ctx)),
           seen_queues(devices.size()) {
         for (const auto& device : devices) {
-            default_queues.push_back(std::make_unique<sycl::queue>(
-                context, device, sycl::property::queue::in_order{}));
+            default_queues.push_back(newQueue(context, device));
         }
     }
 };
@@ -186,8 +211,8 @@ XpuRuntime* runtimeOrNull() {
 #endif
             return new XpuRuntime(std::move(devices), std::move(context));
         } catch (const sycl::exception& e) {
-            LOG(ERROR) << "Mooncake PG (XPU): SYCL device discovery failed: "
-                       << e.what();
+            logToStderr(std::string("SYCL device discovery failed: ") +
+                        e.what());
             return nullptr;
         }
     }();
@@ -203,7 +228,7 @@ xpuError_t fail(xpuError_t error) {
 }
 
 xpuError_t failWith(const char* call, const std::exception& e) {
-    LOG(WARNING) << "Mooncake PG (XPU): " << call << " failed: " << e.what();
+    logToStderr(std::string(call) + " failed: " + e.what());
     return fail(xpuErrorUnknown);
 }
 
@@ -225,9 +250,9 @@ void rememberQueue(XpuRuntime& rt, sycl::queue* queue) {
     // PG's buffers live in the platform default context; a kernel on a queue
     // of another context cannot use them.
     if (inserted && queue->get_context() != rt.context) {
-        LOG(ERROR) << "Mooncake PG (XPU): stream on device " << device
-                   << " is not in the platform default context; PG buffers "
-                      "are not accessible from it";
+        logToStderr("stream on device " + std::to_string(device) +
+                    " is not in the platform default context; PG buffers are "
+                    "not accessible from it");
     }
 }
 
@@ -263,9 +288,9 @@ sycl::queue& pgXpuQueue(xpuStream_t stream) {
     return *rt->default_queues[current_device];
 }
 
-void pgXpuLaunchFailed(const char* kernel, const std::exception& e) {
-    LOG(FATAL) << "Mooncake PG (XPU): launching " << kernel
-               << " failed, so the operation cannot complete: " << e.what();
+void pgXpuLaunchFailed(const char* what, const std::exception& e) {
+    logToStderr(std::string(what) +
+                " failed, so the operation cannot complete: " + e.what());
     std::abort();
 }
 
@@ -430,9 +455,8 @@ xpuError_t xpuStreamCreateWithFlags(xpuStream_t* stream,
     try {
         // SYCL queues never synchronize with each other implicitly, which is
         // what xpuStreamNonBlocking asks for.
-        auto queue = std::make_unique<sycl::queue>(
-            rt->context, rt->devices[mooncake::current_device],
-            sycl::property::queue::in_order{});
+        auto queue = mooncake::newQueue(rt->context,
+                                        rt->devices[mooncake::current_device]);
         mooncake::rememberQueue(*rt, queue.get());
         // Released by xpuStreamDestroy.
         *stream = reinterpret_cast<xpuStream_t>(queue.release());
@@ -532,12 +556,16 @@ xpuError_t xpuEventQuery(xpuEvent_t event) {
     if (!event) return fail(xpuErrorInvalidValue);
     if (!event->recorded) return xpuSuccess;
     try {
-        const auto status =
-            event->event
-                .get_info<sycl::info::event::command_execution_status>();
-        return status == sycl::info::event_command_status::complete
-                   ? xpuSuccess
-                   : xpuErrorNotReady;
+        if (event->event
+                .get_info<sycl::info::event::command_execution_status>() !=
+            sycl::info::event_command_status::complete) {
+            return xpuErrorNotReady;
+        }
+        // Complete does not mean the work recorded before the event succeeded:
+        // a command of the queue that failed asynchronously is reported only
+        // by wait_and_throw(). The event is complete, so this does not wait.
+        event->event.wait_and_throw();
+        return xpuSuccess;
     } catch (const std::exception& e) {
         return failWith("xpuEventQuery", e);
     }

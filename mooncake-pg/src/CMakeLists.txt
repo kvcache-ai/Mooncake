@@ -169,8 +169,8 @@ elseif(USE_XPU)
   target_compile_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
   target_link_options(mooncake_pg_device PRIVATE ${_pg_xpu_sycl_flags})
   target_compile_features(mooncake_pg_device PRIVATE cxx_std_20)
-  # The runtime logs its SYCL failures.
-  target_link_libraries(mooncake_pg_device PRIVATE glog::glog)
+  # Link no library that auditwheel bundles, such as glog: the wheel adds this
+  # library after the repair, so it would keep the library's original name.
 endif()
 
 set_target_properties(

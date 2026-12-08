@@ -117,6 +117,7 @@ jobs:
           # Ninja's memory-aware pools still cap compilation and linking at three jobs each.
           cmake --build "$BUILD_DIR" --parallel 4 --target \
             engine store _ep mooncake_pg mooncake_pg_device \
+            mooncake_pg_jit_sources_stage mooncake_pg_device_stage pg_xpu_runtime_test \
             mooncake_master mooncake_client transfer_engine_bench \
             _conductor mooncake_conductor \
             tent_xpu_platform_test tent_xpu_transport_test tent_xpu_engine_test \

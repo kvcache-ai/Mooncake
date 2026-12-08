@@ -1,0 +1,105 @@
+// Mooncake PG's Intel XPU runtime must report work that fails after it was
+// enqueued. SYCL reports such a failure, for example a kernel it enqueues once
+// the host task before it returns, as an asynchronous error; a host task that
+// throws produces one. Needs an Intel GPU, and skips without one.
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <stdexcept>
+#include <sycl/sycl.hpp>
+
+#include "mooncake_worker_kernels.cuh"
+#include "xpu/pg_xpu_queue.h"
+#include "xpu/pg_xpu_runtime.h"
+
+namespace mooncake {
+namespace {
+
+void failAsynchronously(xpuStream_t stream) {
+    pgXpuQueue(stream).submit([](sycl::handler& cgh) {
+        cgh.host_task(
+            [] { throw std::runtime_error("injected asynchronous error"); });
+    });
+}
+
+// The event query's result once the event's work is done.
+xpuError_t queryWhenDone(xpuEvent_t event) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    xpuError_t result = xpuEventQuery(event);
+    while (result == xpuErrorNotReady &&
+           std::chrono::steady_clock::now() < deadline) {
+        result = xpuEventQuery(event);
+    }
+    return result;
+}
+
+class PgXpuRuntimeTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        int count = 0;
+        if (xpuGetDeviceCount(&count) != xpuSuccess || count == 0) {
+            GTEST_SKIP() << "no Intel XPU device";
+        }
+        ASSERT_EQ(xpuSetDevice(0), xpuSuccess);
+        ASSERT_EQ(xpuStreamCreateWithFlags(&stream_, xpuStreamNonBlocking),
+                  xpuSuccess);
+        ASSERT_EQ(xpuEventCreateWithFlags(&event_, xpuEventDisableTiming),
+                  xpuSuccess);
+    }
+
+    void TearDown() override {
+        if (event_) xpuEventDestroy(event_);
+        if (stream_) xpuStreamDestroy(stream_);
+    }
+
+    xpuStream_t stream_ = nullptr;
+    xpuEvent_t event_ = nullptr;
+};
+
+TEST_F(PgXpuRuntimeTest, EventQueryReportsAFailureOfTheWorkBeforeTheEvent) {
+    failAsynchronously(stream_);
+    ASSERT_EQ(xpuEventRecord(event_, stream_), xpuSuccess);
+    EXPECT_EQ(queryWhenDone(event_), xpuErrorUnknown);
+    EXPECT_EQ(xpuGetLastError(), xpuErrorUnknown);
+
+    // The failure is reported once, and the stream keeps working.
+    ASSERT_EQ(xpuEventRecord(event_, stream_), xpuSuccess);
+    EXPECT_EQ(queryWhenDone(event_), xpuSuccess);
+}
+
+TEST_F(PgXpuRuntimeTest, StreamSynchronizeReportsAnAsynchronousFailure) {
+    failAsynchronously(stream_);
+    EXPECT_EQ(xpuStreamSynchronize(stream_), xpuErrorUnknown);
+    EXPECT_EQ(xpuStreamSynchronize(stream_), xpuSuccess);
+}
+
+TEST_F(PgXpuRuntimeTest, DeviceSynchronizeReportsAFailureOnTheDefaultStream) {
+    failAsynchronously(nullptr);
+    EXPECT_EQ(xpuDeviceSynchronize(), xpuErrorUnknown);
+    EXPECT_EQ(xpuDeviceSynchronize(), xpuSuccess);
+}
+
+// The worker would send the send buffer as soon as the gate publishes the
+// task, so a failed copy into it must stop the gate instead.
+TEST_F(PgXpuRuntimeTest, EnqueueGateStopsWhenWorkQueuedBeforeItFailed) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            Task tasks[1];
+            failAsynchronously(stream_);
+            launchEnqueueTaskKernel(
+                /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
+                /*bufferOffset=*/0, /*submitSequence=*/1,
+                /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+                /*meta=*/nullptr, /*activeRanks=*/nullptr,
+                /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
+                /*taskId=*/0, stream_);
+        },
+        "the enqueue gate failed, so the operation cannot complete: injected "
+        "asynchronous error");
+}
+
+}  // namespace
+}  // namespace mooncake

@@ -93,6 +93,7 @@ def main() -> None:
         or store.MooncakeDistributedStore is not private_store.MooncakeDistributedStore
     ):
         raise RuntimeError("Store facade did not select the installed C++ extension")
+    verify_pg_payload(package_dir, records)
 
     master = package_dir / "mooncake_master"
     record = records.get("mooncake/mooncake_master")
@@ -170,6 +171,52 @@ def prepare_seccomp(output: Path) -> None:
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise RuntimeError(message)
+
+
+# The sources mooncake.pg compiles at first import, from mooncake/_pg_jit.
+PG_JIT_SOURCES = ("pg_py.cpp", "mooncake_backend.cpp", "work_handles.cpp")
+
+
+def needed_libraries(path: Path) -> list[str]:
+    dynamic = subprocess.run(
+        ["readelf", "--dynamic", str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout
+    return re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dynamic)
+
+
+def library_stem(name: str) -> str:
+    """libglog for libglog.so.2 and for auditwheel's copy libglog-1a2b3c4d.so.2."""
+    return re.sub(r"-[0-9a-f]{8}$", "", name.split(".so", 1)[0])
+
+
+def verify_pg_payload(package_dir: Path, records) -> None:
+    for name in PG_JIT_SOURCES:
+        require(
+            (package_dir / "_pg_jit" / name).is_file(),
+            f"Wheel lacks the PG JIT source _pg_jit/{name}",
+        )
+    for name in ("libmooncake_pg.so", "libmooncake_pg_device.so"):
+        require((package_dir / name).is_file(), f"Wheel lacks {name}")
+    # build_wheel.sh adds the device library after auditwheel has repaired the
+    # rest, so it keeps the original name of every library it needs. The
+    # wheel ships a library auditwheel bundles only under a new name.
+    bundled = {
+        library_stem(PurePosixPath(name).name) for name in records if ".libs/" in name
+    }
+    unrepaired = [
+        library
+        for library in needed_libraries(package_dir / "libmooncake_pg_device.so")
+        if library_stem(library) in bundled
+    ]
+    require(
+        not unrepaired,
+        f"libmooncake_pg_device.so needs {', '.join(unrepaired)}, which the "
+        "wheel ships only under auditwheel's names",
+    )
 
 
 def digest(path: Path) -> str:
