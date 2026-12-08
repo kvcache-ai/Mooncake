@@ -3,10 +3,12 @@
 
 #include <atomic>  // For std::atomic
 #include <chrono>  // For std::chrono
+#include <cmath>
 #include <csignal>
 #include <cstdlib>  // For std::getenv
 #include <fstream>  // For std::ifstream
-#include <memory>   // For std::unique_ptr
+#include <limits>
+#include <memory>  // For std::unique_ptr
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,6 +19,7 @@
 
 #include "allocator_status.h"
 #include "config/metrics_bootstrap_config_loader.h"
+#include "config/offload_config.h"
 #include "config/rpc_protocol_config.h"
 #include "default_config.h"
 #include "duration_utils.h"
@@ -82,6 +85,15 @@ uint64_t ParseDurationFlagOrDie(const char* flag_name,
                    << ". " << error;
     }
     return parsed_value;
+}
+
+bool ValidatePositiveWeightLimitFlag(const char* flagname, uint64_t value) {
+    if (value == 0) {
+        LOG(ERROR) << "Invalid value for --" << flagname
+                   << ": expected a positive integer";
+        return false;
+    }
+    return true;
 }
 
 // Derive the metadata server address for cleanup when it is deployed
@@ -158,12 +170,30 @@ DEFINE_string(max_kv_soft_pin_ttl, kDefaultMaxKvSoftPinTtlFlagValue,
               "Maximum request-level soft pin TTL for kv objects. Supports "
               "raw milliseconds or duration strings with ms, s, m, or h "
               "suffixes");
+DEFINE_uint64(weight_migration_max_members_per_round,
+              mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND,
+              "Maximum managed weight members migrated per revision round; "
+              "background rounds also share a 32-member tick budget");
+DEFINE_uint64(weight_migration_max_bytes_per_round,
+              mooncake::DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND,
+              "Maximum managed weight logical bytes migrated per revision "
+              "round");
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
+DEFINE_string(kv_cache_kind_evict, "",
+              "Per-kind KV cache eviction control, for example "
+              "\"MAMBA=PROTECT,INDEXER=DEFER,SWA=DEFER\". "
+              "Kinds: UNSPECIFIED, FULL, SWA, DSA, INDEXER, MLA, MAMBA, "
+              "LINEAR. Controls: NORMAL, DEFER, PROTECT. Empty keeps every "
+              "kind on NORMAL.");
 DEFINE_validator(default_kv_lease_ttl, ValidateDurationFlag);
 DEFINE_validator(default_kv_soft_pin_ttl, ValidateDurationFlag);
 DEFINE_validator(max_kv_soft_pin_ttl, ValidateDurationFlag);
+DEFINE_validator(weight_migration_max_members_per_round,
+                 ValidatePositiveWeightLimitFlag);
+DEFINE_validator(weight_migration_max_bytes_per_round,
+                 ValidatePositiveWeightLimitFlag);
 DEFINE_double(eviction_ratio, mooncake::DEFAULT_EVICTION_RATIO,
               "Ratio of objects to evict when Memory space is full");
 DEFINE_double(eviction_high_watermark_ratio,
@@ -271,17 +301,17 @@ DEFINE_validator(offloading_queue_limit, [](const char* flagname,
                                             uint64_t value) {
     // Zero would cause PushOffloadingQueue to always return
     // KEYS_ULTRA_LIMIT, disabling offload entirely. The upper
-    // bound (1e8) keeps `offloading_queue_limit_ *
-    // offload_cap_ratio_` well within signed long range to
-    // avoid overflow when computing offload_cap in
-    // BatchEvict / EvictNamespaceMemory.
+    // bound keeps `offloading_queue_limit * offload_cap_ratio`
+    // well within signed long range to avoid overflow when
+    // computing offload_cap in BatchEvict / EvictNamespaceMemory.
     if (value == 0) {
         LOG(FATAL) << "offloading_queue_limit must be greater than 0";
         return false;
     }
-    if (value > 100'000'000ULL) {
+    if (value > mooncake::OffloadConfig::kMaxOffloadingQueueLimit) {
         LOG(FATAL) << "offloading_queue_limit must be <= "
-                      "100000000 to avoid overflow";
+                   << mooncake::OffloadConfig::kMaxOffloadingQueueLimit
+                   << " to avoid overflow";
         return false;
     }
     return true;
@@ -291,7 +321,7 @@ DEFINE_double(offload_cap_ratio, 0.5,
               "Controls how many objects can be queued for offload in a single "
               "eviction cycle before falling back to force-evict");
 DEFINE_validator(offload_cap_ratio, [](const char* flagname, double value) {
-    if (value < 0.0 || value > 1.0) {
+    if (std::isnan(value) || value < 0.0 || value > 1.0) {
         LOG(FATAL) << "offload_cap_ratio must be between 0.0 and 1.0";
         return false;
     }
@@ -351,9 +381,9 @@ DEFINE_string(ha_backend_type, "etcd",
               "HA backend type, e.g. etcd | redis | k8s");
 DEFINE_int64(ha_leader_lease_ttl_sec,
              mooncake::DEFAULT_MASTER_VIEW_LEASE_TTL_SEC,
-             "Leadership lease TTL in seconds for the etcd HA backend. A "
-             "longer TTL tolerates longer etcd apply stalls but delays "
-             "failover after a leader crash (range 2..60)");
+             "Leadership lease TTL in seconds for etcd and Redis HA backends. "
+             "Longer TTL tolerates longer stalls but delays failover after a "
+             "leader crash (range 2..60)");
 DEFINE_validator(ha_leader_lease_ttl_sec, [](const char* flagname,
                                              int64_t value) {
     if (value < kMinHaLeaderLeaseTtlSec || value > kMaxHaLeaderLeaseTtlSec) {
@@ -364,7 +394,8 @@ DEFINE_validator(ha_leader_lease_ttl_sec, [](const char* flagname,
     return true;
 });
 DEFINE_uint32(ha_redis_expected_replicas_per_shard, 0,
-              "Expected replica membership per Redis shard; must be positive");
+              "Expected replica membership per Redis shard (range 1..INT_MAX; "
+              "0 means unconfigured)");
 DEFINE_string(ha_backend_connstring, "",
               "HA backend connection string. If unset, only backend_type=etcd "
               "falls back to etcd_endpoints for backward compatibility");
@@ -593,9 +624,20 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetDurationMs("max_kv_soft_pin_ttl",
                                  &master_config.max_kv_soft_pin_ttl,
                                  mooncake::DEFAULT_MAX_KV_SOFT_PIN_TTL_MS);
+    default_config.GetUInt64(
+        "weight_migration_max_members_per_round",
+        &master_config.weight_migration_max_members_per_round,
+        FLAGS_weight_migration_max_members_per_round);
+    default_config.GetUInt64(
+        "weight_migration_max_bytes_per_round",
+        &master_config.weight_migration_max_bytes_per_round,
+        FLAGS_weight_migration_max_bytes_per_round);
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
+    default_config.GetString("kv_cache_kind_evict",
+                             &master_config.kv_cache_kind_evict,
+                             FLAGS_kv_cache_kind_evict);
     default_config.GetDouble("eviction_ratio", &master_config.eviction_ratio,
                              FLAGS_eviction_ratio);
     default_config.GetDouble("eviction_high_watermark_ratio",
@@ -944,12 +986,31 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         master_config.max_kv_soft_pin_ttl = ParseDurationFlagOrDie(
             "max_kv_soft_pin_ttl", FLAGS_max_kv_soft_pin_ttl);
     }
+    if ((google::GetCommandLineFlagInfo(
+             "weight_migration_max_members_per_round", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_migration_max_members_per_round =
+            FLAGS_weight_migration_max_members_per_round;
+    }
+    if ((google::GetCommandLineFlagInfo("weight_migration_max_bytes_per_round",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.weight_migration_max_bytes_per_round =
+            FLAGS_weight_migration_max_bytes_per_round;
+    }
     if ((google::GetCommandLineFlagInfo("allow_evict_soft_pinned_objects",
                                         &info) &&
          !info.is_default) ||
         !conf_set) {
         master_config.allow_evict_soft_pinned_objects =
             FLAGS_allow_evict_soft_pinned_objects;
+    }
+    if (!conf_set ||
+        (google::GetCommandLineFlagInfo("kv_cache_kind_evict", &info) &&
+         !info.is_default)) {
+        master_config.kv_cache_kind_evict = FLAGS_kv_cache_kind_evict;
     }
     if ((google::GetCommandLineFlagInfo("eviction_ratio", &info) &&
          !info.is_default) ||
@@ -1185,8 +1246,10 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
             FLAGS_ha_redis_expected_replicas_per_shard;
     }
     if (master_config.enable_ha && master_config.ha_backend_type == "redis" &&
-        master_config.ha_redis_expected_replicas_per_shard == 0) {
-        LOG(FATAL) << "ha_redis_expected_replicas_per_shard must be positive";
+        !mooncake::ha::IsValidRedisReplicaCount(
+            master_config.ha_redis_expected_replicas_per_shard)) {
+        LOG(FATAL) << "ha_redis_expected_replicas_per_shard must be in [1, "
+                   << std::numeric_limits<int>::max() << "]";
     }
     if (master_config.ha_leader_lease_ttl_sec < kMinHaLeaderLeaseTtlSec ||
         master_config.ha_leader_lease_ttl_sec > kMaxHaLeaderLeaseTtlSec) {
@@ -1582,6 +1645,12 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << "Invalid Client liveness configuration: " << error.what();
         return 1;
     }
+    if (master_config.weight_migration_max_members_per_round == 0 ||
+        master_config.weight_migration_max_bytes_per_round == 0) {
+        LOG(ERROR) << "weight_migration_max_members_per_round and "
+                   << "weight_migration_max_bytes_per_round must be positive";
+        return 1;
+    }
     ResolveRpcAddressFromInterfaceOrDie(master_config);
 
     // Fall back to environment variables for pod identity (K8s Downward API)
@@ -1713,8 +1782,13 @@ int main(int argc, char* argv[]) {
         << ", default_kv_lease_ttl=" << master_config.default_kv_lease_ttl
         << ", default_kv_soft_pin_ttl=" << master_config.default_kv_soft_pin_ttl
         << ", max_kv_soft_pin_ttl=" << master_config.max_kv_soft_pin_ttl
+        << ", weight_migration_max_members_per_round="
+        << master_config.weight_migration_max_members_per_round
+        << ", weight_migration_max_bytes_per_round="
+        << master_config.weight_migration_max_bytes_per_round
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
+        << ", kv_cache_kind_evict=" << master_config.kv_cache_kind_evict
         << ", eviction_ratio=" << master_config.eviction_ratio
         << ", eviction_high_watermark_ratio="
         << master_config.eviction_high_watermark_ratio
