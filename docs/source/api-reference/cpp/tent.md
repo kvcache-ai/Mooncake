@@ -92,7 +92,8 @@ For users migrating from Transfer Engine, the following table shows how TE APIs 
 | `checkOverlap(addr, length)` | *Not available* | — |
 | `setAutoDiscover(auto_discover)` | *Not available* | Always enabled (ignored under `MC_USE_TENT`) |
 | `setWhitelistFilters(filters)` | *Not available* | Configure via `Config` |
-| `setRdmaNotifyEnabled(enabled)` | *Not available* | Under `MC_USE_TENT`, call it before `init()`; it sets `transports/rdma/endpoint/enable_notifications` and takes precedence over `MC_TENT_CONF` |
+| `TransferEngine(const TransferEngineConfig&)` | `TransferEngine(std::shared_ptr<Config>)` | Different configuration types; under `MC_USE_TENT` the classic constructor uses only `whitelist_filters` and `rdma_notify_enabled`: `false` sets `transports/rdma/endpoint/enable_notifications` to `false`, taking precedence over `MC_TENT_CONF`, and `true` leaves it to TENT |
+| `config()` | *Not available* | Under `MC_USE_TENT` only `whitelist_filters` and `rdma_notify_enabled` are filled in |
 | `numContexts()` | *Not available* | — |
 | *Not available* | `available()` | TENT-only: check if engine initialized successfully |
 | *Not available* | `getSegmentName()` | TENT-only: get local segment name |
