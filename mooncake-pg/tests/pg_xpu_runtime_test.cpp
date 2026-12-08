@@ -167,18 +167,24 @@ TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenWorkBehindTheGateFailed) {
 }
 
 // The PG worker stops before it destroys its enqueue streams, so a gate still
-// held then, by a collective that never completed, has nobody to release it.
-// Destroying the stream must release the gate instead of waiting for it.
-TEST_F(PgXpuRuntimeTest, StreamDestroyReleasesAnAbandonedEnqueueGate) {
+// held then, by a collective that never completed, has nobody to release it,
+// and the caller tensors that the work queued behind it writes may already be
+// released. Destroying the stream must return without waiting for the gate,
+// and without running that work.
+TEST_F(PgXpuRuntimeTest, StreamDestroyLeavesAnAbandonedEnqueueGateHeld) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(
         {
-            alarm(20);  // SIGALRM fails the test if the destroy hangs
+            alarm(20);  // SIGALRM fails the test if a call hangs
             xpuStream_t stream = nullptr;
             if (xpuStreamCreateWithFlags(&stream, xpuStreamNonBlocking) !=
                 xpuSuccess) {
                 std::_Exit(2);
             }
+            sycl::queue& queue = pgXpuQueue(stream);
+            int* written = sycl::malloc_host<int>(1, queue);
+            if (!written) std::_Exit(2);
+            *written = 0;
             Task tasks[1];
             launchEnqueueTaskKernel(
                 /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
@@ -187,7 +193,14 @@ TEST_F(PgXpuRuntimeTest, StreamDestroyReleasesAnAbandonedEnqueueGate) {
                 /*meta=*/nullptr, /*activeRanks=*/nullptr,
                 /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
                 /*taskId=*/0, stream);
-            std::_Exit(xpuStreamDestroy(stream) == xpuSuccess ? 0 : 3);
+            // In place of the reduction into a caller tensor.
+            queue.single_task([=] { *written = 1; });
+            if (xpuStreamDestroy(stream) != xpuSuccess) std::_Exit(3);
+            if (std::atomic_ref<int>(*written).load() != 0) {
+                std::_Exit(4);  // the work behind the gate ran
+            }
+            // The device's waits do not wait for the abandoned stream.
+            std::_Exit(xpuDeviceSynchronize() == xpuSuccess ? 0 : 5);
         },
         ::testing::ExitedWithCode(0), "");
 }

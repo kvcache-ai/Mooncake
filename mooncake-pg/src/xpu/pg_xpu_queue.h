@@ -18,11 +18,11 @@ namespace mooncake {
 // xpuDeviceSynchronize and xpuFree can wait for it.
 sycl::queue& pgXpuQueue(xpuStream_t stream);
 
-// Set when xpuStreamDestroy is called for the stream, before it waits for the
-// stream's work. A host task that holds the stream until another thread
-// releases it returns once this is set: the thread that would release it has
-// stopped by the time the stream's owner destroys the stream.
-std::shared_ptr<const std::atomic<bool>> pgXpuStreamClosing(xpuStream_t stream);
+// The number of enqueue gates on the stream that were submitted and have not
+// returned. launchEnqueueTaskKernel adds one before it submits a gate, and the
+// gate subtracts it when it returns. xpuStreamDestroy reads it: a gate that
+// has not returned by then is never released, and the stream is left held.
+std::shared_ptr<std::atomic<int>> pgXpuStreamGates(xpuStream_t stream);
 
 // Whether xpuEventRecord has recorded the event. It leaves the event as it was
 // when it cannot submit the event's barrier.
