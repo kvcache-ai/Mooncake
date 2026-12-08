@@ -1,6 +1,9 @@
 #include "kv_block_codec.h"
+#include "kv_transform.h"
 
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -32,11 +35,21 @@ struct Dma {
     }
 };
 
+struct Slot {
+    Dma source, dest, source_meta, dest_meta;
+    CpaFlatBuffer src{}, dst{};
+    CpaBufferList from{}, to{};
+    CpaDcOpData options{};
+    CpaDcRqResults result{};
+    std::atomic<int> completion{};
+};
+
 struct Session {
     static constexpr size_t capacity = 65536;
     CpaInstanceHandle instance{};
     bool service{}, started{}, initialized{};
-    Dma session, source, dest, source_meta, dest_meta;
+    Dma session;
+    std::array<Slot, kMaxQatDepth> slots;
     std::mutex mutex;
 
     void Init() {
@@ -77,11 +90,20 @@ struct Session {
         Check(cpaDcBufferListGetMetaSize(instance, 1, &meta),
               "QAT metadata size failed");
         session.Allocate(bytes, info.nodeAffinity);
-        source.Allocate(capacity, info.nodeAffinity);
-        dest.Allocate(capacity, info.nodeAffinity);
-        if (meta) {
-            source_meta.Allocate(meta, info.nodeAffinity);
-            dest_meta.Allocate(meta, info.nodeAffinity);
+        for (auto& slot : std::span(slots).first(QatDepth())) {
+            slot.source.Allocate(capacity, info.nodeAffinity);
+            slot.dest.Allocate(capacity, info.nodeAffinity);
+            if (meta) {
+                slot.source_meta.Allocate(meta, info.nodeAffinity);
+                slot.dest_meta.Allocate(meta, info.nodeAffinity);
+            }
+            slot.src.pData = static_cast<Cpa8U*>(slot.source.ptr);
+            slot.dst.pData = static_cast<Cpa8U*>(slot.dest.ptr);
+            slot.from.numBuffers = slot.to.numBuffers = 1;
+            slot.from.pBuffers = &slot.src;
+            slot.to.pBuffers = &slot.dst;
+            slot.from.pPrivateMetaData = slot.source_meta.ptr;
+            slot.to.pPrivateMetaData = slot.dest_meta.ptr;
         }
         Check(cpaDcInitSession(instance, session.ptr, &setup, nullptr,
                                [](void* tag, CpaStatus status) {
@@ -100,46 +122,77 @@ struct Session {
 };
 }  // namespace
 
-std::string QatTransform(std::string_view input, size_t limit, bool compress) {
+size_t QatDepth() {
+    static const size_t depth = []() -> size_t {
+        const char* text = std::getenv("MC_QAT_QUEUE_DEPTH");
+        if (!text) return 1;
+        const char* end = text + std::strlen(text);
+        size_t value{};
+        const auto parsed = std::from_chars(text, end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || value < 1 ||
+            value > kMaxQatDepth)
+            throw std::invalid_argument("MC_QAT_QUEUE_DEPTH must be 1..16");
+        return value;
+    }();
+    return depth;
+}
+
+void QatTransform(std::span<CodecBlock> blocks, bool compress) {
     static const auto engine = [] {
         auto state = std::make_unique<Session>();
         state->Init();
         return state;
     }();
     std::lock_guard lock(engine->mutex);
-    if (input.size() > Session::capacity || limit > Session::capacity)
-        throw std::length_error("QAT block too large");
-    std::memcpy(engine->source.ptr, input.data(), input.size());
-    CpaFlatBuffer src{}, dst{};
-    src.pData = static_cast<Cpa8U*>(engine->source.ptr);
-    src.dataLenInBytes = input.size();
-    dst.pData = static_cast<Cpa8U*>(engine->dest.ptr);
-    dst.dataLenInBytes = compress ? Session::capacity : limit;
-    CpaBufferList from{}, to{};
-    from.numBuffers = to.numBuffers = 1;
-    from.pBuffers = &src;
-    to.pBuffers = &dst;
-    from.pPrivateMetaData = engine->source_meta.ptr;
-    to.pPrivateMetaData = engine->dest_meta.ptr;
-    CpaDcOpData options{};
-    options.flushFlag = CPA_DC_FLUSH_FINAL;
-    options.compressAndVerify = compress ? CPA_TRUE : CPA_FALSE;
-    CpaDcRqResults result{};
-    constexpr int pending = 9999;
-    std::atomic<int> completion{pending};
-    auto submit = compress ? cpaDcCompressData2 : cpaDcDecompressData2;
-    Check(submit(engine->instance, engine->session.ptr, &from, &to, &options,
-                 &result, &completion),
-          "QAT submission failed");
-    while (completion.load() == pending) {
-        icp_sal_DcPollInstance(engine->instance, 0);
-        std::this_thread::yield();
+    if (blocks.size() > QatDepth())
+        throw std::length_error("QAT batch too large");
+    for (const auto& block : blocks) {
+        if (block.input.size() > Session::capacity ||
+            block.capacity > Session::capacity)
+            throw std::length_error("QAT block too large");
     }
-    Check(completion.load(), "QAT completion failed");
-    if (result.status != CPA_DC_OK || result.consumed != input.size() ||
-        result.produced > dst.dataLenInBytes ||
-        (!compress && (!result.endOfLastBlock || result.produced != limit)))
-        throw std::runtime_error("QAT invalid DEFLATE result");
-    return {static_cast<const char*>(engine->dest.ptr), result.produced};
+    constexpr int pending = 9999;
+    auto submit = compress ? cpaDcCompressData2 : cpaDcDecompressData2;
+    size_t accepted = 0;
+    CpaStatus status = CPA_STATUS_SUCCESS;
+    for (; accepted < blocks.size(); ++accepted) {
+        const auto& block = blocks[accepted];
+        if (block.raw) continue;
+        auto& slot = engine->slots[accepted];
+        std::memcpy(slot.source.ptr, block.input.data(), block.input.size());
+        slot.src.dataLenInBytes = block.input.size();
+        slot.dst.dataLenInBytes = compress ? Session::capacity : block.capacity;
+        slot.options.flushFlag = CPA_DC_FLUSH_FINAL;
+        slot.options.compressAndVerify = compress ? CPA_TRUE : CPA_FALSE;
+        slot.result = {};
+        slot.completion.store(pending);
+        status =
+            submit(engine->instance, engine->session.ptr, &slot.from, &slot.to,
+                   &slot.options, &slot.result, &slot.completion);
+        if (status != CPA_STATUS_SUCCESS) break;
+    }
+    for (size_t index = 0; index < accepted; ++index) {
+        if (blocks[index].raw) continue;
+        while (engine->slots[index].completion.load() == pending) {
+            icp_sal_DcPollInstance(engine->instance, 0);
+            std::this_thread::yield();
+        }
+    }
+    Check(status, "QAT submission failed");
+    for (size_t index = 0; index < blocks.size(); ++index) {
+        auto& block = blocks[index];
+        if (block.raw) continue;
+        auto& slot = engine->slots[index];
+        Check(slot.completion.load(), "QAT completion failed");
+        const auto& result = slot.result;
+        if (result.status != CPA_DC_OK ||
+            result.consumed != block.input.size() ||
+            result.produced > slot.dst.dataLenInBytes ||
+            (!compress &&
+             (!result.endOfLastBlock || result.produced != block.capacity)))
+            throw std::runtime_error("QAT invalid DEFLATE result");
+        block.output.assign(static_cast<const char*>(slot.dest.ptr),
+                            result.produced);
+    }
 }
 }  // namespace mooncake::kv

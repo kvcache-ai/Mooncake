@@ -1,17 +1,15 @@
 #include "kv_block_codec.h"
+#include "kv_transform.h"
 
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace mooncake::kv {
-#ifdef MOONCAKE_STORE_QAT
-std::string QatTransform(std::string_view input, size_t capacity,
-                         bool compress);
-#endif
 namespace {
 constexpr size_t kChunk = 32768;
 constexpr std::string_view kMagic = "MCKD";
@@ -36,15 +34,8 @@ uint32_t Read32(std::string_view& in) {
     return value;
 }
 
-std::string Transform(std::string_view input, size_t capacity, bool compress,
-                      Backend backend) {
-    if (backend == Backend::Qat) {
-#ifdef MOONCAKE_STORE_QAT
-        return QatTransform(input, capacity, compress);
-#else
-        throw std::runtime_error("Mooncake built without QAT");
-#endif
-    }
+std::string ZlibTransform(std::string_view input, size_t capacity,
+                          bool compress) {
     std::string out(capacity, '\0');
     z_stream stream{};
     int status = compress ? deflateInit2(&stream, 1, Z_DEFLATED, -15, 8,
@@ -66,6 +57,29 @@ std::string Transform(std::string_view input, size_t capacity, bool compress,
     out.resize(stream.total_out);
     return out;
 }
+
+size_t Depth(Backend backend) {
+#ifdef MOONCAKE_STORE_QAT
+    if (backend == Backend::Qat) return QatDepth();
+#endif
+    return 1;
+}
+
+void Transform(std::span<CodecBlock> blocks, bool compress, Backend backend) {
+    if (backend == Backend::Qat) {
+        if (std::all_of(blocks.begin(), blocks.end(),
+                        [](const auto& block) { return block.raw; }))
+            return;
+#ifdef MOONCAKE_STORE_QAT
+        return QatTransform(blocks, compress);
+#else
+        throw std::runtime_error("Mooncake built without QAT");
+#endif
+    }
+    for (auto& block : blocks)
+        if (!block.raw)
+            block.output = ZlibTransform(block.input, block.capacity, compress);
+}
 }  // namespace
 
 std::string Encode(std::string_view input, Backend backend) {
@@ -73,14 +87,24 @@ std::string Encode(std::string_view input, Backend backend) {
         throw std::length_error("KV object too large");
     const size_t chunks = (input.size() + kChunk - 1) / kChunk;
     std::string table, payload;
-    for (size_t offset = 0; offset < input.size(); offset += kChunk) {
-        auto chunk = input.substr(offset, kChunk);
-        auto encoded =
-            Transform(chunk, compressBound(chunk.size()), true, backend);
-        bool raw = encoded.size() >= chunk.size();
-        table.push_back(static_cast<char>(raw ? kChunkRaw : kChunkDeflate));
-        Append32(table, raw ? chunk.size() : encoded.size());
-        payload.append(raw ? chunk : std::string_view(encoded));
+    std::array<CodecBlock, kMaxQatDepth> storage;
+    const auto depth = Depth(backend);
+    for (size_t first = 0; first < chunks; first += depth) {
+        auto blocks = std::span(storage).first(std::min(depth, chunks - first));
+        for (size_t index = 0; index < blocks.size(); ++index) {
+            auto chunk = input.substr((first + index) * kChunk, kChunk);
+            blocks[index].input = chunk;
+            blocks[index].capacity = compressBound(chunk.size());
+        }
+        Transform(blocks, true, backend);
+        for (const auto& block : blocks) {
+            auto chunk = block.input;
+            const auto& encoded = block.output;
+            bool raw = encoded.size() >= chunk.size();
+            table.push_back(static_cast<char>(raw ? kChunkRaw : kChunkDeflate));
+            Append32(table, raw ? chunk.size() : encoded.size());
+            payload.append(raw ? chunk : std::string_view(encoded));
+        }
     }
     std::string out(kMagic);
     out.push_back(static_cast<char>(kVersion));
@@ -131,14 +155,22 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
 
     std::string out;
     out.reserve(size);
-    for (size_t index = 0; index < chunks; ++index) {
-        const auto [deflated, stored] = table[index];
-        const size_t logical = std::min(kChunk, size - index * kChunk);
-        if (deflated)
-            out += Transform(frame.substr(0, stored), logical, false, backend);
-        else
-            out.append(frame.substr(0, stored));
-        frame.remove_prefix(stored);
+    std::array<CodecBlock, kMaxQatDepth> storage;
+    const auto depth = Depth(backend);
+    for (size_t first = 0; first < chunks; first += depth) {
+        auto blocks = std::span(storage).first(std::min(depth, chunks - first));
+        for (size_t index = 0; index < blocks.size(); ++index) {
+            const auto [deflated, stored] = table[first + index];
+            auto& block = blocks[index];
+            block.input = frame.substr(0, stored);
+            block.capacity = std::min(kChunk, size - (first + index) * kChunk);
+            block.raw = !deflated;
+            frame.remove_prefix(stored);
+        }
+        Transform(blocks, false, backend);
+        for (const auto& block : blocks)
+            out.append(block.raw ? block.input
+                                 : std::string_view(block.output));
     }
     if (crc32_z(0, reinterpret_cast<const Bytef*>(out.data()), size) !=
         checksum)

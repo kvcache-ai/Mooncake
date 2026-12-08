@@ -83,6 +83,18 @@ int main(int argc, char** argv) {
         Require(Decode(Encode("", backend), backend, 0).empty(),
                 "empty object round trip");
 
+        std::string waves;
+        for (int index = 0; index < 17; ++index)
+            waves.append(32768, static_cast<char>(index));
+        waves.append("short final chunk");
+        const auto wave_frame = Encode(waves, backend);
+        auto broken_wave = wave_frame;
+        broken_wave[16 + 18 * 5] = static_cast<char>(0xff);
+        RequireInvalid(broken_wave, waves.size(), backend,
+                       "accepted invalid stream in first batch");
+        Require(Decode(wave_frame, backend, waves.size()) == waves,
+                "multi-batch decode after failed request");
+
         std::string entropy(65536, '\0');
         for (auto& byte : entropy) byte = static_cast<char>(random());
         const auto stored = Encode(entropy, backend);

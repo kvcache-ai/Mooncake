@@ -93,3 +93,9 @@ QAT host, run the executable with `--qat` for QAT-to-zlib and zlib-to-QAT.
 If the driver assigns DC instances under a different process section, set
 `MC_QAT_PROCESS_SECTION` to its name before starting the process. The default
 is `SHIM`; for example, the Intel UIO setup tested here uses `SSL`.
+
+Set `MC_QAT_QUEUE_DEPTH` before starting the process to submit up to 1..16
+chunks of the same object per batch (default: 1). Each slot reserves two
+64 KiB DMA buffers plus driver metadata per initialized process. Depth changes
+neither the stored frame nor the number of DC instances. A single-chunk
+object cannot benefit from within-object concurrency.
