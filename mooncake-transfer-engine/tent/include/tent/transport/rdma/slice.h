@@ -153,10 +153,6 @@ struct RdmaSlice {
     std::string target_machine_id;
 
     std::weak_ptr<RdmaEndPoint> ep_weak_ptr;
-    // Non-owning raw mirror of ep_weak_ptr set on submitSlices() so poll loops
-    // can reuse an already-locked std::shared_ptr<RdmaEndPoint> across
-    // consecutive CQEs on the same endpoint without per-CQE weak_ptr::lock().
-    RdmaEndPoint* ep_raw = nullptr;
     // Whether this slice's posted WR generates a CQE during normal operation.
     // An unsignaled WR can still generate a CQE when its QP is flushed.
     bool completion_signaled = false;
@@ -220,11 +216,13 @@ struct RdmaSlice {
     int priority = PRIO_HIGH;
 };
 
-static inline void updateSliceStatus(RdmaSlice* slice,
+static inline bool updateSliceStatus(RdmaSlice* slice,
                                      TransferStatusEnum status) {
-    if (status == PENDING) return;
+    if (status == PENDING) return false;
     RdmaTask* task = slice->task;
-    if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) return;
+    if (!__sync_bool_compare_and_swap(&slice->word, PENDING, status)) {
+        return false;
+    }
     // Common single-slice completion: winning the slice->word CAS guarantees
     // exclusive completion of this task, avoiding 3 extra atomic RMWs.
     if (status == COMPLETED && task->num_slices == 1) {
@@ -234,7 +232,7 @@ static inline void updateSliceStatus(RdmaSlice* slice,
         task->resolved_slices.store(1, std::memory_order_relaxed);
         __sync_bool_compare_and_swap(&task->status_word, PENDING, COMPLETED);
         task->deref();
-        return;
+        return true;
     }
     if (status == COMPLETED) {
         __sync_fetch_and_add(&task->transferred_bytes, slice->length);
@@ -254,6 +252,7 @@ static inline void updateSliceStatus(RdmaSlice* slice,
         __sync_bool_compare_and_swap(&task->status_word, PENDING, final_st);
     }
     task->deref();
+    return true;
 }
 
 }  // namespace tent

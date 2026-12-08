@@ -880,7 +880,6 @@ int RdmaEndPoint::submitSlices(std::vector<RdmaSlice*>& slice_list,
             sge.lkey = current->source_lkey;
         }
         current->ep_weak_ptr = self;
-        current->ep_raw = this;
         current->qp_index = qp_index;
         current->failed = false;
         if (on_post) on_post(current);
@@ -1002,44 +1001,36 @@ size_t RdmaEndPoint::acknowledge(
 size_t RdmaEndPoint::acknowledgeBatch(
     int qp_index, RdmaSlice* const* slices, size_t slice_count,
     TransferStatusEnum status, const std::function<void(RdmaSlice*)>& on_swept,
-    bool pay_completion_owed) {
+    uint8_t* out_transitioned) {
     if (slice_count == 0) return 0;
+    if (out_transitioned) {
+        memset(out_transitioned, 0, slice_count * sizeof(uint8_t));
+    }
     size_t total_entries = 0;
-    {
-        RWSpinlock::ReadGuard guard(lock_);
-        if (qp_index >= 0 && qp_index < (int)slice_queue_.size()) {
-            std::lock_guard<TicketLock> qp_guard(queue_lock_list_[qp_index]);
-            auto& queue = slice_queue_[qp_index];
-            for (size_t i = 0; i < slice_count; ++i) {
-                RdmaSlice* slice = slices[i];
-                if (queue.contains(slice)) {
-                    RdmaSlice* current = nullptr;
-                    do {
-                        current = queue.pop();
-                        if (!current) break;
-                        ++total_entries;
-                        if (current != slice && on_swept) on_swept(current);
-                        updateSliceStatus(current, status);
-                    } while (current != slice);
-                }
-                if (pay_completion_owed) {
-                    slice->completions_owed.fetch_sub(
-                        1, std::memory_order_acq_rel);
-                }
+    RWSpinlock::ReadGuard guard(lock_);
+    if (qp_index < 0 || qp_index >= (int)slice_queue_.size()) return 0;
+    std::lock_guard<TicketLock> qp_guard(queue_lock_list_[qp_index]);
+    auto& queue = slice_queue_[qp_index];
+    for (size_t i = 0; i < slice_count; ++i) {
+        RdmaSlice* slice = slices[i];
+        if (!queue.contains(slice)) continue;
+        RdmaSlice* current = nullptr;
+        do {
+            current = queue.pop();
+            if (!current) break;
+            ++total_entries;
+            if (current != slice && on_swept) on_swept(current);
+            const bool transitioned = updateSliceStatus(current, status);
+            if (current == slice && out_transitioned) {
+                out_transitioned[i] = transitioned ? 1 : 0;
             }
-            if (total_entries > 0) {
-                cancelQuota(qp_index, static_cast<int>(total_entries),
-                            static_cast<int>(total_entries));
-            }
-            return total_entries;
-        }
+        } while (current != slice);
     }
-    if (pay_completion_owed) {
-        for (size_t i = 0; i < slice_count; ++i) {
-            slices[i]->completions_owed.fetch_sub(1, std::memory_order_acq_rel);
-        }
+    if (total_entries > 0) {
+        cancelQuota(qp_index, static_cast<int>(total_entries),
+                    static_cast<int>(total_entries));
     }
-    return 0;
+    return total_entries;
 }
 
 size_t RdmaEndPoint::markPrefix(

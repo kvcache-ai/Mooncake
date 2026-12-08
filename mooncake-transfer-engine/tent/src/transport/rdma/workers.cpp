@@ -1336,8 +1336,8 @@ void Workers::asyncPollCq() {
             const bool has_gdr_exclusions = GdrReachability::hasAnyExclusion();
 
             std::shared_ptr<RdmaEndPoint> cached_ep;
-            std::shared_ptr<RailMonitor> cached_rail;
             RdmaSlice* run_slices[kPollCount];
+            uint8_t run_transitioned[kPollCount];
             size_t run_count = 0;
             int run_qp = -1;
             int64_t local_discounted = 0;
@@ -1361,7 +1361,46 @@ void Workers::asyncPollCq() {
                 flush_moved();
                 cached_ep->acknowledgeBatch(run_qp, run_slices, run_count,
                                             COMPLETED, on_swept,
-                                            /*pay_completion_owed=*/true);
+                                            run_transitioned);
+                // Run post-ack recovery/probe handling while completions_owed
+                // still pins each slice alive, then pay completions_owed last.
+                for (size_t j = 0; j < run_count; ++j) {
+                    RdmaSlice* s = run_slices[j];
+                    if (run_transitioned[j]) {
+                        if (has_gdr_exclusions) {
+                            auto& gdr = GdrReachability::instance();
+                            if (s->source_gpu_ordinal >= 0 &&
+                                !s->source_nic_name.empty())
+                                gdr.reportLocalSuccess(s->source_nic_name,
+                                                       s->source_gpu_ordinal);
+                            if (s->target_gpu_ordinal >= 0 &&
+                                !s->target_nic_name.empty())
+                                gdr.reportRemoteSuccess(s->target_machine_id,
+                                                        s->target_nic_name,
+                                                        s->target_gpu_ordinal);
+                        }
+                        const auto probe_token =
+                            s->rail_probe_token.load(
+                                std::memory_order_relaxed) != 0
+                                ? s->rail_probe_token.exchange(
+                                      0, std::memory_order_acq_rel)
+                                : 0;
+                        if (auto* rail = s->rail_monitor.get();
+                            rail && rail->ready()) {
+                            rail->markRecovered(s->source_dev_id,
+                                                s->target_dev_id, probe_token);
+                        }
+                        if (show_lat) {
+                            worker.perf.inflight_lat.add(
+                                (poll_ts - s->submit_ts) / 1000.0);
+                            worker.perf.enqueue_lat.add(
+                                (s->submit_ts - s->enqueue_ts) / 1000.0);
+                        }
+                    } else {
+                        cancelSliceProbe(s);
+                    }
+                    s->completions_owed.fetch_sub(1, std::memory_order_acq_rel);
+                }
                 run_count = 0;
                 run_qp = -1;
             };
@@ -1373,10 +1412,19 @@ void Workers::asyncPollCq() {
                 // multiple live WRs falls back to handleCompletion() and cannot
                 // appear twice in the same batched run.
                 if (raw.status == IBV_WC_SUCCESS && slice &&
-                    slice->word == PENDING &&
+                    __atomic_load_n(&slice->word, __ATOMIC_ACQUIRE) ==
+                        PENDING &&
                     slice->completions_owed.load(std::memory_order_relaxed) ==
                         1) {
-                    if (!cached_ep || slice->ep_raw != cached_ep.get()) {
+                    // Compare weak_ptr/shared_ptr control blocks (ABA-free and
+                    // lock-free) instead of raw endpoint addresses so a late
+                    // CQE from a destroyed endpoint cannot alias a new one at
+                    // the same address.
+                    const bool same_ep =
+                        cached_ep &&
+                        !slice->ep_weak_ptr.owner_before(cached_ep) &&
+                        !cached_ep.owner_before(slice->ep_weak_ptr);
+                    if (!same_ep) {
                         flush_run();
                         cached_ep = slice->ep_weak_ptr.lock();
                     }
@@ -1412,41 +1460,6 @@ void Workers::asyncPollCq() {
                                 worker_context_ && lane < (int)num_workers_;
                             (known ? worker_context_[lane] : worker)
                                 .inflight_slices.fetch_sub(1);
-                        }
-                        if (has_gdr_exclusions) {
-                            auto& gdr = GdrReachability::instance();
-                            if (slice->source_gpu_ordinal >= 0 &&
-                                !slice->source_nic_name.empty())
-                                gdr.reportLocalSuccess(
-                                    slice->source_nic_name,
-                                    slice->source_gpu_ordinal);
-                            if (slice->target_gpu_ordinal >= 0 &&
-                                !slice->target_nic_name.empty())
-                                gdr.reportRemoteSuccess(
-                                    slice->target_machine_id,
-                                    slice->target_nic_name,
-                                    slice->target_gpu_ordinal);
-                        }
-                        const auto probe_token =
-                            slice->rail_probe_token.load(
-                                std::memory_order_relaxed) != 0
-                                ? slice->rail_probe_token.exchange(
-                                      0, std::memory_order_acq_rel)
-                                : 0;
-                        if (slice->rail_monitor.get() != cached_rail.get()) {
-                            cached_rail = slice->rail_monitor;
-                        }
-                        if (cached_rail && cached_rail->ready()) {
-                            cached_rail->markRecovered(slice->source_dev_id,
-                                                       slice->target_dev_id,
-                                                       probe_token);
-                        }
-                        if (show_lat) {
-                            worker.perf.inflight_lat.add(
-                                (poll_ts - slice->submit_ts) / 1000.0);
-                            worker.perf.enqueue_lat.add(
-                                (slice->submit_ts - slice->enqueue_ts) /
-                                1000.0);
                         }
                         run_slices[run_count++] = slice;
                         continue;
