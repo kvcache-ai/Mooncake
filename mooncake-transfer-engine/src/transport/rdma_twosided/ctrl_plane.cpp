@@ -135,9 +135,10 @@ std::shared_ptr<CtrlChannel> RdmaTwoSidedTransport::ensureCtrlChannel(
     // Absolute deadline for the whole call, so retries and repeated waits
     // cannot extend it. On expiry we return nullptr and the caller falls back
     // to OOB notify instead of blocking forever.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(
-                              globalConfig().rdma_notify_connect_timeout_ms);
+    const auto cfg = engineConfig();
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(cfg->rdma_notify_connect_timeout_ms);
 
     std::unique_lock<std::mutex> lock(ctrl_mutex_);
     while (true) {

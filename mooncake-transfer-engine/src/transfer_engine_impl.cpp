@@ -162,6 +162,43 @@ TransferEngineConfig TransferEngineImpl::configForInit() const {
     return config;
 }
 
+namespace {
+
+// The four notification sizes must lie in the ranges TransferEngineConfig
+// defines, the same as for the MC_RDMA_NOTIFY_* environment variables: the
+// RDMA transports narrow the queue depths to uint32_t and size the send
+// buffers from them. Logs the first value outside its range.
+template <typename T>
+bool notifySettingInRange(const char* name, T value, T min_value, T max_value) {
+    if (value >= min_value && value <= max_value) return true;
+    LOG(ERROR) << "TransferEngineConfig::" << name << " = " << value
+               << " is outside the allowed range [" << min_value << ", "
+               << max_value << "]";
+    return false;
+}
+
+int checkNotifySettings(const TransferEngineConfig& config) {
+    using C = TransferEngineConfig;
+    const bool valid =
+        notifySettingInRange(
+            "rdma_notify_recv_count", config.rdma_notify_recv_count,
+            C::kMinRdmaNotifyRecvCount, C::kMaxRdmaNotifyRecvCount) &&
+        notifySettingInRange(
+            "rdma_notify_buffer_size", config.rdma_notify_buffer_size,
+            C::kMinRdmaNotifyBufferSize, C::kMaxRdmaNotifyBufferSize) &&
+        notifySettingInRange("rdma_notify_max_pending_sends",
+                             config.rdma_notify_max_pending_sends,
+                             C::kMinRdmaNotifyMaxPendingSends,
+                             C::kMaxRdmaNotifyMaxPendingSends) &&
+        notifySettingInRange("rdma_notify_connect_timeout_ms",
+                             config.rdma_notify_connect_timeout_ms,
+                             C::kMinRdmaNotifyConnectTimeoutMs,
+                             C::kMaxRdmaNotifyConnectTimeoutMs);
+    return valid ? 0 : ERR_INVALID_ARGUMENT;
+}
+
+}  // namespace
+
 int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
@@ -175,7 +212,13 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     // another engine lowers when it opens an RDMA device). If init() fails,
     // by an exception as well, the configuration is dropped again, so
     // config() and a retry see what the setters changed in between.
-    frozen_ = std::make_shared<const TransferEngineConfig>(configForInit());
+    // Notification sizes outside the ranges of TransferEngineConfig fail
+    // init() with ERR_INVALID_ARGUMENT before anything is fixed.
+    TransferEngineConfig to_freeze = configForInit();
+    const int invalid = checkNotifySettings(to_freeze);
+    if (invalid != 0) return invalid;
+    frozen_ =
+        std::make_shared<const TransferEngineConfig>(std::move(to_freeze));
     struct ClearOnFailure {
         std::shared_ptr<const TransferEngineConfig>& frozen;
         bool succeeded = false;
@@ -376,7 +419,6 @@ int TransferEngineImpl::initWithConfig(
     } tmp_fd_guard{metadata_};
     multi_transports_ =
         std::make_unique<MultiTransport>(metadata_, local_server_name_, config);
-    multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) {
         rpc_meta_entry_conflict_ = ret == ERR_RPC_META_CONFLICT;
@@ -884,7 +926,7 @@ int TransferEngineImpl::sendNotifyByName(
         if (rdma_twosided) {
             int ret = rdma_twosided->sendRdmaNotify(remote_agent, notify_msg);
             if (ret == 0) return 0;
-            if (!globalConfig().rdma_notify_oob_fallback) {
+            if (!rdmaNotifyOobFallback()) {
                 LOG(ERROR) << "sendNotifyByName: RDMA notify failed for "
                            << remote_agent << " ret=" << ret
                            << " (OOB fallback disabled)";
@@ -898,8 +940,7 @@ int TransferEngineImpl::sendNotifyByName(
             // Only unsupported peers/oversized payloads may use OOB. A QP
             // failure must remain visible, and accepted SENDs are never
             // replayed.
-            if (ret != ERR_NOT_IMPLEMENTED ||
-                !globalConfig().rdma_notify_oob_fallback)
+            if (ret != ERR_NOT_IMPLEMENTED || !rdmaNotifyOobFallback())
                 return ret;
         }
     }

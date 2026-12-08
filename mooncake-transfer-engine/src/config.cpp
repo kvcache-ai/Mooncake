@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "config.h"
+#include "transfer_engine_config.h"
 
 #include "bool_parser.h"
 #include "integer_parser.h"
@@ -728,11 +729,18 @@ void loadGlobalConfig(GlobalConfig& config) {
         parseBoolConfigEnv(rdma_notify_enabled_env, "MC_RDMA_NOTIFY_ENABLED",
                            config.rdma_notify_enabled);
     }
+    // The ranges are TransferEngineConfig's, which init() checks as well.
+    const auto in_notify_range = [](int val, std::uint64_t min_value,
+                                    std::uint64_t max_value) {
+        return val >= 0 && static_cast<std::uint64_t>(val) >= min_value &&
+               static_cast<std::uint64_t>(val) <= max_value;
+    };
     const char* rdma_notify_recv_count_env =
         std::getenv("MC_RDMA_NOTIFY_RECV_COUNT");
     if (rdma_notify_recv_count_env) {
         int val = atoi(rdma_notify_recv_count_env);
-        if (val > 0 && val <= 4096)
+        if (in_notify_range(val, TransferEngineConfig::kMinRdmaNotifyRecvCount,
+                            TransferEngineConfig::kMaxRdmaNotifyRecvCount))
             config.rdma_notify_recv_count = static_cast<size_t>(val);
         else
             LOG(WARNING) << "Ignore value from environment variable "
@@ -742,7 +750,8 @@ void loadGlobalConfig(GlobalConfig& config) {
         std::getenv("MC_RDMA_NOTIFY_BUFFER_SIZE");
     if (rdma_notify_buffer_size_env) {
         int val = atoi(rdma_notify_buffer_size_env);
-        if (val >= 256 && val <= 65536)
+        if (in_notify_range(val, TransferEngineConfig::kMinRdmaNotifyBufferSize,
+                            TransferEngineConfig::kMaxRdmaNotifyBufferSize))
             config.rdma_notify_buffer_size = static_cast<size_t>(val);
         else
             LOG(WARNING) << "Ignore value from environment variable "
@@ -752,7 +761,9 @@ void loadGlobalConfig(GlobalConfig& config) {
         std::getenv("MC_RDMA_NOTIFY_MAX_PENDING_SENDS");
     if (rdma_notify_max_pending_sends_env) {
         int val = atoi(rdma_notify_max_pending_sends_env);
-        if (val > 0 && val <= 4096)
+        if (in_notify_range(
+                val, TransferEngineConfig::kMinRdmaNotifyMaxPendingSends,
+                TransferEngineConfig::kMaxRdmaNotifyMaxPendingSends))
             config.rdma_notify_max_pending_sends = static_cast<size_t>(val);
         else
             LOG(WARNING) << "Ignore value from environment variable "
@@ -769,7 +780,9 @@ void loadGlobalConfig(GlobalConfig& config) {
         std::getenv("MC_RDMA_NOTIFY_CONNECT_TIMEOUT_MS");
     if (rdma_notify_connect_timeout_env) {
         int val = atoi(rdma_notify_connect_timeout_env);
-        if (val >= 100 && val <= 600000)
+        if (in_notify_range(
+                val, TransferEngineConfig::kMinRdmaNotifyConnectTimeoutMs,
+                TransferEngineConfig::kMaxRdmaNotifyConnectTimeoutMs))
             config.rdma_notify_connect_timeout_ms = static_cast<uint32_t>(val);
         else
             LOG(WARNING) << "Ignore value from environment variable "
