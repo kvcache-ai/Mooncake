@@ -31,6 +31,7 @@
 #include "kv_cache_kind.h"
 #include "replica.h"
 #include "memory_alloc.h"
+#include "read_layout.h"
 #include "ssd_register_client.h"
 #include "device/accelerator_registry.h"
 #include "device/cuda_ipc_buffer.h"
@@ -2977,6 +2978,26 @@ void BindEngramControl(py::module_ &module) {
         .def("request", &EngramMasterClient::Request);
 }
 
+size_t ReadLayoutInteger(py::handle value) {
+    if (!PyLong_Check(value.ptr()) || PyBool_Check(value.ptr())) {
+        throw py::type_error("layout fields and rows require integers");
+    }
+    const size_t result = PyLong_AsSize_t(value.ptr());
+    if (!PyErr_Occurred()) return result;
+
+    // Distinguish a negative integer from one that is too large for size_t.
+    PyErr_Clear();
+    int overflow = 0;
+    const auto signed_value =
+        PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+    if (PyErr_Occurred()) throw py::python_error();
+    if (overflow < 0 || (overflow == 0 && signed_value < 0)) {
+        throw py::value_error("layout fields and rows must be nonnegative");
+    }
+    PyErr_SetString(PyExc_OverflowError, "layout integer exceeds size_t");
+    throw py::python_error();
+}
+
 }  // namespace
 
 NB_MODULE(_store, m) {
@@ -2997,6 +3018,74 @@ NB_MODULE(_store, m) {
     py::class_<RangedReadSnapshotPy>(
         m, "RangedReadSnapshot",
         "Reusable metadata snapshot for repeated ranged reads");
+
+    py::enum_<ReadKeyMapping>(m, "ReadKeyMapping")
+        .value("PER_ROW", ReadKeyMapping::PER_ROW)
+        .value("PER_ROW_COMPONENT", ReadKeyMapping::PER_ROW_COMPONENT);
+    py::class_<ReadLayoutComponent>(m, "ReadComponent")
+        .def(
+            "__init__",
+            [](ReadLayoutComponent *self, py::handle base, py::handle stride,
+               py::handle bytes, py::handle offset) {
+                auto component = ReadLayoutComponent::Create(
+                    ReadLayoutInteger(base), ReadLayoutInteger(stride),
+                    ReadLayoutInteger(bytes), ReadLayoutInteger(offset));
+                if (!component) {
+                    PyErr_SetString(PyExc_OverflowError,
+                                    "read component range exceeds size_t");
+                    throw py::python_error();
+                }
+                std::construct_at(self, *component);
+            },
+            py::kw_only(), py::arg("destination_base"),
+            py::arg("destination_stride"), py::arg("byte_count"),
+            py::arg("source_offset") = py::int_(0))
+        .def_ro("destination_base", &ReadLayoutComponent::destination_base)
+        .def_ro("destination_stride", &ReadLayoutComponent::destination_stride)
+        .def_ro("byte_count", &ReadLayoutComponent::byte_count)
+        .def_ro("source_offset", &ReadLayoutComponent::source_offset);
+    py::class_<ReadLayoutDescriptor>(m, "ReadLayout")
+        .def(
+            "__init__",
+            [](ReadLayoutDescriptor *self, std::vector<std::string> keys,
+               py::sequence rows, ReadKeyMapping mapping,
+               std::vector<ReadLayoutComponent> components) {
+                std::vector<size_t> indices;
+                indices.reserve(py::len(rows));
+                auto append_rows = [&](const auto &values) {
+                    for (py::handle row : values) {
+                        indices.push_back(ReadLayoutInteger(row));
+                    }
+                };
+                // Use nanobind's direct list iterator without bypassing
+                // __iter__ overrides on list subclasses.
+                if (PyList_CheckExact(rows.ptr())) {
+                    append_rows(py::borrow<py::list>(rows));
+                } else {
+                    append_rows(rows);
+                }
+                auto layout = ReadLayoutDescriptor::Create(
+                    std::move(keys), std::move(indices), mapping,
+                    std::move(components));
+                if (!layout) {
+                    if (layout.error() == ErrorCode::BUFFER_OVERFLOW) {
+                        PyErr_SetString(PyExc_OverflowError,
+                                        "read layout address, size or key "
+                                        "count overflow");
+                        throw py::python_error();
+                    }
+                    throw py::value_error(
+                        "read layout has a key/row/component mismatch or "
+                        "null destination");
+                }
+                std::construct_at(self, std::move(*layout));
+            },
+            py::kw_only(), py::arg("keys"), py::arg("rows"),
+            py::arg("key_mapping").noconvert(), py::arg("components"))
+        .def_prop_ro("keys", &ReadLayoutDescriptor::keys)
+        .def_prop_ro("rows", &ReadLayoutDescriptor::rows)
+        .def_prop_ro("key_mapping", &ReadLayoutDescriptor::key_mapping)
+        .def_prop_ro("components", &ReadLayoutDescriptor::components);
 
     // Object data type classification
     py::enum_<ObjectDataType>(m, "ObjectDataType")
@@ -4428,6 +4517,39 @@ NB_MODULE(_store, m) {
             "Get object data directly into multiple pre-allocated buffers for "
             "multiple "
             "keys")
+        .def(
+            "batch_get_into_layouts",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::shared_ptr<const ReadLayoutDescriptor>>
+                   &layouts) {
+                if (!self.is_client_initialized()) {
+                    PyErr_SetString(PyExc_RuntimeError,
+                                    "Client is not initialized");
+                    throw py::python_error();
+                }
+                auto client = self.store_;
+                auto results = [&] {
+                    py::gil_scoped_release release;
+                    return ReadIntoLayouts(*client, layouts);
+                }();
+                if (!results) {
+                    if (results.error() == ErrorCode::INVALID_PARAMS) {
+                        throw py::value_error("null read layout");
+                    }
+                    if (results.error() == ErrorCode::BUFFER_OVERFLOW) {
+                        PyErr_SetString(PyExc_OverflowError,
+                                        "read layout batch key count overflow");
+                    } else {
+                        PyErr_SetString(PyExc_RuntimeError,
+                                        "read layout result count mismatch");
+                    }
+                    throw py::python_error();
+                }
+                return std::move(*results);
+            },
+            py::arg("layouts"),
+            "Ranged get into strided buffers defined by read layouts, using "
+            "active get sessions.")
         .def(
             "batch_get_session_start",
             [](MooncakeStorePyWrapper &self,
