@@ -1,0 +1,258 @@
+"""Compare raw, zlib and QAT Store operations against an isolated loopback master.
+
+Run with a QAT-enabled _store on PYTHONPATH and Python assertions enabled.
+Pass --master HOST:PORT and --master-pid PID. CSV is written to stdout.
+"""
+
+import argparse
+import csv
+import ctypes
+import math
+import multiprocessing
+import os
+import random
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import _store
+
+
+def connect(master, segment):
+    store = _store.MooncakeDistributedStore()
+    code = store.setup(
+        "127.0.0.1", "P2PHANDSHAKE", segment, 32 << 20, "tcp", "", master
+    )
+    if code:
+        raise RuntimeError(f"Store setup: {code}")
+    return store
+
+
+def payload(shape, size):
+    rng = random.Random(6022)
+    if shape == "entropy":
+        return rng.randbytes(size)
+    shift, bias = (7, 127) if shape == "bf16" else (10, 15)
+    return b"".join(
+        (
+            (bits & (0x8000 | ((1 << shift) - 1)))
+            | ((bias - ((bits >> 16) & 3)) << shift)
+        ).to_bytes(2, "little")
+        for bits in (rng.getrandbits(32) for _ in range(size // 2))
+    )
+
+
+def cpu_seconds(pids):
+    ticks = 0
+    for pid in pids:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        ticks += int(fields[11]) + int(fields[12])
+    return ticks / os.sysconf("SC_CLK_TCK")
+
+
+def timed(keys, operation):
+    for key in keys:
+        start = time.perf_counter_ns()
+        result = operation(key)
+        yield result, time.perf_counter_ns() - start
+
+
+def completions():
+    library = ctypes.CDLL(os.environ.get("MC_BENCH_QAT_LIBRARY", "libqat_s.so"))
+    instance = ctypes.c_void_p()
+    counters = (ctypes.c_uint64 * 9)()
+    if library.cpaDcGetInstances(1, ctypes.byref(instance)) or library.cpaDcGetStats(
+        instance, counters
+    ):
+        raise RuntimeError("could not read CPA DC instance statistics")
+    return counters[2], counters[7]
+
+
+def worker(master, segment, pipe):
+    store = connect(master, segment)
+    try:
+        pipe.send("ready")
+        while True:
+            message = pipe.recv()
+            if message is None:
+                break
+            action, *args = message
+            if action == "mixed":
+                keys, values = args
+                assert store.get_kv_batch(keys, max(map(len, values)), "cpu") == values
+                pipe.send(True)
+            elif action == "truncated":
+                try:
+                    store.get_kv(args[0], 65536, "cpu")
+                except (ValueError, RuntimeError):
+                    pipe.send(True)
+                else:
+                    raise AssertionError("accepted truncated record")
+            else:
+                keys, value, mode, pids, measure = args
+                read = (
+                    store.get
+                    if mode == "raw"
+                    else lambda key: store.get_kv(key, len(value), mode)
+                )
+                samples = []
+                count = completions()[1] if mode == "qat" and measure else 0
+                before = cpu_seconds(pids)
+                for result, duration in timed(keys, read):
+                    assert result == value
+                    samples.append(duration)
+                cpu = cpu_seconds(pids) - before
+                done = completions()[1] - count if mode == "qat" and measure else 0
+                pipe.send((samples, cpu, done))
+    finally:
+        store.close()
+
+
+def receive(pipe):
+    if not pipe.poll(90):
+        raise TimeoutError("Store worker timed out")
+    return pipe.recv()
+
+
+def percentiles(samples):
+    ordered = sorted(samples)
+    return [
+        round(ordered[math.ceil(len(ordered) * quantile) - 1] / 1000, 2)
+        for quantile in (0.50, 0.99)
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--master", required=True)
+    parser.add_argument("--master-pid", type=int, required=True)
+    parser.add_argument("--samples", type=int, default=100)
+    parser.add_argument("--rounds", type=int, default=3)
+    args = parser.parse_args()
+    if not 1 <= args.samples <= 200 or args.rounds < 1:
+        parser.error("samples must be 1..200 and rounds positive")
+    ctx = multiprocessing.get_context("spawn")
+    prefix = uuid.uuid4().hex
+    store = connect(args.master, 512 << 20)
+    workers = []
+    try:
+        for segment in (512 << 20, 0):
+            parent, child = ctx.Pipe()
+            process = ctx.Process(target=worker, args=(args.master, segment, child))
+            process.start()
+            child.close()
+            workers.append((process, parent))
+            assert receive(parent) == "ready"
+        reader = workers[-1][1]
+        pids = [args.master_pid, os.getpid(), *(proc.pid for proc, _ in workers)]
+        config = _store.ReplicateConfig()
+        config.replica_num = 2
+        values = [bytes(65536), payload("entropy", 65536)]
+        keys = [prefix + "mixed0", prefix + "mixed1"]
+        assert store.put_kv_batch(keys, values, "qat", config) == 0
+        reader.send(("mixed", keys, values))
+        assert receive(reader)
+        frames = [store.get(store.kv_storage_key(key)) for key in keys]
+        assert frames[0][16] == 1 and frames[1][16] == 0
+        bad = prefix + "truncated"
+        assert store.put(store.kv_storage_key(bad), frames[0][:-1], config) == 0
+        reader.send(("truncated", bad))
+        assert receive(reader)
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(
+            "round shape bytes mode rf replica_bytes put_p50_us put_p99_us get_p50_us get_p99_us put_MiBs get_MiBs put_cpu_s get_cpu_s comp_done decomp_done".split()
+        )
+        modes = ["raw", "cpu", "qat"]
+        for run in range(args.rounds):
+            for shape in ("bf16", "fp16", "entropy"):
+                for size in (32768, 65536, 262144, 1048576):
+                    value = payload(shape, size)
+                    for mode in modes[run % 3 :] + modes[: run % 3]:
+                        keys = [
+                            f"{prefix}:{run}:{shape}:{size}:{mode}:{index}"
+                            for index in range(args.samples + 5)
+                        ]
+                        put = (
+                            (lambda key: store.put(key, value, config))
+                            if mode == "raw"
+                            else (lambda key: store.put_kv(key, value, mode, config))
+                        )
+                        for key in keys[:5]:
+                            assert put(key) == 0
+                        reader.send(("read", keys[:5], value, mode, pids, False))
+                        receive(reader)
+                        count = completions()[0] if mode == "qat" else 0
+                        before = cpu_seconds(pids)
+                        puts = []
+                        for result, duration in timed(keys[5:], put):
+                            assert result == 0
+                            puts.append(duration)
+                        put_cpu = cpu_seconds(pids) - before
+                        done = completions()[0] - count if mode == "qat" else 0
+                        reader.send(("read", keys[5:], value, mode, pids, True))
+                        gets, get_cpu, inflated = receive(reader)
+                        physical = (
+                            keys
+                            if mode == "raw"
+                            else [store.kv_storage_key(key) for key in keys]
+                        )
+                        descs = store.batch_get_replica_desc(physical)
+                        sizes = set()
+                        for key in physical:
+                            buffers = [
+                                desc.get_memory_descriptor().buffer_descriptor
+                                for desc in descs[key]
+                            ]
+                            assert (
+                                len(buffers)
+                                == len({buf.transport_endpoint for buf in buffers})
+                                == 2
+                            )
+                            sizes.add(sum(buf.size for buf in buffers))
+                        assert len(sizes) == 1
+                        if mode == "qat":
+                            chunks = math.ceil(size / 32768)
+                            frame = store.get(physical[0])
+                            assert done == args.samples * chunks
+                            assert inflated == args.samples * sum(
+                                frame[16 : 16 + 5 * chunks : 5]
+                            )
+                        throughput = [
+                            round(size * len(times) * 1e9 / sum(times) / (1 << 20), 2)
+                            for times in (puts, gets)
+                        ]
+                        writer.writerow(
+                            [
+                                run,
+                                shape,
+                                size,
+                                mode,
+                                2,
+                                sizes.pop(),
+                                *percentiles(puts),
+                                *percentiles(gets),
+                                *throughput,
+                                round(put_cpu, 3),
+                                round(get_cpu, 3),
+                                done,
+                                inflated,
+                            ]
+                        )
+                        sys.stdout.flush()
+                        for key in physical:
+                            assert store.remove(key, True) == 0
+    finally:
+        for process, pipe in reversed(workers):
+            if process.is_alive():
+                pipe.send(None)
+            process.join(8)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+            pipe.close()
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

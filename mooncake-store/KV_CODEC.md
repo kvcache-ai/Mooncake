@@ -79,6 +79,10 @@ store.remove(store.kv_storage_key("a"))
 `get_kv` returns `None` when no object is returned. Malformed records raise,
 including inside a batch.
 
+Both `put_kv` and `put_kv_batch` accept the optional `config` argument used
+by `put`. For example, pass a `ReplicateConfig` with `replica_num = 2` to
+request two replicas of the encoded record.
+
 ## Tests
 
 `ctest -R store_kv_codec_test` runs one vector shared by zlib and QAT: mixed raw
@@ -86,3 +90,6 @@ and deflate chunks, a high-entropy object that must stay raw, an empty object,
 every truncation length, trailing bytes, an inflate that exceeds the declared
 logical length, corrupted payload, unknown codec id and unknown chunk kind. On a
 QAT host, run the executable with `--qat` for QAT-to-zlib and zlib-to-QAT.
+If the driver assigns DC instances under a different process section, set
+`MC_QAT_PROCESS_SECTION` to its name before starting the process. The default
+is `SHIM`; for example, the Intel UIO setup tested here uses `SSL`.

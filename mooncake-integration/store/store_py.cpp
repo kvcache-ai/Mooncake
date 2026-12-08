@@ -3151,15 +3151,16 @@ NB_MODULE(_store, m) {
         .def(
             "put_kv",
             [](MooncakeStorePyWrapper &self, const std::string &key,
-               py::handle value, const std::string &backend) {
+               py::handle value, const std::string &backend,
+               const ReplicateConfig &config) {
                 if (!self.is_client_initialized())
                     throw std::runtime_error("Store not initialized");
                 auto frame = encode_kv(value, kv_backend(backend));
                 py::gil_scoped_release release;
-                return self.store_->put(kv_storage_key(key), frame,
-                                        ReplicateConfig{});
+                return self.store_->put(kv_storage_key(key), frame, config);
             },
-            py::arg("key"), py::arg("value"), py::arg("backend"))
+            py::arg("key"), py::arg("value"), py::arg("backend"),
+            py::arg("config") = ReplicateConfig{})
         .def(
             "get_kv",
             [](MooncakeStorePyWrapper &self, const std::string &key,
@@ -3178,7 +3179,7 @@ NB_MODULE(_store, m) {
             "put_kv_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
                const std::vector<py::object> &values,
-               const std::string &backend) {
+               const std::string &backend, const ReplicateConfig &config) {
                 if (!self.is_client_initialized())
                     throw std::runtime_error("Store not initialized");
                 auto engine = kv_backend(backend);
@@ -3192,9 +3193,10 @@ NB_MODULE(_store, m) {
                 std::vector<std::span<const char>> slices;
                 for (const auto &frame : frames) slices.emplace_back(frame);
                 py::gil_scoped_release release;
-                return self.store_->put_batch(keys, slices, ReplicateConfig{});
+                return self.store_->put_batch(keys, slices, config);
             },
-            py::arg("keys"), py::arg("values"), py::arg("backend"))
+            py::arg("keys"), py::arg("values"), py::arg("backend"),
+            py::arg("config") = ReplicateConfig{})
         .def(
             "get_kv_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,

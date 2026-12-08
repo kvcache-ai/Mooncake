@@ -1,6 +1,7 @@
 #include "kv_block_codec.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -39,7 +40,9 @@ struct Session {
     std::mutex mutex;
 
     void Init() {
-        Check(icp_sal_userStartMultiProcess("SHIM", CPA_FALSE),
+        const char* section = std::getenv("MC_QAT_PROCESS_SECTION");
+        Check(icp_sal_userStartMultiProcess(
+                  section && *section ? section : "SHIM", CPA_FALSE),
               "QAT service unavailable");
         service = true;
         Check(cpaDcGetInstances(1, &instance), "no QAT DC instance");
@@ -54,7 +57,16 @@ struct Session {
         CpaDcSessionSetupData setup{};
         setup.compLevel = CPA_DC_L1;
         setup.compType = CPA_DC_DEFLATE;
-        setup.huffType = CPA_DC_HT_STATIC;
+        CpaDcInstanceCapabilities caps{};
+        Check(cpaDcQueryCapabilities(instance, &caps),
+              "QAT capability query failed");
+        Cpa16U intermediate_count{};
+        if (caps.dynamicHuffman && caps.dynamicHuffmanBufferReq)
+            Check(cpaDcGetNumIntermediateBuffers(instance, &intermediate_count),
+                  "QAT intermediate buffer query failed");
+        setup.huffType = caps.dynamicHuffman && intermediate_count == 0
+                             ? CPA_DC_HT_FULL_DYNAMIC
+                             : CPA_DC_HT_STATIC;
         setup.sessDirection = CPA_DC_DIR_COMBINED;
         setup.sessState = CPA_DC_STATELESS;
         setup.checksum = CPA_DC_CRC32;
