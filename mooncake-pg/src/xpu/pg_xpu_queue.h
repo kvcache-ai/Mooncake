@@ -13,8 +13,8 @@ namespace mooncake {
 
 // The queue behind a stream: the queue itself, or the current device's
 // default queue for a null stream. The queue is remembered so that
-// cudaDeviceSynchronize and cudaFree can wait for it.
-sycl::queue& pgXpuQueue(cudaStream_t stream);
+// xpuDeviceSynchronize and xpuFree can wait for it.
+sycl::queue& pgXpuQueue(xpuStream_t stream);
 
 // Stops the process when a submission in the worker path fails. putTaskCuda
 // has no error path, so a reduction that never ran would otherwise complete

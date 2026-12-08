@@ -29,12 +29,12 @@ struct XpuRuntime {
     std::vector<std::unique_ptr<sycl::queue>> default_queues;
 
     std::mutex mu;  // guards seen_queues
-    // Every queue a call has used, per device, so cudaDeviceSynchronize and
-    // cudaFree can wait for work this runtime submitted to them. The set
+    // Every queue a call has used, per device, so xpuDeviceSynchronize and
+    // xpuFree can wait for work this runtime submitted to them. The set
     // holds copies, which share the queue, so a queue stays valid here after
     // its owner destroys it, as an external stream's owner may. PyTorch's XPU
     // stream pool keeps its queues for the life of the process; queues this
-    // runtime creates leave the set in cudaStreamDestroy.
+    // runtime creates leave the set in xpuStreamDestroy.
     std::vector<std::unordered_set<sycl::queue>> seen_queues;
 
     XpuRuntime(std::vector<sycl::device> devs, sycl::context ctx)
@@ -195,16 +195,16 @@ XpuRuntime* runtimeOrNull() {
 }
 
 thread_local int current_device = 0;
-thread_local cudaError_t last_error = cudaSuccess;
+thread_local xpuError_t last_error = xpuSuccess;
 
-cudaError_t fail(cudaError_t error) {
+xpuError_t fail(xpuError_t error) {
     last_error = error;
     return error;
 }
 
-cudaError_t failWith(const char* call, const std::exception& e) {
+xpuError_t failWith(const char* call, const std::exception& e) {
     LOG(WARNING) << "Mooncake PG (XPU): " << call << " failed: " << e.what();
-    return fail(cudaErrorUnknown);
+    return fail(xpuErrorUnknown);
 }
 
 int deviceIndexOf(const XpuRuntime& rt, const sycl::device& device) {
@@ -252,14 +252,14 @@ void waitDevice(XpuRuntime& rt, int device) {
 
 }  // namespace
 
-sycl::queue& pgXpuQueue(cudaStream_t stream) {
+sycl::queue& pgXpuQueue(xpuStream_t stream) {
     XpuRuntime* rt = runtimeOrNull();
     if (stream) {
         auto* queue = reinterpret_cast<sycl::queue*>(stream);
         if (rt) rememberQueue(*rt, queue);
         return *queue;
     }
-    // Callers check cudaGetDeviceCount first, so a runtime exists here.
+    // Callers check xpuGetDeviceCount first, so a runtime exists here.
     return *rt->default_queues[current_device];
 }
 
@@ -275,202 +275,202 @@ using mooncake::fail;
 using mooncake::failWith;
 using mooncake::runtimeOrNull;
 
-const char* cudaGetErrorString(cudaError_t error) {
+const char* xpuGetErrorString(xpuError_t error) {
     switch (error) {
-        case cudaSuccess:
+        case xpuSuccess:
             return "no error";
-        case cudaErrorInvalidValue:
+        case xpuErrorInvalidValue:
             return "invalid argument";
-        case cudaErrorMemoryAllocation:
+        case xpuErrorMemoryAllocation:
             return "out of memory";
-        case cudaErrorNoDevice:
+        case xpuErrorNoDevice:
             return "no Intel XPU device is available";
-        case cudaErrorInvalidDevice:
+        case xpuErrorInvalidDevice:
             return "invalid device ordinal";
-        case cudaErrorNotReady:
+        case xpuErrorNotReady:
             return "device not ready";
-        case cudaErrorNotSupported:
+        case xpuErrorNotSupported:
             return "operation not supported on Intel XPU";
         default:
             return "SYCL error (see the log)";
     }
 }
 
-cudaError_t cudaGetLastError() {
-    const cudaError_t error = mooncake::last_error;
-    mooncake::last_error = cudaSuccess;
+xpuError_t xpuGetLastError() {
+    const xpuError_t error = mooncake::last_error;
+    mooncake::last_error = xpuSuccess;
     return error;
 }
 
-cudaError_t cudaGetDeviceCount(int* count) {
-    if (!count) return fail(cudaErrorInvalidValue);
+xpuError_t xpuGetDeviceCount(int* count) {
+    if (!count) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
     *count = rt ? static_cast<int>(rt->devices.size()) : 0;
-    return *count > 0 ? cudaSuccess : fail(cudaErrorNoDevice);
+    return *count > 0 ? xpuSuccess : fail(xpuErrorNoDevice);
 }
 
-cudaError_t cudaGetDevice(int* device) {
-    if (!device) return fail(cudaErrorInvalidValue);
+xpuError_t xpuGetDevice(int* device) {
+    if (!device) return fail(xpuErrorInvalidValue);
     *device = mooncake::current_device;
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaSetDevice(int device) {
+xpuError_t xpuSetDevice(int device) {
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     if (device < 0 || device >= static_cast<int>(rt->devices.size())) {
-        return fail(cudaErrorInvalidDevice);
+        return fail(xpuErrorInvalidDevice);
     }
     mooncake::current_device = device;
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaDeviceSynchronize() {
+xpuError_t xpuDeviceSynchronize() {
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     try {
         mooncake::waitDevice(*rt, mooncake::current_device);
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaDeviceSynchronize", e);
+        return failWith("xpuDeviceSynchronize", e);
     }
 }
 
-cudaError_t cudaMalloc(void** ptr, size_t size) {
-    if (!ptr) return fail(cudaErrorInvalidValue);
+xpuError_t xpuMalloc(void** ptr, size_t size) {
+    if (!ptr) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     try {
         *ptr = sycl::malloc_device(size, rt->devices[mooncake::current_device],
                                    rt->context);
     } catch (const std::exception& e) {
-        return failWith("cudaMalloc", e);
+        return failWith("xpuMalloc", e);
     }
-    return *ptr ? cudaSuccess : fail(cudaErrorMemoryAllocation);
+    return *ptr ? xpuSuccess : fail(xpuErrorMemoryAllocation);
 }
 
-cudaError_t cudaFree(void* ptr) {
-    if (!ptr) return cudaSuccess;
+xpuError_t xpuFree(void* ptr) {
+    if (!ptr) return xpuSuccess;
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     try {
         const int device = mooncake::deviceIndexOf(
             *rt, sycl::get_pointer_device(ptr, rt->context));
         if (device >= 0) mooncake::waitDevice(*rt, device);
         sycl::free(ptr, rt->context);
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaFree", e);
+        return failWith("xpuFree", e);
     }
 }
 
-cudaError_t cudaHostAlloc(void** ptr, size_t size, unsigned int /*flags*/) {
-    if (!ptr) return fail(cudaErrorInvalidValue);
+xpuError_t xpuHostAlloc(void** ptr, size_t size, unsigned int /*flags*/) {
+    if (!ptr) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     try {
         *ptr = sycl::malloc_host(size, rt->context);
     } catch (const std::exception& e) {
-        return failWith("cudaHostAlloc", e);
+        return failWith("xpuHostAlloc", e);
     }
-    return *ptr ? cudaSuccess : fail(cudaErrorMemoryAllocation);
+    return *ptr ? xpuSuccess : fail(xpuErrorMemoryAllocation);
 }
 
-cudaError_t cudaHostGetDevicePointer(void** device_ptr, void* host_ptr,
-                                     unsigned int /*flags*/) {
-    if (!device_ptr || !host_ptr) return fail(cudaErrorInvalidValue);
+xpuError_t xpuHostGetDevicePointer(void** device_ptr, void* host_ptr,
+                                   unsigned int /*flags*/) {
+    if (!device_ptr || !host_ptr) return fail(xpuErrorInvalidValue);
     *device_ptr = host_ptr;
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaFreeHost(void* ptr) {
-    if (!ptr) return cudaSuccess;
+xpuError_t xpuFreeHost(void* ptr) {
+    if (!ptr) return xpuSuccess;
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     try {
         mooncake::waitDevice(*rt, mooncake::current_device);
         sycl::free(ptr, rt->context);
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaFreeHost", e);
+        return failWith("xpuFreeHost", e);
     }
 }
 
-cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count,
-                            cudaMemcpyKind /*kind*/, cudaStream_t stream) {
-    if (count == 0) return cudaSuccess;
-    if (!dst || !src) return fail(cudaErrorInvalidValue);
-    if (!runtimeOrNull()) return fail(cudaErrorNoDevice);
+xpuError_t xpuMemcpyAsync(void* dst, const void* src, size_t count,
+                          xpuMemcpyKind /*kind*/, xpuStream_t stream) {
+    if (count == 0) return xpuSuccess;
+    if (!dst || !src) return fail(xpuErrorInvalidValue);
+    if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
     try {
         mooncake::copyOnStream(mooncake::pgXpuQueue(stream), dst, src, count);
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaMemcpyAsync", e);
+        return failWith("xpuMemcpyAsync", e);
     }
 }
 
-cudaError_t cudaMemsetAsync(void* ptr, int value, size_t count,
-                            cudaStream_t stream) {
-    if (count == 0) return cudaSuccess;
-    if (!ptr) return fail(cudaErrorInvalidValue);
-    if (!runtimeOrNull()) return fail(cudaErrorNoDevice);
+xpuError_t xpuMemsetAsync(void* ptr, int value, size_t count,
+                          xpuStream_t stream) {
+    if (count == 0) return xpuSuccess;
+    if (!ptr) return fail(xpuErrorInvalidValue);
+    if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
     try {
         mooncake::fillOnStream(mooncake::pgXpuQueue(stream), ptr, value, count);
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaMemsetAsync", e);
+        return failWith("xpuMemsetAsync", e);
     }
 }
 
-cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream,
-                                      unsigned int /*flags*/) {
-    if (!stream) return fail(cudaErrorInvalidValue);
+xpuError_t xpuStreamCreateWithFlags(xpuStream_t* stream,
+                                    unsigned int /*flags*/) {
+    if (!stream) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
-    if (!rt) return fail(cudaErrorNoDevice);
+    if (!rt) return fail(xpuErrorNoDevice);
     try {
         // SYCL queues never synchronize with each other implicitly, which is
-        // what cudaStreamNonBlocking asks for.
+        // what xpuStreamNonBlocking asks for.
         auto queue = std::make_unique<sycl::queue>(
             rt->context, rt->devices[mooncake::current_device],
             sycl::property::queue::in_order{});
         mooncake::rememberQueue(*rt, queue.get());
-        // Released by cudaStreamDestroy.
-        *stream = reinterpret_cast<cudaStream_t>(queue.release());
-        return cudaSuccess;
+        // Released by xpuStreamDestroy.
+        *stream = reinterpret_cast<xpuStream_t>(queue.release());
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaStreamCreateWithFlags", e);
+        return failWith("xpuStreamCreateWithFlags", e);
     }
 }
 
-cudaError_t cudaStreamDestroy(cudaStream_t stream) {
-    if (!stream) return fail(cudaErrorInvalidValue);
+xpuError_t xpuStreamDestroy(xpuStream_t stream) {
+    if (!stream) return fail(xpuErrorInvalidValue);
     auto* rt = runtimeOrNull();
     std::unique_ptr<sycl::queue> queue(reinterpret_cast<sycl::queue*>(stream));
     try {
         queue->wait_and_throw();
     } catch (const std::exception& e) {
         if (rt) mooncake::forgetQueue(*rt, queue.get());
-        return failWith("cudaStreamDestroy", e);
+        return failWith("xpuStreamDestroy", e);
     }
     if (rt) mooncake::forgetQueue(*rt, queue.get());
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
-    if (!runtimeOrNull()) return fail(cudaErrorNoDevice);
+xpuError_t xpuStreamSynchronize(xpuStream_t stream) {
+    if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
     try {
         mooncake::pgXpuQueue(stream).wait_and_throw();
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaStreamSynchronize", e);
+        return failWith("xpuStreamSynchronize", e);
     }
 }
 
-cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event,
-                                unsigned int /*flags*/) {
-    if (!event) return fail(cudaErrorInvalidValue);
-    if (!event->recorded) return cudaSuccess;
-    if (!runtimeOrNull()) return fail(cudaErrorNoDevice);
+xpuError_t xpuStreamWaitEvent(xpuStream_t stream, xpuEvent_t event,
+                              unsigned int /*flags*/) {
+    if (!event) return fail(xpuErrorInvalidValue);
+    if (!event->recorded) return xpuSuccess;
+    if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
     try {
         // Not a barrier with a wait list: submitting one blocks the caller
         // until the event's command is enqueued, and a command behind a host
@@ -479,67 +479,66 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t event,
         sycl::event waited = event->event;
         mooncake::pgXpuQueue(stream).submit(
             [&](sycl::handler& cgh) { cgh.depends_on(waited); });
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaStreamWaitEvent", e);
+        return failWith("xpuStreamWaitEvent", e);
     }
 }
 
-cudaError_t cudaStreamIsCapturing(cudaStream_t stream,
-                                  cudaStreamCaptureStatus* status) {
-    if (!status) return fail(cudaErrorInvalidValue);
-    if (!runtimeOrNull()) return fail(cudaErrorNoDevice);
-    *status = cudaStreamCaptureStatusNone;
+xpuError_t xpuStreamIsCapturing(xpuStream_t stream,
+                                xpuStreamCaptureStatus* status) {
+    if (!status) return fail(xpuErrorInvalidValue);
+    if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
+    *status = xpuStreamCaptureStatusNone;
 #ifdef SYCL_EXT_ONEAPI_GRAPH
     namespace exp = sycl::ext::oneapi::experimental;
     if (mooncake::pgXpuQueue(stream).ext_oneapi_get_state() ==
         exp::queue_state::recording) {
-        *status = cudaStreamCaptureStatusActive;
+        *status = xpuStreamCaptureStatusActive;
     }
 #else
     (void)stream;
 #endif
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaEventCreateWithFlags(cudaEvent_t* event,
-                                     unsigned int /*flags*/) {
-    if (!event) return fail(cudaErrorInvalidValue);
-    // Released by cudaEventDestroy.
+xpuError_t xpuEventCreateWithFlags(xpuEvent_t* event, unsigned int /*flags*/) {
+    if (!event) return fail(xpuErrorInvalidValue);
+    // Released by xpuEventDestroy.
     *event = std::make_unique<MooncakePgXpuEvent>().release();
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaEventDestroy(cudaEvent_t event) {
-    if (!event) return fail(cudaErrorInvalidValue);
+xpuError_t xpuEventDestroy(xpuEvent_t event) {
+    if (!event) return fail(xpuErrorInvalidValue);
     std::unique_ptr<MooncakePgXpuEvent> owned(event);
-    return cudaSuccess;
+    return xpuSuccess;
 }
 
-cudaError_t cudaEventRecord(cudaEvent_t event, cudaStream_t stream) {
-    if (!event) return fail(cudaErrorInvalidValue);
-    if (!runtimeOrNull()) return fail(cudaErrorNoDevice);
+xpuError_t xpuEventRecord(xpuEvent_t event, xpuStream_t stream) {
+    if (!event) return fail(xpuErrorInvalidValue);
+    if (!runtimeOrNull()) return fail(xpuErrorNoDevice);
     try {
         // On an in-order queue a barrier completes when all earlier work does.
         event->event = mooncake::pgXpuQueue(stream).ext_oneapi_submit_barrier();
         event->recorded = true;
-        return cudaSuccess;
+        return xpuSuccess;
     } catch (const std::exception& e) {
-        return failWith("cudaEventRecord", e);
+        return failWith("xpuEventRecord", e);
     }
 }
 
-cudaError_t cudaEventQuery(cudaEvent_t event) {
-    if (!event) return fail(cudaErrorInvalidValue);
-    if (!event->recorded) return cudaSuccess;
+xpuError_t xpuEventQuery(xpuEvent_t event) {
+    if (!event) return fail(xpuErrorInvalidValue);
+    if (!event->recorded) return xpuSuccess;
     try {
         const auto status =
             event->event
                 .get_info<sycl::info::event::command_execution_status>();
         return status == sycl::info::event_command_status::complete
-                   ? cudaSuccess
-                   : cudaErrorNotReady;
+                   ? xpuSuccess
+                   : xpuErrorNotReady;
     } catch (const std::exception& e) {
-        return failWith("cudaEventQuery", e);
+        return failWith("xpuEventQuery", e);
     }
 }

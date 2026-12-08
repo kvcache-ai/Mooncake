@@ -159,7 +159,7 @@ void readDone(uint32_t* halfReads) {
 template <typename scalar_t>
 void launchReduce(scalar_t* dst, const scalar_t* src, size_t numElements,
                   size_t numRanks, int op, bool* activeRanks,
-                  cudaStream_t stream) {
+                  xpuStream_t stream) {
     // BFloat16 accumulates in float, like the MUSA kernel; every other type
     // keeps its own precision.
     constexpr bool kIsBf16 =
@@ -232,7 +232,7 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
                              bool resetFailedRanksHint, void* meta,
                              bool* activeRanks, int32_t* activeRanksMirror,
                              size_t activeRanksCount, Task* tasks,
-                             size_t taskId, cudaStream_t stream) {
+                             size_t taskId, xpuStream_t stream) {
     Task* task = tasks + taskId;
     try {
         sycl::queue& queue = pgXpuQueue(stream);
@@ -257,7 +257,7 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
     }
 }
 
-void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream) {
+void launchReadDoneKernel(uint32_t* halfReads, xpuStream_t stream) {
     try {
         pgXpuQueue(stream).single_task<ReadDoneKernel>(
             [=] { readDone(halfReads); });
@@ -266,12 +266,12 @@ void launchReadDoneKernel(uint32_t* halfReads, cudaStream_t stream) {
     }
 }
 
-#define DEF_LAUNCH_REDUCE(scalar_t, suffix)                                \
-    void launchReduceKernel_##suffix(                                      \
-        scalar_t* dst, const scalar_t* src, size_t numElements,            \
-        size_t numRanks, int op, bool* activeRanks, cudaStream_t stream) { \
-        launchReduce(dst, src, numElements, numRanks, op, activeRanks,     \
-                     stream);                                              \
+#define DEF_LAUNCH_REDUCE(scalar_t, suffix)                               \
+    void launchReduceKernel_##suffix(                                     \
+        scalar_t* dst, const scalar_t* src, size_t numElements,           \
+        size_t numRanks, int op, bool* activeRanks, xpuStream_t stream) { \
+        launchReduce(dst, src, numElements, numRanks, op, activeRanks,    \
+                     stream);                                             \
     }
 
 DEF_LAUNCH_REDUCE(uint8_t, uint8)
@@ -287,7 +287,7 @@ DEF_LAUNCH_REDUCE(bool, bool)
 
 void launchReduceKernel_bf16(void* dst, const void* src, size_t numElements,
                              size_t numRanks, int op, bool* activeRanks,
-                             cudaStream_t stream) {
+                             xpuStream_t stream) {
     using bf16 = sycl::ext::oneapi::bfloat16;
     launchReduce(static_cast<bf16*>(dst), static_cast<const bf16*>(src),
                  numElements, numRanks, op, activeRanks, stream);
@@ -299,7 +299,7 @@ void preloadReduceKernels() {
     // launches put the programs in the SYCL runtime's cache for this context
     // and device.
     // The launches go to the current device's default queue, and only that
-    // queue is waited for: cudaFreeHost would wait for every queue of the
+    // queue is waited for: xpuFreeHost would wait for every queue of the
     // device, including the gates of other groups' collectives.
     sycl::queue& queue = pgXpuQueue(nullptr);
     void* scratch = nullptr;
