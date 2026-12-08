@@ -48,7 +48,9 @@ recognized `alixpu_peermem`: they used FABRIC handles, not RDMA. With
 alone returned `-100` before any RDMA transfer started. An independent verbs
 probe confirmed that the driver could not export a DMA-BUF FD but that
 `ibv_reg_mr` could register the original allocation with `alixpu_peermem`
-loaded. The application did not need to allocate a second buffer.
+loaded. The application did not need to allocate a second buffer. TENT uses
+this additional provider when DMA-BUF is unavailable; loading it does not
+override a working DMA-BUF path or change NVIDIA peer-memory preferences.
 
 With module detection fixed, the native TENT test left `WITH_NVIDIA_PEERMEM`
 unset, enabled both transports, and disabled retries. With no transport hint,

@@ -289,7 +289,8 @@ static bool isGpuDirectRdmaSupported(std::shared_ptr<Config> conf) {
 #ifdef USE_CUDA
     // Without DMA-BUF verbs, CUDA device memory needs the same peer-memory
     // path that RdmaContext::registerMemReg uses for this buffer.
-    if (platform_type == "cuda") return useCudaPeerMemoryModule();
+    if (platform_type == "cuda")
+        return useCudaPeerMemoryModule(/*dmabuf_unavailable=*/true);
 #endif
     // Detect vendor GPUDirect/peer-memory drivers from /proc/modules.
     // NVIDIA: nvidia_peermem. AMD: peermem is built into amdgpu (linked with
