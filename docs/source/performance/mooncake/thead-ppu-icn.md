@@ -67,3 +67,28 @@ unchanged, and the NIC counters rose in the expected directions. This tests
 route selection before submission, not recovery from a link failure during a
 transfer. See the
 [native MNNVL routing rules](../../design/transfer-engine/transport/mnnvl_transport.md).
+
+## Does peer-memory detection change transfer performance?
+
+On the same ZW-M890P pair, six alternating trials compared the selector-only
+build (`00cb4ca`) with the build that also recognizes the PPU peer-memory
+module (`e78fac0`). Median `tebench` throughput for 64 MiB requests (batch
+size 1; 3 seconds after a 500 ms warm-up) was:
+
+| Transport | Threads (read / write) | Read, before → after (GB/s) | Write, before → after (GB/s) |
+| --- | ---: | ---: | ---: |
+| MNNVL over ICN | 32 / 4 | 385.74 → 385.74 | 383.41 → 384.69 |
+| RDMA | 4 / 4 | 42.02 → 42.17 | 42.05 → 42.20 |
+
+The baseline RDMA run needed `WITH_NVIDIA_PEERMEM=1`; the fixed build used
+its default. Registering a 16 MiB VMM buffer at the initiator took 180.33 µs
+and 181.20 µs respectively (median). The table measures steady-state throughput,
+not switching time: the paired RDMA write rates varied from 9.5% lower to
+4.1% higher.
+
+The native C API test separately verified read data at the initiator and
+write data at the target, including guard bytes: all 60 checks passed. The
+stock `tebench` 64 KiB RDMA write/readback check reported mismatches on both
+builds. Synchronizing the benchmark's `cudaMemset` before the next transfer
+made that check pass on both. No such synchronization was added to TENT or
+used in the timed runs.
