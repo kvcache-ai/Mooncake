@@ -19,23 +19,30 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
-#include <list>
 #include <memory>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 namespace mooncake {
 namespace tent {
 
 class SlabBase {
-   private:
+   public:
     struct SharedState {
         std::mutex mutex;
-        std::list<void *> free_list;
+        std::vector<void *> free_list;
+        std::vector<void *> alloc_list;
         std::atomic<bool> alive{true};
+
+        ~SharedState() {
+            for (auto entry : alloc_list) free(entry);
+            alloc_list.clear();
+            free_list.clear();
+        }
     };
 
-   public:
-    SlabBase(size_t block_size);
+    explicit SlabBase(size_t block_size);
 
     ~SlabBase();
 
@@ -48,25 +55,32 @@ class SlabBase {
 
     // constexpr so ODR-use (for example gtest binding a const reference) does
     // not need an out-of-line definition.
-    static constexpr size_t kMaxFreeListSizeInThread = 128;
-    static constexpr size_t kAllocateBatchSize = 128;
+    static constexpr size_t kMaxFreeListSizeInThread = 4096;
+    static constexpr size_t kTransferBatchSize = kMaxFreeListSizeInThread / 2;
+    static constexpr size_t kAllocateBatchSize = 512;
+    static_assert((kMaxFreeListSizeInThread & (kMaxFreeListSizeInThread - 1)) ==
+                      0,
+                  "kMaxFreeListSizeInThread must be a power of two");
 
     struct ThreadLocal {
        public:
-        ThreadLocal() = default;
+        ThreadLocal(uint64_t gen, std::weak_ptr<SharedState> owner)
+            : generation(gen), owner_(std::move(owner)) {}
         ThreadLocal(const ThreadLocal &) = delete;
         ThreadLocal &operator=(const ThreadLocal &) = delete;
 
-        // noexcept: push_back allocates a list node and can throw. Unreturned
-        // blocks remain in alloc_list_ and are freed with the owning SlabBase.
+        // noexcept: reserve/push_back can throw. Unreturned blocks remain in
+        // state->alloc_list and are freed with the owning SharedState.
         ~ThreadLocal() noexcept {
-            if (empty() || !state) return;
+            if (count == 0) return;
+            auto state = owner_.lock();
+            if (!state) return;
             try {
-                std::lock_guard<std::mutex> lock(state->mutex);
+                std::lock_guard<std::mutex> global_lock(state->mutex);
                 if (!state->alive.load(std::memory_order_acquire)) return;
-                while (!empty()) {
-                    void *item = nullptr;
-                    dequeue(item);
+                state->free_list.reserve(state->free_list.size() + count);
+                void *item = nullptr;
+                while (dequeue(item)) {
                     state->free_list.push_back(item);
                 }
             } catch (...) {
@@ -76,7 +90,7 @@ class SlabBase {
         bool enqueue(void *item) {
             if (full()) return false;
             buffer[tail] = item;
-            tail = (tail + 1) % kMaxFreeListSizeInThread;
+            tail = (tail + 1) & kMask;
             ++count;
             return true;
         }
@@ -84,7 +98,7 @@ class SlabBase {
         bool dequeue(void *&item) {
             if (empty()) return false;
             item = buffer[head];
-            head = (head + 1) % kMaxFreeListSizeInThread;
+            head = (head + 1) & kMask;
             --count;
             return true;
         }
@@ -92,50 +106,58 @@ class SlabBase {
         bool empty() const { return count == 0; }
         bool full() const { return count == kMaxFreeListSizeInThread; }
         size_t size() const { return count; }
+        bool expired() const { return owner_.expired(); }
 
-        std::shared_ptr<SharedState> state;
+        const uint64_t generation;
 
        private:
+        static constexpr size_t kMask = kMaxFreeListSizeInThread - 1;
+        std::weak_ptr<SharedState> owner_;
         std::array<void *, kMaxFreeListSizeInThread> buffer;
-        int head = 0, tail = 0, count = 0;
+        size_t head = 0, tail = 0, count = 0;
     };
 
    private:
     ThreadLocal &getThreadLocal();
+    ThreadLocal &getThreadLocalSlow();
 
     const size_t block_size_;
-    uint64_t slab_index_;
+    size_t slab_index_;
+    uint64_t generation_;
     std::shared_ptr<SharedState> state_;
-    std::list<void *> alloc_list_;
 };
 
 template <class T>
 class Slab {
    public:
     static Slab &Get() {
-        static Slab<T> g_slice;
-        return g_slice;
+        static Slab<T> instance;
+        return instance;
     }
 
    public:
     Slab() : base(sizeof(T)) {}
 
-    virtual ~Slab() {}
+    ~Slab() = default;
 
-    T *allocate() {
-        auto ptr = (T *)base.allocate();
-        if (ptr) new (ptr) T();
-        return ptr;
+    template <typename... Args>
+    T *allocate(Args &&...args) {
+        void *memory = base.allocate();
+        if (!memory) return nullptr;
+        return new (memory) T(std::forward<Args>(args)...);
     }
 
     void deallocate(T *object) {
-        object->~T();
-        return base.deallocate(object);
+        if (object) {
+            object->~T();
+            base.deallocate(object);
+        }
     }
 
    private:
     SlabBase base;
 };
+
 }  // namespace tent
 }  // namespace mooncake
 

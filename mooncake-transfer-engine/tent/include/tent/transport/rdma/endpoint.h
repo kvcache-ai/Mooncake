@@ -47,18 +47,38 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     struct BoundedSliceQueue {
         size_t head, tail, capacity, count;
         std::vector<RdmaSlice*> entries;
-        std::unordered_set<RdmaSlice*> slice_set;
+        // Fixed-capacity open-addressed set (load <= 0.5, zero per-op malloc,
+        // no shared mutable state on RdmaSlice so multi-queue retries are
+        // safe).
+        std::vector<RdmaSlice*> hash_slots;
+        size_t hash_mask;
+
+        static size_t computeHashCapacity(size_t max_items) {
+            size_t cap = 16;
+            while (cap < max_items * 2) cap <<= 1;
+            return cap;
+        }
+
+        static size_t hashPtr(const RdmaSlice* p) noexcept {
+            uint64_t x = reinterpret_cast<uintptr_t>(p);
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdULL;
+            x ^= x >> 33;
+            return static_cast<size_t>(x);
+        }
 
         BoundedSliceQueue(size_t num_wr)
             : head(0),
               tail(0),
               capacity(num_wr * 2),
               count(0),
-              entries(capacity) {
+              entries(capacity),
+              hash_slots(computeHashCapacity(capacity), nullptr),
+              hash_mask(hash_slots.size() - 1) {
             assert(capacity > 0);
         }
 
-        ~BoundedSliceQueue() {}
+        ~BoundedSliceQueue() = default;
 
         bool empty() const { return count == 0; }
 
@@ -68,7 +88,14 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
             if (count == capacity) throw std::runtime_error("queue overflow");
             entries[tail] = slice;
             tail = (tail + 1) % capacity;
-            slice_set.insert(slice);
+            if (slice) {
+                size_t idx = hashPtr(slice) & hash_mask;
+                while (RdmaSlice* cur = hash_slots[idx]) {
+                    if (cur == slice) break;
+                    idx = (idx + 1) & hash_mask;
+                }
+                hash_slots[idx] = slice;
+            }
             count++;
         }
 
@@ -81,12 +108,42 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
             if (count == 0) return nullptr;
             RdmaSlice* cur = entries[head];
             head = (head + 1) % capacity;
-            slice_set.erase(cur);
+            if (cur) {
+                size_t idx = hashPtr(cur) & hash_mask;
+                while (RdmaSlice* slot = hash_slots[idx]) {
+                    if (slot == cur) {
+                        size_t hole = idx;
+                        size_t scan = (hole + 1) & hash_mask;
+                        while (RdmaSlice* moved = hash_slots[scan]) {
+                            const size_t home = hashPtr(moved) & hash_mask;
+                            const bool wraps =
+                                (hole < scan) ? (home <= hole || home > scan)
+                                              : (home <= hole && home > scan);
+                            if (wraps) {
+                                hash_slots[hole] = moved;
+                                hole = scan;
+                            }
+                            scan = (scan + 1) & hash_mask;
+                        }
+                        hash_slots[hole] = nullptr;
+                        break;
+                    }
+                    idx = (idx + 1) & hash_mask;
+                }
+            }
             count--;
             return cur;
         }
 
-        bool contains(RdmaSlice* slice) { return slice_set.count(slice); }
+        bool contains(const RdmaSlice* slice) const {
+            if (!slice || count == 0) return false;
+            size_t idx = hashPtr(slice) & hash_mask;
+            while (RdmaSlice* cur = hash_slots[idx]) {
+                if (cur == slice) return true;
+                idx = (idx + 1) & hash_mask;
+            }
+            return false;
+        }
     };
 
    public:
@@ -227,6 +284,17 @@ class RdmaEndPoint : public std::enable_shared_from_this<RdmaEndPoint> {
     // for slices it never sees otherwise.
     size_t acknowledge(RdmaSlice* slice, TransferStatusEnum status,
                        const std::function<void(RdmaSlice*)>& on_each = {});
+
+    // Batched variant of acknowledge() for a run of successful CQEs on the
+    // same QP: acquires endpoint/QP locks and releases quota once per run.
+    // `on_swept` is invoked only for earlier prefix slices swept ahead of a
+    // target slice (the target slices themselves are already retired by
+    // caller).
+    size_t acknowledgeBatch(
+        int qp_index, RdmaSlice* const* slices, size_t slice_count,
+        TransferStatusEnum status,
+        const std::function<void(RdmaSlice*)>& on_swept = {},
+        bool pay_completion_owed = false);
 
     // Resolve a posting-order prefix without retiring its hardware/CQ
     // accounting. Used for software timeouts: the endpoint is moved to ERR
