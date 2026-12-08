@@ -126,6 +126,160 @@ fn parse_madv_hugepage(value: &str) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use super::{align_up, Result, StoreError};
+    use std::ffi::c_void;
+    use std::os::fd::RawFd;
+    use std::ptr;
+    use std::sync::Once;
+
+    /// Create an aligned writable anonymous mapping or a shared mapping of a
+    /// file descriptor at offset zero. The caller owns the resulting mapping.
+    pub fn map_aligned(len: usize, alignment: usize, fd: Option<RawFd>) -> Result<*mut c_void> {
+        let reserve_len = len.checked_add(alignment).ok_or_else(|| {
+            StoreError::Allocator("transparent hugepage mapping overflow".to_string())
+        })?;
+        let reservation = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                reserve_len,
+                if fd.is_some() {
+                    libc::PROT_NONE
+                } else {
+                    libc::PROT_READ | libc::PROT_WRITE
+                },
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if reservation == libc::MAP_FAILED {
+            return Err(StoreError::Allocator(format!(
+                "transparent hugepage reservation failed (size={len}): {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let raw_addr = reservation as usize;
+        let aligned_addr = align_up(raw_addr, alignment);
+        let aligned = aligned_addr as *mut c_void;
+        let prefix_len = aligned_addr - raw_addr;
+        let suffix_len = reserve_len - prefix_len - len;
+
+        if prefix_len > 0 && unsafe { libc::munmap(reservation, prefix_len) } != 0 {
+            return Err(cleanup_mapping(reservation, reserve_len, "prefix unmap"));
+        }
+        // After releasing the prefix, only the aligned range and suffix are ours.
+        if suffix_len > 0
+            && unsafe { libc::munmap((aligned_addr + len) as *mut c_void, suffix_len) } != 0
+        {
+            return Err(cleanup_mapping(aligned, len + suffix_len, "suffix unmap"));
+        }
+        if let Some(fd) = fd {
+            // MAP_FIXED replaces only the aligned reservation we still own.
+            let mapped = unsafe {
+                libc::mmap(
+                    aligned,
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(cleanup_mapping(aligned, len, "shared mmap"));
+            }
+        }
+        Ok(aligned)
+    }
+
+    fn cleanup_mapping(base: *mut c_void, len: usize, operation: &str) -> StoreError {
+        let error = std::io::Error::last_os_error();
+        if unsafe { libc::munmap(base, len) } != 0 {
+            tracing::error!(
+                operation, len, error = %std::io::Error::last_os_error(),
+                "failed to release the transparent hugepage reservation"
+            );
+        }
+        StoreError::Allocator(format!("transparent hugepage {operation} failed: {error}"))
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum ThpMapping {
+        Anonymous,
+        Shared,
+    }
+
+    fn disabled_policy(mapping: ThpMapping, policy: &str) -> Option<&'static str> {
+        policy
+            .split_ascii_whitespace()
+            .find_map(|mode| match (mapping, mode) {
+                (_, "[never]") => Some("never"),
+                (ThpMapping::Shared, "[deny]") => Some("deny"),
+                _ => None,
+            })
+    }
+
+    pub fn warn_if_thp_policy_disabled(mapping: ThpMapping) {
+        static ANONYMOUS_POLICY: Once = Once::new();
+        static SHARED_POLICY: Once = Once::new();
+        let (once, path, suggested_policy) = match mapping {
+            ThpMapping::Anonymous => (
+                &ANONYMOUS_POLICY,
+                "/sys/kernel/mm/transparent_hugepage/enabled",
+                "madvise",
+            ),
+            ThpMapping::Shared => (
+                &SHARED_POLICY,
+                "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
+                "advise",
+            ),
+        };
+        once.call_once(|| {
+            let policy = match std::fs::read_to_string(path) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    tracing::debug!(path, %error, "could not read the host THP policy");
+                    return;
+                }
+            };
+            if let Some(active_policy) = disabled_policy(mapping, &policy) {
+                tracing::warn!(
+                    path, active_policy, suggested_policy,
+                    "MADV_HUGEPAGE requested with a restrictive host THP policy. Check the effective policy for the desired page size or set the suggested host policy"
+                );
+            }
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{disabled_policy, map_aligned, ThpMapping};
+
+        #[test]
+        fn detects_restrictive_active_thp_policies() {
+            use ThpMapping::{Anonymous, Shared};
+            for (mapping, policy, expected) in [
+                (Anonymous, "always madvise [never]\n", Some("never")),
+                (Anonymous, "always [madvise] never\n", None),
+                (Shared, "always advise [never] deny\n", Some("never")),
+                (Shared, "always advise never [deny]\n", Some("deny")),
+                (Shared, "always [advise] never deny\n", None),
+            ] {
+                assert_eq!(disabled_policy(mapping, policy), expected);
+            }
+        }
+
+        #[test]
+        fn aligned_mapping_propagates_shared_mmap_failure() {
+            let alignment = super::super::HUGE_2MB;
+            let error = map_aligned(alignment, alignment, Some(-1)).unwrap_err();
+            assert!(error.to_string().contains("shared mmap failed"));
+        }
+    }
+}
+
 pub fn parse_hugepage_size(input: &str) -> Result<usize> {
     let normalized = input.trim().to_ascii_lowercase();
     match normalized.as_str() {

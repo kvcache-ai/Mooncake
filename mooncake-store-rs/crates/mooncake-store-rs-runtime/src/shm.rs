@@ -197,16 +197,16 @@ pub fn allocate_shared_region_with_options(
     hugepage_enabled: Option<bool>,
     hugepage_size_bytes: Option<usize>,
 ) -> Result<usize> {
+    let page_mode = PageMode::resolve(hugepage_enabled, hugepage_size_bytes, None)?;
+    allocate_shared_region_with_mode(size, page_mode)
+}
+
+pub fn allocate_shared_region_with_mode(size: usize, page_mode: PageMode) -> Result<usize> {
     if size == 0 {
         return Err(StoreError::Allocator(
             "shared region size must be greater than zero".to_string(),
         ));
     }
-    let page_mode = PageMode::resolve(hugepage_enabled, hugepage_size_bytes, None)?;
-    allocate_shared_region_with_mode(size, page_mode)
-}
-
-fn allocate_shared_region_with_mode(size: usize, page_mode: PageMode) -> Result<usize> {
     let (mapped_len, hugepage, transparent_hugepage) = match page_mode {
         PageMode::Default => (size, None, false),
         PageMode::HugeTlb(hugepage) => (hugepage.align_up(size), Some(hugepage), false),
@@ -572,64 +572,11 @@ fn mmap_shared_transparent_hugepage(fd: RawFd, size: usize) -> Result<*mut u8> {
             "transparent hugepage shm mapping size must be aligned to {alignment}: {size}"
         )));
     }
-    let reserve_len = size.checked_add(alignment).ok_or_else(|| {
-        StoreError::Allocator("transparent hugepage shm mapping overflow".to_string())
-    })?;
-    let reservation = unsafe {
-        libc::mmap(
-            ptr::null_mut(),
-            reserve_len,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
+    use mooncake_store_core::hugepage::linux::{
+        map_aligned, warn_if_thp_policy_disabled, ThpMapping,
     };
-    if reservation == libc::MAP_FAILED {
-        return Err(StoreError::Allocator(format!(
-            "transparent hugepage shm reservation failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let raw_addr = reservation as usize;
-    let aligned_addr = align_up(raw_addr, alignment);
-    let prefix_len = aligned_addr - raw_addr;
-    let suffix_len = reserve_len - prefix_len - size;
-    let aligned = aligned_addr as *mut libc::c_void;
-    let mapped = unsafe {
-        libc::mmap(
-            aligned,
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_FIXED,
-            fd,
-            0,
-        )
-    };
-    if mapped == libc::MAP_FAILED {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::munmap(reservation, reserve_len) };
-        return Err(StoreError::Allocator(format!(
-            "transparent hugepage shm mapping failed: {error}"
-        )));
-    }
-    if prefix_len > 0 && unsafe { libc::munmap(reservation, prefix_len) } != 0 {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::munmap(reservation, reserve_len) };
-        return Err(StoreError::Allocator(format!(
-            "transparent hugepage shm prefix unmap failed: {error}"
-        )));
-    }
-    if suffix_len > 0
-        && unsafe { libc::munmap((aligned_addr + size) as *mut libc::c_void, suffix_len) } != 0
-    {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::munmap(aligned, size) };
-        unsafe { libc::munmap((aligned_addr + size) as *mut libc::c_void, suffix_len) };
-        return Err(StoreError::Allocator(format!(
-            "transparent hugepage shm suffix unmap failed: {error}"
-        )));
-    }
+    let aligned = map_aligned(size, alignment, Some(fd))?;
+    warn_if_thp_policy_disabled(ThpMapping::Shared);
     let advice_result = unsafe { libc::madvise(aligned, size, libc::MADV_HUGEPAGE) };
     if advice_result != 0 {
         let error = std::io::Error::last_os_error();
@@ -655,11 +602,7 @@ fn map_populate_flag() -> i32 {
 
 #[cfg(target_os = "linux")]
 fn hugepage_memfd_flags(hugepage: HugePageConfig) -> u32 {
-    libc::MFD_HUGETLB
-        | match hugepage.bytes() {
-            HugePageConfig::DEFAULT_BYTES => libc::MFD_HUGE_2MB,
-            _ => libc::MFD_HUGE_1GB,
-        }
+    libc::MFD_HUGETLB | (hugepage.bytes().ilog2() << libc::MFD_HUGE_SHIFT)
 }
 
 fn prefault_new_shared_region(addr: *mut u8, size: usize) {

@@ -1382,48 +1382,12 @@ fn allocate_transparent_hugepage_region(
             .ok_or_else(|| {
                 StoreError::Allocator("transparent hugepage mapping overflow".to_string())
             })?;
-        let reserve_len = mapped_len.checked_add(effective_alignment).ok_or_else(|| {
-            StoreError::Allocator("transparent hugepage mapping overflow".to_string())
-        })?;
-        let base = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                reserve_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        use mooncake_store_core::hugepage::linux::{
+            map_aligned, warn_if_thp_policy_disabled, ThpMapping,
         };
-        if base == libc::MAP_FAILED {
-            return Err(StoreError::Allocator(format!(
-                "transparent hugepage mmap failed (size={mapped_len}): {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        let raw_addr = base as usize;
-        let aligned_addr = align_up(raw_addr, effective_alignment);
-        let prefix_len = aligned_addr - raw_addr;
-        let suffix_len = reserve_len - prefix_len - mapped_len;
-        if prefix_len > 0 && unsafe { libc::munmap(base, prefix_len) } != 0 {
-            let error = std::io::Error::last_os_error();
-            unsafe { libc::munmap(base, reserve_len) };
-            return Err(StoreError::Allocator(format!(
-                "transparent hugepage prefix unmap failed: {error}"
-            )));
-        }
-        let aligned_base = aligned_addr as *mut c_void;
-        if suffix_len > 0
-            && unsafe { libc::munmap((aligned_addr + mapped_len) as *mut c_void, suffix_len) } != 0
-        {
-            let error = std::io::Error::last_os_error();
-            unsafe { libc::munmap(aligned_base, mapped_len) };
-            unsafe { libc::munmap((aligned_addr + mapped_len) as *mut c_void, suffix_len) };
-            return Err(StoreError::Allocator(format!(
-                "transparent hugepage suffix unmap failed: {error}"
-            )));
-        }
+        let aligned_base = map_aligned(mapped_len, effective_alignment, None)?;
         bind_mapped_region_to_location(aligned_base, mapped_len, location);
+        warn_if_thp_policy_disabled(ThpMapping::Anonymous);
         let advice_result = unsafe { libc::madvise(aligned_base, mapped_len, libc::MADV_HUGEPAGE) };
         if advice_result != 0 {
             let error = std::io::Error::last_os_error();
@@ -2109,6 +2073,29 @@ mod tests {
         owner
             .release(&NoopTransport, base)
             .expect("THP munmap should succeed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Linux host that promotes advised anonymous mappings to 2 MiB THP"]
+    fn native_transparent_hugepage_allocator_promotes_anonymous_pages() {
+        let alignment = PageMode::TRANSPARENT_ALIGNMENT;
+        let (base, mapped_len, _) =
+            allocate_transparent_hugepage_region(alignment, alignment, "cpu:0")
+                .expect("THP allocation should succeed");
+        let smaps = std::fs::read_to_string("/proc/self/smaps");
+        free_hugepage_region(base, mapped_len).expect("THP free should succeed");
+        let smaps = smaps.expect("/proc/self/smaps should be readable");
+        let header = format!("{:x}-", base as usize);
+        let huge_kib = smaps
+            .lines()
+            .skip_while(|line| !line.starts_with(&header))
+            .skip(1)
+            .find_map(|line| line.strip_prefix("AnonHugePages:"))
+            .and_then(|value| value.split_ascii_whitespace().next())
+            .and_then(|value| value.parse::<usize>().ok())
+            .expect("expected AnonHugePages for the THP mapping");
+        assert!(huge_kib >= alignment / 1024);
     }
 
     #[test]

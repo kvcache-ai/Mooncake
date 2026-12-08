@@ -337,7 +337,8 @@ The runtime also manages some labels internally, such as route capability and co
 - keep `heartbeat_interval_ms` comfortably below the default `lease_ttl_ms=30000`
 - use a dedicated metadata keyspace per environment or test run
 - for `--use-hugepage`, reserve enough HugeTLB pages of the requested size before starting clients
-- for `MC_STORE_MADV_HUGEPAGE=1`, check the host THP policy for anonymous memory and the shmem policy for dummy buffers. Promotion depends on Linux policy and available memory
+- With `MC_STORE_MADV_HUGEPAGE=1`, Store-RS checks the host policy once per process for each mapping type. A warning identifies the policy file when `enabled` is `never` for anonymous memory or `shmem_enabled` is `never` or `deny` for dummy buffers. Both files are in `/sys/kernel/mm/transparent_hugepage/`. The policy for advised mappings is `madvise` for anonymous memory and `advise` for shared memory.
+- To verify promotion, find the address range in `/proc/<pid>/smaps`. Check `AnonHugePages` for anonymous memory and `ShmemPmdMapped` for shared memory mapped with huge PMDs.
 
 ## Next Reading
 

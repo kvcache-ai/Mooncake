@@ -547,6 +547,7 @@ Important Python-only compatibility knobs:
 | `transport_rpc_port` | fixed real data-plane TCP port for real-mode peers |
 | `use_hugepage` | request reserved HugeTLB pages for local store memory |
 | `hugepage_size` | select the HugeTLB pool size class, either `2MB` or `1GB` |
+| `madv_hugepage` | request THP advice for local storage and scratch; an explicit boolean overrides `MC_STORE_MADV_HUGEPAGE` |
 
 The config-dict path accepts the same compatibility knobs. For port pinning, both `transport_rpc_port` and `rpc_server_port` map to the real-mode backend data-plane port.
 
@@ -656,6 +657,7 @@ The client keeps membership refresh out of the steady-state request path.
 |-----------|---------|
 | `use_hugepage` | request HugeTLB-backed shared memory |
 | `hugepage_size` | select the HugeTLB page size, either `2MB` or `1GB` |
+| `madv_hugepage` | request THP advice for ordinary shared memory; an explicit boolean overrides `MC_STORE_MADV_HUGEPAGE` |
 
 Set `MC_STORE_MADV_HUGEPAGE=1` in the allocating process to request THP for
 ordinary shared memory. The dummy server receives this choice with the fd.

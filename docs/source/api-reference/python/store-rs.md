@@ -348,8 +348,11 @@ allocator.free(ptr)
 same HugeTLB options for local storage and scratch memory. Their environment
 variables are `MC_STORE_USE_HUGEPAGE` and `MC_STORE_HUGEPAGE_SIZE`.
 
-To request transparent huge pages (THP), set `MC_STORE_MADV_HUGEPAGE=1` and
-leave HugeTLB disabled. The native allocator applies `MADV_HUGEPAGE` to the
+To request transparent huge pages (THP), pass `madv_hugepage=True` to
+`MooncakeHostMemAllocator` or `MooncakeDistributedStore.setup(...)`, or set
+the same key in the setup config dictionary. An explicit `True` or `False`
+overrides `MC_STORE_MADV_HUGEPAGE`. HugeTLB takes precedence when enabled.
+In THP mode the native allocator applies `MADV_HUGEPAGE` to the
 ordinary mapping. The kernel decides whether to promote it. A dummy client
 passes this choice to its server when it registers the shared buffer.
 
