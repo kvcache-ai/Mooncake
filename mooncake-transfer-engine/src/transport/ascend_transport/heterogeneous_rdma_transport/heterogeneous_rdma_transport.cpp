@@ -143,6 +143,8 @@ int HeterogeneousRdmaTransport::install(std::string &local_server_name,
     transfer_thread_ =
         std::thread(&HeterogeneousRdmaTransport::transferLoop, this);
 
+    // The inner transport reads the engine's configuration as well.
+    transport_->setEngineConfig(engine_config_);
     ret = transport_->install(local_server_name_, meta, topo);
     if (ret) {
         LOG(ERROR)

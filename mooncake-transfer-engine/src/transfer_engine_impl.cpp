@@ -155,6 +155,10 @@ TransferEngineConfig TransferEngineImpl::configForInit() const {
     }
     if (rdma_notify_enabled_)
         config.rdma_notify_enabled = *rdma_notify_enabled_;
+#ifdef USE_UBSHMEM
+    // init() installs the ubshmem transport instead of discovering devices.
+    config.auto_discover.enabled = false;
+#endif
     return config;
 }
 
@@ -162,6 +166,35 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                              const std::string& local_server_name,
                              const std::string& ip_or_host_name,
                              uint64_t rpc_port) {
+    // Fix the engine's configuration first (#6048): initWithConfig() takes
+    // auto-discovery, the protocol hint and the whitelist from this object,
+    // and the transports get the same one. An engine from a constructor that
+    // takes no TransferEngineConfig reads globalConfig() here only through
+    // TransferEngineConfig::FromEnvironment(), whose fields no code outside
+    // tests changes once globalConfig() is loaded (unlike the device limits
+    // another engine lowers when it opens an RDMA device). If init() fails,
+    // by an exception as well, the configuration is dropped again, so
+    // config() and a retry see what the setters changed in between.
+    frozen_ = std::make_shared<const TransferEngineConfig>(configForInit());
+    struct ClearOnFailure {
+        std::shared_ptr<const TransferEngineConfig>& frozen;
+        bool succeeded = false;
+        ~ClearOnFailure() {
+            if (!succeeded) frozen.reset();
+        }
+    } clear_on_failure{frozen_};
+    const int ret =
+        initWithConfig(frozen_, metadata_conn_string, local_server_name,
+                       ip_or_host_name, rpc_port);
+    clear_on_failure.succeeded = ret == 0;
+    return ret;
+}
+
+int TransferEngineImpl::initWithConfig(
+    std::shared_ptr<const TransferEngineConfig> config,
+    const std::string& metadata_conn_string,
+    const std::string& local_server_name, const std::string& ip_or_host_name,
+    uint64_t rpc_port) {
     rpc_meta_entry_conflict_ = false;
     TransferMetadata::RpcMetaDesc desc;
     RpcSocketGuard rpc_socket_guard{desc.sockfd};
@@ -342,7 +375,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         ~TmpFdGuard() { metadata->closeTmpFd(); }
     } tmp_fd_guard{metadata_};
     multi_transports_ =
-        std::make_unique<MultiTransport>(metadata_, local_server_name_);
+        std::make_unique<MultiTransport>(metadata_, local_server_name_, config);
     multi_transports_->setRdmaNotifyEnabled(rdma_notify_enabled_);
     int ret = metadata_->addRpcMetaEntry(local_server_name_, desc);
     if (ret) {
@@ -391,7 +424,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT)
-    if (shouldInstallAscendTransport(pending_->auto_discover.protocol)) {
+    if (shouldInstallAscendTransport(config->auto_discover.protocol)) {
         Transport* ascend_transport =
             multi_transports_->installTransport("ascend", local_topology_);
         if (!ascend_transport) {
@@ -404,7 +437,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     // The hint asked for a host transport. Discovery installs it below when
     // enabled; with discovery off the caller installs it explicitly, the way
     // Store and the Python binding do.
-    LOG(INFO) << "protocol=" << pending_->auto_discover.protocol
+    LOG(INFO) << "protocol=" << config->auto_discover.protocol
               << ", skipping Ascend Direct for the host transports";
 #endif
 
@@ -415,9 +448,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         LOG(ERROR) << "Failed to install UBShmem transport";
         return -1;
     }
-    updatePending([](TransferEngineConfig& pending) {
-        pending.auto_discover.enabled = false;
-    });
+    // Auto-discovery stays off: configForInit() turns it off in this build.
 #endif
 
 #if defined(USE_CXL) && !defined(USE_ASCEND_HETEROGENEOUS)
@@ -431,22 +462,22 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     }
 #endif
 
-    if (pending_->auto_discover.enabled) {
+    if (config->auto_discover.enabled) {
         LOG(INFO) << "Auto-discovering topology...";
         // RDMA discovery drops EFA NICs (they expose SRD only, not the RC QPs
         // the RDMA transport needs), but EFA discovery must keep them.
-        const bool use_efa = autoDiscoverUsesEfa(pending_->auto_discover);
+        const bool use_efa = autoDiscoverUsesEfa(config->auto_discover);
         if (getenv("MC_CUSTOM_TOPO_JSON")) {
             auto path = getenv("MC_CUSTOM_TOPO_JSON");
             LOG(INFO) << "Using custom topology from: " << path;
             auto topo_json = loadTopologyJsonFile(path);
             if (!topo_json.empty()) {
                 ret = local_topology_->parse(topo_json,
-                                             pending_->whitelist_filters);
-                if (ret == 0 && !pending_->whitelist_filters.empty() &&
+                                             config->whitelist_filters);
+                if (ret == 0 && !config->whitelist_filters.empty() &&
                     local_topology_->getHcaList().empty()) {
                     std::string names;
-                    for (const auto& name : pending_->whitelist_filters)
+                    for (const auto& name : config->whitelist_filters)
                         names += (names.empty() ? "" : ",") + name;
                     LOG(ERROR) << "No HCA in " << path
                                << " matches device filter [" << names << "]";
@@ -455,11 +486,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
             } else {
                 LOG(WARNING) << "Failed to load custom topology from " << path
                              << ", falling back to auto-detect.";
-                local_topology_->discover(pending_->whitelist_filters,
+                local_topology_->discover(config->whitelist_filters,
                                           /*exclude_efa=*/!use_efa);
             }
         } else {
-            local_topology_->discover(pending_->whitelist_filters,
+            local_topology_->discover(config->whitelist_filters,
                                       /*exclude_efa=*/!use_efa);
         }
         LOG(INFO) << "Topology discovery complete. Found "
@@ -623,7 +654,7 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
              !getenv("MC_FORCE_TCP")) ||
             getenv("MC_FORCE_HCA")) {
             const std::string transport_type =
-                autoDiscoverTransport(pending_->auto_discover);
+                autoDiscoverTransport(config->auto_discover);
             Transport* transport = nullptr;
             if (transport_type == "barex") {
 #ifdef USE_BAREX

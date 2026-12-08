@@ -55,8 +55,14 @@ class MultiTransport {
     using TransferStatusEnum = Transport::TransferStatusEnum;
     using BatchDesc = Transport::BatchDesc;
 
-    MultiTransport(std::shared_ptr<TransferMetadata> metadata,
-                   std::string &local_server_name);
+    // `config` is the engine's frozen configuration: installTransport() gives
+    // it to every transport before its install(). Without it, as in a
+    // MultiTransport a test builds directly, the transports read
+    // globalConfig() (Transport::engineConfig()).
+    MultiTransport(
+        std::shared_ptr<TransferMetadata> metadata,
+        std::string &local_server_name,
+        std::shared_ptr<const TransferEngineConfig> config = nullptr);
 
     ~MultiTransport();
 
@@ -207,6 +213,8 @@ class MultiTransport {
     std::shared_ptr<TransferMetadata> metadata_;
     std::string local_server_name_;
     std::optional<bool> rdma_notify_enabled_;
+    // See the constructor.
+    const std::shared_ptr<const TransferEngineConfig> config_;
     std::map<std::string, std::shared_ptr<Transport>> transport_map_;
     RWSpinlock batch_desc_lock_;
     std::unordered_map<BatchID, std::shared_ptr<BatchDesc>> batch_desc_set_;
