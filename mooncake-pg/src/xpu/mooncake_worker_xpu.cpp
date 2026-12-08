@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #include "pg_xpu_queue.h"
 
@@ -243,24 +244,27 @@ void launchEnqueueTaskKernel(int opType, size_t dataSize, int64_t broadcastRoot,
     Task* task = tasks + taskId;
     try {
         sycl::queue& queue = pgXpuQueue(stream);
+        auto state = pgXpuStreamState(stream);
         // The worker reads the send buffer as soon as the task is published,
         // and the slot's previous task is released by the host task queued
         // after it, so the queue is drained before the task is published.
         // wait_and_throw() also reports work on the queue that failed
         // asynchronously, such as the copy into the send buffer; wait() would
-        // leave it pending, and the worker would send stale data.
+        // leave it pending, and the worker would send stale data. A copy that
+        // failed to submit, or the stream's wait for the caller's work, never
+        // ran at all; the stream keeps that failure.
         queue.wait_and_throw();
+        pgXpuThrowIfSubmissionFailed(*state);
         publishTask(opType, dataSize, broadcastRoot, bufferOffset,
                     submitSequence, failedRanksHint, resetFailedRanksHint, meta,
                     task);
         // Counted until it returns, so xpuStreamDestroy can tell a gate that
         // nobody will release.
-        auto gates = pgXpuStreamGates(stream);
-        gates->fetch_add(1, std::memory_order_relaxed);
+        state->gates.fetch_add(1, std::memory_order_relaxed);
         queue.submit([&](sycl::handler& cgh) {
-            cgh.host_task([task, gates] {
+            cgh.host_task([task, state] {
                 holdUntilReleased(task);
-                gates->fetch_sub(1, std::memory_order_release);
+                state->gates.fetch_sub(1, std::memory_order_release);
             });
         });
         if (activeRanksMirror) {
@@ -289,23 +293,39 @@ void launchReadDoneKernel(uint32_t* halfReads, xpuStream_t stream) {
 // run, and it keeps the failure as an asynchronous error of the queue. The
 // next submission to the queue fails; later ones run, without the failed
 // command. The next chunk's gate reports such a failure for the chunk before
-// it. The end event after the last chunk is queued either before the failure,
-// and then never completes, or after it, and then is not recorded or completes
-// without the failed work. In the second case the caller's stream, which waits
-// for the end event, would go on and read the collective's output. So once
-// the end event is recorded, the process stops if the queue holds an
-// asynchronous error or the end event was not recorded.
-void checkEnqueueEndEvent(xpuStream_t stream, xpuEvent_t endEvent) {
+// it: wait_and_throw() throws. After the last chunk, putTaskCuda records the
+// end event that the caller's stream waits for, and calls this. The work
+// behind the last gate fails either before the record, and then the record
+// fails or the event completes without that work, so the caller's stream
+// would go on and read the collective's output; or after it, and then the end
+// event never completes, so whatever waits for it would wait forever. So the
+// process stops if the queue holds an asynchronous error, the end event was
+// not recorded, a copy queued after the last gate failed to submit, or the
+// caller's stream could not wait for the end event. Then a thread of the
+// runtime watches the queue until the end event completes, and stops the
+// process if the queue reports an asynchronous error first. Nothing here
+// waits for the device.
+void checkEnqueueEndEvent(xpuStream_t stream, xpuEvent_t endEvent,
+                          bool callerWaits) {
     constexpr const char* kWhat = "work queued behind the enqueue gate";
+    sycl::queue& queue = pgXpuQueue(stream);
+    auto state = pgXpuStreamState(stream);
     try {
-        pgXpuQueue(stream).throw_asynchronous();
+        queue.throw_asynchronous();
+        pgXpuThrowIfSubmissionFailed(*state);
+        if (!pgXpuEventRecorded(endEvent)) {
+            throw std::runtime_error(
+                "the collective's end event was not recorded");
+        }
     } catch (const std::exception& e) {
         pgXpuLaunchFailed(kWhat, e);
     }
-    if (!pgXpuEventRecorded(endEvent)) {
-        pgXpuLaunchFailed(kWhat, std::runtime_error("the collective's end "
-                                                    "event was not recorded"));
+    if (!callerWaits) {
+        pgXpuLaunchFailed("the caller's stream waiting for the collective",
+                          std::runtime_error("xpuStreamWaitEvent failed on "
+                                             "the collective's end event"));
     }
+    pgXpuWatchUntilComplete(queue, endEvent, std::move(state), kWhat);
 }
 
 #define DEF_LAUNCH_REDUCE(scalar_t, suffix)                               \
