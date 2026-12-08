@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
@@ -101,6 +102,68 @@ TEST_F(PgXpuRuntimeTest, EnqueueGateStopsWhenWorkQueuedBeforeItFailed) {
         },
         "the enqueue gate failed, so the operation cannot complete: injected "
         "asynchronous error");
+}
+
+// Queues work the device cannot run, a work-group larger than the device
+// allows. Behind a held gate, SYCL submits it only when the gate returns, and
+// the next submission to the queue then fails.
+void failToSubmit(xpuStream_t stream) {
+    sycl::queue& queue = pgXpuQueue(stream);
+    const size_t group =
+        2 *
+        queue.get_device().get_info<sycl::info::device::max_work_group_size>();
+    queue.parallel_for(sycl::nd_range<1>(group, group),
+                       [=](sycl::nd_item<1>) {});
+}
+
+// When the work queued behind a collective's last gate, such as its reduction,
+// fails before putTaskCuda records the collective's end event, the record
+// fails, which release builds do not check, or the event completes without
+// that work. Either way the caller's stream, which waits for the end event,
+// would go on as if the collective were complete. The check after the record
+// must stop the process instead.
+TEST_F(PgXpuRuntimeTest, EndEventCheckStopsWhenWorkBehindTheGateFailed) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            Task tasks[1];
+            launchEnqueueTaskKernel(
+                /*opType=*/0, /*dataSize=*/0, /*broadcastRoot=*/0,
+                /*bufferOffset=*/0, /*submitSequence=*/1,
+                /*failedRanksHint=*/nullptr, /*resetFailedRanksHint=*/false,
+                /*meta=*/nullptr, /*activeRanks=*/nullptr,
+                /*activeRanksMirror=*/nullptr, /*activeRanksCount=*/0, tasks,
+                /*taskId=*/0, stream_);
+            failToSubmit(stream_);  // in place of the reduction
+            // The host worker releases the slot. The first event record that
+            // fails comes after the gate returned and the submission failed.
+            std::atomic_ref<bool>(const_cast<bool&>(tasks[0].active))
+                .store(false, std::memory_order_release);
+            xpuEvent_t probe = nullptr;
+            if (xpuEventCreateWithFlags(&probe, xpuEventDisableTiming) !=
+                xpuSuccess) {
+                std::_Exit(2);
+            }
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (xpuEventRecord(probe, stream_) == xpuSuccess) {
+                if (std::chrono::steady_clock::now() > deadline) std::_Exit(2);
+            }
+
+            // What putTaskCuda does after the last chunk.
+            xpuEventRecord(event_, stream_);
+            checkEnqueueEndEvent(stream_, event_);
+            xpuStream_t caller = nullptr;
+            if (xpuStreamCreateWithFlags(&caller, xpuStreamNonBlocking) ==
+                    xpuSuccess &&
+                xpuStreamWaitEvent(caller, event_, 0) == xpuSuccess &&
+                xpuStreamSynchronize(caller) == xpuSuccess) {
+                std::_Exit(3);  // the caller's stream went on
+            }
+            std::_Exit(2);
+        },
+        "work queued behind the enqueue gate failed, so the operation cannot "
+        "complete");
 }
 
 // The PG worker stops before it destroys its enqueue streams, so a gate still

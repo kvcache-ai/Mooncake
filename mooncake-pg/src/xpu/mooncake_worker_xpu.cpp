@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 
@@ -277,6 +278,31 @@ void launchReadDoneKernel(uint32_t* halfReads, xpuStream_t stream) {
             [=] { readDone(halfReads); });
     } catch (const std::exception& e) {
         pgXpuLaunchFailed("launching readDoneKernel", e);
+    }
+}
+
+// The SYCL runtime submits the work queued behind a gate, such as the
+// reduction and the copies out of the receive buffer, when the gate returns.
+// If it cannot submit a command, the commands queued after it by then never
+// run, and it keeps the failure as an asynchronous error of the queue. The
+// next submission to the queue fails; later ones run, without the failed
+// command. The next chunk's gate reports such a failure for the chunk before
+// it. The end event after the last chunk is queued either before the failure,
+// and then never completes, or after it, and then is not recorded or completes
+// without the failed work. In the second case the caller's stream, which waits
+// for the end event, would go on and read the collective's output. So once
+// the end event is recorded, the process stops if the queue holds an
+// asynchronous error or the end event was not recorded.
+void checkEnqueueEndEvent(xpuStream_t stream, xpuEvent_t endEvent) {
+    constexpr const char* kWhat = "work queued behind the enqueue gate";
+    try {
+        pgXpuQueue(stream).throw_asynchronous();
+    } catch (const std::exception& e) {
+        pgXpuLaunchFailed(kWhat, e);
+    }
+    if (!pgXpuEventRecorded(endEvent)) {
+        pgXpuLaunchFailed(kWhat, std::runtime_error("the collective's end "
+                                                    "event was not recorded"));
     }
 }
 

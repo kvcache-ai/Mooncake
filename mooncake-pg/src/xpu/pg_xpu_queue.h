@@ -24,8 +24,13 @@ sycl::queue& pgXpuQueue(xpuStream_t stream);
 // stopped by the time the stream's owner destroys the stream.
 std::shared_ptr<const std::atomic<bool>> pgXpuStreamClosing(xpuStream_t stream);
 
-// Stops the process when work in the worker path fails: a submission, or for
-// the enqueue gate, the work queued before it. putTaskCuda has no error path,
+// Whether xpuEventRecord has recorded the event. It leaves the event as it was
+// when it cannot submit the event's barrier.
+bool pgXpuEventRecorded(xpuEvent_t event);
+
+// Stops the process when work in the worker path fails: a submission, the work
+// queued before an enqueue gate, or after a collective's last chunk, the work
+// queued behind its gate (checkEnqueueEndEvent). putTaskCuda has no error path,
 // so a reduction that never ran would otherwise complete with wrong data, a
 // failed copy into the send buffer would be sent, and a gate that never
 // published its task would leave the caller waiting for the worker forever.
