@@ -467,6 +467,7 @@ class TicketLockTestPeer {
 
 class RdmaEndPointTestPeer {
    public:
+    using BoundedSliceQueue = RdmaEndPoint::BoundedSliceQueue;
     static RdmaAddressSnapshot localAddress(const RdmaEndPoint& endpoint) {
         return endpoint.local_address_;
     }
@@ -3823,6 +3824,62 @@ TEST(RdmaWorkersOwnershipTest, SweepByAnotherLaneIsRoutedToTheOwner) {
     task->deref();
 }
 
+TEST(TentUpdateSliceStatusTest, SingleSliceDoesNotOverwriteCanceledTask) {
+    auto* task = RdmaTaskStorage::Get().allocate();
+    task->num_slices = 1;
+    task->status_word = CANCELED;
+    task->ref_count.store(2, std::memory_order_relaxed);
+
+    auto* slice = RdmaSliceStorage::Get().allocate();
+    slice->task = task;
+    slice->length = 4096;
+    slice->word = PENDING;
+
+    updateSliceStatus(slice, COMPLETED);
+    EXPECT_EQ(task->status_word, CANCELED);
+    EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
+
+    RdmaSliceStorage::Get().deallocate(slice);
+    task->deref();
+}
+
+TEST(TentSlabAllocatorTest, CrossThreadGlobalFreeListTransfer) {
+    struct CrossThreadObj {
+        uint64_t val = 42;
+    };
+    auto& slab = Slab<CrossThreadObj>::Get();
+    constexpr size_t kCount = SlabBase::kMaxFreeListSizeInThread + 1024;
+    std::vector<CrossThreadObj*> produced;
+    produced.reserve(kCount);
+    std::thread producer([&]() {
+        for (size_t i = 0; i < kCount; ++i) {
+            auto* p = slab.allocate();
+            ASSERT_NE(p, nullptr);
+            p->val = i + 1;
+            produced.push_back(p);
+        }
+    });
+    producer.join();
+
+    // Consumer deallocates on a different thread, overflowing its local ring
+    // into the global vector free list.
+    std::thread consumer([&]() {
+        for (auto* p : produced) slab.deallocate(p);
+    });
+    consumer.join();
+
+    // Another thread refills from the global vector free list.
+    std::vector<CrossThreadObj*> reallocated;
+    reallocated.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        auto* p = slab.allocate();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(p->val, 42u);
+        reallocated.push_back(p);
+    }
+    for (auto* p : reallocated) slab.deallocate(p);
+}
+
 // What the completion path owes the NIC's accounting, driven with a
 // synthesized work completion: a successful one hands back the slice's
 // charge and its place in the backlog, then feeds the meter the bytes it
@@ -6621,6 +6678,132 @@ TEST(RdmaBufferRegistrationGapTest, ANicWithoutAContextIsNotAFailure) {
         ASSERT_EQ(RdmaContextTestPeer::unbindResources(*context), 0);
         RdmaContextTestPeer::unbindDevice(*context);
     }
+}
+
+TEST(TentSlabAllocatorTest, LargeBatchReuseAcrossGlobalFreeList) {
+    struct TestObj {
+        uint64_t magic = 0x123456789abcdef0ULL;
+        uint64_t tag = 0;
+    };
+    auto& slab = Slab<TestObj>::Get();
+    constexpr size_t kCount = SlabBase::kMaxFreeListSizeInThread + 2048;
+    std::vector<TestObj*> objs;
+    objs.reserve(kCount);
+    std::unordered_set<TestObj*> unique;
+    unique.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        auto* p = slab.allocate();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(p->magic, 0x123456789abcdef0ULL);
+        p->tag = i;
+        objs.push_back(p);
+        EXPECT_TRUE(unique.insert(p).second);
+    }
+    for (auto* p : objs) slab.deallocate(p);
+
+    std::vector<TestObj*> reused;
+    reused.reserve(kCount);
+    unique.clear();
+    for (size_t i = 0; i < kCount; ++i) {
+        auto* p = slab.allocate();
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(p->tag, 0u);
+        reused.push_back(p);
+        EXPECT_TRUE(unique.insert(p).second);
+    }
+    for (auto* p : reused) slab.deallocate(p);
+}
+
+TEST(TentInflightSliceSetTest, InsertEraseRehashAndBackwardShift) {
+    RdmaTransportTestPeer::WorkerContext ctx;
+    constexpr size_t kCount = 3000;
+    std::vector<RdmaSlice*> ptrs;
+    ptrs.reserve(kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        ptrs.push_back(reinterpret_cast<RdmaSlice*>((i + 1) * 64));
+    }
+
+    EXPECT_TRUE(ctx.inflight_slice_set.empty());
+    for (auto* p : ptrs) ctx.inflight_slice_set.insert(p);
+    ctx.inflight_slice_set.insert(ptrs[0]);
+    EXPECT_EQ(ctx.inflight_slice_set.size(), kCount);
+    for (auto* p : ptrs) EXPECT_EQ(ctx.inflight_slice_set.count(p), 1u);
+
+    for (size_t i = 0; i < kCount; i += 2) {
+        EXPECT_EQ(ctx.inflight_slice_set.erase(ptrs[i]), 1u);
+        EXPECT_EQ(ctx.inflight_slice_set.erase(ptrs[i]), 0u);
+    }
+    EXPECT_EQ(ctx.inflight_slice_set.size(), kCount / 2);
+
+    size_t iterated = 0;
+    for (auto* p : ctx.inflight_slice_set) {
+        EXPECT_EQ(ctx.inflight_slice_set.count(p), 1u);
+        ++iterated;
+    }
+    EXPECT_EQ(iterated, kCount / 2);
+
+    for (size_t i = 1; i < kCount; i += 2) {
+        EXPECT_EQ(ctx.inflight_slice_set.count(ptrs[i]), 1u);
+        EXPECT_EQ(ctx.inflight_slice_set.erase(ptrs[i]), 1u);
+    }
+    EXPECT_TRUE(ctx.inflight_slice_set.empty());
+}
+
+TEST(TentBoundedSliceQueueTest, FlatSetMembershipAndMultiQueueRetries) {
+    RdmaSlice s0{}, s1{}, s2{};
+    RdmaEndPointTestPeer::BoundedSliceQueue q0(4);
+    RdmaEndPointTestPeer::BoundedSliceQueue q1(4);
+    EXPECT_TRUE(q0.empty());
+    EXPECT_FALSE(q0.contains(&s0));
+
+    q0.push(&s0);
+    q0.push(&s1);
+    q0.push(&s2);
+    // Simulate a slice retried onto a second QP while still tracked in q0.
+    q1.push(&s1);
+    EXPECT_TRUE(q0.contains(&s0));
+    EXPECT_TRUE(q0.contains(&s1));
+    EXPECT_TRUE(q0.contains(&s2));
+    EXPECT_TRUE(q1.contains(&s1));
+
+    EXPECT_EQ(q0.pop(), &s0);
+    EXPECT_FALSE(q0.contains(&s0));
+    EXPECT_EQ(q0.pop(), &s1);
+    EXPECT_FALSE(q0.contains(&s1));
+    // Popping from q0 must not disturb q1 membership.
+    EXPECT_TRUE(q1.contains(&s1));
+    EXPECT_EQ(q1.pop(), &s1);
+    EXPECT_FALSE(q1.contains(&s1));
+    EXPECT_EQ(q0.pop(), &s2);
+    EXPECT_TRUE(q0.empty());
+}
+
+TEST(TentUpdateSliceStatusTest, SingleSliceCompletedFastPath) {
+    auto* task = RdmaTaskStorage::Get().allocate();
+    task->num_slices = 1;
+    task->status_word = PENDING;
+    task->transferred_bytes = 0;
+    task->ref_count.store(2, std::memory_order_relaxed);
+
+    auto* slice = RdmaSliceStorage::Get().allocate();
+    slice->task = task;
+    slice->length = 4096;
+    slice->word = PENDING;
+
+    updateSliceStatus(slice, COMPLETED);
+    EXPECT_EQ(slice->word, COMPLETED);
+    EXPECT_EQ(task->status_word, COMPLETED);
+    EXPECT_EQ(task->transferred_bytes, 4096u);
+    EXPECT_EQ(task->success_slices.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(task->resolved_slices.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
+
+    updateSliceStatus(slice, COMPLETED);
+    EXPECT_EQ(task->ref_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(task->transferred_bytes, 4096u);
+
+    RdmaSliceStorage::Get().deallocate(slice);
+    task->deref();
 }
 
 }  // namespace
