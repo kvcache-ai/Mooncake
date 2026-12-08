@@ -292,10 +292,9 @@ int UbWorkerPool::submitPostSend(
                                                std::memory_order_relaxed);
         slice_queue_lock_[shard_id].unlock();
     }
-    submitted_slice_count_.fetch_add(submitted_slice_count,
-                                     std::memory_order_relaxed);
+    submitted_slice_count_.fetch_add(submitted_slice_count);
     if (submitted_slice_count &&
-        suspended_flag_.load(std::memory_order_relaxed) > 0) {
+        suspended_flag_.load(std::memory_order_seq_cst) > 0) {
         std::lock_guard<std::mutex> lock(cond_mutex_);
         cond_var_.notify_all();
     }
@@ -529,7 +528,7 @@ void UbWorkerPool::transferWorker(int thread_id) {
                 std::unique_lock<std::mutex> lock(cond_mutex_);
                 suspended_flag_.fetch_add(1);
                 if (processed_slice_count_.load(std::memory_order_relaxed) ==
-                    submitted_slice_count_.load(std::memory_order_relaxed)) {
+                    submitted_slice_count_.load(std::memory_order_seq_cst)) {
                     cond_var_.wait_for(lock, std::chrono::seconds(1));
                 }
                 suspended_flag_.fetch_sub(1);
