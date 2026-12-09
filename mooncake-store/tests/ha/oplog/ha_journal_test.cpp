@@ -165,9 +165,9 @@ TEST(HaJournalTest, EnabledWithoutBackendFailsClosed) {
     EXPECT_FALSE(journal.IsActive());
 
     EXPECT_EQ(journal.Reserve().error(), ErrorCode::INTERNAL_ERROR);
-    EXPECT_EQ(journal.Append(MakeEntry(OpType::PUT_END, "default", "k1"))
-                  .error(),
-              ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(
+        journal.Append(MakeEntry(OpType::PUT_END, "default", "k1")).error(),
+        ErrorCode::INTERNAL_ERROR);
     EXPECT_EQ(
         journal.AppendAndWait({MakeEntry(OpType::PUT_END, "default", "k1")})
             .error(),
@@ -239,9 +239,9 @@ TEST(HaJournalTest, AppendReserveAndBatchPreserveOrderAndCallbacks) {
     ASSERT_TRUE(batch_last_seq.has_value());
     EXPECT_EQ(batch_last_seq.value(), reserved_res->sequence_id + 2);
 
-    auto wait_res = journal.AppendAndWait(
-        {MakeEntry(OpType::PUT_END, "default", "k4"),
-         MakeEntry(OpType::REMOVE, "default", "k4")});
+    auto wait_res =
+        journal.AppendAndWait({MakeEntry(OpType::PUT_END, "default", "k4"),
+                               MakeEntry(OpType::REMOVE, "default", "k4")});
     ASSERT_TRUE(wait_res.has_value());
     EXPECT_EQ(wait_res.value(), batch_last_seq.value() + 2);
 
@@ -268,8 +268,8 @@ TEST(HaJournalTest, MultiTenantValidationRejectsInvalidTenant) {
     ASSERT_FALSE(bad_batch.has_value());
     EXPECT_EQ(bad_batch.error(), ErrorCode::TENANT_NOT_REGISTERED);
 
-    auto ok = journal.AppendAndWait(
-        {MakeEntry(OpType::PUT_END, "tenant_a", "k1")});
+    auto ok =
+        journal.AppendAndWait({MakeEntry(OpType::PUT_END, "tenant_a", "k1")});
     ASSERT_TRUE(ok.has_value());
     EXPECT_GT(ok.value(), 0u);
 
@@ -322,7 +322,8 @@ TEST(HaJournalTest, AppendAndWaitTimeoutAndStopUnblock) {
     // with UNAVAILABLE_IN_CURRENT_STATUS — in both cases AppendAndWait must
     // terminate cleanly.
     if (!stop_result.has_value()) {
-        EXPECT_EQ(stop_result.error(), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        EXPECT_EQ(stop_result.error(),
+                  ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 }
 

@@ -741,9 +741,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
 
     if (ErrorCode err = ha_journal_.InitializeFromConfig();
         err != ErrorCode::OK) {
-        throw std::runtime_error(fmt::format(
-            "failed to create HA batch-record OpLog writer: {}",
-            toString(err)));
+        throw std::runtime_error(
+            fmt::format("failed to create HA batch-record OpLog writer: {}",
+                        toString(err)));
     }
 
     CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
@@ -2665,8 +2665,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 continue;
             }
 
-            if (ha_journal_.IsActive() &&
-                !it->transport_endpoint.empty()) {
+            if (ha_journal_.IsActive() && !it->transport_endpoint.empty()) {
                 SegmentUnmountOp op{it->transport_endpoint};
                 auto bytes = struct_pack::serialize(op);
                 auto persist_result = AppendOpLogVisibleBeforeDurable(
