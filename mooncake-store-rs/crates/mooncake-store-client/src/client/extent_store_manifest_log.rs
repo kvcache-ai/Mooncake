@@ -6,6 +6,22 @@ use std::time::{Duration, Instant};
 
 /// Append-only manifest log shared by every object of one extent store.
 ///
+/// Whether a manifest scan accounted for every byte it read.
+///
+/// A scan that skipped a damaged frame still returns the records after it, but
+/// it may also have dropped a tombstone. Callers must not recreate state from a
+/// lossy manifest: promoting a route from it can resurrect a deleted object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ManifestScanIntegrity {
+    Clean,
+    Lossy,
+}
+
+pub(super) struct ManifestScan {
+    pub(super) manifests: Vec<ColdObjectManifest>,
+    pub(super) integrity: ManifestScanIntegrity,
+}
+
 /// One log file plus one snapshot replaces the per-object file under
 /// `manifests/`, so the inode count stays constant as the object count grows.
 /// Records from concurrent puts and deletes are queued to one background
@@ -168,27 +184,44 @@ impl ExtentStoreManifestLog {
     /// Live manifests for one device. The snapshot is read before the log, and
     /// the last record for a locator wins. A damaged record is skipped. Later
     /// records are kept when their own checksum matches; the damaged length is
-    /// not used. A snapshot that contains no valid record still fails the scan.
-    /// The two reads are locked together with compaction so a snapshot publish
-    /// cannot hide records still in the log.
+    /// not used. The two reads are locked together with compaction so a
+    /// snapshot publish cannot hide records still in the log.
     pub(super) fn scan(&self, device_id: &str) -> Result<Vec<ColdObjectManifest>> {
+        Ok(self.scan_with_integrity(device_id)?.manifests)
+    }
+
+    /// Same records as `scan`, plus whether every byte could be accounted for.
+    /// A snapshot holding no readable record is a lossy scan, not an error: the
+    /// device still has valid routes, and failing here would take them offline.
+    pub(super) fn scan_with_integrity(&self, device_id: &str) -> Result<ManifestScan> {
         let _guard = self.read_lock.lock();
-        let mut records = read_manifest_snapshot_records(&self.snapshot_path)?;
-        records.extend(read_manifest_log_records(&self.log_path)?);
+        let (mut records, mut lossy) = read_manifest_snapshot_records(&self.snapshot_path)?;
+        let (log_records, log_lossy) = read_manifest_log_records(&self.log_path)?;
+        lossy |= log_lossy;
+        records.extend(log_records);
         drop(_guard);
-        Ok(collapse_manifest_records(records)
+        let manifests = collapse_manifest_records(records)
             .into_iter()
             .filter(|record| !record.deleted && record.manifest.cold_tier_id == device_id)
             .map(|record| record.manifest)
-            .collect())
+            .collect();
+        Ok(ManifestScan {
+            manifests,
+            integrity: if lossy {
+                ManifestScanIntegrity::Lossy
+            } else {
+                ManifestScanIntegrity::Clean
+            },
+        })
     }
 
     /// Every locator in the log, including tombstones. Legacy per-object
     /// manifest files must not override one of these records.
     pub(super) fn recorded_locators(&self) -> Result<std::collections::HashSet<String>> {
         let _guard = self.read_lock.lock();
-        let mut records = read_manifest_snapshot_records(&self.snapshot_path)?;
-        records.extend(read_manifest_log_records(&self.log_path)?);
+        let (mut records, _) = read_manifest_snapshot_records(&self.snapshot_path)?;
+        let (log_records, _) = read_manifest_log_records(&self.log_path)?;
+        records.extend(log_records);
         drop(_guard);
         Ok(collapse_manifest_records(records)
             .into_iter()
@@ -397,8 +430,16 @@ fn compact_manifest_log(
         return Ok(false);
     }
     let _guard = read_lock.lock();
-    let mut records = read_manifest_snapshot_records(snapshot_path)?;
-    records.extend(read_manifest_log_records(log_path)?);
+    let (mut records, mut lossy) = read_manifest_snapshot_records(snapshot_path)?;
+    let (log_records, log_lossy) = read_manifest_log_records(log_path)?;
+    lossy |= log_lossy;
+    records.extend(log_records);
+    if lossy {
+        // Rewriting the snapshot from a lossy scan would make the damage
+        // permanent: a tombstone that could not be read would be dropped from
+        // both files. Keep the files as they are until the log grows again.
+        return Ok(false);
+    }
     write_manifest_snapshot(snapshot_path, &collapse_manifest_records(records))?;
     file.set_len(0).map_err(|error| {
         StoreError::Transport(format!(
@@ -491,10 +532,18 @@ fn encode_manifest_log_record(manifest: &ColdObjectManifest, deleted: bool) -> R
     Ok(record)
 }
 
-fn read_manifest_snapshot_records(path: &std::path::Path) -> Result<Vec<ManifestLogRecord>> {
+/// Returns the readable records and whether any byte could not be accounted
+/// for. A snapshot with no readable record is lossy rather than fatal: the
+/// routes are the authority, so the device keeps serving while promotion is
+/// skipped.
+fn read_manifest_snapshot_records(
+    path: &std::path::Path,
+) -> Result<(Vec<ManifestLogRecord>, bool)> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false))
+        }
         Err(error) => {
             return Err(StoreError::Transport(format!(
                 "failed to read extent store manifest snapshot {}: {error}",
@@ -502,26 +551,23 @@ fn read_manifest_snapshot_records(path: &std::path::Path) -> Result<Vec<Manifest
             )))
         }
     };
-    let (records, _) = parse_manifest_records(&bytes).map_err(|error| match error {
+    let (records, _, skipped) = parse_manifest_records(&bytes).map_err(|error| match error {
         StoreError::InvalidState(message) => StoreError::InvalidState(format!(
             "extent store manifest snapshot {}: {message}",
             path.display()
         )),
         other => other,
     })?;
-    if !bytes.is_empty() && records.is_empty() {
-        return Err(StoreError::InvalidState(format!(
-            "extent store manifest snapshot {} contains no valid record",
-            path.display()
-        )));
-    }
-    Ok(records)
+    let lossy = skipped > 0 || (!bytes.is_empty() && records.is_empty());
+    Ok((records, lossy))
 }
 
-fn read_manifest_log_records(path: &std::path::Path) -> Result<Vec<ManifestLogRecord>> {
+fn read_manifest_log_records(path: &std::path::Path) -> Result<(Vec<ManifestLogRecord>, bool)> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), false))
+        }
         Err(error) => {
             return Err(StoreError::Transport(format!(
                 "failed to read extent store manifest log {}: {error}",
@@ -529,14 +575,14 @@ fn read_manifest_log_records(path: &std::path::Path) -> Result<Vec<ManifestLogRe
             )))
         }
     };
-    let (records, _) = parse_manifest_records(&bytes).map_err(|error| match error {
+    let (records, _, skipped) = parse_manifest_records(&bytes).map_err(|error| match error {
         StoreError::InvalidState(message) => StoreError::InvalidState(format!(
             "extent store manifest log {}: {message}",
             path.display()
         )),
         other => other,
     })?;
-    Ok(records)
+    Ok((records, skipped > 0))
 }
 
 fn valid_manifest_prefix_len(bytes: &[u8]) -> Result<usize> {
@@ -609,10 +655,13 @@ fn find_next_manifest_frame(bytes: &[u8], from: usize) -> Result<Option<usize>> 
 /// forward for the next frame whose own checksum matches. The damaged frame's
 /// length is not used. The returned length is the end of the last valid
 /// frame, so a torn tail can be truncated without deleting a later record.
-fn parse_manifest_records(bytes: &[u8]) -> Result<(Vec<ManifestLogRecord>, usize)> {
+/// The third value counts gaps: a torn tail that ends the scan is not one,
+/// because that record was never acknowledged to the caller.
+fn parse_manifest_records(bytes: &[u8]) -> Result<(Vec<ManifestLogRecord>, usize, usize)> {
     let mut records = Vec::new();
     let mut offset = 0usize;
     let mut valid_end = 0usize;
+    let mut skipped = 0usize;
     while offset + MANIFEST_RECORD_MIN_LEN <= bytes.len() {
         if let Some(accepted) = accept_manifest_frame(bytes, offset)? {
             if let Some(record) = accepted.record {
@@ -623,11 +672,14 @@ fn parse_manifest_records(bytes: &[u8]) -> Result<(Vec<ManifestLogRecord>, usize
             continue;
         }
         match find_next_manifest_frame(bytes, offset + 1)? {
-            Some(next) => offset = next,
+            Some(next) => {
+                skipped += 1;
+                offset = next;
+            }
             None => break,
         }
     }
-    Ok((records, valid_end))
+    Ok((records, valid_end, skipped))
 }
 
 #[cfg(test)]
@@ -790,7 +842,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let snapshot =
+        let (snapshot, _) =
             read_manifest_snapshot_records(&root.join("meta").join("manifest-snapshot")).unwrap();
         assert!(snapshot.iter().all(|record| !record.deleted));
         assert!(!snapshot
@@ -871,7 +923,7 @@ mod tests {
         drop(log);
         let snapshot_path = root.join("meta").join("manifest-snapshot");
         let mut bytes = std::fs::read(&snapshot_path).unwrap();
-        let (records, _) = parse_manifest_records(&bytes).unwrap();
+        let (records, _, _) = parse_manifest_records(&bytes).unwrap();
         assert_eq!(records.len(), 3);
         let middle = encode_manifest_log_record(&records[0].manifest, false)
             .unwrap()
@@ -894,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_snapshot_with_no_valid_record_rejects_scan() {
+    fn manifest_snapshot_with_no_valid_record_is_lossy_but_readable() {
         let root = temp_root("snapshot-garbage");
         let log = open_for_compact_test(&root);
         log.append(&sample_manifest("locator-a", 1), false).unwrap();
@@ -903,10 +955,14 @@ mod tests {
         let len = std::fs::metadata(&snapshot_path).unwrap().len() as usize;
         std::fs::write(&snapshot_path, vec![0u8; len.max(64)]).unwrap();
         let reopened = ExtentStoreManifestLog::open(&root).expect("log should reopen");
-        assert!(matches!(
-            reopened.scan("device-a"),
-            Err(StoreError::InvalidState(_))
-        ));
+        // A snapshot that lost every record is a damaged index, not a broken
+        // device. The scan reports it so the caller can skip route promotion
+        // and keep serving from the routes that already exist.
+        let scan = reopened.scan_with_integrity("device-a").unwrap();
+        assert_eq!(scan.integrity, ManifestScanIntegrity::Lossy);
+        // The log was truncated by the compaction that wrote this snapshot, so
+        // only the unreadable snapshot is left.
+        assert!(scan.manifests.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -921,7 +977,7 @@ mod tests {
         bytes.extend_from_slice(&good);
         bytes.extend_from_slice(&bad);
         bytes.extend_from_slice(&after);
-        let (records, consumed) = parse_manifest_records(&bytes).unwrap();
+        let (records, consumed, skipped) = parse_manifest_records(&bytes).unwrap();
         assert_eq!(
             records
                 .iter()
@@ -930,10 +986,58 @@ mod tests {
             vec!["locator-a", "locator-c"]
         );
         assert_eq!(consumed, bytes.len());
+        assert_eq!(skipped, 1);
         let mut torn = good.clone();
         torn.extend_from_slice(&[0x4d, 0x45, 0x53, 0x4d, 0x01, 0x00, 0xff]);
-        let (records, consumed) = parse_manifest_records(&torn).unwrap();
+        let (records, consumed, skipped) = parse_manifest_records(&torn).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(consumed, good.len());
+        // A torn tail was never acknowledged, so it is not a gap.
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn manifest_log_reports_a_lossy_scan_after_a_damaged_frame() {
+        let root = temp_root("lossy-scan");
+        let log = ExtentStoreManifestLog::open(&root).expect("log should open");
+        log.append(&sample_manifest("locator-a", 1), false).unwrap();
+        log.append(&sample_manifest("locator-b", 1), false).unwrap();
+        log.append(&sample_manifest("locator-c", 1), false).unwrap();
+        drop(log);
+        let log_path = root.join("meta").join("manifest-log");
+        let mut bytes = std::fs::read(&log_path).unwrap();
+        let first_len = encode_manifest_log_record(&sample_manifest("locator-a", 1), false)
+            .unwrap()
+            .len();
+        bytes[first_len + first_len / 2] ^= 0xff;
+        std::fs::write(&log_path, &bytes).unwrap();
+        let log = ExtentStoreManifestLog::open(&root).expect("log should reopen");
+        let scan = log.scan_with_integrity("device-a").unwrap();
+        assert_eq!(scan.integrity, ManifestScanIntegrity::Lossy);
+        let locators = scan
+            .manifests
+            .iter()
+            .map(|manifest| manifest.object_locator.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(locators, vec!["locator-a", "locator-c"]);
+        // `scan` keeps returning the readable records for accounting.
+        assert_eq!(log.scan("device-a").unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_log_treats_an_unreadable_snapshot_as_lossy() {
+        let root = temp_root("lossy-snapshot");
+        let log = ExtentStoreManifestLog::open(&root).expect("log should open");
+        log.append(&sample_manifest("locator-a", 1), false).unwrap();
+        drop(log);
+        let snapshot_path = root.join("meta").join("manifest-snapshot");
+        std::fs::write(&snapshot_path, vec![0x5au8; 4096]).unwrap();
+        let log = ExtentStoreManifestLog::open(&root).expect("log should reopen");
+        let scan = log.scan_with_integrity("device-a").unwrap();
+        assert_eq!(scan.integrity, ManifestScanIntegrity::Lossy);
+        // The log still holds the record, so accounting keeps working.
+        assert_eq!(scan.manifests.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

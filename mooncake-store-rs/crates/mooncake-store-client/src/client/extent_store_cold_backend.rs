@@ -57,17 +57,27 @@ impl ExtentStoreStorageBackend {
         Ok(true)
     }
 
-    pub(super) fn scan_recovered_objects(&self, device: &ResolvedColdTierTarget) -> Result<Vec<RecoveredColdObject>> {
+    /// Recovered manifests plus whether the manifest could be read completely.
+    /// A lossy result means the caller must not recreate routes from it: a
+    /// tombstone may be missing, and promoting from that state would bring a
+    /// deleted object back. Payloads stay on disk until the orphan sweep in the
+    /// GC design decides their fate.
+    pub(super) fn scan_recovered_objects(
+        &self,
+        device: &ResolvedColdTierTarget,
+    ) -> Result<(Vec<RecoveredColdObject>, bool)> {
         let mut recovered = Vec::new();
-        for manifest in self.manifest_log.scan(&device.cold_tier_id)? {
+        let scan = self.manifest_log.scan_with_integrity(&device.cold_tier_id)?;
+        let mut clean = scan.integrity == ManifestScanIntegrity::Clean;
+        for manifest in scan.manifests {
             self.push_recovered_manifest(
                 &mut recovered,
                 manifest,
                 self.engine.root.join("meta").join("manifest-log"),
             )?;
         }
-        self.recover_legacy_manifests(device, &mut recovered)?;
-        Ok(recovered)
+        clean &= self.recover_legacy_manifests(device, &mut recovered)?;
+        Ok((recovered, clean))
     }
 
     fn push_recovered_manifest(
@@ -101,11 +111,11 @@ impl ExtentStoreStorageBackend {
         &self,
         device: &ResolvedColdTierTarget,
         recovered: &mut Vec<RecoveredColdObject>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let directory = self.engine.root.join("manifests");
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(error) => {
                 return Err(StoreError::Transport(format!(
                     "failed to scan extent store manifest directory {}: {error}",
@@ -113,6 +123,7 @@ impl ExtentStoreStorageBackend {
                 )))
             }
         };
+        let mut clean = true;
         let covered = self.manifest_log.recorded_locators()?;
         for entry in entries {
             let entry = entry.map_err(|error| {
@@ -135,7 +146,21 @@ impl ExtentStoreStorageBackend {
                     )))
                 }
             };
-            let manifest = decode_cold_object_manifest(&encoded)?;
+            let manifest = match decode_cold_object_manifest(&encoded) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    // One unreadable legacy file must not take the device down.
+                    // It is treated like a missing record: the payload stays
+                    // until the orphan sweep, and promotion is skipped.
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "extent store startup recovery: skipping unreadable legacy manifest"
+                    );
+                    clean = false;
+                    continue;
+                }
+            };
             if manifest.cold_tier_id != device.cold_tier_id
                 || covered.contains(&manifest.object_locator)
             {
@@ -147,14 +172,16 @@ impl ExtentStoreStorageBackend {
             );
             if path.file_name().and_then(|name| name.to_str()) != Some(expected_file_name.as_str())
             {
-                return Err(StoreError::InvalidState(format!(
-                    "extent store manifest {} locator does not match file name",
-                    path.display()
-                )));
+                tracing::warn!(
+                    path = %path.display(),
+                    "extent store startup recovery: legacy manifest locator does not match file name"
+                );
+                clean = false;
+                continue;
             }
             self.push_recovered_manifest(recovered, manifest, path)?;
         }
-        Ok(())
+        Ok(clean)
     }
 
     pub(super) fn contains_materialized(

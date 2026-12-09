@@ -2,7 +2,7 @@ use super::*;
 
 #[path = "extent_store_manifest_log.rs"]
 mod extent_store_manifest_log;
-use extent_store_manifest_log::ExtentStoreManifestLog;
+use extent_store_manifest_log::{ExtentStoreManifestLog, ManifestScanIntegrity};
 
 #[cfg(feature = "gds")]
 use std::ffi::CString;
@@ -4955,19 +4955,17 @@ mod extent_store_engine_tests {
         let encoded = encode_cold_object_manifest(&manifest).expect("manifest should encode");
         let directory = root.path().join("manifests");
         std::fs::create_dir_all(&directory).expect("legacy manifest directory should be created");
-        let file_name = format!(
-            "{}.bin",
-            encode_backend_component(&manifest.object_locator)
-        );
+        let file_name = format!("{}.bin", encode_backend_component(&manifest.object_locator));
         std::fs::write(directory.join(file_name), encoded)
             .expect("legacy manifest should be written");
 
         let device = legacy_manifest_device(root.path());
         let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
             .expect("backend should restart");
-        let recovered = backend
+        let (recovered, clean) = backend
             .scan_recovered_objects(&device)
             .expect("legacy manifest should scan");
+        assert!(clean);
         assert_eq!(recovered.len(), 1);
         assert_eq!(
             recovered[0].manifest.object_locator,
@@ -4980,9 +4978,10 @@ mod extent_store_engine_tests {
         drop(backend);
         let backend = ExtentStoreStorageBackend::new_with_segment_size(root.path(), segment_size)
             .expect("backend should restart after delete");
-        let recovered = backend
+        let (recovered, clean) = backend
             .scan_recovered_objects(&device)
             .expect("scan after delete should succeed");
+        assert!(clean);
         assert!(recovered.is_empty());
     }
 
