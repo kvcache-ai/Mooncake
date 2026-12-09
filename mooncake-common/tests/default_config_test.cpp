@@ -30,16 +30,20 @@ TEST(YltLoggingDeathTest, AcceptedLogRecordIsConsumed) {
             struct pollfd reader{};
             reader.fd = output[0];
             reader.events = POLLIN;
-            char buffer[1024];
-            const auto bytes = ::poll(&reader, 1, 5000) > 0
-                                   ? ::read(output[0], buffer, sizeof(buffer))
-                                   : 0;
-            const bool consumed =
-                bytes > 0 &&
-                std::string_view(buffer, static_cast<size_t>(bytes))
-                        .find("ylt-consumer-regression") !=
-                    std::string_view::npos;
+            const auto record_consumed = [&](int timeout_ms) {
+                char buffer[1024];
+                const auto bytes =
+                    ::poll(&reader, 1, timeout_ms) > 0
+                        ? ::read(output[0], buffer, sizeof(buffer))
+                        : 0;
+                return bytes > 0 &&
+                       std::string_view(buffer, static_cast<size_t>(bytes))
+                               .find("ylt-consumer-regression") !=
+                           std::string_view::npos;
+            };
+            bool consumed = record_consumed(5000);
             easylog::stop_async_log();
+            consumed = consumed || record_consumed(0);
             std::_Exit(consumed ? 0 : 2);
         },
         ::testing::ExitedWithCode(0), "");
