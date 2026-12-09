@@ -33,6 +33,10 @@ STORE_RS_CLI_ENTRY_POINTS = {
     "mooncake-store-rs-admin": "mooncake._launcher:store_rs_admin",
     "mooncake-store-rs-bench": "mooncake._launcher:store_rs_bench",
 }
+STORE_P2P_CLI_ENTRY_POINTS = {
+    "mooncake_p2p_master": "mooncake._launcher:store_p2p_master",
+    "mooncake_p2p_client": "mooncake._launcher:store_p2p_client",
+}
 
 
 def test_scikit_build_core_is_the_only_build_backend() -> None:
@@ -53,6 +57,7 @@ def test_scikit_build_core_is_the_only_build_backend() -> None:
     assert project["tool"]["scikit-build"]["cmake"]["define"]["USE_CUDA"] is False
     assert project["tool"]["scikit-build"]["cmake"]["define"]["WITH_EP"] is False
     assert project["tool"]["scikit-build"]["cmake"]["define"]["WITH_STORE_RS"] is False
+    assert project["tool"]["scikit-build"]["cmake"]["define"]["WITH_STORE_P2P"] is False
 
 
 def test_conductor_only_abi3_configuration_is_rejected(tmp_path: Path) -> None:
@@ -377,6 +382,9 @@ def test_cli_entry_points_remain_stable_across_build_interfaces() -> None:
     assert {
         name: scripts[name] for name in STORE_RS_CLI_ENTRY_POINTS
     } == STORE_RS_CLI_ENTRY_POINTS
+    assert {
+        name: scripts[name] for name in STORE_P2P_CLI_ENTRY_POINTS
+    } == STORE_P2P_CLI_ENTRY_POINTS
     old_store_rs_commands = {
         "mooncake-store-client",
         "mooncake-store-admin",
@@ -402,6 +410,25 @@ def test_legacy_store_rs_wheel_build_is_explicitly_opt_in() -> None:
     assert "--target" in store_rs_builder
     assert "build_store_rs" in store_rs_builder
     assert "INCLUDE_STORE_RS=1" in store_rs_builder
+
+
+def test_legacy_store_p2p_wheel_build_is_explicitly_opt_in() -> None:
+    legacy_project = tomllib.loads(
+        (REPOSITORY_ROOT / "mooncake-wheel" / "pyproject.toml").read_text()
+    )
+    assert STORE_P2P_CLI_ENTRY_POINTS.keys().isdisjoint(
+        legacy_project["project"]["scripts"]
+    )
+
+    legacy_builder = (REPOSITORY_ROOT / "scripts" / "build_wheel.sh").read_text()
+    store_p2p_builder = (
+        REPOSITORY_ROOT / "scripts" / "build_store_p2p_wheel.sh"
+    ).read_text()
+    assert 'INCLUDE_STORE_P2P="${INCLUDE_STORE_P2P:-0}"' in legacy_builder
+    assert 'if [ "$INCLUDE_STORE_P2P" = "1" ]' in legacy_builder
+    assert "--target" in store_p2p_builder
+    assert "build_store_p2p" in store_p2p_builder
+    assert "INCLUDE_STORE_P2P=1" in store_p2p_builder
 
 
 def test_cli_build_inputs_use_the_canonical_sources() -> None:

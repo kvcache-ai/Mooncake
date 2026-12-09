@@ -239,6 +239,35 @@ assert store.received == {"local_hostname": "direct"}
     )
 
 
+def test_p2p_selection_without_private_extension_has_a_feature_error(
+    tmp_path: Path,
+) -> None:
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(PYTHON_SOURCE)
+    environment["MOONCAKE_STORE_BACKEND"] = "p2p"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+sys.modules["mooncake._store_p2p"] = None
+import mooncake.store
+""",
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, result.stdout
+    assert (
+        "MOONCAKE_STORE_BACKEND='p2p' requires mooncake._store_p2p "
+        "from a Mooncake wheel built with WITH_STORE_P2P=ON."
+    ) in result.stderr, result.stderr
+
+
 def test_rs_selection_uses_private_native_and_rejects_cpp_only_apis(
     tmp_path: Path,
 ) -> None:
@@ -320,7 +349,10 @@ def test_rs_selection_without_private_extension_has_a_feature_error(
     assert "requires a Mooncake wheel built with WITH_STORE_RS=ON" in result.stderr
 
 
-def test_importing_mooncake_does_not_load_a_store_backend(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ["rs", "p2p"])
+def test_importing_mooncake_does_not_load_a_store_backend(
+    tmp_path: Path, backend: str
+) -> None:
     _run_python(
         tmp_path,
         """
@@ -332,6 +364,7 @@ import mooncake.engine
 assert "mooncake.store" not in sys.modules
 assert "mooncake._store" not in sys.modules
 assert "mooncake._store_rs" not in sys.modules
+assert "mooncake._store_p2p" not in sys.modules
 """,
-        backend="rs",
+        backend=backend,
     )
