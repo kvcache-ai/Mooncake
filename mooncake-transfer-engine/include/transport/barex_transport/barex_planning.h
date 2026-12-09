@@ -22,8 +22,9 @@
 #include <vector>
 
 // Pure request-planning helpers for BarexTransport. Kept free of the accl_barex
-// SDK so that the slicing arithmetic, the per-channel split and the opcode
-// partition can be unit tested without hardware or USE_BAREX.
+// SDK so that the slicing arithmetic, the per-channel split, the opcode
+// partition and the key-slot eligibility rules can be unit tested without
+// hardware or USE_BAREX.
 namespace mooncake {
 namespace barex {
 
@@ -144,6 +145,28 @@ OpcodeSplit splitByOpcode(int begin, int end, IsReadFn is_read) {
         }
     }
     return split;
+}
+
+// A buffer's lkey/rkey arrays hold one entry per local NIC, and
+// registerLocalMemoryBase leaves a 0 where the registration produced no MR for
+// that NIC. A 0 therefore means "this NIC cannot reach the buffer" rather than
+// a usable key: an lkey only means something inside its own device's protection
+// domain, so a device may only be selected when its own slot is populated.
+template <typename Key>
+inline bool deviceHasKey(const std::vector<Key> &keys, int device) {
+    return device >= 0 && static_cast<size_t>(device) < keys.size() &&
+           keys[device] != 0;
+}
+
+// Resolve the peer key for the NIC a channel landed on. Returns nullptr when
+// the peer published no key for that NIC, in which case the caller has to fail
+// the range instead of posting some other key.
+template <typename Key>
+inline const Key *peerKeyForNic(const std::vector<Key> &dest_rkeys,
+                                int peer_nic) {
+    if (peer_nic < 0 || static_cast<size_t>(peer_nic) >= dest_rkeys.size())
+        return nullptr;
+    return dest_rkeys[peer_nic] == 0 ? nullptr : &dest_rkeys[peer_nic];
 }
 
 }  // namespace barex

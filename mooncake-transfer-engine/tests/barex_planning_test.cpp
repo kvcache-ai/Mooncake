@@ -340,6 +340,45 @@ TEST(BarexSplitByOpcodeTest, PartitionsCoverTheRangeExactlyOnce) {
     for (int idx : split.write) EXPECT_FALSE(is_read[idx]);
 }
 
+// Two active HCAs, but the buffer was only registered on HCA 0: the second
+// slot stays 0 instead of borrowing HCA 0's key, so the selector must never
+// hand out HCA 1 for this buffer.
+TEST(BarexKeySlotTest, SparseRegistrationExcludesTheMissingNic) {
+    const std::vector<uint32_t> keys = {0x1100, 0};
+    EXPECT_TRUE(deviceHasKey(keys, 0));
+    EXPECT_FALSE(deviceHasKey(keys, 1));
+    // Out of range and negative indices are not devices at all.
+    EXPECT_FALSE(deviceHasKey(keys, 2));
+    EXPECT_FALSE(deviceHasKey(keys, -1));
+    EXPECT_FALSE(deviceHasKey(std::vector<uint32_t>{}, 0));
+}
+
+// The peer NIC id carried by a channel can name a slot the peer never
+// published; that has to resolve to "no key" rather than to some other slot.
+TEST(BarexPeerKeyTest, ResolvesOnlyPublishedSlots) {
+    const std::vector<uint32_t> keys = {0x2200, 0x2201};
+    const auto *first = peerKeyForNic(keys, 0);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(*first, 0x2200u);
+    const auto *second = peerKeyForNic(keys, 1);
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(*second, 0x2201u);
+    // A channel whose peer NIC id equals the key-vector length.
+    EXPECT_EQ(peerKeyForNic(keys, 2), nullptr);
+    EXPECT_EQ(peerKeyForNic(keys, -1), nullptr);
+    // A zero slot means the peer has no registration on that NIC.
+    EXPECT_EQ(peerKeyForNic(std::vector<uint32_t>{0}, 0), nullptr);
+}
+
+// EFA/CXI widen mr_key_t to 64 bits, so the helper must stay key-type generic.
+TEST(BarexPeerKeyTest, KeepsWideKeysIntact) {
+    const std::vector<uint64_t> keys = {0x1234567890ull, 0};
+    const auto *key = peerKeyForNic(keys, 0);
+    ASSERT_NE(key, nullptr);
+    EXPECT_EQ(*key, 0x1234567890ull);
+    EXPECT_EQ(peerKeyForNic(keys, 1), nullptr);
+}
+
 }  // namespace
 }  // namespace barex
 }  // namespace mooncake

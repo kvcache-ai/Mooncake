@@ -129,11 +129,29 @@ int BarexContext::submitPostSend(
         auto split = barex::splitByOpcode(start, end, [&](int idx) {
             return slice_list[idx]->opcode == Transport::TransferRequest::READ;
         });
-        auto build_payload = [&](const std::vector<int>& idxs) {
+        auto build_payload = [&](const std::vector<int>& idxs)
+            -> std::shared_ptr<std::vector<rw_memp_t>> {
             auto datas = std::make_shared<std::vector<rw_memp_t>>();
             datas->reserve(idxs.size());
             for (int idx : idxs) {
                 Transport::Slice* slice = slice_list[idx];
+                // The peer key depends on which NIC the channel landed on, so
+                // it can only be resolved here. A missing slot, or the 0 that
+                // registerLocalMemoryBase leaves when the peer never exported
+                // this buffer on that NIC, is a hard error: Slice::rdma shares
+                // a union with the other transports' payloads and is recycled
+                // from a process-wide cache, so dest_rkey would be whatever
+                // another transport last wrote there, possibly a valid key for
+                // a different address. Refusing is the only safe answer.
+                const auto *peer_key =
+                    barex::peerKeyForNic(slice->dest_rkeys, peer_nic_id);
+                if (!peer_key) {
+                    LOG(ERROR) << "no peer rkey for nic " << peer_nic_id
+                               << " (" << slice->dest_rkeys.size()
+                               << " slots), target " << target << ", dev "
+                               << device_id;
+                    return nullptr;
+                }
                 accl::barex::rw_memp_t w_m;
                 w_m.sg.addr = (uint64_t)slice->source_addr;
                 w_m.sg.length = (uint32_t)slice->length;
@@ -141,14 +159,7 @@ int BarexContext::submitPostSend(
                 w_m.data.d_type = barex_use_cpu_ ? CPU : GPU;
                 w_m.data.device_id = barex_local_device_;
                 w_m.r_addr = slice->rdma.dest_addr;
-                // The peer key depends on which NIC the channel landed on, so
-                // it can only be resolved here.
-                if (peer_nic_id >= 0 &&
-                    peer_nic_id < static_cast<int>(slice->dest_rkeys.size())) {
-                    w_m.r_key = slice->dest_rkeys[peer_nic_id];
-                } else {
-                    w_m.r_key = slice->rdma.dest_rkey;
-                }
+                w_m.r_key = *peer_key;
                 w_m.r_ttl_ms = UINT64_MAX;
                 datas->emplace_back(std::move(w_m));
             }
@@ -159,6 +170,12 @@ int BarexContext::submitPostSend(
                               const std::vector<int>& idxs) -> int {
             if (idxs.empty()) return 0;
             auto payload = build_payload(idxs);
+            if (!payload) {
+                // Nothing of this range has been posted yet, so a single
+                // markFailed() per slice below settles it exactly once.
+                fail_unposted(start);
+                return -3;
+            }
             auto posted_idxs = std::make_shared<std::vector<int>>(idxs);
             bool print_log = print_log_;
             uint64_t start_time = print_log ? getCurrentTimeUs() : 0;
@@ -224,7 +241,10 @@ int BarexContext::submitPostSend(
         w_m.data.d_type = barex_use_cpu_ ? CPU : GPU;
         w_m.data.device_id = barex_local_device_;
         w_m.r_addr = slice->rdma.dest_addr;
-        w_m.r_key = slice->rdma.dest_rkey;
+        // Filled in per channel below, once the peer NIC is known. Never read
+        // Slice::rdma.dest_rkey here: barex does not assign it, and the field
+        // is a union shared with the other transports in a recycled slice.
+        w_m.r_key = 0;
         w_m.r_ttl_ms = UINT64_MAX;
         auto& dev_map = sid_dev_data_map[slice->target_id];
         int lkey_index = slice->rdma.lkey_index;
@@ -291,15 +311,22 @@ int BarexContext::submitPostSend(
                 auto slice_chunk_write =
                     std::make_shared<std::vector<Transport::Slice*>>();
                 for (size_t idx = begin_idx; idx < end_idx; idx++) {
-                    data_vec[idx].r_key =
-                        slice_vec[idx]->dest_rkeys[peer_nic_id];
-                    if (slice_vec[idx]->opcode ==
-                        Transport::TransferRequest::READ) {
+                    Transport::Slice* slice = slice_vec[idx];
+                    const auto *peer_key =
+                        barex::peerKeyForNic(slice->dest_rkeys, peer_nic_id);
+                    if (!peer_key) {
+                        LOG(ERROR) << "no peer rkey for nic " << peer_nic_id
+                                   << ", sid " << sid << ", dev " << dev;
+                        mark_unsubmitted_failed();
+                        return -3;
+                    }
+                    data_vec[idx].r_key = *peer_key;
+                    if (slice->opcode == Transport::TransferRequest::READ) {
                         data_chunk_read->emplace_back(data_vec[idx]);
-                        slice_chunk_read->emplace_back(slice_vec[idx]);
+                        slice_chunk_read->emplace_back(slice);
                     } else {
                         data_chunk_write->emplace_back(data_vec[idx]);
-                        slice_chunk_write->emplace_back(slice_vec[idx]);
+                        slice_chunk_write->emplace_back(slice);
                     }
                 }
 
