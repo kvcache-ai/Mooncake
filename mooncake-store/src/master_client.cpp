@@ -13,6 +13,7 @@
 #include "mutex.h"
 #include "rpc_service.h"
 #include "types.h"
+#include "common/prefix_matcher.h"
 #include "common/scoped_vlog_timer.h"
 #include "master_metric_manager.h"
 #include "version.h"
@@ -1076,6 +1077,9 @@ tl::expected<long, ErrorCode> MasterClient::RemoveByPrefixes(
     const std::vector<std::string>& prefixes, bool force) {
     ScopedVLogTimer timer(1, "MasterClient::RemoveByPrefixes");
     timer.LogRequest("prefix_count=", prefixes.size(), ", force=", force);
+    if (!PrefixMatcher::IsValid(prefixes)) {
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    }
     auto result = invoke_rpc<&WrappedMasterService::RemoveByPrefixes, long>(
         prefixes, force, tenant_id_.value());
     timer.LogResponseExpected(result);

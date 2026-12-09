@@ -2,6 +2,7 @@
 #include "client_service.h"
 #include "client_buffer.h"
 #include "common/client_buffer_allocation.h"
+#include "common/prefix_matcher.h"
 #include "count_min_sketch.h"
 #include "device/accelerator_registry.h"
 #include "local_hot_cache.h"
@@ -274,14 +275,17 @@ TEST_F(LocalHotCacheTest, PrefixRemovalInvalidatesOnlyMatchingCachedKeys) {
          {"session.1/a", "session.1/b", "session.10/a", "keep/a"}) {
         ASSERT_TRUE(PutHotKeyHelper(cache, key, slice));
     }
-    EXPECT_EQ(cache.RemoveHotKeysByPrefixes(
-                  {"session.1/a", "session.1/", "session.1/"}),
-              2u);
+    const auto matcher =
+        PrefixMatcher::Create({"session.1/a", "session.1/", "session.1/"});
+    ASSERT_TRUE(matcher);
+    EXPECT_EQ(cache.RemoveHotKeysByPrefixes(*matcher), 2u);
     EXPECT_FALSE(cache.HasHotKey("session.1/a"));
     EXPECT_FALSE(cache.HasHotKey("session.1/b"));
     EXPECT_TRUE(cache.HasHotKey("session.10/a"));
     EXPECT_TRUE(cache.HasHotKey("keep/a"));
-    EXPECT_EQ(cache.RemoveHotKeysByPrefixes({}), 0u);
+    const auto token = cache.AcquirePutToken("keep/a");
+    EXPECT_EQ(cache.RemoveHotKeysByPrefixes(*PrefixMatcher::Create({})), 0u);
+    EXPECT_TRUE(cache.IsPutTokenValid("keep/a", token));
 }
 
 TEST_F(LocalHotCacheTest, ClientPrefixRemovalReachesMasterAndInvalidatesCache) {
@@ -326,6 +330,48 @@ TEST_F(LocalHotCacheTest, ClientPrefixRemovalReachesMasterAndInvalidatesCache) {
     std::vector<Slice> slices{{readback.data(), readback.size()}};
     ASSERT_TRUE(ctx.client->Get(keep, slices).has_value());
     EXPECT_EQ(readback, replacement);
+}
+
+TEST_F(LocalHotCacheTest, PrefixRemovalRejectsFillFromEarlierRemoteRead) {
+    auto& writer = SetupTestClientWithHotCache();
+    ASSERT_NE(writer.segment_ptr, nullptr);
+    auto reader = CreateTestClient(getLocalIpAddress() + ":12346");
+    ASSERT_TRUE(reader);
+    auto cache = (*reader)->GetHotCache();
+    ASSERT_TRUE(cache);
+
+    const std::string key = "pending-fill/chunk";
+    PutTestData(writer.client.get(), key, "old");
+    const auto single = (*reader)->Query(key);
+    const auto batch = (*reader)->BatchQuery({key});
+    ASSERT_TRUE(single);
+    ASSERT_EQ(batch.size(), 1u);
+    ASSERT_TRUE(batch[0]);
+    ASSERT_TRUE(cache->IsPutTokenValid(key, single->hot_cache_token));
+    ASSERT_TRUE(cache->IsPutTokenValid(key, batch[0]->hot_cache_token));
+
+    // The ranged Get copies the remote bytes without automatically submitting
+    // a fill. This lets us run prefix removal exactly between copy and submit.
+    std::string bytes(3, ' ');
+    std::vector<Slice> slices{{bytes.data(), bytes.size()}};
+    ASSERT_TRUE((*reader)->Get(key, *single, slices, 0));
+    ASSERT_EQ(bytes, "old");
+    ASSERT_FALSE(cache->HasHotKey(key));
+    const auto removed = (*reader)->RemoveByPrefixes({"pending-fill/"}, true);
+    ASSERT_TRUE(removed);
+    ASSERT_EQ(*removed, 1);
+    PutTestData(writer.client.get(), key, "new");
+
+    {
+        LocalHotCacheHandler handler(cache, 1);
+        ASSERT_TRUE(
+            handler.SubmitPutTask(key, slices[0], single->hot_cache_token));
+        ASSERT_TRUE(
+            handler.SubmitPutTask(key, slices[0], batch[0]->hot_cache_token));
+    }  // Joining the worker ensures both fills attempted publication.
+    EXPECT_FALSE(cache->HasHotKey(key));
+    ASSERT_TRUE((*reader)->Get(key, slices));
+    EXPECT_EQ(bytes, "new");
 }
 
 // Test LocalHotCache construction
@@ -715,7 +761,8 @@ TEST_F(LocalHotCacheTest, LocalHotCacheHandlerBasic) {
     slice.size = slice_size;
 
     // Submit task
-    EXPECT_TRUE(handler.SubmitPutTask("async_key", slice));
+    EXPECT_TRUE(handler.SubmitPutTask("async_key", slice,
+                                      cache->AcquirePutToken("async_key")));
 
     // Wait a bit for async processing
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -736,7 +783,7 @@ TEST_F(LocalHotCacheTest, LocalHotCacheHandlerNullCache) {
     slice.size = 1024;
 
     // Should return false since hot_cache_ is null
-    EXPECT_FALSE(handler.SubmitPutTask("key", slice));
+    EXPECT_FALSE(handler.SubmitPutTask("key", slice, {}));
 }
 
 // Regression test: a block recycled from the LRU must still accept objects up
@@ -767,7 +814,8 @@ TEST_F(LocalHotCacheTest, RecycledBlockAcceptsLargerObject) {
     // 1) Cache a small object. The block's logical size shrinks to small_size.
     const size_t small_size = 1024;  // 1KB
     Slice small_slice = CreateSlice(small_size, 'S');
-    ASSERT_TRUE(handler.SubmitPutTask("small_key", small_slice));
+    ASSERT_TRUE(handler.SubmitPutTask("small_key", small_slice,
+                                      cache->AcquirePutToken("small_key")));
     ASSERT_TRUE(wait_for_key("small_key"));
 
     // 2) Cache a larger object that still fits the block. This forces
@@ -775,7 +823,8 @@ TEST_F(LocalHotCacheTest, RecycledBlockAcceptsLargerObject) {
     //    fix this returned false (large_size > stale block->size of 1KB).
     const size_t large_size = 32 * 1024;  // 32KB: > small_size, <= block_size
     Slice large_slice = CreateSlice(large_size, 'L');
-    EXPECT_TRUE(handler.SubmitPutTask("large_key", large_slice));
+    EXPECT_TRUE(handler.SubmitPutTask("large_key", large_slice,
+                                      cache->AcquirePutToken("large_key")));
     ASSERT_TRUE(wait_for_key("large_key"));
 
     // The larger object is fully cached with the correct length and data, and

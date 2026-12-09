@@ -7714,6 +7714,8 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 
     VLOG(1) << "action=remove_by_regex, pattern=" << regex_pattern
             << ", removed_count=" << result.removed_count;
+    // Preserve the regex API's partial-success count for existing callers.
+    // RemoveByPrefixes exposes the first OpLog error so its callers can retry.
     return result.removed_count;
 }
 

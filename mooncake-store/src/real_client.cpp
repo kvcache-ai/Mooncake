@@ -520,7 +520,7 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id);
+        qr.resolved_tenant_id, qr.hot_cache_token);
 }
 
 bool IsLocalDiskMasterLeaseExpired(const QueryResult &query_result,

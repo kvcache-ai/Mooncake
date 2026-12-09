@@ -16,10 +16,24 @@ namespace mooncake {
 // across scans.
 class PrefixMatcher {
    public:
+    static constexpr size_t kMaxPrefixes = 4096;
+    static constexpr size_t kMaxTotalBytes = 1024 * 1024;
+
+    static bool IsValid(const std::vector<std::string>& prefixes) {
+        if (prefixes.size() > kMaxPrefixes) return false;
+        size_t remaining = kMaxTotalBytes;
+        for (const auto& prefix : prefixes) {
+            if (prefix.empty() || prefix.size() > remaining) return false;
+            remaining -= prefix.size();
+        }
+        return true;
+    }
+
     static std::optional<PrefixMatcher> Create(
-        std::vector<std::string> prefixes) {
+        const std::vector<std::string>& input) {
+        if (!IsValid(input)) return std::nullopt;
+        auto prefixes = input;
         std::sort(prefixes.begin(), prefixes.end());
-        if (!prefixes.empty() && prefixes.front().empty()) return std::nullopt;
         size_t kept = 0;
         for (size_t i = 0; i < prefixes.size(); ++i) {
             if (kept && prefixes[i].starts_with(prefixes[kept - 1])) {
@@ -33,6 +47,8 @@ class PrefixMatcher {
         prefixes.resize(kept);
         return PrefixMatcher(std::move(prefixes));
     }
+
+    bool Empty() const { return prefixes_.empty(); }
 
     bool Matches(std::string_view key) const {
         const auto it = std::upper_bound(

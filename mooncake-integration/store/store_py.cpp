@@ -3197,7 +3197,8 @@ NB_MODULE(_store, m) {
             },
             py::arg("prefixes"), py::arg("force") = false,
             "Remove objects matching any literal prefix in one scan. Empty "
-            "lists remove nothing; empty prefixes are invalid. Returns the "
+            "lists remove nothing. Empty prefixes, more than 4096 prefixes, "
+            "or more than 1 MiB of prefix bytes are invalid. Returns the "
             "removed object count or a negative error code. On failure some "
             "matches may already have been removed. Direct clients only.")
         .def(

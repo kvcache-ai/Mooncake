@@ -25,6 +25,10 @@ class TestRemoveByPrefixes(unittest.TestCase):
             self.assertEqual(store.put(key, b"value"), 0)
         self.assertEqual(store.remove_by_prefixes([], force=True), 0)
         self.assertLess(store.remove_by_prefixes([target, ""], force=True), 0)
+        self.assertLess(store.remove_by_prefixes([target] * 4097, force=True), 0)
+        self.assertLess(
+            store.remove_by_prefixes([target, "x" * (1 << 20)], force=True), 0
+        )
         self.assertEqual(store.get(target + "a/chunk"), b"value")
         self.assertEqual(
             store.remove_by_prefixes([target + "a/", target, target], force=True),

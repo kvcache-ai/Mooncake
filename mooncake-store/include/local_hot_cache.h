@@ -19,6 +19,8 @@
 
 namespace mooncake {
 
+class PrefixMatcher;
+
 struct LocalHotCacheConfig {
     size_t total_size_bytes = 0;
     size_t block_size_bytes = 16 * 1024 * 1024;
@@ -29,7 +31,7 @@ struct LocalHotCacheConfig {
 };
 
 /**
- * @brief Token captured at async hot cache fill submission time.
+ * @brief Token captured before querying replicas for a cacheable read.
  * Invalidated when RemoveHotKey, BumpKeyGeneration, or Clear bumps
  * generation/epoch.
  */
@@ -134,8 +136,9 @@ class LocalHotCache {
      */
     size_t RemoveHotKeys(const std::vector<std::string>& keys);
 
-    // Literal prefix union; empty prefixes are invalid.
-    size_t RemoveHotKeysByPrefixes(const std::vector<std::string>& prefixes);
+    // Invalidate outstanding fills and evict entries matching validated
+    // prefixes.
+    size_t RemoveHotKeysByPrefixes(const PrefixMatcher& matcher);
 
     /**
      * @brief Remove cached keys matching a regex from the hot cache.
@@ -174,6 +177,8 @@ class LocalHotCache {
      * @brief Capture the current put token for async hot cache fill validation.
      */
     HotCachePutToken AcquirePutToken(const std::string& key);
+    std::vector<HotCachePutToken> AcquirePutTokens(
+        const std::vector<std::string>& keys);
 
     /**
      * @brief Check whether an async put token is still valid.
@@ -239,6 +244,7 @@ class LocalHotCache {
     bool putHotKeyLocked(HotMemBlock* block);
     bool removeHotKeyLocked(const std::string& key);
     bool hasActiveBlockForKeyLocked(const std::string& key) const;
+    HotCachePutToken getPutTokenLocked(const std::string& key) const;
     bool isPutTokenValidLocked(const std::string& key,
                                const HotCachePutToken& token) const;
 
@@ -262,7 +268,7 @@ class LocalHotCache {
         key_to_lru_it_ GUARDED_BY(lru_mutex_);
     std::unordered_map<std::string, uint64_t> key_generation_
         GUARDED_BY(lru_mutex_);
-    std::atomic<uint64_t> cache_epoch_{0};
+    std::atomic<uint64_t> cache_epoch_;
 };
 
 /**
@@ -322,10 +328,12 @@ class LocalHotCacheHandler {
      * The caller may free the source slice memory after this function returns.
      * @param key Cache key: {object key}
      * @param slice Source slice to cache.
+     * @param token Invalidation token captured before querying the key.
      * @return true if task was successfully submitted, false otherwise (e.g.,
      * hot_cache_ is null or handler is shutdown).
      */
-    bool SubmitPutTask(const std::string& key, const Slice& slice);
+    bool SubmitPutTask(const std::string& key, const Slice& slice,
+                       HotCachePutToken token);
 
    private:
     void workerThread();

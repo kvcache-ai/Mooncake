@@ -210,6 +210,34 @@ TEST_F(TenantIterationTest, RemoveByPrefixesRejectsEmptyPrefixBeforeDeleting) {
 }
 
 TEST_F(TenantIterationTest,
+       RemoveByPrefixesChecksInputLimitsBeforeDeletingWideMatch) {
+    MasterService service(MultiTenantConfig());
+    const auto context = PrepareSimpleSegment(service);
+    constexpr int kMatches = 1024;
+    PutKeys(service, context.client_id, kTenantA, "wide/", kMatches);
+    PutKeys(service, context.client_id, kTenantA, "keep/", 1);
+    std::vector<std::string> prefixes(PrefixMatcher::kMaxPrefixes + 1, "wide/");
+    auto result = service.RemoveByPrefixes(prefixes, kTenantA, true);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+
+    // Both budgets apply to the raw input, including covered prefixes.
+    prefixes.pop_back();
+    const size_t other_bytes = (prefixes.size() - 1) * prefixes.front().size();
+    prefixes.back().resize(PrefixMatcher::kMaxTotalBytes - other_bytes + 1,
+                           'x');
+    result = service.RemoveByPrefixes(prefixes, kTenantA, true);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ErrorCode::INVALID_PARAMS);
+
+    prefixes.back().pop_back();  // Exactly at both limits.
+    result = service.RemoveByPrefixes(prefixes, kTenantA, true);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(*result, kMatches);
+    EXPECT_EQ(KeysOf(service, kTenantA), (std::set<std::string>{"keep/0"}));
+}
+
+TEST_F(TenantIterationTest,
        RemoveByPrefixesPreservesLeasesAndIncompleteWrites) {
     MasterService service(MultiTenantConfig());
     const auto context = PrepareSimpleSegment(service);
