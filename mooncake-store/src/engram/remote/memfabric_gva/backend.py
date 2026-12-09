@@ -1,11 +1,12 @@
-"""A3/A5 Engram lookup from MemFabric SHM global HBM addresses."""
+"""Engram AICore lookup from MemFabric BM HBM addresses."""
 
 import contextlib
 import ctypes
+import hashlib
 
 import numpy as np
 
-from .layout import ShmLayout
+from .layout import BmLayout
 from .runtime import acquire, release
 
 
@@ -32,14 +33,17 @@ class MemFabricGvaBackend:
 
         self.assignment = assignment
         self.device = torch.npu.current_device()
-        self.layout = ShmLayout(tables, owners, num_shards, num_callers)
+        self.layout = BmLayout(tables, owners, num_shards, num_callers)
+        self.namespace = namespace
+        self.timeout = timeout
         self.rank = shard_id * num_callers + caller_id
         self.capacity = max_lookup_rows
         self.metadata = {}
         self.closed = False
-        self.shm = self.handle = self.kernel = None
+        self.bm = self.handle = self.kernel = None
+        self.rank_gvas = {}
         self._runtime_owned = False
-        self.shm_id = config.memfabric_shm_id
+        self.bm_id = config.memfabric_bm_id
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("Initialize MemFabric GVA before graph capture")
         if set(local_tables) != set(self.layout.local_names(shard_id)):
@@ -65,7 +69,7 @@ class MemFabricGvaBackend:
         rendezvous = self.assignment.rendezvous(namespace, "memfabric_gva", timeout)
         identity = [
             self.layout.identity,
-            config.memfabric_shm_id,
+            config.memfabric_bm_id,
             architecture,
         ]
         rendezvous.publish(f"layout/{self.rank}", identity)
@@ -73,31 +77,44 @@ class MemFabricGvaBackend:
             if rendezvous.wait(f"layout/{rank}") != identity:
                 raise ValueError("MemFabric GVA group layout mismatch")
         self.assignment.check()
-        self.shm = acquire(
+        self.bm = acquire(
             config.memfabric_store_url,
             self.layout.world,
             self.rank,
             self.device,
-            self.shm_id,
+            self.bm_id,
             config.memfabric_start_store,
             timeout,
         )
         self._runtime_owned = True
-        self.handle = self.shm.create(
-            self.shm_id,
-            self.layout.world,
-            self.rank,
-            self.layout.local_size,
-            self.shm.ShmDataOpType.MTE,
-            0,
+        self.handle = self.bm.create2(
+            self.bm_id,
+            local_dram_size=0,
+            max_dram_size=0,
+            local_hbm_size=self.layout.local_sizes[self.rank],
+            max_hbm_size=self.layout.stride,
+            data_op_type=self.bm.BmDataOpType.SDMA,
+            enable_56bits_gva=self.layout.enable_56bits_gva,
         )
-        if not self.handle.gva:
-            raise RuntimeError("MemFabric SHM returned an empty GVA")
-        if not self.handle.query_support_data_operation() & int(
-            self.shm.ShmDataOpType.MTE
-        ):
-            raise RuntimeError("MemFabric SHM MTE is unavailable")
-        self.gva = int(self.handle.gva)
+        if self.handle.join() != 0:
+            raise RuntimeError("MemFabric BM join failed")
+        if self.handle.local_mem_size() < self.layout.local_sizes[self.rank]:
+            raise RuntimeError("MemFabric BM contributed less HBM than requested")
+        for rank in range(self.layout.world):
+            address = self.handle.peer_rank_ptr(rank)
+            if not address:
+                raise RuntimeError(f"MemFabric BM has no HBM GVA for rank {rank}")
+            self.rank_gvas[rank] = int(address)
+        addresses = [self.rank_gvas[rank] for rank in range(self.layout.world)]
+        rendezvous.publish(f"addresses/{self.rank}", addresses)
+        for rank in range(self.layout.world):
+            if rendezvous.wait(f"addresses/{rank}") != addresses:
+                raise RuntimeError("MemFabric BM peers disagree on GVA layout")
+        local_va = self.handle.gva_to_va(
+            self.rank_gvas[self.rank], self.bm.BmMemType.LOCAL_DEVICE
+        )
+        if not local_va:
+            raise RuntimeError("MemFabric BM local HBM GVA has no device VA")
         acl = ctypes.CDLL("libascendcl.so")
         acl.aclrtMemcpy.argtypes = (
             ctypes.c_void_p,
@@ -107,6 +124,7 @@ class MemFabricGvaBackend:
             ctypes.c_int,
         )
         acl.aclrtMemcpy.restype = ctypes.c_int
+        probes = {}
         for name in self.layout.local_names(self.rank // config.num_callers):
             if self.layout.rank[name] != self.rank:
                 continue
@@ -124,9 +142,7 @@ class MemFabricGvaBackend:
             ):
                 raise ValueError(f"Invalid local table {name}")
             if rows.nbytes:
-                destination = (
-                    self.gva + self.rank * self.layout.stride + self.layout.offset[name]
-                )
+                destination = local_va + self.layout.offset[name]
                 if (
                     acl.aclrtMemcpy(
                         ctypes.c_void_p(destination),
@@ -138,9 +154,38 @@ class MemFabricGvaBackend:
                     != 0
                 ):
                     raise RuntimeError(f"MemFabric table copy failed: {name}")
-        if self.handle.barrier() != 0:
-            raise RuntimeError("MemFabric SHM population barrier failed")
+                probes[name] = hashlib.sha256(rows[0].tobytes()).hexdigest()
+        # A BM join publishes addresses, not populated table contents.
+        rendezvous.publish(f"ready/{self.rank}", probes)
+        expected = {}
+        for rank in range(self.layout.world):
+            expected.update(rendezvous.wait(f"ready/{rank}"))
+        self._probe_direct_access(expected)
+        rendezvous.publish(f"validated/{self.rank}", True)
+        for rank in range(self.layout.world):
+            if rendezvous.wait(f"validated/{rank}") is not True:
+                raise RuntimeError("MemFabric BM direct access validation failed")
         self.assignment.check()
+
+    def _probe_direct_access(self, expected):
+        """Read one real row per nonempty table before enabling lookup."""
+        import torch
+
+        stream = torch.npu.current_stream()
+        for name, spec in self.layout.tables.items():
+            if not spec["num_rows"]:
+                continue
+            if name not in expected:
+                raise RuntimeError(f"Missing MemFabric BM probe digest: {name}")
+            ids = torch.zeros((1, 1), dtype=torch.int64, device="npu")
+            output = torch.empty(
+                (1, 1, self.layout.width), dtype=torch.uint8, device="npu"
+            )
+            self.lookup([name], ids, output, stream.npu_stream, (0,))
+            stream.synchronize()
+            digest = hashlib.sha256(output.cpu().numpy()[0, 0].tobytes()).hexdigest()
+            if digest != expected[name]:
+                raise RuntimeError(f"MemFabric BM direct read mismatch: {name}")
 
     def lookup(self, names, ids, output, stream, offsets):
         import torch
@@ -183,9 +228,7 @@ class MemFabricGvaBackend:
                 )
             values = [
                 [
-                    self.gva
-                    + self.layout.rank[n] * self.layout.stride
-                    + self.layout.offset[n]
+                    self.rank_gvas[self.layout.rank[n]] + self.layout.offset[n]
                     for n in names
                 ],
                 [self.layout.tables[n]["num_rows"] for n in names],
@@ -215,14 +258,31 @@ class MemFabricGvaBackend:
         if self.handle is not None:
             import torch
 
-            torch.npu.synchronize(self.device)
-            if not force and self.handle.barrier() != 0:
-                raise RuntimeError("MemFabric peers did not finish using GVA")
-            if self.handle.destroy() != 0:
-                raise RuntimeError("MemFabric SHM object destruction failed")
-            self.handle = None
+            if force:
+                with contextlib.suppress(Exception):
+                    torch.npu.synchronize(self.device)
+                with contextlib.suppress(Exception):
+                    self.handle.leave()
+                with contextlib.suppress(Exception):
+                    self.handle.destroy()
+                self.handle = None
+            else:
+                torch.npu.synchronize(self.device)
+                rendezvous = self.assignment.rendezvous(
+                    self.namespace, "memfabric_gva", self.timeout
+                )
+                rendezvous.publish(f"closed/{self.rank}", True)
+                for rank in range(self.layout.world):
+                    if rendezvous.wait(f"closed/{rank}") is not True:
+                        raise RuntimeError(
+                            "MemFabric BM peers did not finish using GVA"
+                        )
+                if self.handle.leave() != 0:
+                    raise RuntimeError("MemFabric BM leave failed")
+                self.handle.destroy()
+                self.handle = None
         if self._runtime_owned:
-            release(self.shm_id)
+            release(self.bm_id)
             self._runtime_owned = False
         self.metadata.clear()
         self.closed = True

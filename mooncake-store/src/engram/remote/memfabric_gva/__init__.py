@@ -1,1 +1,1 @@
-"""MemFabric SHM GVA backend for Ascend supernodes."""
+"""MemFabric BM GVA backend for Ascend supernodes."""

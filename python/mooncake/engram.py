@@ -46,8 +46,9 @@ class EngramStoreConfig:
     max_lookup_rows: int | None = None
     timeout: float = 300
     memfabric_store_url: str | None = None
-    memfabric_shm_id: int | None = None
+    memfabric_bm_id: int | None = None
     memfabric_start_store: bool = False
+    memfabric_bm_direct_access: bool = False
 
     def __post_init__(self):
         if self.backend not in ("local", "deepep_rdma", "memfabric_gva"):
@@ -56,25 +57,33 @@ class EngramStoreConfig:
             raise ValueError("persistent must be a bool")
         if type(self.memfabric_start_store) is not bool:
             raise ValueError("memfabric_start_store must be a bool")
+        if type(self.memfabric_bm_direct_access) is not bool:
+            raise ValueError("memfabric_bm_direct_access must be a bool")
         if self.backend == "memfabric_gva":
             if not isinstance(
                 self.memfabric_store_url, str
             ) or not self.memfabric_store_url.startswith(("tcp://", "etcd://")):
                 raise ValueError("memfabric_gva requires a MemFabric config-store URL")
             if (
-                type(self.memfabric_shm_id) is not int
-                or not 0 <= self.memfabric_shm_id < 64
+                type(self.memfabric_bm_id) is not int
+                or not 0 <= self.memfabric_bm_id < 64
             ):
-                raise ValueError("memfabric_shm_id must be in [0,64)")
+                raise ValueError("memfabric_bm_id must be in [0,64)")
+            if not self.memfabric_bm_direct_access:
+                raise ValueError(
+                    "BM AICore GVA reads require explicit "
+                    "memfabric_bm_direct_access=True"
+                )
         elif (
             any(
                 getattr(self, name) is not None
                 for name in (
                     "memfabric_store_url",
-                    "memfabric_shm_id",
+                    "memfabric_bm_id",
                 )
             )
             or self.memfabric_start_store
+            or self.memfabric_bm_direct_access
         ):
             raise ValueError("MemFabric settings require backend='memfabric_gva'")
         if self.local_dir is not None and (
@@ -229,7 +238,7 @@ class EngramStore:
         Construction already fixed node placement. Call before CUDA capture.
         Input rows may be released after return. Weights and placement remain
         immutable until close. DeepEP callers share CPU storage; MemFabric GVA
-        callers contribute SHM HBM according to the symmetric layout.
+        callers contribute BM HBM for the tables they own.
         """
         with self._lock:
             if self._assignment is None:

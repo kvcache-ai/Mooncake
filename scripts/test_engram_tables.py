@@ -97,28 +97,30 @@ def test_auto_and_manual_config_have_distinct_placement_contracts():
         replace(manual, group_id=None)
 
 
-def test_memfabric_gva_config_and_symmetric_layout(monkeypatch):
+def test_memfabric_gva_config_and_bm_layout(monkeypatch):
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
     )
-    from engram.remote.memfabric_gva.layout import ShmLayout
+    from engram.remote.memfabric_gva.layout import BmLayout
     from engram.remote.memfabric_gva.jit import architecture_for_soc
 
     config = remote_config(
         backend="memfabric_gva",
         memfabric_store_url="tcp://host:8570",
-        memfabric_shm_id=3,
+        memfabric_bm_id=3,
+        memfabric_bm_direct_access=True,
     )
-    assert config.memfabric_shm_id == 3
+    assert config.memfabric_bm_id == 3
     for change in (
-        {"memfabric_shm_id": 64},
-        {"memfabric_shm_id": True},
+        {"memfabric_bm_id": 64},
+        {"memfabric_bm_id": True},
         {"memfabric_store_url": ""},
+        {"memfabric_bm_direct_access": False},
     ):
         with pytest.raises(ValueError):
             replace(config, **change)
     with pytest.raises(ValueError):
-        replace(remote_config(), memfabric_shm_id=3)
+        replace(remote_config(), memfabric_bm_id=3)
     assert architecture_for_soc("Ascend910_93") == "a3"
     assert architecture_for_soc("Ascend910_95") == "a5"
     assert architecture_for_soc("Ascend950") == "a5"
@@ -126,14 +128,14 @@ def test_memfabric_gva_config_and_symmetric_layout(monkeypatch):
         architecture_for_soc("Ascend910B")
 
     tables = {name: {"num_rows": 3, "row_bytes": 264} for name in "abc"}
-    layout = ShmLayout(tables, {"a": 0, "b": 0, "c": 1}, 2, 2)
+    layout = BmLayout(tables, {"a": 0, "b": 0, "c": 1}, 2, 2)
     assert layout.world == 4
     assert [layout.rank[name] for name in "abc"] == [0, 1, 2]
-    assert layout.local_size == 2 << 20
+    assert layout.local_sizes == [2 << 20] * 4
     assert layout.stride == 1 << 30
     assert layout.offset == {"a": 0, "b": 0, "c": 0}
-    assert layout.identity == ShmLayout(tables, {"c": 1, "a": 0, "b": 0}, 2, 2).identity
-    uneven = ShmLayout(
+    assert layout.identity == BmLayout(tables, {"c": 1, "a": 0, "b": 0}, 2, 2).identity
+    uneven = BmLayout(
         {
             "a": {"num_rows": 2000, "row_bytes": 264},
             "b": {"num_rows": 1, "row_bytes": 264},
@@ -145,9 +147,50 @@ def test_memfabric_gva_config_and_symmetric_layout(monkeypatch):
     )
     assert uneven.rank == {"a": 0, "b": 1, "c": 1}
     with pytest.raises(ValueError, match="at most 1024"):
-        ShmLayout(tables, {"a": 0, "b": 0, "c": 1}, 64, 17)
+        BmLayout(tables, {"a": 0, "b": 0, "c": 1}, 64, 17)
     with pytest.raises(ValueError, match="8192"):
-        ShmLayout({"a": {"num_rows": 1, "row_bytes": 8193}}, {"a": 0}, 1, 1)
+        BmLayout({"a": {"num_rows": 1, "row_bytes": 8193}}, {"a": 0}, 1, 1)
+    large = BmLayout(
+        {"a": {"num_rows": (5 << 30) // 264, "row_bytes": 264}},
+        {"a": 0},
+        1,
+        2,
+    )
+    assert large.local_sizes == [5 << 30, 2 << 20]
+    assert large.stride == 5 << 30
+    assert not large.enable_56bits_gva
+
+
+def test_memfabric_bm_runtime_uses_explicit_rank_and_releases(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[1] / "mooncake-store" / "src")
+    )
+    from engram.remote.memfabric_gva import runtime
+
+    calls = []
+    bm = ModuleType("memfabric_hybrid.bm")
+    bm.BmConfig = lambda: SimpleNamespace()
+    bm.initialize = (
+        lambda url, world, device, config: calls.append(
+            (url, world, device, config.rank_id, config.auto_ranking)
+        )
+        or 0
+    )
+    bm.bm_rank_id = lambda: 2
+    bm.uninitialize = lambda: calls.append("bm-uninitialize")
+    mf = ModuleType("memfabric_hybrid")
+    mf.initialize = lambda: calls.append("mf-initialize") or 0
+    mf.uninitialize = lambda: calls.append("mf-uninitialize")
+    mf.bm = bm
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid", mf)
+    monkeypatch.setitem(sys.modules, "memfabric_hybrid.bm", bm)
+
+    assert runtime.acquire("tcp://host:8570", 4, 2, 0, 7, False, 30) is bm
+    assert calls[:2] == ["mf-initialize", ("tcp://host:8570", 4, 0, 2, False)]
+    with pytest.raises(RuntimeError, match="already in use"):
+        runtime.acquire("tcp://host:8570", 4, 2, 0, 7, False, 30)
+    runtime.release(7)
+    assert calls[-2:] == ["bm-uninitialize", "mf-uninitialize"]
 
 
 def test_remote_close_keeps_resources_when_peer_barrier_fails():
