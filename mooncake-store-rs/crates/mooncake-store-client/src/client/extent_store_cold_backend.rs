@@ -102,7 +102,6 @@ impl ExtentStoreStorageBackend {
         device: &ResolvedColdTierTarget,
         recovered: &mut Vec<RecoveredColdObject>,
     ) -> Result<()> {
-        let covered = self.manifest_log.recorded_locators()?;
         let directory = self.engine.root.join("manifests");
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
@@ -114,6 +113,7 @@ impl ExtentStoreStorageBackend {
                 )))
             }
         };
+        let covered = self.manifest_log.recorded_locators()?;
         for entry in entries {
             let entry = entry.map_err(|error| {
                 StoreError::Transport(format!(
