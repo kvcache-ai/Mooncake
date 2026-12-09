@@ -983,9 +983,9 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         created_context = registration_result.created_context;
     } else {
         if (layout.layout) {
-            if (auto error =
-                    indexer_.BindLayout(ContextFromService(svc),
-                                        ProfileFromService(svc), layout.layout);
+            if (auto error = indexer_.BindLayout(
+                    ContextFromService(svc), ProfileFromService(svc),
+                    layout.layout, &created_context);
                 !error.empty()) {
                 return {false, "failed to bind cache layout: " + error};
             }
@@ -1001,16 +1001,18 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
 
     auto client = std::make_shared<zmq::ZMQClient>(zmq_config, handler);
     if (auto err = client->Start(); !err.empty()) {
+        std::string rollback_error;
         if (inserted_registration) {
-            const std::string rollback_error = indexer_.Unregister(
-                ContextFromService(svc), svc.instance_id, svc.dp_rank);
+            rollback_error = indexer_.Unregister(ContextFromService(svc),
+                                                 svc.instance_id, svc.dp_rank);
             if (!rollback_error.empty()) {
                 LOG(ERROR) << "Registration rollback failed service_key="
                            << svc_key << " error=" << rollback_error;
-            } else if (created_context) {
-                // A stale context would reject a retry with another profile.
-                indexer_.DiscardUnusedContext(ContextFromService(svc));
             }
+        }
+        // A stale context would reject a retry with another profile.
+        if (created_context && rollback_error.empty()) {
+            indexer_.DiscardUnusedContext(ContextFromService(svc));
         }
         return {false, "failed to start ZMQ client: " + err};
     }

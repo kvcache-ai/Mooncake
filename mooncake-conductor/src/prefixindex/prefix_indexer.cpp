@@ -530,7 +530,7 @@ RegistrationResult PrefixCacheTable::Register(
 
 std::string PrefixCacheTable::BindLayout(
     const ContextKey& context, const HashProfile& profile,
-    std::shared_ptr<const CacheLayout> layout) {
+    std::shared_ptr<const CacheLayout> layout, bool* created_context) {
     if (auto error = ValidateContext(context); !error.empty()) return error;
     if (auto error = ValidateHashProfile(profile); !error.empty()) return error;
     if (layout) {
@@ -547,7 +547,10 @@ std::string PrefixCacheTable::BindLayout(
         std::unique_lock lock(context_map_mutex_);
         auto [it, inserted] =
             contexts_.try_emplace(context, std::move(candidate));
-        if (inserted) return "";
+        if (inserted) {
+            if (created_context) *created_context = true;
+            return "";
+        }
         state = it->second;
     }
     std::shared_lock lock(state->mutex);
@@ -689,8 +692,11 @@ void PrefixCacheTable::DiscardUnusedContext(const ContextKey& context) {
         return;
     }
     std::shared_lock state_lock(it->second->mutex);
+    const auto& hybrid = it->second->hybrid;
     if (it->second->instance_ranks.empty() &&
-        it->second->instance_publishers.empty() && it->second->blocks.empty()) {
+        it->second->instance_publishers.empty() && it->second->blocks.empty() &&
+        (!hybrid ||
+         (hybrid->PrefixCount() == 0 && hybrid->RecordCount() == 0))) {
         state_lock.unlock();
         contexts_.erase(it);
     }
