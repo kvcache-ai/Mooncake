@@ -804,7 +804,6 @@ mod local_dir_cold_backend;
 pub(crate) use local_dir_cold_backend::LocalDirPersistentStorageBackend;
 #[cfg(test)]
 pub(crate) use local_dir_cold_backend::{decode_backend_payload, encode_backend_payload};
-pub(super) use local_dir_cold_backend::{read_file_optional, remove_file_optional};
 use local_dir_cold_backend::{reconcile_cold_tier_startup, RecoveredObjectOutcome};
 #[cfg(test)]
 pub(in crate::client) use local_dir_cold_backend::{
