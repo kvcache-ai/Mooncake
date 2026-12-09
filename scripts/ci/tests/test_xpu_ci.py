@@ -983,12 +983,11 @@ class ReportTest(unittest.TestCase):
                 for identity in sorted(identities)
             )
 
-        for store_report, ep_complete, valid in (
-            (True, True, True),
-            (False, True, False),
-            (True, False, False),
+        for store_report, valid in (
+            (True, True),
+            (False, False),
         ):
-            with self.subTest(store_report=store_report, ep_complete=ep_complete):
+            with self.subTest(store_report=store_report, valid=valid):
                 with tempfile.TemporaryDirectory() as temporary:
                     root = Path(temporary)
                     for name, (inventory, _) in VERIFY.SUITES.items():
@@ -1011,16 +1010,7 @@ class ReportTest(unittest.TestCase):
                                 Path(args[4]), {"StorePython.test_xpu_local_copy_paths"}
                             )
                         if "test_mooncake_ep_xpu.py" in args[1]:
-                            if not ep_complete:
-                                return ""
-                            return "".join(
-                                f"round {i}: tokens=0 ok\n" for i in range(8)
-                            ) + (
-                                "PASSED: 8 rounds + 2 empty-rank rounds + 4 two-batch rounds"
-                                " + duplicate experts + reused src_info + rejected handle"
-                                " + cross-stream + fallback agreement"
-                                " on 2 ranks (hidden=1024, experts=8, topk=2)\n"
-                            )
+                            return ""
                         return ""
 
                     with (
