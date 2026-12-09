@@ -138,7 +138,6 @@ class AscendAllocatorTest : public ::testing::Test {
 
     void TearDown() override {
         ascend_allocator_set_config_provider(nullptr, nullptr);
-        ascend_allocator_set_single_segment_provider(nullptr);
         ContextManager::getInstance().finalize();
         unsetenv("MC_ASCEND_USE_SHMEM");
         unsetenv("ASCEND_USE_SHMEM");
@@ -147,20 +146,16 @@ class AscendAllocatorTest : public ::testing::Test {
     }
 };
 
-bool SingleSegmentOn() { return true; }
-
-TEST_F(AscendAllocatorTest, SingleSegmentChunkCapIsOnePool) {
+TEST_F(AscendAllocatorTest, AgentModeStoreChunkCapSplitsAcrossDevices) {
     g_device_count = 4;
     ASSERT_TRUE(ContextManager::getInstance().initialize());
-    ascend_allocator_set_runtime_flags(true, false, false);
+    ascend_allocator_set_runtime_flags(true, false);
     EXPECT_EQ(ascend_agent_mode_store_chunk_cap(4096), 1024u);
 
-    ascend_allocator_set_runtime_flags(true, false, true);
-    EXPECT_EQ(ascend_agent_mode_store_chunk_cap(4096), 0u);
-
-    ascend_allocator_set_runtime_flags(true, false, false);
-    ascend_allocator_set_single_segment_provider(&SingleSegmentOn);
-    EXPECT_EQ(ascend_agent_mode_store_chunk_cap(8192), 0u);
+    g_device_count = 8;
+    ContextManager::getInstance().finalize();
+    ASSERT_TRUE(ContextManager::getInstance().initialize());
+    EXPECT_EQ(ascend_agent_mode_store_chunk_cap(8192), 1024u);
 }
 
 TEST_F(AscendAllocatorTest, RuntimeFlagsSelectHostAllocation) {

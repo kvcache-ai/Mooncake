@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -125,10 +126,10 @@ void LocalCopyEngine::ReleaseGroupLocked(void* handle, bool success) {
         return;
     }
     Group& group = *it->second;
-    for (auto* slice : group.slices) {
-        if (success) {
-            slice->markSuccess();
-        } else {
+    if (success) {
+        Transport::Slice::markSuccessBatch(group.slices);
+    } else {
+        for (auto* slice : group.slices) {
             slice->markFailed();
         }
     }
@@ -140,6 +141,9 @@ void LocalCopyEngine::ReleaseGroupLocked(void* handle, bool success) {
         group.host_flags = nullptr;
     }
     groups_.erase(it);
+    if (groups_.empty()) {
+        has_pending_.store(false, std::memory_order_release);
+    }
 }
 
 void LocalCopyEngine::FailAllGroupsLocked() {
@@ -154,6 +158,7 @@ void LocalCopyEngine::FailAllGroupsLocked() {
         }
     }
     groups_.clear();
+    has_pending_.store(false, std::memory_order_release);
 }
 
 void LocalCopyEngine::FailAndRecreateLocked() {
@@ -233,11 +238,13 @@ void LocalCopyEngine::SetTaskRunner(TaskRunner runner) {
 }
 
 bool LocalCopyEngine::HasPending() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return !groups_.empty();
+    return has_pending_.load(std::memory_order_acquire);
 }
 
 void LocalCopyEngine::Poll() {
+    if (!has_pending_.load(std::memory_order_acquire)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_ || groups_.empty()) {
         return;
@@ -420,47 +427,72 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
         void* remote;
         size_t length;
     };
-    std::vector<MergedOp> sorted_ops;
-    sorted_ops.reserve(slice_list.size());
+    std::vector<MergedOp> ops;
+    ops.reserve(slice_list.size());
+    bool already_sorted = true;
+    uintptr_t prev_remote = 0;
+    uintptr_t prev_local = 0;
     for (size_t i = 0; i < slice_list.size(); ++i) {
-        sorted_ops.push_back({slice_list[i]->source_addr,
-                              DestAddr(slice_list, dest_addrs, i),
-                              slice_list[i]->length});
+        void* local_ptr = slice_list[i]->source_addr;
+        void* remote_ptr = DestAddr(slice_list, dest_addrs, i);
+        const size_t len = slice_list[i]->length;
+        const auto remote_addr = reinterpret_cast<uintptr_t>(remote_ptr);
+        const auto local_addr = reinterpret_cast<uintptr_t>(local_ptr);
+        if (i > 0 && already_sorted &&
+            (remote_addr < prev_remote ||
+             (remote_addr == prev_remote && local_addr < prev_local))) {
+            already_sorted = false;
+        }
+        prev_remote = remote_addr;
+        prev_local = local_addr;
+        ops.push_back(MergedOp{local_ptr, remote_ptr, len});
     }
-    // TENT sorts merged candidates by target offset before merging. Do the same
-    // so slices that arrive interleaved (for example K/V pairs) still coalesce.
-    std::sort(sorted_ops.begin(), sorted_ops.end(),
-              [](const MergedOp& a, const MergedOp& b) {
-                  if (a.remote != b.remote) {
-                      return reinterpret_cast<uintptr_t>(a.remote) <
-                             reinterpret_cast<uintptr_t>(b.remote);
-                  }
-                  return reinterpret_cast<uintptr_t>(a.local) <
-                         reinterpret_cast<uintptr_t>(b.local);
-              });
-    std::vector<MergedOp> merged_ops;
-    merged_ops.reserve(sorted_ops.size());
-    for (const auto& op : sorted_ops) {
-        if (!merged_ops.empty()) {
-            auto& last = merged_ops.back();
-            if (reinterpret_cast<uintptr_t>(last.local) + last.length ==
-                    reinterpret_cast<uintptr_t>(op.local) &&
-                reinterpret_cast<uintptr_t>(last.remote) + last.length ==
-                    reinterpret_cast<uintptr_t>(op.remote)) {
-                last.length += op.length;
-                continue;
+    if (!already_sorted) {
+        // TENT sorts merged candidates by target offset before merging. Do the
+        // same so slices that arrive interleaved (for example K/V pairs) still
+        // coalesce.
+        std::sort(ops.begin(), ops.end(),
+                  [](const MergedOp& a, const MergedOp& b) {
+                      if (a.remote != b.remote) {
+                          return reinterpret_cast<uintptr_t>(a.remote) <
+                                 reinterpret_cast<uintptr_t>(b.remote);
+                      }
+                      return reinterpret_cast<uintptr_t>(a.local) <
+                             reinterpret_cast<uintptr_t>(b.local);
+                  });
+    }
+    size_t write_idx = 0;
+    for (size_t i = 1; i < ops.size(); ++i) {
+        auto& last = ops[write_idx];
+        const auto& cur = ops[i];
+        const auto last_local = reinterpret_cast<uintptr_t>(last.local);
+        const auto last_remote = reinterpret_cast<uintptr_t>(last.remote);
+        const auto cur_local = reinterpret_cast<uintptr_t>(cur.local);
+        const auto cur_remote = reinterpret_cast<uintptr_t>(cur.remote);
+        if (cur.length > 0 &&
+            last.length <= std::numeric_limits<size_t>::max() - cur.length &&
+            last_local <= std::numeric_limits<uintptr_t>::max() - last.length &&
+            last_remote <=
+                std::numeric_limits<uintptr_t>::max() - last.length &&
+            last_local + last.length == cur_local &&
+            last_remote + last.length == cur_remote) {
+            last.length += cur.length;
+        } else {
+            ++write_idx;
+            if (write_idx != i) {
+                ops[write_idx] = cur;
             }
         }
-        merged_ops.push_back(op);
     }
+    ops.resize(write_idx + 1);
     if (VLOG_IS_ON(1)) {
         size_t total_bytes = 0;
-        for (auto* slice : slice_list) {
-            total_bytes += slice->length;
+        for (const auto& op : ops) {
+            total_bytes += op.length;
         }
         VLOG(1) << "LocalCopy kind=" << static_cast<int>(kind)
-                << " slices=" << slice_list.size()
-                << " ops=" << merged_ops.size() << " bytes=" << total_bytes
+                << " slices=" << slice_list.size() << " ops=" << ops.size()
+                << " bytes=" << total_bytes
                 << " src_type=" << src_attrs.location.type
                 << " dst_type=" << dst_attrs.location.type
                 << " opcode=" << static_cast<int>(opcode);
@@ -499,7 +531,7 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     // An empty group still takes one stream, so that its flag reports the
     // copies that preceded it on that stream.
     group->stream_count =
-        std::min(streams_.size(), std::max<size_t>(merged_ops.size(), 1));
+        std::min(streams_.size(), std::max<size_t>(ops.size(), 1));
     group->slices = slice_list;
     group->deadline = std::chrono::steady_clock::now() +
                       std::chrono::milliseconds(transfer_timeout_);
@@ -519,9 +551,9 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     const size_t stream_count = group->stream_count;
     auto issue_stream = [&](size_t stream_index) {
         aclrtStream stream = streams_[stream_index];
-        for (size_t index = stream_index; index < merged_ops.size();
+        for (size_t index = stream_index; index < ops.size();
              index += stream_count) {
-            const auto& op = merged_ops[index];
+            const auto& op = ops[index];
             aclError ret;
             if (opcode == TransferRequest::WRITE) {
                 ret = aclrtMemcpyAsync(op.remote, op.length, op.local,
@@ -563,6 +595,7 @@ void LocalCopyEngine::Copy(TransferRequest::OpCode opcode,
     }
     void* handle = group.get();
     groups_[handle] = std::move(group);
+    has_pending_.store(true, std::memory_order_release);
 }
 
 }  // namespace mooncake

@@ -40,6 +40,9 @@ if (USE_ASCEND_DIRECT OR USE_UBSHMEM)
     else()
         target_link_libraries(ascend_transport PRIVATE ascendcl llm_datadist graph_base graph)
     endif()
+    if(USE_ASCEND_DIRECT)
+        target_link_libraries(ascend_transport PRIVATE cann_hixl)
+    endif()
     # utils.cpp parses ASCEND_GLOBAL_RESOURCE_CONFIG, and the host allocator
     # calls into it, so the shared transport carries the jsoncpp include dirs
     # and library (classic has no TENT vendored JSON).

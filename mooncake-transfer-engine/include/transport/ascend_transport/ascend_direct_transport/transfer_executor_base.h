@@ -23,15 +23,17 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <acl/acl.h>
-#include "adxl_compat.h"
+#include "hixl_compat.h"
 
 #include "transport/transport.h"
+#include "transport/ascend_transport/ascend_direct_transport/host_memory_pin.h"
 #include "transfer_metadata.h"
 
 namespace mooncake {
@@ -48,7 +50,7 @@ class TransferExecutorBase {
    public:
     struct ExecuteResult {
         int ret = 0;
-        adxl::Status status = adxl::SUCCESS;
+        hixl::Status status = hixl::SUCCESS;
         bool retryable = false;
     };
 
@@ -80,7 +82,7 @@ class TransferExecutorBase {
     virtual void finalize() = 0;
     virtual ExecuteResult execute(
         size_t local_engine_idx, const std::string& target_adxl_engine_name,
-        adxl::TransferOp operation,
+        hixl::TransferOp operation,
         const std::vector<Transport::Slice*>& slice_list) = 0;
 
     // Runs one group of slices that already share a target engine. Every
@@ -104,9 +106,9 @@ class TransferExecutorBase {
     // Polls pending local-copy groups from the transport's status path.
     void pollLocalCopies();
 
-    int registerMem(void* addr, size_t length, adxl::MemType mem_type,
+    int registerMem(void* addr, size_t length, hixl::MemType mem_type,
                     bool use_buffer_pool, bool remote_accessible,
-                    bool all_engines = false);
+                    const std::vector<size_t>& target_engine_indices = {});
     int deregisterMem(void* addr);
     // Drop every recorded Adxl peer. 0 means the table is empty afterward.
     // Non-zero means at least one Disconnect failed and that peer was kept.
@@ -133,9 +135,14 @@ class TransferExecutorBase {
     int disconnect(size_t engine_idx,
                    const std::string& target_adxl_engine_name,
                    int32_t timeout_in_millis);
+    std::optional<size_t> resolveTargetEndpointIndex(
+        const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
+        uint64_t dest_addr, size_t length, size_t local_engine_idx) const;
     std::string resolveTargetAdxlEngineName(
         const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
         uint64_t dest_addr, size_t length, size_t local_engine_idx) const;
+    std::vector<hixl::TransferOpDesc> buildMergedOpDescs(
+        const std::vector<Transport::Slice*>& slice_list) const;
     // Fills `dest_addrs` with every slice's destination rebased onto this
     // process's address space, and returns true when all of them resolved.
     // On false the caller must use adxl: a partially translated group cannot
@@ -143,7 +150,7 @@ class TransferExecutorBase {
     bool resolveLocalCopyDestinations(
         const std::shared_ptr<TransferMetadata::SegmentDesc>& segment_desc,
         const std::vector<Transport::Slice*>& slice_list,
-        std::vector<void*>& dest_addrs);
+        std::vector<void*>& dest_addrs, void* acl_context = nullptr);
 
     // Async executor waits until every submitted task has finished and the
     // query thread has returned from its follow-up Disconnect. The sync
@@ -161,11 +168,11 @@ class TransferExecutorBase {
     // ASCEND_USE_SHMEM is read once. When off, no buffer carries a memfd
     // handle, so the per-slice mapper probe can be skipped entirely.
     bool use_shmem_{false};
-    std::vector<std::shared_ptr<adxl::AdxlEngine>> adxl_engines_;
+    std::vector<std::shared_ptr<hixl::Hixl>> adxl_engines_;
     std::vector<aclrtContext> local_engine_contexts_;
     // Captured during initialization; dispatch threads need no ACL context.
     std::vector<int32_t> local_engine_physical_ids_;
-    std::mutex mem_handle_mutex_;
+    mutable std::mutex mem_handle_mutex_;
 
     std::unordered_map<size_t, std::set<std::string>> connected_segments_;
     std::mutex connection_mutex_;
@@ -189,7 +196,7 @@ class TransferExecutorBase {
     std::shared_ptr<TransferMetadata> metadata_;
 
    private:
-    using EngineMemHandle = std::pair<size_t, adxl::MemHandle>;
+    using EngineMemHandle = std::pair<size_t, hixl::MemHandle>;
 
     // False means peers are quiesced and the caller must fail the slices.
     // True owns one active-sync slot and must be paired with endSyncTransfer().
@@ -201,10 +208,16 @@ class TransferExecutorBase {
 
     void rollbackRegisteredMem(
         void* addr, const std::vector<EngineMemHandle>& registered_mem_handles);
+    void pinHostMemoryForAddrLocked(void* addr, size_t length,
+                                    void* acl_context);
+    void releaseHostPinLocked(void* addr);
+    void releaseAllHostPins();
     // Polls device-copy groups until none remain. Call only after every
     // Copy() counted in transfer_lifecycle_state_ has returned.
     void drainLocalCopies();
     std::map<void*, std::vector<EngineMemHandle>> addr_to_mem_handles_;
+    std::unordered_map<void*, uint64_t> addr_to_mem_lengths_;
+    std::map<void*, HostPinHandle> addr_to_host_pins_;
 };
 
 }  // namespace mooncake

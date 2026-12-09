@@ -71,17 +71,17 @@ void AsyncTransferExecutor::finalize() {
 
 TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
     size_t local_engine_idx, const std::string& target_adxl_engine_name,
-    adxl::TransferOp operation,
+    hixl::TransferOp operation,
     const std::vector<Transport::Slice*>& slice_list) {
     if (local_engine_idx >= adxl_engines_.size()) {
         LOG(ERROR) << "Invalid local_engine_idx: " << local_engine_idx;
-        return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+        return {.ret = -1, .status = hixl::FAILED, .retryable = false};
     }
 
     if (!params_.auto_connect) {
         int ret = checkAndConnect(local_engine_idx, target_adxl_engine_name);
         if (ret != 0) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = true};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = true};
         }
     }
 
@@ -96,28 +96,19 @@ TransferExecutorBase::ExecuteResult AsyncTransferExecutor::execute(
             return !running_ || active_async_tasks_ < kAsyncTaskLimit;
         });
         if (!running_) {
-            return {.ret = -1, .status = adxl::FAILED, .retryable = false};
+            return {.ret = -1, .status = hixl::FAILED, .retryable = false};
         }
         active_async_tasks_++;
     }
 
-    std::vector<adxl::TransferOpDesc> op_descs;
-    op_descs.reserve(slice_list.size());
-    for (const auto* slice : slice_list) {
-        adxl::TransferOpDesc op_desc{};
-        op_desc.local_addr = reinterpret_cast<uintptr_t>(slice->source_addr);
-        op_desc.remote_addr =
-            reinterpret_cast<uintptr_t>(slice->ascend_direct.dest_addr);
-        op_desc.len = slice->length;
-        op_descs.emplace_back(op_desc);
-    }
+    auto op_descs = buildMergedOpDescs(slice_list);
 
-    adxl::TransferReq req_handle;
+    hixl::TransferReq req_handle;
     auto status = adxl_engines_[local_engine_idx]->TransferAsync(
         target_adxl_engine_name.c_str(), operation, op_descs,
-        adxl::TransferArgs(), req_handle);
+        hixl::TransferArgs(), req_handle);
 
-    if (status == adxl::SUCCESS) {
+    if (status == hixl::SUCCESS) {
         recordConnectedSegment(local_engine_idx, target_adxl_engine_name);
         QueryBatch batch;
         batch.slices = slice_list;
@@ -310,13 +301,13 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
     }
 
     auto handle =
-        static_cast<adxl::TransferReq>(batch.slices[0]->ascend_direct.handle);
+        static_cast<hixl::TransferReq>(batch.slices[0]->ascend_direct.handle);
 
-    adxl::TransferStatus task_status;
+    hixl::TransferStatus task_status;
     auto ret =
         adxl_engines_[batch.engine_idx]->GetTransferStatus(handle, task_status);
 
-    if (ret != adxl::SUCCESS || task_status == adxl::TransferStatus::FAILED) {
+    if (ret != hixl::SUCCESS || task_status == hixl::TransferStatus::FAILED) {
         result.done = true;
         result.fail_entire_route = true;
         result.adxl_already_disconnected = true;
@@ -328,10 +319,8 @@ void AsyncTransferExecutor::processOneBatch(QueryBatch& batch,
         return;
     }
 
-    if (task_status == adxl::TransferStatus::COMPLETED) {
-        for (auto* slice : batch.slices) {
-            slice->markSuccess();
-        }
+    if (task_status == hixl::TransferStatus::COMPLETED) {
+        Transport::Slice::markSuccessBatch(batch.slices);
         if (params_.use_short_connection) {
             disconnect(batch.engine_idx, batch.target_adxl_engine_name,
                        params_.connect_timeout);

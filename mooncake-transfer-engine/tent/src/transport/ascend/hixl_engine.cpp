@@ -15,44 +15,16 @@
 #include "tent/transport/ascend/hixl_engine.h"
 
 #include <mutex>
-#include <type_traits>
 #include <utility>
 
 #include <glog/logging.h>
-#include <hixl/hixl.h>
 
 #include "tent/common/status.h"
+#include "transport/ascend_transport/ascend_direct_transport/hixl_compat.h"
 
 namespace mooncake {
 namespace tent {
 namespace {
-
-// MemDesc::local_only requires CANN 9.3 or newer (hixl::MemDesc grew the
-// field in that release). Older toolkits have no way to say that a range must
-// not be exported, so a buffer the upper layer marked as local stays remotely
-// reachable there, as it did before this flag existed. Warn once: the fallback
-// is a toolkit limitation, not a per-registration event, and it would otherwise
-// flood the log when a process registers many buffers.
-template <typename T, typename = void>
-struct HasLocalOnly : std::false_type {};
-template <typename T>
-struct HasLocalOnly<T, std::void_t<decltype(std::declval<T&>().local_only)>>
-    : std::true_type {};
-
-template <typename T>
-void SetMemDescLocalOnly(T& mem_desc, bool local_only) {
-    if constexpr (HasLocalOnly<T>::value) {
-        mem_desc.local_only = local_only;
-    } else {
-        (void)mem_desc;
-        if (local_only) {
-            LOG_FIRST_N(WARNING, 1)
-                << "This CANN release has no MemDesc::local_only (requires "
-                   "CANN 9.3 or newer); registering a local-only buffer as "
-                   "remotely accessible";
-        }
-    }
-}
 
 class RealHixlVendor final : public HixlEngine::Vendor {
    public:
@@ -74,7 +46,7 @@ class RealHixlVendor final : public HixlEngine::Vendor {
         hixl::MemDesc mem_desc{};
         mem_desc.addr = addr;
         mem_desc.len = len;
-        SetMemDescLocalOnly(mem_desc, local_only);
+        mem_desc.local_only = local_only;
         hixl::MemHandle mem_handle = nullptr;
         auto status = hixl_.RegisterMem(
             mem_desc, host ? hixl::MEM_HOST : hixl::MEM_DEVICE, mem_handle);

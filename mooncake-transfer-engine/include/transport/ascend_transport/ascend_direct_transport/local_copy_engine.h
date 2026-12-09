@@ -18,6 +18,7 @@
 
 #include <acl/acl.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -158,6 +159,7 @@ class LocalCopyEngine {
     std::vector<aclrtStream> streams_;
     void* device_one_{nullptr};
     std::unordered_map<void*, std::unique_ptr<Group>> groups_;
+    std::atomic<bool> has_pending_{false};
     TaskRunner task_runner_;
     int32_t transfer_timeout_ = 10000;
     bool initialized_ = false;
