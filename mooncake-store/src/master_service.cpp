@@ -7533,8 +7533,15 @@ auto MasterService::RemoveObject(const std::string& key,
                                  bool allow_managed_weight)
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
-    MetadataAccessorRW accessor(this, object_id);
+    MetadataAccessorRW accessor(this,
+                                MakeObjectIdentityForRequest(key, tenant_id));
+    return RemoveHeldObject(accessor, key, force, allow_managed_weight);
+}
+
+auto MasterService::RemoveHeldObject(MetadataAccessorRW& accessor,
+                                     const std::string& key, bool force,
+                                     bool allow_managed_weight)
+    -> tl::expected<void, ErrorCode> {
     if (!accessor.Exists()) {
         VLOG(1) << "key=" << key << ", error=object_not_found";
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -7553,7 +7560,7 @@ auto MasterService::RemoveObject(const std::string& key,
     }
 
     if (enable_ha_ && enable_oplog_) {
-        return MarkRemovedAndPersist(object_id.tenant_id, key, metadata);
+        return MarkRemovedAndPersist(accessor.GetTenantId(), key, metadata);
     }
     accessor.Erase();
     return {};
@@ -7798,7 +7805,6 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
 
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
-    const auto now = std::chrono::system_clock::now();
     for (size_t original_idx = 0; original_idx < keys.size(); ++original_idx) {
         const std::string& key = keys[original_idx];
         // Every check and the erase run under the key's lock, so a
@@ -7812,15 +7818,22 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
             continue;
         }
 
+        // Checked before the stale sweep, which must not touch a managed
+        // weight either.
         if (weight_manager_.IsManagedGroup(accessor.Get().group_id)) {
             results[original_idx] =
                 tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
             continue;
         }
 
-        // Clean up stale replica handles (consistent with single Remove).
-        auto cleanup_plan = BuildStaleHandleCleanupPlan(accessor.Get());
-        if (!cleanup_plan.removed_ids.empty()) {
+        // Stale replica handles are swept on the way through. Under HA + OpLog
+        // that sweep is journaled, and it is the removal only when it leaves
+        // no valid replica behind; a sweep that keeps the object readable is
+        // no answer to a remove call, so everything else falls through to the
+        // whole-key decision Remove shares.
+        const auto cleanup_plan = BuildStaleHandleCleanupPlan(accessor.Get());
+        if (!cleanup_plan.removed_ids.empty() &&
+            (!enable_oplog_ || cleanup_plan.would_invalidate)) {
             auto persist_result = PersistStaleHandleCleanupForHA(
                 "BatchRemove(stale cleanup)", normalized_tenant, key,
                 accessor.Get(), cleanup_plan);
@@ -7830,40 +7843,20 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
                 continue;
             }
             if (enable_oplog_) {
+                // The durable callback drops the replicas and the object.
                 results[original_idx] =
-                    tl::make_unexpected(cleanup_plan.would_invalidate
-                                            ? ErrorCode::OBJECT_NOT_FOUND
-                                            : ErrorCode::OBJECT_ALREADY_EXISTS);
+                    tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
                 continue;
-            } else if (CleanupStaleHandles(accessor)) {
+            }
+            if (CleanupStaleHandles(accessor)) {
                 accessor.Erase();
                 results[original_idx] =
                     tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
                 continue;
             }
         }
-        if (!accessor.Exists()) {
-            results[original_idx] =
-                tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-            continue;
-        }
 
-        auto& metadata = accessor.Get();
-        auto removable =
-            CheckRemovable(metadata, accessor.GetState(), force, now);
-        if (!removable) {
-            LogRemoveRefused(key, removable.error());
-            results[original_idx] = removable;
-            continue;
-        }
-
-        if (enable_ha_ && enable_oplog_) {
-            results[original_idx] =
-                MarkRemovedAndPersist(normalized_tenant, key, metadata);
-            continue;
-        }
-        accessor.Erase();
-        results[original_idx] = {};  // Success
+        results[original_idx] = RemoveHeldObject(accessor, key, force, false);
     }
 
     return results;
