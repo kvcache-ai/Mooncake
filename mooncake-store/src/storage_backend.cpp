@@ -104,6 +104,22 @@ bool StreamCompletionUnknown(ErrorCode code) {
     return code == ErrorCode::RPC_FAIL || code == ErrorCode::RPC_TIMEOUT;
 }
 
+// A thrown callback may already have registered the files with the master.
+// Keep that outcome distinct from an explicit rejection.
+std::optional<ErrorCode> InvokeCompleteHandler(
+    const StorageBackendInterface::CompleteHandler& handler,
+    const std::vector<std::string>& keys,
+    std::vector<StorageObjectMetadata>& metadatas) {
+    try {
+        return handler(keys, metadatas);
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "Offload complete handler threw: " << error.what();
+    } catch (...) {
+        LOG(ERROR) << "Offload complete handler threw an unknown exception";
+    }
+    return std::nullopt;
+}
+
 // Use a buffered descriptor for format prefixes and the streaming callback.
 tl::expected<size_t, ErrorCode> WriteStreamFile(
     StorageFile& file, const std::vector<iovec>& iovs, uint64_t offset,
@@ -168,7 +184,7 @@ Mutex& StorageBackend::GetFilePathMutex(const std::string& path) {
 
 bool StorageBackend::IsFilePendingEviction(const std::string& path) const {
     std::shared_lock<std::shared_mutex> lock(file_queue_mutex_);
-    return pending_eviction_paths_.find(path) != pending_eviction_paths_.end();
+    return pending_eviction_paths_.contains(path);
 }
 
 tl::expected<void, ErrorCode> StorageBackend::Init(uint64_t quota_bytes = 0) {
@@ -235,6 +251,7 @@ tl::expected<void, ErrorCode> StorageBackend::Init(uint64_t quota_bytes = 0) {
                              << entry.path() << ", skipping.";
             }
         }
+        eviction_cursor_ = file_write_queue_.begin();
         if (quota_bytes > 0) {
             total_space_ = quota_bytes;
         } else {
@@ -388,7 +405,17 @@ tl::expected<std::vector<std::string>, ErrorCode> StorageBackend::StoreObject(
 tl::expected<std::vector<std::string>, ErrorCode> StorageBackend::StoreObject(
     const std::string& path, std::span<const char> data, const std::string& key,
     StorageBackendInterface::EvictionHandler eviction_handler) {
-    size_t file_total_size = data.size();
+    return StoreObjectImpl(path, data, key, std::move(eviction_handler),
+                           nullptr);
+}
+
+tl::expected<std::vector<std::string>, ErrorCode>
+StorageBackend::StoreObjectImpl(
+    const std::string& path, std::span<const char> data, const std::string& key,
+    StorageBackendInterface::EvictionHandler eviction_handler,
+    PendingOffloadRegistration* registration,
+    const StorageBackendInterface::StreamWriter* writer, uint64_t stream_size) {
+    const uint64_t file_total_size = data.size() + stream_size;
 
     // For eviction-enabled mode, check space and reserve
     std::vector<std::string> evicted_keys;
@@ -415,21 +442,20 @@ tl::expected<std::vector<std::string>, ErrorCode> StorageBackend::StoreObject(
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
     }
 
-    // Create file and write data (common logic for both modes)
-    auto file_result = CreateFileForWriting(path, reserved_size);
-    if (!file_result) {
-        return tl::make_unexpected(file_result.error());
-    }
-
-    auto write_result =
-        WriteDataToFile(file_result.value(), path, data, reserved_size);
-    if (!write_result) {
-        return tl::make_unexpected(write_result.error());
+    if (writer) {
+        auto result =
+            WriteStreamToFile(path, data, stream_size, *writer, reserved_size);
+        if (!result) return tl::make_unexpected(result.error());
+    } else {
+        auto file = CreateFileForWriting(path, reserved_size);
+        if (!file) return tl::make_unexpected(file.error());
+        auto result = WriteDataToFile(*file, path, data, reserved_size);
+        if (!result) return tl::make_unexpected(result.error());
     }
 
     // For eviction-enabled mode, add file to tracking queue
     if (IsEvictionEnabled()) {
-        AddFileToWriteQueue(path, file_total_size, key);
+        AddFileToWriteQueue(path, file_total_size, key, registration);
     }
 
     return evicted_keys;
@@ -446,20 +472,13 @@ StorageBackend::StoreObjectStream(
     const std::string& path, const std::string& prefix, uint64_t size,
     const std::string& key, const StorageBackendInterface::StreamWriter& writer,
     StorageBackendInterface::EvictionHandler eviction_handler) {
-    const uint64_t total = prefix.size() + size;
-    std::vector<std::string> evicted;
-    uint64_t reserved = 0;
-    if (IsEvictionEnabled()) {
-        auto result = EnsureDiskSpace(total, eviction_handler);
-        if (!result) return tl::make_unexpected(result.error());
-        evicted = std::move(*result);
-        reserved = total;
-    }
-    MutexLocker lock(&GetFilePathMutex(path));
-    if (IsEvictionEnabled() && IsFilePendingEviction(path)) {
-        ReleaseSpace(reserved);
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
-    }
+    return StoreObjectImpl(path, prefix, key, std::move(eviction_handler),
+                           nullptr, &writer, size);
+}
+
+tl::expected<void, ErrorCode> StorageBackend::WriteStreamToFile(
+    const std::string& path, std::span<const char> prefix, uint64_t size,
+    const StorageBackendInterface::StreamWriter& writer, uint64_t reserved) {
     // A failed/cancelled stream has no recoverable key file.
     auto temporary =
         (std::filesystem::path(root_dir_) / GetActualFsdir() / ".streaming" /
@@ -478,8 +497,7 @@ StorageBackend::StoreObjectStream(
         return tl::make_unexpected(result ? ErrorCode::FILE_WRITE_FAIL
                                           : result.error());
     }
-    if (IsEvictionEnabled()) AddFileToWriteQueue(path, total, key);
-    return evicted;
+    return {};
 }
 
 tl::expected<void, ErrorCode> StorageBackendInterface::BatchLoadSpans(
@@ -660,6 +678,9 @@ tl::expected<void, ErrorCode> StorageBackend::RemoveFile(
     {
         std::shared_lock<std::shared_mutex> lock(file_queue_mutex_);
         auto map_it = file_queue_map_.find(path);
+        if (pending_eviction_paths_.contains(path)) {
+            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        }
         if (map_it != file_queue_map_.end()) {
             file_size = map_it->second->size;
         } else {
@@ -683,8 +704,10 @@ tl::expected<void, ErrorCode> StorageBackend::RemoveFile(
         }
     }
 
-    RemoveFileFromWriteQueue(path);
-
+    {
+        std::unique_lock lock(file_queue_mutex_);
+        EraseQueuedFileLocked(path);
+    }
     ReleaseSpace(file_size);
     return {};
 }
@@ -734,6 +757,7 @@ void StorageBackend::RemoveByRegex(const std::string& regex_pattern) {
     {
         std::shared_lock<std::shared_mutex> lock(file_queue_mutex_);
         for (const auto& record : file_write_queue_) {
+            if (pending_eviction_paths_.contains(record.path)) continue;
             std::string filename = fs::path(record.path).filename().string();
             if (std::regex_search(filename, pattern)) {
                 paths_to_remove.push_back(record.path);
@@ -771,6 +795,7 @@ void StorageBackend::RemoveAll() {
             std::shared_lock<std::shared_mutex> lock(file_queue_mutex_);
             paths_to_remove.reserve(file_write_queue_.size());
             for (const auto& record : file_write_queue_) {
+                if (pending_eviction_paths_.contains(record.path)) continue;
                 paths_to_remove.push_back(record.path);
             }
         }
@@ -967,7 +992,7 @@ FileRecord StorageBackend::EvictFile() {
     }
 
     // Use FIFO based strategy (earliest written first out)
-    FileRecord record_to_evict = PopFileToEvictByFIFO();
+    FileRecord record_to_evict = SelectFileToEvictByFIFO();
 
     if (record_to_evict.path.empty()) {
         LOG(WARNING) << "No file selected for eviction";
@@ -978,136 +1003,132 @@ FileRecord StorageBackend::EvictFile() {
     if (delete_result) {
         return record_to_evict;
     }
-    RestoreFileToWriteQueueFront(record_to_evict);
+    CancelEvictions({&record_to_evict, 1});
     return {};
 }
 
-void StorageBackend::AddFileToWriteQueue(const std::string& path, uint64_t size,
-                                         const std::string& key) {
+StorageBackend::PendingOffloadRegistration::PendingOffloadRegistration(
+    StorageBackend& backend, size_t batch_size)
+    : backend(backend) {
+    if (backend.IsEvictionEnabled()) paths.reserve(batch_size);
+}
+
+StorageBackend::PendingOffloadRegistration::~PendingOffloadRegistration() {
+    if (paths.empty()) return;
+
+    std::unique_lock<std::shared_mutex> lock(backend.file_queue_mutex_);
+    backend.eviction_cursor_ = backend.file_write_queue_.begin();
+    for (const auto& path : paths) {
+        auto it = backend.pending_offload_registrations_.find(path);
+        if (--it->second == 0) {
+            backend.pending_offload_registrations_.erase(it);
+        }
+    }
+}
+
+void StorageBackend::AddFileToWriteQueue(
+    const std::string& path, uint64_t size, const std::string& key,
+    PendingOffloadRegistration* registration) {
     uint64_t replaced_size = 0;
     {
         std::unique_lock<std::shared_mutex> lock(file_queue_mutex_);
 
-        auto it = file_queue_map_.find(path);
-        if (it != file_queue_map_.end()) {
-            replaced_size = it->second->size;
-            file_write_queue_.erase(it->second);
-            file_queue_map_.erase(it);
-        }
+        replaced_size = EraseQueuedFileLocked(path);
 
         file_write_queue_.push_back({path, size, key});
-        file_queue_map_[path] = std::prev(file_write_queue_.end());
+        auto added = std::prev(file_write_queue_.end());
+        file_queue_map_[path] = added;
+        if (eviction_cursor_ == file_write_queue_.end())
+            eviction_cursor_ = added;
+        if (registration != nullptr) {
+            // Publish the file and its protection under the same lock.
+            std::string registration_path = path;
+            ++pending_offload_registrations_[path];
+            registration->paths.push_back(std::move(registration_path));
+        }
     }
 
     ReleaseSpace(replaced_size);
 }
 
-void StorageBackend::RemoveFileFromWriteQueue(const std::string& path) {
-    std::unique_lock<std::shared_mutex> lock(file_queue_mutex_);
-
+uint64_t StorageBackend::EraseQueuedFileLocked(const std::string& path) {
     auto it = file_queue_map_.find(path);
-    if (it != file_queue_map_.end()) {
-        file_write_queue_.erase(it->second);
-        file_queue_map_.erase(it);
-        VLOG(2) << "Removed file from eviction queue: " << path
-                << ". New queue size: " << file_write_queue_.size();
-    }
+    if (it == file_queue_map_.end()) return 0;
+    auto entry = it->second;
+    const auto size = entry->size;
+    if (eviction_cursor_ == entry) ++eviction_cursor_;
+    file_write_queue_.erase(entry);
+    file_queue_map_.erase(it);
+    return size;
 }
 
-FileRecord StorageBackend::PopFileToEvictByFIFO() {
+FileRecord StorageBackend::SelectFileToEvictByFIFO() {
+    auto pending = [this](const std::string& path) {
+        return pending_offload_registrations_.contains(path) ||
+               pending_eviction_paths_.contains(path);
+    };
     while (true) {
         std::string candidate_path;
         {
-            std::shared_lock<std::shared_mutex> lock(file_queue_mutex_);
-            if (file_write_queue_.empty()) {
-                LOG(WARNING) << "Queue is empty, cannot select file to evict";
-                return {};
+            std::unique_lock lock(file_queue_mutex_);
+            while (eviction_cursor_ != file_write_queue_.end() &&
+                   pending(eviction_cursor_->path)) {
+                ++eviction_cursor_;
             }
-            candidate_path = file_write_queue_.front().path;
+            if (eviction_cursor_ == file_write_queue_.end()) return {};
+            candidate_path = eviction_cursor_->path;
         }
 
         MutexLocker path_locker(&GetFilePathMutex(candidate_path));
-        std::unique_lock<std::shared_mutex> lock(file_queue_mutex_);
-        if (file_write_queue_.empty() ||
-            file_write_queue_.front().path != candidate_path) {
+        std::unique_lock lock(file_queue_mutex_);
+        // A registration or replacement may have changed the oldest candidate.
+        if (eviction_cursor_ == file_write_queue_.end() ||
+            eviction_cursor_->path != candidate_path ||
+            pending(candidate_path)) {
             continue;
         }
 
-        auto map_it = file_queue_map_.find(candidate_path);
-        if (map_it == file_queue_map_.end() ||
-            map_it->second != file_write_queue_.begin()) {
-            continue;
-        }
-
-        FileRecord record = file_write_queue_.front();
-        file_queue_map_.erase(map_it);
-        file_write_queue_.pop_front();
-        pending_eviction_paths_.insert(record.path);
+        FileRecord record = *eviction_cursor_;
+        pending_eviction_paths_.insert(std::move(candidate_path));
+        ++eviction_cursor_;
         return record;
     }
 }
 
-void StorageBackend::RestoreFileToWriteQueueFront(const FileRecord& record) {
-    RestoreFileToWriteQueue(record, true);
-}
-
-void StorageBackend::RestoreFileToWriteQueue(const FileRecord& record,
-                                             bool to_front) {
-    if (record.path.empty()) {
-        return;
-    }
-
-    bool was_replaced = false;
-    {
-        MutexLocker path_locker(&GetFilePathMutex(record.path));
-        std::unique_lock<std::shared_mutex> lock(file_queue_mutex_);
+void StorageBackend::CancelEvictions(std::span<const FileRecord> records,
+                                     bool rotate_protected) {
+    if (records.empty()) return;
+    std::unique_lock lock(file_queue_mutex_);
+    for (const auto& record : records) {
         pending_eviction_paths_.erase(record.path);
-        if (file_queue_map_.find(record.path) != file_queue_map_.end()) {
-            was_replaced = true;
+        if (!rotate_protected && !record.key.empty()) continue;
+
+        auto it = file_queue_map_.find(record.path);
+        if (it == file_queue_map_.end()) continue;
+        if (record.key.empty()) {
+            // A failed delete after master acknowledgement leaves an orphan.
+            it->second->key.clear();
         } else {
-            const auto position =
-                to_front ? file_write_queue_.begin() : file_write_queue_.end();
-            file_queue_map_[record.path] =
-                file_write_queue_.insert(position, record);
+            // Only files explicitly refused by the master move to the back.
+            file_write_queue_.splice(file_write_queue_.end(), file_write_queue_,
+                                     it->second);
         }
     }
-
-    if (was_replaced) {
-        LOG(ERROR) << "Cannot restore evicted record because the path was "
-                      "replaced: "
-                   << record.path;
-        ReleaseSpace(record.size);
-    }
+    eviction_cursor_ = file_write_queue_.begin();
 }
 
 tl::expected<void, ErrorCode> StorageBackend::DeleteEvictedFile(
     const FileRecord& record) {
     namespace fs = std::filesystem;
+    // Writers reject the selected path until deletion or cancellation.
     MutexLocker path_locker(&GetFilePathMutex(record.path));
-
-    bool was_replaced = false;
-    {
-        std::unique_lock<std::shared_mutex> queue_lock(file_queue_mutex_);
-        if (file_queue_map_.find(record.path) != file_queue_map_.end()) {
-            // A newer StoreObject completed after this record was selected.
-            // The old file contents were replaced in place, so release the old
-            // accounting without deleting the new file.
-            was_replaced = true;
-            pending_eviction_paths_.erase(record.path);
-        }
-    }
-    if (was_replaced) {
-        ReleaseSpace(record.size);
-        return {};
-    }
-
     std::error_code ec;
-
     if (fs::remove(record.path, ec) || !ec ||
         ec == std::errc::no_such_file_or_directory) {
         {
             std::unique_lock<std::shared_mutex> queue_lock(file_queue_mutex_);
             pending_eviction_paths_.erase(record.path);
+            EraseQueuedFileLocked(record.path);
         }
         ReleaseSpace(record.size);
         return {};
@@ -1145,13 +1166,11 @@ StorageBackend::EnsureDiskSpace(
     std::vector<FileRecord> pending_evictions;
     while (projected_available_space < required_size &&
            attempts < kMaxEvictionAttempts) {
-        FileRecord pending = PopFileToEvictByFIFO();
+        FileRecord pending = SelectFileToEvictByFIFO();
         if (pending.path.empty()) {
-            LOG(ERROR) << "Failed to evict file to make space.";
-            for (auto it = pending_evictions.rbegin();
-                 it != pending_evictions.rend(); ++it) {
-                RestoreFileToWriteQueueFront(*it);
-            }
+            VLOG(1) << "No eligible file to evict for " << required_size
+                    << " bytes";
+            CancelEvictions(pending_evictions);
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
         }
         if (!pending.key.empty()) {
@@ -1163,10 +1182,7 @@ StorageBackend::EnsureDiskSpace(
     }
 
     if (projected_available_space < required_size) {
-        for (auto it = pending_evictions.rbegin();
-             it != pending_evictions.rend(); ++it) {
-            RestoreFileToWriteQueueFront(*it);
-        }
+        CancelEvictions(pending_evictions);
         LOG(ERROR) << "Still insufficient disk space after selecting files for "
                       "eviction.";
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -1175,10 +1191,7 @@ StorageBackend::EnsureDiskSpace(
     if (eviction_handler && !evicted_keys.empty()) {
         auto notify_result = eviction_handler(evicted_keys);
         if (!notify_result) {
-            for (auto it = pending_evictions.rbegin();
-                 it != pending_evictions.rend(); ++it) {
-                RestoreFileToWriteQueueFront(*it);
-            }
+            CancelEvictions(pending_evictions);
             return tl::make_unexpected(notify_result.error());
         }
     }
@@ -1189,7 +1202,7 @@ StorageBackend::EnsureDiskSpace(
         if (!delete_result) {
             deletion_failed = true;
             pending.key.clear();
-            RestoreFileToWriteQueueFront(pending);
+            CancelEvictions({&pending, 1});
         }
     }
     if (deletion_failed) {
@@ -1251,7 +1264,7 @@ StorageBackend::EvictAboveDiskWatermark(
     std::vector<FileRecord> pending_evictions;
     while (projected_used_space > target_used_bytes &&
            attempts < max_eviction_attempts) {
-        FileRecord pending = PopFileToEvictByFIFO();
+        FileRecord pending = SelectFileToEvictByFIFO();
         if (pending.path.empty()) {
             LOG(WARNING) << "Disk watermark eviction could not select a file "
                          << "for eviction; used=" << projected_used_space
@@ -1271,15 +1284,9 @@ StorageBackend::EvictAboveDiskWatermark(
     if (eviction_handler && !evicted_keys.empty()) {
         auto notify_result = eviction_handler(evicted_keys);
         if (!notify_result) {
-            auto restore_all = [&] {
-                for (auto it = pending_evictions.rbegin();
-                     it != pending_evictions.rend(); ++it) {
-                    RestoreFileToWriteQueueFront(*it);
-                }
-            };
             if (notify_result.error() !=
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-                restore_all();
+                CancelEvictions(pending_evictions);
                 return tl::make_unexpected(notify_result.error());
             }
 
@@ -1303,20 +1310,11 @@ StorageBackend::EvictAboveDiskWatermark(
                            ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                     retained.push_back(pending);
                 } else {
-                    restore_all();
+                    CancelEvictions(pending_evictions);
                     return tl::make_unexpected(result.error());
                 }
             }
-            for (auto it = retained.rbegin(); it != retained.rend(); ++it) {
-                if (it->key.empty()) RestoreFileToWriteQueueFront(*it);
-            }
-            // Rotate confirmed protected files so later heartbeat batches
-            // can reach ordinary files behind a protected FIFO prefix.
-            for (const auto& record : retained) {
-                if (!record.key.empty()) {
-                    RestoreFileToWriteQueue(record, false);
-                }
-            }
+            CancelEvictions(retained, /*rotate_protected=*/true);
             pending_evictions = std::move(approved);
             if (pending_evictions.empty()) {
                 return tl::make_unexpected(notify_result.error());
@@ -1330,7 +1328,7 @@ StorageBackend::EvictAboveDiskWatermark(
         if (!delete_result) {
             deletion_failed = true;
             pending.key.clear();
-            RestoreFileToWriteQueueFront(pending);
+            CancelEvictions({&pending, 1});
         }
     }
 
@@ -1354,7 +1352,7 @@ void StorageBackend::UpdateFileRecordKey(const std::string& path,
                                          const std::string& key) {
     std::unique_lock<std::shared_mutex> lock(file_queue_mutex_);
     auto it = file_queue_map_.find(path);
-    if (it == file_queue_map_.end()) {
+    if (it == file_queue_map_.end() || pending_eviction_paths_.contains(path)) {
         return;
     }
     it->second->key = key;
@@ -1390,6 +1388,11 @@ StorageBackendAdaptor::StorageBackendAdaptor(
       total_size(0) {}
 
 tl::expected<void, ErrorCode> StorageBackendAdaptor::Init() {
+    return InitWithQuota(0);
+}
+
+tl::expected<void, ErrorCode> StorageBackendAdaptor::InitWithQuota(
+    uint64_t quota_bytes) {
     namespace fs = std::filesystem;
     // Validate obviously invalid configuration up front. A missing root
     // directory is fine: StorageBackend::Init() creates it on demand.
@@ -1413,7 +1416,7 @@ tl::expected<void, ErrorCode> StorageBackendAdaptor::Init() {
         file_storage_config_.storage_filepath, file_per_key_config_.fsdir,
         file_per_key_config_.enable_eviction);
     storage_backend_->use_uring_ = file_storage_config_.use_uring;
-    auto init_result = storage_backend_->Init();
+    auto init_result = storage_backend_->Init(quota_bytes);
     if (!init_result) {
         LOG(ERROR) << "Failed to init storage backend";
         return init_result;
@@ -1482,8 +1485,12 @@ tl::expected<int64_t, ErrorCode> StorageBackendAdaptor::BatchOffloadImpl(
     metadatas.reserve(batch_object.size());
     keys.reserve(batch_object.size());
 
-    // Process each key; continue on individual failures to support partial
-    // success
+    // Protect each file until the completion callback finishes.
+    StorageBackend::PendingOffloadRegistration registration(
+        *storage_backend_, batch_object.size());
+
+    // Keep partial success and report store failures once per batch.
+    std::optional<ErrorCode> last_store_error;
     for (auto& object : batch_object) {
         KVEntry kv;
         kv.key = object.first;
@@ -1522,17 +1529,12 @@ tl::expected<int64_t, ErrorCode> StorageBackendAdaptor::BatchOffloadImpl(
             kv.value = ConcatSlicesToString(value);
             struct_pb::to_pb(kv, kv_buf);
         }
-        auto store_result = writer
-                                ? storage_backend_->StoreObjectStream(
-                                      path, kv_buf, value_size, kv.key, *writer,
-                                      eviction_handler)
-                                : storage_backend_->StoreObject(
-                                      path, kv_buf, kv.key, eviction_handler);
+        auto store_result = storage_backend_->StoreObjectImpl(
+            path, kv_buf, kv.key, eviction_handler, &registration, writer,
+            writer ? value_size : 0);
         if (!store_result) {
             if (writer) return tl::make_unexpected(store_result.error());
-            LOG(ERROR) << "Failed to store object for key: " << kv.key
-                       << ", error: " << store_result.error()
-                       << " - continuing with remaining keys";
+            last_store_error = store_result.error();
             continue;  // Continue processing other keys
         }
 
@@ -1548,9 +1550,19 @@ tl::expected<int64_t, ErrorCode> StorageBackendAdaptor::BatchOffloadImpl(
         keys.emplace_back(kv.key);
     }
 
-    // Only report successful keys to master
-    if (complete_handler != nullptr && !keys.empty()) {
-        auto error_code = complete_handler(keys, metadatas);
+    if (last_store_error) {
+        LOG_EVERY_N(ERROR, 100) << "File-per-key offload failed for "
+                                << batch_object.size() - keys.size() << " of "
+                                << batch_object.size()
+                                << " keys, last error: " << *last_store_error;
+    }
+
+    // Only report successful keys to master.
+    if (complete_handler && !keys.empty()) {
+        auto completion =
+            InvokeCompleteHandler(complete_handler, keys, metadatas);
+        if (!completion) return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        const auto error_code = *completion;
         if (error_code != ErrorCode::OK) {
             if (writer && !StreamCompletionUnknown(error_code)) {
                 for (const auto& key : keys) {
@@ -2168,14 +2180,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffloadImpl(
     // complete_handler before the RPC); int64_t fields carry the metadata
     // from BuildBucket unchanged.
     if (complete_handler != nullptr) {
-        ErrorCode error_code = ErrorCode::INTERNAL_ERROR;
-        try {
-            error_code = complete_handler(committed_keys, committed_metadatas);
-        } catch (const std::exception& error) {
-            LOG(ERROR) << "Offload complete handler threw: " << error.what();
-        } catch (...) {
-            LOG(ERROR) << "Offload complete handler threw an unknown exception";
-        }
+        const auto error_code =
+            InvokeCompleteHandler(complete_handler, committed_keys,
+                                  committed_metadatas)
+                .value_or(ErrorCode::INTERNAL_ERROR);
         if (error_code != ErrorCode::OK) {
             LOG(ERROR) << "Complete handler failed: " << error_code
                        << ", Key count: " << committed_keys.size()
