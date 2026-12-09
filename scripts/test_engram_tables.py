@@ -11,7 +11,7 @@ from types import ModuleType, SimpleNamespace
 import numpy as np
 import pytest
 
-from mooncake.engram import EngramStore, EngramStoreConfig
+from mooncake.engram import _READER_CHUNK_BYTES, EngramStore, EngramStoreConfig
 
 
 def test_reserved_store_client_is_unsupported():
@@ -208,6 +208,119 @@ def test_host_lookup_and_reopen(tmp_path, width, head_major):
             output[0, 0], np.arange(11 * width, dtype=np.uint8).reshape(11, width)[1]
         )
         np.testing.assert_array_equal(output[0, 0], output[0, 1])
+
+
+def make_empty_store(path, count=11, width=17, persistent=False):
+    return EngramStore(
+        tables={"a": {"num_rows": count, "row_bytes": width}},
+        namespace="reader",
+        local_dir=path,
+        persistent=persistent,
+    )
+
+
+@pytest.mark.parametrize(
+    "count,width",
+    [
+        (0, 17),
+        (11, 17),
+        (_READER_CHUNK_BYTES // 17 + 3, 17),
+        (2, _READER_CHUNK_BYTES + 1),
+    ],
+)
+def test_reader_populates_snapshot_in_bounded_views(tmp_path, count, width):
+    rows = np.arange(count * width, dtype=np.uint8).reshape(count, width)
+    calls = []
+    with make_empty_store(tmp_path, count, width) as store:
+
+        def read(start, buffer):
+            assert buffer.dtype == np.uint8 and buffer.flags.c_contiguous
+            assert buffer.nbytes <= max(_READER_CHUNK_BYTES, width)
+            assert start == sum(length for _, length, _ in calls)
+            calls.append((start, len(buffer), buffer.ctypes.data))
+            buffer[:] = rows[start : start + len(buffer)]
+
+        store.populate_from_reader("a", read)
+        assert sum(length for _, length, _ in calls) == count
+        snapshot = store._open("a")
+        # The reader writes the final mapping, not an intermediate full table.
+        for start, _, address in calls:
+            assert address == snapshot.ctypes.data + start * width
+        ids = np.arange(count, dtype=np.int64) if count else np.array([-1], np.int64)
+        out = np.full((len(ids), 1, width), 123, np.uint8)
+        store.lookup(["a"], ids[:, None], out)
+        if count:
+            np.testing.assert_array_equal(out[:, 0], rows)
+        else:
+            assert np.all(out == 123)
+        with pytest.raises(FileExistsError):
+            store.populate_from_reader("a", lambda *_: pytest.fail("duplicate read"))
+        del snapshot
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
+def test_reader_failure_closes_snapshot_and_allows_retry(
+    tmp_path, monkeypatch, error_type
+):
+    from mooncake import engram as engram_module
+
+    mappings = []
+    original_mmap = engram_module.mmap.mmap
+
+    def track_mapping(*args, **kwargs):
+        mapping = original_mmap(*args, **kwargs)
+        mappings.append(mapping)
+        return mapping
+
+    monkeypatch.setattr(engram_module.mmap, "mmap", track_mapping)
+    with make_empty_store(tmp_path) as store:
+
+        def fail(start, buffer):
+            buffer[:1] = 99
+            raise error_type("reader failed")
+
+        with pytest.raises(error_type, match="reader failed") as error:
+            store.populate_from_reader("a", fail)
+        assert error.value.__traceback__ is not None
+        assert len(mappings) == 1 and mappings[0].closed
+        assert list(tmp_path.iterdir()) == []
+        out = np.full((1, 1, 17), 123, np.uint8)
+        ids = np.array([[3]], np.int64)
+        with pytest.raises(FileNotFoundError):
+            store.lookup(["a"], ids, out)
+        assert np.all(out == 123)
+        store.populate_from_reader("a", lambda start, buffer: buffer.fill(42))
+        store.lookup(["a"], ids, out)
+        assert np.all(out == 42)
+    assert all(mapping.closed for mapping in mappings)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_reader_rejects_invalid_publication_before_reading(
+    tmp_path, monkeypatch, persistent
+):
+    def unexpected_read(*args):
+        pytest.fail("invalid publication called the reader")
+
+    with make_empty_store(tmp_path, count=0, persistent=persistent) as store:
+        if persistent:
+            with pytest.raises(ValueError, match="anonymous local"):
+                store.populate_from_reader("a", unexpected_read)
+        else:
+            with pytest.raises(TypeError, match="callable"):
+                store.populate_from_reader("a", None)
+            with pytest.raises(KeyError):
+                store.populate_from_reader("missing", unexpected_read)
+            for field in ("_assignment", "_remote"):
+                with monkeypatch.context() as patch:
+                    patch.setattr(store, field, object())
+                    with pytest.raises(ValueError, match="anonymous local"):
+                        store.populate_from_reader("a", unexpected_read)
+        assert store._mappings == {}
+        assert list(store._root.iterdir()) == []
+    with pytest.raises(RuntimeError, match="closed"):
+        store.populate_from_reader("a", unexpected_read)
 
 
 def test_validation_is_before_writes(tmp_path):
