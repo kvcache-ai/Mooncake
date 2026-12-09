@@ -236,7 +236,6 @@ struct TransferHandshakeUtil {
         Json::Value jettyNums(Json::arrayValue);
         for (const auto &jetty : desc.jetty_num) jettyNums.append(jetty);
         root["jetty_num"] = jettyNums;
-        if (!desc.ub_backend.empty()) root["ub_backend"] = desc.ub_backend;
         LOG(INFO) << "Encode: local_nic_path is " << desc.local_nic_path
                   << " peer_nic_path is " << desc.peer_nic_path
                   << " jetty_num size is " << desc.jetty_num.size();
@@ -304,9 +303,6 @@ struct TransferHandshakeUtil {
         for (const auto &jetty : root["jetty_num"]) {
             desc.jetty_num.push_back(jetty.asUInt());
         }
-        if (root.isMember("ub_backend") && root["ub_backend"].isString()) {
-            desc.ub_backend = root["ub_backend"].asString();
-        }
         LOG(INFO) << "Decode: remote_nic_path is " << desc.local_nic_path
                   << " peer_nic_path is " << desc.peer_nic_path
                   << " jetty_num size is " << desc.jetty_num.size();
@@ -355,8 +351,7 @@ TransferMetadata::TransferMetadata(const std::string &conn_string) {
 }
 
 TransferMetadata::TransferMetadata(
-    std::shared_ptr<MetadataStoragePlugin> storage_plugin,
-    std::shared_ptr<HandShakePlugin> handshake_plugin) {
+    std::shared_ptr<MetadataStoragePlugin> storage_plugin) {
     // Test-only seam (see header). Mirrors the conn-string ctor's key-prefix
     // setup so getFullMetadataKey() yields "mooncake/ram/<name>" keys, but
     // skips the plugin factory (no etcd/redis/http needed) and the P2P
@@ -366,7 +361,6 @@ TransferMetadata::TransferMetadata(
     common_key_prefix_ = "mooncake/";
     rpc_meta_prefix_ = common_key_prefix_ + "rpc_meta/";
     storage_plugin_ = std::move(storage_plugin);
-    handshake_plugin_ = std::move(handshake_plugin);
     startMetadataRefreshPollingIfNeeded();
 }
 
@@ -674,8 +668,6 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         }
         segmentJSON["buffers"] = buffersJSON;
         segmentJSON["priority_matrix"] = desc.topology.toJson();
-        if (!desc.ub_backend.empty())
-            segmentJSON["ub_backend"] = desc.ub_backend;
     } else if (segmentJSON["protocol"] == "tcp" ||
                segmentJSON["protocol"] == "flagcx") {
         Json::Value buffersJSON(Json::arrayValue);
@@ -1159,10 +1151,6 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                          << segment_name << " protocol " << desc->protocol;
         }
     } else if (desc->protocol == "ub") {
-        if (segmentJSON.isMember("ub_backend") &&
-            segmentJSON["ub_backend"].isString()) {
-            desc->ub_backend = segmentJSON["ub_backend"].asString();
-        }
         for (const auto &deviceJSON : segmentJSON["devices"]) {
             DeviceDesc device;
             device.name = deviceJSON["name"].asString();
@@ -1503,7 +1491,7 @@ bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
            devices == other.devices && topology == other.topology &&
            buffers == other.buffers && nvmeof_buffers == other.nvmeof_buffers &&
            cxl_name == other.cxl_name && cxl_base_addr == other.cxl_base_addr &&
-           ub_backend == other.ub_backend && rank_info == other.rank_info &&
+           rank_info == other.rank_info &&
            tcp_data_host == other.tcp_data_host &&
            tcp_data_port == other.tcp_data_port &&
            tcp_proto_version == other.tcp_proto_version &&

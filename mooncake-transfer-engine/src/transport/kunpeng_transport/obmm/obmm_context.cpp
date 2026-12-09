@@ -19,11 +19,13 @@
 #include <json/json.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -33,6 +35,7 @@
 #include "buffer_range_index.h"
 #include "common.h"
 #include "config.h"
+#include "transport/kunpeng_transport/obmm/obmm_device.h"
 
 namespace mooncake {
 
@@ -42,55 +45,30 @@ constexpr char kTokenPrefix[] = "obmm:";
 constexpr size_t kDefaultParallelThreshold = 1 << 20;
 constexpr size_t kDefaultCopyThreads = 4;
 
-std::optional<uint64_t> parseUnsigned(const std::string& text, int base) {
+constexpr char kBackendKey[] = "ub_backend";
+constexpr char kBackendName[] = "obmm";
+
+using obmm::envSize;
+using obmm::parseUnsigned;
+using obmm::probeDeviceSize;
+
+std::optional<Json::Value> parsePayload(const std::string& text) {
     if (text.empty()) return std::nullopt;
-    const char* begin = text.c_str();
-    while (std::isspace(static_cast<unsigned char>(*begin))) ++begin;
-    // strtoull() accepts a leading minus sign and wraps it into a huge
-    // unsigned value. Configuration sizes and thread counts must not do that.
-    if (*begin == '-') return std::nullopt;
-    errno = 0;
-    char* end = nullptr;
-    unsigned long long value = std::strtoull(begin, &end, base);
-    if (errno || end == begin) return std::nullopt;
-    while (*end == ' ' || *end == '\n') ++end;
-    if (*end != '\0') return std::nullopt;
-    return static_cast<uint64_t>(value);
+    Json::Value payload;
+    Json::CharReaderBuilder builder;
+    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    if (!reader->parse(text.data(), text.data() + text.size(), &payload,
+                       nullptr) ||
+        !payload.isObject()) {
+        return std::nullopt;
+    }
+    return payload;
 }
 
-size_t envSize(const char* name, size_t fallback) {
-    const char* value = std::getenv(name);
-    if (!value || !*value) return fallback;
-    auto parsed = parseUnsigned(value, 10);
-    if (!parsed || *parsed > std::numeric_limits<size_t>::max()) {
-        LOG(WARNING) << "ObmmContext: ignoring invalid " << name << "="
-                     << value;
-        return fallback;
-    }
-    return static_cast<size_t>(*parsed);
-}
-
-// Size of the open OBMM device: the hex `size` sysfs attribute, else the end
-// offset of the node (also what a regular file used as a stand-in device
-// reports). A size that cannot be probed must come from the deployment, and
-// only for the exported device; a mirror is never sized by that override.
-uint64_t probeDeviceSize(const std::string& path, int fd, uint64_t override) {
-    const auto slash = path.rfind('/');
-    const std::string node =
-        slash == std::string::npos ? path : path.substr(slash + 1);
-    std::ifstream sysfs("/sys/devices/obmm/" + node + "/size");
-    std::string text;
-    if (sysfs && std::getline(sysfs, text)) {
-        if (auto size = parseUnsigned(text, 16)) {
-            return override && override < *size ? override : *size;
-        }
-    }
-    off_t end = lseek(fd, 0, SEEK_END);
-    if (end > 0) {
-        const auto size = static_cast<uint64_t>(end);
-        return override && override < size ? override : size;
-    }
-    return override;
+std::string writePayload(const Json::Value& payload) {
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    return Json::writeString(writer, payload);
 }
 
 }  // namespace
@@ -281,13 +259,10 @@ std::string ObmmContext::hostOf(const std::string& server_name) {
     return parseHostNameWithPort(server_name).first;
 }
 
-// Every device is mapped noncacheable (O_SYNC): peers reach it through
-// noncacheable mirrors and OBMM keeps no cache coherence across nodes, so a
-// cacheable mapping would need obmm_set_ownership() around every access.
+// Every device is mapped noncacheable; see obmm::openDevice().
 std::shared_ptr<ObmmMapping> ObmmContext::mapDevice(const std::string& path,
                                                     uint64_t size_override) {
-    int flags = O_RDWR | O_CLOEXEC | O_SYNC;
-    int fd = open(path.c_str(), flags);
+    int fd = obmm::openDevice(path);
     if (fd < 0) {
         PLOG(ERROR) << "ObmmContext: cannot open " << path;
         return nullptr;
@@ -368,11 +343,22 @@ int ObmmContext::deconstruct() {
     return 0;
 }
 
-void* ObmmContext::deviceBase() const { return own_ ? own_->base : nullptr; }
+std::string ObmmContext::getEid() { return kTokenPrefix + device_name_; }
 
-size_t ObmmContext::deviceSize() const { return own_ ? own_->size : 0; }
+bool ObmmContext::isObmmSegment(const UbTransport::SegmentDesc& desc) {
+    if (desc.protocol != "ub") return false;
+    const size_t prefix_len = sizeof(kTokenPrefix) - 1;
+    for (const auto& device : desc.devices) {
+        if (device.eid.compare(0, prefix_len, kTokenPrefix) == 0) return true;
+    }
+    return false;
+}
 
-std::string ObmmContext::getEid() { return "obmm:" + device_name_; }
+bool ObmmContext::isObmmHandshake(const TransferMetadata::HandShakeDesc& desc) {
+    auto payload = parsePayload(desc.payload);
+    return payload && (*payload)[kBackendKey].isString() &&
+           (*payload)[kBackendKey].asString() == kBackendName;
+}
 
 std::string ObmmContext::toString() {
     return "ObmmContext(" + device_name_ + ")";
@@ -384,11 +370,69 @@ std::shared_ptr<UbEndPoint> ObmmContext::makeEndpoint() {
 
 int ObmmContext::registerMemoryRegion(uint64_t va, size_t length) {
     if (length == 0) return ERR_INVALID_ARGUMENT;
+    // Reads /proc, so outside the lock.
+    const auto device_offset = deviceOffsetOf(va, length);
     std::unique_lock<std::shared_mutex> lock(region_mutex_);
     const uint32_t index = static_cast<uint32_t>(region_tags_.size());
     region_tags_.push_back(va);
-    regions_.push_back({va, length, index});
+    regions_.push_back({va, length, index, device_offset});
     return 0;
+}
+
+// /proc/self/maps lists mappings in address order. The range may span several
+// adjacent entries (mprotect() splits a mapping), which must continue the
+// same device at contiguous offsets.
+std::optional<uint64_t> ObmmContext::deviceOffsetOf(uint64_t va,
+                                                    size_t length) const {
+    if (!own_ || length == 0) return std::nullopt;
+    std::ifstream maps("/proc/self/maps");
+    if (!maps) {
+        PLOG(WARNING) << "ObmmContext: cannot read /proc/self/maps";
+        return std::nullopt;
+    }
+    // Overlay filesystems may report another device and inode in maps than
+    // stat() does, so the canonical path also identifies the device.
+    char resolved[PATH_MAX];
+    const std::string own_path =
+        realpath(own_->path.c_str(), resolved) ? resolved : own_->path;
+    const uint64_t end = va + length;
+    std::optional<uint64_t> device_offset;
+    uint64_t next_start = 0, next_offset = 0;
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long long start, stop, offset, inode;
+        unsigned int major, minor;
+        int path_pos = 0;
+        if (sscanf(line.c_str(), "%llx-%llx %*s %llx %x:%x %llu %n", &start,
+                   &stop, &offset, &major, &minor, &inode, &path_pos) != 6) {
+            continue;
+        }
+        const bool own_device =
+            inode != 0 &&
+            ((inode == own_->identity.ino &&
+              static_cast<uint64_t>(makedev(major, minor)) ==
+                  own_->identity.dev) ||
+             (path_pos > 0 &&
+              line.compare(path_pos, std::string::npos, own_path) == 0));
+        if (!device_offset) {
+            if (va < start || va >= stop) continue;
+            if (!own_device) return std::nullopt;
+            device_offset = offset + (va - start);
+        } else if (start != next_start || !own_device ||
+                   offset != next_offset) {
+            return std::nullopt;
+        }
+        if (end <= stop) {
+            if (*device_offset > exported_size_ ||
+                length > exported_size_ - *device_offset) {
+                return std::nullopt;
+            }
+            return device_offset;
+        }
+        next_start = stop;
+        next_offset = offset + (stop - start);
+    }
+    return std::nullopt;
 }
 
 int ObmmContext::unregisterMemoryRegion(uint64_t va) {
@@ -413,13 +457,10 @@ int ObmmContext::buildLocalBufferDesc(uint64_t addr,
     std::shared_lock<std::shared_mutex> lock(region_mutex_);
     for (const auto& region : regions_) {
         if (!bufferCoversPoint(region.va, region.length, addr)) continue;
-        std::string token;
-        const uint64_t base = reinterpret_cast<uint64_t>(own_->base);
-        if (bufferCoversRange(base, own_->size, region.va, region.length)) {
-            token = ObmmSegmentToken{device_name_, region.va - base}.encode();
-        } else {
-            token = "local";
-        }
+        std::string token =
+            region.device_offset
+                ? ObmmSegmentToken{device_name_, *region.device_offset}.encode()
+                : "local";
         buffer_desc.tseg.push_back(std::move(token));
         buffer_desc.l_seg_index.push_back(region.index);
         return 0;
@@ -449,10 +490,9 @@ int ObmmContext::onHandshake(const TransferMetadata::HandShakeDesc& peer_desc,
         return ERR_REJECT_HANDSHAKE;
     }
     Json::Value payload;
+    payload[kBackendKey] = kBackendName;
     payload["device_size"] = Json::UInt64(exported_size_);
-    Json::StreamWriterBuilder writer;
-    writer["indentation"] = "";
-    local_desc.payload = Json::writeString(writer, payload);
+    local_desc.payload = writePayload(payload);
     return 0;
 }
 
@@ -460,7 +500,9 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
                                const std::string& device,
                                const ObmmMapping& mirror, std::string& error) {
     TransferMetadata::HandShakeDesc local_desc, peer_desc;
-    local_desc.ub_backend = "obmm";
+    Json::Value request;
+    request[kBackendKey] = kBackendName;
+    local_desc.payload = writePayload(request);
     local_desc.local_nic_path = nicPath();
     local_desc.peer_nic_path = MakeNicPath(server_name, device);
     const std::string what = "OBMM handshake with " + server_name + " for " +
@@ -470,24 +512,16 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
         error = what + " failed: " + std::to_string(rc);
         return false;
     }
-    if (peer_desc.ub_backend != "obmm") {
-        error = what + ": peer runs UB backend '" +
-                (peer_desc.ub_backend.empty() ? std::string("urma")
-                                              : peer_desc.ub_backend) +
-                "'";
+    if (!isObmmHandshake(peer_desc)) {
+        error = what + ": peer does not run the OBMM backend";
         return false;
     }
-    Json::Value payload;
-    Json::CharReaderBuilder builder;
-    std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
-    const std::string& text = peer_desc.payload;
-    if (!reader->parse(text.data(), text.data() + text.size(), &payload,
-                       nullptr) ||
-        !payload.isObject() || !payload["device_size"].isUInt64()) {
+    auto payload = parsePayload(peer_desc.payload);
+    if (!(*payload)["device_size"].isUInt64()) {
         error = what + ": reply carries no device size";
         return false;
     }
-    const uint64_t peer_size = payload["device_size"].asUInt64();
+    const uint64_t peer_size = (*payload)["device_size"].asUInt64();
     if (peer_size != mirror.size) {
         error = what + ": peer device is " + std::to_string(peer_size) +
                 " bytes, mirror is " + std::to_string(mirror.size) +
@@ -505,7 +539,7 @@ bool ObmmContext::verifyMirror(const std::string& server_name,
 // skipped, so a transfer into them fails instead of reaching other memory.
 std::optional<ObmmContext::ResolvedSegment> ObmmContext::buildResolved(
     std::shared_ptr<UbTransport::SegmentDesc> desc, std::string& error) {
-    if (desc->protocol != "ub" || desc->ub_backend != "obmm") {
+    if (!isObmmSegment(*desc)) {
         error = "segment " + desc->name + " is not served by the OBMM backend";
         return std::nullopt;
     }

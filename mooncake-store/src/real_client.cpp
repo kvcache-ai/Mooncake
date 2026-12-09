@@ -1293,28 +1293,6 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             return tl::unexpected(mount_result.error());
         }
 
-    } else if (protocol == "ub" && client_->GetObmmDevice().first != nullptr) {
-        // The OBMM backend of UbTransport: peers reach only memory inside the
-        // exported device, so the global segment is carved from its start.
-        // The device belongs to the deployment and outlives the mount.
-        if (global_segment_size > 0) {
-            auto [ptr, device_size] = client_->GetObmmDevice();
-            if (global_segment_size > device_size) {
-                LOG(ERROR) << "global_segment_size " << global_segment_size
-                           << " exceeds the exported OBMM device ("
-                           << device_size << " bytes)";
-                return tl::unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            LOG(INFO) << "Mounting OBMM segment: " << global_segment_size
-                      << " bytes, " << ptr;
-            auto mount_result =
-                client_->MountSegment(ptr, global_segment_size, protocol);
-            if (!mount_result.has_value()) {
-                LOG(ERROR) << "Failed to mount segment: "
-                           << toString(mount_result.error());
-                return tl::unexpected(mount_result.error());
-            }
-        }
     } else {
         uint64_t total_glbseg_size = global_segment_size;  // For logging
         uint64_t current_glbseg_size = 0;                  // For logging

@@ -17,14 +17,15 @@
 // another "host" maps the same file as its mirror, which is what an imported
 // OBMM device exposes. Transports exchange segment descriptors through an
 // in-memory metadata store, so the published JSON is decoded as a peer would,
-// and send handshakes through an in-process channel that encodes and decodes
-// them as the P2P daemon does.
+// and deliver handshakes to each other's handshake handler in process.
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -40,12 +41,13 @@
 #include "transfer_metadata_plugin.h"
 #include "transport/kunpeng_transport/obmm/obmm_context.h"
 #include "transport/kunpeng_transport/ub_transport.h"
+#include "ub_allocator.h"
 
 namespace mooncake {
 
-// install() over the injected metadata store and handshake channel instead of
-// a real P2P or etcd backend: builds the OBMM topology and contexts, starts
-// the handshake daemon and publishes the local segment.
+// install() over the injected metadata store instead of a real P2P or etcd
+// backend: builds the OBMM topology and contexts and publishes the local
+// segment. Handshakes reach the transport through HandshakeNetwork.
 class UbObmmTestPeer {
    public:
     static int install(UbTransport& transport, const std::string& server_name,
@@ -55,8 +57,6 @@ class UbObmmTestPeer {
         if (int rc = transport.buildObmmTopology()) return rc;
         if (int rc = UbTransport::initializeUbResources(&transport)) return rc;
         if (int rc = transport.allocateLocalSegmentID()) return rc;
-        std::string name = server_name;
-        if (int rc = transport.startHandshakeDaemon(name)) return rc;
         return transport.metadata_->updateLocalSegmentDesc();
     }
 
@@ -100,78 +100,59 @@ class SharedStore : public MetadataStoragePlugin {
     std::map<std::string, Json::Value> store_;
 };
 
-// Delivers handshakes between the transports of one test, keyed by the
-// "host:port" each one serves, with the JSON encoding the daemon uses.
+// Delivers handshakes between the transports of one test, keyed by server
+// name, with the outcome TransferMetadata::sendHandshake() reports for the
+// reply of the handshake daemon.
 class HandshakeNetwork {
    public:
-    using Callback = HandShakePlugin::OnReceiveCallBack;
-    void serve(const std::string& address, Callback callback) {
+    using HandShakeDesc = TransferMetadata::HandShakeDesc;
+    void serve(const std::string& server_name, UbTransport* transport) {
         std::lock_guard<std::mutex> lock(mutex_);
-        handlers_[address] = std::move(callback);
+        handlers_[server_name] = transport;
     }
-    void stop(const std::string& address) {
+    void stop(const std::string& server_name) {
         std::lock_guard<std::mutex> lock(mutex_);
-        handlers_.erase(address);
+        handlers_.erase(server_name);
     }
-    int send(const std::string& address, const Json::Value& local,
-             Json::Value& peer) {
-        Callback callback;
+    int send(const std::string& server_name, const HandShakeDesc& local,
+             HandShakeDesc& peer) {
+        UbTransport* transport = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto it = handlers_.find(address);
+            auto it = handlers_.find(server_name);
             if (it == handlers_.end()) return ERR_METADATA;
-            callback = it->second;
+            transport = it->second;
         }
-        return callback(local, peer);
+        int rc = transport->onSetupConnections(local, peer);
+        if (rc && peer.reply_msg.empty()) {
+            peer.reply_msg = "Handshake callback failed: " + std::to_string(rc);
+        }
+        return peer.reply_msg.empty() ? 0 : ERR_METADATA;
     }
 
    private:
     std::mutex mutex_;
-    std::map<std::string, Callback> handlers_;
+    std::map<std::string, UbTransport*> handlers_;
 };
 
-class InProcessHandShake : public HandShakePlugin {
+class InProcessUbTransport : public UbTransport {
    public:
-    InProcessHandShake(std::shared_ptr<HandshakeNetwork> network,
-                       std::string address)
-        : network_(std::move(network)), address_(std::move(address)) {}
-    ~InProcessHandShake() override { network_->stop(address_); }
-
-    int startDaemon(uint16_t, int) override { return 0; }
-    int send(std::string host, uint16_t port, const Json::Value& local,
-             Json::Value& peer) override {
-        return network_->send(host + ":" + std::to_string(port), local, peer);
+    explicit InProcessUbTransport(std::shared_ptr<HandshakeNetwork> network)
+        : UbTransport(OBMM_ENDPOINT), network_(std::move(network)) {}
+    int sendHandshake(const std::string& peer_server_name,
+                      const HandShakeDesc& local_desc,
+                      HandShakeDesc& peer_desc) override {
+        return network_->send(peer_server_name, local_desc, peer_desc);
     }
-    int sendNotify(std::string, uint16_t, const Json::Value&,
-                   Json::Value&) override {
-        return ERR_NOT_IMPLEMENTED;
-    }
-    int sendProbe(std::string, uint16_t, const Json::Value&,
-                  Json::Value&) override {
-        return ERR_NOT_IMPLEMENTED;
-    }
-    int exchangeMetadata(std::string, uint16_t, const Json::Value&,
-                         Json::Value&) override {
-        return ERR_NOT_IMPLEMENTED;
-    }
-    void registerOnConnectionCallBack(OnReceiveCallBack callback) override {
-        network_->serve(address_, std::move(callback));
-    }
-    void registerOnMetadataCallBack(OnReceiveCallBack) override {}
-    void registerOnNotifyCallBack(OnReceiveCallBack) override {}
-    void registerOnProbeCallBack(OnReceiveCallBack) override {}
 
    private:
     std::shared_ptr<HandshakeNetwork> network_;
-    std::string address_;
 };
 
 class StoreBackedMetadata : public TransferMetadata {
    public:
-    explicit StoreBackedMetadata(
-        std::shared_ptr<MetadataStoragePlugin> store,
-        std::shared_ptr<HandShakePlugin> handshake = nullptr)
-        : TransferMetadata(std::move(store), std::move(handshake)) {}
+    explicit StoreBackedMetadata(std::shared_ptr<MetadataStoragePlugin> store)
+        : TransferMetadata(std::move(store)) {}
 };
 
 class ScopedEnv {
@@ -226,25 +207,32 @@ std::vector<char> pattern(size_t len, int seed) {
 struct Node {
     Node(std::shared_ptr<SharedStore> store,
          std::shared_ptr<HandshakeNetwork> network,
-         const std::string& server_name, const std::string& device) {
+         const std::string& server_name, const std::string& device)
+        : network_(network), server_name_(server_name) {
         ScopedEnv dev_path("MC_UB_OBMM_DEV_PATH", device);
-        // Where peers find this node's handshake daemon.
-        const auto [host, port] = parseHostNameWithPort(server_name);
-        Json::Value rpc_meta;
-        rpc_meta["ip_or_host_name"] = host;
-        rpc_meta["rpc_port"] = port;
-        store->set("mooncake/rpc_meta/" + server_name, rpc_meta);
-        metadata = std::make_shared<StoreBackedMetadata>(
-            std::move(store), std::make_shared<InProcessHandShake>(
-                                  std::move(network), server_name));
-        transport = std::make_unique<UbTransport>(OBMM_ENDPOINT);
+        metadata = std::make_shared<StoreBackedMetadata>(std::move(store));
+        transport = std::make_unique<InProcessUbTransport>(network);
         install_rc = UbObmmTestPeer::install(*transport, server_name, metadata);
+        if (install_rc) return;
+        network->serve(server_name, transport.get());
+        // A mapping of its own, as the UB allocator makes for Store: the
+        // transport finds where it lies in the device from the address alone.
+        int fd = open(device.c_str(), O_RDWR);
+        EXPECT_GE(fd, 0);
+        pool_size_ = static_cast<size_t>(lseek(fd, 0, SEEK_END));
+        void* base = mmap(nullptr, pool_size_, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, fd, 0);
+        close(fd);
+        EXPECT_NE(base, MAP_FAILED);
+        if (base != MAP_FAILED) pool_ = static_cast<char*>(base);
+    }
+    ~Node() {
+        network_->stop(server_name_);
+        transport.reset();
+        if (pool_) munmap(pool_, pool_size_);
     }
 
-    // The device mapping doubles as the exported pool.
-    char* pool() const {
-        return static_cast<char*>(transport->obmmDeviceBase());
-    }
+    char* pool() const { return pool_; }
 
     int registerBuffer(void* addr, size_t len) {
         return transport->registerLocalMemory(addr, len, "cpu:0", true);
@@ -289,6 +277,12 @@ struct Node {
     std::shared_ptr<TransferMetadata> metadata;
     std::unique_ptr<UbTransport> transport;
     int install_rc = -1;
+
+   private:
+    std::shared_ptr<HandshakeNetwork> network_;
+    std::string server_name_;
+    char* pool_ = nullptr;
+    size_t pool_size_ = 0;
 };
 
 TransferRequest makeRequest(TransferRequest::OpCode opcode, void* local,
@@ -450,7 +444,6 @@ TEST_F(UbObmmTest, InstallPublishesObmmSegment) {
     Node node(store_, network_, "10.0.0.1:12001", dev.path());
     ASSERT_EQ(node.install_rc, 0);
     ASSERT_NE(node.pool(), nullptr);
-    EXPECT_EQ(node.transport->obmmDeviceSize(), kDeviceSize);
 
     ASSERT_EQ(node.registerBuffer(node.pool() + (2 << 20), 1 << 20), 0);
     std::vector<char> dram(4096);
@@ -461,7 +454,7 @@ TEST_F(UbObmmTest, InstallPublishesObmmSegment) {
     auto desc = reader.getSegmentDesc("10.0.0.1:12001");
     ASSERT_NE(desc, nullptr);
     EXPECT_EQ(desc->protocol, "ub");
-    EXPECT_EQ(desc->ub_backend, "obmm");
+    EXPECT_TRUE(ObmmContext::isObmmSegment(*desc));
     ASSERT_EQ(desc->buffers.size(), 2u);
     auto token = ObmmSegmentToken::parse(desc->buffers[0].tseg.at(0));
     ASSERT_TRUE(token.has_value());
@@ -915,7 +908,6 @@ TEST_F(UbObmmTest, HandshakeRejectsAPeerOfTheUrmaBackend) {
     peer.peer_nic_path = "10.0.0.1:12001@" + dev.path();
     EXPECT_EQ(node.transport->onSetupConnections(peer, local),
               ERR_REJECT_HANDSHAKE);
-    EXPECT_EQ(local.ub_backend, "obmm");
     EXPECT_NE(local.reply_msg.find("UB backend mismatch"), std::string::npos)
         << local.reply_msg;
 }
@@ -927,11 +919,11 @@ TEST_F(UbObmmTest, UrmaHandshakeRejectsAPeerOfTheObmmBackend) {
     UbObmmTestPeer::setMetadata(urma,
                                 std::make_shared<StoreBackedMetadata>(store_));
     TransferMetadata::HandShakeDesc peer, local;
-    peer.ub_backend = "obmm";
+    peer.payload = R"({"ub_backend":"obmm"})";
     peer.local_nic_path = "10.0.0.2:12001@/dev/obmm_shmdev1";
     peer.peer_nic_path = "10.0.0.1:12001@urma0";
     EXPECT_EQ(urma.onSetupConnections(peer, local), ERR_REJECT_HANDSHAKE);
-    EXPECT_TRUE(local.ub_backend.empty());
+    EXPECT_FALSE(ObmmContext::isObmmHandshake(local));
     EXPECT_FALSE(local.reply_msg.empty());
 }
 
@@ -942,7 +934,7 @@ TEST_F(UbObmmTest, HandshakeChecksTheRequestedDevice) {
     ASSERT_EQ(node.install_rc, 0);
 
     TransferMetadata::HandShakeDesc peer, local;
-    peer.ub_backend = "obmm";
+    peer.payload = R"({"ub_backend":"obmm"})";
     peer.local_nic_path = "10.0.0.2:12001@/dev/obmm_shmdev9";
     peer.peer_nic_path = "10.0.0.1:12001@/dev/obmm_shmdev_other";
     EXPECT_EQ(node.transport->onSetupConnections(peer, local),
@@ -953,9 +945,132 @@ TEST_F(UbObmmTest, HandshakeChecksTheRequestedDevice) {
     peer.peer_nic_path = "10.0.0.1:12001@" + dev.path();
     ASSERT_EQ(node.transport->onSetupConnections(peer, ok), 0);
     EXPECT_TRUE(ok.reply_msg.empty());
-    EXPECT_EQ(ok.ub_backend, "obmm");
+    EXPECT_TRUE(ObmmContext::isObmmHandshake(ok));
     EXPECT_NE(ok.payload.find(std::to_string(kDeviceSize)), std::string::npos)
         << ok.payload;
+}
+
+// The backend is told apart by UB's own fields: the device eid of a segment
+// and the payload of a handshake.
+TEST(ObmmBackendMarkerTest, ReadsEidAndHandshakePayload) {
+    TransferMetadata::SegmentDesc desc;
+    desc.protocol = "ub";
+    TransferMetadata::DeviceDesc device;
+    device.name = "urma0";
+    device.eid = "0000:0000:0000:0000:0000:0000:0100:0000";
+    desc.devices.push_back(device);
+    EXPECT_FALSE(ObmmContext::isObmmSegment(desc));
+    device.name = "/dev/obmm_shmdev1";
+    device.eid = "obmm:/dev/obmm_shmdev1";
+    desc.devices.push_back(device);
+    EXPECT_TRUE(ObmmContext::isObmmSegment(desc));
+    desc.protocol = "rdma";
+    EXPECT_FALSE(ObmmContext::isObmmSegment(desc));
+
+    TransferMetadata::HandShakeDesc handshake;
+    EXPECT_FALSE(ObmmContext::isObmmHandshake(handshake));
+    handshake.payload = "not json";
+    EXPECT_FALSE(ObmmContext::isObmmHandshake(handshake));
+    handshake.payload = R"({"ub_backend":"urma"})";
+    EXPECT_FALSE(ObmmContext::isObmmHandshake(handshake));
+    handshake.payload = R"({"ub_backend":"obmm","device_size":1})";
+    EXPECT_TRUE(ObmmContext::isObmmHandshake(handshake));
+}
+
+// installTransport("ub") constructs UbTransport() and relies on install() to
+// reject an unknown MC_UB_BACKEND.
+TEST_F(UbObmmTest, DefaultConstructedTransportRejectsAnUnknownBackend) {
+    ScopedEnv backend("MC_UB_BACKEND", "shm");
+    UbTransport transport;
+    std::string name = "10.0.0.1:12001";
+    EXPECT_EQ(
+        transport.install(name, std::make_shared<StoreBackedMetadata>(store_),
+                          std::make_shared<Topology>()),
+        ERR_INVALID_ARGUMENT);
+}
+
+// Store allocates protocol "ub" memory with ub_allocate_memory(); under the
+// OBMM backend that memory comes from the exported device.
+TEST(UbAllocatorObmmTest, AllocatesFromTheExportedDevice) {
+    TempDevice dev;
+    ScopedEnv backend("MC_UB_BACKEND", "obmm");
+    ScopedEnv dev_path("MC_UB_OBMM_DEV_PATH", dev.path());
+
+    char* first = static_cast<char*>(ub_allocate_memory(4096, 1 << 20));
+    ASSERT_NE(first, nullptr);
+    char* second = static_cast<char*>(ub_allocate_memory(2 << 20, 2 << 20));
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(second) % (2 << 20), 0u);
+    EXPECT_TRUE(second >= first + (1 << 20) || second + (2 << 20) <= first);
+
+    // The first allocation of a fresh device starts at its beginning.
+    auto data = pattern(4096, 9);
+    std::memcpy(first, data.data(), data.size());
+    std::vector<char> on_device(data.size());
+    dev.read(0, on_device.data(), on_device.size());
+    EXPECT_EQ(on_device, data);
+
+    // No DRAM fallback once the device is full.
+    EXPECT_EQ(ub_allocate_memory(4096, kDeviceSize), nullptr);
+
+    // Freed ranges coalesce, so the whole device can be handed out again.
+    ub_free_memory(first);
+    ub_free_memory(second);
+    void* whole = ub_allocate_memory(4096, kDeviceSize);
+    EXPECT_NE(whole, nullptr);
+    ub_free_memory(whole);
+}
+
+TEST(UbAllocatorObmmTest, FailsWithoutADevicePath) {
+    ScopedEnv backend("MC_UB_BACKEND", "obmm");
+    ScopedEnv dev_path("MC_UB_OBMM_DEV_PATH", "");
+    EXPECT_EQ(ub_allocate_memory(4096, 4096), nullptr);
+}
+
+// The Store path end to end: memory from ub_allocate_memory() is published
+// with its device offset and a peer writes it through its mirror, although
+// the allocator, the transport and the peer each map the device separately.
+TEST_F(UbObmmTest, PeerReachesMemoryFromTheUbAllocator) {
+    TempDevice dev_a, dev_b;
+    ScopedEnv peer_map("MC_UB_OBMM_PEER_MAP",
+                       "10.0.0.2:" + dev_b.path() + "=" + dev_b.path());
+    Node a(store_, network_, "10.0.0.1:12001", dev_a.path());
+    Node b(store_, network_, "10.0.0.2:12001", dev_b.path());
+    ASSERT_EQ(a.install_rc, 0);
+    ASSERT_EQ(b.install_rc, 0);
+
+    char* segment = nullptr;
+    {
+        ScopedEnv backend("MC_UB_BACKEND", "obmm");
+        ScopedEnv dev_path("MC_UB_OBMM_DEV_PATH", dev_b.path());
+        // Skip a range first so the segment does not start at offset 0.
+        void* skipped = ub_allocate_memory(4096, 1 << 20);
+        ASSERT_NE(skipped, nullptr);
+        segment = static_cast<char*>(ub_allocate_memory(4096, 1 << 20));
+        ub_free_memory(skipped);
+    }
+    ASSERT_NE(segment, nullptr);
+    ASSERT_EQ(b.registerBuffer(segment, 1 << 20), 0);
+
+    StoreBackedMetadata reader(store_);
+    auto desc = reader.getSegmentDesc("10.0.0.2:12001");
+    ASSERT_NE(desc, nullptr);
+    ASSERT_EQ(desc->buffers.size(), 1u);
+    auto token = ObmmSegmentToken::parse(desc->buffers[0].tseg.at(0));
+    ASSERT_TRUE(token.has_value());
+    EXPECT_EQ(token->offset, uint64_t{1} << 20);
+
+    auto payload = pattern(8192, 4);
+    ASSERT_EQ(a.registerBuffer(payload.data(), payload.size()), 0);
+    auto target = a.transport->getSegmentID("10.0.0.2:12001");
+    TransferStatus status;
+    EXPECT_EQ(a.transfer(TransferRequest::WRITE, payload.data(), target,
+                         reinterpret_cast<uint64_t>(segment) + 4096,
+                         payload.size(), &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(std::memcmp(segment + 4096, payload.data(), payload.size()), 0);
+    ub_free_memory(segment);
 }
 
 }  // namespace

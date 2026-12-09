@@ -155,9 +155,12 @@ class ObmmContext : public UbContext {
     std::string getEid() override;
     std::string toString() override;
 
-    // Local mapping of the exported device; Store places its segment here.
-    void* deviceBase() const;
-    size_t deviceSize() const;
+    // A segment published by the OBMM backend: its devices carry an "obmm:"
+    // eid (see getEid()), which no URMA device has.
+    static bool isObmmSegment(const UbTransport::SegmentDesc& desc);
+    // A handshake sent or answered by the OBMM backend: its payload names the
+    // backend. URMA leaves the payload empty, and so do older peers.
+    static bool isObmmHandshake(const TransferMetadata::HandShakeDesc& desc);
 
     // Passive side of the mirror check: confirms that the device a peer
     // reaches through its mirror is the one this process exports, and
@@ -173,6 +176,9 @@ class ObmmContext : public UbContext {
         uint64_t va;
         size_t length;
         uint32_t index;
+        // Offset of the region in the exported device, if it lies in a
+        // mapping of that device; peers can reach only such regions.
+        std::optional<uint64_t> device_offset;
     };
     struct Resolved {
         std::shared_ptr<ObmmMapping> mapping;
@@ -187,6 +193,10 @@ class ObmmContext : public UbContext {
         std::vector<Resolved> buffers;
     };
 
+    // Where [va, va+length) lies in the exported device, found from the
+    // process's mappings, so memory mapped by anyone (the UB allocator that
+    // Store uses, or a test) is recognized, not only own_.
+    std::optional<uint64_t> deviceOffsetOf(uint64_t va, size_t length) const;
     // Caller holds region_mutex_.
     bool isRegisteredLocked(uint64_t addr, size_t length) const;
     std::shared_ptr<ObmmMapping> mapDevice(const std::string& path,

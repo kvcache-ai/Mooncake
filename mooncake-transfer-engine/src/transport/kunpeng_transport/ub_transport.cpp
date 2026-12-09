@@ -45,6 +45,10 @@ bool ubEndpointTypeFromEnv(UB_ENDPOINT_TYPE& type) {
     return false;
 }
 
+UbTransport::UbTransport() : UbTransport(URMA_ENDPOINT) {
+    backend_valid_ = ubEndpointTypeFromEnv(endpoint_type_);
+}
+
 UbTransport::UbTransport(UB_ENDPOINT_TYPE endpoint_type)
     : endpoint_type_(endpoint_type) {
     const char* mode = getenv("MC_UB_TRANS_MODE");
@@ -79,6 +83,8 @@ int UbTransport::install(std::string& local_server_name,
     metadata_ = meta;
     local_server_name_ = local_server_name;
     local_topology_ = topo;
+    // ubEndpointTypeFromEnv() has logged the value it rejected.
+    if (!backend_valid_) return ERR_INVALID_ARGUMENT;
     if (endpoint_type_ == OBMM_ENDPOINT) {
         int rc = buildObmmTopology();
         if (rc) return rc;
@@ -637,9 +643,9 @@ Status UbTransport::submitTransferTask(
             fail_tasks_from(index);
             LOG(ERROR) << "UbTransport: segment " << target_segment_desc->name
                        << " uses UB backend '"
-                       << (target_segment_desc->ub_backend.empty()
-                               ? std::string("urma")
-                               : target_segment_desc->ub_backend)
+                       << (ObmmContext::isObmmSegment(*target_segment_desc)
+                               ? "obmm"
+                               : "urma")
                        << "', which this transport does not run";
             return Status::InvalidArgument(
                 "UbTransport: UB backend mismatch for segment " +
@@ -831,24 +837,8 @@ int UbTransport::buildObmmTopology() {
 
 bool UbTransport::backendMatches(const SegmentDesc* desc) const {
     if (!desc) return true;
-    const bool obmm_segment = desc->ub_backend == "obmm";
-    return obmm_segment == (endpoint_type_ == OBMM_ENDPOINT);
-}
-
-void* UbTransport::obmmDeviceBase() const {
-    if (endpoint_type_ == OBMM_ENDPOINT && !context_list_.empty()) {
-        return static_cast<ObmmContext*>(context_list_.front().get())
-            ->deviceBase();
-    }
-    return nullptr;
-}
-
-size_t UbTransport::obmmDeviceSize() const {
-    if (endpoint_type_ == OBMM_ENDPOINT && !context_list_.empty()) {
-        return static_cast<ObmmContext*>(context_list_.front().get())
-            ->deviceSize();
-    }
-    return 0;
+    return ObmmContext::isObmmSegment(*desc) ==
+           (endpoint_type_ == OBMM_ENDPOINT);
 }
 
 bool UbTransport::tryBeginTargetRefresh(SegmentID target_id) {
@@ -900,7 +890,6 @@ int UbTransport::allocateLocalSegmentID() {
     if (!desc) return ERR_MEMORY;
     desc->name = local_server_name_;
     desc->protocol = "ub";
-    if (endpoint_type_ == OBMM_ENDPOINT) desc->ub_backend = "obmm";
     for (auto& context : context_list_) {
         TransferMetadata::DeviceDesc device_desc;
         device_desc.name = context->deviceName();
@@ -917,13 +906,13 @@ int UbTransport::onSetupConnections(const HandShakeDesc& peer_desc,
                                     HandShakeDesc& local_desc) {
     // Peers of the other backend share no connection state with this one;
     // reject them before looking up a device, with a reason they can log.
-    local_desc.ub_backend = ubBackend();
-    if (peer_desc.ub_backend != local_desc.ub_backend) {
+    const bool local_obmm = endpoint_type_ == OBMM_ENDPOINT;
+    const bool peer_obmm = ObmmContext::isObmmHandshake(peer_desc);
+    if (peer_obmm != local_obmm) {
         local_desc.reply_msg =
-            "UB backend mismatch: " + peer_desc.local_nic_path + " runs '" +
-            (peer_desc.ub_backend.empty() ? "urma" : peer_desc.ub_backend) +
-            "', " + local_server_name_ + " runs '" +
-            (local_desc.ub_backend.empty() ? "urma" : local_desc.ub_backend) +
+            std::string("UB backend mismatch: ") + peer_desc.local_nic_path +
+            " runs '" + (peer_obmm ? "obmm" : "urma") + "', " +
+            local_server_name_ + " runs '" + (local_obmm ? "obmm" : "urma") +
             "' (check MC_UB_BACKEND on both)";
         LOG(ERROR) << "UbTransport: " << local_desc.reply_msg;
         return ERR_REJECT_HANDSHAKE;

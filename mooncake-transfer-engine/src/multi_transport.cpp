@@ -1123,9 +1123,7 @@ Transport* MultiTransport::installTransport(const std::string& proto,
     }
 #ifdef USE_UB
     else if (std::string(proto) == "ub") {
-        UB_ENDPOINT_TYPE endpoint_type;
-        if (!ubEndpointTypeFromEnv(endpoint_type)) return nullptr;
-        transport = new UbTransport(endpoint_type);
+        transport = new UbTransport();
     }
 #endif
 #ifdef USE_BAREX

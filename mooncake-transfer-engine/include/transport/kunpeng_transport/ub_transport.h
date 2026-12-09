@@ -52,7 +52,10 @@ class UbTransport : public Transport {
     using HandShakeDesc = TransferMetadata::HandShakeDesc;
 
    public:
-    UbTransport(UB_ENDPOINT_TYPE endpoint_type = URMA_ENDPOINT);
+    // Runs the backend MC_UB_BACKEND selects; install() fails on an unknown
+    // value.
+    UbTransport();
+    explicit UbTransport(UB_ENDPOINT_TYPE endpoint_type);
 
     ~UbTransport();
 
@@ -61,19 +64,7 @@ class UbTransport : public Transport {
     // Selected via the MC_UB_TRANS_MODE=rm environment variable.
     bool rmMode() const { return rm_mode_; }
 
-    UB_ENDPOINT_TYPE endpointType() const { return endpoint_type_; }
-
-    // The backend name published in segment and handshake descriptors:
-    // "obmm", or empty for URMA (what older peers send).
-    std::string ubBackend() const {
-        return endpoint_type_ == OBMM_ENDPOINT ? "obmm" : "";
-    }
-
     const std::string& localServerName() const { return local_server_name_; }
-
-    // Local mapping of the exported OBMM device, or nullptr for URMA.
-    void* obmmDeviceBase() const;
-    size_t obmmDeviceSize() const;
 
     int install(std::string& local_server_name,
                 std::shared_ptr<TransferMetadata> meta,
@@ -128,9 +119,10 @@ class UbTransport : public Transport {
     int onSetupConnections(const HandShakeDesc& peer_desc,
                            HandShakeDesc& local_desc);
 
-    int sendHandshake(const std::string& peer_server_name,
-                      const HandShakeDesc& local_desc,
-                      HandShakeDesc& peer_desc) {
+    // Virtual so hardware-free tests can deliver handshakes in process.
+    virtual int sendHandshake(const std::string& peer_server_name,
+                              const HandShakeDesc& local_desc,
+                              HandShakeDesc& peer_desc) {
         return metadata_->sendHandshake(peer_server_name, local_desc,
                                         peer_desc);
     }
@@ -163,6 +155,8 @@ class UbTransport : public Transport {
     std::vector<std::shared_ptr<UbContext>> context_list_;
     std::shared_ptr<Topology> local_topology_;
     UB_ENDPOINT_TYPE endpoint_type_;
+    // False when MC_UB_BACKEND named no known backend; install() fails.
+    bool backend_valid_ = true;
     bool rm_mode_ = false;
     bool urma_initialized_ = false;
     // Mooncake#3503: buffers larger than max_seg_size are split into multiple
