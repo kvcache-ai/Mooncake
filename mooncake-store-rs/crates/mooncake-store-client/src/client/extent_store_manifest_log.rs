@@ -166,13 +166,13 @@ impl ExtentStoreManifestLog {
     }
 
     /// Live manifests for one device. The snapshot is read before the log, and
-    /// the last record for a locator wins. A published snapshot must be complete:
-    /// a checksum failure or a short tail is an error. The log still ignores a
-    /// torn tail. The two reads are locked together with compaction so a snapshot
-    /// publish cannot hide records still in the log.
+    /// the last record for a locator wins. A record with a bad checksum is
+    /// discarded and the scan continues with the later records. A short tail
+    /// stops the parse. The two reads are locked together with compaction so a
+    /// snapshot publish cannot hide records still in the log.
     pub(super) fn scan(&self, device_id: &str) -> Result<Vec<ColdObjectManifest>> {
         let _guard = self.read_lock.lock();
-        let mut records = read_manifest_snapshot_records(&self.snapshot_path)?;
+        let mut records = read_manifest_log_records(&self.snapshot_path)?;
         records.extend(read_manifest_log_records(&self.log_path)?);
         drop(_guard);
         Ok(collapse_manifest_records(records)
@@ -186,7 +186,7 @@ impl ExtentStoreManifestLog {
     /// manifest files must not override one of these records.
     pub(super) fn recorded_locators(&self) -> Result<std::collections::HashSet<String>> {
         let _guard = self.read_lock.lock();
-        let mut records = read_manifest_snapshot_records(&self.snapshot_path)?;
+        let mut records = read_manifest_log_records(&self.snapshot_path)?;
         records.extend(read_manifest_log_records(&self.log_path)?);
         drop(_guard);
         Ok(collapse_manifest_records(records)
@@ -396,7 +396,7 @@ fn compact_manifest_log(
         return Ok(false);
     }
     let _guard = read_lock.lock();
-    let mut records = read_manifest_snapshot_records(snapshot_path)?;
+    let mut records = read_manifest_log_records(snapshot_path)?;
     records.extend(read_manifest_log_records(log_path)?);
     write_manifest_snapshot(snapshot_path, &collapse_manifest_records(records))?;
     file.set_len(0).map_err(|error| {
@@ -490,26 +490,6 @@ fn encode_manifest_log_record(manifest: &ColdObjectManifest, deleted: bool) -> R
     Ok(record)
 }
 
-fn read_manifest_snapshot_records(path: &std::path::Path) -> Result<Vec<ManifestLogRecord>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(StoreError::Transport(format!(
-                "failed to read extent store manifest snapshot {}: {error}",
-                path.display()
-            )))
-        }
-    };
-    parse_complete_manifest_records(&bytes).map_err(|error| match error {
-        StoreError::InvalidState(message) => StoreError::InvalidState(format!(
-            "extent store manifest snapshot {}: {message}",
-            path.display()
-        )),
-        other => other,
-    })
-}
-
 fn read_manifest_log_records(path: &std::path::Path) -> Result<Vec<ManifestLogRecord>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -562,7 +542,10 @@ fn parse_manifest_records(bytes: &[u8]) -> Result<(Vec<ManifestLogRecord>, usize
         let stored = u64::from_le_bytes(bytes[record_end - 8..record_end].try_into().unwrap());
         let actual = xxhash_rust::xxh3::xxh3_64(&bytes[offset..record_end - 8]);
         if stored != actual {
-            break;
+            // The frame is complete, so the next record is still aligned.
+            // Drop this one and keep reading.
+            offset = record_end;
+            continue;
         }
         let body =
             &bytes[offset + MANIFEST_RECORD_HEADER_LEN..record_end - MANIFEST_RECORD_CHECKSUM_LEN];
@@ -573,16 +556,6 @@ fn parse_manifest_records(bytes: &[u8]) -> Result<(Vec<ManifestLogRecord>, usize
         offset = record_end;
     }
     Ok((records, offset))
-}
-
-fn parse_complete_manifest_records(bytes: &[u8]) -> Result<Vec<ManifestLogRecord>> {
-    let (records, consumed) = parse_manifest_records(bytes)?;
-    if consumed != bytes.len() {
-        return Err(StoreError::InvalidState(format!(
-            "incomplete or corrupt record at offset {consumed}"
-        )));
-    }
-    Ok(records)
 }
 
 #[cfg(test)]
@@ -746,7 +719,7 @@ mod tests {
         );
 
         let snapshot =
-            read_manifest_snapshot_records(&root.join("meta").join("manifest-snapshot")).unwrap();
+            read_manifest_log_records(&root.join("meta").join("manifest-snapshot")).unwrap();
         assert!(snapshot.iter().all(|record| !record.deleted));
         assert!(!snapshot
             .iter()
@@ -780,45 +753,71 @@ mod tests {
     }
 
     #[test]
-    fn manifest_snapshot_checksum_failure_rejects_scan() {
-        let root = temp_root("snapshot-checksum");
+    fn manifest_log_skips_bad_checksum_and_keeps_surrounding_records() {
+        let root = temp_root("skip-checksum");
         let log = open_for_compact_test(&root);
         let manifests = (0..3)
             .map(|index| sample_manifest(&format!("locator-{index}"), 1))
             .collect::<Vec<_>>();
         log.append_all(&manifests, false).unwrap();
-        assert_eq!(log.scan("device-a").unwrap().len(), 3);
         drop(log);
-        let log_path = root.join("meta").join("manifest-log");
         let snapshot_path = root.join("meta").join("manifest-snapshot");
-        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::metadata(root.join("meta").join("manifest-log"))
+                .unwrap()
+                .len(),
+            0
+        );
         let mut bytes = std::fs::read(&snapshot_path).unwrap();
-        assert!(!bytes.is_empty());
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
-        std::fs::write(&snapshot_path, bytes).unwrap();
+        let (records, _) = parse_manifest_records(&bytes).unwrap();
+        assert_eq!(records.len(), 3);
+        let middle_end = encode_manifest_log_record(&records[0].manifest, false)
+            .unwrap()
+            .len()
+            + encode_manifest_log_record(&records[1].manifest, false)
+                .unwrap()
+                .len();
+        bytes[middle_end - 1] ^= 0xff;
+        std::fs::write(&snapshot_path, &bytes).unwrap();
         let reopened = ExtentStoreManifestLog::open(&root).expect("log should reopen");
-        assert!(matches!(
-            reopened.scan("device-a"),
-            Err(StoreError::InvalidState(_))
-        ));
+        let mut locators = reopened
+            .scan("device-a")
+            .unwrap()
+            .into_iter()
+            .map(|record| record.object_locator)
+            .collect::<Vec<_>>();
+        locators.sort();
+        assert_eq!(
+            locators,
+            vec!["locator-0".to_string(), "locator-2".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn manifest_snapshot_parser_rejects_corrupt_bytes_and_log_keeps_torn_tail() {
-        let record = encode_manifest_log_record(&sample_manifest("locator-a", 1), false).unwrap();
-        let mut corrupt = record.clone();
-        let last = corrupt.len() - 1;
-        corrupt[last] ^= 0xff;
-        assert!(parse_complete_manifest_records(&corrupt).is_err());
-        assert!(parse_complete_manifest_records(&record[..record.len() - 1]).is_err());
-        assert_eq!(parse_complete_manifest_records(&record).unwrap().len(), 1);
-        let mut torn = record.clone();
+    fn manifest_log_stops_at_short_tail_and_skips_bad_checksum() {
+        let good = encode_manifest_log_record(&sample_manifest("locator-a", 1), false).unwrap();
+        let mut bad = encode_manifest_log_record(&sample_manifest("locator-b", 1), false).unwrap();
+        let last = bad.len() - 1;
+        bad[last] ^= 0xff;
+        let after = encode_manifest_log_record(&sample_manifest("locator-c", 1), false).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&good);
+        bytes.extend_from_slice(&bad);
+        bytes.extend_from_slice(&after);
+        let (records, consumed) = parse_manifest_records(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.manifest.object_locator.as_str())
+                .collect::<Vec<_>>(),
+            vec!["locator-a", "locator-c"]
+        );
+        let mut torn = good.clone();
         torn.extend_from_slice(&[0x4d, 0x45, 0x53, 0x4d, 0x01, 0x00, 0xff]);
         let (records, consumed) = parse_manifest_records(&torn).unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(consumed, record.len());
-        assert!(parse_complete_manifest_records(&torn).is_err());
+        assert_eq!(consumed, good.len());
     }
 }
