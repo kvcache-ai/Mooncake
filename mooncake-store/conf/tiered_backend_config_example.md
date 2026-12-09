@@ -172,7 +172,7 @@ Because roles come from priority/tags, any tier type (DRAM, NVMe, CXL, NPU, …)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `sketch_capacity` | integer | `65536` | *(advanced)* Counter count of the TinyLFU Count-Min frequency sketch (table = `capacity/4` 64-bit words; the halving-decay sample size derives from it). Larger = more accurate frequency estimates at higher memory cost. |
+| `sketch_capacity` | integer | `65536` | *(advanced)* Sizing parameter of the TinyLFU Count-Min frequency sketch (table = `max(1, capacity)` 64-bit words = `4 * max(1, capacity)` 4-bit counters per row across 4 rows, i.e. `8 * max(1, capacity)` bytes — 512 KiB at default `65536`; the halving-decay sample size defaults to `min(10 * max(1, capacity), UINT32_MAX)`). Larger = more accurate frequency estimates at higher memory cost. |
 | `candidate_scan_limit` | integer | `4096` | *(advanced)* Max eviction-candidate victims scanned per pass. `0` = unlimited (scan all). |
 
 *Heat bands (MultiLRU):* — *(advanced — defaults are fine for most; active in single- and multi-tier victim ranking)*
