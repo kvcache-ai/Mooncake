@@ -738,6 +738,16 @@ class RealClient : public PyClient {
         uint64_t total_size;
     };
 
+    enum class RangedReadMetadataMode {
+        kRefreshable,
+        kSnapshot,
+    };
+
+    struct ResolvedRangedReadMetadata {
+        tl::expected<RangedReadMetadata, ErrorCode> metadata;
+        bool from_caller_cache = false;
+    };
+
     tl::expected<RangedReadMetadata, ErrorCode>
     build_ranged_read_metadata_from_query_result(
         const std::string &key,
@@ -747,6 +757,12 @@ class RealClient : public PyClient {
         const std::string &key,
         const QueryResultCache *query_result_cache = nullptr,
         bool allow_query_refresh = true);
+
+    std::unordered_map<std::string, ResolvedRangedReadMetadata>
+    resolve_ranged_read_metadata_batch(
+        const std::vector<std::string> &keys,
+        const QueryResultCache *query_result_cache,
+        RangedReadMetadataMode mode);
 
     tl::expected<int64_t, ErrorCode> execute_ranged_read(
         const std::string &key, void *buffer, size_t dst_offset,
@@ -1560,6 +1576,9 @@ class RealClient : public PyClient {
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;
     friend class RangedDiskLeaseTest;
+
+    // Test-only hook invoked right before a file-backed ranged read executes.
+    std::function<void(const std::string &)> on_ranged_file_read_for_test_;
 
     bool can_use_direct_memory_read(const Replica::Descriptor &replica,
                                     void *buffer, size_t size) const;

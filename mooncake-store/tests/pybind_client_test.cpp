@@ -31,6 +31,7 @@
 #endif
 
 #include "config.h"
+#include "master_metric_manager.h"
 #include "real_client.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
@@ -1412,6 +1413,213 @@ TEST_F(RealClientTest, RangedSnapshotDoesNotRefreshExpiredOrMissingEntries) {
     snapshot.emplace(key, tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
     EXPECT_EQ(read(), (std::vector<std::vector<std::vector<int64_t>>>{
                           {{toInt(ErrorCode::OBJECT_NOT_FOUND)}}}));
+}
+
+TEST_F(RealClientTest,
+       RangedReadBatchesOver130UncachedKeysAndSkipsMalformedGroups) {
+    StartMasterAndSetupClient();
+    constexpr size_t kKeyCount = 160;
+    constexpr size_t kObjectSize = 32;
+    constexpr size_t kSliceOffset = 4;
+    constexpr size_t kSliceSize = 8;
+
+    std::vector<std::string> keys;
+    std::vector<std::string> payloads;
+    keys.reserve(kKeyCount);
+    payloads.reserve(kKeyCount);
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        keys.push_back("ranged_batch_key_" + std::to_string(i));
+        payloads.emplace_back(kObjectSize, static_cast<char>('a' + (i % 26)));
+        ASSERT_EQ(py_client_->put(keys.back(),
+                                  std::span<const char>(payloads.back())),
+                  0);
+    }
+
+    auto dst0 = py_client_->allocate_client_buffer(kKeyCount * kSliceSize);
+    auto dst1 = py_client_->allocate_client_buffer(16 * kSliceSize);
+    ASSERT_TRUE(dst0.has_value());
+    ASSERT_TRUE(dst1.has_value());
+    std::memset(dst0->ptr(), 0, kKeyCount * kSliceSize);
+    std::memset(dst1->ptr(), 0, 16 * kSliceSize);
+
+    // Buffer 0: all 160 keys (single range each).
+    std::vector<std::vector<size_t>> dst0_offsets;
+    std::vector<std::vector<size_t>> src0_offsets;
+    std::vector<std::vector<size_t>> sizes0;
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        dst0_offsets.push_back({i * kSliceSize});
+        src0_offsets.push_back({kSliceOffset});
+        sizes0.push_back({kSliceSize});
+    }
+
+    // Buffer 1: duplicate keys from buffer 0 + one malformed range group.
+    std::vector<std::string> keys1;
+    std::vector<std::vector<size_t>> dst1_offsets;
+    std::vector<std::vector<size_t>> src1_offsets;
+    std::vector<std::vector<size_t>> sizes1;
+    for (size_t i = 0; i < 8; ++i) {
+        keys1.push_back(keys[i * 17]);
+        dst1_offsets.push_back({i * kSliceSize});
+        src1_offsets.push_back({kSliceOffset});
+        sizes1.push_back({kSliceSize});
+    }
+    // Malformed range group (dst_offsets/src_offsets/sizes length mismatch)
+    // referencing an uncached key that must not be queried.
+    keys1.push_back("ranged_batch_never_queried_malformed_range");
+    dst1_offsets.push_back({8 * kSliceSize, 9 * kSliceSize});
+    src1_offsets.push_back({kSliceOffset});
+    sizes1.push_back({kSliceSize});
+
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t single_before = metrics.get_get_replica_list_requests();
+    const int64_t batch_before = metrics.get_batch_get_replica_list_requests();
+    const int64_t batch_items_before =
+        metrics.get_batch_get_replica_list_items();
+
+    // Buffer 2: null buffer (must skip key without querying).
+    // Buffer 3: mismatched key/offset group count (must skip key).
+    auto results = py_client_->get_into_ranges(
+        {dst0->ptr(), dst1->ptr(), nullptr, dst1->ptr()},
+        {keys,
+         keys1,
+         {"ranged_batch_never_queried_null_buf"},
+         {"ranged_batch_never_queried_mismatched_group"}},
+        {dst0_offsets, dst1_offsets, {{0}}, {}},
+        {src0_offsets, src1_offsets, {{0}}, {{0}}},
+        {sizes0, sizes1, {{kSliceSize}}, {{kSliceSize}}});
+
+    EXPECT_EQ(metrics.get_get_replica_list_requests() - single_before, 0);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - batch_before, 1);
+    EXPECT_EQ(metrics.get_batch_get_replica_list_items() - batch_items_before,
+              static_cast<int64_t>(kKeyCount));
+
+    ASSERT_EQ(results.size(), 4u);
+    ASSERT_EQ(results[0].size(), kKeyCount);
+    for (size_t i = 0; i < kKeyCount; ++i) {
+        EXPECT_EQ(results[0][i], (std::vector<int64_t>{kSliceSize}));
+        EXPECT_EQ(std::memcmp(static_cast<char*>(dst0->ptr()) + i * kSliceSize,
+                              payloads[i].data() + kSliceOffset, kSliceSize),
+                  0);
+    }
+    ASSERT_EQ(results[1].size(), 9u);
+    for (size_t i = 0; i < 8; ++i) {
+        EXPECT_EQ(results[1][i], (std::vector<int64_t>{kSliceSize}));
+        EXPECT_EQ(
+            std::memcmp(static_cast<char*>(dst1->ptr()) + i * kSliceSize,
+                        payloads[i * 17].data() + kSliceOffset, kSliceSize),
+            0);
+    }
+    EXPECT_EQ(results[1][8],
+              (std::vector<int64_t>{toInt(ErrorCode::INVALID_PARAMS),
+                                    toInt(ErrorCode::INVALID_PARAMS)}));
+    EXPECT_EQ(results[2], (std::vector<std::vector<int64_t>>{
+                              {toInt(ErrorCode::INVALID_PARAMS)}}));
+    EXPECT_EQ(results[3], (std::vector<std::vector<int64_t>>{
+                              {toInt(ErrorCode::INVALID_PARAMS)}}));
+}
+
+TEST_F(RealClientTest, RangedReadMixedCacheEntriesRefreshableAndSnapshotModes) {
+    StartMasterAndSetupClient();
+    const std::string k_fresh = "ranged_mixed_fresh";
+    const std::string k_err = "ranged_mixed_cached_err";
+    const std::string k_expired = "ranged_mixed_expired";
+    const std::string k_missing = "ranged_mixed_missing";
+
+    const std::string data_fresh(32, 'F');
+    const std::string data_err(32, 'E');
+    const std::string data_expired(32, 'X');
+    const std::string data_missing(32, 'M');
+
+    ASSERT_EQ(py_client_->put(k_fresh, std::span<const char>(data_fresh)), 0);
+    ASSERT_EQ(py_client_->put(k_err, std::span<const char>(data_err)), 0);
+    ASSERT_EQ(py_client_->put(k_expired, std::span<const char>(data_expired)),
+              0);
+    ASSERT_EQ(py_client_->put(k_missing, std::span<const char>(data_missing)),
+              0);
+
+    auto queries = py_client_->batch_query({k_fresh, k_expired});
+    ASSERT_EQ(queries.size(), 2u);
+    ASSERT_TRUE(queries[0].has_value());
+    ASSERT_TRUE(queries[1].has_value());
+
+    PyClient::QueryResultCache cache;
+    cache.emplace(k_fresh, *queries[0]);
+    cache.emplace(k_err, tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    cache.emplace(
+        k_expired,
+        QueryResult(
+            std::vector<Replica::Descriptor>(queries[1]->replicas),
+            std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+
+    auto dst = py_client_->allocate_client_buffer(64);
+    ASSERT_TRUE(dst.has_value());
+    std::memset(dst->ptr(), 0, 64);
+
+    auto& metrics = MasterMetricManager::instance();
+
+    // 1. Snapshot mode: strictly 0 master RPCs; fresh hits succeed, cached
+    // error is preserved, expired -> LEASE_EXPIRED, missing -> INVALID_PARAMS.
+    {
+        const int64_t single_before = metrics.get_get_replica_list_requests();
+        const int64_t batch_before =
+            metrics.get_batch_get_replica_list_requests();
+
+        auto snap_results = py_client_->get_into_ranges_from_snapshot(
+            {dst->ptr()}, {{k_fresh, k_err, k_expired, k_missing}},
+            {{{0}, {8}, {16}, {24}}}, {{{0}, {0}, {0}, {0}}},
+            {{{8}, {8}, {8}, {8}}}, cache);
+
+        EXPECT_EQ(metrics.get_get_replica_list_requests() - single_before, 0);
+        EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - batch_before,
+                  0);
+        EXPECT_EQ(snap_results,
+                  (std::vector<std::vector<std::vector<int64_t>>>{{
+                      {8},
+                      {toInt(ErrorCode::OBJECT_NOT_FOUND)},
+                      {toInt(ErrorCode::LEASE_EXPIRED)},
+                      {toInt(ErrorCode::INVALID_PARAMS)},
+                  }}));
+        EXPECT_EQ(std::memcmp(dst->ptr(), data_fresh.data(), 8), 0);
+    }
+
+    // 2. Refreshable mode: preserves fresh hit and cached error without
+    // querying them, deduplicates expired/missing misses into one BatchQuery.
+    {
+        std::memset(dst->ptr(), 0, 64);
+        const int64_t single_before = metrics.get_get_replica_list_requests();
+        const int64_t batch_before =
+            metrics.get_batch_get_replica_list_requests();
+        const int64_t batch_items_before =
+            metrics.get_batch_get_replica_list_items();
+
+        auto ref_results = py_client_->get_into_ranges(
+            {dst->ptr()}, {{k_fresh, k_err, k_expired, k_missing, k_expired}},
+            {{{0}, {8}, {16}, {24}, {32}}}, {{{0}, {0}, {0}, {0}, {4}}},
+            {{{8}, {8}, {8}, {8}, {8}}}, &cache);
+
+        EXPECT_EQ(metrics.get_get_replica_list_requests() - single_before, 0);
+        EXPECT_EQ(metrics.get_batch_get_replica_list_requests() - batch_before,
+                  1);
+        EXPECT_EQ(
+            metrics.get_batch_get_replica_list_items() - batch_items_before, 2);
+        EXPECT_EQ(ref_results, (std::vector<std::vector<std::vector<int64_t>>>{{
+                                   {8},
+                                   {toInt(ErrorCode::OBJECT_NOT_FOUND)},
+                                   {8},
+                                   {8},
+                                   {8},
+                               }}));
+        EXPECT_EQ(std::memcmp(dst->ptr(), data_fresh.data(), 8), 0);
+        EXPECT_EQ(std::memcmp(static_cast<char*>(dst->ptr()) + 16,
+                              data_expired.data(), 8),
+                  0);
+        EXPECT_EQ(std::memcmp(static_cast<char*>(dst->ptr()) + 24,
+                              data_missing.data(), 8),
+                  0);
+        EXPECT_EQ(std::memcmp(static_cast<char*>(dst->ptr()) + 32,
+                              data_expired.data() + 4, 8),
+                  0);
+    }
 }
 
 // Test Get Operation will fail if the lease has expired.
