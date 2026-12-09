@@ -699,7 +699,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<GatedOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectingOrderedOpLogWriter* InstallRejectingWriter(
@@ -714,7 +714,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectingOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static RejectOnceOrderedOpLogWriter* InstallRejectOnceWriter(
@@ -729,7 +729,7 @@ class MasterServiceHATest : public ::testing::Test {
                   MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(
                       std::move(backend)));
         return static_cast<RejectOnceOrderedOpLogWriter*>(
-            MasterServiceTestPeer::OrderedOplogWriter(service).get());
+            MasterServiceTestPeer::OrderedOplogWriter(service));
     }
 
     static uint64_t TenantUsedBytes(MasterService& service) {

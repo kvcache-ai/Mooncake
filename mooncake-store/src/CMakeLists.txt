@@ -103,6 +103,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/oplog/oplog_batch_standby_reader.cpp
     ha/oplog/oplog_batch_types.cpp
     ha/oplog/ordered_oplog_writer.cpp
+    ha/oplog/ha_journal.cpp
     ha/oplog/oplog_test_failpoint.cpp
     ha/oplog/oplog_applier.cpp
     hot_standby_service.cpp

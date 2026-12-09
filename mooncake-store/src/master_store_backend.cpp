@@ -62,7 +62,7 @@ MasterStoreBackend::AppendOpLogWithDurableFinalize(OpType type,
         // Durability success precedes callback completion; only failures may
         // complete this operation through the durability waiter.
         [[maybe_unused]] auto failure_notification =
-            master_.ordered_oplog_writer_->AwaitDurable(appended->sequence_id)
+            master_.ha_journal_.AwaitDurable(appended->sequence_id)
                 .thenValue([finalize = std::move(finalize)](ErrorCode error) {
                     if (error != ErrorCode::OK) {
                         finalize(tl::make_unexpected(error));

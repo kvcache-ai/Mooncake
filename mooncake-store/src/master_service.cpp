@@ -43,9 +43,7 @@
 #include "nof/nof_runtime.h"
 #include "ha/ha_types.h"
 #include "ha/kv/ha_kv_backend_factory.h"
-#include "ha/oplog/oplog_batch_storage.h"
-#include "ha/oplog/batch_oplog_pruning_worker.h"
-#include "ha/oplog/ordered_oplog_writer.h"
+#include "ha/oplog/oplog_types.h"
 #include "types.h"
 #include "common/zstd_util.h"
 #include "common/file_util.h"
@@ -564,12 +562,17 @@ MasterService::MasterService(const MasterServiceConfig& config)
       drain_job_deadline_scheduler_([this](const std::weak_ptr<DrainJob>& job) {
           HandleDrainJobTimeout(job);
       }),
-      batch_oplog_writer_factory_(
-          [](OrderedOpLogWriterConfig writer_config,
-             OrderedOpLogWriter::WriteBatchFn write_batch) {
-              return std::make_unique<OrderedOpLogWriter>(
-                  std::move(writer_config), std::move(write_batch));
-          }) {
+      ha_journal_(HaJournalConfig{
+          .enabled = enable_oplog_,
+          .multi_tenant = config.enable_multi_tenants,
+          .cluster_id = config.cluster_id,
+          .max_entries_per_batch = config.oplog_batch_max_entries,
+          .view_version = config.view_version,
+          .ha_backend_type = config.ha_backend_type,
+          .ha_backend_connstring = config.ha_backend_connstring,
+          .ha_redis_expected_replicas_per_shard =
+              config.ha_redis_expected_replicas_per_shard,
+      }) {
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -736,40 +739,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
     kv_events_enabled_ = kv_event_publisher_ && kv_event_publisher_->enabled();
     kv_track_tenant_epochs_ = kv_events_enabled_;
 
-    if (enable_oplog_ && !cluster_id_.empty()) {
-        if (config.ha_backend_connstring.empty()) {
-            LOG(INFO) << "Skipping automatic batch-record OpLog writer "
-                         "initialization; no HA backend connstring configured";
-        } else {
-            auto backend_type = ha::ParseHABackendType(config.ha_backend_type);
-            if (!backend_type.has_value()) {
-                throw std::runtime_error(
-                    "failed to create HA batch-record OpLog writer: invalid "
-                    "HA backend");
-            }
-            auto backend = CreateHaKvBackend(ha::HABackendSpec{
-                .type = backend_type.value(),
-                .connstring = config.ha_backend_connstring,
-                .cluster_namespace = cluster_id_,
-                .ha_redis_expected_replicas_per_shard =
-                    config.ha_redis_expected_replicas_per_shard,
-            });
-            if (!backend) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(backend.error())));
-            }
-            // Direct MasterService construction has no leadership session;
-            // supervisor-created services carry a non-zero acquired view.
-            ErrorCode err = InitializeBatchOpLogWriter(
-                std::move(backend.value()),
-                /*require_fenced_writer=*/view_version_ > 0);
-            if (err != ErrorCode::OK) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(err)));
-            }
-        }
+    if (ErrorCode err = ha_journal_.InitializeFromConfig();
+        err != ErrorCode::OK) {
+        throw std::runtime_error(fmt::format(
+            "failed to create HA batch-record OpLog writer: {}",
+            toString(err)));
     }
 
     CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
@@ -994,9 +968,7 @@ MasterService::~MasterService() {
     // before joining workers that may be waiting for an OpLog publication.
     // This releases publication waiters; in-flight backend I/O still follows
     // the writer's shutdown contract and is not cancelled by the worker flag.
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
+    ha_journal_.StopWriter();
     drain_job_deadline_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
     replica_cleanup_worker_.Stop();
@@ -1045,52 +1017,24 @@ MasterService::~MasterService() {
 
 void MasterService::SetBatchOpLogTerminalCallback(
     OrderedOpLogWriter::TerminalCallback callback) {
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->SetTerminalCallback(std::move(callback));
-    }
+    ha_journal_.SetTerminalCallback(std::move(callback));
 }
 
 ErrorCode MasterService::StartBatchOpLogPruningWorker(
     uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    std::lock_guard lock(batch_oplog_pruning_mutex_);
-    if (batch_oplog_pruning_stop_requested_) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    if (chunk_batch_count == 0 || max_batches_per_second == 0 ||
-        !batch_oplog_storage_) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!batch_oplog_pruning_worker_) {
-        batch_oplog_pruning_worker_ = std::make_unique<BatchOpLogPruningWorker>(
-            *batch_oplog_storage_, chunk_batch_count, max_batches_per_second);
-    }
-    return batch_oplog_pruning_worker_->Start();
+    return ha_journal_.StartPruningWorker(chunk_batch_count,
+                                          max_batches_per_second);
 }
 
 void MasterService::RequestStopBatchOpLogPruningWorker() {
-    std::lock_guard lock(batch_oplog_pruning_mutex_);
-    batch_oplog_pruning_stop_requested_ = true;
-    if (batch_oplog_pruning_worker_) {
-        batch_oplog_pruning_worker_->RequestStop();
-    }
+    ha_journal_.RequestStopPruningWorker();
 }
 
 void MasterService::StopBatchOpLogPruningWorker() {
-    std::unique_ptr<BatchOpLogPruningWorker> worker;
-    {
-        std::lock_guard lock(batch_oplog_pruning_mutex_);
-        batch_oplog_pruning_stop_requested_ = true;
-        if (batch_oplog_pruning_worker_) {
-            batch_oplog_pruning_worker_->RequestStop();
-            worker = std::move(batch_oplog_pruning_worker_);
-        }
-    }
-    if (worker) worker->Stop();
+    ha_journal_.StopPruningWorker();
 }
 
-void MasterService::StopBatchOpLogWriter() {
-    if (ordered_oplog_writer_) ordered_oplog_writer_->Stop();
-}
+void MasterService::StopBatchOpLogWriter() { ha_journal_.StopWriter(); }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot;
@@ -1131,7 +1075,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     // primary can report success for a mount that standby replay never sees.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
     std::optional<OpLogEntry> entry;
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // A reservation guarantees capacity, not entry validity. Validate the
         // exact record before installing state that an idempotent retry skips.
         auto prepared =
@@ -1442,14 +1386,14 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     // before rebinding any of them, rather than silently logging only a prefix.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
     std::vector<OpLogEntry> entries;
-    if (enable_oplog_ && ordered_oplog_writer_ && !segments.empty()) {
+    if (ha_journal_.IsActive() && !segments.empty()) {
         entries.reserve(segments.size());
         for (const auto& segment : segments) {
             auto prepared = BuildSegmentMountOpLogEntry(segment, segment.name);
             if (!prepared) return tl::make_unexpected(prepared.error());
             entries.push_back(std::move(*prepared));
         }
-        auto reserved = ordered_oplog_writer_->ReserveBatch(segments.size());
+        auto reserved = ha_journal_.ReserveBatch(segments.size());
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
@@ -1497,7 +1441,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     }
 
     if (reservation) {
-        auto persisted = ordered_oplog_writer_->CommitBatch(
+        auto persisted = ha_journal_.AppendReservedBatch(
             std::move(*reservation), std::move(entries), nullptr);
         if (!persisted) return tl::make_unexpected(persisted.error());
     }
@@ -2721,7 +2665,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 continue;
             }
 
-            if (enable_oplog_ && ordered_oplog_writer_ &&
+            if (ha_journal_.IsActive() &&
                 !it->transport_endpoint.empty()) {
                 SegmentUnmountOp op{it->transport_endpoint};
                 auto bytes = struct_pack::serialize(op);
@@ -2827,7 +2771,7 @@ auto MasterService::UnmountSegment(const UUID& segment_id,
     // recover the missing retirement event from an already-deleted segment.
     std::optional<OrderedOpLogWriter::Reservation> reservation;
     std::optional<OpLogEntry> entry;
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         auto reserved = ReserveBatchOpLogSlot();
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
@@ -4274,7 +4218,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // backend connection string), a filtered discard would be silently
     // unrepaired, so the restore fails explicitly instead.
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
-        enable_oplog_ && !ordered_oplog_writer_) {
+        ha_journal_.IsEnabled() && !ha_journal_.IsActive()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: conflict discards need "
                       "durable repair but no OpLog writer is available; "
                       "failing the restore";
@@ -4282,7 +4226,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
-        enable_oplog_ && ordered_oplog_writer_) {
+        ha_journal_.IsActive()) {
         std::vector<OpLogEntry> repair_entries;
         repair_entries.reserve(repair_remove_keys.size() +
                                repair_canonical_keys.size());
@@ -4311,49 +4255,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
 
         const size_t total = repair_entries.size();
-        auto remaining = std::make_shared<std::atomic<size_t>>(total);
-        auto done = std::make_shared<std::promise<void>>();
-        std::future<void> durable_future = done->get_future();
-        auto on_durable = [remaining, done](const OpLogEntry&) {
-            if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                done->set_value();
-            }
-        };
-
-        ErrorCode repair_err = ErrorCode::OK;
-        auto appended = AppendOpLogBatchWithDurableFinalize(
-            std::move(repair_entries), on_durable);
-        if (!appended) {
-            repair_err = appended.error();
-        }
-        if (repair_err == ErrorCode::OK) {
-            // Wait on the writer's durability callback. 0 means no cap: a
-            // slow backend should not turn a recoverable delay into a
-            // promotion failure. A positive timeout still fail-closes, and
-            // a later durable completion is left in the log for the retry
-            // to observe rather than rolling it back locally.
-            std::future_status durable_status = std::future_status::ready;
-            if (restore_repair_durable_timeout_ms_ == 0) {
-                durable_future.wait();
-            } else {
-                durable_status =
-                    durable_future.wait_for(std::chrono::milliseconds(
-                        restore_repair_durable_timeout_ms_));
-            }
-            if (durable_status != std::future_status::ready) {
-                LOG(ERROR) << "RestoreFromStandbySnapshot: repair batch not "
-                              "durable within "
-                           << restore_repair_durable_timeout_ms_
-                           << "ms, failing the restore";
-                repair_err = ErrorCode::INTERNAL_ERROR;
-            }
-        }
-        if (repair_err != ErrorCode::OK) {
+        const auto wait_timeout =
+            restore_repair_durable_timeout_ms_ == 0
+                ? std::chrono::milliseconds::max()
+                : std::chrono::milliseconds(restore_repair_durable_timeout_ms_);
+        auto repair_result =
+            ha_journal_.AppendAndWait(std::move(repair_entries), wait_timeout);
+        if (!repair_result) {
             LOG(ERROR) << "RestoreFromStandbySnapshot: durable repair failed, "
                           "error="
-                       << toString(repair_err);
+                       << toString(repair_result.error());
             rollback_restored_state();
-            return tl::make_unexpected(repair_err);
+            return tl::make_unexpected(repair_result.error());
         }
         LOG(INFO) << "RestoreFromStandbySnapshot: durable repair records="
                   << total;
@@ -5509,7 +5422,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 }
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
-            if (enable_oplog_ && ordered_oplog_writer_) {
+            if (ha_journal_.IsActive()) {
                 auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
                                               object_id.tenant_id, key);
                 if (!err) {
@@ -5718,7 +5631,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
@@ -5797,7 +5710,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const bool replacing_existing =
         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
             if (existing.status() != ReplicaStatus::COMPLETE) continue;
@@ -5922,7 +5835,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return r.type() == replica_type;
     };
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // DISK here is an unwritten file reservation. Once the OpLog update
         // has been queued, remove it under the key lock so a subsequent
         // PutEnd(MEMORY) and Remove see no outstanding DISK replica.
@@ -6646,7 +6559,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         auto reservation = ReserveBatchOpLogSlot();
@@ -7050,7 +6963,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
     dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
                                             accessor.GetState());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         metadata.VisitReplicas(&Replica::fn_is_completed,
                                [&post](const Replica& replica) {
@@ -7391,7 +7304,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
     }
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // Build post-mutation descriptors:
         //   - existing COMPLETE replicas, except the source (about to be
         //   popped)
@@ -9544,7 +9457,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         }
         staged->mark_complete();
         committed = true;
-        if (enable_oplog_ && ordered_oplog_writer_) {
+        if (ha_journal_.IsActive()) {
             std::vector<Replica::Descriptor> post;
             metadata.VisitReplicas(&Replica::fn_is_completed,
                                    [&post](const Replica& replica) {
@@ -9880,8 +9793,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
 
-            if (had_complete_replica && enable_oplog_ &&
-                ordered_oplog_writer_) {
+            if (had_complete_replica && ha_journal_.IsActive()) {
                 // The discard is applied once it is durable.
                 auto persist_result = AppendOpLogWithDurableFinalize(
                     would_invalidate ? OpType::REMOVE : OpType::PUT_END,
@@ -9950,7 +9862,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
 
-        if (had_complete_replica && enable_oplog_ && ordered_oplog_writer_) {
+        if (had_complete_replica && ha_journal_.IsActive()) {
             // The discard is applied once it is durable.
             task->durable_cleanup_pending = true;
             auto persist_result = AppendOpLogWithDurableFinalize(
@@ -10231,7 +10143,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
         // HA strong consistency: persist BEFORE erasing NoF replicas.
         // Skip the key on persist failure.
-        if (enable_oplog_ && ordered_oplog_writer_) {
+        if (ha_journal_.IsActive()) {
             auto remaining = BuildRemainingReplicaDescriptors(
                 metadata, is_evictable_nof_replica);
             auto reservation = ReserveBatchOpLogSlot();
@@ -12024,164 +11936,44 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     return std::string(result.begin(), result.end());
 }
 
-ErrorCode MasterService::InitializeBatchOpLogWriter(
-    std::shared_ptr<HaKvBackend> backend, bool require_fenced_writer) {
-    if (!backend || !backend->SupportsTxn()) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (require_fenced_writer && view_version_ == 0) {
-        LOG(ERROR) << "Fenced batch OpLog writer requires a non-zero acquired "
-                      "producer view";
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    auto storage = std::make_unique<OpLogBatchStorage>(cluster_id_, *backend);
-    DurablePrefix durable_prefix;
-    ErrorCode err = storage->InitDurablePrefix(durable_prefix);
-    if (err != ErrorCode::OK) {
-        return err;
-    }
-    if (require_fenced_writer) {
-        err = storage->ClaimProducerView(view_version_);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to claim producer view for batch OpLog "
-                       << "writer: " << toString(err);
-            return err;
-        }
-    }
-
-    OrderedOpLogWriterConfig writer_config;
-    writer_config.max_entries_per_batch = oplog_batch_max_entries_;
-    writer_config.initial_durable_prefix = durable_prefix;
-    OpLogBatchStorage* storage_ptr = storage.get();
-    const ViewVersionId producer_view_version = view_version_;
-    OrderedOpLogWriter::WriteBatchFn write_batch =
-        [storage_ptr, require_fenced_writer, producer_view_version](
-            const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
-            if (require_fenced_writer) {
-                return storage_ptr->WriteBatchAndAdvancePrefix(
-                    batch, expected_prefix, producer_view_version);
-            }
-            return storage_ptr->WriteBatchAndAdvancePrefix(batch,
-                                                           expected_prefix);
-        };
-    auto writer =
-        batch_oplog_writer_factory_(writer_config, std::move(write_batch));
-    if (!writer) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!writer->IsAccepting()) {
-        return writer->LastError();
-    }
-    writer->Start();
-
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
-    batch_oplog_kv_backend_ = std::move(backend);
-    batch_oplog_storage_ = std::move(storage);
-    ordered_oplog_writer_ = std::move(writer);
-    ordered_oplog_writer_->ActivateRuntimeMetrics();
-    return ErrorCode::OK;
-}
-
 tl::expected<uint64_t, ErrorCode>
 MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
                                                const std::string& tenant_id,
                                                const std::string& key,
                                                const std::string& payload) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-
-    const TenantId resolved_tenant(enable_multi_tenants_
-                                       ? tenant_id
-                                       : std::string(TenantId::kDefaultValue));
-    if (!resolved_tenant.IsValid()) {
-        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-    }
-
-    auto reservation = ordered_oplog_writer_->Reserve();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = resolved_tenant.value();
+    entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation.value()),
-                                                 std::move(entry), nullptr);
-    if (!pending) {
-        return tl::unexpected(pending.error());
+    auto appended = ha_journal_.Append(std::move(entry), nullptr);
+    if (!appended) {
+        return tl::unexpected(appended.error());
     }
-    return pending.value().sequence_id();
+    return appended.value().sequence_id;
 }
 
 tl::expected<OpLogEntry, ErrorCode>
 MasterService::AppendOpLogWithDurableFinalize(
     OpType type, const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto reservation = ReserveBatchOpLogSlot();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    return AppendReservedOpLogWithDurableFinalize(
-        std::move(reservation.value()), type, tenant_id, key, payload,
-        std::move(callback));
+    OpLogEntry entry;
+    entry.op_type = type;
+    entry.tenant_id = tenant_id;
+    entry.object_key = key;
+    entry.payload = payload;
+    return ha_journal_.Append(std::move(entry), std::move(callback));
 }
 
 tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
 MasterService::ReserveBatchOpLogSlot() {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    return ordered_oplog_writer_->Reserve();
+    return ha_journal_.Reserve();
 }
 
 tl::expected<uint64_t, ErrorCode>
 MasterService::AppendOpLogBatchWithDurableFinalize(
     std::vector<OpLogEntry> entries, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (entries.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    for (auto& entry : entries) {
-        const TenantId resolved_tenant(
-            enable_multi_tenants_ ? entry.tenant_id
-                                  : std::string(TenantId::kDefaultValue));
-        if (!resolved_tenant.IsValid()) {
-            return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-        }
-        entry.tenant_id = resolved_tenant.value();
-    }
-    auto reservation = ordered_oplog_writer_->ReserveBatch(entries.size());
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    auto pending = ordered_oplog_writer_->CommitBatch(
-        std::move(reservation.value()), std::move(entries),
-        std::move(callback));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().back().sequence_id();
+    return ha_journal_.AppendBatch(std::move(entries), std::move(callback));
 }
 
 tl::expected<OpLogEntry, ErrorCode>
@@ -12189,27 +11981,13 @@ MasterService::AppendReservedOpLogWithDurableFinalize(
     OrderedOpLogWriter::Reservation&& reservation, OpType type,
     const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    const TenantId resolved_tenant(enable_multi_tenants_
-                                       ? tenant_id
-                                       : std::string(TenantId::kDefaultValue));
-    if (!resolved_tenant.IsValid()) {
-        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-    }
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = resolved_tenant.value();
+    entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation), entry,
-                                                 std::move(callback));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    entry.sequence_id = pending.value().sequence_id();
-    return entry;
+    return ha_journal_.AppendReserved(std::move(reservation), std::move(entry),
+                                      std::move(callback));
 }
 
 tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(

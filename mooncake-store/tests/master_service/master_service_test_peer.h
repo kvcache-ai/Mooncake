@@ -160,11 +160,11 @@ class MasterServiceTestPeer {
         return service.allocation_strategy_;
     }
 
-    static auto& BatchOplogStorage(MasterService& service) {
-        return service.batch_oplog_storage_;
+    static auto* BatchOplogStorage(MasterService& service) {
+        return service.ha_journal_.storage();
     }
-    static const auto& BatchOplogStorage(const MasterService& service) {
-        return service.batch_oplog_storage_;
+    static const auto* BatchOplogStorage(const MasterService& service) {
+        return service.ha_journal_.storage();
     }
 
     static auto& ClientSessions(MasterService& service) {
@@ -319,11 +319,11 @@ class MasterServiceTestPeer {
         return service.nof_segment_manager_;
     }
 
-    static auto& OrderedOplogWriter(MasterService& service) {
-        return service.ordered_oplog_writer_;
+    static auto* OrderedOplogWriter(MasterService& service) {
+        return service.ha_journal_.writer();
     }
-    static const auto& OrderedOplogWriter(const MasterService& service) {
-        return service.ordered_oplog_writer_;
+    static const auto* OrderedOplogWriter(const MasterService& service) {
+        return service.ha_journal_.writer();
     }
 
     static auto& PromotionAdmissionThreshold(MasterService& service) {

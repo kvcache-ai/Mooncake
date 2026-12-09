@@ -13,15 +13,13 @@ ErrorCode MasterServiceTestPeer::SetBatchOpLogBackendForTesting(
     std::shared_ptr<HaKvBackend> backend) {
     // Explicit test injection keeps the zero-view fixture API. A configured
     // view still exercises the production fenced path.
-    return service_.InitializeBatchOpLogWriter(std::move(backend),
-                                               service_.view_version_ > 0);
+    return service_.ha_journal_.Initialize(std::move(backend),
+                                           service_.view_version_ > 0);
 }
 
 void MasterServiceTestPeer::SetBatchOpLogWriterFactoryForTesting(
     MasterService::BatchOpLogWriterFactory factory) {
-    assert(factory);
-    assert(!service_.ordered_oplog_writer_);
-    service_.batch_oplog_writer_factory_ = std::move(factory);
+    service_.ha_journal_.SetWriterFactory(std::move(factory));
 }
 
 std::string MasterServiceTestPeer::SerializeMetadataForOpLogForTesting(

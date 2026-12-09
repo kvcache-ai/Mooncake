@@ -660,6 +660,7 @@ add_ha_test(oplog_batch_standby_reader_test
 add_ha_test(batch_oplog_pruning_worker_test
             ha/oplog/batch_oplog_pruning_worker_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
+add_ha_test(ha_journal_test ha/oplog/ha_journal_test.cpp)
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
@@ -691,7 +692,7 @@ foreach(
   target
   hot_standby_service_test oplog_applier_test oplog_batch_codec_test
   oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test)
+  ordered_oplog_writer_test ha_journal_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 
