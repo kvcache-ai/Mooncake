@@ -8228,18 +8228,24 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
             }
             ObjectMetadata& metadata = hold->metadata();
             if (metadata.IsHardPinned()) continue;
+            // The KVCS offload creates LOCAL_DISK replicas (async path);
+            // a direct dfs_replica_num write creates DFS replicas (sync
+            // path). Both live on the KVCS pool and both are evictable.
             if (!metadata.HasReplica([](const Replica& replica) {
-                    return replica.is_dfs_replica() &&
+                    return (replica.is_dfs_replica() ||
+                            replica.is_local_disk_replica()) &&
                            replica.is_completed();
                 })) {
-                // No DFS replica anymore; unfile the stale entry.
+                // No KVCS-backed replica anymore; unfile the stale entry.
                 dfs_eviction_index_.Unfile(candidate.key);
                 continue;
             }
 
             eviction::Plan plan;
             for (const Replica& replica : metadata.GetAllReplicas()) {
-                if (replica.is_dfs_replica() && replica.is_completed()) {
+                if ((replica.is_dfs_replica() ||
+                     replica.is_local_disk_replica()) &&
+                    replica.is_completed()) {
                     plan.release.push_back(replica.id());
                 }
             }
