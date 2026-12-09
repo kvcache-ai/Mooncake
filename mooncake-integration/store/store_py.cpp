@@ -2931,6 +2931,17 @@ PYBIND11_MODULE(store, m) {
                 return self.store_->get_replica_desc(key);
             },
             py::arg("key"))
+        .def("benchmark_gds_counters", [](MooncakeStorePyWrapper &self) {
+            auto client = self.get_real_client();
+            if (!client) throw std::runtime_error("RealClient required");
+            return std::map<std::string, int64_t>{
+                {"gds_batches", client->get_gds_read_count()},
+                {"gds_bytes", client->get_gds_read_bytes()},
+                {"staged_records", client->file_storage_ ?
+                     static_cast<int64_t>(client->file_storage_->GetGdsStagedReadCount()) : 0},
+                {"fallbacks", client->get_gds_read_fallback_count()},
+                {"ordinary_batches", client->get_offload_rpc_read_count()}};
+        })
         .def(
             "batch_get_replica_desc",
             [](MooncakeStorePyWrapper &self,

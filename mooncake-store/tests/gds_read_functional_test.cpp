@@ -183,7 +183,14 @@ TEST(GdsReadFunctionalTest, SeparateStoreProcessGpuReadAndFallback) {
         GTEST_SKIP()
             << "Set MOONCAKE_RUN_GDS_FUNCTIONAL=1 on a CUDA/cuFile host";
     }
-    char directory[] = "/tmp/mooncake-gds-functional-XXXXXX";
+    const char* test_dir = getenv("MOONCAKE_GDS_TEST_DIR");
+    std::string directory_template =
+        std::string(test_dir ? test_dir : "/tmp") +
+        "/mooncake-gds-functional-XXXXXX";
+    std::vector<char> directory_buffer(directory_template.begin(),
+                                       directory_template.end());
+    directory_buffer.push_back('\0');
+    char* directory = directory_buffer.data();
     ASSERT_NE(mkdtemp(directory), nullptr);
     OwnerProcess owner;
     owner.path = directory;
@@ -283,6 +290,84 @@ TEST(GdsReadFunctionalTest, SeparateStoreProcessGpuReadAndFallback) {
     }
     read_and_verify();
     EXPECT_GT(reader.get_gds_read_count(), direct);
+
+    if (GetEnvOr<bool>("MOONCAKE_GDS_READ_STAGING", false) ||
+        GetEnvOr<bool>("MOONCAKE_GDS_READ_BATCH", false)) {
+        if (GetEnvOr<bool>("MOONCAKE_GDS_READ_STAGING", false))
+            ASSERT_GT(reader.file_storage_->GetGdsStagedReadCount(), 0);
+        // Independently allocated, non-strided destinations and odd tails.
+        // Concurrent requests share one public client and its bounded pool.
+        struct Target {
+            std::vector<std::vector<void*>> bases, pointers;
+        };
+        std::vector<Target> targets(8);
+        for (auto& target : targets) {
+            for (size_t i = 0; i < kKeys.size(); ++i) {
+                std::vector<void*> bases, pointers;
+                for (auto length : sizes[i]) {
+                    void* base = nullptr;
+                    ASSERT_EQ(cudaMalloc(&base, length + 64), cudaSuccess);
+                    ASSERT_EQ(cudaMemset(base, 0xa5, length + 64), cudaSuccess);
+                    ASSERT_EQ(reader.register_buffer(base, length + 64), 0);
+                    bases.push_back(base);
+                    pointers.push_back(static_cast<char*>(base) + 16);
+                }
+                target.bases.push_back(bases);
+                target.pointers.push_back(pointers);
+            }
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<std::future<std::vector<int>>> reads;
+        for (auto& target : targets) {
+            auto* pointer = &target;
+            reads.push_back(std::async(std::launch::async, [&, pointer] {
+                cudaSetDevice(0);
+                return reader.batch_get_into_multi_buffers(
+                    kKeys, pointer->pointers, sizes, true);
+            }));
+        }
+        // Always drain all requests before checking or freeing any destination.
+        std::vector<std::vector<int>> results;
+        for (auto& read : reads) results.push_back(read.get());
+        for (size_t t = 0; t < targets.size(); ++t) {
+            ASSERT_EQ(results[t].size(), kKeys.size());
+            for (size_t i = 0; i < kKeys.size(); ++i) {
+                EXPECT_EQ(results[t][i], kSizes[i]);
+                std::vector<char> actual;
+                for (size_t f = 0; f < sizes[i].size(); ++f) {
+                    const auto length = sizes[i][f];
+                    std::vector<unsigned char> host(length + 64);
+                    auto* base = targets[t].bases[i][f];
+                    ASSERT_EQ(cudaMemcpy(host.data(), base, host.size(),
+                                         cudaMemcpyDeviceToHost), cudaSuccess);
+                    for (size_t j = 0; j < 16; ++j) EXPECT_EQ(host[j], 0xa5);
+                    for (size_t j = length + 16; j < host.size(); ++j)
+                        EXPECT_EQ(host[j], 0xa5);
+                    actual.insert(actual.end(), host.begin() + 16,
+                                  host.begin() + 16 + length);
+                    EXPECT_EQ(reader.unregister_buffer(base), 0);
+                    EXPECT_EQ(cudaFree(base), cudaSuccess);
+                }
+                EXPECT_EQ(actual, Payload(i));
+            }
+        }
+        if (GetEnvOr<bool>("MOONCAKE_GDS_READ_STAGING", false)) {
+            auto original = reader.file_storage_;
+            const char* limit = getenv("MOONCAKE_GDS_READ_STAGE_BYTES");
+            const std::string saved_limit = limit ? limit : "";
+            setenv("MOONCAKE_GDS_READ_STAGE_BYTES", "4096", 1);
+            reader.file_storage_ = std::make_shared<FileStorage>(
+                original->config_, reader.client_, reader.local_rpc_addr);
+            ASSERT_TRUE(reader.file_storage_->Init());
+            const auto prior = reader.get_gds_read_fallback_count();
+            read_and_verify();
+            EXPECT_GT(reader.get_gds_read_fallback_count(), prior);
+            EXPECT_EQ(reader.file_storage_->GetGdsStagedReadCount(), 0);
+            reader.file_storage_ = original;
+            if (saved_limit.empty()) unsetenv("MOONCAKE_GDS_READ_STAGE_BYTES");
+            else setenv("MOONCAKE_GDS_READ_STAGE_BYTES", saved_limit.c_str(), 1);
+        }
+    }
 
     // A different locally configured file must trigger the ordinary reload,
     // not a successful read from an unrelated inode.

@@ -35,6 +35,8 @@ set(MOONCAKE_STORE_SOURCES
     http_metadata_server.cpp
     file_storage.cpp
     local_disk_read.cpp
+    gds/gds_read_stager.cpp
+    gds/gds_batch_read.cpp
     serialize/serializer.cpp
     storage/distributed/distributed_storage_backend.cpp
     device/accelerator_device.cpp
@@ -443,6 +445,13 @@ if(USE_GDS_BACKEND)
         target_link_libraries(mooncake_client PRIVATE cufile_gds)
         target_link_libraries(mooncake_master PRIVATE cufile_gds)
         target_sources(mooncake_store PRIVATE gds/nvidia_gds_device.cpp)
+        enable_language(CUDA)
+        add_library(gds_read_scatter STATIC gds/gds_read_scatter.cu)
+        target_include_directories(gds_read_scatter PRIVATE ../include)
+        set_target_properties(gds_read_scatter PROPERTIES
+            POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17
+            CUDA_ARCHITECTURES "80;90")
+        target_link_libraries(mooncake_store PRIVATE gds_read_scatter CUDA::cudart)
     else()
         message(FATAL_ERROR
             "USE_GDS_BACKEND=ON but cuFile not found. "

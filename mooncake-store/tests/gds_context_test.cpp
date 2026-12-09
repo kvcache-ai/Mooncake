@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #ifdef USE_CUDA
@@ -17,7 +18,9 @@ class GdsContextTest : public ::testing::Test {
     std::string test_dir_;
 
     void SetUp() override {
-        test_dir_ = "/tmp/gds_test_" + std::to_string(getpid());
+        const char* directory = std::getenv("MOONCAKE_GDS_TEST_DIR");
+        test_dir_ = std::string(directory ? directory : "/tmp") +
+                    "/gds_test_" + std::to_string(getpid());
         std::filesystem::create_directories(test_dir_);
     }
 
@@ -276,6 +279,35 @@ TEST_F(GdsRegistrationTest, UnregisterInteriorSliceEvictsContainingAllocation) {
     EXPECT_EQ(fake_->deregister_calls.front(), alloc);
     EXPECT_TRUE(ctx_.EnsureBufferRegistered(alloc, 4096));
     EXPECT_EQ(fake_->register_calls.size(), 2u);
+}
+
+TEST_F(GdsRegistrationTest, ExactBatchRangesReuseAndUnregisterWholeAllocation) {
+    char* alloc = reinterpret_cast<char*>(0x100000000ULL);
+    fake_->alloc_base = alloc;
+    fake_->alloc_size = 1 << 20;
+    ASSERT_TRUE(ctx_.EnsureBufferRegisteredLocked(alloc + 4096, 4096, true));
+    ASSERT_TRUE(ctx_.EnsureBufferRegisteredLocked(alloc + 8192, 4096, true));
+    ASSERT_EQ(fake_->register_calls.size(), 2u);
+    EXPECT_EQ(fake_->register_calls[0], std::make_pair(static_cast<void*>(alloc + 4096), size_t{4096}));
+    EXPECT_EQ(fake_->register_calls[1], std::make_pair(static_cast<void*>(alloc + 8192), size_t{4096}));
+    EXPECT_TRUE(ctx_.EnsureBufferRegisteredLocked(alloc + 4096, 4096, true));
+    EXPECT_EQ(fake_->register_calls.size(), 2u);
+    ctx_.UnregisterBuffer(alloc, 1 << 20);
+    EXPECT_TRUE(ctx_.registered_buffers_.empty());
+    EXPECT_EQ(fake_->deregister_calls.size(), 2u);
+}
+
+TEST_F(GdsRegistrationTest, ExactBatchRangeReplacesContainingRegistration) {
+    char* alloc = reinterpret_cast<char*>(0x100000000ULL);
+    fake_->alloc_base = alloc;
+    fake_->alloc_size = 1 << 20;
+    ASSERT_TRUE(ctx_.EnsureBufferRegistered(alloc, 4096));
+    ASSERT_TRUE(ctx_.EnsureBufferRegisteredLocked(alloc + 4096, 4096, true));
+    ASSERT_EQ(fake_->deregister_calls.size(), 1u);
+    EXPECT_EQ(fake_->deregister_calls.front(), alloc);
+    ASSERT_EQ(ctx_.registered_buffers_.size(), 1u);
+    EXPECT_EQ(ctx_.registered_buffers_.begin()->first, alloc + 4096);
+    EXPECT_EQ(ctx_.registered_buffers_.begin()->second.size, 4096u);
 }
 
 #ifdef USE_CUDA

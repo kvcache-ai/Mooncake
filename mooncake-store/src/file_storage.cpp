@@ -1,4 +1,5 @@
 #include "file_storage.h"
+#include "gds/gds_read_stager.h"
 
 #include <cmath>
 #include <locale>
@@ -287,6 +288,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     }
 
     storage_backend_ = create_storage_backend_result.value();
+    gds_read_staging_ = GetEnvOr<bool>("MOONCAKE_GDS_READ_STAGING", false);
 
     // Register the client buffer with the process-wide io_uring fixed-buffer
     // mechanism. This must happen before any I/O threads start so that they
@@ -312,6 +314,7 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 
 FileStorage::~FileStorage() {
     LOG(INFO) << "Shutdown FileStorage...";
+    gds_stager_.reset();
     heartbeat_running_ = false;
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();

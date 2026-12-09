@@ -261,6 +261,8 @@ if(CUDAToolkit_FOUND)
 endif()
 
 add_store_test(gds_context_test gds_context_test.cpp)
+add_store_test(gds_read_request_queue_test gds_read_request_queue_test.cpp)
+set_tests_properties(gds_read_request_queue_test PROPERTIES TIMEOUT 20)
 add_store_test(local_disk_read_test local_disk_read_test.cpp)
 if(USE_GDS_BACKEND)
   # Enables the fake-ops registration-cache tests in gds_context_test.cpp

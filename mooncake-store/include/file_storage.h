@@ -6,6 +6,7 @@
 
 namespace mooncake {
 struct BatchReserveOffloadSpaceResponse;
+class GdsReadStager;
 }
 #include "pinned_buffer_pool.h"
 
@@ -63,6 +64,7 @@ class FileStorage {
         const LocalDiskReadLease& lease,
         const std::vector<std::vector<Slice>>& destinations);
     void UnregisterGdsBuffer(void* buffer, size_t size);
+    uint64_t GetGdsStagedReadCount() const;
 
     // ── GDS two-phase commit (Part B: normal-mode + GDS) ──
 
@@ -109,6 +111,9 @@ class FileStorage {
         std::unordered_map<std::string, std::vector<Slice>>& batch_object);
 
    private:
+    bool gds_read_staging_ = false;
+    mutable std::mutex gds_stager_mutex_;
+    std::unique_ptr<GdsReadStager> gds_stager_;
     std::mutex disk_read_mutex_;
     std::map<UUID, OffsetAllocatorStorageBackend::PinnedDiskRead> disk_reads_;
     uint64_t disk_read_bytes_ = 0;

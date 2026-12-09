@@ -63,10 +63,31 @@ and evicts overlapping registrations before Transfer Engine unregistration.
 Callers must unregister buffers before freeing or recycling their storage and
 must not free a buffer while a GET using it is outstanding.
 
-Record I/O, registration replacement, and teardown are serialized per GDS
-context in this iteration. This bounds in-flight device I/O and prevents
-registration eviction during a read. It may limit throughput; benchmarking
-must measure that cost before introducing concurrent submission.
+The default reader serializes record I/O, registration changes and teardown per
+GDS context. A registration stays valid until outstanding I/O has drained.
+
+### Optional read modes for fragmented GPU destinations
+
+The requester can select one of two additional read modes. Both use the
+same owner-held record pins, file identity checks and completion protocol.
+The public GET returns after the data is ready in the caller's GPU buffers.
+
+- With `MOONCAKE_GDS_READ_STAGING=1`, workers read whole values into reusable
+  GPU slots and scatter them into the caller's destination slices. The pool
+  defaults to eight workers, each with an 8 MiB payload slot (64 MiB of
+  staging HBM plus metadata). Set `MOONCAKE_GDS_READ_STAGE_WORKERS` and
+  `MOONCAKE_GDS_READ_STAGE_BYTES` to size the pool for the workload. A value
+  must fit in one slot. The default `MOONCAKE_GDS_STAGE_SCHEDULER=fifo`
+  admits GETs in request order. Set it to `round_robin` to interleave records
+  from waiting GETs.
+- With staging disabled and `MOONCAKE_GDS_READ_BATCH=1`, cuFile submits
+  reads into the final GPU slices. `MOONCAKE_GDS_BATCH_ENTRIES` defaults to
+  64 entries per batch and `MOONCAKE_GDS_BATCH_WINDOW` defaults to two
+  outstanding batches. This mode uses no application payload staging slots.
+  If the batch API cannot establish that submitted I/O has drained, the
+  requester terminates to prevent another transfer from overwriting memory
+  that could still be receiving DMA. Its pins remain with the owner until
+  teardown.
 
 ### Write modes: standalone vs. separated store
 
@@ -169,8 +190,9 @@ for reads.
 ## Limitations
 
 - Same-host, shared-file access and the offset allocator backend are required.
-- Record I/O is synchronous and serialized per context; cross-record batching
-  and asynchronous device queues remain future performance work.
+- The default reader serializes record reads per context. The staged reader
+  uses one context per worker, and the batch reader bounds outstanding I/O
+  through its configured batch window.
 - The direct reader validates metadata but does not recompute the value CRC
   on GPU. CPU-written records still carry their CRC for recovery validation.
 - Automatic reclamation of pins from crashed requesters is not implemented.

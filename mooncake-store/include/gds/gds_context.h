@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -24,9 +25,13 @@
 
 #include "mutex.h"
 #include "gds/gds_device_ops.h"
+#include "gds/gds_read_request_queue.h"
 #include "types.h"
 
 namespace mooncake {
+
+struct LocalDiskReadLease;
+struct GdsBatchState;
 
 // On-disk record layout (single definition, shared by GDS and non-GDS
 // paths of OffsetAllocatorStorageBackend):
@@ -157,6 +162,9 @@ struct RecordHeader {
 };
 
 struct GdsContext {
+    // Experimental direct batch reads use descriptors only, no payload scratch.
+    GdsReadRequestQueue batch_read_queue_;
+    std::shared_ptr<GdsBatchState> batch_state_;
     std::atomic<bool> enabled_{false};
     int gds_fd_ = -1;
     void* cu_file_handle_ = nullptr;     // GdsDeviceFileHandle (via ops_)
@@ -226,6 +234,24 @@ struct GdsContext {
         uint64_t offset, uint32_t expected_value_size,
         uint64_t expected_device = 0, uint64_t expected_inode = 0);
 
+    // Experimental stream read plus same-stream scatter. Synchronous public
+    // completion: drains both operations while holding the lifecycle lock.
+    tl::expected<void, ErrorCode> ReadRecordStream(
+        const std::string& key, const std::vector<Slice>& dest_slices,
+        uint64_t offset, uint32_t expected_value_size, uint64_t expected_device,
+        uint64_t expected_inode, void* stream, ssize_t* bytes_read,
+        const std::function<void()>& enqueue_after_read);
+
+    tl::expected<void, ErrorCode> ReadRecordImpl(
+        const std::string& key, const std::vector<Slice>& dest_slices,
+        uint64_t offset, uint32_t expected_value_size, uint64_t expected_device,
+        uint64_t expected_inode, void* stream, ssize_t* bytes_read,
+        const std::function<void()>& enqueue_after_read);
+
+    tl::expected<void, ErrorCode> ReadRecordsBatch(
+        const LocalDiskReadLease& lease,
+        const std::vector<std::vector<Slice>>& destinations);
+
     // Register a GPU buffer for GDS I/O. Checks the registration cache:
     // if (ptr, size) is already covered by a registered extent, returns
     // true immediately. On a miss the registration is snapped to the
@@ -237,11 +263,13 @@ struct GdsContext {
     void UnregisterBuffer(void* gpu_ptr, size_t size);
 
     // Caller holds io_mutex_ exclusively, including through the following I/O.
-    bool EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size);
+    bool EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size,
+                                      bool exact_base = false);
 
     bool IsRangeCovered(void* ptr, size_t size);
 
-    bool RegisterAndCache(void* gpu_ptr, size_t size);
+    bool RegisterAndCache(void* gpu_ptr, size_t size,
+                          bool snap_allocation = true);
 
     // Static check — uses gds_device_ops::ProbeDeviceNode().
     // Does not open/close the driver.

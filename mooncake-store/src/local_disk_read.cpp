@@ -1,4 +1,6 @@
 #include "file_storage.h"
+#include "gds/gds_read_stager.h"
+#include "utils.h"
 
 #include <sys/stat.h>
 
@@ -67,6 +69,8 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadDiskLease(
     if (lease.records.size() != destinations.size() || lease.inode == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (GetEnvOr<bool>("MOONCAKE_GDS_READ_BATCH", false))
+        return gds_ctx_->ReadRecordsBatch(lease, destinations);
     for (size_t i = 0; i < lease.records.size(); ++i) {
         const auto& record = lease.records[i];
         auto result =
@@ -120,7 +124,29 @@ tl::expected<void, ErrorCode> FileStorage::ReadDiskLease(
     auto* backend =
         dynamic_cast<OffsetAllocatorStorageBackend*>(storage_backend_.get());
     if (!backend) return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+    if (gds_read_staging_) {
+        if (!config_.enable_gds_read || !IsGdsEnabled())
+            return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+        try {
+            GdsReadStager* stager;
+            {
+                std::lock_guard lock(gds_stager_mutex_);
+                if (!gds_stager_)
+                    gds_stager_ = std::make_unique<GdsReadStager>(GetDataFilePath());
+                stager = gds_stager_.get();
+            }
+            return stager->Read(lease, destinations);
+        } catch (const std::exception& error) {
+            LOG(ERROR) << "GDS staging unavailable: " << error.what();
+            return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+        }
+    }
     return backend->ReadDiskLease(lease, destinations);
+}
+
+uint64_t FileStorage::GetGdsStagedReadCount() const {
+    std::lock_guard lock(gds_stager_mutex_);
+    return gds_stager_ ? gds_stager_->completed_records() : 0;
 }
 
 void FileStorage::UnregisterGdsBuffer(void* buffer, size_t size) {

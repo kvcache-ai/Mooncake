@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <cstdlib>
 #include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -31,6 +32,9 @@
 #include "gds/gds_device_ops.h"
 #include "device/accelerator_registry.h"
 #include <cufile.h>
+#ifdef USE_GDS_NVIDIA
+#include <cuda_runtime.h>
+#endif
 #endif
 
 namespace mooncake {
@@ -144,6 +148,7 @@ tl::expected<void, ErrorCode> GdsContext::InitClientDma(
 #ifdef USE_GDS_BACKEND
     SharedMutexLocker io_lock(&io_mutex_);
     enabled_ = false;
+    batch_state_.reset();
     if (!ops_) ops_ = CreateGdsDeviceOps();
     if (!ops_->ProbeDeviceNode()) {
         LOG(WARNING) << "GDS InitClientDma: device node not available";
@@ -564,6 +569,27 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
     const std::string& key, const std::vector<Slice>& dest_slices,
     uint64_t offset, uint32_t expected_value_size, uint64_t expected_device,
     uint64_t expected_inode) {
+    return ReadRecordImpl(key, dest_slices, offset, expected_value_size,
+                          expected_device, expected_inode, nullptr, nullptr, {});
+}
+
+tl::expected<void, ErrorCode> GdsContext::ReadRecordStream(
+    const std::string& key, const std::vector<Slice>& dest_slices,
+    uint64_t offset, uint32_t expected_value_size, uint64_t expected_device,
+    uint64_t expected_inode, void* stream, ssize_t* bytes_read,
+    const std::function<void()>& enqueue_after_read) {
+    if (!stream || !bytes_read || dest_slices.size() != 1)
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return ReadRecordImpl(key, dest_slices, offset, expected_value_size,
+                          expected_device, expected_inode, stream, bytes_read,
+                          enqueue_after_read);
+}
+
+tl::expected<void, ErrorCode> GdsContext::ReadRecordImpl(
+    const std::string& key, const std::vector<Slice>& dest_slices,
+    uint64_t offset, uint32_t expected_value_size, uint64_t expected_device,
+    uint64_t expected_inode, void* stream, ssize_t* bytes_read,
+    const std::function<void()>& enqueue_after_read) {
 #ifdef USE_GDS_BACKEND
     // Serialize record I/O with registration replacement and shutdown.
     SharedMutexLocker io_lock(&io_mutex_);
@@ -660,13 +686,56 @@ tl::expected<void, ErrorCode> GdsContext::ReadRecord(
                         << " size=" << dest_slice.size;
             }
 
-            ssize_t r = ops_->Read(cfh, dest_slice.ptr, dest_slice.size,
-                                   static_cast<off_t>(vo));
+            ssize_t r;
+            if (stream) {
+#ifdef USE_GDS_NVIDIA
+                // Slot streams are registered once with fixed/aligned inputs.
+                // Only registered, aligned GPU payloads use this experiment.
+                const bool aligned = GetEnvOr<bool>("MOONCAKE_GDS_STAGE_ASYNC_ALIGNED", true);
+                if (!buf_ok || (aligned && (vo % 4096 || dest_slice.size % 4096)))
+                    return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+                auto extent = registered_buffers_.upper_bound(dest_slice.ptr);
+                if (extent == registered_buffers_.begin())
+                    return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+                --extent;
+                size_t size = dest_slice.size;
+                off_t file_offset = vo;
+                off_t buffer_offset = reinterpret_cast<uintptr_t>(dest_slice.ptr) -
+                                      reinterpret_cast<uintptr_t>(extent->first);
+                if (aligned && buffer_offset % 4096)
+                    return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+                *bytes_read = 0;
+                auto cuda_stream = static_cast<cudaStream_t>(stream);
+                const auto status = cuFileReadAsync(static_cast<CUfileHandle_t>(cfh),
+                    extent->first, &size, &file_offset, &buffer_offset,
+                    bytes_read, cuda_stream);
+                bool callback_ok = true;
+                if (status.err == CU_FILE_SUCCESS && enqueue_after_read) {
+                    try { enqueue_after_read(); }
+                    catch (...) { callback_ok = false; }
+                }
+                // Locals, registration, owner pins and scratch all stay alive
+                // until DMA AND scatter have completed, including failure.
+                if (cudaStreamSynchronize(cuda_stream) != cudaSuccess) {
+                    cuFileStreamDeregister(cuda_stream);
+                    LOG(FATAL) << "cuFile stream completion unknown; retaining owner pins";
+                }
+                if (status.err != CU_FILE_SUCCESS || !callback_ok)
+                    return tl::make_unexpected(ErrorCode::GDS_IO_FAIL);
+                r = *bytes_read;
+#else
+                return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
+#endif
+            } else {
+                r = ops_->Read(cfh, dest_slice.ptr, dest_slice.size,
+                               static_cast<off_t>(vo));
+            }
             VLOG(1) << "[GDS READ] cuFileRead: size=" << dest_slice.size
                     << " offset=" << vo << " ret=" << r;
             if (r != static_cast<ssize_t>(dest_slice.size))
                 return tl::make_unexpected(ErrorCode::GDS_IO_FAIL);
         } else {
+            if (stream) return tl::make_unexpected(ErrorCode::GDS_NOT_AVAILABLE);
             // Safety: verify this is truly CPU memory before pread.
             auto safety_rt =
                 device::GetAcceleratorRegistry().RuntimeAccelerators(true);
@@ -702,6 +771,7 @@ void GdsContext::Shutdown() {
 #ifdef USE_GDS_BACKEND
     SharedMutexLocker io_lock(&io_mutex_);
     enabled_ = false;
+    batch_state_.reset();
     if (!ops_) return;
     {
         MutexLocker lock(&buf_mutex_);
@@ -744,7 +814,8 @@ bool GdsContext::IsRangeCovered(void* ptr, size_t size) {
 // ===================================================================
 // GdsContext::RegisterAndCache()
 // ===================================================================
-bool GdsContext::RegisterAndCache(void* gpu_ptr, size_t size) {
+bool GdsContext::RegisterAndCache(void* gpu_ptr, size_t size,
+                                  bool snap_allocation) {
 #ifdef USE_GDS_BACKEND
     // Snap the registration to the whole GPU allocation containing
     // gpu_ptr.  Request-shaped registrations churn with coalescing
@@ -757,7 +828,7 @@ bool GdsContext::RegisterAndCache(void* gpu_ptr, size_t size) {
     // span-shaped registration.
     void* reg_base = gpu_ptr;
     size_t reg_size = size;
-    {
+    if (snap_allocation) {
         void* alloc_base = nullptr;
         size_t alloc_size = 0;
         if (ops_->GetAddressRange(gpu_ptr, &alloc_base, &alloc_size) &&
@@ -800,17 +871,21 @@ bool GdsContext::RegisterAndCache(void* gpu_ptr, size_t size) {
     // count equals the number of live GPU allocations and should never
     // reach the cap — a firing eviction means snapping is not working
     // (e.g. GetAddressRange unsupported), so make it visible.
-    while (registered_buffers_.size() >= kMaxRegisteredBuffers) {
+    const size_t max_registrations = snap_allocation ? kMaxRegisteredBuffers :
+        std::clamp<size_t>(GetEnvOr<size_t>("MOONCAKE_GDS_BATCH_REGISTRATION_CACHE_ENTRIES",
+                                          kMaxRegisteredBuffers), 1, 65536);
+    while (registered_buffers_.size() >= max_registrations) {
         auto oldest = registered_buffers_.begin();
         for (auto it = registered_buffers_.begin();
              it != registered_buffers_.end(); ++it) {
             if (it->second.lru_tick < oldest->second.lru_tick) oldest = it;
         }
         LOG_EVERY_N(WARNING, 1000)
-            << "GDS buffer registration cache full (" << kMaxRegisteredBuffers
+            << "GDS buffer registration cache full (" << max_registrations
             << "), evicting LRU extent base=" << oldest->first
             << " size=" << oldest->second.size
-            << " — allocation snapping may be failing";
+            << (snap_allocation ? " — allocation snapping may be failing"
+                                : " — exact batch range cache eviction");
         ops_->BufDeregister(oldest->first);
         registered_buffers_.erase(oldest);
     }
@@ -829,6 +904,7 @@ bool GdsContext::RegisterAndCache(void* gpu_ptr, size_t size) {
 #else
     (void)gpu_ptr;
     (void)size;
+    (void)snap_allocation;
     return false;
 #endif
 }
@@ -866,7 +942,8 @@ void GdsContext::UnregisterBuffer(void* gpu_ptr, size_t size) {
 #endif
 }
 
-bool GdsContext::EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size) {
+bool GdsContext::EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size,
+                                              bool exact_base) {
 #ifdef USE_GDS_BACKEND
     MutexLocker lock(&buf_mutex_);
 
@@ -880,15 +957,16 @@ bool GdsContext::EnsureBufferRegisteredLocked(void* gpu_ptr, size_t size) {
         // replace it with an allocation-snapped registration.
         ops_->BufDeregister(gpu_ptr);
         registered_buffers_.erase(it);
-        return RegisterAndCache(gpu_ptr, size);
+        return RegisterAndCache(gpu_ptr, size, !exact_base);
     }
 
-    if (IsRangeCovered(gpu_ptr, size)) return true;
+    if (!exact_base && IsRangeCovered(gpu_ptr, size)) return true;
 
-    return RegisterAndCache(gpu_ptr, size);
+    return RegisterAndCache(gpu_ptr, size, !exact_base);
 #else
     (void)gpu_ptr;
     (void)size;
+    (void)exact_base;
     return false;
 #endif
 }
