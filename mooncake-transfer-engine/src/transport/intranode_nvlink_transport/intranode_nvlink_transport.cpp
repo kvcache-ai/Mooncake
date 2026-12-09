@@ -726,6 +726,13 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
+    if (!remote_accessible) {
+        // TransferEngine owns local ranges; only exported IPC buffers belong
+        // in segment metadata, whose addresses cover entire CUDA allocations.
+        local_only_addrs_.insert((uint64_t)addr);
+        return 0;
+    }
+
     // Resolve the true cudaMalloc base address. Framework caching allocators
     // (PyTorch, etc.) sub-allocate tensors within larger cudaMalloc segments.
     // cudaIpcGetMemHandle always returns a handle for the entire segment, so
@@ -768,7 +775,6 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
         return -1;
     }
 
-    (void)remote_accessible;
     BufferDesc desc;
     desc.addr = (uint64_t)base_ptr;
     desc.length = alloc_size;
@@ -783,6 +789,11 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
 int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
                                                     bool update_metadata) {
+    std::lock_guard<std::mutex> lock(register_mutex_);
+    if (local_only_addrs_.count((uint64_t)addr)) {
+        local_only_addrs_.erase((uint64_t)addr);
+        return 0;
+    }
     CUdeviceptr base_ptr = 0;
     size_t alloc_size = 0;
     CUresult cu_err = MOONCAKE_CUDA_SYMBOL(cuMemGetAddressRange)(
@@ -798,10 +809,7 @@ int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
             << "). Memory may already be freed, using provided address.";
     }
 
-    {
-        std::lock_guard<std::mutex> lock(register_mutex_);
-        registered_base_addrs_.erase((uint64_t)key_ptr);
-    }
+    registered_base_addrs_.erase((uint64_t)key_ptr);
     return metadata_->removeLocalMemoryBuffer(key_ptr, update_metadata);
 }
 

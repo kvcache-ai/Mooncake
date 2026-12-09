@@ -615,6 +615,16 @@ The snapshot configuration above enables a Standby-produced baseline and OpLog s
 
 For multi-host deployments using `local`, every recovery candidate must access the **same persistent snapshot data** through `MOONCAKE_SNAPSHOT_LOCAL_PATH`. Identically named directories on separate local disks do not satisfy this requirement; use shared durable storage or a shared snapshot object store.
 
+### Verify a Kubernetes Lease-enabled wheel
+
+Run the **K8s Lease wheel smoke test** workflow with the published wheel's HTTPS
+URL and SHA256. Use a Linux x86_64 wheel compatible with Python 3.12 and built
+with `STORE_USE_K8S_LEASE=ON`. The workflow installs it into a fresh environment
+and starts a private Kubernetes API server. It checks that the packaged master
+renews its Lease, a standby takes over after the leader is killed, and fresh
+clients discover the leader and exchange a new object on both sides of the
+switch. The test runs over TCP with OpLog disabled.
+
 ### Graceful Shutdown
 
 An HA master handles SIGTERM and SIGINT with an ordered drain. The etcd path has a 15-second overall shutdown bound; set Kubernetes `terminationGracePeriodSeconds` long enough to cover any preStop delay plus this bound and a few seconds. See [Graceful Shutdown](../design/store/high-availability.md#graceful-shutdown) for the shutdown ordering, lease release behavior, exit status, and backend-specific caveats.
@@ -1627,6 +1637,7 @@ Do not run binaries from before and after checksum support was introduced in the
 | `MC_DISABLE_MMAP_ARENA` | unset | Disable arena, fall back to per-call `mmap()`. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
 | `MC_STORE_REGISTER_SPDK` | unset | Set `1` to register `ShmHelper`-allocated shared memory (host pool, dummy local buffer) with SPDK for NoF zero-copy transfers. Forces HugeTLB backing for those allocations, defaulting to 2MB hugepages when `MC_STORE_USE_HUGEPAGE` is unset. Must be set on BOTH the dummy and the real process (SPDK registration is per-process) |
 | `MC_STORE_MADV_HUGEPAGE` | unset (off) | Set `1` to back the RDMA client (local) buffer with transparent huge pages (`madvise(MADV_HUGEPAGE)`), like the RDMA global segment. Ignored when `MC_STORE_USE_HUGEPAGE` is set. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`) |
+| `MOONCAKE_OFFLOAD_STAGING_USE_HUGEPAGE` | unset (off) | Set `1` to also allocate the SSD offload staging buffer (`MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES`) from HugeTLB pages of `MC_STORE_HUGEPAGE_SIZE`, in addition to the global segment and the client buffer. Requires `MC_STORE_USE_HUGEPAGE` and is ignored with a warning without it. When the hugepage pool is too small, client setup fails instead of falling back to base pages. Accepts `1`/`true`/`yes`/`on` (or `0`/`false`/`no`/`off`). See the [SSD Offload guide](ssd/ssd-offload) for sizing and the mmap arena |
 
 Without `MC_STORE_USE_HUGEPAGE`, the RDMA global segment is an anonymous
 mapping advised with `madvise(MADV_HUGEPAGE)`, so it is backed by transparent

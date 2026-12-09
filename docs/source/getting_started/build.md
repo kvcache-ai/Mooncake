@@ -29,6 +29,16 @@ make -j
 sudo make install
 ```
 
+When the Go-based etcd wrapper or Kubernetes Lease backend is enabled, CMake
+prepares Go dependencies during configuration using copies of `go.mod` and
+`go.sum` in the build directory. CMake prefers Go on `PATH`, then checks the
+default installer location. Use `-DGO_EXECUTABLE=/path/to/go` to select a specific
+binary, or set `MOONCAKE_GO_INSTALL_PREFIX` for a custom installation prefix.
+Uncached modules or toolchains require network access. If you clear the Go
+module cache or switch Go versions, rerun CMake configuration before rebuilding
+so the Go wrapper build steps can use the prepared dependencies.
+Other optional Go components can still download during build.
+
 (build-with-hpe-slingshot-cxi)=
 ### Build with HPE Slingshot (CXI)
 
@@ -450,11 +460,42 @@ For the container to use the host's network resources, you need to add the `--de
 
 ```
 # In host
-sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source .
+sudo docker build -f docker/mooncake.Dockerfile -t mooncake:from-source \
+    --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" .
 sudo docker run --net=host --device=/dev/infiniband/uverbs0 --device=/dev/infiniband/rdma_cm --ulimit memlock=-1 -t -i mooncake:from-source /bin/bash
 # Run transfer engine in container
 cd /Mooncake-main/build/mooncake-transfer-engine/example
 ./transfer_engine_bench --device_name=ibp6s0 --metadata_server=10.1.101.3:2379 --mode=target --local_server_name=10.1.100.3
+```
+
+Both Docker build commands cache the verified YLT archive and pinned pybind11
+submodule before copying the source tree. The compilation stage runs without
+network access. `./docker/build-mooncake.sh` enables BuildKit, forwards proxy
+environment variables, reads the pybind11 commit from the checkout, and tags the
+image `mooncake:from-source` and `mooncake:<git short id>`. Direct `docker build`
+requires BuildKit (the default since Docker 23.0) and the pinned commit in
+`PYBIND11_COMMIT`, as shown above. Set `GH_MIRROR` when calling the helper or pass
+`--build-arg GH_MIRROR=...` directly to use a GitHub URL prefix for dependency
+downloads.
+Use Docker build arguments to override the Python or Torch version for both
+builder and runtime, or to change `MOONCAKE_WORK_DIR`, `MOONCAKE_DEPS_DIR` and
+`MOONCAKE_GO_INSTALL_PREFIX`.
+
+To include the optional KVCS low-level backend, pass `--build-arg WITH_KVCS=1` when building the image. The build installs `libkvcs-dev` from the signed KVCacheStore apt repository, and the runtime image installs the matching `libkvcs`. The build fails if the built wheel does not link `libkvcs`. The SDK packages are vendor binaries distributed under their own terms, not the Mooncake license.
+
+```bash
+sudo docker build -f docker/mooncake.Dockerfile --build-arg WITH_KVCS=1 \
+    --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" -t mooncake:kvcs .
+```
+
+`KVCS_VERSION` selects the exact apt package version installed in both stages. It defaults to `0.6.0`; the value must match a version published in the repository:
+
+```bash
+sudo docker build -f docker/mooncake.Dockerfile \
+  --build-arg WITH_KVCS=1 \
+  --build-arg KVCS_VERSION=<version> \
+  --build-arg "PYBIND11_COMMIT=$(git rev-parse HEAD:extern/pybind11)" \
+  -t mooncake:kvcs .
 ```
 
 For SGLang HiCache deployments inside Docker, reserve HugeTLB pages on the host before starting the container and pass the allocator settings through the container environment:
