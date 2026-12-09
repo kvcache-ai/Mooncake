@@ -36,6 +36,11 @@ JOB_LABELS = (
     ("xpu-integration-test", "Integration Test (XPU)"),
     ("ascend-test", "Integration Test (Ascend)"),
 )
+OPTIONAL_JOB_LABELS = (("hygon-test", "Integration Test (Hygon HCU)"),)
+ALL_JOB_LABELS = JOB_LABELS + OPTIONAL_JOB_LABELS
+FAILURE_STATES = frozenset(
+    {"failure", "timed_out", "startup_failure", "action_required"}
+)
 RESULT_BADGES = {
     "success": "✅ success",
     "failure": "❌ failure",
@@ -84,16 +89,95 @@ def _format_badge(result: str) -> str:
 
 
 def _ordered_jobs(needs: dict[str, dict]) -> list[tuple[str, str, str]]:
-    known = {key for key, _ in JOB_LABELS}
+    known = {key for key, _ in ALL_JOB_LABELS}
     rows = [
         (key, label, str(needs[key].get("result") or "unknown"))
-        for key, label in JOB_LABELS
+        for key, label in ALL_JOB_LABELS
         if key in needs
     ]
     for key in sorted(needs):
         if key not in IGNORED_NEED_KEYS and key not in known:
             rows.append((key, key, str(needs[key].get("result") or "unknown")))
     return rows
+
+
+def _merge_jobs_up_to_attempt(jobs: list[dict], attempt: int) -> list[dict]:
+    latest_by_name: dict[str, dict] = {}
+    for job in jobs:
+        job_attempt = int(job.get("run_attempt") or 1)
+        if job_attempt > attempt:
+            continue
+        name = str(job.get("name") or "")
+        prev = latest_by_name.get(name)
+        prev_attempt = int(prev.get("run_attempt") or 1) if prev else 0
+        if (
+            prev is None
+            or job_attempt > prev_attempt
+            or (
+                job_attempt == prev_attempt
+                and int(job.get("id") or 0) > int(prev.get("id") or 0)
+            )
+        ):
+            latest_by_name[name] = job
+    return list(latest_by_name.values())
+
+
+def _aggregate_job_states(states: list[str]) -> str:
+    if not states:
+        return "skipped"
+    if any(state in FAILURE_STATES for state in states):
+        return "failure"
+    if any(state == "cancelled" for state in states):
+        return "cancelled"
+    if all(state == "skipped" for state in states):
+        return "skipped"
+    non_skipped = [state for state in states if state != "skipped"]
+    if all(state == "success" for state in non_skipped):
+        return "success"
+    return next((state for state in non_skipped if state != "success"), "unknown")
+
+
+def build_needs_from_run_jobs(
+    api: GitHub,
+    *,
+    run_id: str,
+    attempt: int,
+    gate_result: str,
+    job_prefix: str = "e2e / ",
+) -> dict[str, dict]:
+    all_jobs: list[dict] = []
+    page = 1
+    while True:
+        payload = api.request(
+            "GET",
+            f"actions/runs/{run_id}/jobs?filter=all&per_page=100&page={page}",
+        )
+        batch = payload.get("jobs") or []
+        all_jobs.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+
+    merged = _merge_jobs_up_to_attempt(all_jobs, attempt)
+
+    def states_for(key: str) -> list[str]:
+        exact = f"{job_prefix}{key}"
+        nested = f"{exact} / "
+        return [
+            str(job.get("conclusion") or job.get("status") or "unknown")
+            for job in merged
+            if (name := str(job.get("name") or "")) == exact or name.startswith(nested)
+        ]
+
+    needs: dict[str, dict] = {
+        key: {"result": _aggregate_job_states(states_for(key))} for key, _ in JOB_LABELS
+    }
+    for key, _ in OPTIONAL_JOB_LABELS:
+        states = states_for(key)
+        if states and not all(state == "skipped" for state in states):
+            needs[key] = {"result": _aggregate_job_states(states)}
+    needs["e2e-gate"] = {"result": gate_result}
+    return needs
 
 
 def _parse_history_rows(body: str) -> list[str]:
@@ -169,8 +253,8 @@ def render_issue_body(
             "",
             "Scheduled runs execute at **10:00, 14:00, and 19:00 UTC+8** when "
             "`main` has no passing **E2E Gate** check run on its current commit "
-            "(00:00 UTC+8 is covered by **Nightly Build & Test**). Manual runs "
-            "via `workflow_dispatch` on `main` always run and report here.",
+            "(00:00 UTC+8 is covered by **Nightly Build & Test**). Manual full "
+            "runs via `workflow_dispatch` on `main` always run and report here.",
             "",
             "### Latest Run",
             "",
@@ -302,7 +386,6 @@ def publish_status(
 
 
 def main() -> int:
-    needs = json.loads(os.environ["NEEDS_JSON"])
     server_url = os.environ["GITHUB_SERVER_URL"].rstrip("/")
     repo = os.environ["GITHUB_REPOSITORY"]
     run_id = os.environ["GITHUB_RUN_ID"]
@@ -314,8 +397,20 @@ def main() -> int:
     if sha and not SHA_RE.fullmatch(sha):
         raise ValueError(f"Unexpected commit SHA: {sha!r}")
 
+    api = GitHub()
+    needs_raw = os.environ.get("NEEDS_JSON", "").strip()
+    if needs_raw:
+        needs = json.loads(needs_raw)
+    else:
+        needs = build_needs_from_run_jobs(
+            api,
+            run_id=run_id,
+            attempt=int(attempt),
+            gate_result=os.environ.get("GATE_RESULT", ""),
+        )
+
     number, summary = publish_status(
-        GitHub(),
+        api,
         needs=needs,
         event_name=os.environ.get("EVENT_NAME", "unknown"),
         sha=sha,

@@ -36,6 +36,7 @@ def load_script(name, path):
 
 WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/ci_xpu.yml").read_text())
 E2E_WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/e2e-ci.yml").read_text())
+E2E_REUSABLE = yaml.safe_load((ROOT / ".github/workflows/_e2e.yml").read_text())
 INTEGRATION = yaml.safe_load(
     (ROOT / ".github/workflows/integration-test-xpu.yml").read_text()
 )
@@ -380,17 +381,21 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
 
     def test_unified_trigger_and_matching_artifact_handoff(self):
-        jobs = E2E_WORKFLOW["jobs"]
-        event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
-        self.assertEqual(set(event), {"schedule", "workflow_dispatch"})
-        self.assertNotIn("xpu-authorize", jobs)
-        self.assertIn("workflow_dispatch", jobs["build-wheel-xpu"]["if"])
+        entry_event = E2E_WORKFLOW.get("on", E2E_WORKFLOW.get(True))
+        self.assertEqual(set(entry_event), {"schedule", "workflow_dispatch"})
         self.assertFalse(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
+        self.assertEqual(E2E_WORKFLOW["jobs"]["e2e"]["needs"], "prepare")
+        self.assertNotIn("permissions", E2E_WORKFLOW["jobs"]["e2e-gate"])
+        self.assertIn("always()", E2E_WORKFLOW["jobs"]["e2e-gate"]["if"])
+
+        jobs = E2E_REUSABLE["jobs"]
+        self.assertNotIn("xpu-authorize", jobs)
+        self.assertIn("inputs.xpu", jobs["build-wheel-xpu"]["if"])
         self.assertFalse((ROOT / ".github/workflows/xpu-core.yml").exists())
-        self.assertEqual(jobs["build-wheel-xpu"]["needs"], ["prepare"])
+        self.assertNotIn("needs", jobs["build-wheel-xpu"])
         self.assertEqual(
             jobs["build-wheel-xpu"]["with"]["checkout_ref"],
-            "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
+            "${{ inputs.checkout_sha }}",
         )
         self.assertEqual(
             jobs["xpu-integration-test"]["needs"],
@@ -398,7 +403,11 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
         self.assertEqual(
             jobs["xpu-integration-test"]["with"]["checkout_sha"],
-            "${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}",
+            "${{ inputs.checkout_sha }}",
+        )
+        self.assertEqual(
+            jobs["xpu-integration-test"]["with"]["run_model_tests"],
+            "${{ inputs.xpu_model }}",
         )
         for name in (
             "artifact_id",
@@ -439,8 +448,8 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         self.assertEqual(
             set(jobs["e2e-gate"]["needs"]),
             {
-                "prepare",
                 "ascend-test",
+                "hygon-test",
                 "build-wheel-cu13",
                 "build-wheel-rocm",
                 "integration-test",
@@ -472,16 +481,29 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         )
 
     def test_shared_gate_still_checks_other_platforms(self):
-        steps = E2E_WORKFLOW["jobs"]["e2e-gate"]["steps"]
+        steps = E2E_REUSABLE["jobs"]["e2e-gate"]["steps"]
         self.assertEqual(len(steps), 1)
         step = next(step for step in steps if step["name"] == "Check E2E results")
-        script = re.sub(r"\$\{\{.*?\}\}", "fixture", step["run"])
+        script = step["run"]
+        base_env = {
+            **os.environ,
+            "CHECKOUT_SHA": "a" * 40,
+            "PR_NUMBER": "",
+            "RUN_CUDA_CLASSIC": "false",
+            "RUN_CUDA_TENT": "false",
+            "RUN_STORE_RS": "false",
+            "RUN_ROCM": "true",
+            "RUN_ASCEND": "false",
+            "RUN_XPU": "true",
+            "RUN_XPU_MODEL": "false",
+            "RUN_HYGON": "false",
+        }
         for status in ("success", "failure", "cancelled", "skipped"):
             with self.subTest(status=status):
                 result = subprocess.run(
                     ["bash", "-ec", script],
                     env={
-                        **os.environ,
+                        **base_env,
                         "NEEDS_JSON": json.dumps(
                             {
                                 "rocm-integration-test": {"result": status},

@@ -144,6 +144,17 @@ jobs:
       run: python -m unittest discover -s scripts/ci/tests -v
       shell: bash
 
+    - name: Test workflow control script
+      id: workflow_control_tests
+      continue-on-error: true
+      uses: actions/github-script@v8
+      with:
+        script: |
+          const { execFileSync } = require('node:child_process');
+          execFileSync(process.execPath, ['--test', 'scripts/ci/tests/test_workflow_control.js'], {
+            stdio: 'inherit',
+          });
+
     - name: Run focused shell regression tests
       id: shell_regression_tests
       continue-on-error: true
@@ -195,6 +206,7 @@ jobs:
         RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
         RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
         CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
+        WORKFLOW_CONTROL_TESTS_OUTCOME: ${{ steps.workflow_control_tests.outcome }}
         SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
         ENGRAM_CONTRACTS_OUTCOME: ${{ steps.engram_contracts.outcome }}
         RESHARD_SDK_TESTS_OUTCOME: ${{ steps.reshard_sdk_tests.outcome }}
@@ -215,6 +227,7 @@ jobs:
         check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
         check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"
         check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
+        check_outcome "Test workflow control script" "${WORKFLOW_CONTROL_TESTS_OUTCOME}"
         check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
         check_outcome "Run CPU table, facade and range-plan contracts" "${ENGRAM_CONTRACTS_OUTCOME}"
         check_outcome "Run Reshard SDK CPU contracts" "${RESHARD_SDK_TESTS_OUTCOME}"
