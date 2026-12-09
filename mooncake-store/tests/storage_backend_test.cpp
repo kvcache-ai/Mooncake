@@ -4898,6 +4898,64 @@ TEST_F(StorageBackendTest,
 //-----------------------------------------------------------------------------
 
 TEST_F(StorageBackendTest,
+       OffsetAllocatorStorageBackend_Eviction_ProtectedVictimRotatesFifo) {
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.storage_backend_type = StorageBackendType::kOffsetAllocator;
+    config.total_size_limit = 18 * 1024;
+    config.total_keys_limit = 100;
+
+    OffsetAllocatorBackendConfig evict_cfg;
+    evict_cfg.eviction_policy = OffsetEvictionPolicy::FIFO;
+    evict_cfg.high_watermark_bytes = 16384;
+    evict_cfg.low_watermark_bytes = 15288;
+    evict_cfg.fallback_evict_batch = 1;
+
+    OffsetAllocatorStorageBackend storage_backend(config, evict_cfg);
+    ASSERT_TRUE(storage_backend.Init());
+
+    auto complete_handler = [](const std::vector<std::string>&,
+                               std::vector<StorageObjectMetadata>&) {
+        return ErrorCode::OK;
+    };
+    auto allow_all =
+        [](const std::vector<std::string>&) -> tl::expected<void, ErrorCode> {
+        return {};
+    };
+
+    std::string data(1000, 'z');
+    std::vector<std::unique_ptr<char[]>> buffers;
+    for (const auto& key : {"leased_a", "unleased_b", "unleased_c"}) {
+        auto batch = MakeSingleKeyBatch(key, data, buffers);
+        ASSERT_TRUE(
+            storage_backend.BatchOffload(batch, complete_handler, allow_all)
+                .has_value());
+    }
+
+    auto lease_guard_handler = [](const std::vector<std::string>& keys)
+        -> tl::expected<void, ErrorCode> {
+        for (const auto& key : keys) {
+            if (key == "leased_a") {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+        }
+        return {};
+    };
+
+    auto batch = MakeSingleKeyBatch("key_d", data, buffers);
+    auto offload_result = storage_backend.BatchOffload(batch, complete_handler,
+                                                       lease_guard_handler);
+    ASSERT_TRUE(offload_result.has_value());
+    EXPECT_TRUE(storage_backend.IsExist("leased_a").value_or(false));
+    EXPECT_FALSE(storage_backend.IsExist("unleased_b").value_or(true));
+    EXPECT_TRUE(storage_backend.IsExist("unleased_c").value_or(false));
+    EXPECT_TRUE(storage_backend.IsExist("key_d").value_or(false));
+}
+
+//-----------------------------------------------------------------------------
+
+TEST_F(StorageBackendTest,
        OffsetAllocatorStorageBackend_Eviction_PostLoopFlush) {
     // The last key in a batch may trigger eviction but fail allocate.
     // The evicted keys must still be flushed to the handler before return.

@@ -5979,10 +5979,15 @@ void OffsetAllocatorStorageBackend::EvictToMakeRoom(
 //-----------------------------------------------------------------------------
 
 void OffsetAllocatorStorageBackend::RestorePreparedEviction(
-    PendingEviction&& pending) {
+    PendingEviction&& pending, bool rotate_fifo) {
     MutexLocker ev(&eviction_mutex_);
 
     for (auto& [key, entry] : pending.objects) {
+        if (rotate_fifo) {
+            entry.fifo_seq =
+                insert_seq_.fetch_add(1, std::memory_order_relaxed);
+            metadata_dirty_.store(true, std::memory_order_relaxed);
+        }
         const uint32_t restored_size = entry.total_size;
         const uint64_t restored_seq = entry.fifo_seq;
         auto& shard = shards_[ShardForKey(key)];
@@ -6019,17 +6024,15 @@ void OffsetAllocatorStorageBackend::RecordEvictionTombstones(
     metadata_dirty_.store(true, std::memory_order_relaxed);
 }
 
-tl::expected<void, ErrorCode>
+tl::expected<OffsetAllocatorStorageBackend::EvictionCommitResult, ErrorCode>
 OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
     const EvictionHandler& eviction_handler, PendingEviction& pending) {
-    if (pending.objects.empty()) return {};
+    if (pending.objects.empty()) return EvictionCommitResult{};
     if (!eviction_handler) {
-        // No master to notify: dropping the handles commits the eviction
-        // locally, so the keys still need tombstones to stay dead across
-        // a restart.
+        const size_t committed_count = pending.objects.size();
         RecordEvictionTombstones(pending);
         pending.objects.clear();
-        return {};
+        return EvictionCommitResult{committed_count, 0};
     }
 
     std::vector<std::string> evicted_keys;
@@ -6041,17 +6044,49 @@ OffsetAllocatorStorageBackend::NotifyAndCommitPreparedEviction(
     auto notify_result = eviction_handler(evicted_keys);
     if (!notify_result) {
         const ErrorCode error = notify_result.error();
-        RestorePreparedEviction(std::move(pending));
-        return tl::make_unexpected(error);
+        if (error != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+            RestorePreparedEviction(std::move(pending), /*rotate_fifo=*/false);
+            return tl::make_unexpected(error);
+        }
+        if (pending.objects.size() == 1) {
+            RestorePreparedEviction(std::move(pending), /*rotate_fifo=*/true);
+            return EvictionCommitResult{0, 1};
+        }
+
+        std::vector<bool> keep_local(pending.objects.size(), false);
+        for (size_t i = 0; i < pending.objects.size(); ++i) {
+            auto per_key = eviction_handler({pending.objects[i].first});
+            if (!per_key) {
+                if (per_key.error() !=
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                    RestorePreparedEviction(std::move(pending),
+                                            /*rotate_fifo=*/false);
+                    return tl::make_unexpected(per_key.error());
+                }
+                keep_local[i] = true;
+            }
+        }
+
+        PendingEviction approved, retained;
+        for (size_t i = 0; i < pending.objects.size(); ++i) {
+            (keep_local[i] ? retained : approved)
+                .objects.push_back(std::move(pending.objects[i]));
+        }
+        pending.objects.clear();
+
+        EvictionCommitResult stats{approved.objects.size(),
+                                   retained.objects.size()};
+        if (!approved.objects.empty()) RecordEvictionTombstones(approved);
+        if (!retained.objects.empty()) {
+            RestorePreparedEviction(std::move(retained), /*rotate_fifo=*/true);
+        }
+        return stats;
     }
 
-    // The master accepted the removal: the eviction is now final, so
-    // record the tombstones before dropping the handles.
+    const size_t committed_count = pending.objects.size();
     RecordEvictionTombstones(pending);
-    // Dropping the final metadata references commits the eviction and makes
-    // unpinned extents available to the allocator.
     pending.objects.clear();
-    return {};
+    return EvictionCommitResult{committed_count, 0};
 }
 
 //-----------------------------------------------------------------------------
@@ -6269,32 +6304,46 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
         }
         header.WriteTo(hdr_buf);
 
-        // ---- (A) Proactive eviction (watermark-driven) ----
-        if (eviction_on) {
-            int64_t cur_size = total_size_.load(std::memory_order_relaxed);
-            int64_t cur_keys = total_keys_.load(std::memory_order_relaxed);
-            bool over_bytes = (cur_size + static_cast<int64_t>(record_size) >
-                               high_watermark_bytes_);
-            bool over_keys = (cur_keys > high_watermark_keys_);
-            if (over_bytes || over_keys) {
-                size_t min_v = over_keys ? cfg_.fallback_evict_batch : 0;
-                EvictToMakeRoom(static_cast<int64_t>(record_size), min_v,
-                                batch_keys, pending_eviction);
-            }
-        }
+        const size_t max_rotations = static_cast<size_t>(
+            std::max<int64_t>(0, total_keys_.load(std::memory_order_relaxed)));
+        size_t rotated_so_far = 0;
 
-        // ---- (B) Notify master of evicted keys BEFORE allocating ----
+        // ---- (A) Proactive eviction (watermark-driven) & (B) Notify master
+        // BEFORE allocating ----
         // Layer-1 (byte safety): BatchLoad pins extents via shared_ptr,
         // so the allocator cannot re-issue a still-read offset.  Layer-2
         // (master metadata): the master must be told the key's local-disk
         // replica is gone before we reuse its space for a new key.
-        // Persistence tombstones for the victims are recorded inside
-        // NotifyAndCommitPreparedEviction once the notification succeeds.
-        if (eviction_on && !pending_eviction.objects.empty()) {
-            auto notify_result = NotifyAndCommitPreparedEviction(
-                eviction_handler, pending_eviction);
-            if (!notify_result) {
-                return tl::make_unexpected(notify_result.error());
+        // Protected victims (active read lease / managed weight group) are
+        // rotated behind ordinary FIFO entries so eviction can reach unleased
+        // keys behind a protected prefix.
+        if (eviction_on) {
+            size_t proactive_evicted = 0;
+            while (proactive_evicted < cfg_.max_evict_per_offload) {
+                int64_t cur_size = total_size_.load(std::memory_order_relaxed);
+                int64_t cur_keys = total_keys_.load(std::memory_order_relaxed);
+                bool over_bytes =
+                    (cur_size + static_cast<int64_t>(record_size) >
+                     high_watermark_bytes_);
+                bool over_keys = (cur_keys > high_watermark_keys_);
+                if (!over_bytes && !over_keys) break;
+
+                size_t min_v = over_keys ? cfg_.fallback_evict_batch : 0;
+                EvictToMakeRoom(static_cast<int64_t>(record_size), min_v,
+                                batch_keys, pending_eviction);
+                if (pending_eviction.objects.empty()) break;
+                proactive_evicted += pending_eviction.objects.size();
+
+                auto notify_result = NotifyAndCommitPreparedEviction(
+                    eviction_handler, pending_eviction);
+                if (!notify_result) {
+                    return tl::make_unexpected(notify_result.error());
+                }
+                rotated_so_far += notify_result->rotated;
+                if (notify_result->rotated == 0 ||
+                    rotated_so_far >= max_rotations) {
+                    break;
+                }
             }
         }
 
@@ -6316,6 +6365,7 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                 size_t evicted_this_turn = pending_eviction.objects.size();
                 fallback_total_evicted += evicted_this_turn;
 
+                EvictionCommitResult commit_stats{};
                 // Notify master of fallback victims before retrying.
                 if (!pending_eviction.objects.empty()) {
                     auto notify_result = NotifyAndCommitPreparedEviction(
@@ -6323,11 +6373,17 @@ OffsetAllocatorStorageBackend::BatchOffloadImpl(
                     if (!notify_result) {
                         return tl::make_unexpected(notify_result.error());
                     }
+                    commit_stats = *notify_result;
+                    rotated_so_far += commit_stats.rotated;
                 }
 
                 uint64_t now_largest =
                     allocator_->get_metrics().largest_free_region_;
                 if (evicted_this_turn == 0) break;  // no victims at all
+                if (commit_stats.committed == 0 && commit_stats.rotated > 0) {
+                    if (rotated_so_far >= max_rotations) break;
+                    continue;
+                }
                 // Stop if the largest free region did not grow at all.
                 // Using `prev_largest` (rather than `prev_largest +
                 // record_size / 2`) allows gradual coalescence when

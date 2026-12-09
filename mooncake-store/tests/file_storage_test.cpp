@@ -2096,7 +2096,7 @@ class FileStorageTest : public ::testing::Test {
                   static_cast<int64_t>(expected_keys.size()));
 
         for (const auto& key : expected_keys) {
-            auto query_result = fileStorage.client_->Query(key);
+            auto query_result = fileStorage.client_->QueryReadOnly(key);
             ASSERT_TRUE(query_result.has_value());
             bool has_local_disk_replica = false;
             for (const auto& replica : query_result->replicas) {
@@ -2113,7 +2113,7 @@ class FileStorageTest : public ::testing::Test {
             ASSERT_TRUE(exists.has_value());
             EXPECT_FALSE(exists.value());
 
-            auto query_result = fileStorage.client_->Query(key);
+            auto query_result = fileStorage.client_->QueryReadOnly(key);
             ASSERT_FALSE(query_result.has_value());
             EXPECT_EQ(query_result.error(), ErrorCode::OBJECT_NOT_FOUND);
         }
@@ -3485,7 +3485,7 @@ TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
     ASSERT_TRUE(client.value()->NotifyOffloadSuccess(tasks, metadatas));
 
     for (const auto& task : tasks) {
-        auto before = client.value()->BatchQuery({key}, task.tenant_id);
+        auto before = client.value()->BatchQueryReadOnly({key}, task.tenant_id);
         ASSERT_EQ(before.size(), 1);
         ASSERT_TRUE(before[0].has_value());
         bool has_local_disk_replica = false;
@@ -3501,7 +3501,7 @@ TEST_F(FileStorageTest, NotifyEvictedDiskReplicasUsesTenantScopedKeys) {
     ASSERT_TRUE(notify_result.has_value());
 
     for (const auto& task : tasks) {
-        auto after = client.value()->BatchQuery({key}, task.tenant_id);
+        auto after = client.value()->BatchQueryReadOnly({key}, task.tenant_id);
         ASSERT_EQ(after.size(), 1);
         ASSERT_FALSE(after[0].has_value());
         EXPECT_EQ(after[0].error(), ErrorCode::OBJECT_NOT_FOUND);
