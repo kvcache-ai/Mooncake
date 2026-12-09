@@ -45,6 +45,9 @@
 #include "transport/transport.h"
 
 #include "cuda_alike.h"
+#ifdef USE_HIP
+#include "transport/hip_gem_lookup.h"
+#endif
 
 #if defined(USE_ASCEND) || defined(USE_ASCEND_DIRECT) || \
     defined(USE_ASCEND_HETEROGENEOUS) || defined(USE_UBSHMEM)
@@ -481,6 +484,16 @@ int TcpTransport::registerLocalMemory(void* addr, size_t length,
                                       bool remote_accessible,
                                       bool update_metadata) {
     (void)remote_accessible;
+#ifdef USE_HIP
+    // Find hip_gem_allocator.so once here, so that the per-transfer device
+    // lookups (getCudaDeviceId) see a GEM buffer's own device instead of the
+    // device 0 HIP reports for imported memory. Nothing else finds it in a
+    // TCP-only engine.
+    {
+        HipGemBuffer gem;
+        (void)lookupHipGemBuffer(addr, gem, false);
+    }
+#endif
     BufferDesc buffer_desc;
     buffer_desc.name = local_server_name_;
     buffer_desc.addr = (uint64_t)addr;
