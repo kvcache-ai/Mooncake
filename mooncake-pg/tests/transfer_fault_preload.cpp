@@ -67,6 +67,15 @@ constexpr size_t kAdmissionReadBytes = kReadCountsBytes + 2 * sizeof(uint64_t);
 std::atomic<uint64_t> count_read_count{0};
 std::atomic<uint64_t> admission_read_count{0};
 
+// While reject_period is set, submitTransfer fails for every reject_period-th
+// batch of writes. The engine creates no task for it or, with
+// reject_after_tasks, takes it and reports its requests FAILED, as when a
+// transport fails a whole submission.
+std::atomic<int> reject_period{0};
+std::atomic<bool> reject_after_tasks{false};
+std::atomic<uint64_t> write_batch_count{0};
+std::set<mooncake::BatchID> rejected_batches;
+
 constexpr char kGetTransferStatusSymbol[] =
     "_ZN8mooncake14TransferEngine17getTransferStatusEmmRNS_"
     "9Transport14TransferStatusE";
@@ -141,6 +150,24 @@ Status TransferEngine::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
     auto real = findRealSubmitTransfer();
     if (!real) std::abort();
+    {
+        std::lock_guard<std::mutex> lock(mapping_mutex);
+        rejected_batches.erase(batch_id);
+    }
+    const int period = reject_period.load(std::memory_order_acquire);
+    if (period > 0 && !entries.empty() &&
+        entries[0].opcode == TransferRequest::WRITE &&
+        write_batch_count.fetch_add(1, std::memory_order_relaxed) % period ==
+            0) {
+        injected_failure_count.fetch_add(1, std::memory_order_relaxed);
+        if (reject_after_tasks.load(std::memory_order_acquire) &&
+            real(this, batch_id, entries).ok()) {
+            std::lock_guard<std::mutex> lock(mapping_mutex);
+            rejected_batches.insert(batch_id);
+        }
+        // The engine's own error for a batch that it cannot take.
+        return real(this, INVALID_BATCH_ID, entries);
+    }
     auto result = real(this, batch_id, entries);
     if (result.ok()) {
         std::vector<GlobalRank> target_ranks(entries.size(),
@@ -195,6 +222,10 @@ Status TransferEngine::getTransferStatus(BatchID batch_id, size_t task_id,
     auto result = real(this, batch_id, task_id, status);
     if (result.ok() && status.s == TransferStatusEnum::COMPLETED) {
         std::lock_guard<std::mutex> lock(mapping_mutex);
+        if (rejected_batches.contains(batch_id)) {
+            status.s = TransferStatusEnum::FAILED;
+            return result;
+        }
         auto held = held_flag_batches.find(batch_id);
         if (held != held_flag_batches.end() &&
             std::chrono::steady_clock::now() < held->second) {
@@ -248,6 +279,11 @@ extern "C" void mooncakePgTestResetFailureCount() {
 
 extern "C" void mooncakePgTestDelayFlagCompletion(int64_t delay_us) {
     flag_completion_delay_us.store(delay_us, std::memory_order_release);
+}
+
+extern "C" void mooncakePgTestRejectWrites(int period, int after_tasks) {
+    reject_after_tasks.store(after_tasks != 0, std::memory_order_release);
+    reject_period.store(period, std::memory_order_release);
 }
 
 extern "C" uint64_t mooncakePgTestGetFailureCount() {
