@@ -897,14 +897,23 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 
     if (dfs_config.UsesKvcs()) {
         use_kvcs_ = true;
-        auto target = LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
-        if (!target) {
-            LOG(ERROR) << "Failed to load KVCS target capacity source";
-            enable_dfs_ = false;
-            use_kvcs_ = false;
-            return;
+        tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
+            provider = tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+        if (dfs_config.UsesKvcsStandard()) {
+            // Standard mode has no local mountpoint; capacity is accounted per
+            // provider namespace.
+            provider = CreateKvcsStandardCapacityProvider();
+        } else {
+            auto target =
+                LoadKvcsEfcTarget(dfs_config.object_storage_config_path);
+            if (!target) {
+                LOG(ERROR) << "Failed to load KVCS target capacity source";
+                enable_dfs_ = false;
+                use_kvcs_ = false;
+                return;
+            }
+            provider = CreateKvcsCapacityProvider(*target);
         }
-        auto provider = CreateKvcsCapacityProvider(*target);
         if (!provider) {
             if (provider.error() == ErrorCode::NOT_SUPPORTED) {
                 LOG(WARNING) << "KVCS SDK is unavailable; capacity refresh "

@@ -18,6 +18,9 @@ class KvcsCapacityProvider {
    public:
     KvcsCapacityProvider(uint32_t mountpoint_index, std::string mountpoint_id,
                          std::unique_ptr<KvcsDriver> driver);
+    // Standard mode accounts capacity per namespace, so there is no mountpoint
+    // to select; `mountpoint_index_ == 0` selects that path.
+    explicit KvcsCapacityProvider(std::unique_ptr<KvcsDriver> driver);
     ~KvcsCapacityProvider();
 
     tl::expected<DfsUsageSnapshot, ErrorCode> GetCapacity();
@@ -31,5 +34,8 @@ class KvcsCapacityProvider {
 
 tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
 CreateKvcsCapacityProvider(const KvcsEfcTarget& target);
+
+tl::expected<std::unique_ptr<KvcsCapacityProvider>, ErrorCode>
+CreateKvcsStandardCapacityProvider();
 
 }  // namespace mooncake

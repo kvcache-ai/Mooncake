@@ -53,6 +53,14 @@ struct KvcsMountpointStat {
     uint64_t total_bytes = 0;
     uint64_t used_bytes = 0;
 };
+// Standard mode has no mountpoint to describe: the provider control plane
+// accounts a namespace (logical bytes) or, for a namespace without a space
+// limit, the disk pool it spans (physical bytes). Both fields come from the
+// same source so they stay comparable.
+struct KvcsNamespaceUsage {
+    uint64_t capacity_bytes = 0;
+    uint64_t used_bytes = 0;
+};
 
 /**
  * The SDK-facing boundary used by the KVCS backend.
@@ -79,6 +87,9 @@ class KvcsDriver {
 
     virtual tl::expected<std::vector<KvcsMountpointStat>, ErrorCode>
     GetMountpointStats() {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual tl::expected<KvcsNamespaceUsage, ErrorCode> GetNamespaceUsage() {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
 

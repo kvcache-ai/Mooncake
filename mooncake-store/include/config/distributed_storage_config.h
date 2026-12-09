@@ -26,9 +26,14 @@ struct DistributedStorageConfig {
 
     bool UsesObjectStorage() const {
         return fs_adapter_type == "oss" || fs_adapter_type == "s3" ||
-               fs_adapter_type == "kvcs-lowlevel";
+               UsesKvcs();
     }
-    bool UsesKvcs() const { return fs_adapter_type == "kvcs-lowlevel"; }
+    // Standard resolves replicas through the provider control plane, so it can
+    // reach disk pools that are not mounted on this node. Low Level only reads
+    // the node-local mountpoint.
+    bool UsesKvcsStandard() const { return fs_adapter_type == "kvcs-standard"; }
+    bool UsesKvcsLowLevel() const { return fs_adapter_type == "kvcs-lowlevel"; }
+    bool UsesKvcs() const { return UsesKvcsStandard() || UsesKvcsLowLevel(); }
 
     bool Validate() const;
     bool ValidateForAllocator() const;

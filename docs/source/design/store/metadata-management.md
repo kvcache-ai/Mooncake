@@ -74,7 +74,7 @@ location variant determined by the storage tier.
 | `NOF_SSD` | `AllocatedBuffer::Descriptor` in `NoFDescriptor` | A mounted NVMe-oF segment |
 | `DISK` | `{file_path, object_size}` | A file under the configured shared filesystem root, with a path derived by `ResolvePathFromKey` |
 | `LOCAL_DISK` | `{client_id, object_size, transport_endpoint}` | A client-owned offload backend accessed through its owner |
-| `DFS` | `DistributedFSDescriptor{file_path, offset, object_size, aligned_size, shard_idx}` | A shared filesystem range, or an object in KVCS when using the `kvcs-lowlevel` adapter |
+| `DFS` | `DistributedFSDescriptor{file_path, offset, object_size, aligned_size, shard_idx}` | A shared filesystem range, or an object in KVCS when using the `kvcs-lowlevel` or `kvcs-standard` adapter |
 
 The Master returns replicas that are `COMPLETE`, available, and ready to serve
 after any required remount.

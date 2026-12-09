@@ -1,21 +1,57 @@
-# KVCacheStore Low Level backend
+# KVCacheStore backend
 
-Select this backend with `MOONCAKE_DFS_FS_ADAPTER=kvcs-lowlevel`. Mooncake
-Master remains the sole authority for object existence, size, replica identity,
-and commit state. Clients read the COMPLETE DFS replica returned by Master and
-then access KVCS through the node-local EFC. Mooncake does not query KVCS to
-reconstruct metadata and does not keep a second client-side metadata cache.
+Mooncake Master remains the sole authority for object existence, size, replica
+identity, and commit state. Clients read the COMPLETE DFS replica returned by
+Master and then access KVCS. Mooncake does not query KVCS to reconstruct
+metadata and does not keep a second client-side metadata cache.
 
 The data path reuses the existing DFS `BatchWrite` and `BatchRead` entry points
 and the shared `ObjectStorageAdapter` contract. EFC is deployed independently;
 Mooncake neither starts it nor infers enablement from the socket.
 
+Two provider modes are available. They share the adapter, the Master state
+machine, and the error mapping; only the SDK entry points and the capacity
+source differ.
+
+| `MOONCAKE_DFS_FS_ADAPTER` | Mode | Resolves | Use it when |
+| --- | --- | --- | --- |
+| `kvcs-lowlevel` | Low Level | this node's EFC mountpoint | every client mounts the pool it reads |
+| `kvcs-standard` | Standard | the provider control plane | clients must read disk pools mounted on other nodes |
+
+`MOONCAKE_KVCS_MODE=standard` and `MOONCAKE_KVCS_MODE=low-level` are accepted
+as aliases for the two adapter names and take precedence over
+`MOONCAKE_DFS_FS_ADAPTER`; existing deployments that only set the mode keep
+working.
+
+## Standard mode
+
+Standard mode exists because a disk pool is not mounted on every host that
+wants to read it. The node-local path can only serve the mountpoint of the
+machine it runs on, which covers one client topology; a shared pool needs the
+provider control plane.
+
+The driver creates one control-plane client from `kvcs_client_config_t`, so it
+needs the Redis endpoints of the provider in addition to the EFC socket. It
+never passes a replica location hint: every read, write, and delete is
+unhinted, which lets the SDK resolve the replica, choose a healthy copy, and
+fall back to a remote node. In provider terms this covers both placements, a
+disk-pool replica addressed as `ip:port` and a kvcachestore replica addressed
+as `kv://<mountpoint_id>`; Mooncake does not distinguish them because it never
+sees the address.
+
+Reads are still one round trip per batch: the driver does not issue a query
+before a read, and there is no client-side location cache to keep coherent.
+The value goes straight into the caller's buffer through
+`kvcs_batch_get_into`, with no intermediate copy.
+
 ## Initial scope
 
-The initial implementation supports one configured KVCS target and one KVCS
-value per Mooncake object. Mooncake treats that target as one DFS replica and
-does not inspect its internal topology or replication. Multiple targets are
-rejected during initialization.
+The implementation supports one KVCS value per Mooncake object, written as a
+single unsharded provider value. Mooncake treats the backend as one DFS
+replica and does not inspect the provider's internal topology or replication.
+Low Level binds to exactly one configured mountpoint and rejects multiple
+targets during initialization; Standard addresses one provider namespace
+instead and needs no mountpoint configuration.
 
 The value must be nonempty and no larger than
 `MOONCAKE_KVCS_MAX_VALUE_SIZE` (4 MiB by default). Oversize values are rejected
@@ -31,8 +67,8 @@ Remove and BatchRemove first use the existing Master metadata removal, then
 delete only the keys whose metadata removal succeeded. A provider delete error
 is returned but does not recreate Master metadata, so an unreachable provider
 value can remain until a later write pre-deletes the same key or KVCS reclaims
-it. RemoveByRegex and RemoveAll return `NOT_SUPPORTED` because the Low Level
-interface does not provide the required listing and conditional bulk-delete
+it. RemoveByRegex and RemoveAll return `NOT_SUPPORTED` because neither
+provider interface provides the required listing and conditional bulk-delete
 contract.
 
 Reads use the object size stored in Master metadata and reject a shorter or
@@ -44,14 +80,47 @@ index.
 
 The SDK is optional at build time. Without it, other storage backends still
 build and explicit KVCS initialization returns `NOT_SUPPORTED`. KVCS-enabled
-builds require SDK 0.6.0 or newer because capacity management uses the Low
-Level `kvcs_ll_mp_stat` API introduced in 0.6.0. CMake enforces this minimum
-through `pkg-config`.
+builds require SDK 0.6.0 or newer: Low Level capacity management uses the
+`kvcs_ll_mp_stat` API introduced in 0.6.0, and Standard uses the control-plane
+client of the same release. CMake enforces this minimum through `pkg-config`.
 
 ## Configuration
 
-The target comes from `MOONCAKE_KVCS_EFC_CONFIG` when set. The YAML file must
-contain exactly one entry:
+Both modes read the same value, key, and timeout settings. A value of `0` for
+the worker pools and the batch chunk leaves the SDK default in place.
+
+| Setting | Low Level default | Standard default |
+| --- | --- | --- |
+| `MOONCAKE_KVCS_EFC_CONFIG` | unset | ignored |
+| `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` | same |
+| `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB | 4 MiB |
+| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes | 256 bytes |
+| `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 | 0 (SDK default) |
+| `MOONCAKE_KVCS_GET_WORKERS` | 32 | 0 (SDK default) |
+| `MOONCAKE_KVCS_SET_WORKERS` | 4 | 0 (SDK default) |
+| `MOONCAKE_KVCS_SIMPLE_WORKERS` | 8 | 0 (SDK default) |
+| `MOONCAKE_KVCS_READ_WINDOW` | 8 | ignored |
+| `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 ms | 30000 ms |
+| `MOONCAKE_KVCS_SYNC_WRITE` | false | false |
+
+Standard mode additionally requires the control plane. Without endpoints,
+initialization fails with `INVALID_PARAMS` instead of silently falling back to
+the node-local path, because the whole point of the mode is to read pools that
+this node does not mount.
+
+| Setting | Default | Required |
+| --- | --- | --- |
+| `MOONCAKE_KVCS_REDIS_ENDPOINTS` | unset | yes; comma-separated list |
+| `MOONCAKE_KVCS_REDIS_PASSWORD` | unset | no |
+| `MOONCAKE_KVCS_REDIS_POOL_SIZE` | 0 (SDK default 16) | no |
+| `MOONCAKE_KVCS_NAMESPACE` | `mooncake` | no |
+
+The namespace is created on first use if it does not exist, with no space
+limit. Standard mode ignores `MOONCAKE_KVCS_EFC_CONFIG` and
+`KVCS_MOUNTPOINTS_JSON`.
+
+Low Level selects its target from `MOONCAKE_KVCS_EFC_CONFIG` when set. The YAML
+file must contain exactly one entry:
 
 ```yaml
 mountpoints:
@@ -63,20 +132,6 @@ Otherwise Mooncake uses the single target in `KVCS_MOUNTPOINTS_JSON`; when that
 deployment variable is absent, the defaults are index `1` and mountpoint ID
 `kvcachestore-default`.
 
-| Setting | Default |
-| --- | --- |
-| `MOONCAKE_KVCS_EFC_CONFIG` | unset |
-| `MOONCAKE_KVCS_EFC_SOCKET` | `/var/run/kvcs/efc-grpc.sock` |
-| `MOONCAKE_KVCS_MAX_VALUE_SIZE` | 4 MiB |
-| `MOONCAKE_KVCS_MAX_KEY_SIZE` | 256 bytes |
-| `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` | 8 |
-| `MOONCAKE_KVCS_GET_WORKERS` | 32 |
-| `MOONCAKE_KVCS_SET_WORKERS` | 4 |
-| `MOONCAKE_KVCS_SIMPLE_WORKERS` | 8 |
-| `MOONCAKE_KVCS_READ_WINDOW` | 8 |
-| `MOONCAKE_KVCS_OPERATION_TIMEOUT_MS` | 30000 ms |
-| `MOONCAKE_KVCS_SYNC_WRITE` | false |
-
 By default puts only reach KVCS through the offload pipeline (DRAM
 eviction): they follow the caller's `dfs_replica_num` (default zero), which
 lowers put latency but leaves a durability window until the offload
@@ -85,14 +140,14 @@ forcing a DFS replica on every put so the data is on KVCS before Put
 returns; a caller that explicitly requests DFS replicas still writes them
 synchronously in either mode.
 
-The three worker settings size pools inside the KVCS low-level SDK client
+The three Low Level worker settings size pools inside the KVCS low-level SDK client
 (EFC), not DFS and not the Mooncake store server: GET dispatches read ring
 I/O, SET dispatches write ring I/O, and SIMPLE runs existence and layout
 queries. The SDK itself defaults to 4/4/2; Mooncake overrides them, because
 the generated config always carries a value and leaving it at one serializes
 a client the SDK expects to overlap four reads on.
 
-The Mooncake adapter that owns the client keeps a read window apart from
+The Low Level adapter that owns the client keeps a read window apart from
 those workers, set by `MOONCAKE_KVCS_READ_WINDOW`: it dispatches that many
 sub-batches at a time, and each SDK call carries at most
 `MOONCAKE_KVCS_MAX_KEYS_PER_BATCH` keys. The two layers therefore have two
@@ -137,22 +192,34 @@ lifetime requirements.
 
 ## Capacity source
 
-Master calls the KVCS SDK 0.6.0+ `kvcs_ll_mp_stat` API and selects the entry
-whose `index` and `id` match the configured target. Its `used_bytes` and
-`total_bytes` are published through the existing `DfsUsageSnapshot`. DFS
-remains the single place for watermark configuration, metrics, scheduling, and
-eviction decisions; KVCS does not introduce a second capacity model.
+In Low Level mode Master calls the KVCS SDK 0.6.0+ `kvcs_ll_mp_stat` API and
+selects the entry whose `index` and `id` match the configured target.
 
-`kvcs_ll_mp_stat` is a synchronous, uncached EFC control-plane RPC. Mooncake
-therefore calls it only from the existing periodic capacity refresh worker,
+Standard mode has no mountpoint to describe, so Master calls
+`kvcs_get_namespace`. A namespace with a positive `space_limit` reports that
+limit as capacity and `space_used` as usage, both logical bytes. A namespace
+without a space limit only accounts physical bytes, so Mooncake falls back to
+`kvcs_get_nodes` and sums the reported node capacity and usage; both numbers
+then describe the same pool. Give the namespace a space limit when Mooncake
+should evict against logical bytes: an unlimited namespace can report pool
+usage that includes other tenants, and its usage can lag writes.
+
+Either way the numbers are published through the existing `DfsUsageSnapshot`.
+DFS remains the single place for watermark configuration, metrics, scheduling,
+and eviction decisions; KVCS does not introduce a second capacity model.
+
+Both capacity calls are synchronous, uncached control-plane RPCs. Mooncake
+therefore calls them only from the existing periodic capacity refresh worker,
 not from the read or write path. A missing or duplicate target, an SDK/RPC
-error, `total_bytes == 0`, or `used_bytes > total_bytes` makes capacity unknown.
+error, a zero capacity, or usage above capacity makes capacity unknown. The
+Standard node listing is capped at 1024 entries and logs a warning if it hits
+that cap, since the provider truncates silently.
 The last successful value is cleared so stale capacity cannot drive a later
 decision. When usage exceeds `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK`, Master
 uses the existing eviction index and its lease, pin, and managed-weight checks
 to remove eligible KVCS DFS metadata until the logical bytes selected cover
 the distance to `MOONCAKE_DFS_EVICTION_LOW_WATERMARK`. It then deletes those
-logical keys through the same KVCS Low Level driver and commits the metadata
+logical keys through the same KVCS driver and commits the metadata
 change under the same key lock, so a concurrent Put/Upsert cannot publish a
 replacement between them. A failed provider delete leaves metadata unchanged
 for the next refresh to retry. A later capacity refresh confirms the physical

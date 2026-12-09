@@ -52,8 +52,9 @@ void RunKvcsBatch(const std::vector<size_t>& request_indices,
 
 }  // namespace
 
-KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(std::string efc_config_path)
-    : efc_config_path_(std::move(efc_config_path)) {}
+KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(std::string efc_config_path,
+                                                   KvcsAdapterMode mode)
+    : efc_config_path_(std::move(efc_config_path)), mode_(mode) {}
 
 KvcsObjectStorageAdapter::KvcsObjectStorageAdapter(
     std::unique_ptr<KvcsDriver> driver)
@@ -73,16 +74,25 @@ tl::expected<ObjectKey, ErrorCode> KvcsObjectStorageAdapter::EncodeKey(
 
 tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
     if (initialized_) return {};
-    uint32_t mountpoint_index = 1;
-    std::string mountpoint_id = "injected";
+    std::string target = "injected";
     if (!driver_) {
-        auto target = LoadKvcsEfcTarget(efc_config_path_);
-        if (!target) return tl::make_unexpected(target.error());
-        auto driver = CreateKvcsLowLevelDriver(target->mountpoint_index);
-        if (!driver) return tl::make_unexpected(driver.error());
-        mountpoint_id = std::move(target->mountpoint_id);
-        mountpoint_index = target->mountpoint_index;
-        driver_ = std::move(*driver);
+        if (mode_ == KvcsAdapterMode::kStandard) {
+            // Standard addresses a provider namespace, so there is no local
+            // mountpoint to resolve and no EFC target configuration to read.
+            auto driver = CreateKvcsStandardDriver();
+            if (!driver) return tl::make_unexpected(driver.error());
+            driver_ = std::move(*driver);
+        } else {
+            auto mountpoint = LoadKvcsEfcTarget(efc_config_path_);
+            if (!mountpoint) return tl::make_unexpected(mountpoint.error());
+            auto driver =
+                CreateKvcsLowLevelDriver(mountpoint->mountpoint_index);
+            if (!driver) return tl::make_unexpected(driver.error());
+            target = "mountpoint_id=" + mountpoint->mountpoint_id +
+                     ", mountpoint_index=" +
+                     std::to_string(mountpoint->mountpoint_index);
+            driver_ = std::move(*driver);
+        }
     }
     if (!driver_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
 
@@ -98,8 +108,10 @@ tl::expected<void, ErrorCode> KvcsObjectStorageAdapter::Init() {
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     initialized_ = true;
-    LOG(INFO) << "KVCS Low Level mountpoint_id=" << mountpoint_id
-              << ", mountpoint_index=" << mountpoint_index;
+    LOG(INFO) << "KVCS "
+              << (mode_ == KvcsAdapterMode::kStandard ? "Standard"
+                                                      : "Low Level")
+              << " target " << target;
     return {};
 }
 

@@ -12,12 +12,24 @@ namespace mooncake {
 class ThreadPool;
 
 inline constexpr char kKvcsLowLevelAdapterName[] = "kvcs-lowlevel";
+inline constexpr char kKvcsStandardAdapterName[] = "kvcs-standard";
 
-// Bridges the distributed object-storage contract to KVCS Low Level.
-// The adapter owns key encoding and one explicit target; the driver owns I/O.
+enum class KvcsAdapterMode {
+    // One EFC mountpoint on this host; the provider is addressed directly.
+    kLowLevel,
+    // The provider control plane picks the replica, so disk pools on other
+    // nodes are readable from here.
+    kStandard,
+};
+
+// Bridges the distributed object-storage contract to KVCS.
+// The adapter owns key encoding and, in Low Level mode, one explicit target;
+// the driver owns I/O.
 class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
    public:
-    explicit KvcsObjectStorageAdapter(std::string efc_config_path = {});
+    explicit KvcsObjectStorageAdapter(
+        std::string efc_config_path = {},
+        KvcsAdapterMode mode = KvcsAdapterMode::kLowLevel);
     explicit KvcsObjectStorageAdapter(std::unique_ptr<KvcsDriver> driver);
     ~KvcsObjectStorageAdapter() override;
 
@@ -44,7 +56,10 @@ class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
     tl::expected<std::vector<KeyInfo>, ErrorCode> ListKeys() override;
 
     tl::expected<void, ErrorCode> Init() override;
-    const char* GetName() const override { return kKvcsLowLevelAdapterName; }
+    const char* GetName() const override {
+        return mode_ == KvcsAdapterMode::kStandard ? kKvcsStandardAdapterName
+                                                   : kKvcsLowLevelAdapterName;
+    }
 
    private:
     tl::expected<ObjectKey, ErrorCode> EncodeKey(
@@ -53,6 +68,7 @@ class KvcsObjectStorageAdapter final : public ObjectStorageAdapter {
     std::string efc_config_path_;
     std::unique_ptr<KvcsDriver> driver_;
     std::unique_ptr<ThreadPool> read_workers_;
+    KvcsAdapterMode mode_ = KvcsAdapterMode::kLowLevel;
     bool initialized_ = false;
 };
 
