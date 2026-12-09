@@ -816,6 +816,53 @@ TEST_F(MasterMetricsTest, BatchRequestTest) {
     ASSERT_EQ(metrics.get_batch_put_start_failed_items(), 3);
 }
 
+// A client that only issues BatchPutStart (no Ping) must keep its session
+// ACTIVE, so its segment keeps serving allocations past client_active_ttl_sec.
+TEST_F(MasterMetricsTest, BatchPutStartKeepsClientSessionServing) {
+    WrappedMasterServiceConfig service_config;
+    service_config.client_active_ttl_sec = 1;
+    // Keep an unrefreshed session SUSPECTED instead of offboarding it, so a
+    // failure here is the allocation refusal and nothing else.
+    service_config.client_suspicion_ttl_sec = 3600;
+    WrappedMasterService service_(service_config);
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "test_segment";
+    segment.base = 0x300000000;
+    segment.size = 1024 * 1024 * 16;
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(service_.MountSegment(segment, client_id).has_value());
+
+    const std::vector<std::string> keys = {"test_key1", "test_key2"};
+    const std::vector<uint64_t> value_lengths = {1024, 1024};
+    ReplicateConfig config;
+    config.replica_num = 1;
+
+    // The expiry scan runs every second, so without a refresh the session is
+    // SUSPECTED within two seconds of the mount. Keep writing well past that.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    size_t batches = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto started =
+            service_.BatchPutStart(client_id, keys, value_lengths, config);
+        ASSERT_EQ(started.size(), keys.size());
+        for (size_t i = 0; i < started.size(); ++i) {
+            ASSERT_TRUE(started[i].has_value())
+                << "batch " << batches << ", key " << keys[i] << ": "
+                << toString(started[i].error());
+        }
+        auto revoked = service_.BatchPutRevoke(client_id, keys);
+        ASSERT_EQ(revoked.size(), keys.size());
+        for (const auto& result : revoked) {
+            ASSERT_TRUE(result.has_value()) << toString(result.error());
+        }
+        ++batches;
+    }
+    EXPECT_GT(batches, 0u);
+}
+
 // ---------------------------------------------------------------------------
 // Tests for local SSD metrics (Bug 1 fix)
 // ---------------------------------------------------------------------------

@@ -8338,6 +8338,12 @@ auto MasterService::Ping(const UUID& client_id)
     return PingResponse(view_version_, client_sessions_.Ping(client_id));
 }
 
+void MasterService::RefreshClientLiveness(const UUID& client_id) {
+    // The returned status tells a pinging client whether to remount; a
+    // serving RPC has no use for it and reports its own result.
+    (void)client_sessions_.Ping(client_id);
+}
+
 tl::expected<std::string, ErrorCode> MasterService::GetFsdir() const {
     if (root_fs_dir_.empty() || cluster_id_.empty()) {
         LOG(INFO)

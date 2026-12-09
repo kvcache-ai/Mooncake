@@ -565,6 +565,11 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
     MasterMetricManager::instance().inc_batch_put_start_requests(total_keys);
 
+    // Once per batch, before any key is allocated: a client whose only
+    // traffic is BatchPutStart would otherwise turn SUSPECTED after
+    // client_active_ttl_sec, and its segments would stop serving mid-workload.
+    master_service_.RefreshClientLiveness(client_id);
+
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
         results;
     results.reserve(keys.size());
