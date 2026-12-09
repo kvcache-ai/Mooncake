@@ -1,9 +1,9 @@
 # XPU CI
 
 The hosted build creates a CPython 3.12 wheel and matching native tests on CPU
-runners. The hardware job consumes that exact artifact on a fixed two-B60
-allocation. It does not build while holding GPUs, use models, publish wheels,
-or run nightly hardware/application tests.
+runners. The hardware job consumes that exact artifact on a fixed two-XPU
+allocation. It does not build while holding GPUs or publish wheels. Nightly
+can also enable the optional model smoke tests.
 
 ## Runner contract
 
@@ -29,7 +29,9 @@ ZE_AFFINITY_MASK=0,1
 For example, the four masks can be `0,1`, `2,3`, `4,5`, and `6,7`, using the
 host's Level Zero whole-device ordinals. All render nodes are passed into the
 container to preserve device enumeration; the mask selects the assigned pair.
-Preflight requires exactly two visible B60s and real GPU arithmetic.
+Preflight requires exactly two visible XPUs and successful GPU arithmetic on
+each. It does not require a particular model or a matching pair; the assigned
+devices must support the required runtime and suites.
 **The mask is not a security boundary:** this setup trusts the fixed runner
 allocation and test code not to use other devices. It is not suitable for
 untrusted multi-tenant code. No privileged mode, host network/PID/IPC namespace,
@@ -58,7 +60,13 @@ EP's oneCCL KVS also excludes loopback during automatic discovery, so CI sets
 additional runner-service settings. XCCL and the native Level Zero IPC fast
 path remain enabled; no network access or fallback-only coverage is introduced.
 
-The runtime uses the same digest-pinned Intel PyTorch image as the hosted build.
+The hosted build and hardware CI use the same Intel PyTorch XPU image, tagged
+`intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105`. The XPU development Dockerfile
+defaults to this tag. Optional Nightly model smoke tests use the separate image
+tagged `vllm/vllm-openai-xpu:v0.34.0`. These examples show tags only; the CI
+workflows use full `tag@sha256:<digest>` references, and the hardware runner
+enforces digest pinning. The in-container preflight records the actual PyTorch
+version in `devices.json` without comparing it to the runtime image tag.
 Provision compatible Intel GPU drivers and matching SYCL/Level Zero runtimes;
 dependency loading, wheel RECORD/native capabilities, and real GPU arithmetic
 are checked before the suites. The hosted builder also downloads the wheel's
@@ -147,7 +155,7 @@ python3 -m unittest scripts.ci.tests.test_xpu_ci -v
 ```
 
 XPU CI regressions share one test module and common workflow/module loaders;
-they validate packaging and orchestration contracts, not actual B60 behavior.
+they validate packaging and orchestration contracts, not actual GPU behavior.
 XPU XML report validation lives in `scripts/e2e/python/verify_xpu_ci.py`.
 Both the hosted XPU tests and hardware suites require GoogleTest's explicit
 `run`/`completed` status and reject skipped cases. Hardware suites additionally
@@ -155,9 +163,20 @@ pass their expected case identities to the same validator. Shared CTest and
 TENT CI retain their existing report and exit-code behavior.
 
 Host GPU preflight, Docker launch, device mapping, traps and cleanup live in
-`scripts/xpu/run_core.sh`, with `run` and `cleanup` subcommands. The workflow
-invokes both from `xpu-control`, checked out at `github.workflow_sha`, never
-from `xpu-tested-source`. The `run` exit trap cleans its container; the separate
+`scripts/xpu/run_core.sh`, with `run` and `cleanup` subcommands. The `run`
+subcommand also runs the pinned vLLM Store and PD model smoke tests when
+`RUN_MODEL_TESTS=true`. Both containers reuse the local Docker image by pinned
+digest and pull it only when missing. Only the optional application container
+has bridge network access. The runner can set `XPU_MODEL_CACHE_DIR` to a writable
+Hugging Face Hub cache directory; it defaults to `$HOME/.cache/huggingface/hub`.
+The entire directory, including model snapshots and blobs, is mounted at the
+container's `HF_HUB_CACHE` path. Missing model files are downloaded into that
+cache. The vLLM cache remains separate under
+`RUNNER_TOOL_CACHE/mooncake-xpu-model-cache/vllm` (using `$HOME/.cache` when
+`RUNNER_TOOL_CACHE` is unset).
+The core container remains network-isolated. The workflow invokes both from
+`xpu-control`, checked out at `github.workflow_sha`, never from
+`xpu-tested-source`. The `run` exit trap cleans its container; the separate
 `always()` workflow step calls `cleanup` to recheck containers labeled for the
 current run/attempt. No temporary cleanup script is generated. CPU-only
 regressions exercise these entry points with mocked host commands.

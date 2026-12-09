@@ -322,6 +322,12 @@ struct FileStorageConfig {
     // Size of the local client-side buffer (used for caching or batching)
     int64_t local_buffer_size = 1280 * kMB;  // ~1.2 GB
 
+    // Allocate the buffer above from HugeTLB pages (MC_STORE_USE_HUGEPAGE /
+    // MC_STORE_HUGEPAGE_SIZE). It is registered with the NIC, and NICs that
+    // budget memory-registration translations per 4 KiB page cannot register
+    // a multi-GiB base-page buffer.
+    bool staging_use_hugepage = false;
+
     int64_t pinned_restore_arena_size = 0;
 
     // Limits for scanning and iteration operations
@@ -393,7 +399,19 @@ class StorageBackendInterface {
     using EvictionHandler = std::function<tl::expected<void, ErrorCode>(
         const std::vector<std::string>& evicted_keys)>;
 
+    using StreamWriter = std::function<tl::expected<void, ErrorCode>(
+        int fd, uint64_t payload_offset, uint64_t size)>;
+    using CompleteHandler = std::function<ErrorCode(
+        const std::vector<std::string>&, std::vector<StorageObjectMetadata>&)>;
+
     virtual tl::expected<void, ErrorCode> Init() = 0;
+
+    // The caller serializes streaming and batch writes. The writer must write
+    // exactly size bytes before returning success.
+    virtual tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr);
 
     virtual tl::expected<int64_t, ErrorCode> BatchOffload(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
@@ -563,6 +581,12 @@ class StorageBackend {
      */
     bool InitQuotaEvict();
 
+    tl::expected<std::vector<std::string>, ErrorCode> StoreObjectStream(
+        const std::string& path, const std::string& prefix, uint64_t size,
+        const std::string& key,
+        const StorageBackendInterface::StreamWriter& writer,
+        StorageBackendInterface::EvictionHandler eviction_handler);
+
     /**
      * @brief Stores an object composed of multiple slices
      * @param path path for the object
@@ -629,8 +653,9 @@ class StorageBackend {
     /**
      * @brief Deletes the physical file associated with the given object key
      * @param path Path to the file to remove
+     * @return Success if the file is gone, or an error if removal failed
      */
-    void RemoveFile(const std::string& path);
+    tl::expected<void, ErrorCode> RemoveFile(const std::string& path);
 
     /**
      * @brief Removes objects from the storage backend whose keys match a regex
@@ -828,6 +853,11 @@ class StorageBackendAdaptor : public StorageBackendInterface {
 
     tl::expected<void, ErrorCode> Init() override;
 
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr) override;
+
     tl::expected<int64_t, ErrorCode> BatchOffload(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         std::function<ErrorCode(const std::vector<std::string>& keys,
@@ -862,6 +892,11 @@ class StorageBackendAdaptor : public StorageBackendInterface {
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        CompleteHandler complete_handler, EvictionHandler eviction_handler,
+        const StreamWriter* writer);
+
     const FilePerKeyConfig file_per_key_config_;
 
     // Test-only: Predicate to determine which keys should fail in BatchOffload.
@@ -925,6 +960,11 @@ class BucketStorageBackend : public StorageBackendInterface {
                          const BucketBackendConfig& bucket_backend_config_);
 
     ~BucketStorageBackend();
+
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr) override;
 
     /**
      * @brief Offload objects in batches
@@ -1134,6 +1174,11 @@ class BucketStorageBackend : public StorageBackendInterface {
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        CompleteHandler complete_handler, EvictionHandler eviction_handler,
+        const StreamWriter* writer);
+
     tl::expected<void, ErrorCode> ReadBucketValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);
@@ -1141,8 +1186,8 @@ class BucketStorageBackend : public StorageBackendInterface {
     tl::expected<std::shared_ptr<BucketMetadata>, ErrorCode> BuildBucket(
         int64_t bucket_id,
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
-        std::vector<iovec>& iovs,
-        std::vector<StorageObjectMetadata>& metadatas);
+        std::vector<iovec>& iovs, std::vector<StorageObjectMetadata>& metadatas,
+        bool streaming = false);
 
     // BuildBucket for bucket_backend_config_.aligned_direct_write: every
     // iovec starts and ends on a 4 KiB boundary of the file. The copied
@@ -1155,13 +1200,17 @@ class BucketStorageBackend : public StorageBackendInterface {
         std::vector<iovec>& iovs,
         std::vector<StorageObjectMetadata>& metadatas);
 
+    // serialized_meta: the bucket's encoded metadata, as reserved by
+    // BatchOffload (bucket_metadata->meta_size); written to the .meta file as
+    // is.
     tl::expected<void, ErrorCode> WriteBucket(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
-        std::vector<iovec>& iovs, int disk_index);
+        std::vector<iovec>& iovs, int disk_index,
+        const std::string& serialized_meta,
+        const StreamWriter* writer = nullptr);
 
     tl::expected<void, ErrorCode> StoreBucketMetadata(
-        int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
-        int disk_index);
+        int64_t bucket_id, int disk_index, const std::string& serialized_meta);
 
     tl::expected<void, ErrorCode> LoadBucketMetadata(
         int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
@@ -1499,6 +1548,11 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      */
     tl::expected<void, ErrorCode> Init() override;
 
+    tl::expected<int64_t, ErrorCode> OffloadStream(
+        const std::string& key, uint64_t size, const StreamWriter& writer,
+        CompleteHandler complete_handler,
+        EvictionHandler eviction_handler = nullptr) override;
+
     /**
      * @brief Offload objects in batches
      * @param batch_object  A map from object key to a list of data slices to be
@@ -1714,6 +1768,13 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
     };
 
    private:
+    tl::expected<void, ErrorCode> RollbackStreamWrite(const std::string& key);
+
+    tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
+        const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
+        CompleteHandler complete_handler, EvictionHandler eviction_handler,
+        const StreamWriter* writer);
+
     tl::expected<void, ErrorCode> ReadOffsetValues(
         std::unordered_map<std::string, StorageValueSpan>& spans,
         bool require_exact_size);

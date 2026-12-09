@@ -77,6 +77,18 @@
           "projected_hex": "3a56de5ad08c661a",
           "projected_decimal": "4203791783824221722"
         }
+      ],
+      "expected_tagged": [
+        {
+          "digest": "2e2dee9655300660440c02201084092a426d33f1dc6561143eb5e516687b60f0",
+          "projected_hex": "3eb5e516687b60f0",
+          "projected_decimal": "4518769685541118192"
+        },
+        {
+          "digest": "a2d75d77792b132713c4b9c19aa440984e41d8e5e6c2bd08d57004c0ffa0aaa1",
+          "projected_hex": "d57004c0ffa0aaa1",
+          "projected_decimal": "15379797954439195297"
+        }
       ]
     },
     {
