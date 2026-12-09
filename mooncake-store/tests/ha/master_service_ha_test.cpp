@@ -7843,13 +7843,15 @@ TEST_F(MasterServiceHATest, NoFBatchEvictReleasesNoFSpaceAfterDurable) {
         "test_batch_record_nof_evict_finalize_cluster";
     auto backend = std::make_shared<BlockingBatchHaKvBackend>();
     auto service_config = MasterServiceConfig::builder()
-                              .set_default_kv_lease_ttl(50)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
                               .set_cluster_id(cluster_id)
                               .set_oplog_batch_max_entries(1)
                               .build();
     MasterService service(service_config);
+    // Filling the segment would let the background worker evict the key
+    // before the test blocks the REMOVE transaction.
+    MasterServiceTestPeer::StopEvictionForTesting(service);
     auto* writer = InstallGatedWriter(service, backend);
 
     NoFSegment nof_segment = MakeNoFSegment("batch_nof_evict_finalize_segment",
@@ -7872,7 +7874,8 @@ TEST_F(MasterServiceHATest, NoFBatchEvictReleasesNoFSpaceAfterDurable) {
     ReadBatchEventually(storage, 1, batch);
     ASSERT_TRUE(writer->PauseCallbacksAfter(batch.last_seq));
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    SetLeaseDeadlineForTesting(service, kDefaultTenant, key,
+                               std::chrono::system_clock::time_point{});
     backend->BlockTxn();
     MasterServiceTestPeer(service).RunNoFBatchEvictForTesting(
         /*evict_ratio_target=*/1.0,
