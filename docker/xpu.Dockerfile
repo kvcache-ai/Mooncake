@@ -25,7 +25,7 @@
 #               ctest --test-dir build-xpu -R tent_xpu_platform_test --output-on-failure'
 ###############################################################################
 
-ARG BASE_IMAGE=intel/pytorch:xpu-2.13.0-ubuntu24.04-20260907
+ARG BASE_IMAGE=intel/pytorch:xpu-2.15.0-ubuntu24.04-20261105
 
 FROM ${BASE_IMAGE}
 
