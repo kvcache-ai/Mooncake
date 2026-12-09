@@ -88,6 +88,7 @@ impl StorageOwnerState {
             pending_offloads: super::super::ColdTierOffloadManager::new(offload_priority),
             cold_tier_cleanup: super::super::ColdTierCleanupManager::default(),
             initial_cold_backing_repair_at_ms: AtomicU64::new(0),
+            extent_orphan_sweep_at_ms: AtomicU64::new(0),
             pending_evictions: parking_lot::Mutex::new(BTreeMap::new()),
             pending_deletes: parking_lot::Mutex::new(super::super::PendingDeleteQueue::default()),
             pending_cold_deletes: parking_lot::Mutex::new(

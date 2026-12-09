@@ -544,6 +544,25 @@ pub(super) trait PersistentStorageBackend: Send + Sync {
     fn compact(&self, _max_candidate_bytes: u64) -> Result<BackendCompactionResult> {
         Ok(BackendCompactionResult::default())
     }
+    /// Whether the orphan sweep does any work. Callers build the live
+    /// locator index only for backends that answer true.
+    fn wants_orphan_sweep(&self) -> bool {
+        false
+    }
+
+    /// Reclaims payload records that no live route references any more.
+    ///
+    /// The live index pins every payload block a route still points at;
+    /// anything else on the device past the grace cutoff may be deleted.
+    /// Backends without an addressable payload index keep the default no-op.
+    fn orphan_sweep(
+        &self,
+        _live: &super::extent_store_format::ExtentStoreLiveIndex,
+        _max_segments: usize,
+        _not_written_after: std::time::SystemTime,
+    ) -> Result<Option<super::extent_store_engine::ExtentStoreOrphanSweepStats>> {
+        Ok(None)
+    }
 
     #[allow(dead_code)]
     fn profiling_counters(&self) -> Vec<(&'static str, u64)> {

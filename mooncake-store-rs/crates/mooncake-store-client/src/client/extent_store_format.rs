@@ -1,4 +1,5 @@
 use mooncake_store_core::{Result, StoreError};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const EXTENT_STORE_LOCATOR_PREFIX: &str = "extent-store-v1";
 pub(super) const EXTENT_STORE_MAGIC: u32 = 0x4d45_5354; // MEST
@@ -95,6 +96,38 @@ impl ExtentStoreLocator {
             value_len: fields.next().unwrap(),
             generation: fields.next().unwrap(),
         })
+    }
+}
+
+/// Payload blocks on one extent store device that live routes still reference.
+///
+/// A block is `(segment_id, offset, record_len)`. A route pins the block with
+/// the `value_offset` of the record it points at: one offset for a single
+/// record, one per referenced entry for a packed block. The orphan sweep only
+/// reclaims a block entry when no route pins it.
+#[derive(Debug, Default)]
+pub(crate) struct ExtentStoreLiveIndex {
+    blocks: BTreeMap<u64, BTreeMap<(u64, u64), BTreeSet<u64>>>,
+}
+
+impl ExtentStoreLiveIndex {
+    /// Records one route locator. Returns `false` for locators that do not
+    /// belong to an extent store, which callers use to ignore other backends.
+    pub(crate) fn insert_locator(&mut self, locator: &str) -> bool {
+        let Ok(locator) = ExtentStoreLocator::decode(locator) else {
+            return false;
+        };
+        self.blocks
+            .entry(locator.segment_id)
+            .or_default()
+            .entry((locator.offset, locator.record_len))
+            .or_default()
+            .insert(locator.value_offset);
+        true
+    }
+
+    pub(super) fn block(&self, segment_id: u64, block: (u64, u64)) -> Option<&BTreeSet<u64>> {
+        self.blocks.get(&segment_id)?.get(&block)
     }
 }
 

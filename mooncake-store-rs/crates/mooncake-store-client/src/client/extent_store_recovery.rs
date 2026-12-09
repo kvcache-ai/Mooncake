@@ -39,6 +39,8 @@ fn recover_extent_store_segments(
         free_extents: ExtentStoreFreeExtents::default(),
         pending_deletes: BTreeMap::new(),
         delete_journal: open_delete_journal(root)?,
+        sweeping_segments: BTreeSet::new(),
+        orphan_sweep_cursor: 0,
     };
     let mut empty_segment_ids = Vec::new();
     let max_recovered_segment_id = segment_ids.iter().copied().max().unwrap_or(0);
@@ -1193,6 +1195,7 @@ fn open_segment(
         deleted_extents: BTreeSet::new(),
         packed_blocks: BTreeMap::new(),
         corrupt_records: BTreeSet::new(),
+        last_allocated_at: std::time::SystemTime::now(),
     })
 }
 
