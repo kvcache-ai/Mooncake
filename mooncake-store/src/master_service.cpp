@@ -4768,6 +4768,16 @@ auto MasterService::ReadReplicaList(const TenantId& tenant_id,
                 dfs_allocator_->UpdateAccess(key, desc);
             }
         }
+    } else {
+        // KVCS mode: refresh the DFS eviction index rank so the object
+        // stays hot while it is being read.
+        for (const auto& replica : replica_list) {
+            if (replica.is_dfs_replica()) {
+                dfs_eviction_index_.Touch(
+                    key, std::chrono::system_clock::now());
+                break;
+            }
+        }
     }
 
     if (replica_list.empty()) {
@@ -5849,6 +5859,10 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         replicas.emplace_back(std::move(replica));
         metadata.AddReplicas(std::move(replicas));
         SyncCacheTotalAccounting(metadata);
+        if (normalized_tenant.IsDefault()) {
+            dfs_eviction_index_.File(key,
+                                     std::chrono::system_clock::now());
+        }
         return true;
     }
 
@@ -7564,6 +7578,9 @@ auto MasterService::RemoveObject(const std::string& key,
     if (enable_ha_ && enable_oplog_) {
         return MarkRemovedAndPersist(object_id.tenant_id, key, metadata);
     }
+    if (tenant_id.IsDefault()) {
+        dfs_eviction_index_.Unfile(key);
+    }
     accessor.Erase();
     return {};
 }
@@ -8170,32 +8187,88 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
         static_cast<uint64_t>(static_cast<long double>(usage.capacity_bytes) *
                               dfs_kvcs_eviction_low_watermark_);
     const uint64_t target_bytes = usage.used_bytes - low_bytes;
-    eviction::Report report;
-    {
+
+    // Scan the DfsEvictionIndex, not the LeaseEvictionIndex. Objects whose
+    // memory replicas were reclaimed after the offload completed stay filed
+    // here; the lease check in the generic Evictor would skip them or never
+    // see them at all.
+    constexpr size_t kBatchSize = 64;
+    size_t evicted_objects = 0;
+    uint64_t released_bytes = 0;
+    size_t failed = 0;
+    uint64_t released = 0;
+    while (released < target_bytes) {
+        const auto candidates = dfs_eviction_index_.Coldest(kBatchSize);
+        if (candidates.empty()) break;
+
+        size_t progressed = 0;
+        eviction::Report batch_report;
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        report = kvcs_dfs_eviction_->evictor.Run(
-            TenantId::Default(),
-            eviction::ByteGoal{.target_bytes = target_bytes});
+        metadata::Namespace* ns =
+            namespaces_.Lookup(TenantId::Default());
+        if (ns == nullptr) break;
+
+        for (const auto& candidate : candidates) {
+            if (released >= target_bytes) break;
+            auto hold = ns->objects.TryWrite(candidate.key);
+            if (!hold) continue;
+            if (!hold->has_object()) {
+                // The object is gone; unfile the stale entry. The index
+                // mutex is a leaf lock, safe under both guards held here.
+                dfs_eviction_index_.Unfile(candidate.key);
+                continue;
+            }
+            ObjectMetadata& metadata = hold->metadata();
+            if (metadata.IsHardPinned()) continue;
+            if (!metadata.HasReplica([](const Replica& replica) {
+                    return replica.is_dfs_replica() &&
+                           replica.is_completed();
+                })) {
+                // No DFS replica anymore; unfile the stale entry.
+                dfs_eviction_index_.Unfile(candidate.key);
+                continue;
+            }
+
+            eviction::Plan plan;
+            for (const Replica& replica : metadata.GetAllReplicas()) {
+                if (replica.is_dfs_replica() && replica.is_completed()) {
+                    plan.release.push_back(replica.id());
+                }
+            }
+            if (plan.release.empty()) continue;
+
+            auto effect = kvcs_dfs_eviction_->reclaimer.Apply(
+                *ns, *hold, plan, batch_report);
+            hold.reset();
+            if (effect) {
+                dfs_eviction_index_.Unfile(candidate.key);
+                ++evicted_objects;
+                released += effect->released_bytes;
+                released_bytes += effect->released_bytes;
+                ++progressed;
+            } else {
+                ++failed;
+            }
+        }
+        if (progressed == 0) break;
     }
 
-    const size_t failed = kvcs_dfs_eviction_->reclaimer.TakeFailures();
-
+    // The reclaimer counts provider-delete failures internally.
+    failed += kvcs_dfs_eviction_->reclaimer.TakeFailures();
     auto& metrics = MasterMetricManager::instance();
-    if (report.MadeProgress()) {
+    if (evicted_objects > 0) {
         metrics.inc_eviction_success(
-            static_cast<int64_t>(report.evicted_objects),
+            static_cast<int64_t>(evicted_objects),
             static_cast<int64_t>(std::min<uint64_t>(
-                report.released_bytes,
+                released_bytes,
                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))));
-    } else if (report.filed > 0) {
-        metrics.inc_eviction_fail();
     }
     LOG(INFO) << "action=kvcs_dfs_watermark_eviction"
               << ", used_bytes=" << usage.used_bytes
               << ", capacity_bytes=" << usage.capacity_bytes
               << ", target_bytes=" << target_bytes
-              << ", evicted_objects=" << report.evicted_objects
-              << ", released_bytes=" << report.released_bytes
+              << ", evicted_objects=" << evicted_objects
+              << ", released_bytes=" << released_bytes
               << ", provider_delete_failures=" << failed;
 }
 
@@ -8626,6 +8699,9 @@ auto MasterService::NotifyOffloadSuccess(
                         replicas.emplace_back(std::move(replica));
                         obj_metadata.AddReplicas(std::move(replicas));
                         SyncCacheTotalAccounting(obj_metadata);
+                        dfs_eviction_index_.File(
+                            request_object_id.user_key,
+                            std::chrono::system_clock::now());
                         MasterMetricManager::instance().inc_offload_completed(
                             UuidToString(client_id));
                         added_new_local_disk_replica = true;

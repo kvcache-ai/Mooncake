@@ -49,6 +49,7 @@
 #include "master_config.h"
 #include "object_metadata.h"
 #include "object_runtime_state.h"
+#include "metadata/dfs_eviction_index.h"
 #include "metadata/namespace_table.h"
 #include "metadata/object_route.h"
 #include "metadata/object_state.h"
@@ -1694,6 +1695,10 @@ class MasterService {
     std::unique_ptr<MemoryEviction> memory_eviction_;
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
+    // Keys that have a COMPLETE DFS replica, ranked by last access.
+    // Maintained at DFS replica add/remove call sites; the KVCS DFS
+    // watermark evictor scans it directly (not via Evictor).
+    metadata::DfsEvictionIndex dfs_eviction_index_;
 
     // Eviction thread related members
     std::thread eviction_thread_;
