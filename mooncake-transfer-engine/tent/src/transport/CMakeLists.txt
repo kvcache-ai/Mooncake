@@ -17,6 +17,7 @@ add_subdirectory(mpcomm)
 add_subdirectory(hylink)
 add_subdirectory(fabric)
 add_subdirectory(memfabric)
+add_subdirectory(barex)
 
 add_library(tent_transport_all INTERFACE)
 foreach(
@@ -39,7 +40,8 @@ foreach(
   tent_xport_mpcomm
   tent_xport_hylink
   tent_xport_fabric
-  tent_xport_memfabric)
+  tent_xport_memfabric
+  tent_xport_barex)
   if(TARGET ${tgt})
     target_link_libraries(tent_transport_all INTERFACE ${tgt})
   endif()

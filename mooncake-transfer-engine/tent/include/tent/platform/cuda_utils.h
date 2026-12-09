@@ -39,11 +39,12 @@ inline bool ensureCudaDriverInit() {
     return cudaDriverInitResult() == CUDA_SUCCESS;
 }
 
-// ibv_reg_mr() on CUDA device memory requires a loaded peer-memory module
+// ibv_reg_mr() on CUDA/PPU device memory requires a loaded peer-memory module
 // unless WITH_NVIDIA_PEERMEM explicitly overrides the selection.
 inline bool useCudaPeerMemoryModule() {
     const bool loaded = std::filesystem::exists("/sys/module/nvidia_peermem") ||
-                        std::filesystem::exists("/sys/module/nv_peer_mem");
+                        std::filesystem::exists("/sys/module/nv_peer_mem") ||
+                        std::filesystem::exists("/sys/module/alixpu_peermem");
     if (const char* env = std::getenv("WITH_NVIDIA_PEERMEM")) {
         return ConfigHelper::parseBool(env, loaded);
     }

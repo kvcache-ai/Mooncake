@@ -74,6 +74,11 @@
 #include "tent/transport/memfabric/memfabric_transport.h"
 #endif
 
+#ifdef USE_BAREX
+#include <cstdlib>
+#include "tent/transport/barex/barex_transport.h"
+#endif
+
 namespace mooncake {
 namespace tent {
 
@@ -177,6 +182,18 @@ Status TransferEngineImpl::loadTransports() {
 #ifdef USE_MEMFABRIC
     if (conf_->get("transports/memfabric/enable", false))
         transport_list_[MEMFABRIC] = std::make_shared<MemFabricTransport>();
+#endif
+
+#ifdef USE_BAREX
+    if (!conf_->get("transports/force_tcp", false) &&
+        !conf_->get("transports/force_fabric", false)) {
+        bool barex_default = false;
+        if (const char* use_barex_env = std::getenv("USE_BAREX")) {
+            barex_default = (std::atoi(use_barex_env) != 0);
+        }
+        if (conf_->get("transports/barex/enable", barex_default))
+            transport_list_[BAREX] = std::make_shared<BarexTransport>();
+    }
 #endif
 
     return Status::OK();

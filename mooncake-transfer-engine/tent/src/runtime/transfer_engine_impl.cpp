@@ -117,7 +117,128 @@ struct PreservedTentConfigOverrides {
     std::optional<bool> ascend_fabric_mem;
     std::optional<bool> ascend_standalone_single_segment;
     std::optional<bool> memfabric_store_te_init;
+    std::vector<std::pair<std::string, json>> explicit_transport_enables;
 };
+
+constexpr const char* kExplicitTransportNames[] = {
+    "tcp",          "hp_tcp", "shm",       "rdma",  "ub",
+    "io_uring",     "mnnvl",  "nvlink",    "gds",   "ascend_direct",
+    "sunrise_link", "tpu",    "mlu",       "xpu",   "mpcomm",
+    "hylink",       "fabric", "memfabric", "barex",
+};
+
+bool parseConfigRootObject(const Config& config, json& root) {
+    try {
+        root = json::parse(config.dump());
+    } catch (...) {
+        return false;
+    }
+    return root.is_null() || root.is_object();
+}
+
+void captureExplicitTransportEnables(
+    const Config& config, std::vector<std::pair<std::string, json>>& out) {
+    json root;
+    if (!parseConfigRootObject(config, root) || !root.is_object()) {
+        return;
+    }
+    const json* transports = nullptr;
+    if (auto t_it = root.find("transports");
+        t_it != root.end() && !t_it->is_null()) {
+        if (t_it->is_object()) {
+            transports = &(*t_it);
+        }
+    }
+    for (const char* name : kExplicitTransportNames) {
+        const std::string transport_name(name);
+        if (transport_name == "hp_tcp") {
+            // Match ParseHpTcpTransportConfig() /
+            // dumpSubtree("transports/hp_tcp"):
+            // 1. Nested transports.hp_tcp["enable"], else 2. flat
+            // "transports/hp_tcp"["enable"]. Standalone flat leaf
+            // "transports/hp_tcp/enable" is ignored by
+            // ParseHpTcpTransportConfig.
+            if (transports) {
+                if (auto sub_it = transports->find("hp_tcp");
+                    sub_it != transports->end() && !sub_it->is_null()) {
+                    if (sub_it->is_object()) {
+                        if (auto en_it = sub_it->find("enable");
+                            en_it != sub_it->end() && !en_it->is_null()) {
+                            out.emplace_back(transport_name, *en_it);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if (auto flat_sub = root.find("transports/hp_tcp");
+                flat_sub != root.end() && !flat_sub->is_null()) {
+                if (flat_sub->is_object()) {
+                    if (auto en_it = flat_sub->find("enable");
+                        en_it != flat_sub->end() && !en_it->is_null()) {
+                        out.emplace_back(transport_name, *en_it);
+                    }
+                }
+            }
+            continue;
+        }
+        // All other transports are read via
+        // Config::get<bool>("transports/<name>/enable"):
+        // 1. Nested transports.<name>.enable ONLY if is_boolean() (non-boolean
+        //    values fail node->get<bool>() and fall through to flat leaf),
+        // 2. Flat leaf "transports/<name>/enable" ONLY if is_boolean().
+        if (transports) {
+            if (auto sub_it = transports->find(transport_name);
+                sub_it != transports->end() && sub_it->is_object()) {
+                if (auto en_it = sub_it->find("enable");
+                    en_it != sub_it->end() && en_it->is_boolean()) {
+                    out.emplace_back(transport_name, *en_it);
+                    continue;
+                }
+            }
+        }
+        if (auto flat_leaf =
+                root.find("transports/" + transport_name + "/enable");
+            flat_leaf != root.end() && flat_leaf->is_boolean()) {
+            out.emplace_back(transport_name, *flat_leaf);
+        }
+    }
+}
+
+void restoreExplicitTransportEnableSafely(Config& config,
+                                          const std::string& transport_name,
+                                          const json& value) {
+    json root;
+    if (!parseConfigRootObject(config, root)) {
+        return;
+    }
+    if (root.is_object()) {
+        auto t_it = root.find("transports");
+        if (t_it != root.end() && !t_it->is_null()) {
+            if (!t_it->is_object()) return;
+            auto sub_it = t_it->find(transport_name);
+            if (sub_it != t_it->end() && !sub_it->is_null()) {
+                if (!sub_it->is_object()) return;
+                config.set("transports/" + transport_name + "/enable", value);
+                return;
+            }
+        }
+        // Only hp_tcp uses dumpSubtree("transports/hp_tcp"), where a flat
+        // "transports/hp_tcp" object carries active sibling keys (e.g.,
+        // bind_address). All other transports use Config::get(), which ignores
+        // flat "transports/<name>" objects and must NOT promote them.
+        if (transport_name == "hp_tcp") {
+            auto flat_it = root.find("transports/hp_tcp");
+            if (flat_it != root.end() && !flat_it->is_null()) {
+                if (!flat_it->is_object()) return;
+                json merged = *flat_it;
+                merged["enable"] = value;
+                config.set("transports/hp_tcp", merged);
+                return;
+            }
+        }
+    }
+    config.set("transports/" + transport_name + "/enable", value);
+}
 
 template <typename T>
 std::optional<T> captureExplicitConfigValue(const Config& config,
@@ -258,6 +379,8 @@ PreservedTentConfigOverrides captureExplicitTransferEngineConfig(
         config, "transports/ascend_direct/standalone_single_segment", false);
     preserved.memfabric_store_te_init = captureExplicitConfigValue(
         config, "transports/memfabric/store_te_init", false);
+    captureExplicitTransportEnables(config,
+                                    preserved.explicit_transport_enables);
     return preserved;
 }
 
@@ -270,7 +393,8 @@ void restoreExplicitConfigValue(Config& config, const std::string& key,
 }
 
 void restoreExplicitTransferEngineConfig(
-    Config& config, const PreservedTentConfigOverrides& preserved) {
+    Config& config, const PreservedTentConfigOverrides& preserved,
+    bool env_replaced_config) {
     restoreExplicitConfigValue(config, "metadata_type",
                                preserved.metadata_type);
     restoreExplicitConfigValue(config, "metadata_servers",
@@ -281,6 +405,11 @@ void restoreExplicitTransferEngineConfig(
                                preserved.rpc_server_hostname);
     restoreExplicitConfigValue(config, "rpc_server_port",
                                preserved.rpc_server_port);
+    if (env_replaced_config) {
+        for (const auto& [name, value] : preserved.explicit_transport_enables) {
+            restoreExplicitTransportEnableSafely(config, name, value);
+        }
+    }
     if (preserved.force_tcp) {
         ConfigHelper::forceTcp(config);
     }
@@ -338,10 +467,12 @@ TransferEngineImpl::TransferEngineImpl(std::shared_ptr<Config> conf,
         return;
     }
     auto preserved = captureExplicitTransferEngineConfig(*conf_);
+    const char* env_conf = std::getenv("MC_TENT_CONF");
+    const bool env_replaced_config = (env_conf != nullptr && *env_conf != '\0');
     // Allow MC_TENT_CONF to supply shared defaults while keeping the caller's
     // explicit metadata identity intact.
     auto status = ConfigHelper().loadFromEnv(*conf_);
-    restoreExplicitTransferEngineConfig(*conf_, preserved);
+    restoreExplicitTransferEngineConfig(*conf_, preserved, env_replaced_config);
     if (status.ok()) status = construct();
     if (!status.ok()) {
         LOG(ERROR) << "Failed to construct Transfer Engine instance: "
@@ -882,6 +1013,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
             options.type = MNNVL;  // EGM: host memory NVLink peers can address
         else if (transport_list_[SHM])
             options.type = SHM;
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -895,6 +1028,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
     } else {
         if (transport_list_[MNNVL])
             options.type = MNNVL;
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -933,6 +1068,8 @@ Status TransferEngineImpl::allocateLocalMemory(void** addr, size_t size,
         else if (host_location && transport_list_[MNNVL] &&
                  transport_list_[MNNVL]->capabilities().dram_to_dram)
             options.type = MNNVL;  // EGM: host memory NVLink peers can address
+        else if (transport_list_[BAREX])
+            options.type = BAREX;
         else if (transport_list_[RDMA])
             options.type = RDMA;
         else if (transport_list_[UB])
@@ -1099,6 +1236,7 @@ std::vector<TransportType> TransferEngineImpl::getSupportedTransports(
     // advertises host-to-host capability, so host network order is intact.
     if (transport_list_[XPU]) result.push_back(XPU);
     if (transport_list_[MLU]) result.push_back(MLU);
+    if (transport_list_[BAREX]) result.push_back(BAREX);
     if (transport_list_[RDMA]) result.push_back(RDMA);
     if (transport_list_[UB]) result.push_back(UB);
     if (transport_list_[FABRIC]) result.push_back(FABRIC);
@@ -1235,6 +1373,59 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
                             !transport_list_[MNNVL]))
         return Status::InvalidArgument(
             "Strict MNNVL registration requires MNNVL");
+
+    // Atomic under-SegmentTracker-lock pre-validator: prevents TOCTOU races
+    // with concurrent unregister/re-register and enforces exact BAREX
+    // quarantine / scrub / export-permission semantics.
+    auto barex_pre_validate =
+        [&](const std::vector<BufferDesc>& requested,
+            const std::vector<BufferDesc>& existing_buffers) -> Status {
+        if (!transport_list_[BAREX]) return Status::OK();
+        for (const auto& req_desc : requested) {
+            if (transport_list_[BAREX]->hasQuarantinedBuffer(req_desc)) {
+                return Status::RdmaError(
+                    "Cannot register memory range overlapping a quarantined "
+                    "Barex MR; retry unregister to release live MR "
+                    "first" LOC_MARK);
+            }
+        }
+        for (const auto& existing : existing_buffers) {
+            for (const auto& req_desc : requested) {
+                if (existing.addr == req_desc.addr &&
+                    existing.length == req_desc.length) {
+                    const bool has_barex =
+                        std::find(existing.transports.begin(),
+                                  existing.transports.end(),
+                                  BAREX) != existing.transports.end();
+                    // 1. Always reject if Barex was scrubbed during partial
+                    //    deregistration, or if a non-private descriptor has
+                    //    zero usable transports left.
+                    if (existing.barex_scrubbed ||
+                        (existing.permission != kLocalReadWrite &&
+                         existing.transports.empty())) {
+                        return Status::RdmaError(
+                            "Existing registration was scrubbed or has no "
+                            "usable transports after prior cleanup "
+                            "failure" LOC_MARK);
+                    }
+                    // 2. Explicit global BAREX registration must never reuse
+                    //    an existing registration that lacks exported BAREX
+                    //    remote keys (e.g., private kLocalReadWrite).
+                    if (options.type == BAREX &&
+                        options.perm != kLocalReadWrite && !has_barex) {
+                        return Status::InvalidArgument(
+                            "Existing registration does not export BAREX "
+                            "remote keys" LOC_MARK);
+                    }
+                    // 3. Healthy non-scrubbed UNSPEC registrations that
+                    //    legitimately never included BAREX (e.g., RDMA
+                    //    kGlobalReadOnly) remain allowed.
+                }
+            }
+        }
+        return Status::OK();
+    };
+
     bool need_sync = false;
     auto status = local_segment_tracker_->addInBatch(
         desc_list,
@@ -1355,7 +1546,8 @@ Status TransferEngineImpl::registerLocalMemory(std::vector<void*> addr_list,
         [&](BufferDesc& desc) {
             need_sync = true;
             return deregisterRemovedBuffer(desc);
-        });
+        },
+        barex_pre_validate);
     // Synchronize local segment to metadata server so remote peers can see the
     // new buffers
     if (status.ok()) return metadata_->segmentManager().synchronizeLocal();
@@ -1375,7 +1567,18 @@ Status TransferEngineImpl::unregisterLocalMemory(void* addr, size_t size) {
             removed = true;
             return deregisterRemovedBuffer(desc);
         });
-    if (!removed) return status;
+    if (!removed) {
+        // Atomically attempt cleanup ONLY on quarantined Barex entries
+        // (never touching a live buffer concurrently re-registered at addr).
+        if (status.ok() && transport_list_[BAREX]) {
+            BufferDesc fallback_desc;
+            fallback_desc.addr = (uint64_t)addr;
+            fallback_desc.length = size;
+            return transport_list_[BAREX]->removeQuarantinedBuffer(
+                fallback_desc);
+        }
+        return status;
+    }
     auto synced = metadata_->segmentManager().synchronizeLocal();
     return status.ok() ? synced : status;
 }
@@ -1389,13 +1592,20 @@ Status TransferEngineImpl::unregisterLocalMemory(
     bool removed_any = false;
     Status first_error;
     for (size_t i = 0; i < addr_list.size(); ++i) {
+        const size_t req_size = size_list.empty() ? 0 : size_list[i];
         bool removed = false;
         auto status = local_segment_tracker_->remove(
-            (uint64_t)addr_list[i], size_list.empty() ? 0 : size_list[i],
-            [&](BufferDesc& desc) -> Status {
+            (uint64_t)addr_list[i], req_size, [&](BufferDesc& desc) -> Status {
                 removed = true;
                 return deregisterRemovedBuffer(desc);
             });
+        if (!removed && status.ok() && transport_list_[BAREX]) {
+            BufferDesc fallback_desc;
+            fallback_desc.addr = (uint64_t)addr_list[i];
+            fallback_desc.length = req_size;
+            status =
+                transport_list_[BAREX]->removeQuarantinedBuffer(fallback_desc);
+        }
         if (removed) removed_any = true;
         if (!status.ok()) {
             first_error = status;
@@ -1425,6 +1635,39 @@ Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
         auto status = transport->removeMemoryBuffer(transport_desc);
         if (!status.ok()) {
             if (first_error.ok()) first_error = status;
+            if (transport_type == BAREX && transport_desc.barex_scrubbed) {
+                desc.barex_scrubbed = true;
+            }
+            // If a transport explicitly scrubbed itself from transport_desc
+            // during a partial/internal deregistration failure (as opposed to
+            // a pre-deregistration rejection like TooManyRequests), propagate
+            // that scrub so SegmentTracker::remove() never re-publishes dead
+            // remote keys.
+            const bool scrubbed_from_transports =
+                advertised &&
+                std::find(transport_desc.transports.begin(),
+                          transport_desc.transports.end(),
+                          transport_type) == transport_desc.transports.end();
+            const bool scrubbed_from_attrs =
+                original_desc.transport_attrs.find(transport_type) !=
+                    original_desc.transport_attrs.end() &&
+                transport_desc.transport_attrs.find(transport_type) ==
+                    transport_desc.transport_attrs.end();
+            if (scrubbed_from_transports || scrubbed_from_attrs) {
+                desc.transport_attrs.erase(transport_type);
+                desc.transports.erase(
+                    std::remove(desc.transports.begin(), desc.transports.end(),
+                                transport_type),
+                    desc.transports.end());
+                if (transport_type == BAREX) {
+                    desc.barex_scrubbed = true;
+                }
+                if (advertised) {
+                    TentMetrics::instance().recordRegisteredBufferBytes(
+                        transport_type,
+                        -static_cast<int64_t>(original_desc.length));
+                }
+            }
             continue;
         }
         desc = std::move(transport_desc);
@@ -1432,6 +1675,9 @@ Status TransferEngineImpl::deregisterRemovedBuffer(BufferDesc& desc) {
             std::remove(desc.transports.begin(), desc.transports.end(),
                         transport_type),
             desc.transports.end());
+        if (transport_type == BAREX) {
+            desc.barex_scrubbed = true;
+        }
         if (advertised) {
             TentMetrics::instance().recordRegisteredBufferBytes(
                 transport_type, -static_cast<int64_t>(original_desc.length));
