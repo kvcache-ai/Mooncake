@@ -5862,6 +5862,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
         if (normalized_tenant.IsDefault()) {
             dfs_eviction_index_.File(key,
                                      std::chrono::system_clock::now());
+            VLOG(1) << "DfsEvictionIndex::File key=" << key;
         }
         return true;
     }
@@ -5883,6 +5884,11 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
                     .get_local_disk_descriptor()
                     .object_size;
         });
+    if (normalized_tenant.IsDefault()) {
+        dfs_eviction_index_.File(
+                key,
+                std::chrono::system_clock::now());
+    }
     return false;
 }
 
@@ -8197,6 +8203,8 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
     uint64_t released_bytes = 0;
     size_t failed = 0;
     uint64_t released = 0;
+    LOG(INFO) << "action=kvcs_dfs_eviction_index"
+              << ", filed=" << dfs_eviction_index_.Size();
     while (released < target_bytes) {
         const auto candidates = dfs_eviction_index_.Coldest(kBatchSize);
         if (candidates.empty()) break;
@@ -8239,14 +8247,18 @@ void MasterService::RunKvcsDfsEviction(const DfsUsageSnapshot& usage) {
 
             auto effect = kvcs_dfs_eviction_->reclaimer.Apply(
                 *ns, *hold, plan, batch_report);
-            hold.reset();
             if (effect) {
+                // Unfile while the write lock is still held: after
+                // hold.reset() a concurrent offload could re-file the
+                // same key, and Unfile would drop that fresh entry.
                 dfs_eviction_index_.Unfile(candidate.key);
+                hold.reset();
                 ++evicted_objects;
                 released += effect->released_bytes;
                 released_bytes += effect->released_bytes;
                 ++progressed;
             } else {
+                hold.reset();
                 ++failed;
             }
         }
@@ -8727,6 +8739,9 @@ auto MasterService::NotifyOffloadSuccess(
                                         .get_local_disk_descriptor()
                                         .object_size;
                             });
+                        dfs_eviction_index_.File(
+                            request_object_id.user_key,
+                            std::chrono::system_clock::now());
                     }
                     handled_existing_object = true;
                 }
