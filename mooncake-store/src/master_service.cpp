@@ -3272,7 +3272,7 @@ struct MasterService::LegacyRestoreContext {
     const std::unordered_map<std::string, OrphanedSegment*>& orphan_by_alias;
     std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>&
         nof_allocators;
-    std::unordered_map<std::string, uint64_t>& accounted_bytes;
+    std::unordered_map<const StandbySegmentInfo*, uint64_t>& accounted_bytes;
     size_t& rejected_count;
     size_t& already_existing_count;
     std::vector<std::pair<TenantId, std::string>>& repair_remove_keys;
@@ -3344,6 +3344,11 @@ tl::expected<void, ErrorCode> MasterService::ValidateLegacyStandbyEntries(
                 ctx.orphan_by_alias.find(buffer.transport_endpoint_);
             if (orphan_it == ctx.orphan_by_alias.end()) {
                 NoteLegacyStandbyRejection(ctx, entry, "unknown_endpoint");
+                valid = false;
+                break;
+            }
+            if (orphan_it->second == nullptr) {
+                NoteLegacyStandbyRejection(ctx, entry, "ambiguous_alias");
                 valid = false;
                 break;
             }
@@ -3469,7 +3474,7 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
         // Per-object bytes join the segment totals only once the whole
         // object validates, so a mid-construction rejection never leaves
         // phantom accounting behind for later capacity checks or metrics.
-        std::unordered_map<std::string, uint64_t> object_bytes;
+        std::unordered_map<const StandbySegmentInfo*, uint64_t> object_bytes;
 
         for (size_t desc_idx = 0; desc_idx < standby_meta.replicas.size();
              ++desc_idx) {
@@ -3483,20 +3488,19 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
                     desc.get_memory_descriptor().buffer_descriptor;
                 OrphanedSegment* orphan =
                     ctx.orphan_by_alias.at(buffer.transport_endpoint_);
-                const StandbySegmentInfo& segment = orphan->info;
+                const StandbySegmentInfo* segment = &orphan->info;
                 if (desc.status != ReplicaStatus::REMOVED &&
                     desc.status != ReplicaStatus::FAILED) {
                     const uint64_t used =
-                        ctx.accounted_bytes[segment.segment_name] +
-                        object_bytes[segment.segment_name];
-                    if (used > segment.capacity ||
-                        buffer.size_ > segment.capacity - used) {
+                        ctx.accounted_bytes[segment] + object_bytes[segment];
+                    if (used > segment->capacity ||
+                        buffer.size_ > segment->capacity - used) {
                         NoteLegacyStandbyRejection(ctx, entry,
                                                    "capacity_overflow");
                         construction_ok = false;
                         break;
                     }
-                    object_bytes[segment.segment_name] += buffer.size_;
+                    object_bytes[segment] += buffer.size_;
                 }
 
                 auto restored_buffer = std::make_unique<AllocatedBuffer>(
@@ -3564,8 +3568,8 @@ tl::expected<void, ErrorCode> MasterService::ConstructLegacyStandbyReplicas(
         if (!construction_ok) {
             continue;
         }
-        for (const auto& [segment_name, bytes] : object_bytes) {
-            ctx.accounted_bytes[segment_name] += bytes;
+        for (const auto& [segment, bytes] : object_bytes) {
+            ctx.accounted_bytes[segment] += bytes;
         }
         ctx.prepared.push_back(
             {accepted_entry.entry, std::move(accepted_entry.tenant_id),
@@ -3646,7 +3650,8 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
                     continue;
                 }
                 auto orphan_it = orphan_by_alias.find(*endpoint);
-                if (orphan_it != orphan_by_alias.end()) {
+                if (orphan_it != orphan_by_alias.end() &&
+                    orphan_it->second != nullptr) {
                     orphan_it->second->replicas_by_tenant[object.tenant_id]
                         .push_back({ref, replica.id()});
                 }
@@ -3904,9 +3909,11 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     orphans.reserve(segments.size());
     std::vector<bool> orphan_readable;
     orphan_readable.reserve(segments.size());
-    // Maps both transport_endpoint and segment_name to the entry in `orphans`
-    // (whose addresses stay stable because of the reserve above).
+    // Endpoints are identities. Names are legacy aliases that resolve only
+    // when unique, so repeated names no longer reject distinct segments.
     std::unordered_map<std::string, OrphanedSegment*> orphan_by_alias;
+    std::unordered_map<std::string, OrphanedSegment*> orphan_by_name;
+    std::unordered_set<std::string> memory_segment_endpoints;
     std::unordered_map<std::string, std::shared_ptr<BufferAllocatorBase>>
         restored_nof_allocators_map;
     for (const auto& seg : segments) {
@@ -3921,13 +3928,9 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                        << ", capacity=" << seg.capacity;
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (orphan_by_alias.contains(seg.transport_endpoint) ||
-            (seg.segment_name != seg.transport_endpoint &&
-             orphan_by_alias.contains(seg.segment_name))) {
-            LOG(ERROR)
-                << "RestoreFromStandbySnapshot: ambiguous memory segment "
-                << "name=" << seg.segment_name
-                << ", endpoint=" << seg.transport_endpoint;
+        if (!memory_segment_endpoints.insert(seg.transport_endpoint).second) {
+            LOG(ERROR) << "RestoreFromStandbySnapshot: duplicate memory "
+                       << "segment endpoint=" << seg.transport_endpoint;
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
@@ -3958,15 +3961,23 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         orphan_readable.push_back(already_mounted);
         OrphanedSegment* slot = &orphans.back();
         orphan_by_alias.emplace(slot->info.transport_endpoint, slot);
-        if (slot->info.segment_name != slot->info.transport_endpoint) {
-            orphan_by_alias.emplace(slot->info.segment_name, slot);
+        auto [name_it, inserted] =
+            orphan_by_name.emplace(slot->info.segment_name, slot);
+        if (!inserted) {
+            name_it->second = nullptr;
+        }
+    }
+    for (const auto& [name, orphan] : orphan_by_name) {
+        if (!orphan_by_alias.contains(name)) {
+            orphan_by_alias.emplace(name, orphan);
         }
     }
 
     // Batch restore spans chunks, so it needs an ordered cross-chunk index.
     std::unordered_map<const StandbySegmentInfo*, std::map<uintptr_t, uint64_t>>
         bounded_memory_ranges;
-    std::unordered_map<std::string, uint64_t> restored_accounted_memory_bytes;
+    std::unordered_map<const StandbySegmentInfo*, uint64_t>
+        restored_accounted_memory_bytes;
     size_t restored_object_count = 0;
     size_t dropped_stale_replica_count = 0;
     size_t skipped_stale_object_count = 0;
@@ -4037,6 +4048,14 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                         dropped_stale_replica = true;
                         continue;
                     }
+                    if (orphan_it->second == nullptr) {
+                        LOG(ERROR)
+                            << "RestoreFromStandbySnapshot: ambiguous memory "
+                            << "segment alias=" << buffer.transport_endpoint_
+                            << ", tenant=" << tenant_id.value()
+                            << ", key=" << user_key;
+                        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                    }
                     if (buffer.size_ != standby_meta.size ||
                         buffer.size_ == 0 ||
                         buffer.buffer_address_ >
@@ -4053,9 +4072,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
                     const auto* segment = &orphan->info;
                     if (desc.status != ReplicaStatus::REMOVED &&
                         desc.status != ReplicaStatus::FAILED) {
-                        auto& bytes =
-                            restored_accounted_memory_bytes[segment
-                                                                ->segment_name];
+                        auto& bytes = restored_accounted_memory_bytes[segment];
                         if (bytes > segment->capacity ||
                             buffer.size_ > segment->capacity - bytes) {
                             LOG(ERROR)
@@ -4365,8 +4382,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // a partial swap.
     size_t unreadable_segments = 0;
     for (size_t i = 0; i < orphans.size(); ++i) {
-        auto charged =
-            restored_accounted_memory_bytes.find(orphans[i].info.segment_name);
+        auto charged = restored_accounted_memory_bytes.find(&orphans[i].info);
         if (charged != restored_accounted_memory_bytes.end()) {
             orphans[i].charged_bytes += charged->second;
         }
