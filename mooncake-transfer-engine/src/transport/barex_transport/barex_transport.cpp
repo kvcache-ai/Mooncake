@@ -260,25 +260,35 @@ int BarexTransport::registerLocalMemoryBase(void *addr, size_t length,
         int num_contexts = static_cast<int>(client_context_list_.size());
         buffer_desc.lkey.assign(num_contexts, 0);
         buffer_desc.rkey.assign(num_contexts, 0);
+        int mapped = 0;
         for (auto &mr : mem.mrs) {
             int dev_id = mr.first;
             if (dev_id >= 0 && dev_id < num_contexts) {
                 buffer_desc.lkey[dev_id] = mr.second->lkey;
                 buffer_desc.rkey[dev_id] = mr.second->rkey;
+                ++mapped;
             }
         }
-        // Devices without their own MR fall back to the first available key
-        // so that transfers can still proceed (single-NIC drivers).
-        if (!mem.mrs.empty()) {
-            uint32_t fallback_lkey = mem.mrs.begin()->second->lkey;
-            uint32_t fallback_rkey = mem.mrs.begin()->second->rkey;
-            for (int i = 0; i < num_contexts; ++i) {
-                if (buffer_desc.lkey[i] == 0 &&
-                    mem.mrs.find(i) == mem.mrs.end()) {
-                    buffer_desc.lkey[i] = fallback_lkey;
-                    buffer_desc.rkey[i] = fallback_rkey;
-                }
-            }
+        // A slot is left at 0 when this buffer has no MR on that device, which
+        // is the honest answer: an lkey belongs to its device's protection
+        // domain, so copying device 0's key into another slot makes every
+        // transfer on that NIC fail with a protection error, and the copied
+        // rkey advertises a registration the peer never made. The device
+        // selectors treat a zero slot as "not eligible" instead.
+        if (mapped != num_contexts) {
+            LOG_FIRST_N(WARNING, 1)
+                << "BarexTransport: buffer " << addr << " has MRs on "
+                << mapped << " of " << num_contexts
+                << " devices, the rest are excluded from device selection";
+        }
+        if (mapped == 0 && !mem.mrs.empty()) {
+            // Every entry fell outside the context range: the SDK's device ids
+            // and client_context_list_ indices disagree, so no slot can be
+            // trusted and every transfer on this buffer will be rejected.
+            LOG(ERROR) << "BarexTransport: none of the " << mem.mrs.size()
+                       << " MR device ids maps to one of the " << num_contexts
+                       << " client contexts, buffer " << addr
+                       << " is unusable";
         }
     }
 
@@ -521,6 +531,22 @@ Status BarexTransport::submitTransferTask(
             __atomic_add_fetch(&task->completion_state, 1, __ATOMIC_ACQ_REL);
         }
     };
+    // fail_unplanned_tasks() skips a task that already queued slices, and
+    // mark_prepared_failed() only reaches slices still in the queue. When the
+    // watermark flushed that task's prefix and a later slice is abandoned, the
+    // posted prefix completes and the task would publish COMPLETED with fewer
+    // bytes than requested. Charge one failed unit for the abandoned tail,
+    // raising slice_count with it so the task still seals into FAILED.
+    auto fail_abandoned_tail = [&](TransferTask *task) {
+        if (__atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE) == 0) return;
+        if (task->batch_id) {
+            toBatchDesc(task->batch_id)
+                .has_failure.store(true, std::memory_order_release);
+        }
+        __atomic_add_fetch(&task->slice_count, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&task->failed_slice_count, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&task->completion_state, 1, __ATOMIC_ACQ_REL);
+    };
     auto local_segment_desc_shared =
         metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     assert(local_segment_desc_shared.get());
@@ -732,17 +758,21 @@ Status BarexTransport::submitTransferTask(
                 // it must not override an explicit nic_hint.
                 if (use_random_dev_ && local_hint.empty())
                     device_id = GetRandomDevice();
+                // A round-robin or random pick can land on a NIC that has
+                // no MR for this buffer; fall back to the device resolved
+                // for the request, which the selector already filtered.
+                const auto &local_keys =
+                    local_segment_desc->buffers[local_buffer_id].lkey;
                 if (device_id < 0 ||
                     device_id >=
                         static_cast<int>(client_context_list_.size()) ||
+                    !barex::deviceHasKey(local_keys, device_id) ||
                     !client_context_list_[device_id]->active()) {
                     device_id = req_local_dev;
                 }
 
                 auto &context = client_context_list_[device_id];
-                slice->rdma.source_lkey =
-                    local_segment_desc->buffers[local_buffer_id]
-                        .lkey[device_id];
+                slice->rdma.source_lkey = local_keys[device_id];
                 slice->rdma.lkey_index = device_id;
                 slice->dest_rkeys =
                     peer_segment_desc->buffers[peer_buffer_id].rkey;
@@ -753,6 +783,7 @@ Status BarexTransport::submitTransferTask(
 
                 if (slices_to_post_total >= kSubmitWatermark) {
                     if (flush_slices()) {
+                        fail_abandoned_tail(&task);
                         fail_unplanned_tasks();
                         return Status::InvalidArgument(
                             "submitPostSend failed");
@@ -805,13 +836,32 @@ Status BarexTransport::submitTransferTask(
                 auto &context = client_context_list_[device_id];
                 assert(context.get());
                 if (!context->active()) continue;
-                assert(context->getCtx()->GetXDevice()->GetId() == device_id);
                 assert(local_buffer_id >= 0 &&
                        static_cast<size_t>(local_buffer_id) <
+                           local_segment_desc->buffers.size());
+                assert(extra_local_buffer_id >= 0 &&
+                       static_cast<size_t>(extra_local_buffer_id) <
                            local_segment_desc->buffers.size());
                 assert(
                     local_segment_desc->buffers[local_buffer_id].lkey.size() ==
                     client_context_list_.size());
+                // BAREX_USE_RANDOM_DEV can land on a NIC that has no MR for
+                // one of the buffers this slice spans; the selector only
+                // guarantees the key for the device it returns. Retry instead
+                // of posting a key we do not own.
+                const auto &local_keys =
+                    local_segment_desc->buffers[local_buffer_id].lkey;
+                const auto &extra_keys =
+                    extra_local_buffer_id
+                        ? local_segment_desc->buffers[extra_local_buffer_id]
+                              .lkey
+                        : local_keys;
+                if (!barex::deviceHasKey(local_keys, device_id) ||
+                    (extra_local_buffer_id &&
+                     !barex::deviceHasKey(extra_keys, device_id))) {
+                    continue;
+                }
+                assert(context->getCtx()->GetXDevice()->GetId() == device_id);
                 // 4 types, local:peer = 1:1, 1:2, 2:1, 2:2
                 if (!extra_local_buffer_id && !extra_peer_buffer_id) {  // 1:1
                     slice->rdma.source_lkey =
@@ -1133,6 +1183,7 @@ Status BarexTransport::submitTransferTask(
                 LOG(ERROR)
                     << "Memory region not registered by any active device(s): "
                     << source_addr;
+                fail_abandoned_tail(&task);
                 mark_prepared_failed();
                 fail_unplanned_tasks();
                 return Status::AddressNotRegistered(
@@ -1142,6 +1193,7 @@ Status BarexTransport::submitTransferTask(
 
             if (slices_to_post_total >= kSubmitWatermark) {
                 if (flush_slices()) {
+                    fail_abandoned_tail(&task);
                     fail_unplanned_tasks();
                     return Status::InvalidArgument("submitPostSend failed");
                 }
@@ -1777,8 +1829,19 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
             }
             // For peer (non-local), skip device selection
             if (!local) return ret;
-            // A single context is the only possible answer; skip the lookup.
-            if (client_context_list_.size() == 1) {
+            int num_ctx = static_cast<int>(client_context_list_.size());
+            // A device is only eligible when it is active AND this buffer has
+            // its own MR there. A zero slot means the registration never
+            // covered that NIC (see registerLocalMemoryBase); selecting it
+            // would post an lkey from another protection domain.
+            auto has_local_key = [&](int did) {
+                return barex::deviceHasKey(buffer_desc.lkey, did);
+            };
+            // A single context is the only possible answer; skip the lookup,
+            // but it still has to hold an MR for this buffer, otherwise the
+            // submit path would post a key from another protection domain.
+            if (num_ctx == 1) {
+                if (!has_local_key(0)) return ERR_ADDRESS_NOT_REGISTERED;
                 device_id = 0;
                 last_device_id = 0;
                 return ret;
@@ -1795,7 +1858,6 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
             // back to a random device after one inactive hit, which would
             // silently pick a NIC far from the buffer.
             constexpr int kMaxTopoTries = 4;
-            int num_ctx = static_cast<int>(client_context_list_.size());
             bool found_active = false;
             // A nic_hint only biases the initial placement: retries fall back
             // to the NUMA order, so a hint pointing at a dead NIC can never
@@ -1808,7 +1870,7 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
                 if (did < 0)
                     did = desc->topology.getDeviceIndex(kWildcardLocation,
                                                         hint);
-                if (did >= 0 && did < num_ctx &&
+                if (has_local_key(did) &&
                     client_context_list_[did]->active()) {
                     device_id = did;
                     found_active = true;
@@ -1817,7 +1879,7 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
             for (int t = 0; t < kMaxTopoTries && !found_active; ++t) {
                 int try_retry = retry_count + t;
                 int did = desc->topology.selectDevice(location, try_retry);
-                if (did >= 0 && did < num_ctx &&
+                if (has_local_key(did) &&
                     client_context_list_[did]->active()) {
                     device_id = did;
                     last_device_id = device_id;
@@ -1830,7 +1892,7 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
                 int try_retry = retry_count + t;
                 int did =
                     desc->topology.selectDevice(kWildcardLocation, try_retry);
-                if (did >= 0 && did < num_ctx &&
+                if (has_local_key(did) &&
                     client_context_list_[did]->active()) {
                     device_id = did;
                     last_device_id = device_id;
@@ -1838,19 +1900,39 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
                 }
             }
             if (found_active) return ret;
-            // Last resort: any active device, then device 0.
+            // Last resort: any active device that can actually reach this
+            // buffer. GetRandomDevice() only knows the active set, so a random
+            // pick may land on a NIC without an MR; scan for a usable one
+            // instead of posting a key we do not have.
             device_id = GetRandomDevice();
-            if (device_id >= 0) {
-                last_device_id = device_id;
-                return ret;
+            if (!has_local_key(device_id)) {
+                device_id = -1;
+                for (int did = 0; did < num_ctx; ++did) {
+                    if (has_local_key(did) &&
+                        client_context_list_[did]->active()) {
+                        device_id = did;
+                        break;
+                    }
+                }
             }
+            if (device_id < 0) {
+                // The address is registered but no active NIC holds an MR for
+                // it. Fall out of the binary search instead of looping: the
+                // match is unique, so no other buffer can answer.
+                break;
+            }
+            last_device_id = device_id;
+            return ret;
         }
     }
 
     if (local) {
-        LOG(WARNING) << "selectDeviceByDichotomy: address not found in "
-                     << buffers.size() << " buffers,"
-                     << " offset=" << (void *)offset << " length=" << length;
+        // Covers both "no buffer covers this range" and "the buffer is
+        // registered but no active NIC holds an MR for it".
+        LOG(WARNING) << "selectDeviceByDichotomy: no buffer with a usable "
+                     << "device for offset=" << (void *)offset
+                     << " length=" << length << ", " << buffers.size()
+                     << " buffers";
     }
     return ERR_ADDRESS_NOT_REGISTERED;
 }
