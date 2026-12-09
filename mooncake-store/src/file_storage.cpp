@@ -257,9 +257,10 @@ FileStorage::FileStorage(const FileStorageConfig& config,
     // Export 0 from the start: an unset gauge has no series at all.
     if (ssd_metric_) ssd_metric_->ssd_disk_fenced.update(0);
 
-    // Register the client buffer with the process-wide io_uring fixed-buffer
-    // mechanism. This must happen before any I/O threads start so that they
-    // can lazily pick up the registration on their first I/O call.
+    // Register the client buffer with the process-wide io_uring
+    // fixed-buffer mechanism. This must happen before any I/O threads start
+    // so that they can lazily pick up the registration on their first I/O
+    // call.
 #ifdef USE_URING
     if (config.use_uring) {
         auto aligned_allocator =
@@ -310,6 +311,7 @@ tl::expected<void, ErrorCode> FileStorage::Shutdown() {
     }
     // A metadata rescan can still be reading through the storage backend.
     if (rescan_future_.valid()) rescan_future_.wait();
+    ClearPromotionReuseCache();
     if (staging_registered_) {
         auto result = client_->unregisterLocalMemory(
             client_buffer_allocator_->getBase(), true);
@@ -353,6 +355,10 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     if (enable_offloading_result.has_value()) {
         LOG(INFO) << "IsEnableOffloading result: "
                   << (enable_offloading_result.value() ? "true" : "false");
+        if (config_.enable_foreground_read_promotion_reuse) {
+            LOG(INFO) << "Foreground read promotion reuse enabled (max_bytes="
+                      << config_.promotion_reuse_max_bytes << ")";
+        }
     } else {
         LOG(INFO) << "IsEnableOffloading result: error: "
                   << enable_offloading_result.error();
@@ -452,12 +458,14 @@ tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadBatch(const std::vector<std::string>& keys,
                        const std::vector<int64_t>& sizes, bool prefer_pinned) {
     const bool use_pinned = prefer_pinned && pinned_restore_arena_allocator_;
+    bool allocated_from_pinned = use_pinned;
     auto& allocator = use_pinned ? *pinned_restore_arena_allocator_
                                  : *client_buffer_allocator_;
     auto allocate_res = AllocateBatch(keys, sizes, allocator);
     if (!allocate_res && use_pinned &&
         allocate_res.error() == ErrorCode::BUFFER_OVERFLOW) {
         VLOG(1) << "Pinned SSD restore arena exhausted; using default arena";
+        allocated_from_pinned = false;
         allocate_res = AllocateBatch(keys, sizes, *client_buffer_allocator_);
     }
     if (!allocate_res) {
@@ -465,6 +473,7 @@ FileStorage::LoadBatch(const std::vector<std::string>& keys,
         return tl::make_unexpected(allocate_res.error());
     }
     auto allocated_batch = std::move(allocate_res.value());
+    allocated_batch->registered_for_transfer = !allocated_from_pinned;
     auto result = BatchLoad(allocated_batch->slices);
     if (!result) {
         LOG(ERROR) << "Batch load object failed,err_code = " << result.error();
@@ -624,11 +633,239 @@ void FileStorage::PartitionUnbucketedTasks(
 // Source replacement must not let a later read join pre-mutation staging.
 struct FileStorage::ColdReadInvalidation {
     FileStorage& storage;
-    explicit ColdReadInvalidation(FileStorage& owner) : storage(owner) {
+    bool invalidate_promotion_reuse;
+    explicit ColdReadInvalidation(FileStorage& owner,
+                                  bool invalidate_reuse = true)
+        : storage(owner), invalidate_promotion_reuse(invalidate_reuse) {
         storage.inflight_cold_reads_.Clear();
+        if (invalidate_promotion_reuse) {
+            storage.InvalidatePromotionReuseCache();
+        }
     }
-    ~ColdReadInvalidation() { storage.inflight_cold_reads_.Clear(); }
+    ~ColdReadInvalidation() {
+        storage.inflight_cold_reads_.Clear();
+        if (invalidate_promotion_reuse) {
+            storage.InvalidatePromotionReuseCache();
+        }
+    }
 };
+
+std::vector<uint64_t> FileStorage::SnapshotPromotionReuseKeyGens(
+    const std::vector<std::string>& keys) const {
+    std::vector<uint64_t> gens;
+    if (!config_.enable_foreground_read_promotion_reuse) {
+        return gens;
+    }
+    gens.reserve(keys.size());
+    for (const auto& key : keys) {
+        gens.push_back(
+            promotion_reuse_key_gens_[PromotionReuseKeyStripe(key)].load(
+                std::memory_order_acquire));
+    }
+    return gens;
+}
+
+void FileStorage::ErasePromotionReuseEntryLocked(
+    std::unordered_map<std::string, PromotionReuseEntry>::iterator it,
+    std::vector<std::shared_ptr<AllocatedBatch>>& to_drop) {
+    promotion_reuse_fifo_.erase(it->second.fifo_it);
+    const AllocatedBatch* batch_ptr = it->second.batch.get();
+    if (batch_ptr != nullptr) {
+        auto batch_it = promotion_reuse_batches_.find(batch_ptr);
+        if (batch_it != promotion_reuse_batches_.end()) {
+            if (batch_it->second.ref_count <= 1) {
+                promotion_reuse_retained_bytes_ -= batch_it->second.bytes;
+                promotion_reuse_batches_.erase(batch_it);
+            } else {
+                batch_it->second.ref_count -= 1;
+            }
+        }
+        to_drop.push_back(std::move(it->second.batch));
+    }
+    promotion_reuse_map_.erase(it);
+}
+
+void FileStorage::InvalidatePromotionReuseCache() {
+    promotion_reuse_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    ClearPromotionReuseCache();
+}
+
+void FileStorage::InvalidatePromotionReuseKeys(
+    const std::vector<std::string>& storage_keys) {
+    if (storage_keys.empty()) {
+        return;
+    }
+    std::vector<std::shared_ptr<AllocatedBatch>> to_drop;
+    {
+        MutexLocker locker(&promotion_reuse_mutex_);
+        // Always advance per-key write generations under the reuse lock even if
+        // the map is currently empty, so an in-flight BatchGet that loaded an
+        // older value cannot publish stale bytes after this offload overwrites
+        // the key.
+        for (const auto& key : storage_keys) {
+            promotion_reuse_key_gens_[PromotionReuseKeyStripe(key)].fetch_add(
+                1, std::memory_order_acq_rel);
+            auto it = promotion_reuse_map_.find(key);
+            if (it != promotion_reuse_map_.end()) {
+                ErasePromotionReuseEntryLocked(it, to_drop);
+            }
+        }
+    }
+}
+
+void FileStorage::ClearPromotionReuseCache() {
+    std::vector<std::shared_ptr<AllocatedBatch>> to_drop;
+    {
+        MutexLocker locker(&promotion_reuse_mutex_);
+        to_drop.reserve(promotion_reuse_map_.size());
+        for (auto& [_, entry] : promotion_reuse_map_) {
+            to_drop.push_back(std::move(entry.batch));
+        }
+        promotion_reuse_map_.clear();
+        promotion_reuse_fifo_.clear();
+        promotion_reuse_batches_.clear();
+        promotion_reuse_retained_bytes_ = 0;
+    }
+}
+
+void FileStorage::PublishForegroundReadForPromotion(
+    const std::shared_ptr<AllocatedBatch>& batch,
+    const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+    uint64_t read_epoch, const std::vector<uint64_t>& read_key_gens) {
+    if (!config_.enable_foreground_read_promotion_reuse || !batch ||
+        !batch->registered_for_transfer ||
+        config_.promotion_reuse_max_bytes <= 0 ||
+        read_key_gens.size() != keys.size()) {
+        return;
+    }
+    // Reject publication if any global storage mutation happened during read.
+    if (promotion_reuse_epoch_.load(std::memory_order_acquire) != read_epoch) {
+        return;
+    }
+    const uint64_t max_bytes =
+        static_cast<uint64_t>(config_.promotion_reuse_max_bytes);
+    // Holding any entry referencing `batch` pins all buffer handles in `batch`
+    // until the last shared_ptr is released. Charge the whole batch once and
+    // reject any batch whose total retained footprint exceeds the cap.
+    const uint64_t batch_bytes =
+        batch->allocated_bytes > 0 ? batch->allocated_bytes : batch->total_size;
+    if (batch_bytes == 0 || batch_bytes > max_bytes) {
+        return;
+    }
+    const auto expires_at =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(config_.client_buffer_gc_ttl_ms);
+
+    std::vector<std::shared_ptr<AllocatedBatch>> evicted_batches;
+    {
+        MutexLocker locker(&promotion_reuse_mutex_);
+        // Re-check epoch under the lock so concurrent invalidation wins.
+        if (promotion_reuse_epoch_.load(std::memory_order_acquire) !=
+            read_epoch) {
+            return;
+        }
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (sizes[i] <= 0) {
+                continue;
+            }
+            // Reject stale key if a per-key offload invalidated its stripe
+            // while this read was in flight.
+            if (promotion_reuse_key_gens_[PromotionReuseKeyStripe(keys[i])]
+                    .load(std::memory_order_acquire) != read_key_gens[i]) {
+                continue;
+            }
+            const auto slice_it = batch->slices.find(keys[i]);
+            if (slice_it == batch->slices.end() ||
+                slice_it->second.ptr == nullptr ||
+                slice_it->second.size != static_cast<size_t>(sizes[i])) {
+                continue;
+            }
+            auto existing = promotion_reuse_map_.find(keys[i]);
+            if (existing != promotion_reuse_map_.end()) {
+                ErasePromotionReuseEntryLocked(existing, evicted_batches);
+            }
+            auto batch_it = promotion_reuse_batches_.find(batch.get());
+            uint64_t incremental_bytes =
+                (batch_it == promotion_reuse_batches_.end()) ? batch_bytes : 0;
+            while (!promotion_reuse_fifo_.empty() &&
+                   promotion_reuse_retained_bytes_ + incremental_bytes >
+                       max_bytes) {
+                const std::string& oldest = promotion_reuse_fifo_.front();
+                auto it = promotion_reuse_map_.find(oldest);
+                if (it != promotion_reuse_map_.end()) {
+                    ErasePromotionReuseEntryLocked(it, evicted_batches);
+                } else {
+                    promotion_reuse_fifo_.pop_front();
+                }
+                batch_it = promotion_reuse_batches_.find(batch.get());
+                incremental_bytes = (batch_it == promotion_reuse_batches_.end())
+                                        ? batch_bytes
+                                        : 0;
+            }
+            if (promotion_reuse_retained_bytes_ + incremental_bytes >
+                max_bytes) {
+                continue;
+            }
+            promotion_reuse_fifo_.push_back(keys[i]);
+            auto fifo_it = std::prev(promotion_reuse_fifo_.end());
+            promotion_reuse_map_.emplace(
+                keys[i], PromotionReuseEntry{.batch = batch,
+                                             .slice = slice_it->second,
+                                             .epoch = read_epoch,
+                                             .key_gen = read_key_gens[i],
+                                             .expires_at = expires_at,
+                                             .fifo_it = fifo_it});
+            if (batch_it == promotion_reuse_batches_.end()) {
+                promotion_reuse_batches_.emplace(
+                    batch.get(),
+                    RetainedBatchCharge{.bytes = batch_bytes, .ref_count = 1});
+                promotion_reuse_retained_bytes_ += batch_bytes;
+            } else {
+                batch_it->second.ref_count += 1;
+            }
+        }
+    }
+}
+
+std::optional<FileStorage::PromotionReuseEntry>
+FileStorage::TakeForegroundReadForPromotion(const std::string& storage_key,
+                                            int64_t expected_size) {
+    if (!config_.enable_foreground_read_promotion_reuse || expected_size <= 0) {
+        return std::nullopt;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t current_epoch =
+        promotion_reuse_epoch_.load(std::memory_order_acquire);
+    std::optional<PromotionReuseEntry> taken;
+    std::vector<std::shared_ptr<AllocatedBatch>> dropped_batches;
+    {
+        MutexLocker locker(&promotion_reuse_mutex_);
+        auto it = promotion_reuse_map_.find(storage_key);
+        if (it == promotion_reuse_map_.end()) {
+            return std::nullopt;
+        }
+        const uint64_t current_key_gen =
+            promotion_reuse_key_gens_[PromotionReuseKeyStripe(storage_key)]
+                .load(std::memory_order_acquire);
+        const bool valid =
+            it->second.epoch == current_epoch &&
+            it->second.key_gen == current_key_gen &&
+            now < it->second.expires_at && it->second.batch != nullptr &&
+            it->second.slice.ptr != nullptr &&
+            it->second.slice.size == static_cast<size_t>(expected_size);
+        if (valid) {
+            PromotionReuseEntry out;
+            out.batch = it->second.batch;
+            out.slice = it->second.slice;
+            out.epoch = it->second.epoch;
+            out.key_gen = it->second.key_gen;
+            out.expires_at = it->second.expires_at;
+            taken = std::move(out);
+        }
+        ErasePromotionReuseEntryLocked(it, dropped_batches);
+    }
+    return taken;
+}
 
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
 FileStorage::LoadBatchShared(const std::vector<std::string>& keys,
@@ -684,12 +921,17 @@ FileStorage::StagingPointersInOrder(const AllocatedBatch& batch,
 
 tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes) {
+    const uint64_t read_epoch =
+        promotion_reuse_epoch_.load(std::memory_order_acquire);
+    const auto read_key_gens = SnapshotPromotionReuseKeyGens(keys);
     auto key = BuildColdReadFlightKey(keys, sizes);
     if (!key) return BatchGetOnce(keys, sizes);
     auto loaded = LoadBatchShared(keys, sizes, false, std::move(*key));
     if (!loaded) return tl::make_unexpected(loaded.error());
     auto pointers = StagingPointersInOrder(**loaded, keys, sizes);
     if (!pointers) return BatchGetOnce(keys, sizes);
+    PublishForegroundReadForPromotion(*loaded, keys, sizes, read_epoch,
+                                      read_key_gens);
     // Register only the actual consumer's alias, not a hidden producer id.
     return ShareStagingBuffer(*loaded, std::move(*pointers));
 }
@@ -718,6 +960,9 @@ FileStorage::BatchGetResult FileStorage::ShareStagingBuffer(
 tl::expected<FileStorage::LocalBatchResult, ErrorCode>
 FileStorage::BatchGetLocal(const std::vector<std::string>& keys,
                            const std::vector<int64_t>& sizes) {
+    const uint64_t read_epoch =
+        promotion_reuse_epoch_.load(std::memory_order_acquire);
+    const auto read_key_gens = SnapshotPromotionReuseKeyGens(keys);
     auto key = BuildColdReadFlightKey(keys, sizes);
     auto loaded = key ? LoadBatchShared(keys, sizes, true, *key)
                       : LoadBatch(keys, sizes, true);
@@ -730,6 +975,8 @@ FileStorage::BatchGetLocal(const std::vector<std::string>& keys,
     } else {
         result.pointers = (*loaded)->pointers;
     }
+    PublishForegroundReadForPromotion(*loaded, keys, sizes, read_epoch,
+                                      read_key_gens);
     // Shared metadata must remain immutable for the other readers.
     result.owner = std::move(*loaded);
     return result;
@@ -1010,13 +1257,27 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             return res;
         };
+        std::vector<std::string> offload_storage_keys;
+        offload_storage_keys.reserve(host_batch_object.size());
+        for (const auto& [storage_key, _] : host_batch_object) {
+            offload_storage_keys.push_back(storage_key);
+        }
         auto offload_res = [&] {
-            ColdReadInvalidation invalidate(*this);
-            return storage_backend_->BatchOffload(
+            // Appending new buckets must not wipe unrelated cached foreground
+            // reads; only invalidate keys being written or actually evicted.
+            ColdReadInvalidation invalidate(*this,
+                                            /*invalidate_reuse=*/false);
+            InvalidatePromotionReuseKeys(offload_storage_keys);
+            auto res = storage_backend_->BatchOffload(
                 host_batch_object, bucket_complete_handler,
                 [this](const std::vector<std::string>& evicted_keys) {
+                    if (!evicted_keys.empty()) {
+                        InvalidatePromotionReuseCache();
+                    }
                     return NotifyEvictedDiskReplicas(evicted_keys);
                 });
+            InvalidatePromotionReuseKeys(offload_storage_keys);
+            return res;
         }();
 
         // Release staging buffers back to pool.
@@ -1168,11 +1429,16 @@ tl::expected<void, ErrorCode> FileStorage::RunDiskWatermarkEviction() {
     }
 
     auto eviction_result = [&] {
-        ColdReadInvalidation invalidate(*this);
+        // Watermark checks run on every heartbeat tick and are usually a no-op;
+        // invalidate promotion reuse only when eviction actually removes keys.
+        ColdReadInvalidation invalidate(*this, /*invalidate_reuse=*/false);
         return storage_backend_->EvictAboveDiskWatermark(
             config_.disk_eviction_high_watermark_ratio,
             config_.disk_eviction_low_watermark_ratio,
             [this](const std::vector<std::string>& evicted_keys) {
+                if (!evicted_keys.empty()) {
+                    InvalidatePromotionReuseCache();
+                }
                 return NotifyEvictedDiskReplicas(evicted_keys);
             });
     }();
@@ -1804,36 +2070,76 @@ tl::expected<void, ErrorCode> FileStorage::PromoteOneKeyFromLocalDisk(
     // for the full reaper TTL.
     PromotionStateGuard guard(client_.get(), key, tenant_id);
 
-    // (a) Allocate an O_DIRECT-aligned staging buffer and read the bytes
-    // from the local SSD backend into it. AllocateBatch returns a
-    // shared_ptr<AllocatedBatch> whose BufferHandles RAII-release the
-    // staging space when the local goes out of scope.
-    std::vector<std::string> single_key{storage_key};
-    std::vector<int64_t> single_size{size};
-    auto allocate_res =
-        AllocateBatch(single_key, single_size, *client_buffer_allocator_);
-    if (!allocate_res) {
-        LOG(WARNING) << "Promotion: AllocateBatch failed for key=" << key
-                     << ", error=" << allocate_res.error();
-        return tl::make_unexpected(allocate_res.error());
+    // (a) Obtain whole-object bytes in staging memory. When foreground-read
+    // payload reuse is enabled (#5458 Track 2), first check if a validated
+    // whole-object foreground BatchGet already staged this exact source without
+    // any intervening storage mutation; otherwise fall back to reading SSD
+    // (sharing an in-flight LoadBatchShared when possible).
+    std::shared_ptr<AllocatedBatch> staging;
+    Slice tx_slice{nullptr, 0};
+    bool reused_foreground_payload = false;
+    if (auto reused = TakeForegroundReadForPromotion(storage_key, size)) {
+        // Re-verify the backend still reports the same object size before
+        // reusing bytes (defends against any uninvalidated size mismatch).
+        auto current_size = storage_backend_->GetObjectDataSize(storage_key);
+        if (!current_size || *current_size == size) {
+            staging = std::move(reused->batch);
+            tx_slice = reused->slice;
+            reused_foreground_payload = true;
+            if (ssd_metric_ != nullptr) {
+                ssd_metric_->ssd_promotion_payload_reused.inc(1);
+                ssd_metric_->ssd_promotion_payload_reused_bytes.inc(size);
+            }
+            VLOG(1) << "Promotion: reused foreground read payload for key="
+                    << key << ", size=" << size;
+        }
     }
-    auto staging = allocate_res.value();
-    auto load_res = BatchLoad(staging->slices);
-    if (!load_res) {
-        LOG(WARNING) << "Promotion: BatchLoad failed for key=" << key
-                     << ", error=" << load_res.error();
-        return tl::make_unexpected(load_res.error());
+    if (!reused_foreground_payload) {
+        std::vector<std::string> single_key{storage_key};
+        std::vector<int64_t> single_size{size};
+        if (config_.enable_foreground_read_promotion_reuse) {
+            auto flight_key = BuildColdReadFlightKey(single_key, single_size);
+            auto loaded = flight_key
+                              ? LoadBatchShared(single_key, single_size, false,
+                                                std::move(*flight_key))
+                              : LoadBatch(single_key, single_size, false);
+            if (!loaded) {
+                LOG(WARNING)
+                    << "Promotion: LoadBatchShared failed for key=" << key
+                    << ", error=" << loaded.error();
+                return tl::make_unexpected(loaded.error());
+            }
+            staging = std::move(loaded.value());
+        } else {
+            auto allocate_res = AllocateBatch(single_key, single_size,
+                                              *client_buffer_allocator_);
+            if (!allocate_res) {
+                LOG(WARNING)
+                    << "Promotion: AllocateBatch failed for key=" << key
+                    << ", error=" << allocate_res.error();
+                return tl::make_unexpected(allocate_res.error());
+            }
+            staging = allocate_res.value();
+            auto load_res = BatchLoad(staging->slices);
+            if (!load_res) {
+                LOG(WARNING) << "Promotion: BatchLoad failed for key=" << key
+                             << ", error=" << load_res.error();
+                return tl::make_unexpected(load_res.error());
+            }
+        }
+        auto slice_it = staging->slices.find(storage_key);
+        if (slice_it == staging->slices.end()) {
+            LOG(WARNING) << "Promotion: staging slice missing for key=" << key;
+            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+        tx_slice = slice_it->second;
     }
 
     // (b) TE-write from the staging slice into the freshly-allocated
-    // MEMORY replica. Slice ptr may have been bumped by O_DIRECT offset
-    // correction in BatchLoad, so re-read it from the slice map.
-    auto slice_it = staging->slices.find(storage_key);
-    if (slice_it == staging->slices.end()) {
-        LOG(WARNING) << "Promotion: staging slice missing for key=" << key;
-        return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    std::vector<Slice> tx_slices{slice_it->second};
+    // MEMORY replica. Holding `staging` (shared_ptr<AllocatedBatch>) keeps
+    // the buffer pinned until PromotionWrite finishes even if the foreground
+    // reader releases its own alias earlier (release by completion).
+    std::vector<Slice> tx_slices{tx_slice};
     ErrorCode write_err = client_->PromotionWrite(
         alloc_result.value().memory_descriptor, tx_slices);
     if (write_err != ErrorCode::OK) {
@@ -2098,6 +2404,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
     static constexpr size_t kDirectIOAlignment = 4096;
 
     u_int64_t total_size = 0;
+    uint64_t allocated_bytes = 0;
     bool gc_triggered = false;
     for (size_t i = 0; i < keys.size(); ++i) {
         if (sizes[i] < 0 || sizes[i] > config_.local_buffer_size) {
@@ -2119,6 +2426,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         if (!alloc_result && !gc_triggered &&
             &allocator == client_buffer_allocator_.get()) {
             gc_triggered = true;
+            ClearPromotionReuseCache();
             {
                 auto gc_now = std::chrono::steady_clock::now();
                 for (auto& shard : client_buffer_shards_) {
@@ -2148,6 +2456,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         }
 
         total_size += data_size;
+        allocated_bytes += alloc_size;
         result->slices.emplace(keys[i], Slice{data_ptr, data_size});
         // pointers will be adjusted after BatchLoad (offset_in_buffer
         // correction)
@@ -2155,6 +2464,7 @@ FileStorage::AllocateBatch(const std::vector<std::string>& keys,
         result->handles.emplace_back(std::move(alloc_result.value()));
     }
     result->total_size = total_size;
+    result->allocated_bytes = allocated_bytes;
     return result;
 }
 
@@ -2174,6 +2484,21 @@ void FileStorage::ClientBufferGCThreadFunc() {
                     } else {
                         ++it;
                     }
+                }
+            }
+        }
+        {
+            const auto gc_now = std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<AllocatedBatch>> expired;
+            {
+                MutexLocker locker(&promotion_reuse_mutex_);
+                for (auto it = promotion_reuse_map_.begin();
+                     it != promotion_reuse_map_.end();) {
+                    auto next = std::next(it);
+                    if (gc_now >= it->second.expires_at) {
+                        ErasePromotionReuseEntryLocked(it, expired);
+                    }
+                    it = next;
                 }
             }
         }

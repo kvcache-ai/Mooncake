@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <list>
 #include <condition_variable>
 #include <functional>
 #include <future>
@@ -234,6 +235,12 @@ class FileStorage {
         std::unordered_map<std::string, Slice> slices;
         std::vector<uint64_t> pointers;
         uint64_t total_size;
+        // Sum of underlying staging handle allocations (including O_DIRECT
+        // alignment padding) kept alive while any shared_ptr owns this batch.
+        uint64_t allocated_bytes = 0;
+        // True iff buffers came from client_buffer_allocator_ (registered with
+        // TransferEngine for remote RDMA/ADXL writes such as PromotionWrite).
+        bool registered_for_transfer = true;
 
         AllocatedBatch() : batch_id(0), total_size(0) {}
         AllocatedBatch(AllocatedBatch&&) = default;
@@ -439,6 +446,59 @@ class FileStorage {
     }
 
     std::atomic<uint64_t> next_batch_id_{1};
+
+    // Opt-in (#5458 Track 2) bounded transient handoff of completed
+    // whole-object foreground LOCAL_DISK read payloads for best-effort
+    // promotion reuse. Partial reads (BatchGetRanges) never populate this
+    // table. Any storage mutation bumps promotion_reuse_epoch_ and clears all
+    // entries via ColdReadInvalidation; staging allocation pressure also drains
+    // idle entries before failing with BUFFER_OVERFLOW.
+    static constexpr size_t kPromotionReuseKeyGenStripes = 4096;
+    struct PromotionReuseEntry {
+        std::shared_ptr<AllocatedBatch> batch;
+        Slice slice{nullptr, 0};
+        uint64_t epoch{0};
+        uint64_t key_gen{0};
+        std::chrono::steady_clock::time_point expires_at{};
+        std::list<std::string>::iterator fifo_it{};
+    };
+    struct RetainedBatchCharge {
+        uint64_t bytes{0};
+        size_t ref_count{0};
+    };
+    static size_t PromotionReuseKeyStripe(
+        const std::string& storage_key) noexcept {
+        return std::hash<std::string>{}(storage_key) &
+               (kPromotionReuseKeyGenStripes - 1);
+    }
+    std::vector<uint64_t> SnapshotPromotionReuseKeyGens(
+        const std::vector<std::string>& keys) const;
+    void ErasePromotionReuseEntryLocked(
+        std::unordered_map<std::string, PromotionReuseEntry>::iterator it,
+        std::vector<std::shared_ptr<AllocatedBatch>>& to_drop);
+    void PublishForegroundReadForPromotion(
+        const std::shared_ptr<AllocatedBatch>& batch,
+        const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
+        uint64_t read_epoch, const std::vector<uint64_t>& read_key_gens);
+    std::optional<PromotionReuseEntry> TakeForegroundReadForPromotion(
+        const std::string& storage_key, int64_t expected_size);
+    void InvalidatePromotionReuseCache();
+    void ClearPromotionReuseCache();
+    void InvalidatePromotionReuseKeys(
+        const std::vector<std::string>& storage_keys);
+
+    Mutex promotion_reuse_mutex_;
+    std::atomic<uint64_t> promotion_reuse_epoch_{1};
+    std::array<std::atomic<uint64_t>, kPromotionReuseKeyGenStripes>
+        promotion_reuse_key_gens_{};
+    uint64_t promotion_reuse_retained_bytes_ GUARDED_BY(promotion_reuse_mutex_){
+        0};
+    std::list<std::string> promotion_reuse_fifo_
+        GUARDED_BY(promotion_reuse_mutex_);
+    std::unordered_map<std::string, PromotionReuseEntry> promotion_reuse_map_
+        GUARDED_BY(promotion_reuse_mutex_);
+    std::unordered_map<const AllocatedBatch*, RetainedBatchCharge>
+        promotion_reuse_batches_ GUARDED_BY(promotion_reuse_mutex_);
 
     /**
      * @brief Partition drained-but-unbucketed offload tasks into NACKs vs

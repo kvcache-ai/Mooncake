@@ -150,6 +150,12 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     config.client_buffer_gc_ttl_ms =
         Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS,
                         config.client_buffer_gc_ttl_ms);
+    config.enable_foreground_read_promotion_reuse = Environ::ReadOr(
+        Variables::MOONCAKE_OFFLOAD_REUSE_FOREGROUND_READ_FOR_PROMOTION,
+        config.enable_foreground_read_promotion_reuse);
+    config.promotion_reuse_max_bytes =
+        Environ::ReadOr(Variables::MOONCAKE_OFFLOAD_PROMOTION_REUSE_MAX_BYTES,
+                        config.promotion_reuse_max_bytes);
 
     const auto enable_disk_watermark_eviction = Environ::ReadOr(
         Variables::MOONCAKE_OFFLOAD_ENABLE_DISK_WATERMARK_EVICTION,
