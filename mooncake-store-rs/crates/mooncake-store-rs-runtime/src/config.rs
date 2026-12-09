@@ -252,7 +252,20 @@ impl CompatSetupArgs {
         } = self;
 
         let keyspace = keyspace.map(MetadataKeyspace::new).unwrap_or_default();
-        let stable_id = stable_id.unwrap_or_else(|| format!("py-store-{}", now_ms()));
+        // The default identity must be unique per client: a bare timestamp
+        // collides when several clients (e.g. inference-server ranks or
+        // multiprocess benchmarks) initialize within the same millisecond, and
+        // the lease allocator then treats the later startups as restarts of
+        // one client — each new process takes over the previous lease (higher
+        // epoch) and the earlier clients silently lose their placement
+        // identity (observed as "not enough writable placement targets:
+        // reserved=1 need=2" for every put). A random suffix covers clients
+        // created by the same process within the same millisecond as well as
+        // pid reuse across hosts; the timestamp is kept for troubleshooting.
+        // Restart-takeover semantics remain available by passing an explicit
+        // stable_id (or MC_STORE_RS_STABLE_ID).
+        let stable_id =
+            stable_id.unwrap_or_else(|| format!("py-store-{}-{}", now_ms(), nanoid::nanoid!(8)));
         let transport_backend = resolve_transport_backend(transport_backend.as_deref())?;
         let timeouts = timeouts.unwrap_or_else(CompatTimeoutConfig::from_env);
         let cold_tier_targets = resolve_cold_tier_target_config(
@@ -721,10 +734,36 @@ fn normalize_transport_listen_endpoint(
             )));
         }
     }
-    Ok((
-        embedded_host.to_string(),
-        transport_rpc_port.or(embedded_port),
-    ))
+    let port = match (transport_rpc_port, embedded_port) {
+        (Some(explicit), _) => Some(explicit),
+        (None, Some(embedded)) => Some(embedded),
+        // No port configured: allocate a free ephemeral port instead of
+        // letting the transport engine fall back to its shared default
+        // (12001). The default collides when several client processes run on
+        // the same host — every process then announces the same transport
+        // endpoint, remote peers connect to the wrong process, and replica
+        // placement to those peers fails (observed as "not enough writable
+        // placement targets: reserved=1 need=2" for every put in a
+        // multi-process deployment).
+        (None, None) => Some(allocate_free_transport_port()?),
+    };
+    Ok((embedded_host.to_string(), port))
+}
+
+fn allocate_free_transport_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| {
+        StoreError::InvalidState(format!(
+            "failed to allocate a free transport rpc port: {error}"
+        ))
+    })?;
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|error| {
+            StoreError::InvalidState(format!(
+                "failed to read the allocated transport rpc port: {error}"
+            ))
+        })
 }
 
 fn parse_embedded_transport_port(local_hostname: &str) -> (&str, Option<u16>) {

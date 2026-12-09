@@ -14,6 +14,7 @@ mooncake-store-rs-metadata = { path = "../mooncake-store-rs-metadata" }
 mooncake-store-client = { path = "../mooncake-store-client" }
 mooncake-store-core = { path = "../mooncake-store-core" }
 mooncake-store-rs-transport = { path = "../mooncake-store-rs-transport" }
+nanoid.workspace = true
 parking_lot.workspace = true
 prost = "0.13"
 serde_json.workspace = true
