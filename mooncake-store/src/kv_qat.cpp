@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -50,7 +51,6 @@ struct Session {
     bool service{}, started{}, initialized{};
     Dma session;
     std::array<Slot, kMaxQatDepth> slots;
-    std::mutex mutex;
 
     void Init() {
         const char* section = std::getenv("MC_QAT_PROCESS_SECTION");
@@ -82,7 +82,7 @@ struct Session {
                              : CPA_DC_HT_STATIC;
         setup.sessDirection = CPA_DC_DIR_COMBINED;
         setup.sessState = CPA_DC_STATELESS;
-        setup.checksum = TestChecksumEnabled() ? CPA_DC_CRC32 : CPA_DC_NONE;
+        setup.checksum = CPA_DC_CRC32;
         setup.windowSize = CPA_DC_WINSIZE_32K;
         Cpa32U bytes{}, context{}, meta{};
         Check(cpaDcGetSessionSize(instance, &setup, &bytes, &context),
@@ -138,12 +138,14 @@ size_t QatDepth() {
 }
 
 void QatTransform(std::span<CodecBlock> blocks, bool compress) {
-    static const auto engine = [] {
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    static auto engine = [] {
         auto state = std::make_unique<Session>();
         state->Init();
         return state;
     }();
-    std::lock_guard lock(engine->mutex);
+    if (!engine) throw std::runtime_error("QAT unavailable until restart");
     if (blocks.size() > QatDepth())
         throw std::length_error("QAT batch too large");
     for (const auto& block : blocks) {
@@ -171,10 +173,19 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
                    &slot.options, &slot.result, &slot.completion);
         if (status != CPA_STATUS_SUCCESS) break;
     }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (size_t index = 0; index < accepted; ++index) {
         if (blocks[index].raw) continue;
         while (engine->slots[index].completion.load() == pending) {
-            icp_sal_DcPollInstance(engine->instance, 0);
+            const auto poll = icp_sal_DcPollInstance(engine->instance, 0);
+            const bool failed = poll != CPA_STATUS_SUCCESS && poll != CPA_STATUS_RETRY;
+            if (failed || (engine->slots[index].completion.load() == pending &&
+                           std::chrono::steady_clock::now() >= deadline)) {
+                // In-flight DMA and callback tags must stay valid until process exit.
+                engine.release();
+                throw std::runtime_error(failed ? "QAT polling failed; restart required"
+                                                : "QAT completion timed out; restart required");
+            }
             std::this_thread::yield();
         }
     }

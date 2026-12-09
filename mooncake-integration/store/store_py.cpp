@@ -700,6 +700,24 @@ class MooncakeStorePyWrapper {
 
     MooncakeStorePyWrapper() = default;
 
+#ifdef MOONCAKE_STORE_KV_CODEC
+    size_t active_kv_operations_{};
+
+    struct KvOperation {
+        explicit KvOperation(MooncakeStorePyWrapper &owner)
+            : client(owner.store_), active(owner.active_kv_operations_) {
+            if (!owner.is_client_initialized())
+                throw std::runtime_error("Store not initialized");
+            ++active;
+        }
+        KvOperation(const KvOperation &) = delete;
+        ~KvOperation() { --active; }
+
+        std::shared_ptr<PyClient> client;
+        size_t &active;
+    };
+#endif
+
     // Helper to initialize real client and register it
     std::shared_ptr<RealClient> init_real_client() {
         auto &resource_tracker = ResourceTracker::getInstance();
@@ -3153,11 +3171,10 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &key,
                py::handle value, const std::string &backend,
                const ReplicateConfig &config) {
-                if (!self.is_client_initialized())
-                    throw std::runtime_error("Store not initialized");
+                MooncakeStorePyWrapper::KvOperation op(self);
                 auto frame = encode_kv(value, kv_backend(backend));
                 py::gil_scoped_release release;
-                return self.store_->put(kv_storage_key(key), frame, config);
+                return op.client->put(kv_storage_key(key), frame, config);
             },
             py::arg("key"), py::arg("value"), py::arg("backend"),
             py::arg("config") = ReplicateConfig{})
@@ -3165,12 +3182,11 @@ NB_MODULE(_store, m) {
             "get_kv",
             [](MooncakeStorePyWrapper &self, const std::string &key,
                size_t max_output, const std::string &backend) {
-                if (!self.is_client_initialized())
-                    throw std::runtime_error("Store not initialized");
+                MooncakeStorePyWrapper::KvOperation op(self);
                 auto engine = kv_backend(backend);
                 auto handle = [&] {
                     py::gil_scoped_release release;
-                    return self.store_->get_buffer(kv_storage_key(key));
+                    return op.client->get_buffer(kv_storage_key(key));
                 }();
                 return decode_kv(handle, engine, max_output);
             },
@@ -3180,8 +3196,7 @@ NB_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
                const std::vector<py::object> &values,
                const std::string &backend, const ReplicateConfig &config) {
-                if (!self.is_client_initialized())
-                    throw std::runtime_error("Store not initialized");
+                MooncakeStorePyWrapper::KvOperation op(self);
                 auto engine = kv_backend(backend);
                 if (keys.size() != values.size())
                     throw std::invalid_argument("KV batch length mismatch");
@@ -3193,7 +3208,7 @@ NB_MODULE(_store, m) {
                 std::vector<std::span<const char>> slices;
                 for (const auto &frame : frames) slices.emplace_back(frame);
                 py::gil_scoped_release release;
-                return self.store_->put_batch(keys, slices, config);
+                return op.client->put_batch(keys, slices, config);
             },
             py::arg("keys"), py::arg("values"), py::arg("backend"),
             py::arg("config") = ReplicateConfig{})
@@ -3201,13 +3216,12 @@ NB_MODULE(_store, m) {
             "get_kv_batch",
             [](MooncakeStorePyWrapper &self, std::vector<std::string> keys,
                size_t max_output, const std::string &backend) {
-                if (!self.is_client_initialized())
-                    throw std::runtime_error("Store not initialized");
+                MooncakeStorePyWrapper::KvOperation op(self);
                 auto engine = kv_backend(backend);
                 for (auto &key : keys) key = kv_storage_key(key);
                 auto handles = [&] {
                     py::gil_scoped_release release;
-                    return self.store_->batch_get_buffer(keys);
+                    return op.client->batch_get_buffer(keys);
                 }();
                 if (handles.size() != keys.size())
                     throw std::runtime_error("KV batch read failed");
@@ -3354,6 +3368,10 @@ NB_MODULE(_store, m) {
         .def(
             "close",
             [](MooncakeStorePyWrapper &self) {
+#ifdef MOONCAKE_STORE_KV_CODEC
+                if (self.active_kv_operations_)
+                    throw std::runtime_error("Store has active KV operations");
+#endif
                 int rc = self.store_ ? self.store_->tearDownAll() : 0;
                 self.store_.reset();
                 self.real_client_.reset();

@@ -15,6 +15,5 @@ struct CodecBlock {
     std::string output;
 };
 size_t QatDepth();
-bool TestChecksumEnabled();
 void QatTransform(std::span<CodecBlock> blocks, bool compress);
 }  // namespace mooncake::kv

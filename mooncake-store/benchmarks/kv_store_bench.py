@@ -59,7 +59,7 @@ def timed(keys, operation):
 
 
 def completions():
-    library = ctypes.CDLL(os.environ.get("MC_BENCH_QAT_LIBRARY", "libqat_s.so"))
+    library = ctypes.CDLL(os.environ.get("MC_BENCH_QAT_LIBRARY", "libqat.so"))
     instance = ctypes.c_void_p()
     counters = (ctypes.c_uint64 * 9)()
     if library.cpaDcGetInstances(1, ctypes.byref(instance)) or library.cpaDcGetStats(
