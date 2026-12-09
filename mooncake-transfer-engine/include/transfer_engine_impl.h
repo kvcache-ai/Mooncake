@@ -133,6 +133,8 @@ class TransferEngineImpl {
 
     int removeLocalSegment(const std::string& segment_name);
 
+    int enableMemoryRegistrationReuse();
+
     int registerLocalMemory(void* addr, size_t length,
                             const std::string& location = kWildcardLocation,
                             bool remote_accessible = true,
@@ -473,15 +475,36 @@ class TransferEngineImpl {
         return local_topology_;
     }
 
+    bool supportsParallelBatchSubmit(Transport::SegmentID peer) const {
+        return multi_transports_ &&
+               multi_transports_->supportsParallelBatchSubmit(peer);
+    }
+
    private:
     struct MemoryRegion {
         void* addr;
         uint64_t length;
         std::string location;
         bool remote_accessible;
+        size_t users = 0;
+        bool releasing = false;
     };
 
     using MemoryRegionMap = std::map<uintptr_t, MemoryRegion>;
+
+    int registerReusableMemory(const std::vector<BufferEntry>& buffers,
+                               const std::string& location);
+    int unregisterReusableMemory(const std::vector<void*>& addresses);
+    int releaseReusableRegions(const std::vector<void*>& regions);
+    void retryFailedRollbacks();
+    int registerLocalMemoryBatchImpl(const std::vector<BufferEntry>& buffers,
+                                     const std::string& location);
+    int unregisterLocalMemoryBatchImpl(const std::vector<void*>& addresses);
+
+    std::atomic<bool> memory_registration_reuse_{false};
+    std::mutex registration_reuse_mutex_;
+    std::map<uintptr_t, size_t> registration_users_;
+    std::vector<void*> failed_rollbacks_;
 
     bool hasOverlapLocked(uintptr_t addr, uint64_t length) const;
 
@@ -503,7 +526,6 @@ class TransferEngineImpl {
     std::shared_ptr<TransferMetadata> metadata_;
     bool rpc_meta_entry_conflict_ = false;
     std::string local_server_name_;
-    std::shared_ptr<MultiTransport> multi_transports_;
     std::shared_mutex mutex_;
     MemoryRegionMap local_memory_regions_;
     MemoryRegionMap registering_memory_regions_;
@@ -580,6 +602,9 @@ class TransferEngineImpl {
     void StartMetricsReportingThread();
     void StopMetricsReportingThread();
 #endif
+
+    // Join deferred cleanup before destroying state used by its callbacks.
+    std::unique_ptr<MultiTransport> multi_transports_;
 };
 }  // namespace mooncake
 

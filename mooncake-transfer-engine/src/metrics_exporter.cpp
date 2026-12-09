@@ -11,6 +11,7 @@
 // limitations under the License.
 
 #include "metrics_exporter.h"
+#include "http_body_limit.h"
 
 #include <glog/logging.h>
 
@@ -110,6 +111,10 @@ void MetricsExporter::addHistogram(Histogram* histogram) {
     if (histogram) histograms_.push_back(histogram);
 }
 
+void MetricsExporter::addTextSource(std::function<void(std::string&)> source) {
+    if (source) text_sources_.push_back(std::move(source));
+}
+
 void MetricsExporter::setSummaryProvider(
     std::function<std::string()> provider) {
     summary_provider_ = std::move(provider);
@@ -132,6 +137,8 @@ void MetricsExporter::startHttpServer(const ExporterConfig& config) {
     try {
         http_server_ = std::make_unique<coro_http_server>(
             config.http_server_threads, config.http_port, config.http_host);
+        // Copied onto each connection at accept time.
+        http_server_->set_max_http_body_size(kMaxHttpBodyBytes);
 
         auto serve = [this](std::string path, std::string content_type,
                             std::function<std::string()> body) {
@@ -180,6 +187,7 @@ std::string MetricsExporter::prometheusText() {
         std::string result;
         for (auto* counter : counters_) counter->serialize(result);
         for (auto* entry : histograms_) entry->serialize(result);
+        for (const auto& source : text_sources_) source(result);
         return result;
     } catch (const std::exception& e) {
         LOG(ERROR) << "Failed to serialize " << name_

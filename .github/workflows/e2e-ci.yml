@@ -1,69 +1,154 @@
 name: E2E CI
 
 on:
-  pull_request_target:
-    branches: ["main"]
-    types: [labeled]
-  workflow_dispatch:
-    inputs:
-      pr_number:
-        description: 'PR number that triggered this'
-        required: false
-        type: string
-      pr_sha:
-        description: 'PR head SHA to checkout'
-        required: false
-        type: string
-      triggered_by:
-        description: 'User who triggered this'
-        required: false
-        type: string
+  schedule:
+    # 10:00, 14:00, and 19:00 Beijing Time (UTC+8); 00:00 is covered by nightly.yml.
+    - cron: '0 2 * * *'
+    - cron: '0 6 * * *'
+    - cron: '0 11 * * *'
+  workflow_dispatch: {}
 
 permissions:
   contents: read
-  pull-requests: write
 
+# Let an active hardware E2E run finish instead of letting the next schedule
+# tick (or manual dispatch) kill it mid-run; at most one follow-up waits and
+# skips in prepare if the active run passed for the same SHA.
 concurrency:
-  group: e2e-ci-${{ github.event.pull_request.number || inputs.pr_number || github.sha }}
-  cancel-in-progress: true
+  group: e2e-ci-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Check for new commits
+    if: >-
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      checks: read
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Decide whether E2E should run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            echo "Event '$EVENT_NAME' always runs E2E."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! payload=$(gh api --paginate --slurp \
+            "repos/${REPO}/commits/${HEAD_SHA}/check-runs?check_name=E2E%20Gate&filter=all&per_page=100") \
+            || ! latest=$(jq -c '
+              [.[].check_runs[]?
+               | select(.app.slug == "github-actions"
+                        and .status == "completed"
+                        and .conclusion != "cancelled"
+                        and .conclusion != "skipped")]
+              | sort_by(.id)
+              | last // empty
+            ' <<<"$payload"); then
+            echo "::warning::Failed to query prior E2E Gate check runs; running E2E."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$latest" ]; then
+            echo "No completed E2E Gate check run found for ${HEAD_SHA:0:7}; running E2E."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          conclusion=$(jq -r '.conclusion // ""' <<<"$latest")
+          run_url=$(jq -r '.html_url // ""' <<<"$latest")
+          if [ "$conclusion" = "success" ]; then
+            msg="Skipping scheduled E2E: commit \`${HEAD_SHA:0:7}\` already passed [E2E Gate](${run_url})."
+            echo "$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Re-running scheduled E2E: latest E2E Gate for ${HEAD_SHA:0:7} ended with '${conclusion}' (${run_url})."
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+  build-wheel-xpu:
+    needs: [prepare]
+    if: >-
+      needs.prepare.outputs.should_run == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       github.event_name == 'schedule')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci_xpu.yml
+    with:
+      checkout_ref: ${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}
+
+  xpu-integration-test:
+    needs: build-wheel-xpu
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/integration-test-xpu.yml
+    with:
+      checkout_sha: ${{ inputs.pr_sha || github.event.pull_request.head.sha || github.sha }}
+      source_sha: ${{ needs.build-wheel-xpu.outputs.source_sha }}
+      artifact_id: ${{ needs.build-wheel-xpu.outputs.artifact_id }}
+      artifact_digest: ${{ needs.build-wheel-xpu.outputs.artifact_digest }}
+      artifact_attempt: ${{ needs.build-wheel-xpu.outputs.artifact_attempt }}
+
   ascend-test:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
+    needs: [prepare]
+    if: &run-e2e needs.prepare.outputs.should_run == 'true'
     uses: ./.github/workflows/ci_ascend.yml
     with:
-      checkout_ref: ${{ inputs.pr_sha || github.event.pull_request.head.sha }}
+      checkout_ref: ${{ github.sha }}
     secrets: inherit
 
   build-wheel-rocm:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
+    needs: [prepare]
+    if: *run-e2e
     uses: ./.github/workflows/ci_rocm.yml
     with:
-      checkout_ref: ${{ inputs.pr_sha || github.event.pull_request.head.sha }}
+      checkout_ref: ${{ github.sha }}
+
+  build-wheel-cu13:
+    needs: [prepare]
+    if: *run-e2e
+    uses: ./.github/workflows/_build-wheel.yaml
+    with:
+      checkout_ref: ${{ github.sha }}
+      variant: cuda13
+      python-versions: '["3.12"]'
+      artifact-prefix: mooncake-wheel-cu130
+      version-override: 0.0.0.dev0
+      use-tent: true
 
   integration-test:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
+    needs:
+      - build-wheel-cu13
     uses: ./.github/workflows/integration-test.yml
     with:
-      pr_sha: ${{ inputs.pr_sha || github.event.pull_request.head.sha }}
-      pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      pr_sha: ${{ github.sha }}
+      source_run_id: ${{ github.run_id }}
+      artifact_name: mooncake-wheel-cu130-py312
     secrets: inherit
 
   rocm-integration-test:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
     needs:
       - build-wheel-rocm
     uses: ./.github/workflows/integration-test-rocm.yml
     with:
-      checkout_ref: ${{ inputs.pr_sha || github.event.pull_request.head.sha }}
+      checkout_ref: ${{ github.sha }}
     secrets: inherit
 
   # Same wheel and test cases as integration-test, but the T-One containers
@@ -71,37 +156,41 @@ jobs:
   # Runs in parallel so classic regression coverage is preserved while TENT
   # is validated on its way to becoming the default runtime.
   integration-test-tent:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event.label.name == 'run-e2e-ci'
+    needs:
+      - build-wheel-cu13
     uses: ./.github/workflows/integration-test.yml
     with:
-      pr_sha: ${{ inputs.pr_sha || github.event.pull_request.head.sha }}
-      pr_number: ${{ inputs.pr_number || github.event.pull_request.number }}
+      pr_sha: ${{ github.sha }}
+      source_run_id: ${{ github.run_id }}
+      artifact_name: mooncake-wheel-cu130-py312
       use-tent: true
     secrets: inherit
 
   e2e-gate:
     name: E2E Gate
-    if: >
-      always() &&
-      (github.event_name == 'workflow_dispatch' ||
-       github.event.label.name == 'run-e2e-ci')
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.outputs.should_run == 'true' &&
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
     needs:
+      - prepare
       - ascend-test
+      - build-wheel-cu13
       - build-wheel-rocm
       - integration-test
       - rocm-integration-test
       - integration-test-tent
+      - build-wheel-xpu
+      - xpu-integration-test
     runs-on: ubuntu-latest
     steps:
       - name: Check E2E results
         run: |
-          echo "PR: #${{ inputs.pr_number || github.event.pull_request.number }}"
-          echo "SHA: ${{ inputs.pr_sha || github.event.pull_request.head.sha }}"
+          echo "SHA: ${{ github.sha }}"
           failing=$(echo "$NEEDS_JSON" | jq -r '
             to_entries[] |
-            select(.value.result != "success" and .value.result != "skipped") |
+            select(.value.result != "success") |
             "\(.key): \(.value.result)"')
           if [ -n "$failing" ]; then
             echo "::error::The following E2E jobs failed:"
@@ -112,20 +201,42 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
 
-  cleanup-label:
-    name: Cleanup E2E Label
-    if: >
-      always() &&
-      github.event_name != 'workflow_dispatch' &&
-      github.event.label.name == 'run-e2e-ci'
+  report-status:
+    name: Report E2E status
+    if: >-
+      always() && !cancelled() &&
+      needs.prepare.outputs.should_run == 'true' &&
+      github.repository == 'kvcache-ai/Mooncake' &&
+      github.ref == 'refs/heads/main'
     needs:
+      - prepare
       - e2e-gate
+      - ascend-test
+      - build-wheel-cu13
+      - build-wheel-rocm
+      - integration-test
+      - rocm-integration-test
+      - integration-test-tent
+      - build-wheel-xpu
+      - xpu-integration-test
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
     steps:
-      - name: Remove run-e2e-ci label
+      # Check out only the trusted reporter script from the workflow revision.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/ci/e2e_ci.py
+          sparse-checkout-cone-mode: false
+      - name: Update E2E status issue
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr edit ${{ github.event.pull_request.number }} \
-            --repo ${{ github.repository }} \
-            --remove-label "run-e2e-ci" 2>/dev/null || true
+          GH_TOKEN: ${{ github.token }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          TESTED_SHA: ${{ github.sha }}
+          GIT_REF_NAME: ${{ github.ref_name }}
+        run: python3 scripts/ci/e2e_ci.py

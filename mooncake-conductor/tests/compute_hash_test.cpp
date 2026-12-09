@@ -19,9 +19,11 @@ using mooncake::conductor::prefixindex::ContextKey;
 using mooncake::conductor::prefixindex::CreateHashStrategy;
 using mooncake::conductor::prefixindex::DigestToHex;
 using mooncake::conductor::prefixindex::HashBlock;
+using mooncake::conductor::prefixindex::HashDomain;
 using mooncake::conductor::prefixindex::HashProfile;
 using mooncake::conductor::prefixindex::ResolveHashProfile;
 using mooncake::conductor::prefixindex::ValidateHashProfile;
+using mooncake::conductor::prefixindex::VllmExtraKeyFormat;
 using mooncake::conductor::test::LoadJsonFixture;
 using mooncake::conductor::test::ParseU64;
 
@@ -115,6 +117,31 @@ std::optional<std::string> SaltFrom(const Json::Value& value) {
     }
     return value.asString();
 }
+
+std::optional<std::string> CaseSalt(const Json::Value& test_case) {
+    if (test_case.isMember("cache_salt_repeat")) {
+        const Json::Value& repeat = test_case["cache_salt_repeat"];
+        return std::string(static_cast<size_t>(repeat["count"].asUInt64()),
+                           repeat["value"].asString().front());
+    }
+    return SaltFrom(test_case["cache_salt"]);
+}
+
+// vLLM 0.31.0rc3 and later hashes a non-empty salt as ("cache_salt", salt).
+// Cases with no salt or with LoRA hash the same in both formats.
+const Json::Value& ExpectedBlocks(const Json::Value& test_case,
+                                  VllmExtraKeyFormat format) {
+    const bool differs = CaseLora(test_case).empty() &&
+                         !CaseSalt(test_case).value_or("").empty();
+    EXPECT_EQ(test_case.isMember("expected_tagged"), differs);
+    return format == VllmExtraKeyFormat::kTagged &&
+                   test_case.isMember("expected_tagged")
+               ? test_case["expected_tagged"]
+               : test_case["expected"];
+}
+
+constexpr VllmExtraKeyFormat kExtraKeyFormats[] = {
+    VllmExtraKeyFormat::kUntagged, VllmExtraKeyFormat::kTagged};
 
 std::vector<uint8_t> HexToBytes(const std::string& hex) {
     std::vector<uint8_t> bytes;
@@ -388,39 +415,44 @@ TEST(HashStrategyGolden, MatchesVllmAndCbor2Vectors) {
     const HashProfile profile = ProfileFrom(fixture["profile"]);
     ASSERT_TRUE(ValidateHashProfile(profile).empty());
 
-    std::string factory_error;
-    auto strategy = CreateHashStrategy(profile, &factory_error);
-    ASSERT_NE(strategy, nullptr) << factory_error;
-
     const Json::Value& cases = fixture["cases"];
     ASSERT_GT(cases.size(), 0u);
-    for (const auto& test_case : cases) {
-        SCOPED_TRACE(test_case["name"].asString());
-        ContextKey context{
-            .tenant_id = "default",
-            .model_name = "golden-model",
-            .lora_name = test_case["lora_name"].asString(),
-            .block_size = test_case["block_size"].asInt64(),
-        };
-        const std::vector<int32_t> tokens = TokensFrom(test_case["token_ids"]);
+    for (const VllmExtraKeyFormat format : kExtraKeyFormats) {
+        SCOPED_TRACE(format == VllmExtraKeyFormat::kTagged ? "tagged"
+                                                           : "untagged");
+        std::string factory_error;
+        auto strategy = CreateHashStrategy(
+            profile, &factory_error, HashDomain::kRaw, std::nullopt, format);
+        ASSERT_NE(strategy, nullptr) << factory_error;
+        for (const auto& test_case : cases) {
+            SCOPED_TRACE(test_case["name"].asString());
+            ContextKey context{
+                .tenant_id = "default",
+                .model_name = "golden-model",
+                .lora_name = test_case["lora_name"].asString(),
+                .block_size = test_case["block_size"].asInt64(),
+            };
+            const std::vector<int32_t> tokens =
+                TokensFrom(test_case["token_ids"]);
 
-        std::vector<HashBlock> blocks;
-        const std::string error = strategy->Compute(
-            context, tokens, SaltFrom(test_case["cache_salt"]), &blocks);
-        ASSERT_TRUE(error.empty()) << error;
+            std::vector<HashBlock> blocks;
+            const std::string error = strategy->Compute(
+                context, tokens, CaseSalt(test_case), &blocks);
+            ASSERT_TRUE(error.empty()) << error;
 
-        const Json::Value& expected = test_case["expected"];
-        ASSERT_EQ(blocks.size(), expected.size());
-        for (Json::ArrayIndex index = 0; index < expected.size(); ++index) {
-            const std::string digest = DigestToHex(blocks[index].digest);
-            EXPECT_EQ(digest, expected[index]["digest"].asString())
-                << "block=" << index;
-            EXPECT_EQ(digest.substr(48),
-                      expected[index]["projected_hex"].asString())
-                << "block=" << index;
-            EXPECT_EQ(blocks[index].projected.value,
-                      ParseU64(expected[index]["projected_decimal"]))
-                << "block=" << index;
+            const Json::Value& expected = ExpectedBlocks(test_case, format);
+            ASSERT_EQ(blocks.size(), expected.size());
+            for (Json::ArrayIndex index = 0; index < expected.size(); ++index) {
+                const std::string digest = DigestToHex(blocks[index].digest);
+                EXPECT_EQ(digest, expected[index]["digest"].asString())
+                    << "block=" << index;
+                EXPECT_EQ(digest.substr(48),
+                          expected[index]["projected_hex"].asString())
+                    << "block=" << index;
+                EXPECT_EQ(blocks[index].projected.value,
+                          ParseU64(expected[index]["projected_decimal"]))
+                    << "block=" << index;
+            }
         }
     }
 }
@@ -432,46 +464,50 @@ TEST(HashStrategyGolden, MatchesVllmPickleVectors) {
     ASSERT_EQ(profile.algorithm, "sha256");
     ASSERT_TRUE(ValidateHashProfile(profile).empty());
 
-    std::string factory_error;
-    auto strategy = CreateHashStrategy(profile, &factory_error);
-    ASSERT_NE(strategy, nullptr) << factory_error;
-
     const Json::Value& cases = fixture["cases"];
     ASSERT_GT(cases.size(), 0u);
-    for (const auto& test_case : cases) {
-        SCOPED_TRACE(test_case["name"].asString());
-        ContextKey context{
-            .tenant_id = "default",
-            .model_name = "golden-model",
-            .lora_name = CaseLora(test_case),
-            .block_size = test_case["block_size"].asInt64(),
-        };
-        const std::vector<int32_t> tokens = CaseTokens(test_case);
+    for (const VllmExtraKeyFormat format : kExtraKeyFormats) {
+        SCOPED_TRACE(format == VllmExtraKeyFormat::kTagged ? "tagged"
+                                                           : "untagged");
+        std::string factory_error;
+        auto strategy = CreateHashStrategy(
+            profile, &factory_error, HashDomain::kRaw, std::nullopt, format);
+        ASSERT_NE(strategy, nullptr) << factory_error;
+        for (const auto& test_case : cases) {
+            SCOPED_TRACE(test_case["name"].asString());
+            ContextKey context{
+                .tenant_id = "default",
+                .model_name = "golden-model",
+                .lora_name = CaseLora(test_case),
+                .block_size = test_case["block_size"].asInt64(),
+            };
+            const std::vector<int32_t> tokens = CaseTokens(test_case);
 
-        std::vector<HashBlock> blocks;
-        const std::string error = strategy->Compute(
-            context, tokens, SaltFrom(test_case["cache_salt"]), &blocks);
-        ASSERT_TRUE(error.empty()) << error;
+            std::vector<HashBlock> blocks;
+            const std::string error = strategy->Compute(
+                context, tokens, CaseSalt(test_case), &blocks);
+            ASSERT_TRUE(error.empty()) << error;
 
-        const Json::Value& expected = test_case["expected"];
-        ASSERT_EQ(blocks.size(), expected.size());
-        for (Json::ArrayIndex index = 0; index < expected.size(); ++index) {
-            const std::string digest = DigestToHex(blocks[index].digest);
-            EXPECT_EQ(digest, expected[index]["digest"].asString())
-                << "block=" << index;
-            EXPECT_EQ(digest.substr(48),
-                      expected[index]["projected_hex"].asString())
-                << "block=" << index;
-            EXPECT_EQ(blocks[index].projected.value,
-                      ParseU64(expected[index]["projected_decimal"]))
-                << "block=" << index;
-            if (expected[index].isMember("pickle_hex")) {
-                // The fixture pins the exact serialized Pickle bytes; their
-                // SHA-256 must reproduce the pinned digest.
-                EXPECT_EQ(Sha256Hex(HexToBytes(
-                              expected[index]["pickle_hex"].asString())),
-                          expected[index]["digest"].asString())
+            const Json::Value& expected = ExpectedBlocks(test_case, format);
+            ASSERT_EQ(blocks.size(), expected.size());
+            for (Json::ArrayIndex index = 0; index < expected.size(); ++index) {
+                const std::string digest = DigestToHex(blocks[index].digest);
+                EXPECT_EQ(digest, expected[index]["digest"].asString())
                     << "block=" << index;
+                EXPECT_EQ(digest.substr(48),
+                          expected[index]["projected_hex"].asString())
+                    << "block=" << index;
+                EXPECT_EQ(blocks[index].projected.value,
+                          ParseU64(expected[index]["projected_decimal"]))
+                    << "block=" << index;
+                if (expected[index].isMember("pickle_hex")) {
+                    // The fixture pins the exact serialized Pickle bytes; their
+                    // SHA-256 must reproduce the pinned digest.
+                    EXPECT_EQ(Sha256Hex(HexToBytes(
+                                  expected[index]["pickle_hex"].asString())),
+                              expected[index]["digest"].asString())
+                        << "block=" << index;
+                }
             }
         }
     }
@@ -893,7 +929,13 @@ TEST(SglangHashChain, IncludesPartialFinalBlock) {
     std::vector<HashBlock> blocks;
     ASSERT_TRUE(
         strategy->Compute(context, tokens, std::nullopt, &blocks).empty());
-    EXPECT_EQ(blocks.size(), 2u);
+    ASSERT_EQ(blocks.size(), 2u);
+    EXPECT_EQ(
+        DigestToHex(blocks[0].digest),
+        "34fb5c825de7ca4aea6e712f19d439c1da0c92c37b423936c5f618545ca4fa1f");
+    EXPECT_EQ(
+        DigestToHex(blocks[1].digest),
+        "3ac5d352be720e428633fe34fc74591b2b80060a7764e195d8f34068203ae98f");
 }
 
 TEST(SglangHashChain, MatchesBigramGolden) {
@@ -920,6 +962,83 @@ TEST(SglangHashChain, MatchesBigramGolden) {
         strategy->Compute(context, tokens, std::nullopt, &blocks).empty());
     ASSERT_EQ(blocks.size(), 1u);
     EXPECT_EQ(blocks[0].projected.value, 15710792592378487421ULL);
+}
+
+TEST(SglangHashChain, MatchesPinnedNamespacesWithLazyAndEagerHashes) {
+    const auto fixtures = LoadJsonFixture("special_kv_vectors.json");
+    const auto tokens = TokensFrom(fixtures["tokens"]);
+    for (const auto& item : fixtures["hash_cases"]) {
+        SCOPED_TRACE(item.toStyledString());
+        HashProfile profile;
+        ASSERT_TRUE(ResolveHashProfile(
+                        {.strategy = item["bigram"].asBool() ? "sglang_bigram"
+                                                             : "sglang",
+                         .algorithm = "sha256_raw",
+                         .index_projection = "first64_be"},
+                        &profile)
+                        .empty());
+        const auto salt = SaltFrom(item["salt"]);
+        const auto extra = SaltFrom(item["extra_key"]);
+        const ContextKey context{"default", "model", extra ? "adapter" : "", 2};
+        const auto name = item["domain"].asString();
+        const auto domain =
+            name == "sglang_storage" ? HashDomain::kSglangStorage
+            : name == "sglang_event" ? HashDomain::kSglangEvent
+                                     : HashDomain::kSglangDynamo;
+        std::string error;
+        auto strategy = CreateHashStrategy(profile, &error, domain, extra);
+        ASSERT_NE(strategy, nullptr) << error;
+        std::vector<HashBlock> blocks;
+        ASSERT_TRUE(strategy->Compute(context, tokens, salt, &blocks).empty());
+        ASSERT_EQ(blocks.size(), item["hashes"].size());
+        ASSERT_FALSE(blocks.empty());
+        auto chain = strategy->CreateChain(context, tokens, salt, &error);
+        ASSERT_NE(chain, nullptr) << error;
+        EXPECT_EQ(chain->ComputedCount(), 0u);
+        const auto* first = chain->At(0, &error);
+        ASSERT_NE(first, nullptr) << error;
+        EXPECT_EQ(*first, blocks.front());
+        EXPECT_EQ(chain->ComputedCount(), 1u);
+        const auto* last = chain->At(blocks.size() - 1, &error);
+        ASSERT_NE(last, nullptr) << error;
+        EXPECT_EQ(*last, blocks.back());
+        EXPECT_EQ(chain->ComputedCount(), blocks.size());
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            EXPECT_EQ(
+                blocks[i].projected.value,
+                ParseU64(item["hashes"][static_cast<Json::ArrayIndex>(i)]));
+            const auto* block = chain->At(i, &error);
+            ASSERT_NE(block, nullptr) << error;
+            EXPECT_EQ(*block, blocks[i]);
+        }
+        EXPECT_EQ(chain->ComputedCount(), blocks.size());
+        EXPECT_EQ(chain->At(blocks.size(), &error), nullptr);
+        EXPECT_FALSE(error.empty());
+        EXPECT_EQ(chain->ComputedCount(), blocks.size());
+    }
+}
+
+TEST(HashStrategy, RejectsUnsupportedDomainsAndInvalidNamespaceKeys) {
+    std::string error;
+    for (const auto domain :
+         {HashDomain::kSglangStorage, HashDomain::kSglangEvent,
+          HashDomain::kSglangDynamo, static_cast<HashDomain>(-1)}) {
+        EXPECT_EQ(CreateHashStrategy(ValidProfile(), &error, domain), nullptr);
+        EXPECT_FALSE(error.empty());
+    }
+    HashProfile sglang;
+    ASSERT_TRUE(ResolveHashProfile({.strategy = "sglang",
+                                    .algorithm = "sha256_raw",
+                                    .index_projection = "first64_be"},
+                                   &sglang)
+                    .empty());
+    EXPECT_EQ(CreateHashStrategy(sglang, &error, HashDomain::kSglangStorage,
+                                 std::string("\xed\xa0\x80", 3)),
+              nullptr);
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(CreateHashStrategy(sglang, nullptr, HashDomain::kSglangStorage,
+                                 std::string("\xed\xa0\x80", 3)),
+              nullptr);
 }
 
 }  // namespace
