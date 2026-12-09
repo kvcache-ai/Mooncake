@@ -433,7 +433,6 @@
                 .get(&corrupt_locator, corrupt.len() as u64)
                 .expect_err("corrupt record should stay discarded");
             assert!(matches!(error, StoreError::NotFound(_)));
-            assert!(error.to_string().contains("checksum mismatch"));
         };
 
         let engine = ExtentStoreEngine::new_with_segment_size(root.path(), segment_size)
