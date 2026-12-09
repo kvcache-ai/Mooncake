@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -387,6 +388,48 @@ TEST(MasterServiceOffloadScenarioTest, EvictDiskReplicaReleasesLocalDiskUsage) {
                   .By("disk-1")
                   .ExpectReplicas(1)
                   .ExpectMemoryNodes({"disk-1"}));
+}
+
+TEST(MasterServiceOffloadScenarioTest,
+     EvictDiskReplicaRefusesLeasedDiskOnlyObjectUntilLeaseExpires) {
+    const auto expired =
+        std::chrono::system_clock::now() - std::chrono::hours(1);
+    MasterScenario(
+        "proactive LOCAL_DISK eviction preserves an active read lease on a "
+        "disk-only object while allowing dual-replica eviction",
+        OffloadConfig(/*lease_ttl_ms=*/5000))
+        .Given(MemoryNode("disk-1").Capacity(4096))
+        .When(MountLocalDisk("disk-1"))
+        .When(ReportSsdCapacity("disk-1", 4096))
+        .When(PutStart("leased_dual", 1024).By("disk-1"))
+        .When(PutEnd("leased_dual").By("disk-1"))
+        .When(CompleteOffload({"leased_dual"}).By("disk-1").OnNode("disk-1"))
+        .Then(BatchExistence({"leased_dual"}).Returns({true}))
+        .When(EvictDiskReplica("leased_dual")
+                  .By("disk-1")
+                  .OfType(ReplicaType::LOCAL_DISK))
+        .Then(
+            Object("leased_dual").HasMemoryReplicas(1).HasLocalDiskReplicas(0))
+        .When(PutStart("leased_disk_only", 1024).By("disk-1"))
+        .When(PutEnd("leased_disk_only").By("disk-1"))
+        .When(
+            CompleteOffload({"leased_disk_only"}).By("disk-1").OnNode("disk-1"))
+        .When(ExpireAt("leased_disk_only", expired))
+        .When(EvictMemory(1.0))
+        .Then(Object("leased_disk_only")
+                  .HasMemoryReplicas(0)
+                  .HasLocalDiskReplicas(1))
+        .Then(BatchExistence({"leased_disk_only"}).Returns({true}))
+        .When(EvictDiskReplica("leased_disk_only")
+                  .By("disk-1")
+                  .OfType(ReplicaType::LOCAL_DISK)
+                  .ExpectError(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS))
+        .Then(BatchReplicaLists({"leased_disk_only"}).Returns({ErrorCode::OK}))
+        .When(ExpireAt("leased_disk_only", expired))
+        .When(EvictDiskReplica("leased_disk_only")
+                  .By("disk-1")
+                  .OfType(ReplicaType::LOCAL_DISK))
+        .Then(Object("leased_disk_only").DoesNotExist());
 }
 
 // A LOCAL_DISK segment used to leave the master only when its client expired,

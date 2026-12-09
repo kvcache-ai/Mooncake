@@ -102,6 +102,33 @@ TEST(MasterServiceSsdScenarioTest, EvictDiskReplicaRemovesOnlyTheDiskReplica) {
         .Then(Object("evict_disk_key").HasReplicas(1).HasMemoryReplicas(1));
 }
 
+TEST(MasterServiceSsdScenarioTest,
+     EvictDiskReplicaRefusesLeasedDiskOnlyObject) {
+    const auto expired =
+        std::chrono::system_clock::now() - std::chrono::hours(1);
+    MasterScenario(
+        "DISK eviction refuses to erase the last replica while leased",
+        MasterServiceConfig::builder()
+            .set_root_fs_dir("/mnt/ssd")
+            .set_default_kv_lease_ttl(5000)
+            .build())
+        .Given(MemoryNode("memory").Capacity(4_KB))
+        .When(PutStart("leased_rootfs_key", 1_KB).ExpectReplicas(2))
+        .When(PutEnd("leased_rootfs_key").OfType(ReplicaType::MEMORY))
+        .When(PutEnd("leased_rootfs_key").OfType(ReplicaType::DISK))
+        .When(ExpireAt("leased_rootfs_key", expired))
+        .When(EvictMemory(1.0))
+        .Then(
+            Object("leased_rootfs_key").HasMemoryReplicas(0).HasDiskReplicas(1))
+        .Then(BatchExistence({"leased_rootfs_key"}).Returns({true}))
+        .When(EvictDiskReplica("leased_rootfs_key")
+                  .ExpectError(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS))
+        .Then(BatchReplicaLists({"leased_rootfs_key"}).Returns({ErrorCode::OK}))
+        .When(ExpireAt("leased_rootfs_key", expired))
+        .When(EvictDiskReplica("leased_rootfs_key"))
+        .Then(Object("leased_rootfs_key").DoesNotExist());
+}
+
 TEST(MasterServiceSsdScenarioTest, EvictDiskReplicaOfUnknownKeyIsRefused) {
     MasterScenario("disk eviction of an unknown key reports OBJECT_NOT_FOUND",
                    RootFsConfig())
