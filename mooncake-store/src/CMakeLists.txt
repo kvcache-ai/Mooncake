@@ -662,6 +662,8 @@ if(STORE_USE_KV_CODEC OR STORE_USE_QAT)
     target_link_libraries(store_kv_codec_test PRIVATE mooncake_kv_codec
                                                       ZLIB::ZLIB)
     add_test(NAME store_kv_codec_test COMMAND store_kv_codec_test)
+    add_test(NAME store_kv_codec_test_no_crc COMMAND store_kv_codec_test
+                                                     --no-crc)
   endif()
   if(STORE_USE_QAT)
     find_path(QAT_INCLUDE_DIR cpa.h PATH_SUFFIXES qat REQUIRED)

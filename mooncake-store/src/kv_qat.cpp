@@ -82,7 +82,7 @@ struct Session {
                              : CPA_DC_HT_STATIC;
         setup.sessDirection = CPA_DC_DIR_COMBINED;
         setup.sessState = CPA_DC_STATELESS;
-        setup.checksum = CPA_DC_CRC32;
+        setup.checksum = TestChecksumEnabled() ? CPA_DC_CRC32 : CPA_DC_NONE;
         setup.windowSize = CPA_DC_WINSIZE_32K;
         Cpa32U bytes{}, context{}, meta{};
         Check(cpaDcGetSessionSize(instance, &setup, &bytes, &context),
@@ -191,6 +191,7 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
             (!compress &&
              (!result.endOfLastBlock || result.produced != block.capacity)))
             throw std::runtime_error("QAT invalid DEFLATE result");
+        block.checksum = result.checksum;
         block.output.assign(static_cast<const char*>(slot.dest.ptr),
                             result.produced);
     }

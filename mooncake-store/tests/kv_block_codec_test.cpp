@@ -2,6 +2,7 @@
 
 #include <zlib.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -63,9 +64,20 @@ std::string OverflowFrame() {
 
 int main(int argc, char** argv) {
     try {
-        const auto backend = argc == 2 && std::string_view(argv[1]) == "--qat"
-                                 ? Backend::Qat
-                                 : Backend::Cpu;
+        auto backend = Backend::Cpu;
+        bool checked = true;
+        for (int index = 1; index < argc; ++index) {
+            const std::string_view arg(argv[index]);
+            if (arg == "--qat")
+                backend = Backend::Qat;
+            else if (arg == "--no-crc")
+                checked = false;
+            else
+                throw std::invalid_argument("unknown test option");
+        }
+        Require((checked ? setenv("MC_KV_CODEC_TEST_CRC", "1", 1)
+                         : unsetenv("MC_KV_CODEC_TEST_CRC")) == 0,
+                "could not configure test CRC");
         std::mt19937 random(17);
         // Compressible chunk, random (raw) chunk, then a short tail.
         std::string value(32768, '\0');
@@ -74,6 +86,25 @@ int main(int argc, char** argv) {
         value.append("partial block");
 
         const auto frame = Encode(value, backend);
+        Require(frame[6] == (checked ? 0 : 1), "unexpected checksum flag");
+        auto legacy = frame;
+        legacy[6] = 0;
+        Put32(legacy, 12,
+              crc32_z(0, reinterpret_cast<const Bytef*>(value.data()),
+                      value.size()));
+        Require(Decode(legacy, backend, value.size()) == value, "legacy frame");
+        auto unchecked = legacy;
+        unchecked[6] = 1;
+        Put32(unchecked, 12, 0);
+        if (checked)
+            RequireInvalid(unchecked, value.size(), backend,
+                           "missing test CRC");
+        else {
+            Require(frame == unchecked, "unchecked frame has a checksum");
+            legacy[12] ^= 1;
+            Require(Decode(legacy, backend, value.size()) == value,
+                    "production unexpectedly verified legacy CRC");
+        }
         Require(frame.size() < value.size(), "mixed frame did not shrink");
         Require(Decode(frame, Backend::Cpu, value.size()) == value,
                 "encoded frame not readable by zlib");
@@ -114,9 +145,27 @@ int main(int argc, char** argv) {
                        "accepted inflate beyond declared length");
 
         auto corrupt = frame;
-        corrupt.back() ^= 1;
+        corrupt[12] ^= 1;
         RequireInvalid(corrupt, value.size(), backend,
-                       "accepted corrupted payload");
+                       "accepted wrong original-byte CRC");
+        auto short_tail = value + std::string(4096, 'z');
+        Require(Decode(Encode(short_tail, Backend::Cpu), backend,
+                       short_tail.size()) == short_tail,
+                "compressed partial chunk following raw chunk");
+        corrupt = frame;
+        corrupt.back() ^= 1;
+        if (checked)
+            RequireInvalid(corrupt, value.size(), backend,
+                           "accepted corrupted payload");
+        else {
+            auto expected = value;
+            expected.back() ^= 1;
+            Require(Decode(corrupt, backend, value.size()) == expected,
+                    "unexpected unchecked raw tail");
+        }
+        corrupt = frame;
+        corrupt[6] = 2;
+        RequireInvalid(corrupt, value.size(), backend, "accepted unknown flag");
         corrupt = frame;
         corrupt[5] = 2;
         RequireInvalid(corrupt, value.size(), backend,

@@ -29,9 +29,10 @@ All integers are little-endian.
 | 0 | 4 | magic `MCKD` |
 | 4 | 1 | version `1` |
 | 5 | 1 | codec id `1` = raw DEFLATE (`windowBits = -15`) |
-| 6 | 2 | reserved, must be zero |
+| 6 | 1 | flags: `0` = legacy/test CRC present, `1` = no CRC; other values invalid |
+| 7 | 1 | reserved, must be zero |
 | 8 | 4 | logical length `N` |
-| 12 | 4 | CRC32 of the original `N` bytes |
+| 12 | 4 | original-byte IEEE CRC32 if present, otherwise zero |
 | 16 | 5 × ceil(N / 32 KiB) | chunk table: kind (`0` raw, `1` deflate) + stored length |
 | … | … | chunk payloads in table order |
 
@@ -48,7 +49,10 @@ length, decides how the reader handles it.
    bytes. Nothing is inflated before this step succeeds.
 3. Inflate each deflate chunk with its output capped at the logical chunk length
    and require exactly that many bytes with the stream ended.
-4. Verify the CRC32 over the original bytes after inflation.
+4. By default the writer emits no CRC and the reader does not verify a CRC,
+   even for legacy records. Structural and inflation checks remain mandatory;
+   they cannot detect every payload change. Older v1 readers reject the new
+   no-CRC flag: upgrade all readers before deploying default-mode writers.
 
 ## Writer rules and scope
 
@@ -85,11 +89,22 @@ request two replicas of the encoded record.
 
 ## Tests
 
+Only for integrity tests, set `MC_KV_CODEC_TEST_CRC=1` before starting each
+writer and reader process. The setting is cached on first use. Test writers
+emit the original CRC-bearing v1 frame; test readers reject unchecked frames
+and checksum mismatches. CPU readers check the decoded bytes. QAT readers
+combine device-produced chunk CRCs with software CRCs for raw chunks; this
+does not independently verify subsequent DMA or host copies. Leave the variable
+unset for production and performance benchmarks. QAT compression's separate
+`compressAndVerify` operation is unchanged.
+
 `ctest -R store_kv_codec_test` runs one vector shared by zlib and QAT: mixed raw
 and deflate chunks, a high-entropy object that must stay raw, an empty object,
 every truncation length, trailing bytes, an inflate that exceeds the declared
 logical length, corrupted payload, unknown codec id and unknown chunk kind. On a
 QAT host, run the executable with `--qat` for QAT-to-zlib and zlib-to-QAT.
+The test executable enables CRC itself; `--no-crc` tests production defaults
+and can also be combined with `--qat`.
 If the driver assigns DC instances under a different process section, set
 `MC_QAT_PROCESS_SECTION` to its name before starting the process. The default
 is `SHIM`; for example, the Intel UIO setup tested here uses `SSL`.

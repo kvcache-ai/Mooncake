@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -15,10 +16,24 @@ constexpr size_t kChunk = 32768;
 constexpr std::string_view kMagic = "MCKD";
 constexpr uint8_t kVersion = 1;
 constexpr uint8_t kCodecRawDeflate = 1;
+constexpr uint8_t kNoChecksum = 1;
 constexpr uint8_t kChunkRaw = 0;
 constexpr uint8_t kChunkDeflate = 1;
 constexpr size_t kHeader = 16;
 constexpr size_t kChunkEntry = 5;
+
+uint32_t CombineChunkChecksum(uint32_t previous, uint32_t chunk, size_t size) {
+    if (size != kChunk) return crc32_combine(previous, chunk, size);
+    static const auto shifts = [] {
+        std::array<uint32_t, 32> basis{};
+        for (size_t bit = 0; bit < basis.size(); ++bit)
+            basis[bit] = crc32_combine(uint32_t{1} << bit, 0, kChunk);
+        return basis;
+    }();
+    for (size_t bit = 0; previous; ++bit, previous >>= 1)
+        if (previous & 1) chunk ^= shifts[bit];
+    return chunk;
+}
 
 void Append32(std::string& out, uint32_t value) {
     for (unsigned shift = 0; shift < 32; shift += 8)
@@ -82,6 +97,14 @@ void Transform(std::span<CodecBlock> blocks, bool compress, Backend backend) {
 }
 }  // namespace
 
+bool TestChecksumEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MC_KV_CODEC_TEST_CRC");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
 std::string Encode(std::string_view input, Backend backend) {
     if (input.size() > UINT32_MAX)
         throw std::length_error("KV object too large");
@@ -109,10 +132,14 @@ std::string Encode(std::string_view input, Backend backend) {
     std::string out(kMagic);
     out.push_back(static_cast<char>(kVersion));
     out.push_back(static_cast<char>(kCodecRawDeflate));
-    out.append(2, '\0');
+    const bool checked = TestChecksumEnabled();
+    out.push_back(checked ? 0 : kNoChecksum);
+    out.push_back('\0');
     Append32(out, input.size());
-    Append32(out, crc32_z(0, reinterpret_cast<const Bytef*>(input.data()),
-                          input.size()));
+    Append32(out, checked
+                      ? crc32_z(0, reinterpret_cast<const Bytef*>(input.data()),
+                                input.size())
+                      : 0);
     out.reserve(kHeader + chunks * kChunkEntry + payload.size());
     out += table;
     out += payload;
@@ -123,13 +150,17 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
     if (frame.size() < kHeader || !frame.starts_with(kMagic))
         throw std::invalid_argument("unknown KV format");
     frame.remove_prefix(kMagic.size());
+    const auto flags = static_cast<uint8_t>(frame[2]);
     if (static_cast<uint8_t>(frame[0]) != kVersion ||
-        static_cast<uint8_t>(frame[1]) != kCodecRawDeflate || frame[2] ||
-        frame[3])
+        static_cast<uint8_t>(frame[1]) != kCodecRawDeflate ||
+        flags > kNoChecksum || frame[3])
         throw std::invalid_argument("unsupported KV codec");
     frame.remove_prefix(4);
     const size_t size = Read32(frame);
     const auto checksum = Read32(frame);
+    const bool verify = TestChecksumEnabled();
+    if (flags == kNoChecksum && (verify || checksum != 0))
+        throw std::invalid_argument("missing or malformed KV checksum");
     if (size > max_output) throw std::length_error("KV output exceeds limit");
 
     // Validate the whole chunk table before inflating anything.
@@ -155,6 +186,7 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
 
     std::string out;
     out.reserve(size);
+    uint32_t actual_checksum = 0;
     std::array<CodecBlock, kMaxQatDepth> storage;
     const auto depth = Depth(backend);
     for (size_t first = 0; first < chunks; first += depth) {
@@ -168,12 +200,25 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
             frame.remove_prefix(stored);
         }
         Transform(blocks, false, backend);
-        for (const auto& block : blocks)
+        for (const auto& block : blocks) {
             out.append(block.raw ? block.input
                                  : std::string_view(block.output));
+            if (verify && backend == Backend::Qat) {
+                if (block.raw)
+                    actual_checksum = crc32_z(
+                        actual_checksum,
+                        reinterpret_cast<const Bytef*>(block.input.data()),
+                        block.capacity);
+                else
+                    actual_checksum = CombineChunkChecksum(
+                        actual_checksum, block.checksum, block.capacity);
+            }
+        }
     }
-    if (crc32_z(0, reinterpret_cast<const Bytef*>(out.data()), size) !=
-        checksum)
+    if (verify && backend != Backend::Qat)
+        actual_checksum =
+            crc32_z(0, reinterpret_cast<const Bytef*>(out.data()), size);
+    if (verify && actual_checksum != checksum)
         throw std::invalid_argument("KV original-byte checksum mismatch");
     return out;
 }
