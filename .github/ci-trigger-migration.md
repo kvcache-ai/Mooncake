@@ -7,7 +7,7 @@ to preserve hardware CI.
 | Old entry point | Replacement |
 | --- | --- |
 | `run-ci` label or PR review approval | Ordinary CI remains automatic in `ci.yml`; a repository writer comments `/ci` for path-selected heavy jobs or `/ci all` for every heavy group. |
-| `run-e2e-ci` label | **E2E CI** runs automatically on `main` at 10:00, 14:00, and 19:00 UTC+8 when `main` has new commits since the last passing E2E run (00:00 UTC+8 is covered by **Nightly Build & Test**), updates the `e2e-status` tracking issue, and remains manually runnable via **Run workflow** on `main`. |
+| `run-e2e-ci` label | **E2E CI** runs automatically on `main` at 10:00, 14:00, and 19:00 UTC+8 when `main`'s current commit has no passing **E2E Gate** check run (00:00 UTC+8 is covered by **Nightly Build & Test**, evaluated separately), uses `cancel-in-progress: false` so overlapping ticks do not abort active hardware runs, updates the `e2e-status` tracking issue with a per-run comment, and remains manually runnable via **Run workflow** on `main`. |
 | `run-hygon-ci` label | In the upstream repository, open **Hygon HCU Build & Test**, select **Run workflow**, and leave the branch set to `main`. |
 
 ## PR comment CI

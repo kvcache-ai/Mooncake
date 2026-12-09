@@ -27,7 +27,6 @@ class CodeFormatBaseTests(unittest.TestCase):
             "github.event.before": before,
             "github.event.repository.default_branch": "main",
             "github.sha": "",
-            "github.ref": "refs/heads/main",
             "github.ref_name": "main",
             "github.run_number": "",
             "github.token": "",

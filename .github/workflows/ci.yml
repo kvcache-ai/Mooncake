@@ -27,7 +27,7 @@ permissions:
 # widens the diff base across any superseded runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fast-checks:
@@ -53,7 +53,6 @@ jobs:
         EVENT_BEFORE: ${{ github.event.before }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         HEAD_SHA: ${{ github.sha }}
-        GIT_REF: ${{ github.ref }}
         REF_NAME: ${{ github.ref_name }}
         WORKFLOW_FILE: ci.yml
         RUN_NUMBER: ${{ github.run_number }}
@@ -67,8 +66,8 @@ jobs:
       with:
         # PRs use the native PR file list; branch pushes compare against the
         # last non-skipped push run so coalesced merges do not miss paths.
-        base: ${{ steps.base.outputs.filter_base }}
-        ref: ${{ steps.base.outputs.filter_ref }}
+        base: ${{ github.event_name == 'push' && steps.base.outputs.base_ref || '' }}
+        ref: ${{ github.event_name == 'push' && github.sha || '' }}
         filters: .github/ci-paths.json
 
     - name: Set up Python 3.10 and 3.12

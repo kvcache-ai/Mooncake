@@ -385,7 +385,7 @@ echo dependency > xpu-ci-output/python-deps/dependency.whl
         self.assertEqual(set(event), {"schedule", "workflow_dispatch"})
         self.assertNotIn("xpu-authorize", jobs)
         self.assertIn("workflow_dispatch", jobs["build-wheel-xpu"]["if"])
-        self.assertTrue(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
+        self.assertFalse(E2E_WORKFLOW["concurrency"]["cancel-in-progress"])
         self.assertFalse((ROOT / ".github/workflows/xpu-core.yml").exists())
         self.assertEqual(jobs["build-wheel-xpu"]["needs"], ["prepare"])
         self.assertEqual(
