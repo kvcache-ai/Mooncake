@@ -133,7 +133,7 @@ jobs:
       run-store-rs: true
     secrets: inherit
 
-  # Test-only wheel containing both the established C++ Store and Store-RS.
+  # Test-only wheel containing both the centralized Store and Store-RS.
   # Its artifact prefix intentionally does not match `nightly-*`, so the
   # TestPyPI publishing job cannot publish this validation-only package.
   build-wheel-store-rs-tone:

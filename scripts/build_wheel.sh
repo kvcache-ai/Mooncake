@@ -214,7 +214,7 @@ cp mooncake-integration/shared_segment.py mooncake-wheel/mooncake/shared_segment
 # Copy libasio.so to mooncake directory (runtime dependency of engine.so)
 cp ${BUILD_DIR}/mooncake-common/libasio.so mooncake-wheel/mooncake/libasio.so
 
-# Copy the private C++ Store extension to the mooncake package.
+# Copy the private centralized Store extension to the mooncake package.
 if compgen -G "${BUILD_DIR}/mooncake-integration/_store.*.so" >/dev/null; then
     echo "Copying _store extension..."
     cp ${BUILD_DIR}/mooncake-integration/_store.*.so mooncake-wheel/mooncake/

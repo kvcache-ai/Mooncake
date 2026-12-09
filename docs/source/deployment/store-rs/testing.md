@@ -10,9 +10,9 @@ requirements.
 ### Root Store-RS smoke
 
 Use the root smoke entry point for workspace unit tests and installed-package
-validation. It checks the default C++ facade and the Store-RS facade, exercises
-all three installed Store-RS commands, then runs dummy and routed TCP/classic-TE
-single and batch read/write assertions.
+validation. It checks the default centralized Store facade and the Store-RS
+facade, exercises all three installed Store-RS commands, then runs dummy and
+routed TCP/classic-TE single and batch read/write assertions.
 
 The smoke consumes an existing root CMake build and its Python component
 install prefix. Configure the root CMake build with the options below. `SKBUILD`

@@ -592,7 +592,7 @@ XPU copies), not a network protocol to pass to Store setup. Select `tcp` or
 - Moving Intel GPU device buffers through TENT
 - Copying between Intel GPUs on one node, including between processes such as
   prefill and decode workers
-- Reading and writing PyTorch XPU tensors with the C++ Mooncake Store backend
+- Reading and writing PyTorch XPU tensors with the centralized Store backend
 
 **Requirements:**
 - Built with `-DUSE_XPU=ON -DUSE_TENT=ON` using the Intel oneAPI compilers

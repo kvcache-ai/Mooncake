@@ -337,7 +337,7 @@ def test_scikit_build_consumes_unified_python_sources() -> None:
     integration_cmake = (
         REPOSITORY_ROOT / "mooncake-integration" / "CMakeLists.txt"
     ).read_text()
-    # The C++ Store extension is private; Python imports it through the facade.
+    # Python imports the private centralized Store extension through the facade.
     assert "install(TARGETS mooncake_master mooncake_client" in integration_cmake
     assert "RUNTIME DESTINATION ${MOONCAKE_PYTHON_INSTALL_DIR}" in integration_cmake
     assert "if(WITH_TE AND BUILD_EXAMPLES)" in integration_cmake

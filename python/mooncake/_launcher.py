@@ -1,8 +1,8 @@
 """Locate and launch fixed-backend native binaries bundled with the wheel.
 
-The central C++, P2P C++, and Store-RS console entry points each select a
-specific native binary. ``MOONCAKE_STORE_BACKEND`` selects only the Python
-Store facade. Package resources locate binaries in the installed package.
+The centralized Store, P2P Store, and Store-RS console entry points each
+select a specific native binary. ``MOONCAKE_STORE_BACKEND`` selects only the
+Python Store facade. Package resources locate binaries in the installed package.
 """
 
 from __future__ import annotations

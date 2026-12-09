@@ -523,7 +523,7 @@ class StoreBackendTest(unittest.TestCase):
             ReplicateConfig=store_module.ReplicateConfig,
         )
 
-    def test_cpp_setup_uses_master_and_metadata_server(self):
+    def test_centralized_setup_uses_master_and_metadata_server(self):
         store = Mock()
         store.setup.return_value = 0
         args = self._args(["--store-backend=centralized"])

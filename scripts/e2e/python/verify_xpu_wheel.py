@@ -47,7 +47,9 @@ def main() -> None:
         store._BACKEND != "centralized"
         or store.MooncakeDistributedStore is not private_store.MooncakeDistributedStore
     ):
-        raise RuntimeError("Store facade did not select the installed C++ extension")
+        raise RuntimeError(
+            "Store facade did not select the installed centralized Store extension"
+        )
 
     master = package_dir / "mooncake_master"
     record = records.get("mooncake/mooncake_master")

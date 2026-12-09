@@ -6,8 +6,8 @@ Transfer Engine for data movement. Routing, leases, placement, and lifecycle
 state are coordinated through the configured metadata backend.
 
 Store-RS is an optional root CMake component. The default Python Store facade
-selects the C++ backend; build the unified root wheel with Store-RS enabled to
-select the Rust backend.
+selects the centralized Store. To select Store-RS, build the unified root wheel
+with Store-RS enabled.
 
 ## Source-checkout quickstart
 
@@ -56,13 +56,13 @@ Build the unified root wheel with the optional Store-RS component:
 The root wheel owns the mooncake Python package. Set the backend before the
 first import of mooncake.store:
 
-| MOONCAKE_STORE_BACKEND | Selected backend |
+| `MOONCAKE_STORE_BACKEND` | Selected backend |
 |------------------------|------------------|
-| Unset or cpp | C++ Store |
-| rs | Store-RS |
+| Unset or `centralized` | centralized Store |
+| `rs` | Store-RS (`WITH_STORE_RS=ON`) |
+| `p2p` | P2P Store (`WITH_STORE_P2P=ON`) |
 
-The setting accepts cpp or rs. The normal build leaves WITH_STORE_RS disabled,
-and the default Python facade uses the C++ Store.
+The normal build leaves `WITH_STORE_RS` disabled.
 
 Check the Python import and the three standalone command entry points:
 

@@ -32,7 +32,7 @@ def _run_python(
     return result
 
 
-_CPP_PUBLIC_NAMES = {
+_CENTRALIZED_PUBLIC_NAMES = {
     "RangedReadSnapshot",
     "ObjectDataType",
     "SoftPinAction",
@@ -92,7 +92,9 @@ _CPP_PUBLIC_NAMES = {
 @pytest.mark.parametrize(
     "backend", [None, "centralized"], ids=["default", "explicit-centralized"]
 )
-def test_cpp_keeps_the_native_public_api(tmp_path: Path, backend: str | None) -> None:
+def test_centralized_keeps_the_native_public_api(
+    tmp_path: Path, backend: str | None
+) -> None:
     _run_python(
         tmp_path,
         f"""
@@ -101,7 +103,7 @@ import sys
 import types
 
 native = types.ModuleType("mooncake._store")
-expected = {sorted(_CPP_PUBLIC_NAMES)!r}
+expected = {sorted(_CENTRALIZED_PUBLIC_NAMES)!r}
 for name in expected:
     setattr(native, name, object())
 native.RegisteredBufferPool = native.BufferPool
@@ -130,7 +132,7 @@ assert "_serialize_tensor" not in store.__all__
 @pytest.mark.parametrize(
     "backend", [None, "centralized"], ids=["default", "explicit-centralized"]
 )
-def test_cpp_forwards_internal_helpers_without_public_exports(
+def test_centralized_forwards_internal_helpers_without_public_exports(
     tmp_path: Path, backend: str | None
 ) -> None:
     _run_python(
@@ -180,7 +182,9 @@ def test_invalid_backend_fails_when_facade_is_imported(
     assert "must be exactly 'centralized', 'p2p', or 'rs'" in result.stderr
 
 
-def test_centralized_selection_requires_the_cpp_component(tmp_path: Path) -> None:
+def test_centralized_selection_requires_the_native_extension(
+    tmp_path: Path,
+) -> None:
     environment = os.environ.copy()
     environment.pop("PYTHONPATH", None)
     environment["PYTHONPATH"] = str(PYTHON_SOURCE)
@@ -268,7 +272,7 @@ import mooncake.store
     ) in result.stderr, result.stderr
 
 
-def test_rs_selection_uses_private_native_and_rejects_cpp_only_apis(
+def test_rs_selection_uses_private_native_and_rejects_centralized_only_apis(
     tmp_path: Path,
 ) -> None:
     _run_python(
@@ -313,9 +317,9 @@ assert RegisteredBufferPool is store.BufferPool
 try:
     store.EngramStore
 except AttributeError as error:
-    assert "C++ Store API" in str(error)
+    assert "centralized Store API" in str(error)
 else:
-    raise AssertionError("Store-RS must mark C++-only APIs unavailable")
+    raise AssertionError("Store-RS must mark centralized-only APIs unavailable")
 for name in (
     "_serialize_tensor",
     "_tensor_metadata_size",
@@ -324,9 +328,9 @@ for name in (
     try:
         getattr(store, name)
     except AttributeError as error:
-        assert "C++ Store API" in str(error)
+        assert "centralized Store API" in str(error)
     else:
-        raise AssertionError(f"Store-RS must reject C++ internal helper {name}")
+        raise AssertionError(f"Store-RS must reject centralized Store internal helper {name}")
 """,
         backend="rs",
     )

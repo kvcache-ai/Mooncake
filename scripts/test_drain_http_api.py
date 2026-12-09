@@ -26,7 +26,7 @@ def _find_store_extension() -> Path:
     spec = importlib.util.find_spec("mooncake._store")
     if spec is None or spec.origin is None:
         raise ImportError(
-            "the installed root wheel does not include the C++ Store component"
+            "the installed root wheel does not include the centralized Store component"
         )
     return Path(spec.origin).resolve()
 

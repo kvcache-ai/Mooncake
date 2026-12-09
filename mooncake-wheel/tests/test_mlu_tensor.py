@@ -1,4 +1,4 @@
-"""Real torch_mlu / C++ Store integration tests.
+"""Real torch_mlu / centralized Store integration tests.
 
 Build Mooncake with USE_MLU=ON and WITH_STORE=ON. Set MASTER_SERVER,
 LOCAL_HOSTNAME, PROTOCOL and DEVICE_NAME as in test_put_get_tensor.py.

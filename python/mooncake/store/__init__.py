@@ -6,7 +6,7 @@ import importlib
 import os
 from types import ModuleType
 
-_CPP_EXPORTS = frozenset(
+_CENTRALIZED_EXPORTS = frozenset(
     {
         "RangedReadSnapshot",
         "ObjectDataType",
@@ -64,7 +64,7 @@ _CPP_EXPORTS = frozenset(
     }
 )
 
-_CPP_INTERNAL_EXPORTS = frozenset(
+_CENTRALIZED_INTERNAL_EXPORTS = frozenset(
     {
         "_serialize_tensor",
         "_tensor_metadata_size",
@@ -123,7 +123,7 @@ if _BACKEND == "centralized":
             "MOONCAKE_STORE_BACKEND='centralized' requires a Mooncake wheel built with "
             "WITH_STORE=ON"
         ) from exc
-    _EXPORTS = _CPP_EXPORTS
+    _EXPORTS = _CENTRALIZED_EXPORTS
 elif _BACKEND == "p2p":
     try:
         _IMPLEMENTATION = importlib.import_module("mooncake.store.p2p.store")
@@ -162,13 +162,14 @@ def __getattr__(name: str):
         return EngramStore
     if name in _EXPORTS:
         return getattr(_IMPLEMENTATION, name)
-    if _BACKEND == "centralized" and name in _CPP_INTERNAL_EXPORTS:
+    if _BACKEND == "centralized" and name in _CENTRALIZED_INTERNAL_EXPORTS:
         return getattr(_IMPLEMENTATION, name)
     if _BACKEND == "rs" and (
-        name in (_CPP_EXPORTS - _RS_EXPORTS) or name in _CPP_INTERNAL_EXPORTS
+        name in (_CENTRALIZED_EXPORTS - _RS_EXPORTS)
+        or name in _CENTRALIZED_INTERNAL_EXPORTS
     ):
         raise AttributeError(
-            f"{name} is a C++ Store API and is unavailable with "
+            f"{name} is a centralized Store API and is unavailable with "
             "MOONCAKE_STORE_BACKEND='rs'"
         )
     raise AttributeError(name)

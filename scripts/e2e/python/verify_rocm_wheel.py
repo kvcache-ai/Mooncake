@@ -119,7 +119,7 @@ def main() -> None:
         or store.MooncakeDistributedStore is not private_store.MooncakeDistributedStore
     ):
         raise RuntimeError(
-            "the installed C++ Store facade did not select its private extension"
+            "the centralized Store facade did not select its installed private extension"
         )
 
     if any(

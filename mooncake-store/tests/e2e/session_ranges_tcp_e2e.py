@@ -4,7 +4,7 @@
 Requires a running mooncake_master and built store Python module.
 
 Example:
-  MOONCAKE_STORE_BACKEND=cpp \\
+  MOONCAKE_STORE_BACKEND=centralized \\
   MOONCAKE_PROTOCOL=tcp \\
   MOONCAKE_MASTER=127.0.0.1:50051 \\
   MOONCAKE_TE_META_DATA_SERVER=P2PHANDSHAKE \\

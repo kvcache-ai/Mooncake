@@ -1,7 +1,7 @@
 # Store-RS Python API
 
 The Python Store facade selects its implementation when mooncake.store is
-first imported. The shared API and default C++ backend are documented in
+first imported. The shared API and default centralized backend are documented in
 [Mooncake Store Python API](mooncake-store.md). This page describes Store-RS
 runtime and API behavior. See the
 {ref}`Build with Store-RS <build-with-store-rs>` section to build and

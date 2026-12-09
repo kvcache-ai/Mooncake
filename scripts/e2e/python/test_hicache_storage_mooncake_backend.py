@@ -316,7 +316,7 @@ class HiCacheStorageMooncakeBackendBaseMixin(HiCacheStorageBaseMixin):
                 "MC_STORE_RS_REPLICA_COUNT": "1",
             }
         else:
-            # Set the environment variables for the C++ Store using dynamic ports.
+            # Configure the centralized Store with dynamic ports.
             env_vars = {
                 "MOONCAKE_MASTER": f"127.0.0.1:{cls.mooncake_master_port}",
                 "MOONCAKE_PROTOCOL": "tcp",
