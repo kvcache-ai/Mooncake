@@ -173,18 +173,22 @@ void QatTransform(std::span<CodecBlock> blocks, bool compress) {
                    &slot.options, &slot.result, &slot.completion);
         if (status != CPA_STATUS_SUCCESS) break;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (size_t index = 0; index < accepted; ++index) {
         if (blocks[index].raw) continue;
         while (engine->slots[index].completion.load() == pending) {
             const auto poll = icp_sal_DcPollInstance(engine->instance, 0);
-            const bool failed = poll != CPA_STATUS_SUCCESS && poll != CPA_STATUS_RETRY;
+            const bool failed =
+                poll != CPA_STATUS_SUCCESS && poll != CPA_STATUS_RETRY;
             if (failed || (engine->slots[index].completion.load() == pending &&
                            std::chrono::steady_clock::now() >= deadline)) {
-                // In-flight DMA and callback tags must stay valid until process exit.
+                // In-flight DMA and callback tags must stay valid until process
+                // exit.
                 engine.release();
-                throw std::runtime_error(failed ? "QAT polling failed; restart required"
-                                                : "QAT completion timed out; restart required");
+                throw std::runtime_error(
+                    failed ? "QAT polling failed; restart required"
+                           : "QAT completion timed out; restart required");
             }
             std::this_thread::yield();
         }

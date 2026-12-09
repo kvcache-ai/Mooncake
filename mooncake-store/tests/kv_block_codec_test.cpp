@@ -89,7 +89,8 @@ int main(int argc, char** argv) {
         auto unchecked = legacy;
         unchecked[6] = 1;
         Put32(unchecked, 12, 0);
-        RequireInvalid(unchecked, value.size(), backend, "accepted missing CRC");
+        RequireInvalid(unchecked, value.size(), backend,
+                       "accepted missing CRC");
         Require(frame.size() < value.size(), "mixed frame did not shrink");
         Require(Decode(frame, Backend::Cpu, value.size()) == value,
                 "encoded frame not readable by zlib");

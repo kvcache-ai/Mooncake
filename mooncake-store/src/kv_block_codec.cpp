@@ -138,8 +138,8 @@ std::string Decode(std::string_view frame, Backend backend, size_t max_output) {
     frame.remove_prefix(kMagic.size());
     const auto flags = static_cast<uint8_t>(frame[2]);
     if (static_cast<uint8_t>(frame[0]) != kVersion ||
-        static_cast<uint8_t>(frame[1]) != kCodecRawDeflate ||
-        flags != 0 || frame[3])
+        static_cast<uint8_t>(frame[1]) != kCodecRawDeflate || flags != 0 ||
+        frame[3])
         throw std::invalid_argument("unsupported KV codec");
     frame.remove_prefix(4);
     const size_t size = Read32(frame);
