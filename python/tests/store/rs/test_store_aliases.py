@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 import types
 
 import pytest
@@ -49,6 +50,31 @@ def store_module(monkeypatch: pytest.MonkeyPatch):
 def test_rs_source_module_exports_native_buffer_pool(store_module) -> None:
     assert store_module.BufferPool is not None
     assert store_module.RegisteredBufferPool is store_module.BufferPool
+
+
+@pytest.mark.parametrize("use_worker", [False, True])
+def test_getattr_forwards_only_native_methods(store_module, monkeypatch, use_worker):
+    native = store_module._native.MooncakeDistributedStore
+
+    def native_only(self, value, *, scale):
+        return value * scale, threading.get_ident()
+
+    monkeypatch.setattr(native, "native_only", native_only, raising=False)
+    monkeypatch.setattr(native, "close", lambda self: None, raising=False)
+    store = store_module.MooncakeDistributedStore()
+    worker = store_module._NativeStoreWorker() if use_worker else None
+    store._worker = worker
+    try:
+        assert not hasattr(store, "missing_native_method")
+        with pytest.raises(AttributeError, match="missing_native_method"):
+            store.missing_native_method
+        assert hasattr(store, "native_only")
+        result, thread_id = store.native_only(7, scale=3)
+        assert result == 21
+        assert thread_id == (worker._thread.ident if worker else threading.get_ident())
+    finally:
+        if worker:
+            worker.close()
 
 
 def test_put_batch_delegates_to_batch_put(store_module) -> None:
