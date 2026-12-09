@@ -110,7 +110,6 @@ class MasterService {
     friend class MasterStoreBackend;
     friend class test::MasterServiceTestPeer;
     friend class test::PrefetchTaskMasterTest;
-    friend class ClientOffboardingWorker;
 
    public:
     using NoFProbeFn =
