@@ -29,6 +29,11 @@
 #include "types.h"
 
 namespace mooncake {
+
+namespace test {
+class StorageBackendTest;
+}
+
 struct FileRecord {
     std::string path;
     uint64_t size;
@@ -682,11 +687,41 @@ class StorageBackend {
     bool use_uring_{false};  // Use io_uring for file I/O
 
    private:
+    friend class StorageBackendAdaptor;
+
+    struct PendingOffloadRegistration {
+        PendingOffloadRegistration(StorageBackend& backend, size_t batch_size);
+        ~PendingOffloadRegistration();
+
+        PendingOffloadRegistration(const PendingOffloadRegistration&) = delete;
+        PendingOffloadRegistration& operator=(
+            const PendingOffloadRegistration&) = delete;
+
+        StorageBackend& backend;
+        std::vector<std::string> paths;
+    };
+
+    tl::expected<std::vector<std::string>, ErrorCode> StoreObjectImpl(
+        const std::string& path, std::span<const char> data,
+        const std::string& key,
+        StorageBackendInterface::EvictionHandler eviction_handler,
+        PendingOffloadRegistration* registration,
+        const StorageBackendInterface::StreamWriter* writer = nullptr,
+        uint64_t stream_size = 0);
+
+    tl::expected<void, ErrorCode> WriteStreamToFile(
+        const std::string& path, std::span<const char> prefix, uint64_t size,
+        const StorageBackendInterface::StreamWriter& writer, uint64_t reserved);
+
     // File write queue for disk eviction - tracks files in FIFO order
     std::list<FileRecord> file_write_queue_;
+    // Under file_queue_mutex_, entries before this cursor are pending.
+    std::list<FileRecord>::iterator eviction_cursor_ = file_write_queue_.end();
     std::unordered_map<std::string, std::list<FileRecord>::iterator>
         file_queue_map_;
     std::unordered_set<std::string> pending_eviction_paths_;
+    // Registrations may overlap for a path. Protected by file_queue_mutex_.
+    std::unordered_map<std::string, size_t> pending_offload_registrations_;
     mutable std::shared_mutex
         file_queue_mutex_;  // Mutex to protect file queue operations
     static constexpr size_t kFilePathLockCount = 64;
@@ -734,8 +769,9 @@ class StorageBackend {
      * @param path Path of the file to add to queue
      * @param size Size of the file
      */
-    void AddFileToWriteQueue(const std::string& path, uint64_t size,
-                             const std::string& key = "");
+    void AddFileToWriteQueue(
+        const std::string& path, uint64_t size, const std::string& key = "",
+        PendingOffloadRegistration* registration = nullptr);
 
     /**
      * @brief Remove file from write queue
@@ -892,6 +928,10 @@ class StorageBackendAdaptor : public StorageBackendInterface {
         EvictionHandler eviction_handler = nullptr) override;
 
    private:
+    friend class test::StorageBackendTest;
+
+    tl::expected<void, ErrorCode> InitWithQuota(uint64_t quota_bytes);
+
     tl::expected<int64_t, ErrorCode> BatchOffloadImpl(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
         CompleteHandler complete_handler, EvictionHandler eviction_handler,
