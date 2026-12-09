@@ -167,10 +167,21 @@ class TestPrefetchOnExist(unittest.TestCase):
             # NO_AVAILABLE_HANDLE under pressure is expected and not fatal.
             if self.store.put(key, value) == 0:
                 reference[key] = value
+        self.addCleanup(self._remove_fixture_keys, set(reference))
         self.assertGreater(
             len(reference), 0, "No PUTs succeeded - cannot run prefetch test"
         )
         return reference
+
+    def _remove_fixture_keys(self, keys):
+        # Return this case's segment capacity after active read leases expire.
+        deadline = time.monotonic() + EVICTION_WAIT_SECONDS
+        while keys:
+            keys = {key for key in keys if self.store.remove(key) != 0}
+            if keys and time.monotonic() >= deadline:
+                self.fail(f"failed to clean up {len(keys)} fixture keys")
+            if keys:
+                time.sleep(0.1)
 
     def _find_cold_key(self, candidates):
         """Poll until one of candidates is LOCAL_DISK-only."""
@@ -223,6 +234,7 @@ class TestPrefetchOnExist(unittest.TestCase):
         wait_until(
             _promoted,
             PREFETCH_WAIT_SECONDS,
+            interval=0.05,  # Observe promotion before the 500 ms lease expires.
             desc=f"prefetch promotion of {cold_key} to a MEMORY replica",
         )
 
@@ -251,6 +263,7 @@ class TestPrefetchOnExist(unittest.TestCase):
         wait_until(
             _promoted,
             PREFETCH_WAIT_SECONDS,
+            interval=0.05,  # Observe promotion before the 500 ms lease expires.
             desc=f"kick promotion of {cold_key} to a MEMORY replica",
         )
 
