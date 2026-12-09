@@ -837,6 +837,12 @@ ${AUDITWHEEL_CMD} repair ${OUTPUT_DIR}/*.whl \
     --exclude libaccl_barex.so* \
     --exclude liburma.so* \
     --exclude libmpcomm.so* \
+    --exclude libmcanalyzer.so* \
+    --exclude libmccompiler.so* \
+    --exclude libmcruntime.so* \
+    --exclude libmxc-runtime64.so* \
+    --exclude libmxkw.so* \
+    --exclude libmccl.so* \
     -w ${REPAIRED_DIR}/ --plat ${PLATFORM_TAG}
 
 # Inject only the selected EP and PG device libraries after auditwheel.

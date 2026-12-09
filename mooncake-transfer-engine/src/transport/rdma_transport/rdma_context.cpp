@@ -56,6 +56,13 @@
 #include "transport/rdma_transport/worker_pool.h"
 #include "transport/transport.h"
 
+#if defined(USE_MACA)
+// MACA 3.8.2 exports this extension although its public header omits it.
+extern "C" mcError_t mcMemGetHandleForAddressRangeExt(
+    void *handle, void *dptr, size_t size, int handle_type,
+    unsigned long long flags, size_t *offset);
+#endif
+
 namespace mooncake {
 static int isNullGid(union ibv_gid *gid) {
     for (int i = 0; i < 16; ++i) {
@@ -578,16 +585,23 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     CUresult result = cuPointerGetAttribute(
         &memType, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, (CUdeviceptr)addr);
 
+#if defined(USE_MACA)
+    const bool is_gpu_memory =
+        memType == CU_MEMORYTYPE_DEVICE || memType == CU_MEMORYTYPE_UNIFIED;
+#else
+    const bool is_gpu_memory = memType == CU_MEMORYTYPE_DEVICE;
+#endif
+
     if (result != CUDA_SUCCESS || memType == CU_MEMORYTYPE_HOST) {
         out.method = DmabufExport::Method::kHostReg;
 #if defined(USE_CUDA) || defined(USE_SUPA) || defined(USE_MACA)
-    } else if (memType == CU_MEMORYTYPE_DEVICE &&
+    } else if (is_gpu_memory &&
                globalConfig().with_nvidia_peermem && !data_direct) {
         // WITH_NVIDIA_PEERMEM env var is set: use ibv_reg_mr() directly for
         // GPU memory (requires the nvidia-peermem kernel module to be loaded).
         out.method = DmabufExport::Method::kHostReg;
 #endif
-    } else if (memType == CU_MEMORYTYPE_DEVICE) {
+    } else if (is_gpu_memory) {
 #if defined(USE_CUDA) || defined(USE_SUPA)
         // Ensure a CUDA context is current — worker threads or callers
         // from non-CUDA threads may lack one.
@@ -630,6 +644,22 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         }
 
         int dmabuf_fd;
+        // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
+        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
+        unsigned long long export_flags = 0;
+#if defined(USE_MACA)
+        // dmabuf allocation offset for maca platform
+        size_t dmabuf_fd_offset = 0;
+        // MACA attaches a non-zero offset to a DMA-BUF exported from a
+        // finegrained allocation. ibv_reg_dmabuf_mr() needs that offset, so
+        // the legacy export API cannot be used here.
+        result = mcMemGetHandleForAddressRangeExt(
+            &dmabuf_fd, reinterpret_cast<void *>(allocBase), allocSize,
+            mcMemHandleTypePosixFileDescriptor, export_flags, &dmabuf_fd_offset);
+        CUdeviceptr exportBase = allocBase;
+        size_t exportSize = allocSize;
+        uint64_t exportOffset = (uintptr_t)addr - (uintptr_t)allocBase + dmabuf_fd_offset;
+#else
         // cuMemGetAddressRange() only reports the mapping that contains addr.
         // For memory allocated through the CUDA virtual memory management API
         // (cuMemCreate + cuMemMap), as used by PyTorch's
@@ -681,10 +711,6 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
                        " expandable_segments, and for sub-ranges of a larger"
                        " allocation.";
         }
-
-        // Without Data Direct, flags must be 0: the PCIE-BAR1 mapping flag is
-        // rejected (error 801) on some GPU/driver combinations (e.g. B200).
-        unsigned long long export_flags = 0;
 #ifdef USE_CUDA
         if (data_direct)
             export_flags = CU_MEM_RANGE_FLAG_DMA_BUF_MAPPING_TYPE_PCIE;
@@ -692,6 +718,7 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         result = cuMemGetHandleForAddressRange(
             &dmabuf_fd, exportBase, exportSize,
             CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, export_flags);
+#endif
         if (result != CUDA_SUCCESS) {
             const char *errStr;
             cuGetErrorString(result, &errStr);
