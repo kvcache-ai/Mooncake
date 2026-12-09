@@ -102,14 +102,35 @@ def _replica_types(descs, key):
     return tags
 
 
-# NOTE on probe interval: batch_get_replica_desc goes through the normal
-# (lease-granting) replica query, so every poll extends the read lease of
-# every probed key, and leased objects cannot be evicted. The poll interval
-# MUST be larger than the master's default_kv_lease_ttl (500 ms in the CI
-# smoke); an interval at or below the lease TTL keeps every key leased
-# forever and livelocks eviction+offload (observed 2026-09-20: 2034
-# eviction rounds, zero victims).
+# NOTE on the cold-key probe interval: batch_get_replica_desc goes through
+# the normal (lease-granting) replica query, so every poll extends the read
+# lease of every probed key, and leased objects cannot be evicted. That
+# scan covers the whole key set, so its interval MUST be larger than the
+# master's default_kv_lease_ttl (500 ms in the CI smoke). An interval at or
+# below the lease TTL keeps every key leased forever and livelocks
+# eviction+offload (observed 2026-09-20: 2034 eviction rounds, zero victims).
 POLL_INTERVAL_SECONDS = float(os.getenv("PREFETCH_POLL_INTERVAL_SECONDS", "1.0"))
+
+
+def _lease_seconds():
+    return max(int(os.getenv("DEFAULT_KV_LEASE_TTL", "500")), 1) / 1000.0
+
+
+def _memory_observe_interval():
+    """Poll one key inside the read lease that promotion grants.
+
+    A successful prefetch installs a MEMORY replica and leases it only for
+    default_kv_lease_ttl. While the segment is still above the eviction
+    high watermark, that replica is dropped as soon as the lease expires:
+    an object that already has LOCAL_DISK is evictable immediately. The
+    cold-key scan's 1s interval is longer than the lease, so the next look
+    can miss the replica entirely. Prefetch will not try again inside the
+    dedup TTL (30s), which is longer than PREFETCH_WAIT_SECONDS. Sampling
+    only the promoted key, well inside the lease, both observes it and
+    refreshes the lease until get(). It does not pin the other keys, so it
+    does not livelock the cold-key scan.
+    """
+    return min(0.2, _lease_seconds() / 4.0)
 
 
 def wait_until(cond, timeout_s, interval=None, desc=""):
@@ -167,21 +188,10 @@ class TestPrefetchOnExist(unittest.TestCase):
             # NO_AVAILABLE_HANDLE under pressure is expected and not fatal.
             if self.store.put(key, value) == 0:
                 reference[key] = value
-        self.addCleanup(self._remove_fixture_keys, set(reference))
         self.assertGreater(
             len(reference), 0, "No PUTs succeeded - cannot run prefetch test"
         )
         return reference
-
-    def _remove_fixture_keys(self, keys):
-        # Return this case's segment capacity after active read leases expire.
-        deadline = time.monotonic() + EVICTION_WAIT_SECONDS
-        while keys:
-            keys = {key for key in keys if self.store.remove(key) != 0}
-            if keys and time.monotonic() >= deadline:
-                self.fail(f"failed to clean up {len(keys)} fixture keys")
-            if keys:
-                time.sleep(0.1)
 
     def _find_cold_key(self, candidates):
         """Poll until one of candidates is LOCAL_DISK-only."""
@@ -215,6 +225,48 @@ class TestPrefetchOnExist(unittest.TestCase):
         types = _replica_types(self.store.batch_get_replica_desc([key]), key)
         return "MEMORY" in types
 
+    def _mount_headroom(self):
+        """Mount a second segment so promotion is not fighting a full DRAM.
+
+        The cold key is identified while the 32MB segment is still at or
+        above the 0.9 watermark. A promotion into that segment is the first
+        object eviction can actually free, because it already has a
+        LOCAL_DISK replica. Extra capacity pulls used_ratio under the
+        watermark before the trigger, so the new replica is not reclaimed.
+        close() unmounts it before the next test fills the original segment.
+        """
+        extra = MooncakeDistributedStore()
+        config = {
+            "local_hostname": os.getenv("LOCAL_HOSTNAME", "127.0.0.1"),
+            "metadata_server": os.getenv("MC_METADATA_SERVER", "P2PHANDSHAKE"),
+            "global_segment_size": str(64 * 1024 * 1024),
+            "local_buffer_size": str(16 * 1024 * 1024),
+            "protocol": os.getenv("PROTOCOL", "tcp"),
+            "rdma_devices": os.getenv("DEVICE_NAME", ""),
+            "master_server_addr": os.getenv("MASTER_SERVER", "127.0.0.1:50051"),
+        }
+        retcode = extra.setup(config)
+        if retcode:
+            extra.close()
+            raise RuntimeError(
+                f"Failed to mount prefetch headroom segment. Return code: {retcode}"
+            )
+        return extra
+
+    def _wait_for_memory(self, cold_key, desc):
+        def _promoted():
+            types = _replica_types(
+                self.store.batch_get_replica_desc([cold_key]), cold_key
+            )
+            return "MEMORY" in types, types
+
+        return wait_until(
+            _promoted,
+            PREFETCH_WAIT_SECONDS,
+            interval=_memory_observe_interval(),
+            desc=desc,
+        )
+
     def test_exist_with_prefetch_promotes_ssd_only_key(self):
         """is_exist(prefetch_to_memory=True) on a LOCAL_DISK-only key must
         start a promotion: the key gains a MEMORY replica without any read,
@@ -223,23 +275,19 @@ class TestPrefetchOnExist(unittest.TestCase):
         cold_key, type_hist = self._find_cold_key(list(reference.keys()))
         print(f"replica-type histogram: {type_hist}")
         expected = reference[cold_key]
-
-        self.assertEqual(self.store.is_exist(cold_key, _prefetch_options(True)), 1)
-
-        def _promoted():
-            return self._has_memory_replica(cold_key), _replica_types(
-                self.store.batch_get_replica_desc([cold_key]), cold_key
+        headroom = self._mount_headroom()
+        try:
+            self.assertEqual(self.store.is_exist(cold_key, _prefetch_options(True)), 1)
+            self._wait_for_memory(
+                cold_key,
+                f"prefetch promotion of {cold_key} to a MEMORY replica",
             )
-
-        wait_until(
-            _promoted,
-            PREFETCH_WAIT_SECONDS,
-            interval=0.05,  # Observe promotion before the 500 ms lease expires.
-            desc=f"prefetch promotion of {cold_key} to a MEMORY replica",
-        )
-
-        got = self.store.get(cold_key)
-        self.assertEqual(bytes(got), expected, "get after prefetch must be bit-exact")
+            got = self.store.get(cold_key)
+            self.assertEqual(
+                bytes(got), expected, "get after prefetch must be bit-exact"
+            )
+        finally:
+            headroom.close()
 
     def test_get_kick_promotes_ssd_only_key(self):
         """A plain get() on a LOCAL_DISK-only key fires the demand-side kick:
@@ -250,22 +298,17 @@ class TestPrefetchOnExist(unittest.TestCase):
         cold_key, type_hist = self._find_cold_key(list(reference.keys()))
         print(f"replica-type histogram: {type_hist}")
         expected = reference[cold_key]
-
-        # No is_exist probe at all: the get alone must trigger the promotion.
-        got = self.store.get(cold_key)
-        self.assertEqual(bytes(got), expected, "cold get must be bit-exact")
-
-        def _promoted():
-            return self._has_memory_replica(cold_key), _replica_types(
-                self.store.batch_get_replica_desc([cold_key]), cold_key
+        headroom = self._mount_headroom()
+        try:
+            # No is_exist probe at all: the get alone must trigger the promotion.
+            got = self.store.get(cold_key)
+            self.assertEqual(bytes(got), expected, "cold get must be bit-exact")
+            self._wait_for_memory(
+                cold_key,
+                f"kick promotion of {cold_key} to a MEMORY replica",
             )
-
-        wait_until(
-            _promoted,
-            PREFETCH_WAIT_SECONDS,
-            interval=0.05,  # Observe promotion before the 500 ms lease expires.
-            desc=f"kick promotion of {cold_key} to a MEMORY replica",
-        )
+        finally:
+            headroom.close()
 
     def test_exist_without_prefetch_does_not_promote(self):
         """Negative control: plain is_exist must not promote. Only
