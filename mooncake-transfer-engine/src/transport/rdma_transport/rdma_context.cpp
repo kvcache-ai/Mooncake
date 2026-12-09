@@ -58,9 +58,11 @@
 
 #if defined(USE_MACA)
 // MACA 3.8.2 exports this extension although its public header omits it.
-extern "C" mcError_t mcMemGetHandleForAddressRangeExt(
-    void *handle, void *dptr, size_t size, int handle_type,
-    unsigned long long flags, size_t *offset);
+extern "C" mcError_t mcMemGetHandleForAddressRangeExt(void *handle, void *dptr,
+                                                      size_t size,
+                                                      int handle_type,
+                                                      unsigned long long flags,
+                                                      size_t *offset);
 #endif
 
 namespace mooncake {
@@ -595,8 +597,8 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
     if (result != CUDA_SUCCESS || memType == CU_MEMORYTYPE_HOST) {
         out.method = DmabufExport::Method::kHostReg;
 #if defined(USE_CUDA) || defined(USE_SUPA) || defined(USE_MACA)
-    } else if (is_gpu_memory &&
-               globalConfig().with_nvidia_peermem && !data_direct) {
+    } else if (is_gpu_memory && globalConfig().with_nvidia_peermem &&
+               !data_direct) {
         // WITH_NVIDIA_PEERMEM env var is set: use ibv_reg_mr() directly for
         // GPU memory (requires the nvidia-peermem kernel module to be loaded).
         out.method = DmabufExport::Method::kHostReg;
@@ -655,10 +657,12 @@ int RdmaContext::exportDmabuf(void *addr, size_t length, DmabufExport &out) {
         // the legacy export API cannot be used here.
         result = mcMemGetHandleForAddressRangeExt(
             &dmabuf_fd, reinterpret_cast<void *>(allocBase), allocSize,
-            mcMemHandleTypePosixFileDescriptor, export_flags, &dmabuf_fd_offset);
+            mcMemHandleTypePosixFileDescriptor, export_flags,
+            &dmabuf_fd_offset);
         CUdeviceptr exportBase = allocBase;
         size_t exportSize = allocSize;
-        uint64_t exportOffset = (uintptr_t)addr - (uintptr_t)allocBase + dmabuf_fd_offset;
+        uint64_t exportOffset =
+            (uintptr_t)addr - (uintptr_t)allocBase + dmabuf_fd_offset;
 #else
         // cuMemGetAddressRange() only reports the mapping that contains addr.
         // For memory allocated through the CUDA virtual memory management API

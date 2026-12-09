@@ -799,7 +799,8 @@ int MacaTransport::registerLocalMemory(void *addr, size_t length,
     // mcMemoryTypeUnified. These allocation modes are GPU-backed (and the
     // runtime permits both IPC-handle export and dma-buf export), so they must
     // follow the same registration path as ordinary device allocations.
-    if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeUnified) {
+    if (attr.type != cudaMemoryTypeDevice &&
+        attr.type != cudaMemoryTypeUnified) {
         LOG(ERROR) << "Unsupported memory type, " << addr << " " << attr.type;
         return -1;
     }
