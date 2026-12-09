@@ -27,7 +27,7 @@ BarexContext::BarexContext(XContext* xcontext, bool use_cpu, int device_id)
     : xcontext_(xcontext),
       barex_use_cpu_(use_cpu),
       barex_local_device_(device_id) {
-    const char *print_log = std::getenv("ACCL_PRINT_LOG");
+    const char* print_log = std::getenv("ACCL_PRINT_LOG");
     if (print_log) {
         int val = atoi(print_log);
         if (val != 0) {
@@ -131,8 +131,8 @@ int BarexContext::submitPostSend(
         });
         auto build_payload = [&](const std::vector<int>& idxs)
             -> std::shared_ptr<std::vector<rw_memp_t>> {
-            auto datas = std::make_shared<std::vector<rw_memp_t>>();
-            datas->reserve(idxs.size());
+            auto data = std::make_shared<std::vector<rw_memp_t>>();
+            data->reserve(idxs.size());
             for (int idx : idxs) {
                 Transport::Slice* slice = slice_list[idx];
                 // The peer key depends on which NIC the channel landed on, so
@@ -143,13 +143,12 @@ int BarexContext::submitPostSend(
                 // from a process-wide cache, so dest_rkey would be whatever
                 // another transport last wrote there, possibly a valid key for
                 // a different address. Refusing is the only safe answer.
-                const auto *peer_key =
+                const auto* peer_key =
                     barex::peerKeyForNic(slice->dest_rkeys, peer_nic_id);
                 if (!peer_key) {
-                    LOG(ERROR) << "no peer rkey for nic " << peer_nic_id
-                               << " (" << slice->dest_rkeys.size()
-                               << " slots), target " << target << ", dev "
-                               << device_id;
+                    LOG(ERROR) << "no peer rkey for nic " << peer_nic_id << " ("
+                               << slice->dest_rkeys.size() << " slots), target "
+                               << target << ", dev " << device_id;
                     return nullptr;
                 }
                 accl::barex::rw_memp_t w_m;
@@ -161,9 +160,9 @@ int BarexContext::submitPostSend(
                 w_m.r_addr = slice->rdma.dest_addr;
                 w_m.r_key = *peer_key;
                 w_m.r_ttl_ms = UINT64_MAX;
-                datas->emplace_back(std::move(w_m));
+                data->emplace_back(std::move(w_m));
             }
-            return datas;
+            return data;
         };
 
         auto post_batch = [&](bool is_write,
@@ -186,8 +185,7 @@ int BarexContext::submitPostSend(
                                << " fail, " << s.ErrMsg().c_str();
                     for (int idx : *posted_idxs) slice_list[idx]->markFailed();
                 } else {
-                    for (int idx : *posted_idxs)
-                        slice_list[idx]->markSuccess();
+                    for (int idx : *posted_idxs) slice_list[idx]->markSuccess();
                 }
                 if (print_log) {
                     uint64_t cost = getCurrentTimeUs() - start_time;
@@ -196,9 +194,9 @@ int BarexContext::submitPostSend(
                               << " cost " << cost << " us";
                 }
             };
-            BarexResult r =
-                is_write ? channel->WriteBatch(payload, on_done, true)
-                         : channel->ReadBatch(payload, on_done, true);
+            BarexResult r = is_write
+                                ? channel->WriteBatch(payload, on_done, true)
+                                : channel->ReadBatch(payload, on_done, true);
             if (r != accl::barex::BAREX_SUCCESS) {
                 LOG(ERROR) << (is_write ? "WriteBatch" : "ReadBatch")
                            << " fail, ret " << r;
@@ -312,7 +310,7 @@ int BarexContext::submitPostSend(
                     std::make_shared<std::vector<Transport::Slice*>>();
                 for (size_t idx = begin_idx; idx < end_idx; idx++) {
                     Transport::Slice* slice = slice_vec[idx];
-                    const auto *peer_key =
+                    const auto* peer_key =
                         barex::peerKeyForNic(slice->dest_rkeys, peer_nic_id);
                     if (!peer_key) {
                         LOG(ERROR) << "no peer rkey for nic " << peer_nic_id

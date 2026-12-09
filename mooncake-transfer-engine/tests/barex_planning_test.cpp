@@ -146,8 +146,7 @@ inline std::vector<EmittedSlice> simulateSlices(uint64_t length,
     for (uint64_t offset = 0; offset < length; offset += plan.block_size) {
         const bool merge = mergeFinalSlice(length, offset, plan.block_size,
                                            fragment_limit, reg_chunk_max);
-        slices.push_back(
-            {offset, merge ? length - offset : plan.block_size});
+        slices.push_back({offset, merge ? length - offset : plan.block_size});
         if (merge) break;
     }
     return slices;
@@ -260,7 +259,7 @@ TEST(BarexChannelRangesTest, FewerSlicesThanChannelsLeavesEmptyTail) {
 TEST(BarexChannelRangesTest, NoSlicesMeansAllRangesEmpty) {
     auto ranges = channelRanges(0, 4);
     ASSERT_EQ(ranges.size(), 4u);
-    for (const auto& range : ranges) EXPECT_EQ(range.first, range.second);
+    for (const auto &range : ranges) EXPECT_EQ(range.first, range.second);
 }
 
 TEST(BarexChannelRangesTest, NoChannelsMeansNoRanges) {
@@ -277,7 +276,7 @@ TEST(BarexChannelRangesTest, RangesAreContiguousAndBalanced) {
             int min_size = total;
             int max_size = 0;
             int covered = 0;
-            for (const auto& range : ranges) {
+            for (const auto &range : ranges) {
                 EXPECT_EQ(range.first, next)
                     << "total=" << total << " channels=" << channels;
                 EXPECT_LE(range.first, range.second);
@@ -310,8 +309,7 @@ TEST(BarexSplitByOpcodeTest, SubRangeIsRespected) {
 }
 
 TEST(BarexSplitByOpcodeTest, HomogeneousAndEmptyRanges) {
-    auto all_write =
-        splitByOpcode(0, 3, [](int) { return false; });
+    auto all_write = splitByOpcode(0, 3, [](int) { return false; });
     EXPECT_TRUE(all_write.read.empty());
     EXPECT_EQ(all_write.write, (std::vector<int>{0, 1, 2}));
 
@@ -328,8 +326,8 @@ TEST(BarexSplitByOpcodeTest, HomogeneousAndEmptyRanges) {
 // opcodes in one batch: every slice of a range lands in exactly one of the
 // partitions, and the partitions together cover the range.
 TEST(BarexSplitByOpcodeTest, PartitionsCoverTheRangeExactlyOnce) {
-    const std::vector<bool> is_read = {false, true,  false, false,
-                                       true,  true,  false, true};
+    const std::vector<bool> is_read = {false, true, false, false,
+                                       true,  true, false, true};
     auto split = splitByOpcode(0, 8, [&](int idx) { return is_read[idx]; });
     ASSERT_EQ(split.read.size() + split.write.size(), 8u);
     std::vector<int> seen(8, 0);

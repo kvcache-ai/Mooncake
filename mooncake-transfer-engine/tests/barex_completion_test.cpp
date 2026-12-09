@@ -96,12 +96,11 @@ TEST(BarexCompletionTest, AbandonedTailAfterPostedPrefixSettlesFailed) {
     EXPECT_EQ(__atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE), 5u);
     EXPECT_EQ(__atomic_load_n(&task->success_slice_count, __ATOMIC_ACQUIRE),
               4u);
-    EXPECT_EQ(__atomic_load_n(&task->failed_slice_count, __ATOMIC_ACQUIRE),
-              1u);
+    EXPECT_EQ(__atomic_load_n(&task->failed_slice_count, __ATOMIC_ACQUIRE), 1u);
     EXPECT_TRUE(f.batch().has_failure.load(std::memory_order_acquire));
     EXPECT_TRUE(task->completion_published);
-    EXPECT_EQ(
-        f.batch().finished_task_count.load(std::memory_order_acquire), 1u);
+    EXPECT_EQ(f.batch().finished_task_count.load(std::memory_order_acquire),
+              1u);
     EXPECT_EQ(f.settledStatus(), Transport::TransferStatusEnum::FAILED);
 }
 
@@ -119,8 +118,7 @@ TEST(BarexCompletionTest, UnplannedTaskIsChargedOnceAndSettlesFailed) {
     Transport::Slice::sealTaskSubmission(task);
 
     EXPECT_EQ(__atomic_load_n(&task->slice_count, __ATOMIC_ACQUIRE), 1u);
-    EXPECT_EQ(__atomic_load_n(&task->failed_slice_count, __ATOMIC_ACQUIRE),
-              1u);
+    EXPECT_EQ(__atomic_load_n(&task->failed_slice_count, __ATOMIC_ACQUIRE), 1u);
     EXPECT_TRUE(f.batch().has_failure.load(std::memory_order_acquire));
     EXPECT_EQ(f.settledStatus(), Transport::TransferStatusEnum::FAILED);
 }

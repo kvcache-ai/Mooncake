@@ -190,21 +190,21 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                         0 &&
                     res) {
                     // Prefer IPv4, then fall back to IPv6.
-                    const struct addrinfo *pick = nullptr;
-                    for (auto *p = res; p && !pick; p = p->ai_next)
+                    const struct addrinfo* pick = nullptr;
+                    for (auto* p = res; p && !pick; p = p->ai_next)
                         if (p->ai_family == AF_INET) pick = p;
-                    for (auto *p = res; p && !pick; p = p->ai_next)
+                    for (auto* p = res; p && !pick; p = p->ai_next)
                         if (p->ai_family == AF_INET6) pick = p;
                     char ipstr[INET6_ADDRSTRLEN];
                     if (pick) {
-                        const void *src =
+                        const void* src =
                             pick->ai_family == AF_INET
-                                ? (const void *)&((struct sockaddr_in *)
-                                                      pick->ai_addr)
-                                       ->sin_addr
-                                : (const void *)&((struct sockaddr_in6 *)
-                                                      pick->ai_addr)
-                                       ->sin6_addr;
+                                ? (const void*)&(
+                                      (struct sockaddr_in*)pick->ai_addr)
+                                      ->sin_addr
+                                : (const void*)&(
+                                      (struct sockaddr_in6*)pick->ai_addr)
+                                      ->sin6_addr;
                         if (inet_ntop(pick->ai_family, src, ipstr,
                                       sizeof(ipstr))) {
                             desc.ip_or_host_name = ipstr;
@@ -220,9 +220,9 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
                     auto ip_list = findLocalIpAddresses();
                     if (!ip_list.empty()) {
                         desc.ip_or_host_name = ip_list[0];
-                        LOG(INFO) << "Cannot resolve hostname " << host_name
-                                  << ", using local IP "
-                                  << desc.ip_or_host_name;
+                        LOG(INFO)
+                            << "Cannot resolve hostname " << host_name
+                            << ", using local IP " << desc.ip_or_host_name;
                     } else {
                         LOG(WARNING) << "Cannot resolve hostname " << host_name
                                      << " and no local IP found";

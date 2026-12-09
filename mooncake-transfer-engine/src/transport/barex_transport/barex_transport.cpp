@@ -278,8 +278,8 @@ int BarexTransport::registerLocalMemoryBase(void *addr, size_t length,
         // selectors treat a zero slot as "not eligible" instead.
         if (mapped != num_contexts) {
             LOG_FIRST_N(WARNING, 1)
-                << "BarexTransport: buffer " << addr << " has MRs on "
-                << mapped << " of " << num_contexts
+                << "BarexTransport: buffer " << addr << " has MRs on " << mapped
+                << " of " << num_contexts
                 << " devices, the rest are excluded from device selection";
         }
         if (mapped == 0 && !mem.mrs.empty()) {
@@ -288,8 +288,7 @@ int BarexTransport::registerLocalMemoryBase(void *addr, size_t length,
             // trusted and every transfer on this buffer will be rejected.
             LOG(ERROR) << "BarexTransport: none of the " << mem.mrs.size()
                        << " MR device ids maps to one of the " << num_contexts
-                       << " client contexts, buffer " << addr
-                       << " is unusable";
+                       << " client contexts, buffer " << addr << " is unusable";
         }
     }
 
@@ -606,10 +605,9 @@ Status BarexTransport::submitTransferTask(
     auto flush_slices = [&]() {
         int flush_ret = 0;
         for (auto &entry : slices_to_post) {
-            int ret = one_target
-                          ? entry.first->submitPostSend(entry.second,
-                                                        single_target_id)
-                          : entry.first->submitPostSend(entry.second);
+            int ret = one_target ? entry.first->submitPostSend(entry.second,
+                                                               single_target_id)
+                                 : entry.first->submitPostSend(entry.second);
             if (ret) flush_ret = ret;
         }
         slices_to_post.clear();
@@ -700,9 +698,9 @@ Status BarexTransport::submitTransferTask(
             assert(slice);
             // Fold the trailing fragment into the last slice instead of
             // emitting one more tiny transfer, but never past the chunk cap.
-            const bool merge_final_slice = barex::mergeFinalSlice(
-                request.length, offset, kBlockSize, kFragmentSize,
-                kRegChunkMax);
+            const bool merge_final_slice =
+                barex::mergeFinalSlice(request.length, offset, kBlockSize,
+                                       kFragmentSize, kRegChunkMax);
 
             slice->source_addr = (char *)request.source + offset;
             slice->length =
@@ -732,8 +730,7 @@ Status BarexTransport::submitTransferTask(
 
                 if (multi_device) {
                     const size_t slice_idx = offset / kBlockSize;
-                    device_id =
-                        (*active_devs)[slice_idx % active_devs->size()];
+                    device_id = (*active_devs)[slice_idx % active_devs->size()];
                 } else {
                     device_id = req_local_dev;
                 }
@@ -769,8 +766,7 @@ Status BarexTransport::submitTransferTask(
                     if (flush_slices()) {
                         fail_abandoned_tail(&task);
                         fail_unplanned_tasks();
-                        return Status::InvalidArgument(
-                            "submitPostSend failed");
+                        return Status::InvalidArgument("submitPostSend failed");
                     }
                 }
                 if (merge_final_slice) break;
@@ -1712,11 +1708,10 @@ int BarexTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
                     ? desc->topology.selectDevice(location, retry_cnt)
                     : desc->topology.selectDevice(location, hint, retry_cnt);
             if (device_id >= 0) return ret;
-            device_id = hint.empty()
-                            ? desc->topology.selectDevice(kWildcardLocation,
-                                                          retry_cnt)
-                            : desc->topology.selectDevice(kWildcardLocation,
-                                                          hint, retry_cnt);
+            device_id = hint.empty() ? desc->topology.selectDevice(
+                                           kWildcardLocation, retry_cnt)
+                                     : desc->topology.selectDevice(
+                                           kWildcardLocation, hint, retry_cnt);
             if (device_id >= 0) return ret;
         }
     }
@@ -1724,13 +1719,10 @@ int BarexTransport::selectDevice(SegmentDesc *desc, uint64_t offset,
     return ERR_ADDRESS_NOT_REGISTERED;
 }
 
-int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
-                                            size_t length,
-                                            std::string_view hint,
-                                            int &buffer_id, int &device_id,
-                                            int &last_buffer_id,
-                                            int &last_device_id, bool local,
-                                            int retry_count) {
+int BarexTransport::selectDeviceByDichotomy(
+    SegmentDesc *desc, uint64_t offset, size_t length, std::string_view hint,
+    int &buffer_id, int &device_id, int &last_buffer_id, int &last_device_id,
+    bool local, int retry_count) {
     if (!desc) return ERR_ADDRESS_NOT_REGISTERED;
     const auto &buffers = desc->buffers;
 
@@ -1840,10 +1832,9 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
             if (retry_count == 0 && !hint.empty()) {
                 int did = desc->topology.getDeviceIndex(location, hint);
                 if (did < 0)
-                    did = desc->topology.getDeviceIndex(kWildcardLocation,
-                                                        hint);
-                if (has_local_key(did) &&
-                    client_context_list_[did]->active()) {
+                    did =
+                        desc->topology.getDeviceIndex(kWildcardLocation, hint);
+                if (has_local_key(did) && client_context_list_[did]->active()) {
                     device_id = did;
                     found_active = true;
                 }
@@ -1851,8 +1842,7 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
             for (int t = 0; t < kMaxTopoTries && !found_active; ++t) {
                 int try_retry = retry_count + t;
                 int did = desc->topology.selectDevice(location, try_retry);
-                if (has_local_key(did) &&
-                    client_context_list_[did]->active()) {
+                if (has_local_key(did) && client_context_list_[did]->active()) {
                     device_id = did;
                     last_device_id = device_id;
                     found_active = true;
@@ -1864,8 +1854,7 @@ int BarexTransport::selectDeviceByDichotomy(SegmentDesc *desc, uint64_t offset,
                 int try_retry = retry_count + t;
                 int did =
                     desc->topology.selectDevice(kWildcardLocation, try_retry);
-                if (has_local_key(did) &&
-                    client_context_list_[did]->active()) {
+                if (has_local_key(did) && client_context_list_[did]->active()) {
                     device_id = did;
                     last_device_id = device_id;
                     found_active = true;
@@ -1914,9 +1903,9 @@ std::string_view BarexTransport::nicHintName(int nic_hint) const {
     const auto &hca_list = local_topology_->getHcaList();
     if (static_cast<size_t>(nic_hint) >= hca_list.size()) {
         // Once per process: this runs on the submit path for every request.
-        LOG_FIRST_N(WARNING, 1) << "BarexTransport: ignoring nic_hint "
-                                 << nic_hint << ", only " << hca_list.size()
-                                 << " local HCAs";
+        LOG_FIRST_N(WARNING, 1)
+            << "BarexTransport: ignoring nic_hint " << nic_hint << ", only "
+            << hca_list.size() << " local HCAs";
         return {};
     }
     return hca_list[static_cast<size_t>(nic_hint)];

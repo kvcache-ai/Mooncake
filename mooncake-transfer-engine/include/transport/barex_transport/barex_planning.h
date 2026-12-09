@@ -64,15 +64,15 @@ inline SlicePlan planSlices(uint64_t length, size_t max_slices,
     if (length == 0) return plan;
     if (planning_block == 0) planning_block = kPlanningBlockSize;
 
-    size_t num_slices = static_cast<size_t>(
-        (length + planning_block - 1) / planning_block);
+    size_t num_slices =
+        static_cast<size_t>((length + planning_block - 1) / planning_block);
     if (max_slices > 0) num_slices = std::min(num_slices, max_slices);
     num_slices = std::max<size_t>(1, num_slices);
 
     size_t block = static_cast<size_t>(length / num_slices);
     if (num_slices > 1) {
-        block = ((block + kBlockAlignment - 1) / kBlockAlignment) *
-                kBlockAlignment;
+        block =
+            ((block + kBlockAlignment - 1) / kBlockAlignment) * kBlockAlignment;
     }
     if (reg_chunk_max > 0) block = std::min(block, reg_chunk_max);
     if (block == 0) block = 1;
@@ -88,9 +88,8 @@ inline SlicePlan planSlices(uint64_t length, size_t max_slices,
 // as well: a slice wider than one chunk spans three buffers as soon as it
 // starts near a chunk boundary, which selectDeviceByDichotomy cannot resolve.
 // With `reg_chunk_max == 0` the cap is not applied.
-inline bool mergeFinalSlice(uint64_t length, uint64_t offset,
-                            size_t block_size, size_t fragment_limit,
-                            size_t reg_chunk_max) {
+inline bool mergeFinalSlice(uint64_t length, uint64_t offset, size_t block_size,
+                            size_t fragment_limit, size_t reg_chunk_max) {
     if (offset >= length) return false;
     const uint64_t remaining = length - offset;
     if (remaining > block_size + fragment_limit) return false;
