@@ -7,7 +7,7 @@ to preserve hardware CI.
 | Old entry point | Replacement |
 | --- | --- |
 | `run-ci` label or PR review approval | Ordinary CI remains automatic in `ci.yml`; a repository writer comments `/ci` for path-selected heavy jobs or `/ci all` for every heavy group. |
-| `run-e2e-ci` label | In the upstream repository, open **E2E CI**, select **Run workflow**, and leave the branch set to `main`. |
+| `run-e2e-ci` label | **E2E CI** runs automatically on `main` at 10:00, 14:00, and 19:00 UTC+8 when `main`'s current commit has no passing **E2E Gate** check run (00:00 UTC+8 is covered by **Nightly Build & Test**, evaluated separately), uses `cancel-in-progress: false` so overlapping ticks do not abort active hardware runs, updates the `e2e-status` tracking issue with a per-run comment, and remains manually runnable via **Run workflow** on `main`. |
 | `run-hygon-ci` label | In the upstream repository, open **Hygon HCU Build & Test**, select **Run workflow**, and leave the branch set to `main`. |
 
 ## PR comment CI
@@ -40,14 +40,16 @@ Ordinary CI and comment-triggered heavy CI do not overlap: `/ci` does not rerun
 PR cancels any older in-progress heavy run. Each new PR commit automatically
 reruns ordinary CI and requires a new writer command for **Heavy CI**.
 
-Merge queue support (`merge_group`) remains in `ci.yml`, running `fast-checks`
-followed by path-selected documentation and heavy groups against the queue's
-recorded base and head SHAs and reporting both **Automatic Ordinary CI** and a
-queue-scoped **Heavy CI** commit status. `ci.yml` no longer runs a redundant
-third full pass on `main` pushes (`release/**` pushes remain enabled, a daily
-`schedule` run on upstream `main` refreshes shared `sccache` and Cargo caches
-for all heavy profiles, `e2e-ci.yml` builds its own CUDA 13 wheel, and macOS
-builds remain on `main`/`release/**` pushes in `ci-macos.yml` per #6118).
+Post-merge pushes to `main` and `release/**` run directly in `ci.yml` (without
+a merge queue), executing `fast-checks` followed by path-selected documentation
+and heavy groups while refreshing shared `sccache` and Cargo caches. Branch
+pushes use `cancel-in-progress: false` so an in-flight post-merge run finishes
+while rapid merges coalesce into a single pending run, and
+`scripts/ci/resolve_push_base.py` widens the diff base across superseded
+`cancelled` push runs so skipped intermediate merges are still covered.
+`e2e-ci.yml` builds its own CUDA 13 wheel, and macOS builds remain on
+`main`/`release/**` pushes in `ci-macos.yml` per #6118 using the same
+concurrency and base-resolution behavior.
 
 ### Revision and permission boundaries
 
@@ -80,9 +82,10 @@ attempt, and old SHA results never satisfy checks on a newer head SHA.
 
 ## Hardware and metadata workflows
 
-A hardware run tests the exact upstream `main` commit selected at dispatch.
-It is **not** a pre-merge check of a PR head. Confirm the tested SHA on the
-Actions run before using the result.
+A hardware run tests the exact upstream `main` commit at the scheduled or
+dispatched time. It is **not** a pre-merge check of a PR head. Confirm the
+tested SHA on the Actions run or the `e2e-status` tracking issue before using
+the result.
 
 **Auto Label PRs**, **PR Size**, and **PR Tidy** still use
 `pull_request_target` for metadata writes. Their automatic behavior is not
